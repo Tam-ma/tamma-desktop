@@ -24,6 +24,7 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 - [Mobile Remote Companion & Zero-Knowledge E2EE Relay](docs/architecture/MOBILE-REMOTE-AND-E2EE-RELAY.md)
 - [Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors](docs/architecture/SOURCE-CONTROL-AND-FULL-CONNECTORS.md)
 - [Thread/Sub-Thread Orchestrator Model & Full Tamma Configuration System](docs/architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md)
+- [Interactive Reading Room & Multi-User Isolated Decision Server (Lawh Integration)](docs/architecture/READING-ROOM-AND-DECISION-SERVER.md)
 
 ### UI/UX Design & Design Stories
 - [Desktop UI/UX Design Specification](docs/design/DESKTOP-UI-UX-DESIGN.md)
@@ -43,6 +44,7 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 - [Epic D7 — Mobile Remote Companion (iOS/Android) & Zero-Knowledge E2EE Relay](docs/stories/epic-D7/README.md)
 - [Epic D8 — Local Source Control, Forges & Full Issue Tracker Connectors (Linear, GitHub, Jira)](docs/stories/epic-D8/README.md)
 - [Epic D9 — Thread/Sub-Thread Orchestrator Tree & Full Local Tamma Config Studio](docs/stories/epic-D9/README.md)
+- [Epic D10 — Interactive Reading Room & Multi-User Isolated Decision Server (Lawh Integration)](docs/stories/epic-D10/README.md)
 
 ### Companion Repository
 - **Tamma SaaS Pure Extraction (`Tam-ma/tamma`)**: `docs/architecture/SAAS-PURE-EXTRACTION-DESIGN.md` & `docs/stories/epic-47/README.md`

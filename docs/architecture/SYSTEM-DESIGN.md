@@ -9,6 +9,7 @@
 - [Mobile Remote Companion & Zero-Knowledge E2EE Relay](./MOBILE-REMOTE-AND-E2EE-RELAY.md)
 - [Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors](./SOURCE-CONTROL-AND-FULL-CONNECTORS.md)
 - [Thread/Sub-Thread Orchestrator Model & Full Tamma Configuration System](./ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md)
+- [Interactive Reading Room & Multi-User Isolated Decision Server (Lawh Integration)](./READING-ROOM-AND-DECISION-SERVER.md)
 
 ---
 

@@ -19,6 +19,7 @@ documents:
     - docs/architecture/MOBILE-REMOTE-AND-E2EE-RELAY.md
     - docs/architecture/SOURCE-CONTROL-AND-FULL-CONNECTORS.md
     - docs/architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md
+    - docs/architecture/READING-ROOM-AND-DECISION-SERVER.md
   design:
     - docs/design/DESKTOP-UI-UX-DESIGN.md
     - docs/design/CLI-MODE-AND-HANDOFF-DESIGN.md
@@ -104,3 +105,12 @@ development_status:
   D9-2-orchestrator-multi-provider-delegation-and-panels: drafted      # orc capability/quota discovery across all accounts, role-chain delegation, multi-provider panels [P0]
   D9-3-layered-tamma-config-agents-templates-and-workflows: drafted    # 4-layer config (~/.tamma + .tamma), all Tamma agents, 17-doc/prompt templates, YAML workflows, skills, MCP [P0]
   D9-4-thread-tree-inspector-provider-matrix-and-config-studio: drafted # Desktop Thread Tree, Orc Provider Matrix, Config Studio (layer diff + schema validation) & CLI [P1]
+
+  # ── Epic D10: Interactive Reading Room & Multi-User Isolated Decision Server (Lawh Integration) ──
+  epic-D10: in-planning
+  D10-1-multi-tenant-reading-room-isolation-and-storage: drafted        # Tenant-partitioned DO/SQLite + per-tenant R2 blob prefixes, HKDF content/key isolation, zero cross-user leakage [P0]
+  D10-2-opaque-origin-sandbox-bridge-and-media-viewer: drafted          # Two-host/sandbox iframe CSP, tenant-scoped HMAC content tokens, dark/light/RTL bridge, full-size zoomable media viewer [P0]
+  D10-3-structured-decisions-agreement-and-anchored-comments: drafted   # Lawh decision state machine (open/answered/stale/withdrawn), multi-decider agreement, section-anchored comments, fromDecider trust [P0]
+  D10-4-local-tammad-reading-room-and-17-doc-html-publishers: drafted   # Embedded offline Reading Room in tammad + HTML publishers for Tamma's 17 Typed Work Documents & diffs/charts [P0]
+  D10-5-multi-user-agent-connect-live-events-and-tamma-bridge: drafted  # Tenant-scoped agent connect/keys, live WS ping DO per (tenant,project), wait/listen + Task View / Orchestrator sync [P1]
+  D10-6-cross-tenant-isolation-and-hostile-sandbox-security-suite: drafted # Automated cross-tenant isolation tests, hostile iframe suite (Chromium/WebKit/Firefox), upload secret scanner [P0]
