@@ -1,0 +1,106 @@
+# TammaDesktop — Sprint Status & Roadmap
+# Generated: 2026-11-26
+# Companion Repo: Tam-ma/tamma (Pure SaaS — see Epic 47 in Tam-ma/tamma/docs/sprint-status.yaml)
+#
+# Status values: drafted | ready-for-dev | in-progress | done | deferred
+# Priority tags: [P0] | [P1] | [P2]
+
+project: TammaDesktop
+version: "0.1.0-plan"
+updated: "2026-11-26"
+
+documents:
+  spec:
+    - docs/spec/PRODUCT-SPEC.md
+  architecture:
+    - docs/architecture/SYSTEM-DESIGN.md
+    - docs/architecture/EVENT-SOURCING-AND-WORKFLOWS.md
+    - docs/architecture/MULTI-ACCOUNT-PROVIDERS-AND-FAILOVER.md
+    - docs/architecture/MOBILE-REMOTE-AND-E2EE-RELAY.md
+    - docs/architecture/SOURCE-CONTROL-AND-FULL-CONNECTORS.md
+    - docs/architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md
+  design:
+    - docs/design/DESKTOP-UI-UX-DESIGN.md
+    - docs/design/CLI-MODE-AND-HANDOFF-DESIGN.md
+    - docs/design/MOBILE-COMPANION-UX-DESIGN.md
+    - docs/design/DESIGN-SYSTEM-AND-COMPONENTS.md
+    - docs/design/DESIGN-STORIES.md
+
+development_status:
+  # ── Epic D1: CLI Mode Parity, Local Migration & Seamless Daemon Handoff ──
+  epic-D1: in-planning
+  D1-1-cli-package-extraction-and-daemon-auto-bootstrap: drafted      # Extract @tamma/cli into apps/cli, IPC to tammad, auto-bootstrap [P0]
+  D1-2-interactive-tui-and-headless-service-parity: drafted           # Full Ink TUI & --mode service parity over daemon streams [P0]
+  D1-3-legacy-tamma-single-user-state-importer: drafted               # Idempotent import of tamma-local-export-v1.tar.gz from Tamma 47-2 [P0]
+  D1-4-cli-inbox-dial-accounts-cost-and-pair-commands: drafted        # CLI inbox, dial, accounts, cost, pair, replay subcommands [P1]
+  D1-5-bidirectional-cli-desktop-live-handoff: drafted                # /desktop TUI handoff, tamma desktop --attach, tamma:// deep links [P1]
+
+  # ── Epic D2: Local Daemon (tammad), SQLite DCB Event Sourcing & Execution Runtime ──
+  epic-D2: in-planning
+  D2-1-tammad-rust-daemon-and-local-ipc: drafted                      # Rust/Tokio headless daemon, Unix socket / Named Pipe, JSON-RPC/CBOR, seq cursors [P0]
+  D2-2-sqlite-wal-dcb-event-store-and-projections: drafted            # Single-writer SQLite WAL DCB store, transactional projections, capped blobs, replay [P0]
+  D2-3-git-worktree-registry-and-turn-checkpoints: drafted            # System Git worktree registry, base-ref honoring, turn checkpoints, fast diff engine [P0]
+  D2-4-pty-conpty-terminal-supervisor-and-scrollback: drafted         # Unix PTY / Windows ConPTY, 8MiB ring buffer, single-writer lease, detach survival [P0]
+  D2-5-supervised-ts-engine-bridge-and-hot-path-contracts: drafted    # Lazy Node bridge for legacy @tamma/* packages + versioned @tamma/contracts [P0]
+  D2-6-resource-telemetry-self-healing-and-perf-gates: drafted        # Process-tree RSS/CPU monitor, memory ceilings, <=40MiB daemon / <=50ms p95 CI gate [P1]
+
+  # ── Epic D3: Multi-Account Subscriptions, Provider Drivers, Quota Tracking & Auto-Failover ──
+  epic-D3: in-planning
+  D3-1-multi-account-provider-instance-registry-and-isolation: drafted # ProviderDriverKind/ProviderInstanceId, OS keychain, isolated profiles/envs, binary leases [P0]
+  D3-2-subscription-cli-and-acp-driver-adapters: drafted               # Claude, Codex, Antigravity, ACP (Kimi/GLM), OpenCode, Cursor, Pi, API/BYOK, Ollama [P0]
+  D3-3-live-quota-window-probing-and-reset-credits: drafted            # Session/weekly/monthly quota probers, resetsAt, resetCredits, cliproxy hub [P0]
+  D3-4-ordered-provider-chains-and-automatic-quota-failover: drafted   # Role/phase account chains, automatic failover on weekly/session limit, cooldowns [P0]
+  D3-5-mid-run-provider-switching-and-context-handoff: drafted         # ProviderThreadCoverage, ContextTransfer, delta/full ContextHandoff, rollback/fork [P0]
+  D3-6-local-cost-budget-monitor-and-spending-guards: drafted          # API/BYOK + subscription valuation, budget alerts, per-project/workflow reports [P1]
+
+  # ── Epic D4: Single-Machine Workflows, Typed Work Documents & Resident Orchestrator ──
+  epic-D4: in-planning
+  D4-1-local-typed-work-documents-registry-and-validators: drafted     # All 17 DocumentTypeKey schemas & deterministic Rust validators + lineage queries [P0]
+  D4-2-universal-document-lifecycle-engine-and-bookmarks: drafted      # Native DocumentLifecycle (produce/validate/repair/review/revise/accept) + re-entry [P0]
+  D4-3-local-adl-autonomous-workflow-catalog: drafted                  # Full local ADL pipeline (triage, research, decompose, design, plan, code, CI, PR, merge) [P0]
+  D4-4-resident-local-orchestrator-agent-and-toolset: drafted          # Local resident Orchestrator agent + tools over git/events/docs/workflows/quotas [P0]
+  D4-5-autonomy-dial-task-view-and-action-governance: drafted          # Autonomy Dial 70-100, always-escalate Action Catalog floor, Task View decision inbox [P0]
+  D4-6-scheduled-workflows-cron-and-local-triggers: drafted            # Local cron scheduler with at-most-once SQLite ledger, git hooks, webhook triggers [P1]
+
+  # ── Epic D5: Cross-Platform Desktop Shell (Tauri 2) & Core Workspace Surfaces ──
+  epic-D5: in-planning
+  D5-1-tauri-2-native-shell-tray-keychain-and-updater: drafted         # Tauri 2 macOS/Win/Linux shell, daemon supervisor, tray, notifications, signed auto-update [P0]
+  D5-2-multi-project-sidebar-scratch-and-workflow-inbox: drafted       # Multi-repo sidebar, scratch promotion, Workflow Inbox (pin/snooze/settle/archive) [P0]
+  D5-3-four-mode-central-canvas-chat-timeline-dag-docs: drafted        # Switchable Chat / Timeline+DCB Scrubber / DAG Board / Document Lineage + Composer [P0]
+  D5-4-turn-scoped-diff-viewer-and-pr-ci-inspector: drafted            # Web-worker turn/doc diff viewer, inline line comments, PR/CI/review-guides/merge gate [P0]
+  D5-5-integrated-pty-terminal-app-preview-and-device-pane: drafted    # Worktree PTY drawer, App Preview port discovery, Device Simulator panel [P1]
+  D5-6-command-palette-keybindings-themes-and-perf-gates: drafted      # Cmd+K palette, rebindable keys + F6 focus, dual/VS Code themes, 120Hz/60fps CI gate [P1]
+
+  # ── Epic D6: Design Stories & UX Polish ──
+  epic-D6: in-planning
+  D6-1-first-run-welcome-and-local-discovery-ux: drafted               # Auto-discover local repos & subscription CLIs, account health, dial defaults [P0]
+  D6-2-autonomy-dial-status-bar-and-mid-run-policy-ux: drafted         # Persistent status bar, 70-100 dial ticks, mid-run POLICY.CHANGED toast, escalation badge [P0]
+  D6-3-decision-cards-and-document-lineage-inspector-ux: drafted       # Task View decision cards, Document Lineage chain, lifecycle ring, revise-with-notes [P0]
+  D6-4-provider-account-switcher-and-quota-failover-ux: drafted        # Multi-account picker, live quota bars, chain builder, failover ContextHandoff banner [P0]
+  D6-5-empty-states-reversible-actions-and-focus-flows-ux: drafted     # Reversible action guarantees, empty states, F6 area focus, snap panel motion [P1]
+  D6-6-accessibility-screen-reader-announcements-and-i18n: drafted     # WCAG 2.1 AA, 3-level screen-reader engine announcements, reduced-motion, i18n [P1]
+
+  # ── Epic D7: Mobile Remote Companion (iOS/Android) & Zero-Knowledge E2EE Relay ──
+  epic-D7: in-planning
+  D7-1-qr-dpop-device-pairing-approval-and-revocation: drafted         # Single-use QR pairing, Ed25519/X25519 device keys, 4-char SAS, host approval, revocation [P0]
+  D7-2-direct-lan-tailscale-and-noise-e2ee-transport: drafted          # mDNS/LAN + Tailscale discovery, Noise IK + XChaCha20-Poly1305, seamless route switch [P0]
+  D7-3-cloudflare-workers-do-e2ee-relay-and-offline-holding: drafted   # CF Workers + per-host DO SQLite + WS Hibernation opaque E2EE relay + 24h offline hold [P0]
+  D7-4-expo-mobile-companion-inbox-workflows-diffs-and-cost: drafted   # Expo iOS/Android 5-tab companion: Inbox, Workflows/Diff, Issues, Cost/Quotas, Settings [P0]
+  D7-5-push-live-activities-voice-and-offline-prompt-queue: drafted    # Generic push, iOS Live Activities, Android Live Updates, on-device voice, offline queue [P1]
+  D7-6-remote-pty-writer-lease-and-optional-e2ee-backup: drafted       # Single-writer remote PTY attach/takeover + optional Argon2id E2EE history backup [P2]
+
+  # ── Epic D8: Local Source Control, Forges & Full Issue Tracker Connectors ──
+  epic-D8: in-planning
+  D8-1-connector-sdk-oauth-keychain-vault-and-sync-cache: drafted      # Capability-negotiated connector SDK, multi-account OAuth/keychain, local SQLite cache [P0]
+  D8-2-local-source-control-worktrees-and-branch-stacks: drafted       # T3-grade local Git/worktree handoff, startFromOrigin, stack graph, turn checkpoints [P0]
+  D8-3-multi-forge-pr-review-ci-and-merge-connector: drafted           # GitHub/GitLab/Gitea PRs, stacked merge, watch, CI logs/reruns, inline reviews, guides [P0]
+  D8-4-full-linear-connector-projects-milestones-epics-and-docs: drafted # Full Linear GraphQL/OAuth: Teams, Initiatives, Projects, Milestones, Parent/Sub-issues, Cycles, Priorities, Relations, Labels, Project Docs, Webhooks [P0]
+  D8-5-full-github-projects-v2-and-jira-connectors: drafted            # Full GitHub Issues/Sub-issues/Projects v2 & Jira Epics/Sprints/Transitions connectors [P1]
+  D8-6-source-control-and-tracker-sync-ui-and-doc-publishing: drafted  # Desktop/Mobile Source Control & Tracker UI, bidirectional Tamma doc->Linear Doc sync [P1]
+
+  # ── Epic D9: Thread/Sub-Thread Orchestrator Tree & Full Local Tamma Config Studio ──
+  epic-D9: in-planning
+  D9-1-thread-subthread-tree-runtime-and-context-transfer: drafted     # T3-style thread/sub-thread tree, reactive wakeups, steer/queue/restart, fork/merge_back [P0]
+  D9-2-orchestrator-multi-provider-delegation-and-panels: drafted      # orc capability/quota discovery across all accounts, role-chain delegation, multi-provider panels [P0]
+  D9-3-layered-tamma-config-agents-templates-and-workflows: drafted    # 4-layer config (~/.tamma + .tamma), all Tamma agents, 17-doc/prompt templates, YAML workflows, skills, MCP [P0]
+  D9-4-thread-tree-inspector-provider-matrix-and-config-studio: drafted # Desktop Thread Tree, Orc Provider Matrix, Config Studio (layer diff + schema validation) & CLI [P1]

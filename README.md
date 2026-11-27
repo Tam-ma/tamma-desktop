@@ -1,0 +1,48 @@
+# TammaDesktop
+
+> **Single-machine autonomous development workstation — CLI Mode, Native Desktop Mode, and Mobile Remote Companion.**
+
+TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-ma/tamma`)](https://github.com/Tam-ma/tamma) so that **Tamma** operates as a pure multi-tenant SaaS platform while **TammaDesktop** delivers Tamma's complete autonomous engineering engine locally on a single machine — unlocking **personal AI subscriptions & multi-account provider rotation** (Claude Max/Pro, ChatGPT Plus/Pro Codex, Antigravity, Kimi Code, GLM Agent, Cursor CLI, OpenCode, Gemini CLI, Pi, plus BYOK API keys) that cannot run in a multi-tenant cloud SaaS.
+
+## Core Pillars
+
+1. **Full Tamma Engine on One Machine** — Embedded SQLite WAL DCB Event Sourcing + projections + time-travel replay, all 17 Typed Work Documents, Universal `DocumentLifecycle` (`produce → validate → review → revise → accept`), ADL autonomous workflows, Resident Orchestrator Agent, Autonomy Dial (`70–100`), Task View inbox, and Action Catalog Governance — zero Docker, zero Postgres required.
+2. **Multi-Account Subscriptions & Quota Auto-Failover** — T3 Code-inspired `ProviderDriverKind` / `ProviderInstanceId` multi-account isolation (multiple accounts per provider with isolated profiles & OS keychain credentials), live session/weekly/monthly quota window tracking, automatic failover across accounts/providers when weekly limits are reached, and portable `ContextHandoff` with native continuity.
+3. **Two Local Modes Sharing One Native Daemon (`tammad`)**:
+   - **CLI Mode** — Preserves and extends the existing `tamma` CLI (`init`, `start`, `status`, `inbox`, `dial`, `cost`, `pair`, `accounts`, `desktop`, Ink TUI & headless service mode).
+   - **Desktop Mode** — Low-latency, low-memory, cross-platform **Tauri 2** native desktop app (macOS, Windows, Linux; target ≤40 MiB daemon idle, ≤180 MiB total desktop tree idle, ≤1s cold open, 120Hz/60fps UI) combining T3 Code/Claude Code/Codex control-plane UX (worktrees, turn-scoped diffs, PTY terminal, live app preview, PR/CI panel, command palette) with Tamma's autonomy drivetrain (Autonomy Dial, Task View, DAG board, Document Lineage, DCB Timeline Scrubber).
+4. **Mobile Remote Companion (iOS & Android)** — React Native / Expo companion app paired via short-lived QR + DPoP host-approved device keys, connecting directly over LAN/mDNS or Tailscale with automatic fallback to a zero-knowledge **E2EE Cloudflare Workers + Durable Objects relay** (inspired by `Hamza-Labs-Core/saqr` and `T3 Connect` — Noise / XChaCha20-Poly1305, Argon2id key recovery, iOS Live Activities, Android Live Updates, push notifications, voice quick-prompt, offline prompt queue).
+5. **Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors** — T3 Code-grade local source control (stacked PRs, PR watch, CI log tailing & reruns, inline review threads, AI review guides, merge readiness, branch/worktree stacks, multi-account Git/Forge identity) rebuilt natively on `tammad` + **full-fidelity issue tracker connectors** (not a limited flat bridge): full **Linear** connector (Teams, Initiatives, Projects, Milestones, Cycles, Parent/Sub-issue Epics, Priorities, Relations, Team Labels, Project Documents, Attachments, Webhooks), full **GitHub Issues & Projects v2**, and **Jira**, backed by OS keychain OAuth and an offline-capable local SQLite sync cache.
+
+## Documentation Index
+
+### Product & System Specifications
+- [Product Specification](docs/spec/PRODUCT-SPEC.md)
+- [Master System Design](docs/architecture/SYSTEM-DESIGN.md)
+- [Local Event Sourcing, Typed Documents & Workflow Engine](docs/architecture/EVENT-SOURCING-AND-WORKFLOWS.md)
+- [Multi-Account Subscription Providers & Quota Auto-Failover](docs/architecture/MULTI-ACCOUNT-PROVIDERS-AND-FAILOVER.md)
+- [Mobile Remote Companion & Zero-Knowledge E2EE Relay](docs/architecture/MOBILE-REMOTE-AND-E2EE-RELAY.md)
+- [Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors](docs/architecture/SOURCE-CONTROL-AND-FULL-CONNECTORS.md)
+- [Thread/Sub-Thread Orchestrator Model & Full Tamma Configuration System](docs/architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md)
+
+### UI/UX Design & Design Stories
+- [Desktop UI/UX Design Specification](docs/design/DESKTOP-UI-UX-DESIGN.md)
+- [CLI Mode & CLI↔Desktop Handoff Design](docs/design/CLI-MODE-AND-HANDOFF-DESIGN.md)
+- [Mobile Companion App UX Design](docs/design/MOBILE-COMPANION-UX-DESIGN.md)
+- [Design System & Component Primitives](docs/design/DESIGN-SYSTEM-AND-COMPONENTS.md)
+- [Design Stories Index](docs/design/DESIGN-STORIES.md)
+
+### Epics, Stories & Implementation Plans
+- [Sprint Status & Roadmap](docs/sprint-status.yaml)
+- [Epic D1 — CLI Mode Parity, Local Migration & Seamless Daemon Handoff](docs/stories/epic-D1/README.md)
+- [Epic D2 — Local Daemon (`tammad`), SQLite DCB Event Sourcing & Execution Runtime](docs/stories/epic-D2/README.md)
+- [Epic D3 — Multi-Account Subscriptions, Provider Drivers, Quota Tracking & Auto-Failover](docs/stories/epic-D3/README.md)
+- [Epic D4 — Single-Machine Workflows, Typed Work Documents & Resident Orchestrator](docs/stories/epic-D4/README.md)
+- [Epic D5 — Cross-Platform Desktop Shell (Tauri 2) & Core Workspace Surfaces](docs/stories/epic-D5/README.md)
+- [Epic D6 — Design Stories & UX Polish](docs/stories/epic-D6/README.md)
+- [Epic D7 — Mobile Remote Companion (iOS/Android) & Zero-Knowledge E2EE Relay](docs/stories/epic-D7/README.md)
+- [Epic D8 — Local Source Control, Forges & Full Issue Tracker Connectors (Linear, GitHub, Jira)](docs/stories/epic-D8/README.md)
+- [Epic D9 — Thread/Sub-Thread Orchestrator Tree & Full Local Tamma Config Studio](docs/stories/epic-D9/README.md)
+
+### Companion Repository
+- **Tamma SaaS Pure Extraction (`Tam-ma/tamma`)**: `docs/architecture/SAAS-PURE-EXTRACTION-DESIGN.md` & `docs/stories/epic-47/README.md`
