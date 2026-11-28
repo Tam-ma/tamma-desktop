@@ -9,6 +9,7 @@
  */
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
+import type { StudioConfig } from "../config/studio";
 import type { CommandArgs, CommandName, CommandResult, DaemonEvent, Receipt, SubThread } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
 import { applyBatch, initialDaemonState, type DaemonState, type Effect } from "./reducer";
@@ -48,6 +49,14 @@ export class DaemonStore {
   completedProjects = $derived(this.state.projects.filter((p) => !p.scratch && p.completed));
   scratch = $derived(this.state.projects.find((p) => p.scratch) ?? null);
   pendingDecisions = $derived(this.state.decisions.filter((d) => d.status === "pending"));
+  activeAccount = $derived(this.state.accounts.find((a) => a.status === "active") ?? null);
+  pendingProposals = $derived(this.state.proposals.filter((p) => p.status === "pending"));
+  /** Latest turn-scoped diff for the active project. */
+  activeDiff = $derived(
+    this.state.diffs.filter((d) => d.projectId === this.state.activeProjectId).reduce<(typeof this.state.diffs)[number] | null>((a, d) => (!a || d.at > a.at ? d : a), null),
+  );
+  /** True when attached to a real tammad (never for demo data). */
+  isLive = $derived(this.connection.source === "tammad");
 
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;
@@ -78,6 +87,8 @@ export class DaemonStore {
         this.connection.note = info.note;
         // Lifecycle events emitted during connect precede our subscription.
         if (info.daemonStatus) this.state.lifecycle = info.daemonStatus.lifecycle;
+        this.state.live =
+          info.source === "tammad" ? { state: "connected", daemon: info.daemonStatus?.daemon ?? null, reason: null } : null;
         if (info.handshake.outcome === "accepted") {
           this.connection.daemonVersion = info.handshake.daemon.version;
           this.connection.capabilities = info.handshake.capabilities;
@@ -91,6 +102,13 @@ export class DaemonStore {
       }
     })();
     return this.starting;
+  }
+
+  /** Re-run discovery (e.g. tammad was started after the UI). Keeps one subscription. */
+  async reconnect(transport: Transport): Promise<void> {
+    this.stop();
+    this.connection.error = null;
+    await this.start(transport);
   }
 
   stop(): void {
@@ -149,6 +167,26 @@ export class DaemonStore {
 
   setProjectCompleted(projectId: string, completed: boolean): Promise<Receipt> {
     return this.request("set_project_completed", { projectId, completed });
+  }
+
+  voteDecision(decisionId: string, optionId: string): Promise<Receipt> {
+    return this.request("lawh_vote", { decisionId, optionId });
+  }
+
+  lockDecision(decisionId: string, optionId: string): Promise<Receipt> {
+    return this.request("lawh_lock", { decisionId, optionId });
+  }
+
+  applyConfig(config: StudioConfig, summary: string): Promise<Receipt> {
+    return this.request("config_apply", { config, summary });
+  }
+
+  askOrcToConfigure(prompt: string): Promise<Receipt> {
+    return this.request("config_ask_orc", { prompt });
+  }
+
+  focusTask(taskId: string, projectId: string): Promise<Receipt> {
+    return this.request("task_focus", { taskId, projectId });
   }
 
   subThread(id: string | null): SubThread | null {

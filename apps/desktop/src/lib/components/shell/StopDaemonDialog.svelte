@@ -3,6 +3,7 @@
   reports busy work honestly, and surfaces the host's real outcome.
 -->
 <script lang="ts">
+  import Icon from "../primitives/Icon.svelte";
   import { AlertDialog } from "bits-ui";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -29,8 +30,8 @@
 <AlertDialog.Root bind:open={ui.stopDaemonOpen} onOpenChange={() => (result = null)}>
   <AlertDialog.Portal>
     <AlertDialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
-    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[440px] max-w-[90vw] -translate-x-1/2 rounded-lg border border-border bg-surface p-5 shadow-2xl">
-      <AlertDialog.Title class="text-base font-semibold">Stop the Tamma daemon?</AlertDialog.Title>
+    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[440px] max-w-[90vw] -translate-x-1/2 rounded-xl border border-border bg-surface p-5 shadow-2xl">
+      <AlertDialog.Title class="flex items-center gap-2 text-base font-semibold"><span class="flex size-8 items-center justify-center rounded-lg bg-danger/12 text-danger"><Icon name="power" size={17} /></span>Stop the Tamma daemon?</AlertDialog.Title>
       <AlertDialog.Description class="mt-2 space-y-2 text-sm text-muted">
         <span class="block">This pauses <strong class="text-fg">all autonomous work</strong>, including work started from the CLI or mobile.</span>
         <span class="block">{busyProjects} project(s) active · {running} sub-thread(s) running or waiting. tammad drains (checkpoints) them before stopping.</span>
@@ -38,9 +39,9 @@
       </AlertDialog.Description>
       {#if result}<p class="mt-3 rounded bg-danger/10 p-2 text-xs text-danger" role="alert">{result}</p>{/if}
       <div class="mt-5 flex justify-end gap-2">
-        <AlertDialog.Cancel class="rounded-md border border-border px-3 py-1.5 text-sm">Keep running</AlertDialog.Cancel>
-        <AlertDialog.Action class="rounded-md bg-danger px-3 py-1.5 text-sm font-semibold text-bg disabled:opacity-50" disabled={busy} onclick={() => void confirmStop()}>
-          Drain &amp; stop daemon
+        <AlertDialog.Cancel class="btn">Keep running</AlertDialog.Cancel>
+        <AlertDialog.Action class="btn btn-danger" disabled={busy} onclick={() => void confirmStop()}>
+          {busy ? "Draining…" : "Drain & stop daemon"}
         </AlertDialog.Action>
       </div>
     </AlertDialog.Content>

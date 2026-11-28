@@ -36,7 +36,7 @@ describe("Locked 4-zone shell", () => {
     }
     expect(screen.getByTestId("subthread-dock")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /@astra/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Done \(2\)/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Done sub-threads \(2\)/ })).toBeInTheDocument();
     expect(screen.queryByTestId("right-pane")).toBeNull();
     expect(screen.getByTestId("branch-pill")).toHaveTextContent("PR #2");
     expect(screen.getByRole("button", { name: /Autonomy dial 75/ })).toBeInTheDocument();
@@ -55,7 +55,7 @@ describe("Locked 4-zone shell", () => {
   it("⌘J collapses the dock to a 1-line live strip; ⌘⇧B opens the right pane", async () => {
     await renderShell();
     press("j");
-    await waitFor(() => expect(screen.getByTestId("dock-strip")).toHaveTextContent(/Sub-threads · 2 running · 1 waiting/));
+    await waitFor(() => expect(screen.getByTestId("dock-strip")).toHaveTextContent(/Sub-threads\s*2 running\s*1 waiting/));
     expect(screen.queryByTestId("subthread-dock")).toBeNull();
 
     press("B", { shift: true });

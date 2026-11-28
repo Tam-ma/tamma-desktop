@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "../primitives/Icon.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { ui } from "../../stores/ui.svelte";
   import InterventionCard from "./InterventionCard.svelte";
@@ -26,8 +27,8 @@
   <InterventionCard card={item} />
 {:else if item.kind === "decision"}
   <div class="mx-4 my-1.5 ml-14 flex items-center gap-3 rounded-md border px-3 py-2 text-xs {item.severity === 'always_escalate' ? 'border-danger/60 bg-danger/5' : 'border-warn/50 bg-warn/5'}">
-    <span aria-hidden="true">⚑</span>
-    <span class="flex-1">{item.title}</span>
-    <button type="button" class="rounded bg-raised px-2 py-0.5 hover:bg-border" onclick={() => ui.openRight("lawh")}>Decide in Lawh</button>
+    <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={14} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
+    <span class="min-w-0 flex-1">{item.title}</span>
+    <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }}><Icon name="vote" size={13} />Decide in Lawh</button>
   </div>
 {/if}

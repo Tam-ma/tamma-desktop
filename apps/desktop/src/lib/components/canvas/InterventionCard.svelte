@@ -4,6 +4,7 @@
   shown collapsed to one line by default.
 -->
 <script lang="ts">
+  import Icon from "../primitives/Icon.svelte";
   import type { InterventionItem } from "../../ipc/types";
 
   let { card }: { card: InterventionItem } = $props();
@@ -18,9 +19,10 @@
     aria-expanded={expanded}
     onclick={() => (expanded = !expanded)}
   >
-    <span class="font-medium text-steer">↳ Direct → @{card.agent} · {meta}</span>
-    {#if !expanded}<span class="truncate text-muted">“{card.userText}”</span>{/if}
-    <span class="ml-auto text-muted" aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+    <Icon name="message" size={13} class="shrink-0 text-steer" />
+    <span class="shrink-0 font-medium text-steer">Direct → @{card.agent} · {meta}</span>
+    {#if !expanded}<span class="min-w-0 truncate text-muted">“{card.userText}”</span>{/if}
+    <Icon name={expanded ? "chevronDown" : "chevronRight"} size={13} class="ml-auto shrink-0 text-muted" />
   </button>
   {#if expanded}
     <div class="space-y-1 px-3 pb-2">

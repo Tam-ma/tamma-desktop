@@ -3,19 +3,31 @@
  * state in place (works on plain objects in tests and on `$state` proxies in
  * the store) and returns UI effects (auto-open, menu, routes) for the shell.
  */
+import { DEFAULT_CONFIG, type StudioConfig } from "../config/studio";
 import type {
+  ConfigProposal,
   DaemonEvent,
+  DaemonInfo,
   DeepLinkRoute,
+  FailoverEntry,
   LawhDecision,
   LifecycleState,
+  LiveConnectionState,
   MenuAction,
+  Milestone,
+  ModelTier,
   OrcItem,
   PreviewState,
   Project,
+  ProviderAccount,
   QuotaState,
   SimulatorState,
+  StoredEvent,
   SubThread,
+  TaskItem,
+  TurnDiff,
 } from "../ipc/types";
+import { applyStoredEvents, syncQuotaPill } from "./projection";
 
 /** Renderer-side caps; older history pages in from the daemon on demand. */
 export const MAX_THREAD_ITEMS = 10_000;
@@ -40,6 +52,20 @@ export interface DaemonState {
   decisions: LawhDecision[];
   preview: PreviewState | null;
   simulator: SimulatorState | null;
+  accounts: ProviderAccount[];
+  tiers: ModelTier[];
+  failover: FailoverEntry[];
+  /** The committed (daemon) Config Studio config. */
+  config: StudioConfig;
+  proposals: ConfigProposal[];
+  tasks: TaskItem[];
+  milestones: Milestone[];
+  diffs: TurnDiff[];
+  /** Live tammad link (null in demo sessions). */
+  live: { state: LiveConnectionState; daemon: DaemonInfo | null; reason: string | null } | null;
+  /** Bounded raw DCB log + cursor (live sessions). */
+  dcb: StoredEvent[];
+  lastSeq: string;
   /** Monotonic count of applied events, for diagnostics/tests. */
   applied: number;
 }
@@ -56,6 +82,17 @@ export function initialDaemonState(): DaemonState {
     decisions: [],
     preview: null,
     simulator: null,
+    accounts: [],
+    tiers: [],
+    failover: [],
+    config: structuredClone(DEFAULT_CONFIG),
+    proposals: [],
+    tasks: [],
+    milestones: [],
+    diffs: [],
+    live: null,
+    dcb: [],
+    lastSeq: "0",
     applied: 0,
   };
 }
@@ -97,6 +134,14 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       state.decisions = s.decisions;
       state.preview = s.preview;
       state.simulator = s.simulator;
+      state.accounts = s.accounts;
+      state.tiers = s.tiers;
+      state.failover = s.failover;
+      state.config = s.config;
+      state.proposals = s.proposals;
+      state.tasks = s.tasks;
+      state.milestones = s.milestones;
+      state.diffs = s.diffs;
       // Keep the user's current selection if it still exists.
       const keep = state.activeProjectId !== null && s.projects.some((p) => p.id === state.activeProjectId);
       if (!keep) state.activeProjectId = s.activeProjectId;
@@ -160,6 +205,38 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     case "simulator.booted":
       state.simulator = event.simulator;
       effects.push({ type: "attention", tab: "simulator" });
+      return;
+    case "account.upsert":
+      upsertById(state.accounts, event.account);
+      syncQuotaPill(state);
+      return;
+    case "failover":
+      upsertById(state.failover, event.entry);
+      if (event.entry.reason === "recovered") {
+        effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${event.entry.to}` });
+      }
+      return;
+    case "config":
+      state.config = event.config;
+      return;
+    case "config.proposal":
+      upsertById(state.proposals, event.proposal);
+      return;
+    case "task.upsert":
+      upsertById(state.tasks, event.task);
+      return;
+    case "diff":
+      upsertById(state.diffs, event.diff);
+      effects.push({ type: "attention", tab: "diff" });
+      return;
+    case "tammad.connection":
+      state.live = { state: event.state, daemon: event.daemon ?? state.live?.daemon ?? null, reason: event.reason ?? null };
+      if (event.state === "disconnected") {
+        effects.push({ type: "notice", level: "error", message: `tammad disconnected${event.reason ? ` — ${event.reason}` : ""}` });
+      }
+      return;
+    case "tammad.events":
+      applyStoredEvents(state, event.events, event.reset, effects);
       return;
     case "shell.lifecycle":
       state.lifecycle = event.state;

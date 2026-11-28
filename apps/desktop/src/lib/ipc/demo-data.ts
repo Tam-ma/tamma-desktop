@@ -1,4 +1,32 @@
-import type { DaemonSnapshot, OrcItem, Project, SubThread } from "./types";
+import { DEFAULT_CONFIG } from "../config/studio";
+import type { DaemonSnapshot, DiffFile, DiffLine, Milestone, ModelTier, OrcItem, Project, ProviderAccount, SubThread, TaskItem } from "./types";
+
+/** Build diff rows from a compact unified-diff body (stable ids for keyed rows). */
+function diffFile(path: string, status: DiffFile["status"], body: string): DiffFile {
+  const lines: DiffLine[] = [];
+  let oldNo = 0;
+  let newNo = 0;
+  let additions = 0;
+  let deletions = 0;
+  body.split("\n").forEach((raw, i) => {
+    const id = `${path}:${i}`;
+    if (raw.startsWith("@@")) {
+      const m = /-(\d+)(?:,\d+)? \+(\d+)/.exec(raw);
+      oldNo = Number(m?.[1] ?? 1);
+      newNo = Number(m?.[2] ?? 1);
+      lines.push({ id, kind: "hunk", oldNo: null, newNo: null, text: raw });
+    } else if (raw.startsWith("+")) {
+      additions += 1;
+      lines.push({ id, kind: "add", oldNo: null, newNo: newNo++, text: raw.slice(1) });
+    } else if (raw.startsWith("-")) {
+      deletions += 1;
+      lines.push({ id, kind: "del", oldNo: oldNo++, newNo: null, text: raw.slice(1) });
+    } else {
+      lines.push({ id, kind: "ctx", oldNo: oldNo++, newNo: newNo++, text: raw.slice(1) });
+    }
+  });
+  return { path, status, additions, deletions, lines };
+}
 
 /** Deterministic demo projection so `pnpm dev` and tests look like real work. */
 export function demoSnapshot(now = Date.now()): DaemonSnapshot {
@@ -149,6 +177,90 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
     },
   ];
 
+  const hour = 3_600_000;
+  const accounts: ProviderAccount[] = [
+    {
+      id: "claude-max",
+      provider: "Claude",
+      account: "Max",
+      plan: "Max 20×",
+      status: "active",
+      live: { pct: 62, resetsAt: now + 2.4 * hour, observedAt: now - 60_000 },
+      passive: { pct: 41, resetsAt: now + 4 * 24 * hour, observedAt: now - 5 * 60_000 },
+      planCap: { used: 1_230, cap: 2_000, unit: "messages / 5h" },
+      models: ["anthropic/claude-opus", "anthropic/claude-sonnet"],
+    },
+    {
+      id: "codex-pro",
+      provider: "ChatGPT",
+      account: "Pro",
+      plan: "Pro",
+      status: "standby",
+      live: { pct: 28, resetsAt: now + 1.1 * hour, observedAt: now - 2 * 60_000 },
+      passive: { pct: 33, resetsAt: now + 6 * 24 * hour, observedAt: now - 9 * 60_000 },
+      planCap: { used: 310, cap: 1_500, unit: "tasks / 5h" },
+      models: ["openai/gpt-5-codex"],
+    },
+    {
+      id: "gemini-ultra",
+      provider: "Gemini",
+      account: "Ultra",
+      plan: "AI Ultra",
+      status: "cooldown",
+      live: { pct: null, resetsAt: null, observedAt: null },
+      passive: { pct: 71, resetsAt: now + 9 * hour, observedAt: now - 30 * 60_000 },
+      planCap: null,
+      models: ["google/gemini-pro"],
+    },
+    {
+      id: "kimi-team",
+      provider: "Kimi",
+      account: "Team",
+      plan: "Team",
+      status: "standby",
+      live: { pct: 12, resetsAt: now + 3 * hour, observedAt: now - 60_000 },
+      passive: { pct: 18, resetsAt: null, observedAt: now - 15 * 60_000 },
+      planCap: { used: 120, cap: 1_000, unit: "requests / day" },
+      models: ["moonshot/kimi-k2", "zhipu/glm-4.6"],
+    },
+  ];
+
+  const tiers: ModelTier[] = [
+    { id: "frontier", label: "Frontier reasoning", models: ["anthropic/claude-opus", "openai/gpt-5-codex", "google/gemini-pro"] },
+    { id: "workhorse", label: "Fast workhorse", models: ["anthropic/claude-sonnet", "moonshot/kimi-k2", "zhipu/glm-4.6"] },
+  ];
+
+  const milestones: Milestone[] = [
+    { id: "ms-d5", name: "D5 · Desktop control plane", projectId: "tamma-desktop", targetDate: "2026-12-12", progress: 0.42 },
+    { id: "ms-d9", name: "D9 · Threads & Config Studio", projectId: "tamma-desktop", targetDate: "2027-01-09", progress: 0.15 },
+    { id: "ms-saas", name: "SaaS reliability", projectId: "tamma-saas", targetDate: null, progress: 0.6 },
+  ];
+
+  const task = (id: string, title: string, status: TaskItem["status"], priority: TaskItem["priority"], milestoneId: string | null, projectId: string | null, labels: string[] = []): TaskItem => ({
+    id,
+    title,
+    status,
+    priority,
+    milestoneId,
+    projectId,
+    source: "linear",
+    url: `https://linear.app/tamma/issue/${id}`,
+    assignee: status === "backlog" ? null : "orc",
+    labels,
+  });
+  const tasks: TaskItem[] = [
+    task("TAM-66", "D5-1 native shell & 4-zone layout", "in_review", "high", "ms-d5", "tamma-desktop", ["desktop"]),
+    task("TAM-67", "D5-2 live tammad bridge & multi-project switcher", "in_progress", "urgent", "ms-d5", "tamma-desktop", ["desktop", "ipc"]),
+    task("TAM-68", "D5-3 Reading Room inbox & Lawh voting", "in_progress", "high", "ms-d5", "tamma-desktop", ["desktop"]),
+    task("TAM-69", "D5-4 turn-scoped diff & PR inspector", "todo", "medium", "ms-d5", "tamma-desktop", ["desktop"]),
+    task("TAM-70", "D5-5 persistent browser & simulator panes", "todo", "medium", "ms-d5", "tamma-desktop", ["desktop"]),
+    task("TAM-94", "D9-4 Config Studio & routing simulator", "in_progress", "high", "ms-d9", "tamma-desktop", ["config"]),
+    task("TAM-95", "D9-4 provider matrix & failover trail", "backlog", "medium", "ms-d9", "tamma-desktop", ["quota"]),
+    task("TAM-57", "Fix flaky retry in CI", "in_progress", "urgent", "ms-saas", "tamma-saas", ["bug"]),
+    task("TAM-58", "Retry budget telemetry", "backlog", "low", "ms-saas", "tamma-saas"),
+    task("TAM-41", "Ship Tamma CLI v1", "done", "high", null, "tamma-cli-v1"),
+  ];
+
   return {
     projects,
     activeProjectId: "tamma-desktop",
@@ -165,6 +277,14 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
         url: "https://lawh.example.invalid/d/lawh-14",
         status: "pending",
         at: t(12),
+        severity: "normal",
+        options: [
+          { id: "allow-style", label: "Allow for style-src only", detail: "Scripts stay 'self'; no eval.", votes: 2, recommended: true },
+          { id: "nonce", label: "Nonce every inline style", detail: "Stricter, needs a build-time hook.", votes: 1 },
+          { id: "reject", label: "Reject — keep CSP as is", votes: 0 },
+        ],
+        myVote: null,
+        lockedOption: null,
       },
       {
         id: "lawh-15",
@@ -174,9 +294,93 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
         url: "https://lawh.example.invalid/d/lawh-15",
         status: "pending",
         at: t(19),
+        severity: "always_escalate",
+        options: [
+          { id: "rewrite", label: "A · Rewrite the retry loop", detail: "Force-push to the PR branch.", votes: 1 },
+          { id: "jitter", label: "B · Add jitter + cap", detail: "Additive commit, no force-push.", votes: 2, recommended: true },
+        ],
+        myVote: null,
+        lockedOption: null,
+      },
+      {
+        id: "lawh-12",
+        projectId: "tamma-desktop",
+        title: "Adopt bits-ui + paneforge for the shell",
+        summary: "Headless, accessible primitives; Tailwind v4 tokens.",
+        url: "https://lawh.example.invalid/d/lawh-12",
+        status: "decided",
+        at: t(300),
+        severity: "normal",
+        options: [
+          { id: "bits", label: "bits-ui + paneforge", votes: 3, recommended: true },
+          { id: "custom", label: "Hand-rolled primitives", votes: 0 },
+        ],
+        myVote: "bits",
+        lockedOption: "bits",
       },
     ],
     preview: null,
     simulator: null,
+    accounts,
+    tiers,
+    failover: [
+      { id: "fo-1", at: t(180), from: "claude-max", to: "codex-pro", reason: "exhausted", task: "D2-5 fixtures" },
+      { id: "fo-2", at: t(95), from: "codex-pro", to: "claude-max", reason: "recovered", task: "D2-5 fixtures" },
+      { id: "fo-3", at: t(35), from: "gemini-ultra", to: "kimi-team", reason: "error", task: "Icon set" },
+    ],
+    config: structuredClone(DEFAULT_CONFIG),
+    proposals: [],
+    tasks,
+    milestones,
+    diffs: [
+      {
+        id: "diff-d5-1-turn-7",
+        projectId: "tamma-desktop",
+        scope: "turn",
+        label: "Turn 7 · @astra · navigation guard",
+        at: t(6),
+        files: [
+          diffFile(
+            "apps/desktop/src-tauri/src/shell.rs",
+            "modified",
+            [
+              "@@ -12,8 +12,10 @@ pub fn is_allowed_navigation(url: &Url, dev: bool) -> bool {",
+              "     match (url.scheme(), url.host_str()) {",
+              "         (\"tauri\", Some(\"localhost\")) => true,",
+              "-        (\"http\" | \"https\", _) => true,",
+              "+        (\"http\" | \"https\", Some(\"tauri.localhost\")) => true,",
+              "+        (\"http\", Some(\"localhost\")) if dev => url.port() == Some(1420),",
+              "         _ => false,",
+              "     }",
+              " }",
+            ].join("\n"),
+          ),
+          diffFile(
+            "apps/desktop/src-tauri/tauri.conf.json",
+            "modified",
+            [
+              "@@ -27,3 +27,3 @@",
+              "     \"security\": {",
+              "-      \"csp\": null,",
+              "+      \"csp\": \"default-src 'self'; script-src 'self'; object-src 'none'; frame-src 'none'\",",
+              "       \"freezePrototype\": true,",
+            ].join("\n"),
+          ),
+          diffFile(
+            "apps/desktop/src/lib/stores/batcher.ts",
+            "added",
+            [
+              "@@ -0,0 +1,6 @@",
+              "+/** Coalesce IPC events into one reactive update per frame. */",
+              "+export const FRAME_MS = 16;",
+              "+export const BURST_FRAME_MS = 33;",
+              "+export function nextWindow(burst: boolean): number {",
+              "+  return burst ? BURST_FRAME_MS : FRAME_MS;",
+              "+}",
+            ].join("\n"),
+          ),
+        ],
+      },
+    ],
   };
 }

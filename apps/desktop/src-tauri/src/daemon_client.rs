@@ -215,6 +215,26 @@ fn eof_is_closed(e: std::io::Error) -> ClientError {
 // Protocol types (wire shapes of tamma-core, re-declared)
 // ---------------------------------------------------------------------------
 
+/// A `tamma_core::Seq` value. On the wire a seq is a *decimal string* (so JS
+/// never loses precision above 2^53); bare integers are accepted too.
+pub fn seq_of(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+}
+
+fn de_seq<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = Value::deserialize(d)?;
+    seq_of(Some(&v)).ok_or_else(|| serde::de::Error::custom("expected a decimal seq"))
+}
+
+/// Serialize a seq the way the daemon does: as a decimal string.
+pub fn ser_seq<S: serde::Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(v)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolVersion {
     pub major: u16,
@@ -248,6 +268,7 @@ pub struct HelloAck {
     #[serde(default)]
     pub capabilities: Capabilities,
     pub store_id: String,
+    #[serde(deserialize_with = "de_seq", serialize_with = "ser_seq")]
     pub head: u64,
 }
 
@@ -263,8 +284,10 @@ pub struct Notification {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct EventPage {
     pub events: Vec<Value>,
+    #[serde(deserialize_with = "de_seq")]
     pub next_after_seq: u64,
     pub has_more: bool,
+    #[serde(deserialize_with = "de_seq")]
     pub head: u64,
 }
 
@@ -405,19 +428,55 @@ pub fn discover_endpoint(root: &Path) -> Result<Endpoint, ClientError> {
 pub trait IpcStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> IpcStream for T {}
 
+/// Dial the endpoint and verify the *server's* identity before a byte is
+/// written, so a squatted socket/pipe can never receive our requests:
+///
+/// - Unix: the peer's UID (via `SO_PEERCRED` / `getpeereid`) must equal ours.
+/// - Windows: the pipe server's process id must equal the pid the daemon
+///   published in `daemon.pid` (tokio's client defaults to
+///   `SECURITY_IDENTIFICATION`, so the server cannot impersonate us either).
 #[cfg(unix)]
-pub async fn dial(endpoint: &Path) -> Result<Box<dyn IpcStream>, ClientError> {
-    Ok(Box::new(tokio::net::UnixStream::connect(endpoint).await?))
+pub async fn dial(endpoint: &Endpoint) -> Result<Box<dyn IpcStream>, ClientError> {
+    let stream = tokio::net::UnixStream::connect(&endpoint.path).await?;
+    let peer = stream.peer_cred()?.uid();
+    // SAFETY: geteuid() has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if peer != me {
+        return Err(ClientError::Endpoint(format!(
+            "socket is served by uid {peer}, not the current user"
+        )));
+    }
+    Ok(Box::new(stream))
 }
 
 #[cfg(windows)]
-pub async fn dial(endpoint: &Path) -> Result<Box<dyn IpcStream>, ClientError> {
+pub async fn dial(endpoint: &Endpoint) -> Result<Box<dyn IpcStream>, ClientError> {
+    use std::os::windows::io::AsRawHandle;
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_PIPE_BUSY: i32 = 231;
-    let name = endpoint.as_os_str();
+    let expected = endpoint
+        .pid
+        .ok_or_else(|| ClientError::Endpoint("daemon.pid did not publish a server pid".into()))?;
+    let name = endpoint.path.as_os_str();
     for _ in 0..50 {
         match ClientOptions::new().open(name) {
-            Ok(client) => return Ok(Box::new(client)),
+            Ok(client) => {
+                let mut pid: u32 = 0;
+                // SAFETY: the handle is a valid, open pipe handle owned by
+                // `client` for the whole call, and `pid` is a valid out-pointer.
+                let ok = unsafe {
+                    windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(
+                        client.as_raw_handle() as _,
+                        &mut pid,
+                    )
+                };
+                if ok == 0 || pid != expected {
+                    return Err(ClientError::Endpoint(
+                        "named pipe is not served by the published tammad process".into(),
+                    ));
+                }
+                return Ok(Box::new(client));
+            }
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -447,7 +506,7 @@ impl DaemonClient {
     /// Dial `endpoint` and negotiate. Returns the client plus the single
     /// notification receiver for this connection.
     pub async fn connect(
-        endpoint: &Path,
+        endpoint: &Endpoint,
         client_version: &str,
         timeout: Duration,
     ) -> Result<(Arc<DaemonClient>, mpsc::Receiver<Notification>), ClientError> {
@@ -615,7 +674,7 @@ impl DaemonClient {
         after_seq: u64,
         store_id: Option<&str>,
     ) -> Result<Value, ClientError> {
-        let mut params = json!({"after_seq": after_seq});
+        let mut params = json!({"after_seq": after_seq.to_string()});
         if let Some(sid) = store_id {
             params["store_id"] = json!(sid);
         }
@@ -626,7 +685,7 @@ impl DaemonClient {
         let v = self
             .call(
                 "events.replay",
-                json!({"after_seq": after_seq, "limit": limit.clamp(1, REPLAY_WINDOW)}),
+                json!({"after_seq": after_seq.to_string(), "limit": limit.clamp(1, REPLAY_WINDOW)}),
             )
             .await?;
         Ok(serde_json::from_value(v)?)
@@ -750,6 +809,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn seqs_parse_from_decimal_strings_and_integers() {
+        assert_eq!(
+            seq_of(Some(&json!("9007199254740993"))),
+            Some(9_007_199_254_740_993)
+        );
+        assert_eq!(seq_of(Some(&json!(42))), Some(42));
+        assert_eq!(seq_of(Some(&json!("-1"))), None);
+        assert_eq!(seq_of(None), None);
+        let ack: HelloAck = serde_json::from_value(json!({
+            "protocol": {"major": 1, "minor": 0}, "server": {"name": "tammad", "version": "0.1.0"},
+            "encoding": "json", "store_id": "s", "head": "12"
+        }))
+        .unwrap();
+        assert_eq!(ack.head, 12);
+        assert_eq!(serde_json::to_value(&ack).unwrap()["head"], "12");
+    }
+
+    #[test]
     fn command_ids_are_uuid_v7() {
         let id = new_command_id();
         let parsed = uuid::Uuid::parse_str(&id).unwrap();
@@ -799,12 +876,9 @@ pub(crate) mod tests {
     }
 
     /// A short, unique directory (Unix socket paths are capped at ~104 bytes).
+    #[cfg(unix)]
     pub(crate) fn unique_dir(tag: &str) -> PathBuf {
-        let base = if cfg!(unix) {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
+        let base = PathBuf::from("/tmp");
         let dir = base.join(format!(
             "td-{tag}-{}-{}",
             std::process::id(),
@@ -857,7 +931,7 @@ pub(crate) mod tests {
             let flag = shutdown_seen.clone();
             tokio::spawn(async move {
                 let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![json!({
-                    "seq": 1, "event_id": "00000000-0000-7000-8000-000000000001",
+                    "seq": "1", "event_id": "00000000-0000-7000-8000-000000000001",
                     "type": "PROVIDER.QUOTA.RECOVERED", "schema_version": 1,
                     "recorded_at": "2026-11-28T00:00:00Z",
                     "correlation_id": "00000000-0000-7000-8000-000000000002",
@@ -887,13 +961,15 @@ pub(crate) mod tests {
                                     "encoding":"json",
                                     "capabilities":{"encodings":["json"],"features":["events.subscribe"],
                                         "max_frame_bytes":MAX_FRAME_BYTES,"replay_window":128},
-                                    "store_id":"store-mock","head":head}})).await;
+                                    "store_id":"store-mock","head":head.to_string()}})).await;
                                 continue;
                             }
                             let result = match method.as_str() {
                                 "daemon.ping" => json!({"pong": true}),
-                                "daemon.status" => json!({"pid": 1, "version": "0.1.0-mock",
-                                    "head": events.lock().unwrap().len(), "connections": 1}),
+                                "daemon.status" => {
+                                    let head = events.lock().unwrap().len();
+                                    json!({"pid": 1, "version": "0.1.0-mock", "head": head.to_string(), "connections": 1})
+                                }
                                 "daemon.shutdown" => {
                                     flag.store(true, Ordering::SeqCst);
                                     let _ = write(
@@ -904,26 +980,26 @@ pub(crate) mod tests {
                                     return;
                                 }
                                 "events.replay" => {
-                                    let after = req["params"]["after_seq"].as_u64().unwrap_or(0);
+                                    let after = seq_of(req["params"].get("after_seq")).unwrap_or(0);
                                     let all = events.lock().unwrap().clone();
                                     let page: Vec<Value> = all
                                         .into_iter()
-                                        .filter(|e| e["seq"].as_u64().unwrap_or(0) > after)
+                                        .filter(|e| seq_of(e.get("seq")).unwrap_or(0) > after)
                                         .collect();
                                     let head = events.lock().unwrap().len() as u64;
-                                    json!({"events": page, "next_after_seq": head, "has_more": false, "head": head})
+                                    json!({"events": page, "next_after_seq": head.to_string(), "has_more": false, "head": head.to_string()})
                                 }
                                 "events.subscribe" => {
                                     let head = events.lock().unwrap().len() as u64;
                                     json!({"subscription_id": 7, "store_id": "store-mock",
-                                        "sync": {"mode": "delta", "events": [], "high_water": head}})
+                                        "sync": {"mode": "delta", "events": [], "high_water": head.to_string()}})
                                 }
                                 "command.submit" => {
                                     let stored = {
                                         let mut guard = events.lock().unwrap();
                                         let seq = guard.len() as u64 + 1;
                                         let ev = &req["params"]["events"][0];
-                                        let stored = json!({"seq": seq,
+                                        let stored = json!({"seq": seq.to_string(),
                                         "event_id": format!("00000000-0000-7000-8000-{seq:012}"),
                                         "type": ev["type"], "schema_version": 1,
                                         "recorded_at": "2026-11-28T00:00:01Z",
@@ -933,11 +1009,11 @@ pub(crate) mod tests {
                                         guard.push(stored.clone());
                                         stored
                                     };
-                                    let seq = stored["seq"].as_u64().unwrap_or(0);
+                                    let seq = seq_of(stored.get("seq")).unwrap_or(0);
                                     let _ = write(&mut w, json!({"jsonrpc":"2.0","id":id,"result":{
-                                        "receipt":{"outcome":{"committed":{"first_seq":seq,"last_seq":seq}}},"replayed":false}})).await;
+                                        "receipt":{"outcome":{"committed":{"first_seq":seq.to_string(),"last_seq":seq.to_string()}}},"replayed":false}})).await;
                                     let _ = write(&mut w, json!({"jsonrpc":"2.0","method":"events.delta",
-                                        "params":{"subscription_id":7,"events":[stored],"high_water":seq}})).await;
+                                        "params":{"subscription_id":7,"events":[stored],"high_water":seq.to_string()}})).await;
                                     continue;
                                 }
                                 other => {
@@ -968,10 +1044,9 @@ pub(crate) mod tests {
         assert_eq!(endpoint.source, EndpointSource::PidFile);
         assert_eq!(endpoint.path, daemon.socket);
 
-        let (client, mut notes) =
-            DaemonClient::connect(&endpoint.path, "0.1.0", Duration::from_secs(2))
-                .await
-                .unwrap();
+        let (client, mut notes) = DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(2))
+            .await
+            .unwrap();
         let ack = client.ack().unwrap();
         assert_eq!(ack.server.name, "tammad");
         assert_eq!(ack.store_id, "store-mock");
@@ -1031,13 +1106,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn connecting_to_a_missing_socket_fails_fast() {
         let root = unique_dir("missing");
-        let err = DaemonClient::connect(
-            &root.join("daemon.sock"),
-            "0.1.0",
-            Duration::from_millis(500),
-        )
-        .await
-        .unwrap_err();
+        let endpoint = Endpoint {
+            path: root.join("daemon.sock"),
+            source: EndpointSource::Default,
+            pid: None,
+        };
+        let err = DaemonClient::connect(&endpoint, "0.1.0", Duration::from_millis(500))
+            .await
+            .unwrap_err();
         assert!(matches!(err, ClientError::Io(_)));
         let _ = std::fs::remove_dir_all(&root);
     }

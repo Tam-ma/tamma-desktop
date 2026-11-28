@@ -61,7 +61,7 @@ describe("projection reducer", () => {
   it("emits auto-open attention for Lawh decisions, previews and simulators", () => {
     const s = seeded();
     const effects = applyBatch(s, [
-      { kind: "lawh.decision", decision: { id: "d9", projectId: "lawh", title: "t", summary: "s", url: "https://x.invalid", status: "pending", at: NOW } },
+      { kind: "lawh.decision", decision: { id: "d9", projectId: "lawh", title: "t", summary: "s", url: "https://x.invalid", status: "pending", at: NOW, severity: "normal", options: [], myVote: null, lockedOption: null } },
       { kind: "preview.started", preview: { url: "http://localhost:5173", port: 5173, status: "ready" } },
       { kind: "simulator.booted", simulator: { name: "iPhone 17", platform: "ios", status: "booted" } },
     ]);

@@ -22,8 +22,11 @@
       { id: "browser", group: "Panes", label: "Open browser preview", run: () => ui.openRight("browser") },
       { id: "sim", group: "Panes", label: "Open simulator", run: () => ui.openRight("simulator") },
       { id: "diff", group: "Panes", label: "Open diff / PR", run: () => ui.openRight("diff") },
-      { id: "settings", group: "App", label: "Settings (Config Studio)", run: () => (ui.utility = "settings") },
-      { id: "usage", group: "App", label: "Usage / quotas", run: () => (ui.utility = "usage") },
+      { id: "config", group: "Views", label: "Config Studio", run: () => ui.openView("config") },
+      { id: "providers", group: "Views", label: "Providers & Quotas", run: () => ui.openView("providers") },
+      { id: "tasks", group: "Views", label: "Tasks board", run: () => ui.openView("tasks") },
+      { id: "inbox", group: "Views", label: "Reading Room inbox", run: () => ui.openView("inbox") },
+      { id: "orc", group: "Views", label: "Back to orc thread", run: () => ui.closeView() },
       { id: "stop", group: "App", label: "Stop Tamma daemon…", run: () => (ui.stopDaemonOpen = true) },
       { id: "quit", group: "App", label: "Quit TammaDesktop UI (daemon keeps running)", run: () => void daemon.request("quit_ui", {}).catch((e: unknown) => (ui.notice = { level: "error", message: e instanceof Error ? e.message : String(e) })) },
     ];

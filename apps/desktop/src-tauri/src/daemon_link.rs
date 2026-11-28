@@ -45,6 +45,7 @@ pub struct DaemonInfo {
     pub version: String,
     pub protocol: String,
     pub store_id: String,
+    #[serde(serialize_with = "daemon_client::ser_seq")]
     pub head: u64,
     pub endpoint_source: EndpointSource,
     pub pid: Option<u32>,
@@ -68,6 +69,7 @@ pub enum BridgeEvent {
     #[serde(rename = "tammad.events", rename_all = "camelCase")]
     Events {
         events: Vec<Value>,
+        #[serde(serialize_with = "daemon_client::ser_seq")]
         high_water: u64,
         reset: bool,
     },
@@ -221,7 +223,7 @@ impl DaemonLink {
         drop(g);
 
         let result =
-            DaemonClient::connect(&endpoint.path, env!("CARGO_PKG_VERSION"), CONNECT_TIMEOUT).await;
+            DaemonClient::connect(&endpoint, env!("CARGO_PKG_VERSION"), CONNECT_TIMEOUT).await;
         let mut g = self.inner.lock().await;
         match result {
             Ok((client, notes)) => {
@@ -375,7 +377,7 @@ async fn hydrate<R: Runtime>(
                 .status()
                 .await
                 .ok()
-                .and_then(|s| s.get("head").and_then(Value::as_u64))
+                .and_then(|s| daemon_client::seq_of(s.get("head")))
                 .or_else(|| client.ack().map(|a| a.head))
                 .unwrap_or(0);
             head.saturating_sub(HYDRATE_CAP)
@@ -442,11 +444,7 @@ async fn forward<R: Runtime>(
                 cursor = hydrate(&app, &client, None).await.unwrap_or(cursor);
             }
             "events.reset" => {
-                let after = note
-                    .params
-                    .get("after_seq")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(cursor);
+                let after = daemon_client::seq_of(note.params.get("after_seq")).unwrap_or(cursor);
                 cursor = hydrate(&app, &client, Some(after)).await.unwrap_or(cursor);
             }
             "events.error" => {
@@ -476,10 +474,7 @@ async fn apply_sync<R: Runtime>(
     sync: &Value,
     cursor: u64,
 ) -> u64 {
-    let high_water = sync
-        .get("high_water")
-        .and_then(Value::as_u64)
-        .unwrap_or(cursor);
+    let high_water = daemon_client::seq_of(sync.get("high_water")).unwrap_or(cursor);
     match sync.get("mode").and_then(Value::as_str) {
         Some("delta") => {
             let events: Vec<Value> = sync
@@ -893,7 +888,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v["kind"], "tammad.events");
-        assert_eq!(v["highWater"], 1);
+        assert_eq!(v["highWater"], "1");
         assert_eq!(v["reset"], true);
         let v = serde_json::to_value(BridgeEvent::Connection {
             state: ConnectionState::Draining,
@@ -910,10 +905,13 @@ mod tests {
     #[tokio::test]
     async fn ui_command_round_trips_through_a_live_socket() {
         let daemon = daemon_client::tests::mock::spawn("link").await;
-        let (client, mut notes) =
-            DaemonClient::connect(&daemon.socket, "0.1.0", Duration::from_secs(2))
-                .await
-                .unwrap();
+        let (client, mut notes) = DaemonClient::connect(
+            &daemon_client::discover_endpoint(&daemon.root).unwrap(),
+            "0.1.0",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
         let link = DaemonLink::default();
         link.inner.lock().await.client = Some(client.clone());
 
@@ -941,5 +939,54 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code, "DAEMON.NOT_CONNECTED");
         let _ = std::fs::remove_dir_all(&daemon.root);
+    }
+
+    /// Opt-in smoke test against a REAL running `tammad`:
+    /// `TAMMA_DESKTOP_LIVE_HOME=<state root> cargo test -- --ignored real_tammad`
+    /// (set `TAMMA_DESKTOP_LIVE_SHUTDOWN=1` to also exercise the confirmed drain).
+    #[tokio::test]
+    #[ignore = "needs a running tammad; set TAMMA_DESKTOP_LIVE_HOME"]
+    async fn real_tammad_smoke() {
+        let Some(home) = std::env::var_os("TAMMA_DESKTOP_LIVE_HOME") else {
+            return;
+        };
+        let root = PathBuf::from(home);
+        let endpoint = daemon_client::discover_endpoint(&root).expect("endpoint");
+        let (client, mut notes) = DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(3))
+            .await
+            .expect("hello");
+        let ack = client.ack().unwrap();
+        assert_eq!(ack.server.name, "tammad");
+        assert_eq!(client.ping().await.unwrap()["pong"], true);
+        let head = daemon_client::seq_of(client.status().await.unwrap().get("head")).unwrap();
+        let sub = client
+            .subscribe(head, Some(&ack.store_id))
+            .await
+            .expect("subscribe");
+        assert!(sub["subscription_id"].as_u64().is_some());
+        let link = DaemonLink::default();
+        link.inner.lock().await.client = Some(client.clone());
+        for e in [
+            orc_send_event("tamma-desktop", "smoke from TammaDesktop").unwrap(),
+            autonomy_event(80).unwrap(),
+            config_apply_event(&json!({"preset": "balanced-75"}), "smoke").unwrap(),
+        ] {
+            let r = link.submit(e).await.unwrap();
+            assert_eq!(r.state, ReceiptState::Committed, "{r:?}");
+        }
+        let delta = tokio::time::timeout(Duration::from_secs(3), notes.recv())
+            .await
+            .expect("delta in time")
+            .expect("delta");
+        assert_eq!(delta.method, "events.delta");
+        assert_eq!(delta.params["events"][0]["type"], "ORC.MESSAGE.SUBMITTED");
+        let page = client.replay(head, 128).await.unwrap();
+        assert!(page.events.len() >= 3);
+        if std::env::var_os("TAMMA_DESKTOP_LIVE_SHUTDOWN").is_some() {
+            assert!(client.shutdown().await.unwrap());
+            tokio::time::timeout(Duration::from_secs(10), client.closed())
+                .await
+                .expect("daemon closed after drain");
+        }
     }
 }
