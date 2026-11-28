@@ -182,6 +182,24 @@ describe("review #6/#7: key rotation and stale mirrors fail closed", () => {
     expect(host.frames()).toHaveLength(0);
   });
 
+  it("pairing.approve re-keying an existing deviceId closes old-key sessions and refuses old-key held frames", async () => {
+    const h = new RelayHarness();
+    const s = await startHost(h);
+    await registerDevice(s, "phone-001");
+    const oldPhone = await connectDevice(s, "phone-001");
+    await oldPhone.send(deviceFrame(s, "phone-001").frame); // forwarded live, unacked → still held
+    await s.host.sendControl({ t: "pairing.open", pairingHandle: "pairing-handle-rekey-00001", ttlMs: 60_000 });
+    const newKey = await makeKey();
+    await s.host.sendControl({ t: "pairing.approve", pairingHandle: "pairing-handle-rekey-00001", deviceId: "phone-001", jkt: newKey.jkt });
+    expect(oldPhone.closed).toEqual({ code: 4003, reason: "HOST_REVOKED" });
+    expect(h.heldRows(s.hostId)[0]).toMatchObject({ state: "refused", has_body: 0 });
+    const oldAgain = await h.connect({ role: "device", hostId: s.hostId, key: s.devices.get("phone-001")!, deviceId: "phone-001" });
+    expect(oldAgain).toMatchObject({ ok: false, code: "DEVICE_UNKNOWN" });
+    expect((await h.connect({ role: "device", hostId: s.hostId, key: newKey, deviceId: "phone-001" })).ok).toBe(true);
+    const host = await reconnectHost(s);
+    expect(host.frames()).toHaveLength(0);
+  });
+
   it("a stale mirror closes already-connected device sockets, not just new attaches", async () => {
     const h = new RelayHarness();
     const s = await startHost(h);

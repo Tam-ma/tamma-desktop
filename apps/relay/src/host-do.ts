@@ -854,11 +854,21 @@ export class HostRelayDO {
           this.sendError(ws, "CONNECTION_LIMIT");
           return;
         }
-        // Consume the intent and activate the device atomically.
+        // Consume the intent and activate the device atomically. Approving an
+        // existing deviceId under a new key is a re-key: same fail-closed path as
+        // allowlist.sync (old-key sessions closed, old-key held frames refused).
+        const previous = this.store.getDevice(deviceId);
+        const rekeyed = previous !== null && previous.jkt !== jkt;
         this.ctx.storage.transactionSync(() => {
           this.store.consumePairingIntent(handle, now);
+          if (rekeyed) {
+            const refused = this.store.refuseDevice(deviceId, "HOST_REVOKED");
+            if (refused > 0) this.bump("frames_refused", refused);
+            this.buckets.forgetPrefix(`d:${deviceId}:`);
+          }
           this.store.upsertDevice(deviceId, jkt, now);
         });
+        if (rekeyed) this.closeDeviceSockets(deviceId, "HOST_REVOKED");
         for (const socket of this.openSockets(`pairing:${handle}`)) {
           if (readAttachment(socket)?.d === jkt) this.send(socket, { t: "pairing.approved", deviceId });
           this.safeClose(socket, CLOSE_CODES.NORMAL, "pairing complete");
