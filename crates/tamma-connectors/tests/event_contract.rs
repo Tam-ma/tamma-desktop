@@ -69,7 +69,7 @@ fn exercise(fx: &mut Fx) {
         .call("stack.merge", "local:test", json!({"stack_id": stack_id}));
     fx.restart();
     let merged = fx.call("stack.merge", json!({"stack_id": stack_id}));
-    assert_eq!(merged["status"], "merged", "{merged}");
+    assert_eq!(merged["status"], "merged", "stack merge did not finish");
     fx.call(
         "forge.pr.list",
         json!({"account_id": "gh-b", "repo": "acme/app"}),

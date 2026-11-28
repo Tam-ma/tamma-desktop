@@ -23,7 +23,7 @@ fn linear_sync_navigates_offline_and_resumes_incrementally() {
     fx.bind_linear();
     let demo = fx.fake.linear_seed_demo();
     let run = fx.call("connector.sync.run", json!({"resource": "linear"}));
-    assert_eq!(run["partial"], false, "{run}");
+    assert_eq!(run["partial"], false, "linear sync reported a partial run");
     assert_eq!(run["streams"]["issues"]["seen"], 3);
     let synced = fx.of_type("TASK.ISSUE.SYNCED");
     assert_eq!(synced.len(), 3);
@@ -169,7 +169,7 @@ fn approved_revisions_publish_and_remote_edits_become_proposals() {
         "tracker.linear.doc.publish",
         json!({"linear_project_id": demo.project, "repo": src}),
     );
-    assert_eq!(out["status"], "updated", "{out}");
+    assert_eq!(out["status"], "updated", "recovered publish did not update");
     assert_eq!(fx.fake.linear_documents().len(), 1);
     let doc = &fx.fake.linear_documents()[0];
     assert!(doc["content"]
@@ -333,7 +333,7 @@ fn github_projects_fields_are_discovered_and_updates_typed() {
     let values = fx.fake.gh_item_values("PVT_demo", "PVTI_1").to_string();
     assert!(
         values.contains("opt_done") && values.contains("5.0"),
-        "{values}"
+        "project item keeps both field values"
     );
     let task = fx.of_type("TASK.ISSUE.SYNCED").pop().unwrap();
     assert_eq!(task["status"], "done");

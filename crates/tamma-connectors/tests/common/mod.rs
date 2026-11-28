@@ -107,12 +107,12 @@ impl Fx {
     pub fn call(&self, method: &str, params: Value) -> Value {
         self.svc
             .call(method, "local:test", params)
-            .unwrap_or_else(|e| panic!("{method} failed: {e} {:?}", e.data))
+            .unwrap_or_else(|e| panic!("{method} failed: {:?}", e.stable_code()))
     }
 
     pub fn err(&self, method: &str, params: Value) -> ConnectorError {
         match self.svc.call(method, "local:test", params) {
-            Ok(v) => panic!("{method} unexpectedly succeeded: {v}"),
+            Ok(_) => panic!("{method} unexpectedly succeeded"),
             Err(e) => e,
         }
     }

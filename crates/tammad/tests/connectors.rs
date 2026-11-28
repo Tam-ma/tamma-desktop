@@ -62,7 +62,7 @@ impl Fx {
 async fn call(c: &mut Client, method: &str, params: Value) -> Value {
     c.call(method, params)
         .await
-        .unwrap_or_else(|e| panic!("{method} failed: {e:?}"))
+        .unwrap_or_else(|e| panic!("{method} failed: rpc code {:?}", e.rpc().map(|r| r.code)))
 }
 
 async fn call_err(c: &mut Client, method: &str, params: Value) -> tammad::ipc::rpc::RpcError {
@@ -246,7 +246,10 @@ async fn release_demo_forges_and_stacks() {
         json!({"account_id": "gh-work", "repo": "acme/app", "number": 1}),
     )
     .await;
-    assert_eq!(checks["readiness"]["ready"], true, "{checks}");
+    assert_eq!(
+        checks["readiness"]["ready"], true,
+        "PR is not ready to merge"
+    );
 
     // Interrupted stack merge: crash right after leg 1 is dispatched, then restart.
     fx.faults.arm("stack.merge.after_dispatch", 1);
@@ -270,7 +273,10 @@ async fn release_demo_forges_and_stacks() {
         json!({"stack_id": stack_id, "confirmed": true}),
     )
     .await;
-    assert_eq!(done["status"], "merged", "{done}");
+    assert_eq!(
+        done["status"], "merged",
+        "resumed stack merge did not finish"
+    );
     assert_eq!(done["reconciled"], json!(["feat-a"]));
     assert_eq!(
         fx.fake.gh_pr("acme/app", 1).unwrap().merge_attempts,

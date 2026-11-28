@@ -215,8 +215,7 @@ fn pr_lifecycle_checks_rerun_and_guarded_merge() {
     let status = fx.call("connector.account.status", json!({"account_id": "gh"}));
     assert!(
         status["mutations"].to_string().contains("uncertain"),
-        "{}",
-        status["mutations"]
+        "the lost merge response is recorded as uncertain"
     );
     assert_eq!(
         fx.fake.gh_pr("acme/app", number).unwrap().merge_attempts,
@@ -312,7 +311,10 @@ fn unpublished_parent_stack_links_prs_and_resumes_an_interrupted_merge() {
 
     // A moved branch is drift: the resumed merge pauses instead of merging unverified code.
     let done = fx.call("stack.merge", json!({"stack_id": stack_id}));
-    assert_eq!(done["status"], "merged", "{done}");
+    assert_eq!(
+        done["status"], "merged",
+        "resumed stack merge did not finish"
+    );
     assert_eq!(done["reconciled"], json!(["feat-a"]));
     let b_pr = fx.fake.gh_pr("acme/app", pb).unwrap();
     assert!(b_pr.merged);
