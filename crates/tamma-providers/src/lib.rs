@@ -1,0 +1,41 @@
+//! `tamma-providers` — multi-account provider subscriptions, drivers, quota tracking and
+//! automatic failover (Epic D3).
+//!
+//! * [`ids`] / [`registry`] — immutable account slugs decoupled from driver kinds, tombstones,
+//!   CAS generations (D3-1).
+//! * [`profiles`] / [`launch_env`] — private `TAMMA_HOME/providers/<id>/` profiles, the
+//!   instance-scoped credential vault, and empty-environment launch contexts that never fall
+//!   back to ambient credentials (D3-1).
+//! * [`lease`] — single-owner attempt fencing and immutable binary version leases (D3-1, D3-4).
+//! * [`driver`] / [`drivers`] — the `ProviderDriver` contract, normalized error taxonomy,
+//!   official-harness adapters and the deterministic scripted shim (D3-2).
+//! * [`usage`] / [`credits`] — 3-tier usage windows, freshness, probe scheduling and idempotent
+//!   reset-credit redemption (D3-3).
+//! * [`chains`] — ordered chains, compatible model tiers, switching policies and explainable
+//!   eligibility (D3-4).
+//! * [`handoff`] — canonical lineage, native thread coverage and `ContextHandoff` (D3-5).
+//! * [`cost`] — fixed-point ledger buckets, budgets and hard spend admission (D3-6).
+//! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
+
+pub mod chains;
+pub mod clock;
+pub mod cost;
+pub mod credits;
+pub mod driver;
+pub mod drivers;
+pub mod error;
+pub mod events;
+pub mod handoff;
+pub mod hub;
+pub mod ids;
+pub mod launch_env;
+pub mod lease;
+mod persist;
+pub mod profiles;
+pub mod registry;
+pub mod usage;
+
+pub use error::HubError;
+pub use events::{EventSink, ProviderEvent};
+pub use hub::{AmbientEnv, HubConfig, ProviderHub};
+pub use ids::{Billing, DriverKind, ProviderInstanceId};

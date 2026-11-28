@@ -44,6 +44,8 @@ pub struct DaemonConfig {
     pub workspace_roots: Vec<PathBuf>,
     /// Terminal supervisor limits.
     pub pty: tamma_pty::SupervisorConfig,
+    /// Provider hub settings (default `TAMMA_HOME/providers`, official harness drivers).
+    pub providers: tamma_providers::HubConfig,
 }
 
 impl DaemonConfig {
@@ -56,6 +58,7 @@ impl DaemonConfig {
             workspace: tamma_git::WorkspaceConfig::for_state_root(&state_root),
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
+            providers: tamma_providers::HubConfig::for_state_root(&state_root),
             state_root,
         }
     }
@@ -159,6 +162,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     pty.set_event_sink(crate::ipc::terminal_event_sink(store.clone()));
     server_state.pty = pty;
     server_state.workspace = workspace;
+    server_state.providers = open_providers(&store, config.providers.clone()).await;
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
@@ -223,6 +227,28 @@ async fn open_workspace(
         }
         Err(e) => {
             tracing::warn!(error = %e, "Git workspace startup task failed");
+            None
+        }
+    }
+}
+
+/// Opens the provider hub. A corrupt or unreadable provider state disables `provider.*`
+/// methods instead of failing daemon startup.
+async fn open_providers(
+    store: &Store,
+    config: tamma_providers::HubConfig,
+) -> Option<Arc<tamma_providers::ProviderHub>> {
+    let sink = crate::ipc::provider_event_sink(store.clone());
+    match tokio::task::spawn_blocking(move || tamma_providers::ProviderHub::open(config, sink))
+        .await
+    {
+        Ok(Ok(hub)) => Some(Arc::new(hub)),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "provider accounts disabled");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "provider startup task failed");
             None
         }
     }

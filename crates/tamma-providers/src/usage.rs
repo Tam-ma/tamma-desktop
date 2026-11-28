@@ -1,0 +1,1067 @@
+//! Universal 3-tier usage & limits (D3-3).
+//!
+//! Every observation normalizes into [`UsageWindow`]s tagged with a [`Provenance`]:
+//!
+//! 1. `upstream_probe` — quiet read-only quota endpoints / CLI status RPCs (Tier 1);
+//! 2. `passive_telemetry` — `x-ratelimit-*` / `retry-after` headers and verified limit errors
+//!    captured from completed or failed turns (Tier 2);
+//! 3. `local_plan_limit` — user-configured rolling caps (`5h`, daily, weekly, monthly) evaluated
+//!    against the local usage samples (Tier 3).
+//!
+//! [`UsageState`] is the per-account reducer: full probes replace Tier-1 windows, sparse probes
+//! merge by stable window id, older or previous-credential-generation samples are rejected, a
+//! failed probe keeps last-good readings marked stale, and `unsupported` clears only Tier 1 so
+//! Tier 2/3 keep the account visible. Hard quota blocks are tracked separately from bars and
+//! persist until a *verified* recovery observation — a past `resetsAt` alone never restores
+//! capacity.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::HubError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowKind {
+    Session,
+    Daily,
+    Weekly,
+    Monthly,
+    Custom,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    UpstreamProbe,
+    PassiveTelemetry,
+    LocalPlanLimit,
+}
+
+impl Provenance {
+    /// UI badge.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Provenance::UpstreamProbe => "Live",
+            Provenance::PassiveTelemetry => "Observed",
+            Provenance::LocalPlanLimit => "Local Plan",
+        }
+    }
+}
+
+fn default_provenance() -> Provenance {
+    Provenance::UpstreamProbe
+}
+
+/// One normalized usage window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    pub id: String,
+    pub kind: WindowKind,
+    #[serde(default)]
+    pub label: String,
+    /// Used share in `[0, 100]`.
+    pub used_percent: f64,
+    #[serde(default)]
+    pub resets_at_ms: Option<i64>,
+    #[serde(default)]
+    pub window_duration_mins: Option<u32>,
+    /// Restricts the window to one model (model-scoped weekly caps).
+    #[serde(default)]
+    pub model_scope: Option<String>,
+    #[serde(default = "default_provenance")]
+    pub provenance: Provenance,
+}
+
+impl UsageWindow {
+    pub fn validate(&self) -> Result<(), HubError> {
+        if self.id.is_empty() || self.id.len() > 64 || self.id.chars().any(char::is_control) {
+            return Err(HubError::invalid("usage window ids must be 1-64 bytes"));
+        }
+        if !self.used_percent.is_finite() || !(0.0..=100.0).contains(&self.used_percent) {
+            return Err(HubError::invalid(format!(
+                "usage window `{}` has used_percent outside [0, 100]",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the window constrains `model` (unscoped windows constrain every model).
+    pub fn applies_to(&self, model: Option<&str>) -> bool {
+        match (&self.model_scope, model) {
+            (None, _) => true,
+            (Some(scope), Some(m)) => scope == m,
+            (Some(_), None) => false,
+        }
+    }
+}
+
+/// One redeemable reset credit as displayed to the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetCredit {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub window_id: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// A Tier-1 probe result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageSnapshot {
+    pub checked_at_ms: i64,
+    /// A full snapshot replaces every Tier-1 window; a sparse one merges by id.
+    #[serde(default = "yes")]
+    pub full: bool,
+    #[serde(default)]
+    pub windows: Vec<UsageWindow>,
+    #[serde(default)]
+    pub reset_credits: Vec<ResetCredit>,
+    #[serde(default)]
+    pub zero_spend_cap: Option<bool>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Why Tier-1 data is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Unavailability {
+    Unsupported,
+    AuthRequired,
+    ProbeFailed { message: String },
+}
+
+/// A confirmed hard quota block (verified error or a probe showing 100%).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardBlock {
+    #[serde(default)]
+    pub window_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<WindowKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub resets_at_ms: Option<i64>,
+    pub observed_at_ms: i64,
+    /// `turn_error` or `upstream_probe`.
+    pub source: String,
+    /// Whether the one bounded post-reset recovery trial was already used.
+    #[serde(default)]
+    pub recovery_trial_used: bool,
+}
+
+/// Classified transient failure streak (circuit breaker input).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TransientStreak {
+    pub count: u32,
+    pub first_at_ms: i64,
+    #[serde(default)]
+    pub cooldown_until_ms: Option<i64>,
+}
+
+/// Rolling period of a Tier-3 plan cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPeriod {
+    #[serde(rename = "5h")]
+    FiveHour,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl PlanPeriod {
+    pub fn minutes(self) -> u32 {
+        match self {
+            PlanPeriod::FiveHour => 300,
+            PlanPeriod::Daily => 1_440,
+            PlanPeriod::Weekly => 10_080,
+            PlanPeriod::Monthly => 43_200,
+        }
+    }
+
+    fn kind(self) -> WindowKind {
+        match self {
+            PlanPeriod::FiveHour => WindowKind::Session,
+            PlanPeriod::Daily => WindowKind::Daily,
+            PlanPeriod::Weekly => WindowKind::Weekly,
+            PlanPeriod::Monthly => WindowKind::Monthly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanUnit {
+    Tokens,
+    Requests,
+    UsdMicros,
+}
+
+impl PlanUnit {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlanUnit::Tokens => "tokens",
+            PlanUnit::Requests => "requests",
+            PlanUnit::UsdMicros => "usd_micros",
+        }
+    }
+}
+
+/// A user-configured rolling cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanLimit {
+    pub id: String,
+    pub period: PlanPeriod,
+    pub unit: PlanUnit,
+    pub cap: u64,
+}
+
+impl PlanLimit {
+    pub fn validate(&self) -> Result<(), HubError> {
+        if self.id.is_empty() || self.id.len() > 64 || self.cap == 0 {
+            return Err(HubError::invalid(
+                "plan limits need a 1-64 byte id and a positive cap",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One completed turn's local usage sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageSample {
+    pub at_ms: i64,
+    pub tokens: u64,
+    pub requests: u64,
+    pub cost_micros: i64,
+}
+
+const MAX_SAMPLES: usize = 20_000;
+const SAMPLE_RETENTION_MS: i64 = 31 * 24 * 3_600_000;
+
+/// Result of applying one probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeApply {
+    Accepted,
+    RejectedStaleGeneration,
+    RejectedOutOfOrder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct ProbeEffects {
+    /// A hard block was cleared by verified evidence.
+    pub recovered: bool,
+    /// A Tier-1 window reached 100% and created a hard block.
+    pub newly_exhausted: bool,
+}
+
+/// One dashboard meter (`{pct, resetsAt, observedAt}`; `pct: null` = unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
+pub struct Meter {
+    pub pct: Option<f64>,
+    #[serde(rename = "resetsAt")]
+    pub resets_at: Option<i64>,
+    #[serde(rename = "observedAt")]
+    pub observed_at: Option<i64>,
+}
+
+/// Per-account usage reducer state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageState {
+    pub credential_generation: u64,
+    /// Tier-1 windows by id.
+    #[serde(default)]
+    pub upstream: BTreeMap<String, UsageWindow>,
+    /// Tier-2 windows by id.
+    #[serde(default)]
+    pub passive: BTreeMap<String, UsageWindow>,
+    #[serde(default)]
+    pub last_checked_ms: Option<i64>,
+    #[serde(default)]
+    pub last_success_ms: Option<i64>,
+    #[serde(default)]
+    pub passive_observed_ms: Option<i64>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub unavailable: Option<Unavailability>,
+    /// `Some(false)` once a probe reported unsupported.
+    #[serde(default)]
+    pub probe_supported: Option<bool>,
+    #[serde(default)]
+    pub reset_credits: Vec<ResetCredit>,
+    #[serde(default)]
+    pub zero_spend_cap: Option<bool>,
+    #[serde(default)]
+    pub hard_block: Option<HardBlock>,
+    #[serde(default)]
+    pub transient: TransientStreak,
+    #[serde(default)]
+    pub samples: Vec<UsageSample>,
+}
+
+impl UsageState {
+    pub fn new(credential_generation: u64) -> Self {
+        UsageState {
+            credential_generation,
+            ..UsageState::default()
+        }
+    }
+
+    /// Re-auth: every prior-generation reading and block is invalidated.
+    pub fn reauth(&mut self, generation: u64) {
+        let samples = std::mem::take(&mut self.samples);
+        *self = UsageState::new(generation);
+        self.samples = samples;
+    }
+
+    /// Applies a Tier-1 probe result (D3-3 AC1/AC2).
+    pub fn apply_probe(
+        &mut self,
+        mut snapshot: UsageSnapshot,
+        generation: u64,
+    ) -> Result<(ProbeApply, ProbeEffects), HubError> {
+        if generation != self.credential_generation {
+            return Ok((ProbeApply::RejectedStaleGeneration, ProbeEffects::default()));
+        }
+        if self
+            .last_checked_ms
+            .is_some_and(|last| snapshot.checked_at_ms < last)
+        {
+            return Ok((ProbeApply::RejectedOutOfOrder, ProbeEffects::default()));
+        }
+        for w in &mut snapshot.windows {
+            w.validate()?;
+            w.provenance = Provenance::UpstreamProbe;
+        }
+        if snapshot.full {
+            self.upstream.clear();
+        }
+        for w in &snapshot.windows {
+            self.upstream.insert(w.id.clone(), w.clone());
+        }
+        self.last_checked_ms = Some(snapshot.checked_at_ms);
+        self.last_success_ms = Some(snapshot.checked_at_ms);
+        self.stale = false;
+        self.unavailable = None;
+        self.probe_supported = Some(true);
+        if snapshot.full || !snapshot.reset_credits.is_empty() {
+            self.reset_credits = snapshot.reset_credits.clone();
+        }
+        if snapshot.zero_spend_cap.is_some() {
+            self.zero_spend_cap = snapshot.zero_spend_cap;
+        }
+
+        let mut effects = ProbeEffects::default();
+        if let Some(block) = &self.hard_block {
+            if snapshot.checked_at_ms > block.observed_at_ms
+                && self.block_cleared_by(block, &snapshot)
+            {
+                self.hard_block = None;
+                self.transient = TransientStreak::default();
+                effects.recovered = true;
+            }
+        }
+        if self.hard_block.is_none() {
+            if let Some(w) = self
+                .upstream
+                .values()
+                .filter(|w| w.used_percent >= 100.0)
+                .max_by_key(|w| w.resets_at_ms.unwrap_or(i64::MAX))
+            {
+                self.hard_block = Some(HardBlock {
+                    window_id: Some(w.id.clone()),
+                    kind: Some(w.kind),
+                    model: w.model_scope.clone(),
+                    resets_at_ms: w.resets_at_ms,
+                    observed_at_ms: snapshot.checked_at_ms,
+                    source: "upstream_probe".into(),
+                    recovery_trial_used: false,
+                });
+                effects.newly_exhausted = !effects.recovered;
+                if effects.recovered {
+                    // A different window is now exhausted: not a recovery after all.
+                    effects.recovered = false;
+                }
+            }
+        }
+        Ok((ProbeApply::Accepted, effects))
+    }
+
+    fn block_cleared_by(&self, block: &HardBlock, snapshot: &UsageSnapshot) -> bool {
+        let matching = snapshot.windows.iter().find(|w| {
+            block.window_id.as_deref() == Some(w.id.as_str())
+                || (block.kind.is_some()
+                    && block.kind == Some(w.kind)
+                    && w.model_scope == block.model)
+        });
+        match matching {
+            Some(w) => w.used_percent < 100.0,
+            // Only an authoritative full snapshot can clear a block it does not mention.
+            None => snapshot.full && snapshot.windows.iter().all(|w| w.used_percent < 100.0),
+        }
+    }
+
+    /// A failed probe keeps same-generation last-good readings, marked stale.
+    pub fn probe_failed(&mut self, generation: u64, message: &str, now_ms: i64) {
+        if generation != self.credential_generation {
+            return;
+        }
+        self.stale = true;
+        self.last_checked_ms = Some(now_ms.max(self.last_checked_ms.unwrap_or(i64::MIN)));
+        self.unavailable = Some(Unavailability::ProbeFailed {
+            message: tamma_core::redact::sanitize(message, 512),
+        });
+    }
+
+    /// Tier 1 unsupported: clear its windows; Tier 2/3 stay active.
+    pub fn probe_unsupported(&mut self) {
+        self.upstream.clear();
+        self.stale = false;
+        self.unavailable = Some(Unavailability::Unsupported);
+        self.probe_supported = Some(false);
+    }
+
+    pub fn auth_required(&mut self) {
+        self.upstream.clear();
+        self.unavailable = Some(Unavailability::AuthRequired);
+    }
+
+    /// Records a verified hard quota error from a turn (D3-4 AC2).
+    pub fn record_quota_error(
+        &mut self,
+        window_id: Option<String>,
+        kind: Option<WindowKind>,
+        model: Option<String>,
+        resets_at_ms: Option<i64>,
+        now_ms: i64,
+    ) {
+        self.hard_block = Some(HardBlock {
+            window_id,
+            kind,
+            model,
+            resets_at_ms,
+            observed_at_ms: now_ms,
+            source: "turn_error".into(),
+            recovery_trial_used: false,
+        });
+    }
+
+    /// Counts a classified transient failure. Returns `true` when the circuit opens.
+    pub fn record_transient(
+        &mut self,
+        now_ms: i64,
+        threshold: u32,
+        window_ms: i64,
+        cooldown_ms: i64,
+        retry_after_ms: Option<i64>,
+    ) -> bool {
+        let t = &mut self.transient;
+        if t.count == 0 || now_ms - t.first_at_ms > window_ms {
+            t.count = 0;
+            t.first_at_ms = now_ms;
+        }
+        t.count += 1;
+        if t.count >= threshold.max(1) {
+            let cool = cooldown_ms.max(retry_after_ms.unwrap_or(0));
+            t.cooldown_until_ms = Some(now_ms + cool);
+            t.count = 0;
+            return true;
+        }
+        false
+    }
+
+    /// A verified success clears the transient streak.
+    pub fn record_success(&mut self) {
+        self.transient.count = 0;
+    }
+
+    pub fn circuit_open_until(&self, now_ms: i64) -> Option<i64> {
+        self.transient.cooldown_until_ms.filter(|u| *u > now_ms)
+    }
+
+    /// Tier 2: extracts rate-limit windows from response headers.
+    pub fn ingest_headers(&mut self, headers: &[(String, String)], now_ms: i64) -> bool {
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim().to_owned())
+        };
+        let mut changed = false;
+        for unit in ["requests", "tokens", "input-tokens", "output-tokens"] {
+            for (limit_h, remaining_h, reset_h) in [
+                (
+                    format!("x-ratelimit-limit-{unit}"),
+                    format!("x-ratelimit-remaining-{unit}"),
+                    format!("x-ratelimit-reset-{unit}"),
+                ),
+                (
+                    format!("anthropic-ratelimit-{unit}-limit"),
+                    format!("anthropic-ratelimit-{unit}-remaining"),
+                    format!("anthropic-ratelimit-{unit}-reset"),
+                ),
+            ] {
+                let (Some(limit), Some(remaining)) = (get(&limit_h), get(&remaining_h)) else {
+                    continue;
+                };
+                let (Ok(limit), Ok(remaining)) = (limit.parse::<f64>(), remaining.parse::<f64>())
+                else {
+                    continue;
+                };
+                if !(limit.is_finite() && remaining.is_finite()) || limit <= 0.0 {
+                    continue;
+                }
+                let used = (100.0 * (1.0 - remaining / limit)).clamp(0.0, 100.0);
+                let resets = get(&reset_h).and_then(|r| parse_reset(&r, now_ms));
+                let id = format!("passive:{unit}");
+                self.passive.insert(
+                    id.clone(),
+                    UsageWindow {
+                        id,
+                        kind: WindowKind::Other,
+                        label: format!("Rate limit ({unit})"),
+                        used_percent: used,
+                        resets_at_ms: resets,
+                        window_duration_mins: None,
+                        model_scope: None,
+                        provenance: Provenance::PassiveTelemetry,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            self.passive_observed_ms = Some(now_ms);
+        }
+        changed
+    }
+
+    /// Records one completed turn for Tier-3 plan limits (bounded retention).
+    pub fn record_sample(&mut self, sample: UsageSample) {
+        self.samples.push(sample);
+        let floor = sample.at_ms - SAMPLE_RETENTION_MS;
+        self.samples.retain(|s| s.at_ms >= floor);
+        if self.samples.len() > MAX_SAMPLES {
+            let excess = self.samples.len() - MAX_SAMPLES;
+            self.samples.drain(..excess);
+        }
+    }
+
+    /// Tier 3: evaluates plan caps against local samples. Returns `(window, used, cap)`.
+    pub fn plan_windows(&self, limits: &[PlanLimit], now_ms: i64) -> Vec<(UsageWindow, u64, u64)> {
+        limits
+            .iter()
+            .map(|l| {
+                let span = i64::from(l.period.minutes()) * 60_000;
+                let from = now_ms - span;
+                let in_window = self
+                    .samples
+                    .iter()
+                    .filter(|s| s.at_ms > from && s.at_ms <= now_ms);
+                let used: u64 = match l.unit {
+                    PlanUnit::Tokens => in_window.map(|s| s.tokens).sum(),
+                    PlanUnit::Requests => in_window.map(|s| s.requests).sum(),
+                    PlanUnit::UsdMicros => in_window
+                        .map(|s| u64::try_from(s.cost_micros.max(0)).unwrap_or(0))
+                        .sum(),
+                };
+                let oldest = self
+                    .samples
+                    .iter()
+                    .filter(|s| s.at_ms > from && s.at_ms <= now_ms)
+                    .map(|s| s.at_ms)
+                    .min();
+                let pct = (used as f64 / l.cap as f64 * 100.0).clamp(0.0, 100.0);
+                (
+                    UsageWindow {
+                        id: format!("plan:{}", l.id),
+                        kind: l.period.kind(),
+                        label: format!("Plan cap ({})", l.unit.label()),
+                        used_percent: pct,
+                        resets_at_ms: oldest.map(|o| o + span),
+                        window_duration_mins: Some(l.period.minutes()),
+                        model_scope: None,
+                        provenance: Provenance::LocalPlanLimit,
+                    },
+                    used,
+                    l.cap,
+                )
+            })
+            .collect()
+    }
+
+    /// Every active window across the three tiers.
+    pub fn all_windows(&self, limits: &[PlanLimit], now_ms: i64) -> Vec<UsageWindow> {
+        let mut out: Vec<UsageWindow> = self.upstream.values().cloned().collect();
+        out.extend(self.passive.values().cloned());
+        out.extend(
+            self.plan_windows(limits, now_ms)
+                .into_iter()
+                .map(|(w, _, _)| w),
+        );
+        out
+    }
+
+    /// Highest used share among windows constraining `model`; `None` = unknown.
+    pub fn max_pct(&self, limits: &[PlanLimit], model: Option<&str>, now_ms: i64) -> Option<f64> {
+        self.all_windows(limits, now_ms)
+            .iter()
+            .filter(|w| w.applies_to(model))
+            .map(|w| w.used_percent)
+            .fold(None, |acc: Option<f64>, p| {
+                Some(acc.map_or(p, |a| a.max(p)))
+            })
+    }
+
+    /// Whether a hard block constrains `model`.
+    pub fn blocks(&self, model: Option<&str>) -> Option<&HardBlock> {
+        self.hard_block
+            .as_ref()
+            .filter(|b| match (&b.model, model) {
+                (None, _) => true,
+                (Some(bm), Some(m)) => bm == m,
+                (Some(_), None) => true,
+            })
+    }
+
+    /// Dashboard meters: `(live, passive, plan_cap)`.
+    pub fn meters(
+        &self,
+        limits: &[PlanLimit],
+        now_ms: i64,
+    ) -> (Meter, Meter, Option<(u64, u64, &'static str)>) {
+        let top = |ws: Vec<&UsageWindow>, observed: Option<i64>| {
+            ws.into_iter()
+                .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+                .map(|w| Meter {
+                    pct: Some(w.used_percent),
+                    resets_at: w.resets_at_ms,
+                    observed_at: observed,
+                })
+                .unwrap_or_default()
+        };
+        let mut live = top(self.upstream.values().collect(), self.last_success_ms);
+        if let Some(b) = &self.hard_block {
+            live = Meter {
+                pct: Some(100.0),
+                resets_at: b.resets_at_ms.or(live.resets_at),
+                observed_at: Some(b.observed_at_ms),
+            };
+        }
+        let plans = self.plan_windows(limits, now_ms);
+        let mut passive_ws: Vec<&UsageWindow> = self.passive.values().collect();
+        passive_ws.extend(plans.iter().map(|(w, _, _)| w));
+        let observed = self
+            .passive_observed_ms
+            .or(self.samples.last().map(|s| s.at_ms));
+        let passive = top(passive_ws, observed);
+        let cap = limits.first().and_then(|l| {
+            plans
+                .first()
+                .map(|(_, used, cap)| (*used, *cap, l.unit.label()))
+        });
+        (live, passive, cap)
+    }
+}
+
+/// Parses `retry-after`/reset header values: seconds, Go-style durations (`1m30s`, `250ms`) or
+/// RFC 3339 instants.
+pub fn parse_reset(raw: &str, now_ms: i64) -> Option<i64> {
+    if let Ok(secs) = raw.parse::<f64>() {
+        return secs.is_finite().then(|| now_ms + (secs * 1000.0) as i64);
+    }
+    if let Ok(t) = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+    {
+        return i64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok();
+    }
+    let mut total_ms = 0f64;
+    let mut num = String::new();
+    let mut chars = raw.chars().peekable();
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+            continue;
+        }
+        let value: f64 = num.parse().ok()?;
+        num.clear();
+        let unit_ms = match c {
+            'h' => 3_600_000.0,
+            'm' if chars.peek() == Some(&'s') => {
+                chars.next();
+                1.0
+            }
+            'm' => 60_000.0,
+            's' => 1_000.0,
+            _ => return None,
+        };
+        total_ms += value * unit_ms;
+        any = true;
+    }
+    if !num.is_empty() || !any {
+        return None;
+    }
+    Some(now_ms + total_ms as i64)
+}
+
+/// Non-intrusive poll scheduler (D3-3 AC3): one in-flight probe per account, a global cap,
+/// exponential backoff honoring `Retry-After`, and a bounded refresh near known resets. It
+/// never assumes new capacity — it only decides *when* to look.
+#[derive(Debug, Clone)]
+pub struct ProbeScheduler {
+    pub base_interval_ms: i64,
+    pub max_backoff_ms: i64,
+    pub reset_grace_ms: i64,
+    pub max_in_flight: usize,
+    entries: BTreeMap<String, SchedEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SchedEntry {
+    next_due_ms: i64,
+    in_flight: bool,
+    failures: u32,
+    paused: bool,
+}
+
+impl ProbeScheduler {
+    pub fn new(base_interval_ms: i64, max_in_flight: usize) -> Self {
+        ProbeScheduler {
+            base_interval_ms,
+            max_backoff_ms: base_interval_ms * 16,
+            reset_grace_ms: 30_000,
+            max_in_flight: max_in_flight.max(1),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn track(&mut self, id: &str, now_ms: i64) {
+        self.entries.entry(id.to_owned()).or_insert(SchedEntry {
+            next_due_ms: now_ms,
+            ..SchedEntry::default()
+        });
+    }
+
+    pub fn set_paused(&mut self, id: &str, paused: bool) {
+        if let Some(e) = self.entries.get_mut(id) {
+            e.paused = paused;
+        }
+    }
+
+    /// Claims due probes (marks them in flight), respecting the global cap.
+    pub fn claim_due(&mut self, now_ms: i64) -> Vec<String> {
+        let mut busy = self.entries.values().filter(|e| e.in_flight).count();
+        let mut out = Vec::new();
+        for (id, e) in &mut self.entries {
+            if busy >= self.max_in_flight {
+                break;
+            }
+            if !e.in_flight && !e.paused && e.next_due_ms <= now_ms {
+                e.in_flight = true;
+                busy += 1;
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+
+    /// Coalesces a manual refresh: due now unless already in flight. Returns whether queued.
+    pub fn request_refresh(&mut self, id: &str, now_ms: i64) -> bool {
+        match self.entries.get_mut(id) {
+            Some(e) if !e.in_flight => {
+                e.next_due_ms = now_ms;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Completes a successful probe; refreshes shortly after the earliest known reset.
+    pub fn complete_ok(&mut self, id: &str, now_ms: i64, resets: &[i64]) {
+        let base = self.base_interval_ms + jitter(id, self.base_interval_ms / 10);
+        let grace = self.reset_grace_ms;
+        if let Some(e) = self.entries.get_mut(id) {
+            e.in_flight = false;
+            e.failures = 0;
+            let mut next = now_ms + base;
+            if let Some(r) = resets.iter().filter(|r| **r > now_ms).min() {
+                next = next.min(r + grace);
+            }
+            e.next_due_ms = next;
+        }
+    }
+
+    /// Completes a failed probe with exponential backoff (at least `retry_after_ms`).
+    pub fn complete_err(&mut self, id: &str, now_ms: i64, retry_after_ms: Option<i64>) {
+        let (base, max) = (self.base_interval_ms, self.max_backoff_ms);
+        if let Some(e) = self.entries.get_mut(id) {
+            e.in_flight = false;
+            e.failures = e.failures.saturating_add(1);
+            let exp = base.saturating_mul(1i64 << e.failures.min(16)).min(max);
+            e.next_due_ms = now_ms + exp.max(retry_after_ms.unwrap_or(0));
+        }
+    }
+
+    pub fn next_due(&self, id: &str) -> Option<i64> {
+        self.entries.get(id).map(|e| e.next_due_ms)
+    }
+}
+
+/// Deterministic per-account jitter in `[0, spread)`.
+fn jitter(id: &str, spread: i64) -> i64 {
+    if spread <= 0 {
+        return 0;
+    }
+    let h = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    i64::try_from(h % u64::try_from(spread).unwrap_or(1)).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(id: &str, kind: WindowKind, pct: f64) -> UsageWindow {
+        UsageWindow {
+            id: id.into(),
+            kind,
+            label: String::new(),
+            used_percent: pct,
+            resets_at_ms: Some(10_000),
+            window_duration_mins: None,
+            model_scope: None,
+            provenance: Provenance::UpstreamProbe,
+        }
+    }
+
+    fn snap(at: i64, full: bool, windows: Vec<UsageWindow>) -> UsageSnapshot {
+        UsageSnapshot {
+            checked_at_ms: at,
+            full,
+            windows,
+            reset_credits: vec![],
+            zero_spend_cap: None,
+        }
+    }
+
+    #[test]
+    fn usage_contract_and_scope_matrix() {
+        let mut bad = w("weekly", WindowKind::Weekly, 101.0);
+        assert!(bad.validate().is_err());
+        bad.used_percent = f64::NAN;
+        assert!(bad.validate().is_err());
+        let mut scoped = w("weekly-opus", WindowKind::Weekly, 80.0);
+        scoped.model_scope = Some("opus".into());
+        let mut s = UsageState::new(1);
+        let mut snapshot = snap(
+            1,
+            true,
+            vec![w("session", WindowKind::Session, 20.0), scoped],
+        );
+        snapshot.zero_spend_cap = Some(true);
+        s.apply_probe(snapshot, 1).unwrap();
+        assert_eq!(s.max_pct(&[], Some("opus"), 1), Some(80.0));
+        assert_eq!(s.max_pct(&[], Some("sonnet"), 1), Some(20.0));
+        assert_eq!(s.zero_spend_cap, Some(true));
+        let json: serde_json::Value =
+            serde_json::from_str(r#"{"id":"m","kind":"monthly","used_percent":5}"#).unwrap();
+        let parsed: UsageWindow = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            parsed.resets_at_ms, None,
+            "missing reset instant is allowed"
+        );
+    }
+
+    #[test]
+    fn observation_merge_and_generation() {
+        let mut s = UsageState::new(1);
+        s.apply_probe(
+            snap(
+                10,
+                true,
+                vec![
+                    w("session", WindowKind::Session, 10.0),
+                    w("weekly", WindowKind::Weekly, 40.0),
+                ],
+            ),
+            1,
+        )
+        .unwrap();
+        // Sparse merge by id.
+        s.apply_probe(
+            snap(20, false, vec![w("weekly", WindowKind::Weekly, 50.0)]),
+            1,
+        )
+        .unwrap();
+        assert_eq!(s.upstream.len(), 2);
+        assert_eq!(s.upstream["weekly"].used_percent, 50.0);
+        // Out-of-order sample is rejected.
+        let (r, _) = s
+            .apply_probe(
+                snap(15, true, vec![w("weekly", WindowKind::Weekly, 1.0)]),
+                1,
+            )
+            .unwrap();
+        assert_eq!(r, ProbeApply::RejectedOutOfOrder);
+        // Failure keeps last-good, marked stale.
+        s.probe_failed(1, "timeout token=abc123", 30);
+        assert!(s.stale);
+        assert_eq!(s.upstream.len(), 2);
+        // Old generation rejected after re-auth, which cleared readings.
+        s.reauth(2);
+        assert!(s.upstream.is_empty());
+        let (r, _) = s
+            .apply_probe(
+                snap(40, true, vec![w("weekly", WindowKind::Weekly, 1.0)]),
+                1,
+            )
+            .unwrap();
+        assert_eq!(r, ProbeApply::RejectedStaleGeneration);
+        // Empty full snapshot clears bars.
+        s.apply_probe(
+            snap(50, true, vec![w("weekly", WindowKind::Weekly, 1.0)]),
+            2,
+        )
+        .unwrap();
+        s.apply_probe(snap(60, true, vec![]), 2).unwrap();
+        assert!(s.upstream.is_empty());
+        // Unsupported clears Tier 1 but keeps Tier 2.
+        s.ingest_headers(
+            &[
+                ("x-ratelimit-limit-requests".into(), "100".into()),
+                ("x-ratelimit-remaining-requests".into(), "25".into()),
+                ("x-ratelimit-reset-requests".into(), "1m30s".into()),
+            ],
+            1_000,
+        );
+        s.probe_unsupported();
+        assert_eq!(s.passive["passive:requests"].used_percent, 75.0);
+        assert_eq!(s.passive["passive:requests"].resets_at_ms, Some(91_000));
+        assert_eq!(s.max_pct(&[], None, 1_000), Some(75.0));
+    }
+
+    #[test]
+    fn hard_block_needs_verified_recovery() {
+        let mut s = UsageState::new(1);
+        s.record_quota_error(
+            Some("weekly".into()),
+            Some(WindowKind::Weekly),
+            None,
+            Some(5_000),
+            100,
+        );
+        assert!(s.blocks(None).is_some());
+        // Sparse probe without the window does not clear it.
+        let (_, e) = s
+            .apply_probe(
+                snap(200, false, vec![w("session", WindowKind::Session, 5.0)]),
+                1,
+            )
+            .unwrap();
+        assert!(!e.recovered);
+        assert!(s.blocks(None).is_some());
+        // Still exhausted.
+        let (_, e) = s
+            .apply_probe(
+                snap(300, true, vec![w("weekly", WindowKind::Weekly, 100.0)]),
+                1,
+            )
+            .unwrap();
+        assert!(!e.recovered);
+        // Verified recovery.
+        let (_, e) = s
+            .apply_probe(
+                snap(400, true, vec![w("weekly", WindowKind::Weekly, 3.0)]),
+                1,
+            )
+            .unwrap();
+        assert!(e.recovered);
+        assert!(s.blocks(None).is_none());
+        // A probe at 100% creates a block by itself.
+        let (_, e) = s
+            .apply_probe(
+                snap(500, true, vec![w("weekly", WindowKind::Weekly, 100.0)]),
+                1,
+            )
+            .unwrap();
+        assert!(e.newly_exhausted);
+    }
+
+    #[test]
+    fn transient_circuit_and_plan_limits() {
+        let mut s = UsageState::new(1);
+        assert!(!s.record_transient(0, 3, 300_000, 60_000, None));
+        assert!(!s.record_transient(1_000, 3, 300_000, 60_000, None));
+        assert!(s.record_transient(2_000, 3, 300_000, 60_000, Some(120_000)));
+        assert_eq!(s.circuit_open_until(2_500), Some(122_000));
+        // Streak outside the window restarts.
+        let mut s2 = UsageState::new(1);
+        s2.record_transient(0, 3, 1_000, 60_000, None);
+        s2.record_transient(10, 3, 1_000, 60_000, None);
+        assert!(!s2.record_transient(5_000, 3, 1_000, 60_000, None));
+
+        let limits = vec![PlanLimit {
+            id: "5h-tokens".into(),
+            period: PlanPeriod::FiveHour,
+            unit: PlanUnit::Tokens,
+            cap: 1_000,
+        }];
+        s.record_sample(UsageSample {
+            at_ms: 1_000,
+            tokens: 300,
+            requests: 1,
+            cost_micros: 0,
+        });
+        s.record_sample(UsageSample {
+            at_ms: 2_000,
+            tokens: 200,
+            requests: 1,
+            cost_micros: 0,
+        });
+        let pw = s.plan_windows(&limits, 3_000);
+        assert_eq!(pw[0].1, 500);
+        assert_eq!(pw[0].0.used_percent, 50.0);
+        assert_eq!(pw[0].0.provenance, Provenance::LocalPlanLimit);
+        // Samples age out of the rolling window.
+        let later = 1_000 + 300 * 60_000 + 1;
+        assert_eq!(s.plan_windows(&limits, later)[0].1, 200);
+    }
+
+    #[test]
+    fn poll_backoff_and_reset_clock() {
+        let mut p = ProbeScheduler::new(60_000, 1);
+        p.track("a", 0);
+        p.track("b", 0);
+        let first = p.claim_due(0);
+        assert_eq!(first.len(), 1, "global cap");
+        assert!(p.claim_due(0).is_empty(), "one in flight");
+        assert!(
+            !p.request_refresh(&first[0], 0),
+            "in-flight refresh coalesces"
+        );
+        p.complete_ok(&first[0], 0, &[10_000]);
+        assert_eq!(p.next_due(&first[0]), Some(40_000), "refresh near reset");
+        let second = p.claim_due(0);
+        assert_eq!(second.len(), 1);
+        p.complete_err(&second[0], 0, Some(500_000));
+        assert_eq!(p.next_due(&second[0]), Some(500_000), "Retry-After honored");
+        p.set_paused("a", true);
+        assert!(p.claim_due(1_000_000).iter().all(|id| id != "a"));
+        assert_eq!(parse_reset("250ms", 0), Some(250));
+        assert_eq!(parse_reset("2", 0), Some(2_000));
+        assert_eq!(parse_reset("bogus", 0), None);
+    }
+}

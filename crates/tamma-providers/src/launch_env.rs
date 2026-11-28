@@ -1,0 +1,364 @@
+//! Restricted provider launch environments (D3-1 AC3).
+//!
+//! A provider process starts from an **empty** environment. Only a documented allowlist of base
+//! OS values is copied from the daemon's ambient environment; isolation variables (`HOME`,
+//! `USERPROFILE`, XDG dirs, temp dirs, the harness config dir) point into the instance's private
+//! profile; and credentials arrive only through the instance's explicit binding. Inherited
+//! provider/cloud tokens, agent sockets and loader/runtime injection variables never reach the
+//! child — matching is ASCII case-insensitive so mixed-case Windows names cannot slip through.
+
+use std::collections::BTreeMap;
+
+use crate::error::HubError;
+use crate::profiles::InstanceProfile;
+use crate::registry::ProviderInstance;
+
+/// Base OS values a provider may inherit.
+pub const BASE_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TERM",
+    "COLORTERM",
+    "TZ",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// Variables the launcher owns; overrides may not set them.
+const ISOLATION_VARS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GEMINI_HOME",
+    "PATH",
+];
+
+/// Exact names that inject code, leak sockets or carry ambient credentials.
+const FORBIDDEN_EXACT: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "KUBECONFIG",
+    "DOCKER_CONFIG",
+    "NPM_CONFIG_USERCONFIG",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+];
+
+/// Prefixes for loader injection and cloud/provider credential families.
+const FORBIDDEN_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "AWS_",
+    "AZURE_",
+    "GCLOUD_",
+    "CLOUDSDK_",
+    "ANTHROPIC_",
+    "OPENAI_",
+    "CLAUDE_",
+    "CODEX_",
+    "GEMINI_",
+    "GOOGLE_",
+    "OPENROUTER_",
+    "VERTEX_",
+    "BEDROCK_",
+];
+
+/// Substrings marking credential-shaped variables.
+const FORBIDDEN_MARKERS: &[&str] = &[
+    "API_KEY",
+    "APIKEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "SESSION_KEY",
+    "AUTH",
+];
+
+fn upper(s: &str) -> String {
+    s.to_ascii_uppercase()
+}
+
+/// Whether an override key is forbidden (case-insensitive).
+pub fn is_forbidden_override(key: &str) -> bool {
+    let k = upper(key);
+    ISOLATION_VARS.contains(&k.as_str())
+        || FORBIDDEN_EXACT.contains(&k.as_str())
+        || FORBIDDEN_PREFIXES.iter().any(|p| k.starts_with(p))
+        || FORBIDDEN_MARKERS.iter().any(|m| k.contains(m))
+}
+
+/// Validates explicit per-instance overrides at registration time.
+pub fn validate_overrides(env: &BTreeMap<String, String>) -> Result<(), HubError> {
+    if env.len() > 64 {
+        return Err(HubError::invalid("at most 64 environment overrides"));
+    }
+    for (k, v) in env {
+        let key_ok = !k.is_empty()
+            && k.len() <= 128
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'(' || b == b')');
+        if !key_ok || v.len() > 4096 || v.contains('\0') {
+            return Err(HubError::invalid(format!(
+                "invalid environment override `{k}`"
+            )));
+        }
+        if is_forbidden_override(k) {
+            return Err(HubError::invalid(format!(
+                "environment override `{k}` is not allowed: isolation, injection and credential variables are controlled by the launcher (bind credentials explicitly instead)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A fully resolved child environment. `Debug` never prints the secret value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LaunchEnv {
+    vars: BTreeMap<String, String>,
+    secret_keys: Vec<String>,
+}
+
+impl std::fmt::Debug for LaunchEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.redacted()).finish()
+    }
+}
+
+impl LaunchEnv {
+    pub fn vars(&self) -> &BTreeMap<String, String> {
+        &self.vars
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.vars.get(key).map(String::as_str)
+    }
+
+    /// Diagnostic view with credential values replaced.
+    pub fn redacted(&self) -> BTreeMap<String, String> {
+        self.vars
+            .iter()
+            .map(|(k, v)| {
+                let v = if self.secret_keys.contains(k) {
+                    tamma_core::redact::REDACTED.to_owned()
+                } else {
+                    v.clone()
+                };
+                (k.clone(), v)
+            })
+            .collect()
+    }
+
+    /// Builds the environment for one instance.
+    ///
+    /// * `ambient` — the daemon's environment (only allowlisted values are copied);
+    /// * `secret` — the resolved explicit credential, delivered via the driver's API-key variable.
+    pub fn build(
+        instance: &ProviderInstance,
+        profile: &InstanceProfile,
+        ambient: &[(String, String)],
+        secret: Option<&str>,
+    ) -> LaunchEnv {
+        let mut vars = BTreeMap::new();
+        for (k, v) in ambient {
+            let ku = upper(k);
+            if BASE_ALLOWLIST.contains(&ku.as_str()) && !v.contains('\0') {
+                // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
+                vars.insert(ku, v.clone());
+            }
+        }
+        let p = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        vars.insert("HOME".into(), p(&profile.home));
+        vars.insert("XDG_CONFIG_HOME".into(), p(&profile.config));
+        vars.insert("XDG_DATA_HOME".into(), p(&profile.data));
+        vars.insert("XDG_CACHE_HOME".into(), p(&profile.cache));
+        vars.insert("XDG_STATE_HOME".into(), p(&profile.state));
+        vars.insert("TMPDIR".into(), p(&profile.tmp));
+        if cfg!(windows) {
+            vars.insert("USERPROFILE".into(), p(&profile.home));
+            vars.insert("APPDATA".into(), p(&profile.config));
+            vars.insert("LOCALAPPDATA".into(), p(&profile.data));
+            vars.insert("TEMP".into(), p(&profile.tmp));
+            vars.insert("TMP".into(), p(&profile.tmp));
+        }
+        if let (Some(var), Some(dir)) = (instance.driver.profile_env_var(), &profile.driver_home) {
+            vars.insert(var.into(), p(dir));
+        }
+        for (k, v) in &instance.env {
+            // Defense in depth: overrides were validated at registration.
+            if !is_forbidden_override(k) {
+                vars.insert(k.clone(), v.clone());
+            }
+        }
+        let mut secret_keys = Vec::new();
+        if let (Some(secret), Some(var)) = (secret, instance.driver.api_key_env_var()) {
+            vars.insert(var.into(), secret.to_owned());
+            secret_keys.push(var.to_owned());
+        }
+        LaunchEnv { vars, secret_keys }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::ProviderInstanceId;
+    use crate::profiles::ProfileLayout;
+    use crate::registry::{InstanceSpec, Registry};
+
+    fn canaries() -> Vec<(String, String)> {
+        [
+            ("PATH", "/usr/bin:/bin"),
+            ("LANG", "en_US.UTF-8"),
+            ("HOME", "/real/home"),
+            ("ANTHROPIC_API_KEY", "canary-anthropic"),
+            ("Anthropic_Api_Key", "canary-mixed"),
+            ("OPENAI_API_KEY", "canary-openai"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/canary.json"),
+            ("AWS_SECRET_ACCESS_KEY", "canary-aws"),
+            ("GH_TOKEN", "canary-gh"),
+            ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+            ("LD_PRELOAD", "/evil.so"),
+            ("DYLD_INSERT_LIBRARIES", "/evil.dylib"),
+            ("NODE_OPTIONS", "--require /evil.js"),
+            ("CLAUDE_CONFIG_DIR", "/real/.claude"),
+            ("Path", "C:\\Windows"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+    }
+
+    #[test]
+    fn ambient_environment_canaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let mut spec = InstanceSpec {
+            instance_id: "claude-work".into(),
+            driver: "claude".into(),
+            ..InstanceSpec::default()
+        };
+        spec.env
+            .insert("CLAUDE_CODE_DISABLE_TELEMETRY_X".into(), "1".into());
+        // ^ forbidden by the CLAUDE_ prefix rule.
+        assert!(reg.create(spec.clone(), 1).is_err());
+        spec.env.clear();
+        spec.env.insert("MY_FEATURE_FLAG".into(), "on".into());
+        let inst = reg.create(spec, 1).unwrap().clone();
+        let id = ProviderInstanceId::parse("claude-work").unwrap();
+        let profile = layout.ensure(&id, &inst.driver).unwrap();
+        let env = LaunchEnv::build(&inst, &profile, &canaries(), None);
+        let vars = env.vars();
+        for (k, v) in vars {
+            assert!(!v.contains("canary"), "{k} leaked a canary");
+            assert!(!v.contains("evil"), "{k} leaked an injection");
+        }
+        for k in [
+            "ANTHROPIC_API_KEY",
+            "Anthropic_Api_Key",
+            "SSH_AUTH_SOCK",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "GH_TOKEN",
+        ] {
+            assert!(!vars.contains_key(k), "{k} must be stripped");
+        }
+        assert_eq!(env.get("HOME").unwrap(), profile.home.to_string_lossy());
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").unwrap(),
+            profile.driver_home.as_ref().unwrap().to_string_lossy()
+        );
+        assert_eq!(env.get("MY_FEATURE_FLAG"), Some("on"));
+        assert_eq!(env.get("LANG"), Some("en_US.UTF-8"));
+        // Mixed-case `Path` folds onto the canonical key instead of adding a second entry.
+        assert_eq!(
+            vars.keys()
+                .filter(|k| k.eq_ignore_ascii_case("path"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn explicit_credential_only_via_binding_and_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "api-work".into(),
+                    driver: "anthropicApi".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let without = LaunchEnv::build(&inst, &profile, &canaries(), None);
+        assert!(without.get("ANTHROPIC_API_KEY").is_none());
+        let with = LaunchEnv::build(&inst, &profile, &canaries(), Some("bound-fake-value"));
+        assert_eq!(with.get("ANTHROPIC_API_KEY"), Some("bound-fake-value"));
+        let shown = format!("{with:?}");
+        assert!(!shown.contains("bound-fake-value"));
+        assert!(shown.contains(tamma_core::redact::REDACTED));
+    }
+
+    #[test]
+    fn override_rules_are_case_insensitive() {
+        for k in [
+            "ld_preload",
+            "Node_Options",
+            "home",
+            "my_api_key",
+            "githubToken",
+        ] {
+            assert!(is_forbidden_override(k), "{k}");
+        }
+        assert!(!is_forbidden_override("MY_FEATURE_FLAG"));
+    }
+}

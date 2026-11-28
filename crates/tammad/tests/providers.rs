@@ -1,0 +1,762 @@
+//! Epic D3 end-to-end daemon tests: `provider.*` RPC against deterministic scripted drivers.
+//!
+//! No paid accounts, binaries or network: every provider is a [`ScriptedFactory`] account and
+//! the ambient environment is a fixed canary set.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use serde_json::{json, Value};
+use tamma_core::ErrorCode;
+use tamma_providers::driver::ProviderError;
+use tamma_providers::drivers::{RedeemMode, ScriptedFactory};
+use tamma_providers::usage::{ResetCredit, UsageSnapshot, UsageWindow, WindowKind};
+use tamma_providers::{AmbientEnv, HubConfig};
+use tammad::{Client, RunningDaemon};
+
+const SECRET: &str = "fake-api-credential-for-tests";
+
+fn canaries() -> Vec<(String, String)> {
+    [
+        ("PATH", "/usr/bin:/bin"),
+        ("LANG", "C.UTF-8"),
+        ("HOME", "/real/home/of/user"),
+        ("ANTHROPIC_API_KEY", "ambient-canary-anthropic"),
+        ("OPENAI_API_KEY", "ambient-canary-openai"),
+        ("Anthropic_Api_Key", "ambient-canary-mixed"),
+        ("SSH_AUTH_SOCK", "/tmp/ambient-canary.sock"),
+        ("LD_PRELOAD", "/ambient-canary.so"),
+        ("CLAUDE_CONFIG_DIR", "/real/home/of/user/.claude"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+    .collect()
+}
+
+async fn start(home: &Home, factory: &Arc<ScriptedFactory>) -> RunningDaemon {
+    let mut config = home.config();
+    config.providers = HubConfig {
+        providers_dir: home.root.path().join("providers"),
+        factory: factory.clone(),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: AmbientEnv::Fixed(canaries()),
+    };
+    tammad::start(config).await.unwrap()
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn code(err: &tammad::ClientError) -> Option<ErrorCode> {
+    err.rpc().and_then(|e| e.kind())
+}
+
+async fn all_events(c: &mut Client) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut after = "0".to_owned();
+    loop {
+        let page = c
+            .call("events.replay", json!({"after_seq": after, "limit": 128}))
+            .await
+            .unwrap();
+        out.extend(page["events"].as_array().unwrap().iter().cloned());
+        if page["has_more"] != true {
+            return out;
+        }
+        after = page["next_after_seq"].as_str().unwrap().to_owned();
+    }
+}
+
+fn of_type<'a>(events: &'a [Value], ty: &str) -> Vec<&'a Value> {
+    events.iter().filter(|e| e["type"] == ty).collect()
+}
+
+async fn register(c: &mut Client, params: Value) -> Value {
+    c.call("provider.account.register", params).await.unwrap()
+}
+
+fn weekly(pct: f64, at: i64) -> UsageSnapshot {
+    UsageSnapshot {
+        checked_at_ms: at,
+        full: true,
+        windows: vec![
+            UsageWindow {
+                id: "session".into(),
+                kind: WindowKind::Session,
+                label: "5h".into(),
+                used_percent: 10.0,
+                resets_at_ms: Some(at + 3_600_000),
+                window_duration_mins: Some(300),
+                model_scope: None,
+                provenance: tamma_providers::usage::Provenance::UpstreamProbe,
+            },
+            UsageWindow {
+                id: "weekly".into(),
+                kind: WindowKind::Weekly,
+                label: "weekly".into(),
+                used_percent: pct,
+                resets_at_ms: Some(at + 86_400_000),
+                window_duration_mins: Some(10_080),
+                model_scope: None,
+                provenance: tamma_providers::usage::Provenance::UpstreamProbe,
+            },
+        ],
+        reset_credits: vec![],
+        zero_spend_cap: None,
+    }
+}
+
+#[tokio::test]
+async fn multi_account_isolation_registry_and_restart() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    let features = &c.ack.as_ref().unwrap().capabilities.features;
+    assert!(features.iter().any(|f| f == "providers"));
+
+    register(&mut c, json!({"instance_id": "claude-work", "driver": "claude", "account": "work", "plan": "max", "models": ["claude-opus-5-5"]})).await;
+    register(&mut c, json!({"instance_id": "claude-personal", "driver": "claude", "account": "personal", "plan": "pro", "models": ["claude-opus-5-5"]})).await;
+    let api = register(
+        &mut c,
+        json!({"instance_id": "api-work", "driver": "anthropicApi", "models": ["claude-sonnet-5-5"],
+               "credential": {"source": "inline", "value": SECRET}}),
+    )
+    .await;
+    assert_eq!(api["credential"]["source"], "vault");
+    assert_eq!(api["billing"], "api");
+    assert!(
+        !api.to_string().contains(SECRET),
+        "secrets are never echoed"
+    );
+
+    // Case-colliding alias and forbidden overrides are rejected.
+    let err = c
+        .call(
+            "provider.account.register",
+            json!({"instance_id": "Claude-Work", "driver": "claude"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::Conflict));
+    let err = c
+        .call("provider.account.register", json!({"instance_id": "x", "driver": "claude", "env": {"NODE_OPTIONS": "--require evil"}}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::InvalidParams));
+
+    for (id, project, model) in [
+        ("claude-work", "work", "claude-opus-5-5"),
+        ("claude-personal", "personal", "claude-opus-5-5"),
+        ("api-work", "api", "claude-sonnet-5-5"),
+    ] {
+        c.call(
+            "provider.routing.chain.set",
+            json!({"chain": {"id": format!("{project}-chain"), "scope": {"project": project}, "entries": [{"instance_id": id, "model": model}]}}),
+        )
+        .await
+        .unwrap();
+        let r = c
+            .call("provider.turn.run", json!({"workflow_id": format!("wf-{project}"), "project_id": project, "input": "hello", "max_output_tokens": 64}))
+            .await
+            .unwrap();
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["selected"]["instance_id"], id);
+    }
+
+    let env_of = |id: &str| factory.account(id).env_seen().last().cloned().unwrap();
+    let (work, personal, api_env) = (
+        env_of("claude-work"),
+        env_of("claude-personal"),
+        env_of("api-work"),
+    );
+    let providers_dir = home.root.path().join("providers");
+    assert!(work["HOME"].starts_with(providers_dir.join("claude-work").to_str().unwrap()));
+    assert!(personal["HOME"].starts_with(providers_dir.join("claude-personal").to_str().unwrap()));
+    assert_ne!(work["CLAUDE_CONFIG_DIR"], personal["CLAUDE_CONFIG_DIR"]);
+    for env in [&work, &personal, &api_env] {
+        for (k, v) in env {
+            assert!(
+                !v.contains("ambient-canary"),
+                "{k} leaked an ambient canary"
+            );
+        }
+        assert!(!env.contains_key("SSH_AUTH_SOCK") && !env.contains_key("LD_PRELOAD"));
+    }
+    assert!(
+        !work.contains_key("ANTHROPIC_API_KEY"),
+        "no ambient fallback for subscriptions"
+    );
+    assert_eq!(
+        api_env["ANTHROPIC_API_KEY"], SECRET,
+        "explicit binding only"
+    );
+
+    let status = c
+        .call(
+            "provider.account.status",
+            json!({"instance_id": "claude-work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["health"]["status"], "healthy");
+    assert_eq!(status["capabilities"]["protocol"], "scripted");
+    assert_eq!(
+        factory.account("claude-work").counters().sessions_started,
+        1,
+        "health starts no session"
+    );
+
+    // Removal: stale generation rejected, tombstone blocks reuse, profile purged.
+    let err = c
+        .call(
+            "provider.account.remove",
+            json!({"instance_id": "claude-personal", "expected_generation": 9}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::Conflict));
+    c.call(
+        "provider.account.remove",
+        json!({"instance_id": "claude-personal", "expected_generation": 1}),
+    )
+    .await
+    .unwrap();
+    assert!(!providers_dir.join("claude-personal").exists());
+    let err = c
+        .call(
+            "provider.account.register",
+            json!({"instance_id": "claude-personal", "driver": "codex"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::Conflict));
+
+    // Events: projected account shapes, no secrets or machine paths.
+    let events = all_events(&mut c).await;
+    let updates = of_type(&events, "PROVIDER.QUOTA.UPDATED");
+    let u = updates
+        .iter()
+        .find(|e| e["payload"]["accountId"] == "claude-work")
+        .unwrap();
+    assert_eq!(u["payload"]["provider"], "claude");
+    assert_eq!(u["payload"]["account"], "work");
+    assert!(u["payload"]["live"].is_object() && u["payload"]["passive"].is_object());
+    assert!(u["tags"].to_string().contains("providerInstanceId"));
+    assert_eq!(of_type(&events, "PROVIDER.ACCOUNT.REGISTERED").len(), 3);
+    assert_eq!(of_type(&events, "PROVIDER.ACCOUNT.REMOVED").len(), 1);
+    let all = serde_json::to_string(&events).unwrap();
+    assert!(!all.contains(SECRET));
+    assert!(
+        !all.contains(home.root.path().to_str().unwrap()),
+        "no machine paths in events"
+    );
+
+    // Restart preserves bindings and tombstones.
+    drop(c);
+    daemon.shutdown().await;
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    let list = c
+        .call("provider.account.list", json!({"include_removed": true}))
+        .await
+        .unwrap();
+    let accounts = list["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 3);
+    assert!(accounts
+        .iter()
+        .any(|a| a["instance_id"] == "claude-personal" && a["state"] == "removed"));
+    let r = c
+        .call("provider.turn.run", json!({"workflow_id": "wf-api", "project_id": "api", "input": "again", "max_output_tokens": 64}))
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "completed");
+    assert_eq!(env_of("api-work")["ANTHROPIC_API_KEY"], SECRET);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn weekly_exhaustion_failover_handoff_and_verified_switchback() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register(&mut c, json!({"instance_id": "claude-work", "driver": "claude", "account": "work", "models": ["claude-opus-5-5"]})).await;
+    register(&mut c, json!({"instance_id": "codex-work", "driver": "codex", "account": "work", "models": ["gpt-6.2-astra"]})).await;
+    let chain = c
+        .call(
+            "provider.routing.chain.set",
+            json!({
+                "expected_revision": 0,
+                "tiers": [{"id": "frontier-architect", "models": ["claude-opus-5-5", "gpt-6.2-astra"]}],
+                "chain": {"id": "coding", "scope": {"role": "coder"}, "entries": [
+                    {"instance_id": "claude-work", "model": "claude-opus-5-5", "tier": "frontier-architect"},
+                    {"instance_id": "codex-work", "model": "gpt-6.2-astra", "tier": "frontier-architect"}
+                ]}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chain["revision"], 1);
+
+    let turn = |input: &str| json!({"workflow_id": "wf-1", "role": "coder", "task": "implement feature", "input": input});
+    for i in 1..=2 {
+        let r = c
+            .call("provider.turn.run", turn(&format!("step {i}")))
+            .await
+            .unwrap();
+        assert_eq!(r["selected"]["instance_id"], "claude-work");
+    }
+    let claude = factory.account("claude-work");
+    let codex = factory.account("codex-work");
+    let claude_thread = claude.requests()[1].native_thread_id.clone().unwrap();
+
+    // Scripted weekly exhaustion → automatic cross-vendor failover with a full handoff.
+    claude.fail_next_turn(ProviderError::quota(
+        "weekly",
+        WindowKind::Weekly,
+        Some(now_ms() + 86_400_000),
+    ));
+    let r = c.call("provider.turn.run", turn("step 3")).await.unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "codex-work");
+    assert_eq!(r["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(r["handoff"]["strategy"], "full");
+    assert_eq!(r["handoff"]["covered_runs"], json!([1, 2]));
+    let codex_req = codex.requests()[0].clone();
+    assert_eq!(codex_req.input, "step 3", "user input carried separately");
+    assert!(codex_req
+        .handoff
+        .as_ref()
+        .unwrap()
+        .summary
+        .contains("step 2"));
+
+    let r = c.call("provider.turn.run", turn("step 4")).await.unwrap();
+    assert_eq!(r["selected"]["instance_id"], "codex-work");
+    assert!(r["handoff"].is_null(), "codex already covers every run");
+
+    // A probe still showing 100% is not a recovery; a past-looking reset is not trusted either.
+    let t0 = now_ms() + 1_000;
+    claude.set_probe(Ok(weekly(100.0, t0)));
+    let p = c
+        .call(
+            "provider.quota.probe",
+            json!({"instance_id": "claude-work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p["recovered"], false);
+    assert_eq!(p["usage"]["status"], "exhausted");
+    assert_eq!(p["usage"]["windows"][0]["badge"], "Live");
+
+    // Verified recovery → automatic switch-back at this safe (idle) boundary.
+    claude.set_probe(Ok(weekly(12.0, t0 + 1_000)));
+    let p = c
+        .call(
+            "provider.quota.probe",
+            json!({"instance_id": "claude-work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p["recovered"], true);
+    assert_eq!(p["usage"]["status"], "active");
+
+    // The resumed native thread receives only the missed runs.
+    let r = c.call("provider.turn.run", turn("step 5")).await.unwrap();
+    assert_eq!(r["selected"]["instance_id"], "claude-work");
+    assert_eq!(r["handoff"]["strategy"], "delta");
+    assert_eq!(r["handoff"]["covered_runs"], json!([3, 4]));
+    let last = claude.requests().last().cloned().unwrap();
+    assert_eq!(
+        last.native_thread_id.as_deref(),
+        Some(claude_thread.as_str())
+    );
+    let summary = last.handoff.unwrap().summary;
+    assert!(
+        summary.contains("step 3") && summary.contains("step 4") && !summary.contains("step 2")
+    );
+
+    let plan = c
+        .call(
+            "provider.handoff.plan",
+            json!({"workflow_id": "wf-1", "target_instance_id": "codex-work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan["strategy"], "delta");
+    assert_eq!(plan["covered_runs"], json!([5]));
+
+    let events = all_events(&mut c).await;
+    let ex = of_type(&events, "PROVIDER.QUOTA.EXHAUSTED");
+    assert_eq!(ex.len(), 1);
+    assert_eq!(ex[0]["payload"]["accountId"], "claude-work");
+    assert_eq!(ex[0]["payload"]["to"], "codex-work");
+    assert_eq!(ex[0]["payload"]["task"], "implement feature");
+    assert_eq!(ex[0]["payload"]["window"], "weekly");
+    let rec = of_type(&events, "PROVIDER.QUOTA.RECOVERED");
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0]["payload"]["accountId"], "claude-work");
+    assert_eq!(rec[0]["payload"]["switchedFrom"], "codex-work");
+    assert_eq!(of_type(&events, "PROVIDER.SWITCHBACK.COMPLETED").len(), 1);
+    let trig = of_type(&events, "PROVIDER.FAILOVER.TRIGGERED");
+    assert_eq!(trig.len(), 1);
+    assert_eq!(trig[0]["payload"]["chainRevision"], 1);
+    assert!(trig[0]["payload"]["decisions"].as_array().unwrap().len() == 2);
+    let prepared = of_type(&events, "CONTEXT_HANDOFF.PREPARE.SUCCEEDED");
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[1]["payload"]["strategy"], "delta");
+    // Causal order: exhausted before the replacement turn completed.
+    let pos = |ty: &str| events.iter().position(|e| e["type"] == ty).unwrap();
+    assert!(pos("PROVIDER.FAILOVER.TRIGGERED") < pos("PROVIDER.QUOTA.EXHAUSTED"));
+    assert!(pos("PROVIDER.QUOTA.EXHAUSTED") < pos("CONTEXT_HANDOFF.PREPARE.SUCCEEDED"));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn hard_budget_veto_and_ledger_buckets() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register(&mut c, json!({"instance_id": "api-work", "driver": "anthropicApi", "credential": {"source": "inline", "value": SECRET}})).await;
+    register(
+        &mut c,
+        json!({"instance_id": "claude-work", "driver": "claude"}),
+    )
+    .await;
+    c.call(
+        "provider.routing.chain.set",
+        json!({"chain": {"id": "paid", "scope": {"project": "billing"}, "entries": [{"instance_id": "api-work", "model": "claude-sonnet-5-5"}]}}),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "provider.routing.chain.set",
+        json!({"chain": {"id": "sub", "scope": {"project": "sub"}, "entries": [{"instance_id": "claude-work", "model": "claude-sonnet-5-5"}]}}),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "provider.budget.set",
+        json!({
+            "prices": {"version": "2026-11", "models": {"claude-sonnet-5-5": {"input_per_mtok": 3_000_000, "output_per_mtok": 15_000_000}}},
+            "scope": "project:billing", "period": "daily", "hard_limit_micros": 10_000, "soft_limit_micros": 1
+        }),
+    )
+    .await
+    .unwrap();
+    let err = c
+        .call(
+            "provider.budget.set",
+            json!({"scope": "team:x", "hard_limit_micros": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::InvalidParams));
+
+    // Estimate above the hard cap: vetoed before admission; the driver is never called.
+    let r = c
+        .call("provider.turn.run", json!({"workflow_id": "wf-b", "project_id": "billing", "input": "big job", "max_output_tokens": 10_000}))
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_eq!(r["suspension"]["reason"], "all_candidates_unavailable");
+    assert!(r["suspension"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("budget veto"));
+    // Unknown estimate under a hard cap is denied too.
+    let r = c
+        .call(
+            "provider.turn.run",
+            json!({"workflow_id": "wf-b", "project_id": "billing", "input": "unbounded"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "suspended");
+    assert!(r["suspension"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("finite"));
+    assert_eq!(factory.account("api-work").counters().turns, 0);
+
+    // A bounded request fits: estimated spend lands in `estimated_usd`.
+    let r = c
+        .call("provider.turn.run", json!({"workflow_id": "wf-b", "project_id": "billing", "input": "small job", "max_output_tokens": 100}))
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    // Subscription usage is valued separately and never touches cash.
+    let r = c
+        .call(
+            "provider.turn.run",
+            json!({"workflow_id": "wf-s", "project_id": "sub", "input": "subscription job"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "completed");
+
+    let status = c.call("provider.budget.status", json!({})).await.unwrap();
+    let est = status["totals"]["estimated_usd"]["micros"]
+        .as_i64()
+        .unwrap();
+    let imputed = status["totals"]["imputed_subscription_value_usd"]["micros"]
+        .as_i64()
+        .unwrap();
+    assert!(est > 0 && imputed > 0);
+    assert_eq!(status["totals"]["actual_usd"]["micros"], 0);
+    let b = &status["budgets"][0];
+    assert_eq!(
+        b["spent_micros"].as_i64().unwrap(),
+        est,
+        "imputed value excluded from cash"
+    );
+    assert_eq!(b["held_micros"], 0, "hold released on settle");
+
+    let events = all_events(&mut c).await;
+    assert!(!of_type(&events, "PROVIDER_FAILOVER.CHAIN.EXHAUSTED").is_empty());
+    assert!(of_type(&events, "BUDGET.RESERVE.DENIED")
+        .iter()
+        .any(|e| e["payload"]["stage"] == "admission"));
+    assert_eq!(
+        of_type(&events, "BUDGET.ALERT.TRIGGERED").len(),
+        1,
+        "soft alert fires once"
+    );
+    let buckets: Vec<&Value> = of_type(&events, "COST.USAGE.RECORDED")
+        .iter()
+        .map(|e| &e["payload"]["bucket"])
+        .collect();
+    assert!(buckets.contains(&&json!("estimated_usd")));
+    assert!(buckets.contains(&&json!("imputed_subscription_value_usd")));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn idempotent_explicit_credit_redemption() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register(
+        &mut c,
+        json!({"instance_id": "codex-work", "driver": "codex"}),
+    )
+    .await;
+    let codex = factory.account("codex-work");
+    codex.set_credits(&["credit-1", "credit-2"]);
+    let credits = vec![
+        ResetCredit {
+            id: "credit-1".into(),
+            label: "Weekly reset".into(),
+            window_id: Some("weekly".into()),
+            expires_at_ms: None,
+        },
+        ResetCredit {
+            id: "credit-2".into(),
+            label: "Weekly reset".into(),
+            window_id: Some("weekly".into()),
+            expires_at_ms: None,
+        },
+    ];
+    let t0 = now_ms();
+    let mut snap = weekly(100.0, t0);
+    snap.reset_credits = credits.clone();
+    codex.set_probe(Ok(snap));
+    let p = c
+        .call("provider.quota.probe", json!({"instance_id": "codex-work"}))
+        .await
+        .unwrap();
+    assert_eq!(p["usage"]["status"], "exhausted");
+    assert_eq!(p["usage"]["reset_credits"].as_array().unwrap().len(), 2);
+    assert_eq!(codex.counters().redeem_dispatches, 0, "probes never redeem");
+
+    // After the reset upstream shows a fresh window.
+    let mut fresh = weekly(0.0, t0 + 1_000);
+    fresh.reset_credits = credits.clone();
+    codex.set_probe(Ok(fresh));
+    let cmd_a = uuid::Uuid::new_v4().to_string();
+    let redeem = |cmd: &str, credit: &str| json!({"command_id": cmd, "instance_id": "codex-work", "credit_id": credit, "window_id": "weekly"});
+    let r = c
+        .call("provider.quota.redeem", redeem(&cmd_a, "credit-1"))
+        .await
+        .unwrap();
+    assert_eq!(r["redemption"]["status"], "reset");
+    assert_eq!(r["refresh"]["recovered"], true, "post-confirmation refresh");
+    // Same command → original result, no second dispatch.
+    let again = c
+        .call("provider.quota.redeem", redeem(&cmd_a, "credit-1"))
+        .await
+        .unwrap();
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["redemption"]["status"], "reset");
+    // A competing command for the same credit cannot redeem twice.
+    let other = c
+        .call(
+            "provider.quota.redeem",
+            redeem(&uuid::Uuid::new_v4().to_string(), "credit-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other["redemption"]["status"], "alreadyRedeemed");
+    let err = c
+        .call("provider.quota.redeem", redeem(&cmd_a, "credit-2"))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::CommandIdReuse));
+    assert_eq!(codex.counters().redeem_dispatches, 1);
+
+    // Uncertain timeout after spend: never resent; reconciled from the next observation.
+    codex.set_redeem_mode(RedeemMode::TimeoutAfterSpend);
+    let cmd_c = uuid::Uuid::new_v4().to_string();
+    let r = c
+        .call("provider.quota.redeem", redeem(&cmd_c, "credit-2"))
+        .await
+        .unwrap();
+    assert_eq!(r["redemption"]["status"], "uncertain");
+    let d = c
+        .call(
+            "provider.quota.redeem",
+            redeem(&uuid::Uuid::new_v4().to_string(), "credit-2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d["redemption"]["status"], "uncertain");
+    assert_eq!(codex.counters().redeem_dispatches, 2, "no blind resend");
+    let mut later = weekly(0.0, t0 + 2_000);
+    later.reset_credits = credits;
+    codex.set_probe(Ok(later));
+    c.call("provider.quota.probe", json!({"instance_id": "codex-work"}))
+        .await
+        .unwrap();
+    let replay = c
+        .call("provider.quota.redeem", redeem(&cmd_c, "credit-2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay["redemption"]["status"], "reset",
+        "reconciled: credit no longer listed"
+    );
+    assert_eq!(codex.counters().credits_spent, 2);
+    assert!(codex.credits_remaining().is_empty());
+
+    let events = all_events(&mut c).await;
+    assert_eq!(of_type(&events, "QUOTA.CREDIT.UNCERTAIN").len(), 1);
+    assert!(of_type(&events, "QUOTA.CREDIT.SUCCEEDED")
+        .iter()
+        .any(|e| e["payload"]["reconciled"] == true));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn all_candidates_unavailable_suspension_and_manual_switch() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register(
+        &mut c,
+        json!({"instance_id": "claude-work", "driver": "claude"}),
+    )
+    .await;
+    register(
+        &mut c,
+        json!({"instance_id": "claude-personal", "driver": "claude"}),
+    )
+    .await;
+    c.call(
+        "provider.routing.chain.set",
+        json!({"chain": {"id": "solo", "entries": [
+            {"instance_id": "claude-work", "model": "claude-opus-5-5"},
+            {"instance_id": "claude-personal", "model": "claude-opus-5-5"}
+        ], "policy": {"mode": "auto_any_in_chain"}}}),
+    )
+    .await
+    .unwrap();
+    let sim = c
+        .call("provider.routing.simulate", json!({"workflow_id": "wf-x"}))
+        .await
+        .unwrap();
+    assert_eq!(sim["dry_run"], true);
+    assert_eq!(sim["selected"]["instance_id"], "claude-work");
+
+    let resets = now_ms() + 3_600_000;
+    factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(resets),
+        ));
+    let r = c
+        .call(
+            "provider.turn.run",
+            json!({"workflow_id": "wf-x", "task": "refactor", "input": "go"}),
+        )
+        .await
+        .unwrap();
+    // The only alternative is another consumer subscription of the same vendor: not automatic.
+    assert_eq!(r["status"], "suspended", "{r}");
+    let s = &r["suspension"];
+    assert_eq!(s["reason"], "all_candidates_unavailable");
+    assert_eq!(s["next_eligible_at_ms"], resets);
+    let detail = s["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("quota exhausted (weekly)") && detail.contains("same-vendor"),
+        "{detail}"
+    );
+    assert!(detail.contains("Next eligible retry"));
+    assert_eq!(factory.account("claude-personal").counters().turns, 0);
+
+    // An explicit user-initiated switch is allowed.
+    let sel = c
+        .call(
+            "provider.routing.select",
+            json!({"workflow_id": "wf-x", "target_instance_id": "claude-personal"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sel["selected"]["instance_id"], "claude-personal");
+    assert_eq!(sel["switch"]["reason"], "manual");
+    let r = c
+        .call(
+            "provider.turn.run",
+            json!({"workflow_id": "wf-x", "task": "refactor", "input": "continue"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "completed");
+    assert_eq!(r["selected"]["instance_id"], "claude-personal");
+    assert!(
+        r["handoff"].is_null(),
+        "no prior completed runs to hand off"
+    );
+
+    let events = all_events(&mut c).await;
+    let susp = of_type(&events, "PROVIDER_FAILOVER.CHAIN.EXHAUSTED");
+    assert_eq!(susp.len(), 1);
+    assert_eq!(susp[0]["payload"]["nextEligibleAt"], resets);
+    let ex = of_type(&events, "PROVIDER.QUOTA.EXHAUSTED");
+    assert_eq!(ex.len(), 1);
+    assert!(
+        ex[0]["payload"]["to"].is_null(),
+        "no replacement on suspension"
+    );
+    let sw = of_type(&events, "PROVIDER.FAILOVER.SWITCHED");
+    assert_eq!(sw.len(), 1);
+    assert_eq!(sw[0]["payload"]["reason"], "manual");
+    assert_eq!(sw[0]["payload"]["from"], "claude-work");
+    daemon.shutdown().await;
+}

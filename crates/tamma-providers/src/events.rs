@@ -1,0 +1,97 @@
+//! Provider DCB event vocabulary.
+//!
+//! Every `PROVIDER.*` event concerns exactly one account: its payload carries
+//! `provider_instance_id` and that account's `status`, so `tamma-store` folds it into the
+//! `provider_instances` read model. The four Desktop-projected types — `PROVIDER.QUOTA.UPDATED`,
+//! `PROVIDER.QUOTA.EXHAUSTED`, `PROVIDER.FAILOVER.SWITCHED` and `PROVIDER.QUOTA.RECOVERED` — use exactly the payload shapes
+//! the Desktop Providers & Quotas projection reads (`accountId`, `provider`, `account`, `plan`,
+//! `status`, `live`/`passive` meters `{pct, resetsAt, observedAt}`, `planCap {used, cap, unit}`,
+//! `models`, `to`, `from`, `reason`, `switchedFrom`, `task`). Every other type is causal audit
+//! evidence. Workflow-, budget-, turn-, handoff- and credit-level audit events use aggregates
+//! without an account read model (`PROVIDER_FAILOVER.*`, `PROVIDER_RUN.*`, `CONTEXT_HANDOFF.*`,
+//! `QUOTA.CREDIT.*`, `BUDGET.*`, `COST.*`). Payloads never contain secrets, credential-derived values
+//! or machine paths.
+
+use serde::Serialize;
+use serde_json::Value;
+
+pub const ACCOUNT_REGISTERED: &str = "PROVIDER.ACCOUNT.REGISTERED";
+pub const ACCOUNT_REMOVED: &str = "PROVIDER.ACCOUNT.REMOVED";
+pub const ACCOUNT_SIGNED_OUT: &str = "PROVIDER.ACCOUNT.SIGNED_OUT";
+pub const CREDENTIAL_REPLACED: &str = "PROVIDER.CREDENTIAL.REPLACED";
+pub const QUOTA_UPDATED: &str = "PROVIDER.QUOTA.UPDATED";
+pub const QUOTA_EXHAUSTED: &str = "PROVIDER.QUOTA.EXHAUSTED";
+pub const QUOTA_RECOVERED: &str = "PROVIDER.QUOTA.RECOVERED";
+pub const FAILOVER_SWITCHED: &str = "PROVIDER.FAILOVER.SWITCHED";
+pub const FAILOVER_TRIGGERED: &str = "PROVIDER.FAILOVER.TRIGGERED";
+pub const SWITCHBACK_COMPLETED: &str = "PROVIDER.SWITCHBACK.COMPLETED";
+pub const ROUTING_SELECTED: &str = "PROVIDER_FAILOVER.SELECT.SUCCEEDED";
+pub const ROUTING_SUSPENDED: &str = "PROVIDER_FAILOVER.CHAIN.EXHAUSTED";
+pub const CHAIN_UPDATED: &str = "PROVIDER_FAILOVER.CHAIN.UPDATED";
+pub const HANDOFF_PREPARED: &str = "CONTEXT_HANDOFF.PREPARE.SUCCEEDED";
+pub const TURN_COMPLETED: &str = "PROVIDER_RUN.FINISH.SUCCEEDED";
+pub const TURN_FAILED: &str = "PROVIDER_RUN.FINISH.FAILED";
+pub const CREDIT_REDEEMED: &str = "QUOTA.CREDIT.SUCCEEDED";
+pub const CREDIT_UNCERTAIN: &str = "QUOTA.CREDIT.UNCERTAIN";
+pub const BUDGET_UPDATED: &str = "BUDGET.POLICY.UPDATED";
+pub const BUDGET_DENIED: &str = "BUDGET.RESERVE.DENIED";
+pub const BUDGET_ALERTED: &str = "BUDGET.ALERT.TRIGGERED";
+pub const COST_RECORDED: &str = "COST.USAGE.RECORDED";
+
+/// Tag keys.
+pub const TAG_INSTANCE: &str = "providerInstanceId";
+pub const TAG_WORKFLOW: &str = "workflowId";
+pub const TAG_PROJECT: &str = "projectId";
+
+/// One event to append to the DCB store.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProviderEvent {
+    pub event_type: &'static str,
+    pub payload: Value,
+    pub tags: Vec<(&'static str, String)>,
+}
+
+impl ProviderEvent {
+    pub fn new(event_type: &'static str, payload: Value) -> Self {
+        ProviderEvent {
+            event_type,
+            payload,
+            tags: Vec::new(),
+        }
+    }
+
+    pub fn tag(mut self, key: &'static str, value: impl Into<String>) -> Self {
+        let v = value.into();
+        if !v.is_empty() {
+            self.tags.push((key, v));
+        }
+        self
+    }
+}
+
+impl ProviderEvent {
+    /// `PROVIDER.*` events fold into the store's `provider_instances` read model and must name
+    /// their account; fill `provider_instance_id` from the instance tag when absent.
+    pub fn normalized(mut self) -> Self {
+        if self.event_type.starts_with("PROVIDER.") {
+            let tag = self
+                .tags
+                .iter()
+                .find(|(k, _)| *k == TAG_INSTANCE)
+                .map(|(_, v)| v.clone());
+            if let (Some(obj), Some(id)) = (self.payload.as_object_mut(), tag) {
+                obj.entry("provider_instance_id")
+                    .or_insert(Value::String(id));
+            }
+        }
+        self
+    }
+}
+
+/// Destination for emitted events (the daemon appends them to the store).
+pub type EventSink = std::sync::Arc<dyn Fn(ProviderEvent) + Send + Sync>;
+
+/// A sink that drops events.
+pub fn null_sink() -> EventSink {
+    std::sync::Arc::new(|_| {})
+}

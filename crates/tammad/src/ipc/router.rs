@@ -47,7 +47,7 @@ const MAX_SUBSCRIPTIONS: usize = 16;
 const MAX_ATTACHMENTS: usize = 16;
 
 /// Features added by this daemon on top of the core protocol set.
-const EXTRA_FEATURES: &[&str] = &["worktree", "pty"];
+const EXTRA_FEATURES: &[&str] = &["worktree", "pty", "providers"];
 
 /// Daemon-wide state shared by every connection.
 #[derive(Debug)]
@@ -64,6 +64,8 @@ pub struct ServerState {
     pub pty: Arc<tamma_pty::PtySupervisor>,
     /// Extra directories (besides managed worktrees) terminals may start in.
     pub workspace_roots: Vec<std::path::PathBuf>,
+    /// Provider accounts, routing and spend guards; `None` if its state failed to open.
+    pub providers: Option<Arc<tamma_providers::ProviderHub>>,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -87,6 +89,7 @@ impl ServerState {
                 tamma_pty::SupervisorConfig::default(),
             )),
             workspace_roots: Vec::new(),
+            providers: None,
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
@@ -413,7 +416,8 @@ impl Conn {
                 || m == "events.replay"
                 || m == "command.submit"
                 || m.starts_with("worktree.")
-                || m.starts_with("pty.") =>
+                || m.starts_with("pty.")
+                || m.starts_with("provider.") =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -747,6 +751,9 @@ async fn dispatch(
     }
     if method.starts_with("pty.") {
         return super::terminal::dispatch(state, peer, conn_id, method, raw).await;
+    }
+    if method.starts_with("provider.") {
+        return super::providers::dispatch(state, method, raw).await;
     }
     match method {
         "daemon.status" => {

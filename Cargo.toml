@@ -4,6 +4,7 @@ members = [
     "crates/tamma-cli",
     "crates/tamma-core",
     "crates/tamma-git",
+    "crates/tamma-providers",
     "crates/tamma-pty",
     "crates/tamma-store",
     "crates/tammad",
@@ -20,6 +21,7 @@ publish = false
 [workspace.dependencies]
 tamma-core = { path = "crates/tamma-core" }
 tamma-git = { path = "crates/tamma-git" }
+tamma-providers = { path = "crates/tamma-providers" }
 tamma-pty = { path = "crates/tamma-pty" }
 tamma-store = { path = "crates/tamma-store" }
 tammad = { path = "crates/tammad" }

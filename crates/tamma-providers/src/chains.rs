@@ -1,0 +1,733 @@
+//! Ordered provider chains, compatible model tiers and candidate eligibility (D3-4).
+//!
+//! A [`ProviderChain`] is an ordered list of `(instance, model)` entries for a scope (project,
+//! role, task type, phase). The most specific matching chain wins:
+//! project+role+phase → project+role → … → global default (see [`ChainScope::specificity`]).
+//! Each chain carries a [`SwitchPolicy`]: the automatic-switch mode, a preemptive threshold,
+//! `auto_return_on_recovery`, and the ToS-safe guard that refuses to auto-rotate between two
+//! consumer subscriptions of the same vendor.
+//!
+//! [`evaluate`] is pure: given an [`Oracle`] over registry/usage/budget state it returns one
+//! [`CandidateDecision`] per entry with every exclusion reason, so a selection episode is fully
+//! explainable and replayable.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::HubError;
+use crate::ids::Billing;
+use crate::registry::{InstanceState, ProviderInstance, Registry};
+use crate::usage::{PlanLimit, UsageState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchMode {
+    /// Automatically switch only to entries in the same compatible model tier.
+    #[default]
+    AutoWithinTier,
+    /// Automatically switch to any eligible entry in the chain.
+    AutoAnyInChain,
+    /// Suspend and propose the next candidate for explicit approval.
+    AskBeforeSwitch,
+    /// Never switch automatically.
+    PinNeverSwitch,
+}
+
+fn d_threshold() -> f64 {
+    95.0
+}
+fn d_true() -> bool {
+    true
+}
+fn d_trip() -> u32 {
+    3
+}
+fn d_window() -> u64 {
+    300
+}
+fn d_cooldown() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchPolicy {
+    #[serde(default)]
+    pub mode: SwitchMode,
+    /// Preemptively leave an account at or above this used share.
+    #[serde(default = "d_threshold")]
+    pub preemptive_threshold_pct: f64,
+    /// Return to the higher-priority entry at the next safe boundary after verified recovery.
+    #[serde(default = "d_true")]
+    pub auto_return_on_recovery: bool,
+    /// Opt-in to automatic rotation across consumer subscriptions of one vendor (off by
+    /// default: ToS-safe cross-provider failover).
+    #[serde(default)]
+    pub allow_same_vendor_rotation: bool,
+    #[serde(default = "d_trip")]
+    pub transient_failures_to_trip: u32,
+    #[serde(default = "d_window")]
+    pub transient_window_secs: u64,
+    #[serde(default = "d_cooldown")]
+    pub cooldown_secs: u64,
+}
+
+impl Default for SwitchPolicy {
+    fn default() -> Self {
+        SwitchPolicy {
+            mode: SwitchMode::default(),
+            preemptive_threshold_pct: d_threshold(),
+            auto_return_on_recovery: true,
+            allow_same_vendor_rotation: false,
+            transient_failures_to_trip: d_trip(),
+            transient_window_secs: d_window(),
+            cooldown_secs: d_cooldown(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainScope {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
+}
+
+impl ChainScope {
+    /// Precedence weight: project (8) > role (4) > task type (2) > phase (1).
+    pub fn specificity(&self) -> u8 {
+        u8::from(self.project.is_some()) * 8
+            + u8::from(self.role.is_some()) * 4
+            + u8::from(self.task_type.is_some()) * 2
+            + u8::from(self.phase.is_some())
+    }
+
+    fn matches(&self, req: &RoutingRequest) -> bool {
+        fn m(scope: &Option<String>, actual: &Option<String>) -> bool {
+            scope.is_none() || scope == actual
+        }
+        m(&self.project, &req.project)
+            && m(&self.role, &req.role)
+            && m(&self.task_type, &req.task_type)
+            && m(&self.phase, &req.phase)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainEntry {
+    pub instance_id: String,
+    pub model: String,
+    /// Compatible Model Tier id (defaults to the tier listing this model, if any).
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Roles / task types this entry may serve (empty = all).
+    #[serde(default)]
+    pub allow_roles: Vec<String>,
+    /// Roles / task types this entry must never serve.
+    #[serde(default)]
+    pub deny_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderChain {
+    pub id: String,
+    #[serde(default)]
+    pub scope: ChainScope,
+    pub entries: Vec<ChainEntry>,
+    #[serde(default)]
+    pub policy: SwitchPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTier {
+    pub id: String,
+    pub models: Vec<String>,
+}
+
+/// All chains plus tier classification, versioned by `revision`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChainConfig {
+    pub revision: u64,
+    pub tiers: BTreeMap<String, ModelTier>,
+    pub chains: BTreeMap<String, ProviderChain>,
+}
+
+/// What a selection is for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRequest {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
+}
+
+fn valid_ref(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+}
+
+impl ChainConfig {
+    /// The tier for an entry: explicit, else the first tier listing its model.
+    pub fn tier_of(&self, entry: &ChainEntry) -> Option<String> {
+        entry.tier.clone().or_else(|| {
+            self.tiers
+                .values()
+                .find(|t| t.models.iter().any(|m| m == &entry.model))
+                .map(|t| t.id.clone())
+        })
+    }
+
+    /// Validates and upserts one chain (and optionally the tier table) under CAS.
+    pub fn upsert(
+        &mut self,
+        chain: ProviderChain,
+        tiers: Option<Vec<ModelTier>>,
+        expected_revision: Option<u64>,
+        registry: &Registry,
+    ) -> Result<u64, HubError> {
+        if let Some(r) = expected_revision {
+            if r != self.revision {
+                return Err(HubError::conflict(format!(
+                    "stale chain configuration: revision is {}, not {r}",
+                    self.revision
+                ))
+                .with_data(serde_json::json!({"current_revision": self.revision})));
+            }
+        }
+        let mut next_tiers = self.tiers.clone();
+        if let Some(tiers) = tiers {
+            next_tiers.clear();
+            for t in tiers {
+                if !valid_ref(&t.id)
+                    || t.models.is_empty()
+                    || t.models.iter().any(|m| !valid_ref(m))
+                {
+                    return Err(HubError::invalid(format!("invalid model tier `{}`", t.id)));
+                }
+                if next_tiers.insert(t.id.clone(), t).is_some() {
+                    return Err(HubError::invalid("duplicate model tier id"));
+                }
+            }
+        }
+        let mut errors = Vec::new();
+        if !valid_ref(&chain.id) {
+            errors.push("chain id must be 1-128 bytes".to_owned());
+        }
+        if chain.entries.is_empty() || chain.entries.len() > 64 {
+            errors.push("a chain needs 1-64 entries".to_owned());
+        }
+        let p = &chain.policy;
+        if !p.preemptive_threshold_pct.is_finite()
+            || !(1.0..=100.0).contains(&p.preemptive_threshold_pct)
+        {
+            errors.push("preemptive_threshold_pct must be within [1, 100]".to_owned());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, e) in chain.entries.iter().enumerate() {
+            if !valid_ref(&e.model) {
+                errors.push(format!("entries[{i}]: model must be 1-128 bytes"));
+            }
+            if !seen.insert((e.instance_id.to_ascii_lowercase(), e.model.clone())) {
+                errors.push(format!(
+                    "entries[{i}]: duplicate ({}, {})",
+                    e.instance_id, e.model
+                ));
+            }
+            match registry.get(&e.instance_id) {
+                None => errors.push(format!(
+                    "entries[{i}]: unknown provider instance `{}`",
+                    e.instance_id
+                )),
+                Some(inst) if inst.state == InstanceState::Removed => {
+                    errors.push(format!(
+                        "entries[{i}]: provider instance `{}` was removed",
+                        e.instance_id
+                    ));
+                }
+                Some(_) => {}
+            }
+            if let Some(t) = &e.tier {
+                match next_tiers.get(t) {
+                    None => errors.push(format!("entries[{i}]: unknown model tier `{t}`")),
+                    Some(tier) if !tier.models.contains(&e.model) => errors.push(format!(
+                        "entries[{i}]: model `{}` is not classified in tier `{t}`",
+                        e.model
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(HubError::invalid("invalid provider chain")
+                .with_data(serde_json::json!({"errors": errors})));
+        }
+        self.tiers = next_tiers;
+        self.chains.insert(chain.id.clone(), chain);
+        self.revision += 1;
+        Ok(self.revision)
+    }
+
+    /// The most specific chain matching `req` (ties broken by chain id).
+    pub fn resolve(&self, req: &RoutingRequest) -> Option<&ProviderChain> {
+        self.chains
+            .values()
+            .filter(|c| c.scope.matches(req))
+            .max_by(|a, b| {
+                a.scope
+                    .specificity()
+                    .cmp(&b.scope.specificity())
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+    }
+}
+
+/// Why a candidate cannot be selected.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Exclusion {
+    UnknownInstance,
+    Removed,
+    Disabled,
+    SignOutPending,
+    AuthRequired,
+    UnknownDriver,
+    RoleDenied {
+        role: String,
+    },
+    ModelNotServed,
+    TierIncompatible {
+        required: Option<String>,
+        actual: Option<String>,
+    },
+    QuotaExhausted {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resets_at_ms: Option<i64>,
+    },
+    /// Soft: at/over the preemptive threshold.
+    OverThreshold {
+        used_pct: f64,
+        threshold_pct: f64,
+    },
+    CircuitOpen {
+        until_ms: i64,
+    },
+    BudgetDenied {
+        detail: String,
+    },
+    SameVendorRotation {
+        vendor: String,
+    },
+}
+
+impl Exclusion {
+    /// Soft exclusions may be overridden when no hard-eligible candidate exists.
+    pub fn is_soft(&self) -> bool {
+        matches!(self, Exclusion::OverThreshold { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateDecision {
+    pub position: usize,
+    pub instance_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub tier: Option<String>,
+    pub eligible: bool,
+    pub exclusions: Vec<Exclusion>,
+    #[serde(default)]
+    pub next_eligible_at_ms: Option<i64>,
+    /// Eligible only as the one bounded post-reset recovery trial (no probe support).
+    #[serde(default)]
+    pub recovery_trial: bool,
+}
+
+impl CandidateDecision {
+    pub fn hard_eligible(&self) -> bool {
+        self.exclusions.iter().all(Exclusion::is_soft)
+    }
+}
+
+/// State lookups needed to evaluate eligibility.
+pub trait Oracle {
+    fn instance(&self, id: &str) -> Option<&ProviderInstance>;
+    fn usage(&self, id: &str) -> Option<&UsageState>;
+    fn limits(&self, id: &str) -> &[PlanLimit];
+    /// Budget admission check for a paid candidate (`Err(detail)` when denied).
+    fn budget(&self, instance: &ProviderInstance, model: &str) -> Result<(), String>;
+    fn now_ms(&self) -> i64;
+}
+
+/// Context of an automatic switch away from `from` (enables the vendor guard).
+#[derive(Debug, Clone)]
+pub struct SwitchContext<'a> {
+    pub from: &'a ProviderInstance,
+    pub from_tier: Option<String>,
+}
+
+/// Evaluates every chain entry (pure).
+pub fn evaluate(
+    config: &ChainConfig,
+    chain: &ProviderChain,
+    req: &RoutingRequest,
+    oracle: &dyn Oracle,
+    switch: Option<&SwitchContext<'_>>,
+) -> Vec<CandidateDecision> {
+    let now = oracle.now_ms();
+    let policy = &chain.policy;
+    chain
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(position, e)| {
+            let tier = config.tier_of(e);
+            let mut ex = Vec::new();
+            let mut next = None;
+            let mut trial = false;
+            match oracle.instance(&e.instance_id) {
+                None => ex.push(Exclusion::UnknownInstance),
+                Some(inst) => {
+                    match inst.state {
+                        InstanceState::Removed => ex.push(Exclusion::Removed),
+                        InstanceState::SignOutPending => ex.push(Exclusion::SignOutPending),
+                        InstanceState::AuthRequired => ex.push(Exclusion::AuthRequired),
+                        InstanceState::Active => {}
+                    }
+                    if !inst.enabled && inst.state != InstanceState::Removed {
+                        ex.push(Exclusion::Disabled);
+                    }
+                    if !inst.driver.is_known() {
+                        ex.push(Exclusion::UnknownDriver);
+                    }
+                    if !inst.models.is_empty() && !inst.models.contains(&e.model) {
+                        ex.push(Exclusion::ModelNotServed);
+                    }
+                    for role in [&req.role, &req.task_type].into_iter().flatten() {
+                        let denied = e.deny_roles.contains(role)
+                            || (!e.allow_roles.is_empty() && !e.allow_roles.contains(role));
+                        if denied {
+                            ex.push(Exclusion::RoleDenied { role: role.clone() });
+                        }
+                    }
+                    if let Some(sw) = switch {
+                        if policy.mode == SwitchMode::AutoWithinTier && tier != sw.from_tier {
+                            ex.push(Exclusion::TierIncompatible {
+                                required: sw.from_tier.clone(),
+                                actual: tier.clone(),
+                            });
+                        }
+                        let same_vendor_subs = sw.from.instance_id != inst.instance_id
+                            && sw.from.billing == Billing::Subscription
+                            && inst.billing == Billing::Subscription
+                            && sw.from.driver.vendor() == inst.driver.vendor();
+                        if same_vendor_subs && !policy.allow_same_vendor_rotation {
+                            ex.push(Exclusion::SameVendorRotation {
+                                vendor: inst.driver.vendor(),
+                            });
+                        }
+                    }
+                    if let Some(u) = oracle.usage(&e.instance_id) {
+                        if let Some(b) = u.blocks(Some(&e.model)) {
+                            let reset_passed = b.resets_at_ms.is_some_and(|r| r <= now);
+                            let can_trial = reset_passed
+                                && u.probe_supported == Some(false)
+                                && !b.recovery_trial_used;
+                            if can_trial {
+                                trial = true;
+                            } else {
+                                ex.push(Exclusion::QuotaExhausted {
+                                    window: b.window_id.clone(),
+                                    resets_at_ms: b.resets_at_ms,
+                                });
+                                next = b.resets_at_ms.filter(|r| *r > now);
+                            }
+                        }
+                        if let Some(until) = u.circuit_open_until(now) {
+                            ex.push(Exclusion::CircuitOpen { until_ms: until });
+                            next = Some(next.map_or(until, |n: i64| n.max(until)));
+                        }
+                        if let Some(pct) =
+                            u.max_pct(oracle.limits(&e.instance_id), Some(&e.model), now)
+                        {
+                            if pct >= policy.preemptive_threshold_pct
+                                && u.blocks(Some(&e.model)).is_none()
+                            {
+                                ex.push(Exclusion::OverThreshold {
+                                    used_pct: pct,
+                                    threshold_pct: policy.preemptive_threshold_pct,
+                                });
+                            }
+                        }
+                    }
+                    if ex.iter().all(Exclusion::is_soft) {
+                        if let Err(detail) = oracle.budget(inst, &e.model) {
+                            ex.push(Exclusion::BudgetDenied { detail });
+                        }
+                    }
+                }
+            }
+            CandidateDecision {
+                position,
+                instance_id: e.instance_id.clone(),
+                model: e.model.clone(),
+                tier,
+                eligible: ex.is_empty(),
+                exclusions: ex,
+                next_eligible_at_ms: next,
+                recovery_trial: trial,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::InstanceSpec;
+
+    struct O<'a> {
+        reg: &'a Registry,
+        usage: BTreeMap<String, UsageState>,
+        budget_denied: Vec<String>,
+    }
+
+    impl Oracle for O<'_> {
+        fn instance(&self, id: &str) -> Option<&ProviderInstance> {
+            self.reg.get(id)
+        }
+        fn usage(&self, id: &str) -> Option<&UsageState> {
+            self.usage.get(id)
+        }
+        fn limits(&self, _id: &str) -> &[PlanLimit] {
+            &[]
+        }
+        fn budget(&self, inst: &ProviderInstance, _m: &str) -> Result<(), String> {
+            if self.budget_denied.contains(&inst.instance_id.to_string()) {
+                Err("cap".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn now_ms(&self) -> i64 {
+            1_000
+        }
+    }
+
+    fn reg() -> Registry {
+        let mut r = Registry::default();
+        for (id, d) in [
+            ("claude-work", "claude"),
+            ("claude-personal", "claude"),
+            ("codex-work", "codex"),
+            ("api-anthropic", "anthropicApi"),
+        ] {
+            r.create(
+                InstanceSpec {
+                    instance_id: id.into(),
+                    driver: d.into(),
+                    ..InstanceSpec::default()
+                },
+                0,
+            )
+            .unwrap();
+        }
+        r
+    }
+
+    fn entry(id: &str, model: &str) -> ChainEntry {
+        ChainEntry {
+            instance_id: id.into(),
+            model: model.into(),
+            tier: None,
+            allow_roles: vec![],
+            deny_roles: vec![],
+        }
+    }
+
+    fn chain(id: &str, scope: ChainScope, entries: Vec<ChainEntry>) -> ProviderChain {
+        ProviderChain {
+            id: id.into(),
+            scope,
+            entries,
+            policy: SwitchPolicy::default(),
+        }
+    }
+
+    #[test]
+    fn chain_precedence_and_account_identity() {
+        let r = reg();
+        let mut cfg = ChainConfig::default();
+        cfg.upsert(
+            chain(
+                "default",
+                ChainScope::default(),
+                vec![entry("codex-work", "gpt")],
+            ),
+            None,
+            Some(0),
+            &r,
+        )
+        .unwrap();
+        let role = ChainScope {
+            role: Some("coder".into()),
+            ..ChainScope::default()
+        };
+        cfg.upsert(
+            chain(
+                "coder",
+                role,
+                vec![
+                    entry("claude-work", "opus"),
+                    entry("claude-personal", "opus"),
+                ],
+            ),
+            None,
+            None,
+            &r,
+        )
+        .unwrap();
+        let proj = ChainScope {
+            project: Some("p1".into()),
+            role: Some("coder".into()),
+            ..ChainScope::default()
+        };
+        cfg.upsert(
+            chain("p1-coder", proj, vec![entry("claude-personal", "opus")]),
+            None,
+            None,
+            &r,
+        )
+        .unwrap();
+        assert_eq!(cfg.revision, 3);
+        let req = |p: Option<&str>, role: Option<&str>| RoutingRequest {
+            project: p.map(Into::into),
+            role: role.map(Into::into),
+            ..RoutingRequest::default()
+        };
+        assert_eq!(
+            cfg.resolve(&req(Some("p1"), Some("coder"))).unwrap().id,
+            "p1-coder"
+        );
+        assert_eq!(
+            cfg.resolve(&req(Some("p2"), Some("coder"))).unwrap().id,
+            "coder"
+        );
+        assert_eq!(
+            cfg.resolve(&req(None, Some("reviewer"))).unwrap().id,
+            "default"
+        );
+        // Structured configuration errors.
+        let err = cfg
+            .upsert(
+                chain(
+                    "bad",
+                    ChainScope::default(),
+                    vec![
+                        entry("nope", "m"),
+                        entry("codex-work", "gpt"),
+                        entry("codex-work", "gpt"),
+                    ],
+                ),
+                None,
+                None,
+                &r,
+            )
+            .unwrap_err();
+        let errors = err.data.unwrap()["errors"].as_array().unwrap().len();
+        assert_eq!(errors, 2);
+        assert!(cfg
+            .upsert(
+                chain("x", ChainScope::default(), vec![entry("codex-work", "gpt")]),
+                None,
+                Some(1),
+                &r
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn tiers_roles_vendor_guard_and_budget() {
+        let r = reg();
+        let mut cfg = ChainConfig::default();
+        let tiers = vec![
+            ModelTier {
+                id: "frontier".into(),
+                models: vec!["opus".into(), "gpt".into()],
+            },
+            ModelTier {
+                id: "standard".into(),
+                models: vec!["sonnet".into()],
+            },
+        ];
+        let mut e_ux = entry("codex-work", "gpt");
+        e_ux.deny_roles = vec!["coding".into()];
+        let c = chain(
+            "c",
+            ChainScope::default(),
+            vec![
+                entry("claude-work", "opus"),
+                entry("claude-personal", "opus"),
+                e_ux,
+                entry("claude-work", "sonnet"),
+                entry("api-anthropic", "opus"),
+            ],
+        );
+        cfg.upsert(c.clone(), Some(tiers), None, &r).unwrap();
+        let o = O {
+            reg: &r,
+            usage: BTreeMap::new(),
+            budget_denied: vec!["api-anthropic".into()],
+        };
+        let from = r.get("claude-work").unwrap();
+        let sw = SwitchContext {
+            from,
+            from_tier: Some("frontier".into()),
+        };
+        let req = RoutingRequest {
+            task_type: Some("coding".into()),
+            ..RoutingRequest::default()
+        };
+        let d = evaluate(&cfg, &c, &req, &o, Some(&sw));
+        // Same-vendor consumer rotation refused by default.
+        assert!(d[1]
+            .exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::SameVendorRotation { .. })));
+        // Role deny.
+        assert!(d[2]
+            .exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::RoleDenied { .. })));
+        // Tier incompatibility.
+        assert!(d[3]
+            .exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::TierIncompatible { .. })));
+        // Subscription → paid API of the same vendor is allowed by the guard, but budget vetoes it.
+        assert!(!d[4]
+            .exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::SameVendorRotation { .. })));
+        assert!(d[4]
+            .exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::BudgetDenied { .. })));
+        // Unknown observation is not a block.
+        assert!(d[0].eligible);
+    }
+}
