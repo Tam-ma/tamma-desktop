@@ -13,6 +13,7 @@ tamma-core.workspace = true
 tamma-store.workspace = true
 tamma-git.workspace = true
 tamma-pty.workspace = true
+tamma-providers.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 serde.workspace = true

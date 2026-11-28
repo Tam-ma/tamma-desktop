@@ -1,0 +1,588 @@
+//! Official-harness adapters (D3-2 AC2–AC6).
+//!
+//! TammaDesktop is a control plane over each vendor's *official* local harness: it launches the
+//! user's own signed-in CLI inside the instance's isolated profile and reads its documented
+//! structured output. It never extracts OAuth tokens, spoofs headers or proxies subscriptions.
+//!
+//! | Driver | Binary | Turn protocol in this build |
+//! |---|---|---|
+//! | `claudeAgent` | `claude` | `-p --output-format json` result object, `--resume`, `--append-system-prompt` handoff |
+//! | `codex` | `codex` | `exec --json` JSONL events (portable handoff in the prompt) |
+//! | `antigravity`, `gemini`, `opencode`, `cursor`, `pi`, `acpRegistry:*` | vendor binary | quiet version health; structured turns gated behind their adapters (reported `unsupported` before any effect) |
+//! | API / OpenRouter / Ollama / LM Studio | — | no implicit network probes; turns gated behind the HTTP adapter |
+//!
+//! Health is a bounded `--version` probe in the isolated env: it creates no session, starts no
+//! browser and never spends.
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::driver::{
+    Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, HealthStatus, Protocol,
+    ProviderDriver, ProviderError, TokenUsage, TurnOutcome, TurnRequest,
+};
+use crate::ids::{DriverFamily, DriverKind};
+use crate::registry::ProviderInstance;
+use crate::usage::WindowKind;
+
+const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnParser {
+    ClaudeJson,
+    CodexJsonl,
+    None,
+}
+
+/// Static description of one official harness.
+#[derive(Debug, Clone)]
+pub struct HarnessSpec {
+    pub driver: DriverKind,
+    /// Default executable name (resolved on the isolated `PATH`).
+    pub binary: Option<String>,
+    pub protocol: Protocol,
+    parser: TurnParser,
+    pub health_timeout: Duration,
+    pub turn_timeout: Duration,
+}
+
+impl HarnessSpec {
+    pub fn for_driver(driver: &DriverKind) -> Self {
+        let (binary, protocol, parser) = match driver {
+            DriverKind::ClaudeAgent => (
+                Some("claude"),
+                Protocol::CliStructured,
+                TurnParser::ClaudeJson,
+            ),
+            DriverKind::Codex => (
+                Some("codex"),
+                Protocol::CliStructured,
+                TurnParser::CodexJsonl,
+            ),
+            DriverKind::Antigravity => (Some("antigravity-acp"), Protocol::Acp, TurnParser::None),
+            DriverKind::Gemini => (Some("gemini"), Protocol::CliStructured, TurnParser::None),
+            DriverKind::OpenCode => (Some("opencode"), Protocol::AppServerRpc, TurnParser::None),
+            DriverKind::Cursor => (
+                Some("cursor-agent"),
+                Protocol::CliStructured,
+                TurnParser::None,
+            ),
+            DriverKind::Pi => (Some("pi"), Protocol::AppServerRpc, TurnParser::None),
+            DriverKind::AcpRegistry(_) => (None, Protocol::Acp, TurnParser::None),
+            DriverKind::AnthropicApi
+            | DriverKind::OpenAiApi
+            | DriverKind::OpenRouter
+            | DriverKind::Ollama
+            | DriverKind::LmStudio => (None, Protocol::Http, TurnParser::None),
+            DriverKind::Unknown(_) => (None, Protocol::CliStructured, TurnParser::None),
+        };
+        HarnessSpec {
+            driver: driver.clone(),
+            binary: binary.map(str::to_owned),
+            protocol,
+            parser,
+            health_timeout: Duration::from_secs(10),
+            turn_timeout: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+/// Process output captured under a byte budget.
+#[derive(Debug)]
+struct Captured {
+    success: bool,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+fn read_bounded(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut r).take(OUTPUT_LIMIT as u64).read_to_end(&mut buf);
+        // Drain the remainder so the child never blocks on a full pipe.
+        let _ = std::io::copy(&mut r, &mut std::io::sink());
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+/// Runs `program` from an empty environment plus `ctx.env`, bounded in time and output.
+fn run_bounded(
+    program: &str,
+    args: &[String],
+    ctx: &DriverContext,
+    timeout: Duration,
+) -> std::io::Result<Captured> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(ctx.env.vars())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = &ctx.cwd {
+        cmd.current_dir(cwd);
+    } else {
+        cmd.current_dir(&ctx.profile_root);
+    }
+    let mut child = cmd.spawn()?;
+    let out = child.stdout.take().map(read_bounded);
+    let err = child.stderr.take().map(read_bounded);
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = out.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(Captured {
+        success: status.success() && !timed_out,
+        code: status.code(),
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+/// Normalizes vendor failure text at the integration boundary. Only this function looks at
+/// text; routing consumes the resulting [`ErrorKind`].
+pub fn classify_text(text: &str) -> ProviderError {
+    let t = text.to_ascii_lowercase();
+    let kind = if t.contains("usage limit")
+        || t.contains("limit reached")
+        || t.contains("quota")
+        || t.contains("out of credits")
+        || t.contains("credit balance")
+    {
+        ErrorKind::QuotaExhausted
+    } else if t.contains("rate limit") || t.contains("429") || t.contains("overloaded") {
+        ErrorKind::RateLimited
+    } else if t.contains("login")
+        || t.contains("log in")
+        || t.contains("authenticat")
+        || t.contains("unauthorized")
+        || t.contains("401")
+    {
+        ErrorKind::AuthExpired
+    } else if t.contains("prompt is too long")
+        || t.contains("context length")
+        || t.contains("context window")
+    {
+        ErrorKind::ContextOverflow
+    } else {
+        ErrorKind::Unknown
+    };
+    let mut e = ProviderError::new(kind, text);
+    if kind == ErrorKind::QuotaExhausted {
+        let (id, wk) = if t.contains("weekly") {
+            ("weekly", WindowKind::Weekly)
+        } else if t.contains("monthly") {
+            ("monthly", WindowKind::Monthly)
+        } else if t.contains("5-hour") || t.contains("5 hour") || t.contains("session") {
+            ("session", WindowKind::Session)
+        } else {
+            ("unknown", WindowKind::Other)
+        };
+        if id != "unknown" {
+            e.window_id = Some(id.into());
+        }
+        e.window_kind = Some(wk);
+    }
+    e
+}
+
+fn u64_at(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Parses Claude Code's `--output-format json` result object.
+pub fn parse_claude_result(stdout: &str) -> Result<TurnOutcome, ProviderError> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .ok_or_else(|| {
+            ProviderError::new(ErrorKind::Unknown, "claude produced no JSON result").uncertain()
+        })?;
+    let v: Value = serde_json::from_str(line).map_err(|_| {
+        ProviderError::new(ErrorKind::Unknown, "claude result was not valid JSON").uncertain()
+    })?;
+    let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
+    if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(classify_text(text));
+    }
+    let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    let cost = v
+        .get("total_cost_usd")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0)
+        .map(|c| (c * 1_000_000.0).round() as i64);
+    Ok(TurnOutcome {
+        output: text.to_owned(),
+        native_thread_id: v
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        usage: TokenUsage {
+            input_tokens: u64_at(&usage, "input_tokens"),
+            output_tokens: u64_at(&usage, "output_tokens"),
+            cached_input_tokens: u64_at(&usage, "cache_read_input_tokens"),
+            reasoning_tokens: 0,
+        },
+        reported_cost_micros: cost,
+        headers: Vec::new(),
+        usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+/// Parses Codex `exec --json` JSONL events.
+pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
+    let mut thread = None;
+    let mut messages = Vec::new();
+    let mut usage = TokenUsage::default();
+    let mut completed = false;
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match v.get("type").and_then(Value::as_str) {
+            Some("thread.started") => {
+                thread = v
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            Some("item.completed") => {
+                let item = v.get("item").cloned().unwrap_or(Value::Null);
+                if item.get("type").and_then(Value::as_str) == Some("agent_message") {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        messages.push(t.to_owned());
+                    }
+                }
+            }
+            Some("turn.completed") => {
+                completed = true;
+                let u = v.get("usage").cloned().unwrap_or(Value::Null);
+                usage = TokenUsage {
+                    input_tokens: u64_at(&u, "input_tokens"),
+                    output_tokens: u64_at(&u, "output_tokens"),
+                    cached_input_tokens: u64_at(&u, "cached_input_tokens"),
+                    reasoning_tokens: u64_at(&u, "reasoning_output_tokens"),
+                };
+            }
+            Some("turn.failed") => {
+                let msg = v
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("turn failed");
+                return Err(classify_text(msg));
+            }
+            Some("error") => {
+                let msg = v.get("message").and_then(Value::as_str).unwrap_or("error");
+                return Err(classify_text(msg));
+            }
+            _ => {}
+        }
+    }
+    if !completed {
+        return Err(
+            ProviderError::new(ErrorKind::Unknown, "codex ended without turn.completed")
+                .uncertain(),
+        );
+    }
+    Ok(TurnOutcome {
+        output: messages.join("\n"),
+        native_thread_id: thread,
+        usage,
+        reported_cost_micros: None,
+        headers: Vec::new(),
+        usage_id: None,
+    })
+}
+
+/// Adapter over one official harness.
+#[derive(Debug, Clone)]
+pub struct HarnessDriver {
+    spec: HarnessSpec,
+}
+
+impl HarnessDriver {
+    pub fn new(spec: HarnessSpec) -> Self {
+        HarnessDriver { spec }
+    }
+
+    /// Explicit `config.binary` (absolute path) wins over the spec default.
+    fn program(&self, instance: &ProviderInstance) -> Option<String> {
+        instance
+            .config
+            .get("binary")
+            .and_then(Value::as_str)
+            .filter(|p| PathBuf::from(p).is_absolute())
+            .map(str::to_owned)
+            .or_else(|| self.spec.binary.clone())
+    }
+
+    fn turn_args(&self, req: &TurnRequest) -> Vec<String> {
+        let handoff = req.handoff.as_ref().filter(|h| !h.summary.is_empty());
+        match self.spec.parser {
+            TurnParser::ClaudeJson => {
+                let mut a: Vec<String> = vec![
+                    "-p".into(),
+                    req.input.clone(),
+                    "--output-format".into(),
+                    "json".into(),
+                    "--model".into(),
+                    req.model.clone(),
+                ];
+                if let Some(t) = &req.native_thread_id {
+                    a.extend(["--resume".into(), t.clone()]);
+                }
+                if let Some(h) = handoff {
+                    a.extend(["--append-system-prompt".into(), h.render()]);
+                }
+                a
+            }
+            TurnParser::CodexJsonl => {
+                let prompt = match handoff {
+                    Some(h) => format!("{}\n\n---\nUser request:\n{}", h.render(), req.input),
+                    None => req.input.clone(),
+                };
+                vec![
+                    "exec".into(),
+                    "--json".into(),
+                    "--skip-git-repo-check".into(),
+                    "--model".into(),
+                    req.model.clone(),
+                    prompt,
+                ]
+            }
+            TurnParser::None => Vec::new(),
+        }
+    }
+}
+
+impl ProviderDriver for HarnessDriver {
+    fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
+        let mut c = Capabilities::none(self.spec.protocol);
+        match self.spec.parser {
+            TurnParser::ClaudeJson => {
+                c.structured_turns = true;
+                c.native_resume = true;
+                c.handoff_injection = true;
+                c.cancellation = true;
+            }
+            TurnParser::CodexJsonl => {
+                c.structured_turns = true;
+                c.handoff_injection = true;
+                c.cancellation = true;
+                c.notes.push(
+                    "native resume lands with the app-server adapter; portable context is used"
+                        .into(),
+                );
+            }
+            TurnParser::None => c.notes.push(format!(
+                "structured turns for `{}` are gated behind its {:?} adapter",
+                ctx.instance.driver, self.spec.protocol
+            )),
+        }
+        if ctx.instance.driver.family() == DriverFamily::AcpRegistry
+            && self.program(&ctx.instance).is_none()
+        {
+            c.notes.push(
+                "ACP registry instances require a validated `config.binary` entrypoint".into(),
+            );
+        }
+        c
+    }
+
+    fn health(&self, ctx: &DriverContext) -> HealthReport {
+        let Some(program) = self.program(&ctx.instance) else {
+            return HealthReport {
+                status: HealthStatus::Unknown,
+                version: None,
+                detail: match self.spec.protocol {
+                    Protocol::Http => {
+                        "no implicit network probe; endpoint health is checked by explicit setup"
+                            .into()
+                    }
+                    _ => "no harness entrypoint configured".into(),
+                },
+            };
+        };
+        match run_bounded(
+            &program,
+            &["--version".to_owned()],
+            ctx,
+            self.spec.health_timeout,
+        ) {
+            Ok(c) if c.success => HealthReport {
+                status: HealthStatus::Healthy,
+                version: c
+                    .stdout
+                    .lines()
+                    .next()
+                    .map(|l| tamma_core::redact::sanitize(l.trim(), 128)),
+                detail: "version probe ok".into(),
+            },
+            Ok(c) => HealthReport {
+                status: HealthStatus::Degraded,
+                version: None,
+                detail: if c.timed_out {
+                    "version probe timed out".into()
+                } else {
+                    format!("version probe exited with {:?}", c.code)
+                },
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HealthReport {
+                status: HealthStatus::Unavailable,
+                version: None,
+                detail: format!("`{program}` is not installed on the isolated PATH"),
+            },
+            Err(e) => HealthReport {
+                status: HealthStatus::Unavailable,
+                version: None,
+                detail: format!("could not start harness: {}", e.kind()),
+            },
+        }
+    }
+
+    fn run_turn(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+    ) -> Result<TurnOutcome, ProviderError> {
+        if self.spec.parser == TurnParser::None {
+            return Err(ProviderError::unsupported(format!(
+                "structured turns for `{}` are not available in this build",
+                ctx.instance.driver
+            )));
+        }
+        let program = self
+            .program(&ctx.instance)
+            .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
+        let captured = run_bounded(&program, &self.turn_args(req), ctx, self.spec.turn_timeout)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ProviderError::new(
+                        ErrorKind::Unavailable,
+                        format!("`{program}` is not installed"),
+                    )
+                } else {
+                    ProviderError::new(
+                        ErrorKind::Unavailable,
+                        format!("could not start harness: {}", e.kind()),
+                    )
+                }
+            })?;
+        if captured.timed_out {
+            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+        }
+        let parsed = match self.spec.parser {
+            TurnParser::ClaudeJson => parse_claude_result(&captured.stdout),
+            TurnParser::CodexJsonl => parse_codex_events(&captured.stdout),
+            TurnParser::None => unreachable_unsupported(),
+        };
+        match parsed {
+            Err(e)
+                if !captured.success
+                    && e.kind == ErrorKind::Unknown
+                    && !captured.stderr.is_empty() =>
+            {
+                let mut c = classify_text(&captured.stderr);
+                c.outcome_uncertain = c.kind == ErrorKind::Unknown;
+                Err(c)
+            }
+            other => other,
+        }
+    }
+}
+
+fn unreachable_unsupported() -> Result<TurnOutcome, ProviderError> {
+    Err(ProviderError::unsupported("no turn parser"))
+}
+
+/// Default factory: official harness adapters for every known driver.
+#[derive(Debug, Default)]
+pub struct OfficialDriverFactory;
+
+impl DriverFactory for OfficialDriverFactory {
+    fn driver(&self, instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
+        Arc::new(HarnessDriver::new(HarnessSpec::for_driver(
+            &instance.driver,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_result_parsing_and_classification() {
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"hi","session_id":"s-1","total_cost_usd":0.0123,"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":2}}"#;
+        let o = parse_claude_result(ok).unwrap();
+        assert_eq!(o.output, "hi");
+        assert_eq!(o.native_thread_id.as_deref(), Some("s-1"));
+        assert_eq!(o.reported_cost_micros, Some(12_300));
+        assert_eq!(o.usage.cached_input_tokens, 2);
+        let err =
+            r#"{"type":"result","is_error":true,"result":"Claude AI weekly usage limit reached"}"#;
+        let e = parse_claude_result(err).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+        assert_eq!(e.window_id.as_deref(), Some("weekly"));
+        assert!(
+            parse_claude_result("garbage")
+                .unwrap_err()
+                .outcome_uncertain
+        );
+    }
+
+    #[test]
+    fn codex_jsonl_parsing() {
+        let ok = concat!(
+            r#"{"type":"thread.started","thread_id":"t-9"}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":1,"output_tokens":3}}"#,
+            "\n",
+        );
+        let o = parse_codex_events(ok).unwrap();
+        assert_eq!(
+            (o.output.as_str(), o.native_thread_id.as_deref()),
+            ("done", Some("t-9"))
+        );
+        assert_eq!(o.usage.input_tokens, 7);
+        let failed = r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit"}}"#;
+        assert_eq!(
+            parse_codex_events(failed).unwrap_err().kind,
+            ErrorKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_text("HTTP 429 rate limit").kind,
+            ErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_text("please run login").kind,
+            ErrorKind::AuthExpired
+        );
+        assert_eq!(
+            classify_text("prompt is too long").kind,
+            ErrorKind::ContextOverflow
+        );
+    }
+}

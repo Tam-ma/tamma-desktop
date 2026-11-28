@@ -1317,6 +1317,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-providers"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tamma-core",
+ "tamma-store",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "uuid",
+]
+
+[[package]]
 name = "tamma-pty"
 version = "0.1.0"
 dependencies = [
@@ -1359,6 +1375,7 @@ dependencies = [
  "serde_json",
  "tamma-core",
  "tamma-git",
+ "tamma-providers",
  "tamma-pty",
  "tamma-store",
  "tempfile",

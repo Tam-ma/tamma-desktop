@@ -1,0 +1,2548 @@
+//! `ProviderHub`: the single coordinator for provider accounts, routing, failover, handoff,
+//! quota observations, credit redemption and spend admission.
+//!
+//! All state lives behind one mutex and is persisted atomically to
+//! `TAMMA_HOME/providers/state.json` after every mutation. Driver calls (turns, probes, health,
+//! redemption) run **without** the lock; their results are applied afterwards under an attempt
+//! fence, so a stale callback can never mutate a workflow that has moved on. Every state change
+//! emits `PROVIDER.*` events through the [`EventSink`] in commit order.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::chains::{
+    evaluate, CandidateDecision, ChainConfig, Exclusion, ModelTier, Oracle, ProviderChain,
+    RoutingRequest, SwitchContext, SwitchMode,
+};
+use crate::clock::{rfc3339, Clock, SystemClock};
+use crate::cost::{format_usd, Attribution, Bucket, CostLedger, Micros, Period, PriceBook};
+use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
+use crate::driver::{
+    Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, ProviderError,
+    RedeemOutcome, TurnOutcome, TurnRequest,
+};
+use crate::drivers::OfficialDriverFactory;
+use crate::error::HubError;
+use crate::events::{self as ev, EventSink, ProviderEvent};
+use crate::handoff::{CanonicalRun, ContextHandoff, HandoffStatus, HandoffStrategy, Lineage};
+use crate::ids::{Billing, ProviderInstanceId};
+use crate::launch_env::LaunchEnv;
+use crate::lease::AttemptCoordinator;
+use crate::profiles::ProfileLayout;
+use crate::registry::{CredentialBinding, InstanceSpec, InstanceState, ProviderInstance, Registry};
+use crate::usage::{PlanLimit, ProbeApply, UsageSample, UsageState, UsageWindow};
+
+const STATE_VERSION: u32 = 1;
+
+/// Where provider processes inherit their base environment from.
+#[derive(Debug, Clone)]
+pub enum AmbientEnv {
+    /// The daemon's own process environment (filtered through the allowlist).
+    Process,
+    /// A fixed environment (tests, simulations).
+    Fixed(Vec<(String, String)>),
+}
+
+/// Hub construction parameters.
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    /// `TAMMA_HOME/providers`.
+    pub providers_dir: PathBuf,
+    pub factory: Arc<dyn DriverFactory>,
+    pub clock: Arc<dyn Clock>,
+    pub ambient: AmbientEnv,
+}
+
+impl HubConfig {
+    pub fn new(providers_dir: PathBuf) -> Self {
+        HubConfig {
+            providers_dir,
+            factory: Arc::new(OfficialDriverFactory),
+            clock: Arc::new(SystemClock),
+            ambient: AmbientEnv::Process,
+        }
+    }
+
+    pub fn for_state_root(root: &tamma_core::StateRoot) -> Self {
+        Self::new(root.path().join("providers"))
+    }
+}
+
+/// One routed `(instance, model)` choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    pub instance_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub tier: Option<String>,
+    pub position: usize,
+}
+
+/// A workflow parked because no candidate may run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Suspension {
+    /// `all_candidates_unavailable`, `approval_required` or `pinned_never_switch`.
+    pub reason: String,
+    /// Actionable explanation.
+    pub detail: String,
+    #[serde(default)]
+    pub next_eligible_at_ms: Option<i64>,
+    #[serde(default)]
+    pub proposed: Option<Selection>,
+    pub decisions: Vec<CandidateDecision>,
+    pub at_ms: i64,
+}
+
+/// Per-workflow routing state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowRoute {
+    pub workflow_id: String,
+    pub request: RoutingRequest,
+    pub task: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub chain_id: String,
+    pub chain_revision: u64,
+    #[serde(default)]
+    pub current: Option<Selection>,
+    /// The current entry is a fallback (eligible for automatic return).
+    #[serde(default)]
+    pub via_failover: bool,
+    #[serde(default)]
+    pub suspended: Option<Suspension>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchReason {
+    Exhausted,
+    Preemptive,
+    Recovered,
+    Manual,
+    Error,
+}
+
+impl SwitchReason {
+    /// The Desktop `FailoverReason` wire value.
+    pub fn wire(self) -> &'static str {
+        match self {
+            SwitchReason::Exhausted | SwitchReason::Preemptive => "exhausted",
+            SwitchReason::Recovered => "recovered",
+            SwitchReason::Manual => "manual",
+            SwitchReason::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HubState {
+    version: u32,
+    registry: Registry,
+    usage: BTreeMap<String, UsageState>,
+    chains: ChainConfig,
+    routes: BTreeMap<String, WorkflowRoute>,
+    lineages: BTreeMap<String, Lineage>,
+    credits: CreditLedger,
+    cost: CostLedger,
+}
+
+#[derive(Debug)]
+struct Inner {
+    state: HubState,
+    attempts: AttemptCoordinator,
+}
+
+/// Credential supplied at registration or replacement. Secret values are never echoed.
+#[derive(Clone, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CredentialSpec {
+    /// Store this secret in the instance vault.
+    Inline { value: String },
+    /// Explicitly read this ambient variable at launch.
+    Env { var: String },
+}
+
+impl std::fmt::Debug for CredentialSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CredentialSpec::Inline { .. } => f.write_str("Inline([REDACTED])"),
+            CredentialSpec::Env { var } => write!(f, "Env({var})"),
+        }
+    }
+}
+
+/// `provider.account.register` params.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterSpec {
+    pub instance_id: String,
+    pub driver: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub billing: Option<Billing>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub config: Option<Value>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub plan_limits: Vec<PlanLimit>,
+    #[serde(default)]
+    pub credential: Option<CredentialSpec>,
+}
+
+impl RegisterSpec {
+    fn split(self) -> (InstanceSpec, Option<CredentialSpec>) {
+        (
+            InstanceSpec {
+                instance_id: self.instance_id,
+                driver: self.driver,
+                display_name: self.display_name,
+                account: self.account,
+                plan: self.plan,
+                billing: self.billing,
+                accent_color: self.accent_color,
+                enabled: self.enabled,
+                models: self.models,
+                config: self.config,
+                env: self.env,
+                plan_limits: self.plan_limits,
+            },
+            self.credential,
+        )
+    }
+}
+
+/// Routing parameters shared by simulate/select/turn.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSpec {
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub estimated_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    /// Explicit user-initiated switch target.
+    #[serde(default)]
+    pub target_instance_id: Option<String>,
+    #[serde(default)]
+    pub target_model: Option<String>,
+}
+
+impl RouteSpec {
+    fn request(&self) -> RoutingRequest {
+        RoutingRequest {
+            project: self.project_id.clone(),
+            role: self.role.clone(),
+            task_type: self.task_type.clone(),
+            phase: self.phase.clone(),
+        }
+    }
+}
+
+/// `provider.turn.run` params.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnSpec {
+    pub workflow_id: String,
+    pub input: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub estimated_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    /// Workspace checkpoint this run starts from (D2-3).
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+}
+
+/// `provider.routing.chain.set` params.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainSetSpec {
+    pub chain: ProviderChain,
+    #[serde(default)]
+    pub tiers: Option<Vec<ModelTier>>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+/// `provider.quota.redeem` params.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedeemSpec {
+    pub command_id: String,
+    pub instance_id: String,
+    pub credit_id: String,
+    #[serde(default)]
+    pub window_id: Option<String>,
+}
+
+/// `provider.budget.set` params.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetSetSpec {
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub period: Option<Period>,
+    #[serde(default)]
+    pub hard_limit_micros: Option<Micros>,
+    #[serde(default)]
+    pub soft_limit_micros: Option<Micros>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub prices: Option<PriceBook>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SwitchInfo {
+    from: Option<Selection>,
+    to: Option<Selection>,
+    reason: Option<SwitchReason>,
+}
+
+#[derive(Debug, Clone)]
+enum Outcome {
+    Kept {
+        selection: Selection,
+        resumed: bool,
+    },
+    Switched(SwitchInfo),
+    Suspended {
+        suspension: Suspension,
+        newly: bool,
+        blocked: Option<Selection>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Episode {
+    workflow_id: String,
+    task: String,
+    chain_id: String,
+    chain_revision: u64,
+    decisions: Vec<CandidateDecision>,
+    outcome: Outcome,
+}
+
+impl Episode {
+    fn selection(&self) -> Option<&Selection> {
+        match &self.outcome {
+            Outcome::Kept { selection, .. } => Some(selection),
+            Outcome::Switched(s) => s.to.as_ref(),
+            Outcome::Suspended { .. } => None,
+        }
+    }
+
+    fn view(&self) -> Value {
+        let (status, switch, suspension) = match &self.outcome {
+            Outcome::Kept { .. } => ("selected", Value::Null, Value::Null),
+            Outcome::Switched(s) => (
+                "selected",
+                json!({
+                    "from": s.from.as_ref().map(|f| f.instance_id.clone()),
+                    "reason": s.reason.map(SwitchReason::wire),
+                    "kind": s.reason,
+                }),
+                Value::Null,
+            ),
+            Outcome::Suspended { suspension, .. } => ("suspended", Value::Null, json!(suspension)),
+        };
+        json!({
+            "workflow_id": self.workflow_id,
+            "status": status,
+            "selected": self.selection(),
+            "switch": switch,
+            "suspension": suspension,
+            "chain_id": self.chain_id,
+            "chain_revision": self.chain_revision,
+            "decisions": self.decisions,
+        })
+    }
+}
+
+struct EpisodeInput<'a> {
+    workflow_id: &'a str,
+    request: &'a RoutingRequest,
+    task: &'a str,
+    project_id: Option<&'a str>,
+    input_tokens: u64,
+    max_output_tokens: Option<u64>,
+    budget_excluded: &'a BTreeSet<String>,
+    manual: Option<(&'a str, Option<&'a str>)>,
+}
+
+struct StateOracle<'a> {
+    st: &'a HubState,
+    now: i64,
+    workflow_id: &'a str,
+    project_id: Option<&'a str>,
+    input_tokens: u64,
+    max_output_tokens: Option<u64>,
+    excluded: &'a BTreeSet<String>,
+}
+
+impl Oracle for StateOracle<'_> {
+    fn instance(&self, id: &str) -> Option<&ProviderInstance> {
+        self.st.registry.get(id)
+    }
+    fn usage(&self, id: &str) -> Option<&UsageState> {
+        self.st.usage.get(&id.to_ascii_lowercase())
+    }
+    fn limits(&self, id: &str) -> &[PlanLimit] {
+        self.st
+            .registry
+            .get(id)
+            .map(|i| i.plan_limits.as_slice())
+            .unwrap_or(&[])
+    }
+    fn budget(&self, inst: &ProviderInstance, model: &str) -> Result<(), String> {
+        if self.excluded.contains(&inst.instance_id.fold_key()) {
+            return Err("budget admission denied earlier in this selection episode".into());
+        }
+        if inst.billing != Billing::Api {
+            return Ok(());
+        }
+        let estimate = self
+            .st
+            .cost
+            .estimate(model, self.input_tokens, self.max_output_tokens);
+        self.st
+            .cost
+            .check(self.workflow_id, self.project_id, estimate, self.now)
+            .map_err(|d| d.reason)
+    }
+    fn now_ms(&self) -> i64 {
+        self.now
+    }
+}
+
+fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
+    if exclusions
+        .iter()
+        .any(|e| matches!(e, Exclusion::QuotaExhausted { .. }))
+    {
+        SwitchReason::Exhausted
+    } else if exclusions.iter().all(Exclusion::is_soft) {
+        SwitchReason::Preemptive
+    } else {
+        SwitchReason::Error
+    }
+}
+
+fn exclusion_label(e: &Exclusion) -> String {
+    match e {
+        Exclusion::QuotaExhausted {
+            window,
+            resets_at_ms,
+        } => format!(
+            "quota exhausted{}{}",
+            window
+                .as_deref()
+                .map(|w| format!(" ({w})"))
+                .unwrap_or_default(),
+            resets_at_ms
+                .map(|r| format!(", resets {}", rfc3339(r)))
+                .unwrap_or_default()
+        ),
+        Exclusion::BudgetDenied { detail } => format!("budget veto: {detail}"),
+        Exclusion::CircuitOpen { until_ms } => format!("cooling down until {}", rfc3339(*until_ms)),
+        Exclusion::SameVendorRotation { vendor } => {
+            format!("same-vendor ({vendor}) subscription rotation is not automatic")
+        }
+        Exclusion::TierIncompatible { required, .. } => format!(
+            "outside compatible tier {}",
+            required.as_deref().unwrap_or("(untiered)")
+        ),
+        Exclusion::RoleDenied { role } => format!("denied for `{role}`"),
+        Exclusion::OverThreshold {
+            used_pct,
+            threshold_pct,
+        } => {
+            format!("{used_pct:.0}% used (threshold {threshold_pct:.0}%)")
+        }
+        other => serde_json::to_value(other)
+            .ok()
+            .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| "unavailable".into()),
+    }
+}
+
+fn suspension(
+    reason: &str,
+    chain_id: &str,
+    decisions: &[CandidateDecision],
+    proposed: Option<Selection>,
+    now: i64,
+) -> Suspension {
+    let next = decisions.iter().filter_map(|d| d.next_eligible_at_ms).min();
+    let parts: Vec<String> = decisions
+        .iter()
+        .map(|d| {
+            let why: Vec<String> = d.exclusions.iter().map(exclusion_label).collect();
+            format!(
+                "{} / {}: {}",
+                d.instance_id,
+                d.model,
+                if why.is_empty() {
+                    "eligible".into()
+                } else {
+                    why.join("; ")
+                }
+            )
+        })
+        .collect();
+    let lead = match reason {
+        "approval_required" => format!(
+            "Switching is set to ask first in chain `{chain_id}`; approve {} with an explicit switch.",
+            proposed
+                .as_ref()
+                .map(|p| format!("`{}`", p.instance_id))
+                .unwrap_or_else(|| "a target".into())
+        ),
+        "pinned_never_switch" => format!(
+            "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
+        ),
+        _ => format!("All candidates in chain `{chain_id}` are unavailable."),
+    };
+    let action = "Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually.";
+    let when = next
+        .map(|n| format!(" Next eligible retry: {}.", rfc3339(n)))
+        .unwrap_or_default();
+    Suspension {
+        reason: reason.into(),
+        detail: format!("{lead} {}.{when} {action}", parts.join(" | ")),
+        next_eligible_at_ms: next,
+        proposed,
+        decisions: decisions.to_vec(),
+        at_ms: now,
+    }
+}
+
+fn sel_of(d: &CandidateDecision) -> Selection {
+    Selection {
+        instance_id: d.instance_id.clone(),
+        model: d.model.clone(),
+        tier: d.tier.clone(),
+        position: d.position,
+    }
+}
+
+impl HubState {
+    fn usage_mut(&mut self, inst: &ProviderInstance) -> &mut UsageState {
+        self.usage
+            .entry(inst.instance_id.fold_key())
+            .or_insert_with(|| UsageState::new(inst.credential_generation))
+    }
+
+    fn lineage_mut(&mut self, wf: &str) -> &mut Lineage {
+        self.lineages
+            .entry(wf.to_owned())
+            .or_insert_with(|| Lineage::new(wf))
+    }
+
+    fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
+        let u = self.usage.get(&inst.instance_id.fold_key());
+        if u.is_some_and(|u| u.hard_block.is_some()) {
+            "exhausted"
+        } else if u.is_some_and(|u| u.circuit_open_until(now).is_some()) {
+            "cooldown"
+        } else if self.routes.values().any(|r| {
+            r.current.as_ref().is_some_and(|c| {
+                c.instance_id
+                    .eq_ignore_ascii_case(inst.instance_id.as_str())
+            })
+        }) {
+            "active"
+        } else {
+            "standby"
+        }
+    }
+
+    /// The Desktop projection's account payload (`PROVIDER.QUOTA.*`).
+    fn account_payload(&self, inst: &ProviderInstance, now: i64) -> Value {
+        let u = self.usage.get(&inst.instance_id.fold_key());
+        let (live, passive, cap) = u
+            .map(|u| u.meters(&inst.plan_limits, now))
+            .unwrap_or_default();
+        let label = if inst.account_label.is_empty() {
+            inst.display_name.clone()
+        } else {
+            inst.account_label.clone()
+        };
+        json!({
+            "provider_instance_id": inst.instance_id,
+            "accountId": inst.instance_id,
+            "provider": inst.driver.display_provider(),
+            "account": label,
+            "plan": inst.plan,
+            "status": self.account_status(inst, now),
+            "live": live,
+            "passive": passive,
+            "planCap": cap.map(|(used, cap, unit)| json!({"used": used, "cap": cap, "unit": unit})),
+            "models": inst.models,
+            "driver": inst.driver.wire(),
+            "billing": inst.billing,
+            "credentialGeneration": inst.credential_generation,
+            "stale": u.is_some_and(|u| u.stale),
+        })
+    }
+
+    fn account_event(
+        &self,
+        ty: &'static str,
+        inst: &ProviderInstance,
+        now: i64,
+        extra: Value,
+    ) -> ProviderEvent {
+        let mut payload = self.account_payload(inst, now);
+        if let (Some(p), Value::Object(extra)) = (payload.as_object_mut(), extra) {
+            for (k, v) in extra {
+                p.insert(k, v);
+            }
+        }
+        ProviderEvent::new(ty, payload).tag(ev::TAG_INSTANCE, inst.instance_id.as_str())
+    }
+
+    /// Current account status by id (`removed` for tombstones / unknown ids).
+    fn status_of(&self, id: &str, now: i64) -> &'static str {
+        match self.registry.get(id) {
+            Some(i) if i.state != InstanceState::Removed => self.account_status(i, now),
+            _ => "removed",
+        }
+    }
+
+    fn account_update(&self, id: &str, now: i64) -> Option<ProviderEvent> {
+        self.registry
+            .get(id)
+            .filter(|i| i.state != InstanceState::Removed)
+            .map(|i| self.account_event(ev::QUOTA_UPDATED, i, now, json!({})))
+    }
+
+    /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
+    fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
+        let chain = self
+            .chains
+            .resolve(inp.request)
+            .cloned()
+            .ok_or_else(|| {
+                HubError::not_found("no provider chain matches this project/role/task; configure one with provider.routing.chain.set")
+            })?;
+        let revision = self.chains.revision;
+        let prev = self.routes.get(inp.workflow_id).cloned();
+        let was_suspended = prev.as_ref().is_some_and(|r| r.suspended.is_some());
+        let mut current = prev.as_ref().and_then(|r| r.current.clone());
+        if let Some(c) = &mut current {
+            match chain.entries.iter().position(|e| {
+                e.instance_id.eq_ignore_ascii_case(&c.instance_id) && e.model == c.model
+            }) {
+                Some(p) => c.position = p,
+                None => current = None,
+            }
+        }
+        let via_failover = current.is_some() && prev.as_ref().is_some_and(|r| r.via_failover);
+
+        let oracle = StateOracle {
+            st: &*self,
+            now,
+            workflow_id: inp.workflow_id,
+            project_id: inp.project_id,
+            input_tokens: inp.input_tokens,
+            max_output_tokens: inp.max_output_tokens,
+            excluded: inp.budget_excluded,
+        };
+        let plain = evaluate(&self.chains, &chain, inp.request, &oracle, None);
+        let policy = &chain.policy;
+        let auto = matches!(
+            policy.mode,
+            SwitchMode::AutoWithinTier | SwitchMode::AutoAnyInChain
+        );
+        let mut decisions = plain.clone();
+
+        let outcome = if let Some((target, model)) = inp.manual {
+            let pos = chain
+                .entries
+                .iter()
+                .position(|e| {
+                    e.instance_id.eq_ignore_ascii_case(target) && model.is_none_or(|m| e.model == m)
+                })
+                .ok_or_else(|| {
+                    HubError::invalid(format!(
+                        "`{target}` is not an entry of chain `{}`",
+                        chain.id
+                    ))
+                })?;
+            let d = &plain[pos];
+            if !d.hard_eligible() {
+                return Err(HubError::conflict(format!(
+                    "manual switch target `{target}` cannot run now"
+                ))
+                .with_data(json!({"exclusions": d.exclusions})));
+            }
+            match current {
+                Some(c) if c.position == pos => Outcome::Kept {
+                    selection: c,
+                    resumed: was_suspended,
+                },
+                from => Outcome::Switched(SwitchInfo {
+                    from,
+                    to: Some(sel_of(d)),
+                    reason: Some(SwitchReason::Manual),
+                }),
+            }
+        } else if let Some(cur) = current.clone() {
+            let curd = plain[cur.position].clone();
+            let sw = match self.registry.get(&cur.instance_id) {
+                Some(fi) => evaluate(
+                    &self.chains,
+                    &chain,
+                    inp.request,
+                    &oracle,
+                    Some(&SwitchContext {
+                        from: fi,
+                        from_tier: cur.tier.clone(),
+                    }),
+                ),
+                None => plain.clone(),
+            };
+            decisions = sw.clone();
+            if curd.hard_eligible() {
+                let back = (via_failover && policy.auto_return_on_recovery)
+                    .then(|| sw.iter().find(|d| d.position < cur.position && d.eligible))
+                    .flatten();
+                if let Some(b) = back {
+                    Outcome::Switched(SwitchInfo {
+                        from: Some(cur),
+                        to: Some(sel_of(b)),
+                        reason: Some(SwitchReason::Recovered),
+                    })
+                } else if !curd.eligible && auto {
+                    match sw.iter().find(|d| d.position != cur.position && d.eligible) {
+                        Some(t) => Outcome::Switched(SwitchInfo {
+                            from: Some(cur),
+                            to: Some(sel_of(t)),
+                            reason: Some(SwitchReason::Preemptive),
+                        }),
+                        None => Outcome::Kept {
+                            selection: cur,
+                            resumed: was_suspended,
+                        },
+                    }
+                } else {
+                    Outcome::Kept {
+                        selection: cur,
+                        resumed: was_suspended,
+                    }
+                }
+            } else {
+                let reason = reason_from(&curd.exclusions);
+                let candidate = sw
+                    .iter()
+                    .find(|d| d.position != cur.position && d.eligible)
+                    .or_else(|| {
+                        sw.iter()
+                            .find(|d| d.position != cur.position && d.hard_eligible())
+                    })
+                    .map(sel_of);
+                match (policy.mode, candidate) {
+                    (SwitchMode::PinNeverSwitch, _) => Outcome::Suspended {
+                        suspension: suspension("pinned_never_switch", &chain.id, &sw, None, now),
+                        newly: !was_suspended,
+                        blocked: Some(cur),
+                    },
+                    (SwitchMode::AskBeforeSwitch, c) => Outcome::Suspended {
+                        suspension: suspension("approval_required", &chain.id, &sw, c, now),
+                        newly: !was_suspended,
+                        blocked: Some(cur),
+                    },
+                    (_, Some(t)) => Outcome::Switched(SwitchInfo {
+                        from: Some(cur),
+                        to: Some(t),
+                        reason: Some(reason),
+                    }),
+                    (_, None) => Outcome::Suspended {
+                        suspension: suspension(
+                            "all_candidates_unavailable",
+                            &chain.id,
+                            &sw,
+                            None,
+                            now,
+                        ),
+                        newly: !was_suspended,
+                        blocked: Some(cur),
+                    },
+                }
+            }
+        } else {
+            match plain
+                .iter()
+                .find(|d| d.eligible)
+                .or_else(|| plain.iter().find(|d| d.hard_eligible()))
+            {
+                Some(d) => Outcome::Switched(SwitchInfo {
+                    from: None,
+                    to: Some(sel_of(d)),
+                    reason: None,
+                }),
+                None => Outcome::Suspended {
+                    suspension: suspension(
+                        "all_candidates_unavailable",
+                        &chain.id,
+                        &plain,
+                        None,
+                        now,
+                    ),
+                    newly: !was_suspended,
+                    blocked: None,
+                },
+            }
+        };
+
+        let route = self
+            .routes
+            .entry(inp.workflow_id.to_owned())
+            .or_insert_with(|| WorkflowRoute {
+                workflow_id: inp.workflow_id.to_owned(),
+                request: inp.request.clone(),
+                task: String::new(),
+                project_id: None,
+                chain_id: chain.id.clone(),
+                chain_revision: revision,
+                current: None,
+                via_failover: false,
+                suspended: None,
+            });
+        route.request = inp.request.clone();
+        route.task = inp.task.to_owned();
+        route.project_id = inp.project_id.map(str::to_owned);
+        route.chain_id = chain.id.clone();
+        route.chain_revision = revision;
+        match &outcome {
+            Outcome::Kept { selection, .. } => {
+                route.current = Some(selection.clone());
+                route.suspended = None;
+            }
+            Outcome::Switched(s) => {
+                route.current = s.to.clone();
+                let pos = s.to.as_ref().map_or(0, |t| t.position);
+                route.via_failover = match s.reason {
+                    Some(
+                        SwitchReason::Exhausted | SwitchReason::Preemptive | SwitchReason::Error,
+                    ) => true,
+                    Some(SwitchReason::Manual) => false,
+                    Some(SwitchReason::Recovered) | None => pos > 0,
+                };
+                route.suspended = None;
+            }
+            Outcome::Suspended {
+                suspension,
+                blocked,
+                ..
+            } => {
+                route.suspended = Some(suspension.clone());
+                if blocked.is_some() {
+                    route.current = blocked.clone();
+                }
+            }
+        }
+        Ok(Episode {
+            workflow_id: inp.workflow_id.to_owned(),
+            task: inp.task.to_owned(),
+            chain_id: chain.id,
+            chain_revision: revision,
+            decisions,
+            outcome,
+        })
+    }
+
+    /// Events for an episode (`announce_recovery` turns a switch-back into the projected
+    /// `PROVIDER.QUOTA.RECOVERED` with `switchedFrom`).
+    fn episode_events(&self, e: &Episode, now: i64, announce_recovery: bool) -> Vec<ProviderEvent> {
+        let mut out = Vec::new();
+        let wf = e.workflow_id.as_str();
+        let audit = json!({
+            "workflowId": wf,
+            "task": e.task,
+            "chainId": e.chain_id,
+            "chainRevision": e.chain_revision,
+            "decisions": e.decisions,
+        });
+        match &e.outcome {
+            Outcome::Kept { selection, resumed } => {
+                if *resumed {
+                    out.push(
+                        ProviderEvent::new(
+                            ev::ROUTING_SELECTED,
+                            json!({"workflowId": wf, "instanceId": selection.instance_id, "model": selection.model, "resumed": true, "chainId": e.chain_id, "chainRevision": e.chain_revision}),
+                        )
+                        .tag(ev::TAG_WORKFLOW, wf)
+                        .tag(ev::TAG_INSTANCE, &selection.instance_id),
+                    );
+                    out.extend(self.account_update(&selection.instance_id, now));
+                }
+            }
+            Outcome::Switched(s) => {
+                let Some(to) = &s.to else { return out };
+                match (&s.from, s.reason) {
+                    (None, _) => {
+                        out.push(
+                            ProviderEvent::new(
+                                ev::ROUTING_SELECTED,
+                                json!({
+                                    "workflowId": wf, "task": e.task, "instanceId": to.instance_id,
+                                    "model": to.model, "tier": to.tier, "position": to.position,
+                                    "chainId": e.chain_id, "chainRevision": e.chain_revision,
+                                    "decisions": e.decisions,
+                                }),
+                            )
+                            .tag(ev::TAG_WORKFLOW, wf)
+                            .tag(ev::TAG_INSTANCE, &to.instance_id),
+                        );
+                    }
+                    (Some(from), Some(reason)) => {
+                        if matches!(
+                            reason,
+                            SwitchReason::Exhausted
+                                | SwitchReason::Preemptive
+                                | SwitchReason::Error
+                        ) {
+                            let mut t = audit.clone();
+                            if let Some(o) = t.as_object_mut() {
+                                o.insert("from".into(), json!(from.instance_id));
+                                o.insert("to".into(), json!(to.instance_id));
+                                o.insert("cause".into(), json!(reason));
+                                o.insert("provider_instance_id".into(), json!(from.instance_id));
+                                o.insert(
+                                    "status".into(),
+                                    json!(self.status_of(&from.instance_id, now)),
+                                );
+                            }
+                            out.push(
+                                ProviderEvent::new(ev::FAILOVER_TRIGGERED, t)
+                                    .tag(ev::TAG_WORKFLOW, wf)
+                                    .tag(ev::TAG_INSTANCE, &from.instance_id),
+                            );
+                        }
+                        match (reason, self.registry.get(&from.instance_id)) {
+                            (SwitchReason::Exhausted, Some(fi)) => {
+                                let block = self
+                                    .usage
+                                    .get(&fi.instance_id.fold_key())
+                                    .and_then(|u| u.hard_block.clone());
+                                out.push(
+                                    self.account_event(
+                                        ev::QUOTA_EXHAUSTED,
+                                        fi,
+                                        now,
+                                        json!({
+                                            "status": "exhausted", "to": to.instance_id, "task": e.task,
+                                            "workflowId": wf, "window": block.as_ref().and_then(|b| b.window_id.clone()),
+                                            "resetsAt": block.as_ref().and_then(|b| b.resets_at_ms),
+                                        }),
+                                    )
+                                    .tag(ev::TAG_WORKFLOW, wf),
+                                );
+                            }
+                            (SwitchReason::Recovered, _) if announce_recovery => {
+                                if let Some(ti) = self.registry.get(&to.instance_id) {
+                                    out.push(
+                                        self.account_event(
+                                            ev::QUOTA_RECOVERED,
+                                            ti,
+                                            now,
+                                            json!({"switchedFrom": from.instance_id, "task": e.task, "workflowId": wf}),
+                                        )
+                                        .tag(ev::TAG_WORKFLOW, wf),
+                                    );
+                                }
+                            }
+                            _ => {
+                                out.push(
+                                    ProviderEvent::new(
+                                        ev::FAILOVER_SWITCHED,
+                                        json!({
+                                            "provider_instance_id": to.instance_id,
+                                            "status": self.status_of(&to.instance_id, now),
+                                            "from": from.instance_id, "to": to.instance_id,
+                                            "reason": reason.wire(), "kind": reason, "task": e.task,
+                                            "workflowId": wf, "model": to.model,
+                                        }),
+                                    )
+                                    .tag(ev::TAG_WORKFLOW, wf)
+                                    .tag(ev::TAG_INSTANCE, &to.instance_id),
+                                );
+                            }
+                        }
+                        if reason == SwitchReason::Recovered {
+                            out.push(
+                                ProviderEvent::new(
+                                    ev::SWITCHBACK_COMPLETED,
+                                    json!({"provider_instance_id": to.instance_id, "status": self.status_of(&to.instance_id, now), "workflowId": wf, "from": from.instance_id, "to": to.instance_id, "model": to.model, "task": e.task, "chainId": e.chain_id, "chainRevision": e.chain_revision}),
+                                )
+                                .tag(ev::TAG_WORKFLOW, wf)
+                                .tag(ev::TAG_INSTANCE, &to.instance_id),
+                            );
+                        }
+                        out.extend(self.account_update(&from.instance_id, now));
+                    }
+                    (Some(_), None) => {}
+                }
+                out.extend(self.account_update(&to.instance_id, now));
+            }
+            Outcome::Suspended {
+                suspension,
+                newly,
+                blocked,
+            } => {
+                if *newly {
+                    if let Some(b) = blocked {
+                        let quota = suspension.decisions.iter().any(|d| {
+                            d.position == b.position
+                                && d.exclusions
+                                    .iter()
+                                    .any(|x| matches!(x, Exclusion::QuotaExhausted { .. }))
+                        });
+                        if let (true, Some(bi)) = (quota, self.registry.get(&b.instance_id)) {
+                            out.push(
+                                self.account_event(ev::QUOTA_EXHAUSTED, bi, now, json!({"status": "exhausted", "task": e.task, "workflowId": wf}))
+                                    .tag(ev::TAG_WORKFLOW, wf),
+                            );
+                        }
+                    }
+                    // Pre-admission hard budget vetoes are budget evidence in their own right.
+                    for d in &suspension.decisions {
+                        for x in &d.exclusions {
+                            if let Exclusion::BudgetDenied { detail } = x {
+                                out.push(
+                                    ProviderEvent::new(
+                                        ev::BUDGET_DENIED,
+                                        json!({"workflowId": wf, "accountId": d.instance_id, "model": d.model, "stage": "admission", "detail": detail}),
+                                    )
+                                    .tag(ev::TAG_WORKFLOW, wf)
+                                    .tag(ev::TAG_INSTANCE, d.instance_id.clone()),
+                                );
+                            }
+                        }
+                    }
+                    let mut p = audit;
+                    if let Some(o) = p.as_object_mut() {
+                        o.insert("reason".into(), json!(suspension.reason));
+                        o.insert("detail".into(), json!(suspension.detail));
+                        o.insert(
+                            "nextEligibleAt".into(),
+                            json!(suspension.next_eligible_at_ms),
+                        );
+                        o.insert("proposed".into(), json!(suspension.proposed));
+                    }
+                    out.push(
+                        ProviderEvent::new(ev::ROUTING_SUSPENDED, p).tag(ev::TAG_WORKFLOW, wf),
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Redacted instance view returned over RPC.
+fn instance_view(inst: &ProviderInstance) -> Value {
+    let credential = match &inst.credential {
+        None => json!({"source": "harness_login"}),
+        Some(CredentialBinding::Vault { reference }) => {
+            json!({"source": "vault", "backend": reference.backend, "generation": reference.generation})
+        }
+        Some(CredentialBinding::AmbientEnv { var }) => json!({"source": "env", "var": var}),
+    };
+    json!({
+        "instance_id": inst.instance_id,
+        "driver": inst.driver.wire(),
+        "provider": inst.driver.display_provider(),
+        "vendor": inst.driver.vendor(),
+        "family": inst.driver.family(),
+        "display_name": inst.display_name,
+        "account": inst.account_label,
+        "plan": inst.plan,
+        "billing": inst.billing,
+        "accent_color": inst.accent_color,
+        "enabled": inst.enabled,
+        "state": inst.state,
+        "models": inst.models,
+        "config": inst.config,
+        "env_keys": inst.env.keys().collect::<Vec<_>>(),
+        "credential": credential,
+        "plan_limits": inst.plan_limits,
+        "config_generation": inst.config_generation,
+        "credential_generation": inst.credential_generation,
+        "created_at_ms": inst.created_at_ms,
+        "removed_at_ms": inst.removed_at_ms,
+        "pending_cleanup": inst.pending_cleanup,
+    })
+}
+
+/// The provider coordinator.
+pub struct ProviderHub {
+    inner: Mutex<Inner>,
+    layout: ProfileLayout,
+    state_path: PathBuf,
+    factory: Arc<dyn DriverFactory>,
+    clock: Arc<dyn Clock>,
+    ambient: AmbientEnv,
+    sink: EventSink,
+}
+
+impl std::fmt::Debug for ProviderHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderHub")
+            .field("providers_dir", &self.layout.root())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A prepared turn dispatch (lock released while the driver runs).
+struct Dispatch {
+    ctx: DriverContext,
+    driver: Arc<dyn crate::driver::ProviderDriver>,
+    request: TurnRequest,
+    fence: crate::lease::AttemptFence,
+    selection: Selection,
+    credential_generation: u64,
+}
+
+impl ProviderHub {
+    /// Opens (or initializes) the hub under `config.providers_dir`.
+    pub fn open(config: HubConfig, sink: EventSink) -> Result<Self, HubError> {
+        let layout = ProfileLayout::new(config.providers_dir.clone())?;
+        let state_path = config.providers_dir.join("state.json");
+        let mut state: HubState = match std::fs::read(&state_path) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HubState {
+                version: STATE_VERSION,
+                ..HubState::default()
+            },
+            Err(e) => return Err(e.into()),
+        };
+        if state.version != STATE_VERSION {
+            return Err(HubError::internal(format!(
+                "unsupported provider state version {}",
+                state.version
+            )));
+        }
+        // Holds from before a restart belong to effects whose outcome is unknown.
+        state.cost.holds_uncertain_after_restart();
+        let hub = ProviderHub {
+            inner: Mutex::new(Inner {
+                state,
+                attempts: AttemptCoordinator::default(),
+            }),
+            layout,
+            state_path,
+            factory: config.factory,
+            clock: config.clock,
+            ambient: config.ambient,
+            sink,
+        };
+        {
+            let mut inner = hub.lock();
+            // Retry cleanup owed by earlier removals / sign-outs.
+            let pending: Vec<ProviderInstanceId> = inner
+                .state
+                .registry
+                .list(true)
+                .into_iter()
+                .filter(|i| i.pending_cleanup)
+                .map(|i| i.instance_id.clone())
+                .collect();
+            for id in pending {
+                if hub.layout.purge(&id).is_ok() {
+                    if let Some(i) = inner.state.registry.get_mut(id.as_str()) {
+                        i.pending_cleanup = false;
+                    }
+                }
+            }
+            hub.save(&inner)?;
+        }
+        Ok(hub)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn save(&self, inner: &Inner) -> Result<(), HubError> {
+        crate::persist::write_atomic(&self.state_path, &inner.state)
+    }
+
+    fn emit(&self, events: Vec<ProviderEvent>) {
+        for e in events {
+            (self.sink)(e.normalized());
+        }
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    fn ambient_vars(&self) -> Vec<(String, String)> {
+        match &self.ambient {
+            AmbientEnv::Process => std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect(),
+            AmbientEnv::Fixed(v) => v.clone(),
+        }
+    }
+
+    /// Builds the verified driver context (isolated profile, restricted env, resolved secret).
+    fn context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        let profile = self.layout.ensure(&inst.instance_id, &inst.driver)?;
+        let ambient = self.ambient_vars();
+        let secret = match &inst.credential {
+            Some(CredentialBinding::Vault { reference }) => {
+                Some(self.layout.resolve_secret(&inst.instance_id, reference)?)
+            }
+            Some(CredentialBinding::AmbientEnv { var }) => Some(
+                ambient
+                    .iter()
+                    .find(|(k, _)| k == var)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| {
+                        HubError::not_found(format!(
+                            "explicitly bound variable `{var}` is not set for `{}`",
+                            inst.instance_id
+                        ))
+                    })?,
+            ),
+            None => None,
+        };
+        Ok(DriverContext {
+            env: LaunchEnv::build(inst, &profile, &ambient, secret.as_deref()),
+            instance: inst.clone(),
+            profile_root: profile.root,
+            cwd: None,
+        })
+    }
+
+    fn bind_credential(
+        &self,
+        inst: &ProviderInstance,
+        spec: &CredentialSpec,
+        generation: u64,
+    ) -> Result<CredentialBinding, HubError> {
+        match spec {
+            CredentialSpec::Inline { value } => Ok(CredentialBinding::Vault {
+                reference: self
+                    .layout
+                    .stage_secret(&inst.instance_id, generation, value)?,
+            }),
+            CredentialSpec::Env { var } => {
+                let ok = !var.is_empty()
+                    && var.len() <= 128
+                    && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !ok {
+                    return Err(HubError::invalid(
+                        "credential env var name must be [A-Za-z0-9_]{1,128}",
+                    ));
+                }
+                Ok(CredentialBinding::AmbientEnv { var: var.clone() })
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- accounts (D3-1)
+
+    /// `provider.account.register`.
+    pub fn register(&self, spec: RegisterSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let (instance_spec, credential) = spec.split();
+        let mut registry = inner.state.registry.clone();
+        let mut inst = registry.create(instance_spec, now)?.clone();
+        self.layout.ensure(&inst.instance_id, &inst.driver)?;
+        if let Some(c) = &credential {
+            let binding = self.bind_credential(&inst, c, inst.credential_generation)?;
+            inst.credential = Some(binding.clone());
+            if let Some(i) = registry.get_mut(inst.instance_id.as_str()) {
+                i.credential = Some(binding);
+            }
+        }
+        inner.state.registry = registry;
+        inner.state.usage.insert(
+            inst.instance_id.fold_key(),
+            UsageState::new(inst.credential_generation),
+        );
+        self.save(&inner)?;
+        let view = instance_view(&inst);
+        let events = vec![
+            ProviderEvent::new(
+                ev::ACCOUNT_REGISTERED,
+                json!({
+                    "provider_instance_id": inst.instance_id,
+                    "status": inner.state.account_status(&inst, now),
+                    "accountId": inst.instance_id, "driver": inst.driver.wire(),
+                    "provider": inst.driver.display_provider(), "vendor": inst.driver.vendor(),
+                    "billing": inst.billing, "enabled": inst.enabled,
+                    "configGeneration": inst.config_generation,
+                    "credentialSource": view["credential"]["source"],
+                }),
+            )
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+            inner
+                .state
+                .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
+        ];
+        self.emit(events);
+        Ok(view)
+    }
+
+    /// `provider.account.list`.
+    pub fn list(&self, include_removed: bool) -> Value {
+        let inner = self.lock();
+        let now = self.now();
+        let accounts: Vec<Value> = inner
+            .state
+            .registry
+            .list(include_removed)
+            .into_iter()
+            .map(|i| {
+                let mut v = instance_view(i);
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("status".into(), json!(inner.state.account_status(i, now)));
+                }
+                v
+            })
+            .collect();
+        json!({"accounts": accounts})
+    }
+
+    /// `provider.account.remove`: tombstone, fence in-flight attempts, purge the profile.
+    pub fn remove(&self, id: &str, expected_generation: Option<u64>) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let inst = inner
+            .state
+            .registry
+            .tombstone(id, expected_generation, now)?
+            .clone();
+        Self::fence_instance(&mut inner, inst.instance_id.as_str());
+        if self.layout.purge(&inst.instance_id).is_ok() {
+            if let Some(i) = inner.state.registry.get_mut(id) {
+                i.pending_cleanup = false;
+            }
+        }
+        inner.state.usage.remove(&inst.instance_id.fold_key());
+        self.save(&inner)?;
+        let inst = inner.state.registry.get(id).cloned().unwrap_or(inst);
+        self.emit(vec![ProviderEvent::new(
+            ev::ACCOUNT_REMOVED,
+            json!({"provider_instance_id": inst.instance_id, "status": "removed", "accountId": inst.instance_id, "configGeneration": inst.config_generation, "tombstone": true, "pendingCleanup": inst.pending_cleanup}),
+        )
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
+        Ok(instance_view(&inst))
+    }
+
+    fn fence_instance(inner: &mut Inner, id: &str) -> Vec<String> {
+        let workflows: Vec<String> = inner
+            .state
+            .routes
+            .keys()
+            .filter(|wf| {
+                inner
+                    .attempts
+                    .active(wf)
+                    .is_some_and(|a| a.instance_id.eq_ignore_ascii_case(id))
+            })
+            .cloned()
+            .collect();
+        for wf in &workflows {
+            inner.attempts.fence(wf);
+        }
+        workflows
+    }
+
+    /// Replaces an instance credential: stage the new generation, then switch the reference.
+    /// A failed stage leaves the previous credential usable.
+    pub fn set_credential(
+        &self,
+        id: &str,
+        expected_generation: Option<u64>,
+        spec: CredentialSpec,
+    ) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(id, expected_generation)?;
+        let inst = inner.state.registry.live(id)?.clone();
+        let next_gen = inst.credential_generation + 1;
+        let binding = self.bind_credential(&inst, &spec, next_gen)?;
+        let fenced = Self::fence_instance(&mut inner, id);
+        let updated = {
+            let i = inner.state.registry.live_mut(id)?;
+            i.credential = Some(binding.clone());
+            i.credential_generation = next_gen;
+            i.config_generation += 1;
+            if i.state == InstanceState::AuthRequired {
+                i.state = InstanceState::Active;
+            }
+            i.clone()
+        };
+        inner.state.usage_mut(&updated).reauth(next_gen);
+        let keep = match binding {
+            CredentialBinding::Vault { reference } => Some(reference.generation),
+            CredentialBinding::AmbientEnv { .. } => None,
+        };
+        let _ = self.layout.prune_secrets(&updated.instance_id, keep);
+        self.save(&inner)?;
+        self.emit(vec![
+            ProviderEvent::new(
+                ev::CREDENTIAL_REPLACED,
+                json!({"provider_instance_id": updated.instance_id, "status": inner.state.account_status(&updated, now), "accountId": updated.instance_id, "credentialGeneration": next_gen, "fencedWorkflows": fenced}),
+            )
+            .tag(ev::TAG_INSTANCE, updated.instance_id.as_str()),
+            inner.state.account_event(ev::QUOTA_UPDATED, &updated, now, json!({})),
+        ]);
+        Ok(instance_view(&updated))
+    }
+
+    /// Signs one account out: close admission, fence its attempts, clear credentials and the
+    /// private profile. Other accounts are untouched. Faulted cleanup is retryable.
+    pub fn sign_out(&self, id: &str) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let gen = {
+            let i = inner.state.registry.live_mut(id)?;
+            i.state = InstanceState::SignOutPending;
+            i.credential = None;
+            i.credential_generation += 1;
+            i.config_generation += 1;
+            i.credential_generation
+        };
+        let fenced = Self::fence_instance(&mut inner, id);
+        let inst = inner.state.registry.live(id)?.clone();
+        inner.state.usage_mut(&inst).reauth(gen);
+        let cleaned = self.layout.purge(&inst.instance_id).and_then(|()| {
+            self.layout
+                .ensure(&inst.instance_id, &inst.driver)
+                .map(|_| ())
+        });
+        {
+            let i = inner.state.registry.live_mut(id)?;
+            match &cleaned {
+                Ok(()) => {
+                    i.state = InstanceState::AuthRequired;
+                    i.pending_cleanup = false;
+                }
+                Err(_) => i.pending_cleanup = true,
+            }
+        }
+        self.save(&inner)?;
+        let inst = inner.state.registry.live(id)?.clone();
+        self.emit(vec![
+            ProviderEvent::new(
+                ev::ACCOUNT_SIGNED_OUT,
+                json!({"provider_instance_id": inst.instance_id, "status": "signed_out", "accountId": inst.instance_id, "credentialGeneration": gen, "fencedWorkflows": fenced, "cleanupPending": inst.pending_cleanup}),
+            )
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+            inner.state.account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
+        ]);
+        cleaned?;
+        Ok(instance_view(&inst))
+    }
+
+    /// `provider.account.status`: registry view, usage, quiet health and capabilities.
+    pub fn status(&self, id: &str) -> Result<Value, HubError> {
+        let (inst, ctx) = {
+            let inner = self.lock();
+            let inst = inner.state.registry.live(id)?.clone();
+            let ctx = self.context(&inst);
+            (inst, ctx)
+        };
+        let driver = self.factory.driver(&inst);
+        let (health, caps): (Option<HealthReport>, Option<Capabilities>) = match &ctx {
+            Ok(ctx) => (Some(driver.health(ctx)), Some(driver.capabilities(ctx))),
+            Err(_) => (None, None),
+        };
+        let inner = self.lock();
+        let now = self.now();
+        let usage = self.usage_view(&inner.state, &inst, now);
+        Ok(json!({
+            "account": instance_view(&inst),
+            "status": inner.state.account_status(&inst, now),
+            "usage": usage,
+            "health": health,
+            "capabilities": caps,
+            "context_error": ctx.err().map(|e| e.message),
+            "isolation": {
+                "profile_dir": self.layout.instance_dir(&inst.instance_id),
+                "env_keys": self.context(&inst).map(|c| c.env.vars().keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+            },
+        }))
+    }
+
+    // ----------------------------------------------------------------- usage (D3-3)
+
+    fn usage_view(&self, st: &HubState, inst: &ProviderInstance, now: i64) -> Value {
+        let empty = UsageState::new(inst.credential_generation);
+        let u = st.usage.get(&inst.instance_id.fold_key()).unwrap_or(&empty);
+        let windows: Vec<Value> = u
+            .all_windows(&inst.plan_limits, now)
+            .into_iter()
+            .map(|w: UsageWindow| {
+                let badge = w.provenance.badge();
+                let mut v = json!(w);
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("badge".into(), json!(badge));
+                }
+                v
+            })
+            .collect();
+        let (live, passive, cap) = u.meters(&inst.plan_limits, now);
+        let payload = st.account_payload(inst, now);
+        json!({
+            "instance_id": inst.instance_id,
+            "status": st.account_status(inst, now),
+            "credential_generation": u.credential_generation,
+            "checked_at_ms": u.last_checked_ms,
+            "last_success_ms": u.last_success_ms,
+            "stale": u.stale,
+            "unavailable": u.unavailable,
+            "probe_supported": u.probe_supported,
+            "windows": windows,
+            "hard_block": u.hard_block,
+            "circuit_open_until_ms": u.circuit_open_until(now),
+            "reset_credits": u.reset_credits,
+            "zero_spend_cap": u.zero_spend_cap,
+            "live": live,
+            "passive": passive,
+            "plan_cap": cap.map(|(used, cap, unit)| json!({"used": used, "cap": cap, "unit": unit})),
+            "projection": payload,
+        })
+    }
+
+    /// `provider.quota.snapshot`.
+    pub fn quota_snapshot(&self, id: Option<&str>) -> Result<Value, HubError> {
+        let inner = self.lock();
+        let now = self.now();
+        let accounts: Vec<Value> = match id {
+            Some(id) => vec![self.usage_view(&inner.state, inner.state.registry.live(id)?, now)],
+            None => inner
+                .state
+                .registry
+                .list(false)
+                .into_iter()
+                .map(|i| self.usage_view(&inner.state, i, now))
+                .collect(),
+        };
+        Ok(json!({"accounts": accounts}))
+    }
+
+    /// `provider.quota.probe`: one quiet Tier-1 probe, reduced and projected. A verified
+    /// recovery switches idle fallback workflows back at this safe boundary.
+    pub fn probe(&self, id: &str) -> Result<Value, HubError> {
+        let (inst, ctx) = {
+            let inner = self.lock();
+            let inst = inner.state.registry.live(id)?.clone();
+            let ctx = self.context(&inst)?;
+            (inst, ctx)
+        };
+        let result = self.factory.driver(&inst).probe_usage(&ctx);
+        let now = self.now();
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let Ok(current) = inner.state.registry.live(id).cloned() else {
+            return Err(HubError::not_found(format!(
+                "unknown provider instance `{id}`"
+            )));
+        };
+        let gen = inst.credential_generation;
+        let mut events = Vec::new();
+        let mut apply = None;
+        let mut recovered = false;
+        match result {
+            Ok(snap) => {
+                let listed: Vec<String> = snap.reset_credits.iter().map(|c| c.id.clone()).collect();
+                let (a, effects) = inner.state.usage_mut(&current).apply_probe(snap, gen)?;
+                apply = Some(a);
+                if a == ProbeApply::Accepted {
+                    for cmd in
+                        inner
+                            .state
+                            .credits
+                            .reconcile(&current.instance_id.fold_key(), &listed, now)
+                    {
+                        if let Some(r) = inner.state.credits.get(&cmd) {
+                            events.push(
+                                ProviderEvent::new(ev::CREDIT_REDEEMED, json!({"accountId": r.instance_id, "creditId": r.credit_id, "commandId": r.command_id, "status": r.status, "reconciled": true}))
+                                    .tag(ev::TAG_INSTANCE, r.instance_id.clone()),
+                            );
+                        }
+                    }
+                }
+                recovered = effects.recovered;
+            }
+            Err(e) => match e.kind {
+                ErrorKind::Unsupported => inner.state.usage_mut(&current).probe_unsupported(),
+                ErrorKind::AuthExpired => {
+                    inner.state.usage_mut(&current).auth_required();
+                    if let Ok(i) = inner.state.registry.live_mut(id) {
+                        i.state = InstanceState::AuthRequired;
+                    }
+                }
+                _ => inner
+                    .state
+                    .usage_mut(&current)
+                    .probe_failed(gen, &e.message, now),
+            },
+        }
+        if recovered {
+            events.extend(self.switch_back_idle(inner, &current, now));
+        } else {
+            events.extend(inner.state.account_update(id, now));
+        }
+        self.save(inner)?;
+        let view = self.usage_view(&inner.state, &current, now);
+        self.emit(events);
+        Ok(json!({"applied": apply, "recovered": recovered, "usage": view}))
+    }
+
+    /// After a verified recovery of `inst`, re-evaluates every idle fallback workflow at this
+    /// safe boundary. The first switch-back is announced as `PROVIDER.QUOTA.RECOVERED` with
+    /// `switchedFrom`; in-flight workflows switch back at their next turn boundary.
+    fn switch_back_idle(
+        &self,
+        inner: &mut Inner,
+        inst: &ProviderInstance,
+        now: i64,
+    ) -> Vec<ProviderEvent> {
+        let mut events = Vec::new();
+        let candidates: Vec<WorkflowRoute> = inner
+            .state
+            .routes
+            .values()
+            .filter(|r| {
+                r.via_failover
+                    && !inner.attempts.in_flight(&r.workflow_id)
+                    && r.current.as_ref().is_some_and(|c| {
+                        !c.instance_id
+                            .eq_ignore_ascii_case(inst.instance_id.as_str())
+                    })
+            })
+            .cloned()
+            .collect();
+        let mut announced = false;
+        let none = BTreeSet::new();
+        for r in candidates {
+            let inp = EpisodeInput {
+                workflow_id: &r.workflow_id,
+                request: &r.request,
+                task: &r.task,
+                project_id: r.project_id.as_deref(),
+                input_tokens: 0,
+                max_output_tokens: None,
+                budget_excluded: &none,
+                manual: None,
+            };
+            let Ok(e) = inner.state.episode(now, &inp) else {
+                continue;
+            };
+            let back_to_inst = matches!(&e.outcome, Outcome::Switched(s)
+                if s.reason == Some(SwitchReason::Recovered)
+                    && s.to.as_ref().is_some_and(|t| t.instance_id.eq_ignore_ascii_case(inst.instance_id.as_str())));
+            events.extend(
+                inner
+                    .state
+                    .episode_events(&e, now, back_to_inst && !announced),
+            );
+            announced |= back_to_inst;
+        }
+        if !announced {
+            if let Some(i) = inner.state.registry.get(inst.instance_id.as_str()) {
+                events.push(
+                    inner
+                        .state
+                        .account_event(ev::QUOTA_RECOVERED, i, now, json!({})),
+                );
+            }
+        }
+        events
+    }
+
+    /// `provider.quota.redeem`: explicit, idempotent reset-credit redemption.
+    pub fn redeem(&self, spec: RedeemSpec) -> Result<Value, HubError> {
+        uuid::Uuid::parse_str(&spec.command_id)
+            .map_err(|_| HubError::invalid("command_id must be a UUID"))?;
+        let now = self.now();
+        let (inst, ctx) = {
+            let mut inner = self.lock();
+            if let Some(prev) = inner.state.credits.get(&spec.command_id).cloned() {
+                let same = prev.instance_id.eq_ignore_ascii_case(&spec.instance_id)
+                    && prev.credit_id == spec.credit_id
+                    && prev.window_id == spec.window_id;
+                if !same {
+                    return Err(HubError::new(
+                        tamma_core::ErrorCode::CommandIdReuse,
+                        "command_id was already used for a different redemption",
+                    ));
+                }
+                return Ok(json!({"redemption": prev, "replayed": true}));
+            }
+            let inst = inner.state.registry.live(&spec.instance_id)?.clone();
+            let fold = inst.instance_id.fold_key();
+            let mut record = Redemption {
+                command_id: spec.command_id.clone(),
+                instance_id: inst.instance_id.to_string(),
+                credit_id: spec.credit_id.clone(),
+                window_id: spec.window_id.clone(),
+                credential_generation: inst.credential_generation,
+                status: RedemptionStatus::Uncertain,
+                dispatched: false,
+                requested_at_ms: now,
+                resolved_at_ms: Some(now),
+                detail: None,
+            };
+            if let Some(blocking) = inner
+                .state
+                .credits
+                .blocking(&fold, &spec.credit_id)
+                .cloned()
+            {
+                record.status = if blocking.status == RedemptionStatus::Uncertain {
+                    RedemptionStatus::Uncertain
+                } else {
+                    RedemptionStatus::AlreadyRedeemed
+                };
+                record.detail = Some(format!(
+                    "credit already handled by command {}",
+                    blocking.command_id
+                ));
+                inner.state.credits.insert(record.clone());
+                self.save(&inner)?;
+                return Ok(json!({"redemption": record, "replayed": false}));
+            }
+            let listed = inner.state.usage.get(&fold).and_then(|u| {
+                u.reset_credits
+                    .iter()
+                    .find(|c| c.id == spec.credit_id)
+                    .cloned()
+            });
+            let valid = listed.filter(|c| c.expires_at_ms.is_none_or(|x| x > now));
+            if valid.is_none() {
+                record.status = RedemptionStatus::NoCredit;
+                record.detail = Some(
+                    "credit is not among the displayed, unexpired reset credits; probe first"
+                        .into(),
+                );
+                inner.state.credits.insert(record.clone());
+                self.save(&inner)?;
+                return Ok(json!({"redemption": record, "replayed": false}));
+            }
+            // Durable intent before dispatch: a competing request now sees `Uncertain`.
+            record.dispatched = true;
+            record.resolved_at_ms = None;
+            inner.state.credits.insert(record);
+            self.save(&inner)?;
+            let ctx = self.context(&inst)?;
+            (inst, ctx)
+        };
+        let result = self.factory.driver(&inst).redeem_reset_credit(
+            &ctx,
+            &spec.credit_id,
+            spec.window_id.as_deref(),
+        );
+        let now = self.now();
+        let record = {
+            let mut inner = self.lock();
+            let Some(r) = inner.state.credits.by_command.get_mut(&spec.command_id) else {
+                return Err(HubError::internal("redemption intent lost"));
+            };
+            match &result {
+                Ok(o) => {
+                    r.status = match o {
+                        RedeemOutcome::Reset => RedemptionStatus::Reset,
+                        RedeemOutcome::NothingToReset => RedemptionStatus::NothingToReset,
+                        RedeemOutcome::NoCredit => RedemptionStatus::NoCredit,
+                        RedeemOutcome::AlreadyRedeemed => RedemptionStatus::AlreadyRedeemed,
+                    };
+                    r.resolved_at_ms = Some(now);
+                }
+                Err(e) if e.outcome_uncertain || e.kind.is_transient() => {
+                    r.status = RedemptionStatus::Uncertain;
+                    r.detail = Some(format!(
+                        "outcome unknown ({}); will reconcile from the next usage observation",
+                        e.message
+                    ));
+                }
+                Err(e) => {
+                    r.status = RedemptionStatus::NotApplied;
+                    r.resolved_at_ms = Some(now);
+                    r.detail = Some(e.message.clone());
+                }
+            }
+            let r = r.clone();
+            self.save(&inner)?;
+            let ty = if r.status == RedemptionStatus::Uncertain {
+                ev::CREDIT_UNCERTAIN
+            } else {
+                ev::CREDIT_REDEEMED
+            };
+            self.emit(vec![ProviderEvent::new(
+                ty,
+                json!({"accountId": r.instance_id, "creditId": r.credit_id, "windowId": r.window_id, "commandId": r.command_id, "status": r.status}),
+            )
+            .tag(ev::TAG_INSTANCE, r.instance_id.clone())]);
+            r
+        };
+        // Refresh after a confirmed reset (never implicit redemption, just observation).
+        let refresh = if record.status == RedemptionStatus::Reset {
+            self.probe(&spec.instance_id).ok()
+        } else {
+            None
+        };
+        Ok(json!({"redemption": record, "replayed": false, "refresh": refresh}))
+    }
+
+    // ----------------------------------------------------------------- routing (D3-4)
+
+    /// `provider.routing.chain.set`.
+    pub fn set_chain(&self, spec: ChainSetSpec) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let chain_id = spec.chain.id.clone();
+        let revision = inner.state.chains.upsert(
+            spec.chain,
+            spec.tiers,
+            spec.expected_revision,
+            &inner.state.registry,
+        )?;
+        self.save(inner)?;
+        let chain = inner.state.chains.chains.get(&chain_id).cloned();
+        self.emit(vec![ProviderEvent::new(
+            ev::CHAIN_UPDATED,
+            json!({"chainId": chain_id, "revision": revision, "chain": chain, "tiers": inner.state.chains.tiers}),
+        )]);
+        Ok(json!({"revision": revision, "chain": chain, "tiers": inner.state.chains.tiers}))
+    }
+
+    /// `provider.routing.simulate`: a dry-run episode on a copy of the state.
+    pub fn simulate(&self, spec: RouteSpec) -> Result<Value, HubError> {
+        let inner = self.lock();
+        let json = serde_json::to_vec(&inner.state)?;
+        drop(inner);
+        let mut copy: HubState = serde_json::from_slice(&json)?;
+        let wf = spec
+            .workflow_id
+            .clone()
+            .unwrap_or_else(|| "simulation".into());
+        let req = spec.request();
+        let none = BTreeSet::new();
+        let e = copy.episode(
+            self.now(),
+            &EpisodeInput {
+                workflow_id: &wf,
+                request: &req,
+                task: spec.task.as_deref().unwrap_or(""),
+                project_id: spec.project_id.as_deref(),
+                input_tokens: spec.estimated_input_tokens.unwrap_or(0),
+                max_output_tokens: spec.max_output_tokens,
+                budget_excluded: &none,
+                manual: spec
+                    .target_instance_id
+                    .as_deref()
+                    .map(|t| (t, spec.target_model.as_deref())),
+            },
+        )?;
+        let mut v = e.view();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("dry_run".into(), json!(true));
+        }
+        Ok(v)
+    }
+
+    /// `provider.routing.select`: an admission episode at a safe boundary (or an explicit
+    /// manual switch when `target_instance_id` is given).
+    pub fn select(&self, spec: RouteSpec) -> Result<Value, HubError> {
+        let wf = spec
+            .workflow_id
+            .clone()
+            .ok_or_else(|| HubError::invalid("workflow_id is required"))?;
+        let now = self.now();
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        if inner.attempts.in_flight(&wf) {
+            return Err(HubError::conflict(format!(
+                "workflow `{wf}` has a live attempt; selection happens at the next safe boundary"
+            )));
+        }
+        let req = spec.request();
+        let none = BTreeSet::new();
+        let e = inner.state.episode(
+            now,
+            &EpisodeInput {
+                workflow_id: &wf,
+                request: &req,
+                task: spec.task.as_deref().unwrap_or(""),
+                project_id: spec.project_id.as_deref(),
+                input_tokens: spec.estimated_input_tokens.unwrap_or(0),
+                max_output_tokens: spec.max_output_tokens,
+                budget_excluded: &none,
+                manual: spec
+                    .target_instance_id
+                    .as_deref()
+                    .map(|t| (t, spec.target_model.as_deref())),
+            },
+        )?;
+        self.save(inner)?;
+        let events = inner.state.episode_events(&e, now, false);
+        self.emit(events);
+        Ok(e.view())
+    }
+
+    // ----------------------------------------------------------------- handoff (D3-5)
+
+    /// `provider.handoff.plan`: what a switch to `target` would inject (read-only).
+    pub fn plan_handoff(
+        &self,
+        workflow_id: &str,
+        target: &str,
+    ) -> Result<ContextHandoff, HubError> {
+        let inst = {
+            let inner = self.lock();
+            inner.state.registry.live(target)?.clone()
+        };
+        let ctx = self.context(&inst)?;
+        let caps = self.factory.driver(&inst).capabilities(&ctx);
+        let inner = self.lock();
+        let lineage = inner
+            .state
+            .lineages
+            .get(workflow_id)
+            .cloned()
+            .unwrap_or_else(|| Lineage::new(workflow_id));
+        Ok(lineage.plan(
+            uuid::Uuid::now_v7().to_string(),
+            inst.instance_id.as_str(),
+            inst.credential_generation,
+            caps.native_resume && caps.handoff_injection,
+            self.now(),
+        ))
+    }
+
+    /// Canonical lineage for a workflow.
+    pub fn lineage(&self, workflow_id: &str) -> Option<Lineage> {
+        self.lock().state.lineages.get(workflow_id).cloned()
+    }
+
+    // ----------------------------------------------------------------- turns
+
+    /// `provider.turn.run`: admission → budget hold → handoff → fenced dispatch → settle,
+    /// failing over across the chain on classified quota/transient/auth/budget outcomes.
+    pub fn run_turn(&self, spec: TurnSpec) -> Result<Value, HubError> {
+        if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
+            return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
+        }
+        let req = RoutingRequest {
+            project: spec.project_id.clone(),
+            role: spec.role.clone(),
+            task_type: spec.task_type.clone(),
+            phase: spec.phase.clone(),
+        };
+        let task = spec
+            .task
+            .clone()
+            .unwrap_or_else(|| tamma_core::redact::sanitize(&spec.input, 120));
+        let input_tokens = spec
+            .estimated_input_tokens
+            .unwrap_or((spec.input.len() as u64 / 4).max(1));
+        let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
+        let mut attempts: Vec<Value> = Vec::new();
+        let max_rounds = {
+            let inner = self.lock();
+            inner
+                .state
+                .chains
+                .resolve(&req)
+                .map_or(1, |c| c.entries.len() + 2)
+        };
+        for _ in 0..max_rounds {
+            let dispatch = {
+                let now = self.now();
+                let mut guard = self.lock();
+                let inner = &mut *guard;
+                if inner.attempts.in_flight(&spec.workflow_id) {
+                    return Err(HubError::conflict(format!(
+                        "workflow `{}` already has a live attempt",
+                        spec.workflow_id
+                    )));
+                }
+                let e = inner.state.episode(
+                    now,
+                    &EpisodeInput {
+                        workflow_id: &spec.workflow_id,
+                        request: &req,
+                        task: &task,
+                        project_id: spec.project_id.as_deref(),
+                        input_tokens,
+                        max_output_tokens: spec.max_output_tokens,
+                        budget_excluded: &budget_excluded,
+                        manual: None,
+                    },
+                )?;
+                let mut events = inner.state.episode_events(&e, now, false);
+                let Some(selection) = e.selection().cloned() else {
+                    self.save(inner)?;
+                    self.emit(events);
+                    let mut v = e.view();
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("attempts".into(), json!(attempts));
+                    }
+                    return Ok(v);
+                };
+                let inst = inner.state.registry.live(&selection.instance_id)?.clone();
+                let fence = inner.attempts.begin(
+                    &spec.workflow_id,
+                    inst.instance_id.as_str(),
+                    &selection.model,
+                    now,
+                )?;
+                let estimate = (inst.billing == Billing::Api)
+                    .then(|| {
+                        inner.state.cost.estimate(
+                            &selection.model,
+                            input_tokens,
+                            spec.max_output_tokens,
+                        )
+                    })
+                    .flatten();
+                if inst.billing == Billing::Api {
+                    let attr = Attribution {
+                        attempt_id: &fence.attempt_id,
+                        instance_id: inst.instance_id.as_str(),
+                        workflow_id: &spec.workflow_id,
+                        project_id: spec.project_id.as_deref(),
+                    };
+                    let hard = inner
+                        .state
+                        .cost
+                        .hard_caps_apply(&spec.workflow_id, spec.project_id.as_deref());
+                    let reserve = if hard {
+                        inner.state.cost.reserve(&attr, estimate, now)
+                    } else {
+                        inner.state.cost.reserve(&attr, estimate.or(Some(0)), now)
+                    };
+                    if let Err(denial) = reserve {
+                        let _ = inner.attempts.finish(&fence);
+                        budget_excluded.insert(inst.instance_id.fold_key());
+                        events.push(
+                            ProviderEvent::new(
+                                ev::BUDGET_DENIED,
+                                json!({"workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": selection.model, "denial": denial}),
+                            )
+                            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
+                            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+                        );
+                        attempts.push(
+                            json!({"instance_id": inst.instance_id, "outcome": "budget_denied"}),
+                        );
+                        self.save(inner)?;
+                        self.emit(events);
+                        continue;
+                    }
+                }
+                let ctx = match self.context(&inst) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = inner.attempts.finish(&fence);
+                        inner.state.cost.release(&fence.attempt_id);
+                        self.save(inner)?;
+                        self.emit(events);
+                        return Err(err);
+                    }
+                };
+                let driver = self.factory.driver(&inst);
+                let caps = driver.capabilities(&ctx);
+                let lineage = inner.state.lineage_mut(&spec.workflow_id).clone();
+                let handoff = lineage.plan(
+                    uuid::Uuid::now_v7().to_string(),
+                    inst.instance_id.as_str(),
+                    inst.credential_generation,
+                    caps.native_resume && caps.handoff_injection,
+                    now,
+                );
+                if handoff.strategy != HandoffStrategy::None {
+                    events.push(
+                        ProviderEvent::new(
+                            ev::HANDOFF_PREPARED,
+                            json!({
+                                "workflowId": spec.workflow_id, "handoffId": handoff.handoff_id,
+                                "targetInstanceId": handoff.target_instance_id, "strategy": handoff.strategy,
+                                "coveredRuns": handoff.covered_runs, "throughOrdinal": handoff.through_ordinal,
+                                "checkpointId": handoff.checkpoint_id, "resumesNativeThread": handoff.target_native_thread_id.is_some(),
+                                "summaryBytes": handoff.summary.len(), "generator": handoff.generator,
+                            }),
+                        )
+                        .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
+                        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+                    );
+                }
+                let request = TurnRequest {
+                    workflow_id: spec.workflow_id.clone(),
+                    attempt_id: fence.attempt_id.clone(),
+                    model: selection.model.clone(),
+                    input: spec.input.clone(),
+                    native_thread_id: handoff.target_native_thread_id.clone(),
+                    handoff: (handoff.strategy != HandoffStrategy::None).then_some(handoff),
+                    max_output_tokens: spec.max_output_tokens,
+                };
+                self.save(inner)?;
+                self.emit(events);
+                Dispatch {
+                    ctx,
+                    driver,
+                    request,
+                    fence,
+                    selection,
+                    credential_generation: inst.credential_generation,
+                }
+            };
+
+            let result = dispatch.driver.run_turn(&dispatch.ctx, &dispatch.request);
+
+            let now = self.now();
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            if inner.attempts.finish(&dispatch.fence).is_err() {
+                inner.state.cost.mark_uncertain(&dispatch.fence.attempt_id);
+                self.save(inner)?;
+                return Err(HubError::conflict(
+                    "the attempt was superseded (account removed, signed out or re-fenced); its late result was discarded",
+                ));
+            }
+            match result {
+                Ok(outcome) => {
+                    let v = self.settle_success(inner, &spec, &dispatch, outcome, now)?;
+                    let mut v = v;
+                    attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "completed"}));
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("attempts".into(), json!(attempts));
+                    }
+                    return Ok(v);
+                }
+                Err(err) => {
+                    let rotate = self.settle_failure(
+                        inner,
+                        &spec,
+                        &dispatch,
+                        &err,
+                        now,
+                        &mut budget_excluded,
+                    )?;
+                    attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
+                    if !rotate {
+                        return Ok(json!({
+                            "workflow_id": spec.workflow_id,
+                            "status": "failed",
+                            "error": err,
+                            "selected": dispatch.selection,
+                            "attempts": attempts,
+                            "reconcile_required": err.outcome_uncertain,
+                        }));
+                    }
+                }
+            }
+        }
+        Err(HubError::internal("failover round limit reached"))
+    }
+
+    fn settle_success(
+        &self,
+        inner: &mut Inner,
+        spec: &TurnSpec,
+        d: &Dispatch,
+        outcome: TurnOutcome,
+        now: i64,
+    ) -> Result<Value, HubError> {
+        let inst = inner
+            .state
+            .registry
+            .get(&d.selection.instance_id)
+            .cloned()
+            .ok_or_else(|| HubError::internal("instance vanished"))?;
+        let mut events = Vec::new();
+        // Usage: Tier 2 headers, Tier 3 sample, success clears the transient streak; a
+        // successful bounded recovery trial is verified recovery.
+        let cost_estimate = inner
+            .state
+            .cost
+            .price_book
+            .models
+            .get(&d.selection.model)
+            .and_then(|p| p.cost(&outcome.usage));
+        let cash = match inst.billing {
+            Billing::Api => outcome.reported_cost_micros.or(cost_estimate).unwrap_or(0),
+            _ => 0,
+        };
+        let recovered = {
+            let u = inner.state.usage_mut(&inst);
+            u.ingest_headers(&outcome.headers, now);
+            u.record_sample(UsageSample {
+                at_ms: now,
+                tokens: outcome.usage.total(),
+                requests: 1,
+                cost_micros: cash,
+            });
+            u.record_success();
+            let trial = u.hard_block.as_ref().is_some_and(|b| {
+                b.resets_at_ms.is_some_and(|r| r <= now) && u.probe_supported == Some(false)
+            });
+            if trial {
+                u.hard_block = None;
+            }
+            trial
+        };
+        // Lineage: verified consumption advances coverage.
+        let run = CanonicalRun {
+            ordinal: 0,
+            instance_id: inst.instance_id.to_string(),
+            model: d.selection.model.clone(),
+            native_thread_id: outcome.native_thread_id.clone(),
+            input: spec.input.clone(),
+            output: outcome.output.clone(),
+            checkpoint_id: spec.checkpoint_id.clone(),
+            at_ms: now,
+            handoff_id: None,
+        };
+        let ordinal = inner.state.lineage_mut(&spec.workflow_id).record_run(
+            run,
+            d.credential_generation,
+            d.request.handoff.as_ref(),
+        );
+        // Cost ledger.
+        let usage_id = outcome
+            .usage_id
+            .clone()
+            .unwrap_or_else(|| format!("attempt:{}", d.fence.attempt_id));
+        let attr = Attribution {
+            attempt_id: &d.fence.attempt_id,
+            instance_id: inst.instance_id.as_str(),
+            workflow_id: &spec.workflow_id,
+            project_id: spec.project_id.as_deref(),
+        };
+        let price_version =
+            Some(inner.state.cost.price_book.version.clone()).filter(|v| !v.is_empty());
+        let mut ledger = None;
+        match inst.billing {
+            Billing::Api => {
+                let (bucket, amount) = match (outcome.reported_cost_micros, cost_estimate) {
+                    (Some(a), _) => (Some(Bucket::ActualUsd), a),
+                    (None, Some(e)) => (Some(Bucket::EstimatedUsd), e),
+                    (None, None) => (None, 0),
+                };
+                if let Some(b) = bucket {
+                    inner.state.cost.record(
+                        &attr,
+                        &usage_id,
+                        b,
+                        amount,
+                        price_version.clone(),
+                        now,
+                    );
+                    ledger = Some((b, amount));
+                }
+                for alert in inner.state.cost.settle(&attr, now) {
+                    events.push(
+                        ProviderEvent::new(
+                            ev::BUDGET_ALERTED,
+                            json!({"alert": alert, "workflowId": spec.workflow_id}),
+                        )
+                        .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone()),
+                    );
+                }
+            }
+            Billing::Subscription => {
+                if let Some(v) = cost_estimate {
+                    inner.state.cost.record(
+                        &attr,
+                        &usage_id,
+                        Bucket::ImputedSubscriptionValueUsd,
+                        v,
+                        price_version.clone(),
+                        now,
+                    );
+                    ledger = Some((Bucket::ImputedSubscriptionValueUsd, v));
+                }
+            }
+            Billing::Local => {}
+        }
+        events.push(
+            ProviderEvent::new(
+                ev::TURN_COMPLETED,
+                json!({
+                    "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
+                    "attemptId": d.fence.attempt_id, "ordinal": ordinal, "usage": outcome.usage,
+                    "handoffId": d.request.handoff.as_ref().map(|h| h.handoff_id.clone()),
+                    "resumedNativeThread": d.request.native_thread_id.is_some(),
+                }),
+            )
+            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+        );
+        if let Some((bucket, amount)) = ledger {
+            let mut e = ProviderEvent::new(
+                ev::COST_RECORDED,
+                json!({"workflowId": spec.workflow_id, "accountId": inst.instance_id, "usageId": usage_id, "bucket": bucket, "amountMicros": amount, "amountUsd": format_usd(amount), "priceVersion": price_version}),
+            )
+            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+            if let Some(p) = &spec.project_id {
+                e = e.tag(ev::TAG_PROJECT, p.clone());
+            }
+            events.push(e);
+        }
+        if recovered {
+            events.push(inner.state.account_event(
+                ev::QUOTA_RECOVERED,
+                &inst,
+                now,
+                json!({"recoveryTrial": true}),
+            ));
+        } else {
+            events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
+        }
+        self.save(inner)?;
+        self.emit(events);
+        Ok(json!({
+            "workflow_id": spec.workflow_id,
+            "status": "completed",
+            "selected": d.selection,
+            "output": outcome.output,
+            "native_thread_id": outcome.native_thread_id,
+            "ordinal": ordinal,
+            "usage": outcome.usage,
+            "handoff": d.request.handoff,
+        }))
+    }
+
+    /// Applies a failed attempt. Returns whether the coordinator should fail over.
+    fn settle_failure(
+        &self,
+        inner: &mut Inner,
+        spec: &TurnSpec,
+        d: &Dispatch,
+        err: &ProviderError,
+        now: i64,
+        budget_excluded: &mut BTreeSet<String>,
+    ) -> Result<bool, HubError> {
+        let inst = inner
+            .state
+            .registry
+            .get(&d.selection.instance_id)
+            .cloned()
+            .ok_or_else(|| HubError::internal("instance vanished"))?;
+        if err.outcome_uncertain {
+            inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+        } else {
+            inner.state.cost.release(&d.fence.attempt_id);
+        }
+        if let Some(h) = &d.request.handoff {
+            let status = if err.outcome_uncertain {
+                HandoffStatus::Pending
+            } else {
+                HandoffStatus::Failed
+            };
+            inner
+                .state
+                .lineage_mut(&spec.workflow_id)
+                .record_unconsumed(h, status);
+        }
+        let policy = inner
+            .state
+            .chains
+            .chains
+            .get(
+                &inner
+                    .state
+                    .routes
+                    .get(&spec.workflow_id)
+                    .map(|r| r.chain_id.clone())
+                    .unwrap_or_default(),
+            )
+            .map(|c| c.policy.clone())
+            .unwrap_or_default();
+        let rotate = if err.outcome_uncertain {
+            // Never resubmit a possibly-applied effect elsewhere before reconciliation.
+            false
+        } else {
+            match err.kind {
+                ErrorKind::QuotaExhausted => {
+                    let u = inner.state.usage_mut(&inst);
+                    let trial_used = u.hard_block.is_some();
+                    u.record_quota_error(
+                        err.window_id.clone(),
+                        err.window_kind,
+                        err.model.clone(),
+                        err.resets_at_ms,
+                        now,
+                    );
+                    if let Some(b) = &mut u.hard_block {
+                        b.recovery_trial_used = trial_used;
+                    }
+                    true
+                }
+                ErrorKind::RateLimited | ErrorKind::Unavailable => {
+                    inner.state.usage_mut(&inst).record_transient(
+                        now,
+                        policy.transient_failures_to_trip,
+                        i64::try_from(policy.transient_window_secs).unwrap_or(300) * 1000,
+                        i64::try_from(policy.cooldown_secs).unwrap_or(300) * 1000,
+                        err.retry_after_ms,
+                    )
+                }
+                ErrorKind::AuthExpired => {
+                    inner.state.usage_mut(&inst).auth_required();
+                    if let Ok(i) = inner.state.registry.live_mut(inst.instance_id.as_str()) {
+                        i.state = InstanceState::AuthRequired;
+                    }
+                    true
+                }
+                ErrorKind::BudgetExceeded => {
+                    budget_excluded.insert(inst.instance_id.fold_key());
+                    true
+                }
+                ErrorKind::ContextOverflow
+                | ErrorKind::Unsupported
+                | ErrorKind::Cancelled
+                | ErrorKind::Unknown => false,
+            }
+        };
+        let mut events = vec![ProviderEvent::new(
+            ev::TURN_FAILED,
+            json!({
+                "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
+                "attemptId": d.fence.attempt_id, "error": err, "failover": rotate,
+            }),
+        )
+        .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())];
+        events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
+        self.save(inner)?;
+        self.emit(events);
+        Ok(rotate)
+    }
+
+    // ----------------------------------------------------------------- budget (D3-6)
+
+    /// `provider.budget.status`.
+    pub fn budget_status(&self, scope: Option<&str>) -> Result<Value, HubError> {
+        if let Some(s) = scope {
+            crate::cost::validate_scope(s)?;
+        }
+        let inner = self.lock();
+        let now = self.now();
+        let (day, month) = crate::clock::period_keys(now);
+        let c = &inner.state.cost;
+        let totals: BTreeMap<String, Value> = c
+            .totals(scope)
+            .into_iter()
+            .map(|(b, m)| {
+                let key = serde_json::to_value(b)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                (key, json!({"micros": m, "usd": format_usd(m)}))
+            })
+            .collect();
+        let budgets: Vec<Value> = c
+            .budgets
+            .values()
+            .filter(|b| scope.is_none_or(|s| s == b.scope))
+            .map(|b| {
+                let key = match b.period {
+                    Period::Daily => day.clone(),
+                    Period::Monthly => month.clone(),
+                    Period::Lifetime => "lifetime".into(),
+                };
+                let spent = c.spent(&b.scope, b.period, &key);
+                let held = c.held(&b.scope, b.period, &key);
+                json!({
+                    "budget": b, "period_key": key,
+                    "spent_micros": spent, "spent_usd": format_usd(spent),
+                    "held_micros": held, "held_usd": format_usd(held),
+                    "remaining_micros": b.hard_limit_micros.map(|h| h - spent - held),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "currency": "USD",
+            "totals": totals,
+            "budgets": budgets,
+            "reservations": c.reservations.values().collect::<Vec<_>>(),
+            "price_book_version": c.price_book.version,
+            "note": "imputed_subscription_value_usd is informational and never counts against cash budgets",
+        }))
+    }
+
+    /// `provider.budget.set`.
+    pub fn budget_set(&self, spec: BudgetSetSpec) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let mut out = json!({});
+        if let Some(book) = spec.prices {
+            let version = book.version.clone();
+            inner.state.cost.set_price_book(book)?;
+            out["price_book_version"] = json!(version);
+        }
+        if let Some(scope) = &spec.scope {
+            let b = inner.state.cost.set_budget(
+                scope,
+                spec.period.unwrap_or(Period::Monthly),
+                spec.hard_limit_micros,
+                spec.soft_limit_micros,
+                spec.currency.as_deref().unwrap_or("USD"),
+            )?;
+            out["budget"] = json!(b);
+        }
+        if out.as_object().is_some_and(|o| o.is_empty()) {
+            return Err(HubError::invalid(
+                "provide a budget `scope` and/or a `prices` price book",
+            ));
+        }
+        self.save(&inner)?;
+        self.emit(vec![ProviderEvent::new(ev::BUDGET_UPDATED, out.clone())]);
+        Ok(out)
+    }
+}

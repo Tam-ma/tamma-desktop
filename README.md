@@ -22,7 +22,8 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 | [`tamma-store`](crates/tamma-store) | Single-writer SQLite WAL DCB event store: immutable `dcb_events`/`dcb_event_tags`, transactional CQRS projections, `command_receipts`, 128-event cursor sync with snapshot fallback, historical replay, content-addressed blobs |
 | [`tamma-git`](crates/tamma-git) | Safe system-Git runner (argv only, scrubbed env, literal pathspecs, unambiguous refs), daemon-owned worktree registry under `TAMMA_HOME/worktrees`, per-repo locks, restart reconciliation, turn checkpoints via a private index, turn-scoped paged diffs, guarded rollback |
 | [`tamma-pty`](crates/tamma-pty) | Unix PTY / Windows ConPTY terminal supervisor: 5,000-line / 8 MiB scrollback ring with exact offsets and epoch-checked cursors, single-writer fencing lease, process-tree cleanup |
-| [`tammad`](crates/tammad) | Headless Tokio daemon: single-instance lock, `0600` Unix socket / Windows Named Pipe, 1 MiB length-prefixed JSON-RPC 2.0, `daemon.*`, `events.*`, `command.submit`, `worktree.*`, `pty.*`, redacted JSON logs, graceful drain |
+| [`tamma-providers`](crates/tamma-providers) | Multi-account provider instances isolated under `TAMMA_HOME/providers/<instance-id>` (scrubbed launch env, no ambient-credential fallback), `ProviderDriver` adapters for official CLIs plus scripted shims, 3-tier usage (live probe / passive headers / local plan caps), idempotent reset-credit redemption, ordered failover chains with verified switch-back, missed-turn `ContextHandoff`, and a cost ledger with hard budget veto |
+| [`tammad`](crates/tammad) | Headless Tokio daemon: single-instance lock, `0600` Unix socket / Windows Named Pipe, 1 MiB length-prefixed JSON-RPC 2.0, `daemon.*`, `events.*`, `command.submit`, `worktree.*`, `pty.*`, `provider.*`, redacted JSON logs, graceful drain |
 
 ```sh
 cargo fmt --all -- --check
