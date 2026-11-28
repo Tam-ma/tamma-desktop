@@ -1,8 +1,8 @@
 {
-  "description": "Files must not escape the repository.",
-  "layer": "semantic",
+  "description": "Parent traversal is rejected by the JSON Schema pattern itself.",
+  "layer": "shape",
   "expect": {
-    "code": "PATH.TRAVERSAL",
+    "code": "SHAPE.INVALID_FORMAT",
     "pointer": "/tasks/0/files/0"
   },
   "input": {

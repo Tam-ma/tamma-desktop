@@ -1,5 +1,5 @@
 {
-  "description": "Non-ASCII repository-relative paths are allowed.",
+  "description": "Non-ASCII names, dotfiles and dot-prefixed (non-traversal) segments are allowed.",
   "input": {
     "summary": "Implement single-flight refresh with backoff.",
     "tasks": [
@@ -7,7 +7,9 @@
         "id": "P1",
         "title": "Mutex",
         "files": [
-          "docs/دليل.md"
+          "docs/دليل.md",
+          ".github/workflows/ci.yml",
+          "vendor/...odd/x..y.ts"
         ],
         "testIntent": "Two concurrent refreshes issue one network call.",
         "dependsOn": []

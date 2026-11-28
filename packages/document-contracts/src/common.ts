@@ -82,16 +82,28 @@ export const Percent = z.number().min(0).max(100);
 
 export const NonEmptyText = (max: number) => z.string().min(1).max(max);
 
-/** Repository-relative path. Absolute paths and parent traversal are rejected. */
+/*
+ * One path segment: any run of characters except `/`, `\` and `:`, but never
+ * exactly `..`. Written without look-around so Rust `regex` enforces it too.
+ * Branches: `.` | `..` + 1 or more chars | `.` + non-dot... | non-dot...
+ */
+const PATH_SEGMENT = String.raw`(?:\.|\.\.[^/\\:]+|\.[^./\\:][^/\\:]*|[^./\\:][^/\\:]*)`;
+
+/**
+ * Repository-relative POSIX path, enforced entirely in the emitted JSON Schema so
+ * that every consumer rejects the same inputs:
+ * - no leading `/` (absolute) and no empty segments (`a//b`, trailing `/`);
+ * - no `\` (Windows separators / UNC) and no `:` (drive letters such as `C:`,
+ *   NTFS alternate data streams);
+ * - no `..` segment (parent traversal).
+ * This is a syntactic guard only: filesystem sinks must still resolve the path
+ * against the worktree root and verify containment (symlinks can escape).
+ */
 export const RelativePath = z
   .string()
   .min(1)
   .max(1024)
-  .regex(/^[^/\\][^\\]*$/, "must be a repository-relative path")
-  .refine((p) => !p.split("/").includes(".."), {
-    message: "must not contain parent directory segments",
-    params: { code: "PATH.TRAVERSAL", repairable: true },
-  });
+  .regex(new RegExp(`^${PATH_SEGMENT}(?:/${PATH_SEGMENT})*$`), "must be a contained repository-relative path");
 
 /** Reference to supporting evidence. */
 export const EvidenceRef = z.strictObject({

@@ -1,0 +1,34 @@
+{
+  "description": "Windows drive-letter paths are absolute and rejected.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_FORMAT",
+    "pointer": "/tasks/0/files/0"
+  },
+  "input": {
+    "summary": "Implement single-flight refresh with backoff.",
+    "tasks": [
+      {
+        "id": "P1",
+        "title": "Mutex",
+        "files": [
+          "C:/Windows/System32/config"
+        ],
+        "testIntent": "Two concurrent refreshes issue one network call.",
+        "dependsOn": []
+      },
+      {
+        "id": "P2",
+        "title": "Backoff",
+        "files": [
+          "src/auth/backoff.ts",
+          "src/auth/refresh.ts"
+        ],
+        "testIntent": "Failed refresh waits with jitter.",
+        "dependsOn": [
+          "P1"
+        ]
+      }
+    ]
+  }
+}
