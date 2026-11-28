@@ -1,0 +1,182 @@
+//! Secret scrubbing and byte budgets for diagnostics.
+//!
+//! Applied to every structured log line (and any diagnostic payload) **before** it is
+//! serialized to disk: well-known credential shapes and the values of sensitive JSON keys are
+//! replaced with `[REDACTED]`, and the result is clipped to a byte budget on a UTF-8 boundary.
+//!
+//! The patterns below are deliberately written so the source never contains a literal
+//! credential prefix (the public-repo guard greps for those).
+
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+/// Replacement marker for scrubbed secrets.
+pub const REDACTED: &str = "[REDACTED]";
+
+/// Default per-line diagnostic budget: 64 KiB.
+pub const DEFAULT_LOG_BUDGET: usize = 64 * 1024;
+
+const TRUNCATION_MARKER: &str = "…[truncated]";
+
+fn token_patterns() -> &'static [Regex] {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            // Anthropic / OpenAI style keys: sk-<scope>-<body> and legacy sk-<body>.
+            r"sk-(?:[a-z]{2,8}-)?[A-Za-z0-9_\-]{16,}",
+            // GitHub tokens (classic, OAuth, user/server, refresh) and fine-grained PATs.
+            r"gh[pousr]_[A-Za-z0-9]{20,}",
+            r"github_pat_[A-Za-z0-9_]{20,}",
+            // Linear API keys.
+            r"lin[_]api[_][A-Za-z0-9]{16,}",
+            // Slack tokens.
+            r"xox[abprs]-[A-Za-z0-9\-]{10,}",
+            // AWS access key ids.
+            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+            // Google API keys.
+            r"\bAIza[0-9A-Za-z_\-]{35}\b",
+            // JWTs.
+            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+            // PEM private key blocks.
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+        ]
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect()
+    })
+}
+
+fn bearer_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/\-]{8,}=*").unwrap_or_else(|_| {
+            // The literal pattern is valid; this branch is unreachable.
+            Regex::new("$^").unwrap_or_else(|_| unreachable!())
+        })
+    })
+}
+
+fn sensitive_key_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // "key": "value" (JSON) and key=value (logfmt / env) for sensitive key names. JSON
+        // log lines escape inner quotes, so match both `"` and `\"` delimiters.
+        Regex::new(
+            r#"(?i)((?:\\?")?[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*(?:\\?")?\s*[:=]\s*)(\\?"(?:[^"\\]|\\[^"])*\\?"|[^\s,}&]+)"#,
+        )
+        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    })
+}
+
+/// Scrubs credential-shaped substrings and sensitive key values.
+pub fn redact(input: &str) -> String {
+    // Header-style credentials first, so the key/value pass below cannot split them.
+    let mut out = bearer_pattern()
+        .replace_all(input, |caps: &regex::Captures<'_>| {
+            format!("{} {REDACTED}", &caps[1])
+        })
+        .into_owned();
+    out = sensitive_key_pattern()
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let value = &caps[2];
+            let quote = if value.starts_with("\\\"") {
+                "\\\""
+            } else if value.starts_with('"') {
+                "\""
+            } else {
+                ""
+            };
+            format!("{}{quote}{REDACTED}{quote}", &caps[1])
+        })
+        .into_owned();
+    for re in token_patterns() {
+        out = re.replace_all(&out, REDACTED).into_owned();
+    }
+    out
+}
+
+/// Clips `input` to at most `budget` bytes on a char boundary, appending a marker when cut.
+pub fn truncate_to_budget(input: &str, budget: usize) -> std::borrow::Cow<'_, str> {
+    if input.len() <= budget {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let keep = budget.saturating_sub(TRUNCATION_MARKER.len());
+    let mut cut = keep.min(input.len());
+    while cut > 0 && !input.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}{TRUNCATION_MARKER}", &input[..cut]))
+}
+
+/// Redacts, then enforces the byte budget.
+pub fn sanitize(input: &str, budget: usize) -> String {
+    truncate_to_budget(&redact(input), budget).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake(prefix: &[&str], body_len: usize) -> String {
+        let mut s: String = prefix.concat();
+        s.push_str(&"A1b2C3d4".repeat(body_len / 8 + 1)[..body_len]);
+        s
+    }
+
+    #[test]
+    fn scrubs_known_token_shapes() {
+        let samples = [
+            fake(&["sk", "-", "ant", "-", "api03-"], 40),
+            fake(&["sk", "-", "proj", "-"], 40),
+            fake(&["sk", "-"], 40),
+            fake(&["gh", "p_"], 36),
+            fake(&["github", "_pat_"], 40),
+            fake(&["lin", "_api_"], 32),
+            fake(&["xo", "xb-"], 24),
+            format!("{}{}", "AKIA", "ABCDEFGHIJKLMNOP"),
+        ];
+        for secret in samples {
+            let line = format!("provider said {secret} ok");
+            let out = redact(&line);
+            assert!(!out.contains(&secret), "leaked: {out}");
+            assert!(out.contains(REDACTED), "no marker: {out}");
+            assert!(out.starts_with("provider said "));
+        }
+    }
+
+    #[test]
+    fn scrubs_sensitive_keys_in_json_and_logfmt() {
+        let line = r#"{"msg":"auth","api_key":"abc123","password":"hunter2","user":"me"}"#;
+        let out = redact(line);
+        assert!(!out.contains("abc123"));
+        assert!(!out.contains("hunter2"));
+        assert!(out.contains(r#""user":"me""#));
+        assert!(out.contains(r#""api_key":"[REDACTED]""#));
+
+        let escaped = r#"{"fields":"{\"token\":\"zzz-secret\"}"}"#;
+        assert!(!redact(escaped).contains("zzz-secret"));
+
+        let env = "OPENAI_API_KEY=xxxxxxxxxxxx PATH=/bin";
+        let out = redact(env);
+        assert!(!out.contains("xxxxxxxxxxxx"));
+        assert!(out.contains("PATH=/bin"));
+    }
+
+    #[test]
+    fn scrubs_bearer_headers() {
+        let out = redact("Authorization: Bearer abcdefghijklmnop.qrs");
+        assert!(!out.contains("abcdefghijklmnop"));
+    }
+
+    #[test]
+    fn budget_truncates_on_char_boundary() {
+        let input = "é".repeat(100);
+        let out = truncate_to_budget(&input, 51);
+        assert!(out.len() <= 51);
+        assert!(out.ends_with(TRUNCATION_MARKER));
+        assert_eq!(truncate_to_budget("short", 64), "short");
+        let big = "x".repeat(DEFAULT_LOG_BUDGET * 2);
+        assert!(sanitize(&big, DEFAULT_LOG_BUDGET).len() <= DEFAULT_LOG_BUDGET);
+    }
+}

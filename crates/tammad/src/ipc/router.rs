@@ -1,0 +1,707 @@
+//! Per-connection JSON-RPC router.
+//!
+//! Each connection runs a reader loop and a single writer task fed by a bounded queue. The first
+//! request must be `daemon.hello`; any other method, or a hello with an unsupported major
+//! version, gets a structured error and the connection is closed (fail-closed). Frame-level
+//! violations (oversized, malformed length, unknown kind) are answered with an error and close
+//! the connection, because the byte stream can no longer be trusted to be in sync.
+//!
+//! Store work runs on blocking threads; responses are written only after the store has
+//! committed (commit-before-response). Subscriptions register for commit hints *before* reading
+//! their consistent head, then deliver deltas strictly by seq, recovering any missed hints from
+//! the store itself.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tamma_core::command::Boundary;
+use tamma_core::protocol::{self, PeerInfo};
+use tamma_core::{
+    CommandId, ErrorCode, EventFilter, Hello, HelloAck, NewEvent, RequestDigest, Seq, StateRoot,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
+};
+use tamma_store::{
+    AppendRequest, CommandIdentity, EventQuery, ReceiptOutcome, Store, StoreError, SyncResponse,
+};
+use tokio::sync::{broadcast, mpsc, Semaphore};
+use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::sync::CancellationToken;
+
+use super::codec::{Frame, FrameCodec, FrameError, FrameKind};
+use super::rpc::{Notification, Request, Response, RpcError};
+use super::transport::{BoxStream, Peer};
+
+/// Frames queued per connection before producers wait (bounded memory per slow client).
+const OUTBOUND_QUEUE: usize = 64;
+/// Concurrent in-flight requests per connection.
+const MAX_INFLIGHT: usize = 32;
+/// Concurrent subscriptions per connection.
+const MAX_SUBSCRIPTIONS: usize = 16;
+
+/// Daemon-wide state shared by every connection.
+#[derive(Debug)]
+pub struct ServerState {
+    pub store: Store,
+    pub state_root: StateRoot,
+    pub started: Instant,
+    pub shutdown: CancellationToken,
+    pub connections: AtomicUsize,
+    pub hello_timeout: Duration,
+    next_subscription: AtomicU64,
+}
+
+impl ServerState {
+    pub fn new(
+        store: Store,
+        state_root: StateRoot,
+        shutdown: CancellationToken,
+        hello_timeout: Duration,
+    ) -> Self {
+        ServerState {
+            store,
+            state_root,
+            started: Instant::now(),
+            shutdown,
+            connections: AtomicUsize::new(0),
+            hello_timeout,
+            next_subscription: AtomicU64::new(1),
+        }
+    }
+}
+
+/// Runs a blocking store operation off the async runtime.
+async fn blocking<T, F>(f: F) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result.map_err(store_error),
+        Err(_) => Err(RpcError::new(ErrorCode::Internal, "store task failed")),
+    }
+}
+
+fn store_error(e: StoreError) -> RpcError {
+    let message = if e.is_client_facing() {
+        e.to_string()
+    } else {
+        tracing::error!(error = %e, "store failure");
+        "internal store error".to_owned()
+    };
+    RpcError::new(e.code(), message)
+}
+
+fn params<T: serde::de::DeserializeOwned>(raw: Option<Value>) -> Result<T, RpcError> {
+    let value = match raw {
+        None | Some(Value::Null) => json!({}),
+        Some(v) => v,
+    };
+    serde_json::from_value(value)
+        .map_err(|e| RpcError::new(ErrorCode::InvalidParams, format!("invalid params: {e}")))
+}
+
+/// Serializes a message, refusing anything over the frame ceiling.
+fn encode(value: &impl Serialize) -> Result<Bytes, RpcError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("encode failed: {e}")))?;
+    if bytes.len() + 1 > MAX_FRAME_BYTES {
+        return Err(RpcError::new(
+            ErrorCode::FrameTooLarge,
+            "result exceeds the 1 MiB frame ceiling; page with events.replay",
+        ));
+    }
+    Ok(Bytes::from(bytes))
+}
+
+/// Outbound side of a connection.
+#[derive(Debug, Clone)]
+struct Outbox(mpsc::Sender<Bytes>);
+
+impl Outbox {
+    async fn respond(&self, id: Value, result: Result<Value, RpcError>) {
+        let response = match result {
+            Ok(v) => Response::ok(id.clone(), v),
+            Err(e) => Response::err(id.clone(), e),
+        };
+        let bytes = match encode(&response) {
+            Ok(b) => b,
+            Err(e) => match encode(&Response::err(id, e)) {
+                Ok(b) => b,
+                Err(_) => return,
+            },
+        };
+        let _ = self.0.send(bytes).await;
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
+        let bytes = encode(&Notification::new(method, params))?;
+        self.0
+            .send(bytes)
+            .await
+            .map_err(|_| RpcError::new(ErrorCode::Internal, "connection closed"))
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitParams {
+    command_id: CommandId,
+    events: Vec<NewEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boundary: Option<Boundary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blob_refs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubscribeParams {
+    #[serde(default)]
+    after_seq: Seq,
+    /// Cursors are only valid against the store that issued them.
+    #[serde(default)]
+    store_id: Option<String>,
+    #[serde(flatten)]
+    filter: EventFilter,
+}
+
+#[derive(Debug, Deserialize)]
+struct UnsubscribeParams {
+    subscription_id: u64,
+}
+
+/// Mutable per-connection state.
+struct Conn {
+    state: Arc<ServerState>,
+    peer: Peer,
+    out: Outbox,
+    cancel: CancellationToken,
+    inflight: Arc<Semaphore>,
+    subscriptions: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    negotiated: bool,
+}
+
+enum Flow {
+    Continue,
+    Close,
+}
+
+/// Serves one accepted connection until EOF, protocol violation or daemon shutdown.
+pub async fn serve_connection(state: Arc<ServerState>, stream: BoxStream, peer: Peer) {
+    state.connections.fetch_add(1, Ordering::SeqCst);
+    let (read_half, write_half) = tokio::io::split(stream);
+    let mut reader = FramedRead::new(read_half, FrameCodec::default());
+    let mut writer = FramedWrite::new(write_half, FrameCodec::default());
+    let (tx, mut rx) = mpsc::channel::<Bytes>(OUTBOUND_QUEUE);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(bytes) = rx.recv().await {
+            if writer.send(Frame::json(bytes)).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.close().await;
+    });
+
+    let mut conn = Conn {
+        cancel: state.shutdown.child_token(),
+        state: state.clone(),
+        peer,
+        out: Outbox(tx),
+        inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
+        subscriptions: Arc::new(Mutex::new(HashMap::new())),
+        negotiated: false,
+    };
+    let hello_deadline = tokio::time::sleep(state.hello_timeout);
+    tokio::pin!(hello_deadline);
+
+    loop {
+        let next = tokio::select! {
+            _ = conn.cancel.cancelled() => break,
+            _ = &mut hello_deadline, if !conn.negotiated => {
+                conn.out
+                    .respond(Value::Null, Err(RpcError::new(ErrorCode::HelloRequired, "hello timeout")))
+                    .await;
+                break;
+            }
+            next = reader.next() => next,
+        };
+        let frame = match next {
+            None => break,
+            Some(Ok(frame)) => frame,
+            Some(Err(FrameError::Io(e))) => {
+                tracing::debug!(error = %e, "connection read failed");
+                break;
+            }
+            Some(Err(e)) => {
+                let code = match e {
+                    FrameError::TooLarge { .. } => ErrorCode::FrameTooLarge,
+                    _ => ErrorCode::MalformedFrame,
+                };
+                tracing::warn!(error = %e, "rejecting frame");
+                conn.out
+                    .respond(Value::Null, Err(RpcError::new(code, e.to_string())))
+                    .await;
+                break;
+            }
+        };
+        if let Flow::Close = conn.handle_frame(frame).await {
+            break;
+        }
+    }
+
+    // Drain: let admitted requests finish (their commits are already durable or in flight),
+    // stop subscriptions, then let the writer flush whatever is queued.
+    let _ = conn.inflight.acquire_many(MAX_INFLIGHT as u32).await;
+    conn.cancel.cancel();
+    drop(conn);
+    let _ = writer_task.await;
+    state.connections.fetch_sub(1, Ordering::SeqCst);
+}
+
+impl Conn {
+    async fn handle_frame(&mut self, frame: Frame) -> Flow {
+        if frame.kind != FrameKind::Json {
+            self.out
+                .respond(
+                    Value::Null,
+                    Err(RpcError::new(
+                        ErrorCode::MalformedFrame,
+                        "expected a JSON frame",
+                    )),
+                )
+                .await;
+            return Flow::Close;
+        }
+        let request: Request = match serde_json::from_slice(&frame.payload) {
+            Ok(r) => r,
+            Err(e) => {
+                let value: Result<Value, _> = serde_json::from_slice(&frame.payload);
+                let (code, msg) = match value {
+                    Ok(_) => (ErrorCode::InvalidRequest, format!("invalid request: {e}")),
+                    Err(_) => (ErrorCode::ParseError, "parse error".to_owned()),
+                };
+                self.out
+                    .respond(Value::Null, Err(RpcError::new(code, msg)))
+                    .await;
+                return if self.negotiated {
+                    Flow::Continue
+                } else {
+                    Flow::Close
+                };
+            }
+        };
+        if request.jsonrpc != super::rpc::JSONRPC || !request.valid_id() {
+            self.out
+                .respond(
+                    Value::Null,
+                    Err(RpcError::new(
+                        ErrorCode::InvalidRequest,
+                        "expected JSON-RPC 2.0",
+                    )),
+                )
+                .await;
+            return if self.negotiated {
+                Flow::Continue
+            } else {
+                Flow::Close
+            };
+        }
+        let Some(id) = request.id.clone() else {
+            // Client notifications carry no reply; none are defined yet.
+            return Flow::Continue;
+        };
+
+        if !self.negotiated {
+            return self.handle_hello(id, request).await;
+        }
+
+        match request.method.as_str() {
+            "daemon.hello" => {
+                self.out
+                    .respond(
+                        id,
+                        Err(RpcError::new(
+                            ErrorCode::InvalidRequest,
+                            "already negotiated",
+                        )),
+                    )
+                    .await;
+            }
+            "daemon.ping" => {
+                self.out
+                    .respond(
+                        id,
+                        Ok(json!({"pong": true, "time": tamma_core::now_rfc3339()})),
+                    )
+                    .await;
+            }
+            "daemon.shutdown" => {
+                tracing::info!(principal = %self.peer.principal.as_str(), "shutdown requested");
+                self.out.respond(id, Ok(json!({"draining": true}))).await;
+                self.state.shutdown.cancel();
+            }
+            "events.subscribe" => self.subscribe(id, request.params),
+            "events.unsubscribe" => {
+                let result = params::<UnsubscribeParams>(request.params).map(|p| {
+                    let removed = self
+                        .subscriptions
+                        .lock()
+                        .map(|mut subs| subs.remove(&p.subscription_id))
+                        .ok()
+                        .flatten();
+                    if let Some(token) = &removed {
+                        token.cancel();
+                    }
+                    json!({"removed": removed.is_some()})
+                });
+                self.out.respond(id, result).await;
+            }
+            "daemon.status" | "events.replay" | "command.submit" => {
+                let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
+                    self.out
+                        .respond(
+                            id,
+                            Err(RpcError::new(
+                                ErrorCode::Overloaded,
+                                "too many in-flight requests",
+                            )),
+                        )
+                        .await;
+                    return Flow::Continue;
+                };
+                let state = self.state.clone();
+                let out = self.out.clone();
+                let peer = self.peer.clone();
+                tokio::spawn(async move {
+                    let result = dispatch(&state, &peer, &request.method, request.params).await;
+                    out.respond(id, result).await;
+                    drop(permit);
+                });
+            }
+            other => {
+                self.out
+                    .respond(
+                        id,
+                        Err(RpcError::new(
+                            ErrorCode::MethodNotFound,
+                            format!("unknown method `{other}`"),
+                        )),
+                    )
+                    .await;
+            }
+        }
+        Flow::Continue
+    }
+
+    async fn handle_hello(&mut self, id: Value, request: Request) -> Flow {
+        if request.method != "daemon.hello" {
+            self.out
+                .respond(
+                    id,
+                    Err(RpcError::new(
+                        ErrorCode::HelloRequired,
+                        "the first request must be daemon.hello",
+                    )
+                    .with_data(json!({"supported": PROTOCOL_VERSION}))),
+                )
+                .await;
+            return Flow::Close;
+        }
+        let hello: Hello = match params(request.params) {
+            Ok(h) => h,
+            Err(e) => {
+                self.out.respond(id, Err(e)).await;
+                return Flow::Close;
+            }
+        };
+        let negotiated = match protocol::negotiate(&hello) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(client = %hello.client.name, client_protocol = %hello.protocol, "protocol negotiation failed");
+                self.out
+                    .respond(
+                        id,
+                        Err(RpcError::new(e.code(), e.to_string())
+                            .with_data(json!({"supported": PROTOCOL_VERSION}))),
+                    )
+                    .await;
+                return Flow::Close;
+            }
+        };
+        let store = self.state.store.clone();
+        let head = match blocking(move || store.head()).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.out.respond(id, Err(e)).await;
+                return Flow::Close;
+            }
+        };
+        let ack = HelloAck {
+            protocol: negotiated.version,
+            server: PeerInfo {
+                name: "tammad".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
+            encoding: negotiated.encoding,
+            capabilities: tamma_core::Capabilities::server(),
+            store_id: self.state.store.store_id().to_owned(),
+            head,
+        };
+        self.negotiated = true;
+        tracing::debug!(client = %hello.client.name, "client negotiated");
+        self.out
+            .respond(
+                id,
+                serde_json::to_value(ack)
+                    .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string())),
+            )
+            .await;
+        Flow::Continue
+    }
+
+    fn subscribe(&mut self, id: Value, raw: Option<Value>) {
+        let out = self.out.clone();
+        let parsed = params::<SubscribeParams>(raw).and_then(|p| {
+            p.filter
+                .validate()
+                .map_err(|e| RpcError::new(e.code(), e.to_string()))?;
+            Ok(p)
+        });
+        let p = match parsed {
+            Ok(p) => p,
+            Err(e) => {
+                tokio::spawn(async move { out.respond(id, Err(e)).await });
+                return;
+            }
+        };
+        let mut subs = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if subs.len() >= MAX_SUBSCRIPTIONS {
+            drop(subs);
+            tokio::spawn(async move {
+                out.respond(
+                    id,
+                    Err(RpcError::new(
+                        ErrorCode::Overloaded,
+                        "too many subscriptions",
+                    )),
+                )
+                .await;
+            });
+            return;
+        }
+        let sub_id = self.state.next_subscription.fetch_add(1, Ordering::Relaxed);
+        let token = self.cancel.child_token();
+        subs.insert(sub_id, token.clone());
+        drop(subs);
+        let state = self.state.clone();
+        let registry = self.subscriptions.clone();
+        tokio::spawn(async move {
+            run_subscription(state, out, id, sub_id, p, token).await;
+            if let Ok(mut subs) = registry.lock() {
+                subs.remove(&sub_id);
+            }
+        });
+    }
+}
+
+/// Initial sync + live tail for one subscription.
+async fn run_subscription(
+    state: Arc<ServerState>,
+    out: Outbox,
+    id: Value,
+    sub_id: u64,
+    p: SubscribeParams,
+    token: CancellationToken,
+) {
+    // Register for hints *before* reading the head so no commit can slip between them.
+    let mut hints = state.store.subscribe();
+    let store = state.store.clone();
+    let filter = p.filter.clone();
+    let foreign_cursor = p
+        .store_id
+        .as_deref()
+        .is_some_and(|sid| sid != store.store_id());
+    // A cursor minted by a different store is meaningless: force a snapshot.
+    let after = if foreign_cursor {
+        Seq::MAX
+    } else {
+        p.after_seq
+    };
+    let initial = {
+        let store = store.clone();
+        let filter = filter.clone();
+        blocking(move || store.sync(&filter, after)).await
+    };
+    let mut cursor = match initial {
+        Ok(sync) => {
+            let hw = sync.high_water();
+            out.respond(
+                id,
+                Ok(json!({"subscription_id": sub_id, "store_id": store.store_id(), "sync": sync})),
+            )
+            .await;
+            hw
+        }
+        Err(e) => {
+            out.respond(id, Err(e)).await;
+            return;
+        }
+    };
+
+    loop {
+        let hint = tokio::select! {
+            _ = token.cancelled() => return,
+            hint = hints.recv() => hint,
+        };
+        match hint {
+            Ok(seq) if seq <= cursor => continue,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+        let sync = {
+            let store = store.clone();
+            let filter = filter.clone();
+            blocking(move || store.sync(&filter, cursor)).await
+        };
+        let sync = match sync {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = out
+                    .notify(
+                        "events.error",
+                        json!({"subscription_id": sub_id, "error": e}),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let sent = match &sync {
+            SyncResponse::Delta { events, high_water } => {
+                if events.is_empty() && *high_water <= cursor {
+                    Ok(())
+                } else {
+                    out.notify(
+                        "events.delta",
+                        json!({"subscription_id": sub_id, "events": events, "high_water": high_water}),
+                    )
+                    .await
+                }
+            }
+            SyncResponse::Snapshot {
+                snapshot,
+                high_water,
+                reason,
+            } => {
+                out.notify(
+                    "events.snapshot",
+                    json!({
+                        "subscription_id": sub_id,
+                        "snapshot": snapshot,
+                        "high_water": high_water,
+                        "reason": reason,
+                    }),
+                )
+                .await
+            }
+        };
+        match sent {
+            Ok(()) => cursor = sync.high_water(),
+            Err(e) if e.kind() == Some(ErrorCode::FrameTooLarge) => {
+                // Tell the client to hydrate through bounded pages from its cursor.
+                let _ = out
+                    .notify(
+                        "events.reset",
+                        json!({"subscription_id": sub_id, "after_seq": cursor, "reason": "frame_budget"}),
+                    )
+                    .await;
+                cursor = sync.high_water();
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Request handlers that need the store.
+async fn dispatch(
+    state: &Arc<ServerState>,
+    peer: &Peer,
+    method: &str,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    match method {
+        "daemon.status" => {
+            let store = state.store.clone();
+            let diag = blocking(move || store.diagnostics()).await?;
+            Ok(json!({
+                "pid": std::process::id(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": PROTOCOL_VERSION,
+                "store_id": diag.store_id,
+                "head": diag.head,
+                "uptime_ms": u64::try_from(state.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "connections": state.connections.load(Ordering::SeqCst),
+                "state_root": state.state_root.path(),
+                "store": diag,
+            }))
+        }
+        "events.replay" => {
+            let query: EventQuery = params(raw)?;
+            let store = state.store.clone();
+            let page = blocking(move || store.read_page(&query)).await?;
+            serde_json::to_value(page)
+                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        "command.submit" => submit(state, peer, raw).await,
+        other => Err(RpcError::new(
+            ErrorCode::MethodNotFound,
+            format!("unknown method `{other}`"),
+        )),
+    }
+}
+
+async fn submit(
+    state: &Arc<ServerState>,
+    peer: &Peer,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    let p: SubmitParams = params(raw)?;
+    // Digest the *normalized* params (defaults filled, keys canonicalized) so equivalent
+    // retries match and any semantic change is detected as ID reuse.
+    let normalized =
+        serde_json::to_value(&p).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    let digest = RequestDigest::compute("command.submit", &normalized);
+    let command_id = p.command_id;
+    let request = AppendRequest {
+        command: Some(CommandIdentity {
+            principal: peer.principal.clone(),
+            command_id,
+            digest,
+        }),
+        boundary: p.boundary,
+        events: p.events,
+        blob_refs: p.blob_refs,
+    };
+    let store = state.store.clone();
+    let outcome = blocking(move || store.append(request)).await?;
+    let receipt = serde_json::to_value(&outcome.receipt)
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    match outcome.receipt.outcome {
+        ReceiptOutcome::Committed { .. } => {
+            Ok(json!({"receipt": receipt, "replayed": outcome.replayed}))
+        }
+        ReceiptOutcome::Conflict { .. } => Err(RpcError::new(
+            ErrorCode::Conflict,
+            "consistency boundary changed; refresh and retry with a new command_id",
+        )
+        .with_data(json!({"receipt": receipt, "replayed": outcome.replayed}))),
+    }
+}
