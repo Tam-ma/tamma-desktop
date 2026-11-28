@@ -14,7 +14,8 @@ P0 — This is the installable, secure Desktop foundation and the host for every
 
 ## Scope
 
-- Build the Tauri 2 native host and React frontend shell for macOS, Windows, Linux with single-instance routing and `tamma://` registration.
+- Build the **Tauri 2 native host + Svelte 5 (Runes) frontend shell** (`bits-ui` v1+, `shadcn-svelte` v1+, `paneforge` v1+, `@tanstack/svelte-virtual`, Tailwind v4, `tauri-specta`) for macOS, Windows, Linux with single-instance routing and `tamma://` registration.
+- Implement a **singleton multiplexed Rust→Svelte 5 IPC store** with 16 ms/30fps event batching (zero per-component orphan `listen()` leaks) and mandatory virtualized list architecture.
 - Implement shared daemon discovery/bootstrap/supervision, detach-on-close, explicit stop semantics, native menu/tray/notifications, and secure keychain brokering.
 - Add signed installers, update-signature verification, staged updates, version leases, coordinated daemon restart/migration and rollback reporting.
 - Instrument cold-open, full-process-tree idle RSS, local IPC/render latency, and WebView security baselines.
@@ -23,7 +24,7 @@ Out of scope: workspace project/inbox/canvas features (D5-2+), mobile pairing cr
 
 ## Acceptance Criteria
 
-1. **The Tauri 2 shell runs on all target OSes.** Signed development/release hosts load the local React bundle in WKWebView, WebView2 and WebKitGTK, apply a restrictive CSP/capability allowlist, expose only typed Tauri commands, and provide no generic frontend filesystem/shell/keychain plugin. Unsupported WebView/runtime prerequisites produce actionable installation diagnostics.
+1. **The Tauri 2 + Svelte 5 shell runs on all target OSes.** Signed development/release hosts load the local Svelte 5 bundle in WKWebView, WebView2 and WebKitGTK, apply a restrictive CSP/capability allowlist, expose only typed `tauri-specta` commands + one singleton multiplexed event stream (16 ms batching, zero uncleaned per-component `listen()` calls), and provide no generic frontend filesystem/shell/keychain plugin. Unsupported WebView/runtime prerequisites produce actionable installation diagnostics.
 2. **One app instance and one daemon are shared.** Launching a second app/deep link forwards to the existing instance. Desktop uses D1-1 endpoint/bootstrap/protocol logic, participates in concurrent startup locking, and never starts a second daemon or opens SQLite. CLI and Desktop concurrently converge on the same `TAMMA_HOME`, database and daemon instance.
 3. **Close/quit detaches without stopping work.** Closing the last window destroys or hides the WebView according to validated lifecycle settings while workflows/providers/approvals continue in `tammad`. Quitting the Desktop UI likewise does not imply daemon stop. **Stop Tamma daemon** is a separate confirmed, governed, drain-aware action with honest busy-workflow reporting; reopening reattaches from snapshot/cursor.
 4. **Native menu, tray and notifications are useful and safe.** Menus expose Open, New Workflow, Inbox, Command Palette, Settings, Open in terminal, Quit UI and daemon controls where supported. Tray status distinguishes active/waiting/decision/error without leaking prompt/code content. Native notifications are user-configurable, deduplicated by decision/workflow event ID, and click through validated deep links to the exact surface; unsupported tray/Linux environments get an honest fallback.
@@ -47,7 +48,7 @@ Out of scope: workspace project/inbox/canvas features (D5-2+), mobile pairing cr
 ## Dev Notes
 
 - Distinguish **Quit UI** from **Stop daemon** in labels and telemetry. A user should never have to infer whether autonomous work will continue.
-- Idle RSS needs a reproducible condition: project list open, no active turn/terminal/preview/device stream, lazy TS bridge stopped, caches warmed, and provider processes excluded but separately reported. Do not average away WebView child processes.
+- Idle RSS needs a reproducible condition: project list open, no active turn/terminal/preview/device stream, caches warmed, and provider processes excluded but separately reported. Do not average away WebView child processes.
 - Code signing and update-manifest signing solve different threats; require both where the platform supports them.
 - Native notifications contain generic status only. The full prompt/diff remains behind local same-user IPC after the app opens.
 - Linux desktop variability is real: gate signing/install/update behavior per supported package format and degrade tray/notification features honestly rather than declaring unsupported desktops fully equivalent.

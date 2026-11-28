@@ -23,13 +23,13 @@ Every interface — **CLI Mode**, **Desktop Mode (Tauri 2)**, and **Mobile Compa
 ```text
 ┌───────────────────────────┐   ┌───────────────────────────────┐   ┌─────────────────────────────┐
 │        CLI Mode           │   │     Desktop Mode (Tauri 2)    │   │  Mobile Companion (Expo)    │
-│  tamma (Commander + Ink)  │   │  Native OS WebView + React/TS │   │  iOS & Android + Widgets    │
-│  TUI / Headless / Scripts │   │  Diff Worker / xterm / Preview│   │  Live Activities / Voice    │
+│  tamma (Pure Rust clap +  │   │  Native WebView + Svelte 5    │   │  iOS & Android + Widgets    │
+│  ratatui TUI, <15ms boot) │   │  (Runes) + paneforge/virtual  │   │  orc Chat / Live Activities │
 └─────────────┬─────────────┘   └───────────────┬───────────────┘   └──────────────┬──────────────┘
               │ Unix Domain Socket /            │ Tauri IPC → Local Socket         │
-              │ Windows Named Pipe (User ACL)   │ (Zero HTTP exposure by default)  │ Direct LAN/mDNS
-              └────────────────┬────────────────┘                                  │ or Tailscale
-                               │                                                   │ OR E2EE WSS Relay
+              │ Windows Named Pipe (User ACL)   │ (Zero HTTP exposure by default)  │ Direct LAN/mDNS,
+              └────────────────┬────────────────┘                                  │ Tailscale, free
+                               │                                                   │ cloudflared / E2EE
                                ▼                                                   ▼
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
 │                             tammad (Rust / Tokio Headless Daemon)                               │
@@ -37,26 +37,26 @@ Every interface — **CLI Mode**, **Desktop Mode (Tauri 2)**, and **Mobile Compa
 │  │  IPC & RPC Router   │  │   E2EE Remote Gateway    │  │   OS Services & Security Plane      │ │
 │  │  - JSON-RPC / CBOR  │  │   - Noise IK / XChaCha20 │  │   - OS Keychain (Keyring)           │ │
 │  │  - Seq-cursor sync  │  │   - DPoP device pinning  │  │   - Device Approval Registry        │ │
-│  │  - 1MiB frame cap   │  │   - LAN/mDNS + CF Relay  │  │   - Action Governance & Dial 70-100 │ │
+│  │  - 1MiB frame cap   │  │   - LAN/Tailscale/Tunnel │  │   - Action Governance & Dial 70-100 │ │
 │  └──────────┬──────────┘  └─────────────┬────────────┘  └──────────────────┬──────────────────┘ │
 │             └───────────────────────────┼──────────────────────────────────┘                    │
 │                                         ▼                                                       │
 │  ┌───────────────────────────────────────────────────────────────────────────────────────────┐  │
-│  │                        Tamma Local Autonomy & Workflow Runtime                            │  │
+│  │                        Tamma Local Autonomy & Workflow Runtime (Pure Rust)                │  │
 │  │  - DCB Event Store (SQLite WAL) + Incremental CQRS Projections + Time-Travel Replay       │  │
 │  │  - Typed Document Store & 17 Deterministic Validators (Produce→Validate→Review→Revise→    │  │
 │  │    Accept with Resumable Bookmarks & Crash Latest-State Re-Entry)                         │  │
 │  │  - ADL Autonomous Workflow Engine + Scheduled Cron / Local Webhook Triggers               │  │
-│  │  - Resident Orchestrator Agent (Chat Front Door + Task View Decision Inbox + Local Tools) │  │
+│  │  - Resident Orchestrator (`orc`) Thread/Sub-Thread Engine + Silent Direct-Steer Mirroring │  │
 │  └──────────────────────────────────────┬────────────────────────────────────────────────────┘  │
 │                                         ▼                                                       │
 │  ┌───────────────────────────┐  ┌─────────────────────────────┐  ┌───────────────────────────┐  │
-│  │ Multi-Account Provider    │  │ Workspace & Execution Plane │  │ Supervised TS Engine      │  │
-│  │ Supervisor                │  │ - System Git + Worktree Reg │  │ Bridge (Transitional)     │  │
-│  │ - ProviderInstanceId map  │  │ - Turn Checkpoints & Diffs  │  │ - Lazy Node worker only   │  │
-│  │ - Isolated profiles/envs  │  │ - Unix PTY / Windows ConPTY │  │   for legacy CLI engines  │  │
-│  │ - Usage/Quota Probers     │  │ - Dev-Server Port Discovery │  │   & JS SDK provider adapt │  │
-│  │ - Auto-Failover + Handoff │  │ - Cap-bounded Artifact Blobs│  │   (migrated hot paths->RS)│  │
+│  │ Multi-Account Provider    │  │ Workspace & Execution Plane │  │ Shared Wire Contracts     │  │
+│  │ Supervisor                │  │ - System Git + Worktree Reg │  │ (@tamma/document-contracts│  │
+│  │ - ProviderInstanceId map  │  │ - Turn Checkpoints & Diffs  │  │  JSON Schema → Rust & TS  │  │
+│  │ - Isolated profiles/envs  │  │ - Unix PTY / Windows ConPTY │  │  codegen, zero Node       │  │
+│  │ - 3-Tier Usage Probers    │  │ - Dev-Server Port Discovery │  │  runtime sidecar!)        │  │
+│  │ - Tier Failover + Return  │  │ - Cap-bounded Artifact Blobs│  │                           │  │
 │  └─────────────┬─────────────┘  └──────────────┬──────────────┘  └─────────────┬─────────────┘  │
 └────────────────┼───────────────────────────────┼───────────────────────────────┼────────────────┘
                  ▼                               ▼                               ▼
@@ -70,22 +70,25 @@ Every interface — **CLI Mode**, **Desktop Mode (Tauri 2)**, and **Mobile Compa
 
 ## 2. Architectural Decisions & Trade-Offs
 
-### ADR-D1: Rust/Tokio `tammad` + Tauri 2 Shell (Rejecting Electron)
-- **Decision:** Build the persistent headless daemon in **Rust (Tokio)** and the cross-platform desktop UI in **Tauri 2** (system WebView + lightweight React/TypeScript frontend), avoiding Electron's bundled Chromium + always-on Node runtime.
-- **Why:** Directly satisfies the low-latency, low-memory, cross-platform brief:
+### ADR-D1: Rust/Tokio `tammad` + Tauri 2 + Svelte 5 Shell (Rejecting Electron)
+- **Decision:** Build the persistent headless daemon in **Rust (Tokio)** and the cross-platform desktop UI in **Tauri 2 + Svelte 5 (Runes)** (`bits-ui` v1+, `shadcn-svelte` v1+, `paneforge` v1+, `@tanstack/svelte-virtual`, Tailwind v4, `tauri-specta`), avoiding Electron's bundled Chromium + always-on Node runtime.
+- **Why:** Directly satisfies the low-latency, low-memory, cross-platform brief (proven at scale in Tauri + Rust + Svelte 5 developer tools like GitButler):
   - `tammad` runs headless at **≤40 MiB RSS**, survives desktop window close, and boots in **<50 ms**.
-  - Tauri 2 avoids duplicating a 250+ MiB Chromium engine per app, targeting **≤180 MiB total desktop tree idle** and **≤1 s cold open**.
+  - Tauri 2 + Svelte 5 avoids duplicating a 250+ MiB Chromium engine per app and eliminates VDOM overhead, targeting **≤180 MiB total desktop tree idle** and **≤1 s cold open**.
   - Rust owns the latency- and memory-critical paths: SQLite WAL event store, PTY/ConPTY streaming, Git worktree/diff computation, Noise/XChaCha20 E2EE crypto, and OS keychain/tray/notification bindings.
-- **Mitigation for System WebView differences:** Pin xterm.js canvas/WebGL fallback, Web Worker diff highlighting, and run CI visual + performance smoke suites across macOS (WKWebView), Windows (WebView2), and Linux (WebKitGTK).
+- **Anti-Leak & WebView Reliability Contract:**
+  - Single app-level multiplexed Rust→Svelte 5 IPC store with **16 ms/30fps event batching** (never 1 Tauri event per token, never component-level orphan `listen()` calls).
+  - Mandatory `@tanstack/svelte-virtual` virtualization + keyed `{#each items as item (item.id)}` for main `orc` threads, sub-thread docks, and diffs so `WKWebView` / `WebView2` / `WebKitGTK` DOM node count stays bounded (~40–60 mounted rows) with zero idle RAM creep.
+  - Pin xterm.js canvas/WebGL fallback, Web Worker diff highlighting, and run CI visual + performance smoke suites across macOS (WKWebView), Windows (WebView2), and Linux (WebKitGTK).
 
 ### ADR-D2: Single SQLite WAL Writer as Local DCB Event Store + Projections
 - **Decision:** Replace PostgreSQL 17 + Elsa Server with an embedded **SQLite WAL** database (`~/.tamma/tamma.db`) owned exclusively by `tammad` (single-writer serialized commit queue + concurrent lock-free readers).
 - **Why:** Zero Docker, zero DB admin, instant local backup/export, sub-millisecond reads. Every state transition appends an immutable DCB event (`AGGREGATE.ACTION.STATUS` + monotonic `sequence_number` + indexed JSON tags) and atomically updates materialized projection tables (`projects`, `workflows`, `documents`, `tasks_inbox`, `provider_instances`, `usage_windows`, `approvals`, `paired_devices`, `command_receipts`) inside the same SQLite transaction.
 - **Large payload hygiene (from `t3code` & `Saqr`):** Terminal scrollback (capped at 5k lines / 8 MiB per session), raw tool stdout, and large diffs are stored as capped content-addressed files under `~/.tamma/blobs/` with SHA-256 pointers in SQLite — keeping `tamma.db` compact and fast to replay.
 
-### ADR-D3: Transitional Supervised TS Bridge for Instant CLI Parity
-- **Decision:** Rather than blocking v0.1 on rewriting every TypeScript provider/platform package in Rust, `tammad` supervises a **lazy-spawned Node.js worker bridge** (started only when invoking legacy `@tamma/orchestrator` / `@tamma/providers` / `@tamma/platforms` or JS-only SDK drivers, torn down after idle timeout).
-- **Why:** Preserves 100% compatibility with existing `packages/cli` commands (`init`, `start`, `status`, `process-issue`) from day one while progressively migrating hot paths (Git/GitHub REST, ACP stdio drivers, workflow state machine, diff engine) natively into Rust.
+### ADR-D3: Pure-Rust Engine & CLI from Day 1 (No Node.js Runtime Bridge)
+- **Decision (Owner Locked — Lawh `pure-rust-day-1` & `pure-rust-cli`):** Implement `tammad`, the workflow/document engine, provider supervisors, connectors, and `tamma-cli` (`clap` + `ratatui`) in **100% Pure Rust from Day 1** — **retiring any transitional Node.js runtime sidecar/bridge**.
+- **Why:** Eliminates Node.js cold-start latency, memory overhead, packaging complexity, and dual-runtime drift. Wire parity with `Tam-ma/tamma` (Pure SaaS) is maintained strictly via the versioned `@tamma/document-contracts` JSON Schema package (generating both Rust `serde` structs and TypeScript/Zod validators for all 17 Typed Work Documents, DCB envelopes, and Action Catalog keys).
 
 ### ADR-D4: Multi-Account `ProviderInstanceId` Isolation & Quota-Driven Auto-Failover
 - **Decision:** Adopt `t3code`'s `ProviderDriverKind` vs `ProviderInstanceId` separation and `ServerProviderUsageLimits` model natively inside `tammad`, combined with Tamma's ordered **Provider Chains** and `ContextHandoff` artifacts.
@@ -127,15 +130,13 @@ TammaDesktop/
 │   ├── tamma-cli/               # Pure-Rust CLI & ratatui TUI (<15 ms startup, ~10 MiB RAM, thin IPC client to tammad)
 │   └── tammad/                  # Headless daemon binary (IPC socket/pipe server, lifecycle supervisor, telemetry)
 ├── apps/
-│   ├── desktop/                 # Tauri 2 Rust host + React/Vite/Tailwind UI (120Hz virtualized surfaces)
-│   ├── cli/                     # Migrated @tamma/cli (Commander + Ink TUI + thin IPC client to tammad)
-│   ├── mobile/                  # Expo React Native iOS & Android companion (Live Activities, push, voice, offline queue)
+│   ├── desktop/                 # Tauri 2 Rust host + Svelte 5 (Runes)/Vite/Tailwind v4 UI (bits-ui, paneforge, virtualized)
+│   ├── mobile/                  # Expo React Native iOS & Android companion (orc chat, Live Activities, push, voice, offline queue)
 │   └── relay/                   # Cloudflare Workers + Durable Objects SQLite zero-knowledge E2EE WebSocket relay
 ├── packages/
-│   ├── contracts/               # Shared TS/Zod/JSON-Schema RPC, event, document, and quota wire contracts
+│   ├── document-contracts/      # Shared versioned JSON Schema + Rust/TS codegen (@tamma/document-contracts)
 │   ├── client-runtime/          # Shared connection manager, E2EE transport, seq-cursor sync, offline command queue
-│   ├── design-tokens/           # Dual-mode CSS variables + RN theme tokens + VS Code theme importer
-│   └── ts-engine-bridge/        # Transitional supervised bridge to legacy @tamma/orchestrator & JS SDK providers
+│   └── design-tokens/           # Dual-mode CSS variables + RN theme tokens + VS Code theme importer
 └── docs/
     ├── spec/                    # Product specification
     ├── architecture/            # Master & deep-dive system design docs

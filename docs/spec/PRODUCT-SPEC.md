@@ -51,16 +51,20 @@ Every flagship Tamma platform capability runs natively on a single machine with 
 - **Automatic Quota Failover & Mid-Run Switching (Compatible Model Tiers):** Ordered provider-account chains per role/phase governed by **user-classified Compatible Model Tiers** (e.g., Frontier Architect tier: `claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-neon`; Coding/Fast tier: `claude-sonnet-5-5`, `kimi-code/k3.1-pro`, `glm-5.3`), available providers/accounts, and per-role settings. When an account hits its session/weekly cap or suffers sustained errors, the daemon automatically transitions across distinct providers within the permitted compatible tier using structured `ContextHandoff` (delta summary + workspace checkpoint) while retaining each provider's native thread continuity for when its quota resets. Same-vendor multi-account setups (Work/Personal) remain first-class via project pinning and explicit manual switching (ToS-safe default).
 
 ### 3.3 Two Local Modes Sharing One Native Daemon (`tammad`)
-- **CLI Mode (Preserved & Extended):**
-  - Preserves 100% of existing `@tamma/cli` workflows (`tamma init`, `tamma start`, `tamma start -i`, `tamma start --mode service`, `tamma status`, `tamma process-issue`, `tamma upgrade`, config precedence, dry-run, Ink TUI approvals & slash commands `/status /approve /reject /skip /pause /resume`).
+- **CLI Mode (Pure-Rust Native CLI & `ratatui` TUI):**
+  - Pure-Rust `clap` + `ratatui` binary (`<15 ms` startup, `~10 MiB` RSS, zero Node.js runtime) preserving full CLI workflows (`tamma init`, `tamma start`, `tamma start -i`, `tamma start --mode service`, `tamma status`, `tamma process-issue`, `tamma upgrade`, config precedence, dry-run, TUI approvals & slash commands `/status /approve /reject /skip /pause /resume`).
   - Adds daemon-backed commands: `tamma desktop [--workflow <id>]`, `tamma inbox`, `tamma dial <70-100>`, `tamma accounts`, `tamma cost`, `tamma pair`, `tamma replay <workflow-id>`.
   - Bidirectional live handoff: `/desktop` in TUI hands the active session to the Desktop window; "Open in terminal" in Desktop attaches the TUI to the exact same daemon session.
-- **Desktop Mode (Tauri 2 Native Cross-Platform App):**
-  - Native macOS, Windows, and Linux installers with signed auto-updates, system tray, native notifications, and OS keychain integration.
-  - **Control-Plane UX (T3 Code + Claude Code + Codex parity):** Multi-project sidebar (with scratch-to-project promotion), Workflow Inbox (pin/snooze/settle/archive + unread watermarks + decision badges), 4-mode Central Canvas (**Chat**, **Timeline + DCB Time-Travel Scrubber**, **Decomposition DAG Board**, **Documents Lineage**), Tabbed Right Inspector (**Turn-Scoped Diff + Inline Comments**, **Worktree PTY Terminal**, **App Preview with Port Discovery**, **Device Simulator**, **PR/CI & Review Guides**, **Cost & Quota**, **DCB Events**), Rich Composer (attachments, paste-to-file, queue-vs-steer, draft stash, slash commands, skills, MCP manager), Persistent Status Bar with Autonomy Dial, Rebindable Command Palette (`⌘K`), Dual Light/Dark Themes + VS Code Theme Import.
+- **Desktop Mode (Tauri 2 + Svelte 5 Native Cross-Platform App):**
+  - Native macOS, Windows, and Linux installers built on **Tauri 2 + Svelte 5 (Runes)** (`bits-ui` v1+, `shadcn-svelte` v1+, `paneforge` v1+, `@tanstack/svelte-virtual`, `tauri-specta`) with signed auto-updates, system tray, native notifications, and OS keychain integration.
+  - **4-Zone Focus-First Layout (Locked UX):**
+    - **Left Nav (`⌘B` hides completely — zero residual rail):** `Scratch` + **Active Projects** (strictly **1 main `orc` thread per project** with task/session dividers & `⌘K` jump) + collapsible **Completed** list (manually flagged by user) + T3 Code-style **bottom bar** for **Settings (Config Studio)** & **Usage/Quotas** (plus quick access to Tasks & Reading Room).
+    - **Center Canvas:** Main `orc` thread (Chat default, plus Timeline/Scrubber, Decomposition DAG, Documents Lineage, Tasks, Config Studio) with minimal header (`Autonomy Dial 75`, live `Provider/Quota` pill, pane toggles, and `⌘\` Zen Focus).
+    - **Bottom Collapsible Sub-Thread Dock (`⌘J`):** Tabbed dock for active sub-threads + `Completed (N)` pill, supporting direct user↔sub-thread steering (same as T3 Code), 2-up split, maximize, and collapse to a 1-line live strip. Direct steers are **absorbed silently** by `orc` as context (zero extra `orc` turn/tokens unless `@orc` mentioned or escalated) and mirrored onto the main `orc` chat as a **distinct collapsible intervention card**.
+    - **Right Collapsible Pane (`⌘⇧B`):** Hosts **Lawh Reading Room & Decisions**, **Persistent `wry` Browser**, **60fps iOS/Android Simulator**, and **Turn-Scoped Diff / PR / CI**. **Auto-opens** (toggleable) when a decision/preview/simulator activates, and provides **`Open Externally ↗`** on every surface.
 
 ### 3.4 Mobile Remote Companion (iOS & Android — Saqr + T3 Code Pattern)
-- **Zero-Knowledge Encrypted Remote Control:** Direct LAN/mDNS and Tailscale connectivity for sub-10ms local control, with seamless automatic failover to a zero-knowledge **E2EE Cloudflare Workers + Durable Objects relay** (inspired by `Hamza-Labs-Core/saqr`'s XChaCha20-Poly1305/Argon2id/DO SQLite architecture and `t3code`'s DPoP device-key pinning & host-approval security).
+- **Free Everywhere Competitors Are Free + Opt-In Cloud Tiers:** Direct LAN/mDNS, Tailscale, and **free `cloudflared` tunnel** remote access (matching T3 Connect's free UX — **no forced $5/mo paywall**), plus optional zero-knowledge **E2EE Cloudflare Workers + Durable Objects relay** (inspired by `Hamza-Labs-Core/saqr`'s XChaCha20-Poly1305/Argon2id/DO SQLite architecture and `t3code`'s DPoP device-key pinning & host-approval security). Opt-in paid cloud tiers bundle value-add cloud services (encrypted cloud history backup, hosted multi-user Reading Room, multi-machine sync >3 machines) while keeping every core local & remote capability free.
 - **Mobile-First Orchestrator Control (No Raw Mobile Terminal):** QR + 4-char confirmation code pairing, 5-tab companion app centered on talking directly with the **Resident Orchestrator (`orc`) on main threads** that launch, steer, and supervise autonomous workflows & multi-provider sub-threads (**Orchestrator Chat**, **Inbox Decision Cards**, **Workflows & Diff Review**, **Universal Usage & Quota Widgets**, **Settings & Paired Devices**), plus iOS Live Activities & Lock-Screen Widgets, Android Live Updates, APNs/FCM generic push notifications, Voice Quick-Prompt (on-device transcription default), and Offline Prompt Queue with honest delivery badges. *(No raw shell/PTY terminal on mobile — shell terminals stay strictly on Desktop & CLI.)*
 
 ### 3.5 Local Source Control, Multi-Forge PR/CI & Full-Fidelity Issue Tracker Connectors
@@ -134,14 +138,27 @@ Reimagines Tamma's existing source-control & tracker foundation specifically for
 
 ---
 
-## 8. Recorded Owner Decisions (Lawh — `--project tamma`)
+## 8. Recorded Owner Decisions (Lawh `--project tamma` + UI Design Lock)
 
 | Decision Key | Recorded Choice | Owner Notes / Implication |
 |---|---|---|
 | `saas-export-window` | **Immediate cutover** (`immediate-cutover`) | Remove single-user mode in `Tam-ma/tamma` immediately after `47-1` & `47-2` merge (no multi-release overlap). |
 | `tamma-desktop-repo` | **`Tam-ma/tamma-desktop` (Public from day 1)** (`tam-ma-public`) | Enforce strict no-secret / no-instance CI checks from commit 1. |
 | `contract-sharing-strategy` | **Versioned `@tamma/document-contracts`** (`versioned-schema-package`) | JSON Schema + TS/Rust codegen for 17 Typed Work Documents, DCB envelopes & Action Catalog keys. |
-| `kickoff-order` | **Dual-track parallel kickoff** (`dual-track-parallel`) | Start Desktop Core (`D2-1` + `D2-2` + `D1-1`/`D11-5`) in parallel with SaaS Extraction (`47-1` + `47-2`). |
-| `quota-failover-behavior` | **Auto-failover with `ContextHandoff`** (`auto-failover-handoff`) | Must depend on available models, providers, settings, and **user-classified compatible model tiers**. |
-| `connector-doc-sync-policy` | **Repo canonical with review on drift** (`repo-canonical-review-on-drift`) | Keep Linear synced and up-to-date continuously. |
-| `lawh-relationship` | **Native Reading Room + first-class external Lawh connector** (`native-plus-lawh-connector`) | Ship embedded local + multi-user Reading Room plus external Lawh connector (`Epic D10`). |
+| `kickoff-order` | **Dual-track parallel kickoff** (`dual-track-parallel`) | Start Desktop Core (`D2-1` + `D2-2` + `D11-5`) in parallel with SaaS Extraction (`47-1` + `47-2`). |
+| `desktop-shell-stack` | **Tauri 2 + Svelte 5 (Runes) + Rust `tammad`** | Locked **Svelte 5** (`bits-ui` v1+, `shadcn-svelte` v1+, `paneforge` v1+, `@tanstack/svelte-virtual`, `tauri-specta`). |
+| `cli-runtime-stack` | **Pure-Rust CLI (`clap` + `ratatui`)** (`pure-rust-cli`) | `<15 ms` startup, `~10 MiB` RAM; thin IPC client to `tammad`. |
+| `ts-bridge-strategy` | **Pure Rust from Day 1** (`pure-rust-day-1`) | **Zero Node.js TS bridge**; retire transitional Node worker scope from `D2-5` and keep `@tamma/document-contracts` codegen. |
+| `quota-failover-behavior` | **Auto-failover + auto switch-back** (`auto-failover-handoff`) | Configurable per-task priorities, `allow_roles`/`deny_roles`, **user-classified Compatible Model Tiers**, and automatic switch-back on `PROVIDER.QUOTA.RECOVERED` via preserved native `ProviderThread` delta `ContextHandoff`. |
+| `universal-usage-tiers` | **3-tier usage for ALL providers** (`three-tier-all-providers`) | Tier 1 Live Probers + Tier 2 Passive Headers/Turns + Tier 3 Local Plan Caps. |
+| `connector-doc-sync-policy` | **Repo canonical with review on drift** (`repo-canonical-review-on-drift`) | Keep Linear (`TAM-1`–`TAM-84`) continuously synced and up-to-date. |
+| `computer-use-safety-default` | **App lease + human auto-pause + `⌘⇧Esc`** (`app-lease-with-kill-switch`) | Per-app/window lease, instant yield on human mouse/keyboard, global `⌘⇧Esc` kill switch. |
+| `default-autonomy-dial` | **75 — Balanced** (`75-balanced`) | Default autonomy dial = `75` with full batteries-included smart defaults. |
+| `default-canvas-mode` | **Chat (`orc` front door)** (`chat-front-door`) | Default center canvas opens to the project's single main `orc` thread. |
+| `mobile-voice-engine` | **On-device speech default** (`on-device-default`) | Fast local transcription; zero raw mobile PTY terminal (mobile talks to `orc`). |
+| `lawh-relationship` | **Native Reading Room + external Lawh connector** (`native-plus-lawh-connector`) | Ship embedded local + multi-user Reading Room plus external Lawh connector (`Epic D10`). |
+| `reading-room-isolation-backend` | **Per-tenant Cloudflare DO SQLite + R2 prefix** (`cf-do-sqlite-per-tenant`) | Hard per-tenant storage and object isolation. |
+| `reading-room-encryption-model` | **Tenant envelope + client E2EE relay** (`tenant-envelope-plus-e2ee-relay`) | Per-tenant server envelope keys on Reading Room + client-only Noise/XChaCha20 E2EE on Mobile Relay. |
+| `mobile-relay-hosting` | **Free LAN / Tailscale / `cloudflared` + opt-in hosted relay** | Match T3 Connect's free remote UX (**no forced $5/mo**); self-hostable CF Worker supported. |
+| `e2ee-history-backup` | **Opt-in encrypted cloud tier** (`opt-in-encrypted-cloud`) | Everything competitors offer is **FREE**; paid tiers bundle opt-in cloud backup, hosted multi-user Reading Room & >3 machines sync. |
+| `desktop-ui-4-zone-layout` | **Collapsible 4-zone + Bottom Sub-Thread Dock** | Left nav hides completely (`Active Projects` 1 `orc`/repo + manually flagged `Completed` + T3 Code-style bottom bar for Settings/Usage); Bottom collapsible sub-thread dock w/ direct steering **silently mirrored** onto `orc` in distinct visual style; Right collapsible pane **auto-opens + `Open Externally ↗`** for Lawh/Browser/Simulator/Diff. |

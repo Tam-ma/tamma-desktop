@@ -41,81 +41,67 @@ Tauri 2 system WebView at ≤ 180 MiB full-tree idle RSS (PRODUCT-SPEC §5 budge
 
 ---
 
-## 2. Global Layout Blueprint
+## 2. Global Layout Blueprint (Locked 4-Zone Architecture — Tauri 2 + Svelte 5)
 
-One persistent window shell, four stable regions. The shell never reflows except by
-explicit user resize of the rail/inspector; region boundaries are keyboard-focus
-landmarks (`F6` regions, §13).
+One persistent native window shell built on **Tauri 2 + Svelte 5 (Runes)** (`bits-ui` v1+, `shadcn-svelte` v1+, `paneforge` v1+, `@tanstack/svelte-virtual`, Tailwind v4, `tauri-specta`), structured into **four focus-first collapsible zones**. Region boundaries are keyboard-focus landmarks (`F6` regions, §13).
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────────────────┐
-│  [◦◦◦]  TammaDesktop — workflow #wf-8f2 "Fix flaky retry in CI"     ⌘K  ⚙  ☰        │  toolbar
-├────────┬───────────────────────────────────────────────────────┬─────────────────────┤
-│        │                                                       │                     │
-│  NAV   │                                                       │   INSPECTOR         │
-│  RAIL  │                   CENTRAL CANVAS                      │   (tabbed, §9)      │
-│  (§3)  │                                                       │                     │
-│        │     4 modes (§7): Chat / Timeline+Scrubber /          │  Diff │ Terminal │  │
-│  64px  │     Decomposition DAG / Documents Lineage            │  Preview │ Device │  │
-│  wide  │     — switched by ⌘1 ⌘2 ⌘3 ⌘4                        │  PR-CI │ Cost    │  │
-│        │                                                       │  DCB Events         │
-│        │                                                       │                     │
-│        │                                                       │  collapsible        │
-│        │                                                       │  (⌘\)  320–480px    │
-├────────┴───────────────────────────────────────────────────────┴─────────────────────┤
-│  COMPOSER (§8) — rich, always present when a Chat/Workflow context is active         │
-├──────────────────────────────────────────────────────────────────────────────────────┤
-│  STATUS BAR (§10) — Autonomy Dial · account quota & failover · transport · perf      │
-└──────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────────┐
+│ [◦◦◦] TammaDesktop  ⎇ main · PR #14 ✓       [Dial 75] [Claude Max ████░]  ◧  ⬓  ◨  ⌘\  │
+├─────────────────┬───────────────────────────────────────────────────┬────────────────────┤
+│ LEFT NAV (§3)   │                 MAIN CENTER CANVAS                │ RIGHT PANE (§9)    │
+│ (⌘B hides 100%) │                                                   │ (⌘⇧B collapsible)  │
+│                 │   Project's Single Main Orchestrator (`orc`)      │                    │
+│ ◌ Scratch       │   Thread (Chat default; + Timeline / DAG / Docs)  │ Lawh │ Browser │   │
+│                 │   • Task/Session Dividers + ⌘K Jump               │ Sim  │ Diff        │
+│ ACTIVE PROJECTS │   • Distinct Silent Direct-Steer Cards            │                    │
+│ ● TammaDesktop  │     (↳ Direct → @astra · Silent · 0 orc tokens)   │ [✓ Auto-open]      │
+│ ● Tamma SaaS    │                                                   │ [Open Externally ↗]│
+│ ● Lawh          │ ───────────────────────────────────────────────── │                    │
+│                 │  Main `orc` Composer (+ Attach · @ · / · Voice)   │ Interactive Lawh   │
+│ ▸ COMPLETED (N) │ ═════════════════════════════════════════════════ │ decisions, wry     │
+│  (manual flag)  │  BOTTOM SUB-THREAD DOCK (§3.2 · ⌘J collapsible)   │ browser, 60fps     │
+│                 │  [● @astra][● @kimi][● @claude][Done (2)▾] ⫿ ⤢ ⌄  │ iOS/Android sim,   │
+│ ─────────────── │  Direct user↔sub-thread chat & steer composer     │ turn diffs & PRs   │
+│ ⚙ Settings · ⚡  │  (silently mirrored to `orc` context above!)      │                    │
+└─────────────────┴───────────────────────────────────────────────────┴────────────────────┘
 ```
 
-Region contract:
+### Locked Region & Interaction Contract
 
-| Region | Default size | Min size | Collapsible | Focus region id |
-|---|---|---|---|---|
-| Navigation Rail | 64 px (icon) / 240 px (expanded) | 56 px | collapse to icons (⌘B) | `nav-rail` |
-| Central Canvas | flex | 480 px | never | `canvas` |
-| Right Inspector | 360 px | 320 px | yes (⌘\) | `inspector` |
-| Composer | auto (min 56 px, max 40 % window) | 56 px | only in Timeline/DAG/Lineage read-only modes | `composer` |
-| Status Bar | 28 px | 28 px | **never** (§10 policy) | `status-bar` |
+| Region | Default Size | Collapsible Behavior | Keybinding |
+|---|---|---|---|
+| **Left Navigation Sidebar** | 220 px (resizable) | **Hides completely (`0 px`)** — zero permanent icon rail left behind | `⌘B` |
+| **Center Main `orc` Thread** | flex (min 460 px) | Never hidden; Zen Focus expands it to 100% width & height | `⌘\` (Zen Focus) |
+| **Bottom Sub-Thread Dock** | 210 px (drag-resizable) | Collapses to a **1-line live status strip** (`Sub-threads · 2 running · 1 waiting`); supports **2-up split** & **maximize** | `⌘J` |
+| **Right Preview / Lawh Pane** | 360 px (resizable) | Collapses completely (`0 px`). **Auto-opens** (toggleable) on new Lawh Decision, Browser preview, or Simulator boot; every tab has **`Open Externally ↗`** | `⌘⇧B` |
 
-The window title always carries the active context: `workflow #wf-8f2 "title"` or the
-project name. The tray icon mirrors the escalation state (§10.4).
+### Svelte 5 + Tauri 2 Anti-Leak Rendering Rules
+1. **Single Multiplexed IPC Store:** One app-level singleton Svelte 5 rune store owns the Tauri event subscription (`tammad` stream) with **16 ms / 30fps batching** — components never register standalone `listen()` calls.
+2. **Mandatory Virtualization:** Main `orc` threads, sub-thread logs, and diffs render through `@tanstack/svelte-virtual` + keyed `{#each items as item (item.id)}` (~40–60 mounted DOM rows max) to eliminate `WKWebView` idle RAM creep.
+3. **No Heavy Transitions on Streaming Rows:** Svelte `transition:` directives are used for drawers/modals/panels only, never on high-frequency streaming list items.
 
 ---
 
-## 3. Navigation Rail
+## 3. Left Navigation Sidebar & Bottom Sub-Thread Dock
 
-A narrow always-left rail, two states: **icon rail** (64 px) and **expanded**
-(240 px, pinned per window). Contents, top to bottom:
+### 3.1 Left Navigation Sidebar (1 Main `orc` Thread per Project)
 
-```text
-┌──────────────┐
-│  ◈ Tamma     │  identity + daemon status dot (green/amber/red)
-├──────────────┤
-│  ▤ Projects  │  active project header + multi-project switcher (§4)
-│    ▾ tam-ma  │
-│    ▾ tamma-d │
-│    + scratch │  scratch workspace(s) with promote affordance
-├──────────────┤
-│  ✉ Inbox     │  Workflow Inbox (§5) — badge: 3 unread, 1 decision
-│  ⚡ Workflows │  workflow list scoped to active project
-│  ◎ Issues    │  issue backlog / launcher
-├──────────────┤
-│  ⌘ Palette   │  opens ⌘K (§11)
-│  ⚙ Settings  │
-└──────────────┘
-```
+Collapsing (`⌘B`) hides the entire Left Nav cleanly so 100% horizontal room goes to the thread. Contents top to bottom:
 
-- **Daemon status dot**: the rail's top dot is the `ConnectionStatusDot` primitive —
-  green (daemon up, IPC live), amber (daemon reconnecting), red (daemon down; shows
-  "start daemon" action). Never hides.
-- **Badges**: unread count + a distinct decision badge (§5.4). Badges render even in
-  icon-rail mode (numeric chip on the icon).
-- **Project context is sticky**: switching projects (§4) re-scopes Inbox, Workflows,
-  Issues, and the palette's project-scoped commands. The canvas keeps per-project
-  view state (mode + scroll position + open workflow) restored on switch (< 100 ms,
-  §14).
+- **Scratch:** Optional quick project-less `orc` thread (promotable to a real Git project, §4.2).
+- **Active Projects (strictly 1 continuous main `orc` thread per repo):** Each project row shows its live status dot (`running` / `waiting on decision` / `idle`), active sub-thread count badge, and current task subtitle. Long-running project history stays navigable via automatic **Task / Session Dividers** and `⌘K` task jump rather than thread-sprawl.
+- **Completed Projects (Manually Flagged):** Collapsible `Completed (N)` section below Active Projects for repositories/initiatives the user explicitly flags as completed (never auto-hidden; 1-click re-activate back to Active Projects).
+- **T3 Code-Style Bottom Utility Bar:** Compact pinned footer inside the Left Nav providing 1-click access to **Settings (`Config Studio`)**, **Usage / Quotas** (also reachable via the top-bar live Quota pill when nav is collapsed), **Tasks (Linear/GitHub/Jira)**, and **Reading Room Inbox**. Hides completely when the Left Nav is collapsed.
+
+### 3.2 Bottom Collapsible Sub-Thread Dock (Direct Steering + Silent `orc` Mirroring)
+
+Instead of burying sub-agents in a deep sidebar tree, active sub-threads live in a **collapsible tabbed bottom dock** directly beneath the main `orc` composer:
+
+- **Tabs:** One tab per active/needs-attention sub-thread (`● @astra`, `● @kimi`, `● @claude`) with live status dots (`running`, `waiting on you`, `error`). Completed sub-threads automatically move into a **`Done (N) ▾`** pill on the right of the tab bar so active tabs never clutter.
+- **Direct Interaction (T3 Code Parity):** Users can read live output and message/steer any sub-thread directly inside its tab.
+- **Silent Mirroring onto Main `orc` Thread (Owner Locked):** Every direct user↔sub-thread exchange is **silently injected into `orc`'s context** (burning **zero** extra `orc` turns/tokens unless the user explicitly mentions `@orc` or the sub-thread completes/escalates) and displayed inline in the main `orc` chat in a **visually distinct collapsible intervention card** (accent left border, `↳ Direct → @astra · Silent · 0 orc tokens`, collapsed to 1–2 lines by default, click to expand full sub-exchange).
+- **Power Controls:** Drag-resize height, **2-up Split (`⫿`)** to monitor two sub-threads side-by-side, **Maximize (`⤢`)** to swap into full center view, and **Collapse (`⌄` / `⌘J`)** into a 1-line live status bar.
 
 ---
 

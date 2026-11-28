@@ -1,40 +1,40 @@
-# Story D2-5: Supervised TS Engine Bridge and Hot-Path Contracts
+# Story D2-5: Versioned `@tamma/document-contracts` & Pure-Rust Wire Parity (TS Bridge Retired)
 
 Status: drafted
 
 ## User Story
 
-As a **existing Tamma CLI user**,  
-I want legacy engine and provider calls to keep their behavior through a supervised daemon,  
-So that I keep CLI parity while the daemon stays lightweight when legacy components are idle.
+As a **developer running Pure-Rust TammaDesktop alongside Tamma SaaS**,  
+I want a versioned `@tamma/document-contracts` JSON Schema package with automated Rust (`serde`) and TypeScript (`zod`) codegen and zero Node.js runtime sidecars,  
+So that TammaDesktop stays 100% Pure Rust from Day 1 (`≤40 MiB` daemon idle, `<15 ms` CLI startup) while preserving strict wire compatibility with `Tam-ma/tamma` SaaS across all 17 Typed Work Documents, DCB envelopes, and Action Catalog keys.
 
 ## Priority
 
-P0 — v0.1 preserves legacy entry points while the native runtime takes ownership
+P0 — Locks Pure-Rust Day 1 (`pure-rust-day-1` + `versioned-schema-package` Lawh decisions) and retires any transitional Node.js runtime bridge before implementation starts.
 
 ## Scope
 
-Lazy Node worker for legacy orchestrator/providers/platforms, private bidirectional protocol, supervised lifecycle, and versioned IPC contracts. Owned Rust hot paths stay resident.
+Versioned `@tamma/document-contracts` JSON Schema source of truth, automated Rust/TS type & validator generation, golden round-trip fixture suite, and versioned IPC capability negotiation between `tammad`, `tamma-cli`, Desktop (Svelte 5), and Mobile (Expo). **Explicitly out of scope / retired:** spawning or supervising any Node.js worker bridge process.
 
 ## Architectural Context
 
-The bridge receives typed compatibility calls from the daemon and reports results. Rust owns DCB state, Git checkpoints, PTY, scheduling, and admission. The bridge cannot independently mutate SQLite. [Event sourcing and workflows](../../../architecture/EVENT-SOURCING-AND-WORKFLOWS.md)
+Per Owner Decision (`pure-rust-day-1`), Rust owns 100% of `tammad` (DCB state, workflow engine, Git checkpoints, PTY, providers, connectors, scheduling, admission) and `tamma-cli` (`clap` + `ratatui`). Zero Node.js runtime is bundled or spawned by `tammad`. [Event sourcing and workflows](../../../architecture/EVENT-SOURCING-AND-WORKFLOWS.md)
 
 ## Acceptance Criteria
 
-1. **Lazy spawn and idle teardown.** Headless idle starts no Node process. Concurrent compatible requests share one startup. The worker exits after the configured idle timeout only when calls and leases reach zero.
+1. **Zero Node.js runtime bridge.** `tammad` and `tamma-cli` execute with zero Node.js processes, zero JS worker sidecars, and zero external runtime dependencies. Headless idle RSS remains `≤40 MiB`.
 
-2. **Contract compatibility.** Shared `@tamma/contracts` fixtures decode on both sides. Compatible minor changes work and incompatible major/capability returns before any effect executes.
+2. **Canonical `@tamma/document-contracts` schemas & dual codegen.** All 17 Typed Work Documents, DCB event envelopes (`AGGREGATE.ACTION.STATUS`), `ContextHandoff`, `ServerProviderUsageLimits`, and Action Catalog keys are defined once as versioned JSON Schemas and generate both Rust (`tamma-core` `serde` structs + validators) and TypeScript (`zod` schemas + types for Desktop Svelte 5, Mobile Expo, and `Tam-ma/tamma` SaaS).
 
-3. **Legacy package parity.** Scripted legacy orchestrator, providers and platforms resolve through the supported CLI paths, including dry-run and approval round-trip. Tests assert the native store still owns canonical workflow state.
+3. **Golden fixture wire parity & schema drift CI gate.** Automated round-trip tests assert byte/semantic parity between Rust `serde` and TypeScript `zod` parsers across valid, edge, and invalid fixtures; incompatible major schema versions fail closed during IPC handshake before any effect executes.
 
-4. **Cancellation and ambiguity recovery.** Worker disconnect or timeout settles the transport request. Safe read retry is bounded, an uncertain mutation is surfaced, and stale responses cannot commit after replacement.
+4. **Versioned IPC & Tauri typegen (`tauri-specta`).** Daemon RPC methods and multiplexed event payloads expose versioned capability negotiation; `tauri-specta` generates strictly typed TypeScript bindings for the Tauri 2 + Svelte 5 frontend directly from Rust definitions.
 
-5. **Native hot-path independence.** With the bridge absent, project and workflow reads, event replay, Git diff and PTY output continue. Worker failure and diagnostics cannot stall the writer.
+5. **Native hot-path independence.** Project/workflow reads, event replay, Git diff, provider supervision, and PTY streaming run 100% natively in Rust with deterministic cancellation and bounded memory.
 
 ## Technical Notes
 
-Reuse D1 command fixtures for config precedence, service/interactive execution, dry-run and approvals. Resolve only package exports available in the pinned legacy build.
+Replaces the original transitional Node bridge scope per locked Lawh decisions `pure-rust-day-1`, `pure-rust-cli`, and `versioned-schema-package`. Keep filename stable for existing relative link integrity across sprint docs.
 
 ## Dependencies
 

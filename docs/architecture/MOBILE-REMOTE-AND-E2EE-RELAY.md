@@ -34,13 +34,14 @@ Recovery exports only user-selected host identity material encrypted on-device. 
 
 ## 4. Transport selection and sequence resumption
 
-| Path | Connection behavior |
-|---|---|
-| LAN / mDNS | Opt in to the remote listener. Discover opaque host instance and port using mDNS. Bind only intended interfaces and complete paired authentication before returning state. |
-| Tailscale | Use configured or discovered tailnet address/hostname, honoring tailnet controls and the same paired host-key pin and Noise protocol. |
-| Relay | Host and phone open outbound WSS to a Worker that dispatches to the host's DO. The DO forwards opaque end-to-end handshake and transport frames. |
+| Path | Connection behavior | Cost Tier |
+|---|---|---|
+| LAN / mDNS | Opt in to the remote listener. Discover opaque host instance and port using mDNS. Bind only intended interfaces and complete paired authentication before returning state. | **Free** |
+| Tailscale | Use configured or discovered tailnet address/hostname, honoring tailnet controls and the same paired host-key pin and Noise protocol. | **Free** |
+| Cloudflare Tunnel (`cloudflared`) | Optional zero-cost outbound tunnel (matching T3 Connect's free tunnel UX) wrapping the same end-to-end Noise IK + DPoP authenticated gateway so users get remote access with **no forced $5/mo paywall**. | **Free** |
+| E2EE Relay (Self-Hosted or Managed) | Host and phone open outbound WSS to a Cloudflare Worker + per-host DO that forwards opaque Noise/XChaCha20 frames and supports offline holding. Self-hostable for free; managed relay bundles into optional paid cloud tiers alongside encrypted cloud history backup, hosted multi-user Reading Room, and >3 machines sync. | **Free (self-host) / Opt-in Cloud Tier** |
 
-Prefer an authenticated direct route, keeping a healthy route stable and falling back promptly on reachability loss. Race only bounded connection attempts. Use route/session generations to discard late replies and avoid writing through two active sessions. Each subscription sends its last applied durable `after_seq` scoped to host store identity and stream filter. The host returns up to 128 relevant events or an authoritative snapshot and fresh cursor, then streams deltas after its high-water mark. On a store identity change discard the cached cursor and fetch a snapshot. Reconnect with bounded jitter, batch only under latency budgets, and lazily open transcript, diff, or PTY streams. Release soak targets are under 2 s on LAN and 4 s via relay from restored connectivity to applied state. Measure direct control latency separately against the product's sub-10 ms target on a reference network.
+Prefer an authenticated direct route, keeping a healthy route stable and falling back promptly on reachability loss. Race only bounded connection attempts. Use route/session generations to discard late replies and avoid writing through two active sessions. Each subscription sends its last applied durable `after_seq` scoped to host store identity and stream filter. The host returns up to 128 relevant events or an authoritative snapshot and fresh cursor, then streams deltas after its high-water mark. On a store identity change discard the cached cursor and fetch a snapshot. Reconnect with bounded jitter, batch only under latency budgets, and lazily open transcript, diff, or decision streams. Release soak targets are under 2 s on LAN and 4 s via tunnel/relay from restored connectivity to applied state. Measure direct control latency separately against the product's sub-10 ms target on a reference network.
 
 ## 5. Worker, Durable Objects, and offline commands
 
@@ -50,9 +51,9 @@ Allocation states are `disabled → provisioning → ready → online/offline �
 
 Offline mobile stores prompts or allowed steering commands in encrypted local storage with stable UUIDv7 IDs. An optional relay holding receipt proves ciphertext storage only. The host decrypts, reauthorizes, checks expiry and expected workflow position, then commits the same canonical command and receipt as local IPC. The client may retry the same command directly after a route change. Durable dedup means both deliveries converge on the same receipt. Delete held envelopes after a host-authenticated acknowledgement or TTL. Treat queue limits and expiry as visible outcomes. Status values distinguish `queued locally`, `held by relay`, `committed on host`, `conflict`, and `expired`. Approval verdicts, PTY keystrokes, and other time-sensitive operations require live connectivity. Remote Stop carries an expected run generation, returns a host receipt, and must visibly report unreachable state instead of promising a stop.
 
-## 6. Remote PTY lease
+## 6. Local PTY Lease Scope (No Raw Mobile PTY Terminal)
 
-The daemon's PTY actor allows many readers and one writer. A writer lease binds terminal ID/epoch, device principal, session generation, expiry, and monotonic fencing token. Attach read-only by default. An explicit local policy-authorized acquire/transfer request can grant input and resize. Every input frame carries the current fence and a session-local frame number. Release on disconnect, revocation, timeout, transfer or PTY exit. Reconnect obtains a fresh lease. Never replay unacknowledged writes automatically. Resume output by PTY epoch and byte cursor from the D2 ring (5,000 lines / 8 MiB); a gap returns truncation metadata and a bounded retained snapshot.
+**Owner Decision (Lawh `mobile-remote-pty-timing` withdrawn):** Mobile Companion intentionally omits any raw shell/PTY terminal. Mobile users interact directly with the **Resident Orchestrator (`orc`) on main threads** (plus Inbox Decision Cards, Diff Review, and Quota Widgets). The daemon's single-writer PTY actor lease (binding terminal ID/epoch, principal, session generation, expiry, monotonic fencing token, and 5,000-line / 8 MiB ring buffer) remains exclusively for **Desktop ↔ local `tamma-cli` terminal handoff**, never exposed as a remote mobile shell surface.
 
 ## 7. Push, Live Activities, and validation
 
