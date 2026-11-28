@@ -1,0 +1,578 @@
+//! Epic D4 end-to-end daemon tests over JSON-RPC: documents, lifecycle bookmarks, the ADL
+//! catalog, the resident orchestrator, autonomy governance / Task View and schedules.
+//!
+//! Deterministic: scripted agents, implementers, test runners, forges and chat models; a real
+//! store, real SQLite workflow state and real system Git; no network or provider accounts.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use serde_json::{json, Value};
+use tamma_providers::clock::ManualClock;
+use tamma_workflows::documents::examples::{invalid_example, valid_example};
+use tamma_workflows::documents::DocumentTypeKey;
+use tamma_workflows::ports::{
+    ImplementPhase, RecordingForge, ScriptedAgent, ScriptedChat, ScriptedImplementer,
+    ScriptedRunner,
+};
+use tamma_workflows::{Faults, Ports};
+use tammad::{Client, RunningDaemon};
+
+struct Fx {
+    home: Home,
+    agent: Arc<ScriptedAgent>,
+    implementer: Arc<ScriptedImplementer>,
+    runner: Arc<ScriptedRunner>,
+    forge: Arc<RecordingForge>,
+    chat: Arc<ScriptedChat>,
+    faults: Arc<Faults>,
+    clock: Arc<ManualClock>,
+}
+
+impl Fx {
+    fn new() -> Fx {
+        Fx {
+            home: Home::new(),
+            agent: ScriptedAgent::new(),
+            implementer: ScriptedImplementer::new(),
+            runner: ScriptedRunner::new(),
+            forge: RecordingForge::new(),
+            chat: ScriptedChat::new(),
+            faults: Faults::new(),
+            clock: Arc::new(ManualClock::new(1_795_824_000_000)),
+        }
+    }
+
+    async fn start(&self) -> RunningDaemon {
+        let mut config = self.home.config();
+        config.workflows.ports = Ports {
+            agent: self.agent.clone(),
+            implementer: self.implementer.clone(),
+            runner: self.runner.clone(),
+            forge: self.forge.clone(),
+            chat: self.chat.clone(),
+            workspace: None,
+            hub: None,
+        };
+        config.workflow_ports_injected = true;
+        config.workflows.faults = self.faults.clone();
+        config.workflows.clock = self.clock.clone();
+        config.schedule_tick = None;
+        tammad::start(config).await.unwrap()
+    }
+}
+
+async fn call(c: &mut Client, method: &str, params: Value) -> Value {
+    c.call(method, params)
+        .await
+        .unwrap_or_else(|e| panic!("{method} failed: {e:?}"))
+}
+
+async fn call_err(c: &mut Client, method: &str, params: Value) -> tammad::ipc::rpc::RpcError {
+    c.call(method, params)
+        .await
+        .unwrap_err()
+        .rpc()
+        .cloned()
+        .unwrap_or_else(|| panic!("{method}: not an RPC error"))
+}
+
+fn stable(e: &tammad::ipc::rpc::RpcError) -> Option<&str> {
+    e.data.as_ref()?.get("code")?.as_str()
+}
+
+/// Polls until the workflow leaves `running` (background recovery / drives).
+async fn settle(c: &mut Client, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = call(c, "workflow.status", json!({"workflow_id": id})).await;
+        if s["status"] != "running" || Instant::now() > deadline {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn first_task(c: &mut Client, id: &str) -> Value {
+    let inbox = call(c, "task.inbox", json!({"workflow_id": id})).await;
+    inbox["tasks"][0].clone()
+}
+
+async fn store_types(c: &mut Client) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after = json!("0");
+    loop {
+        let page = call(
+            c,
+            "events.replay",
+            json!({"after_seq": after, "limit": 128}),
+        )
+        .await;
+        for e in page["events"].as_array().unwrap() {
+            out.push(e["type"].as_str().unwrap().to_owned());
+        }
+        if page["has_more"] != true {
+            return out;
+        }
+        after = page["next_after_seq"].clone();
+    }
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn ac1_seventeen_document_contracts_persist_across_restart() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let features = &c.ack.as_ref().unwrap().capabilities.features;
+    assert!(features.iter().any(|f| f == "workflows"), "{features:?}");
+    for key in DocumentTypeKey::ALL {
+        let ok = call(
+            &mut c,
+            "document.validate",
+            json!({"document_type": key.wire(), "body": valid_example(*key)}),
+        )
+        .await;
+        assert_eq!(ok["ok"], true, "{key}");
+        let (bad, code) = invalid_example(*key);
+        let report = call(
+            &mut c,
+            "document.validate",
+            json!({"document_type": key.wire(), "body": bad}),
+        )
+        .await;
+        assert!(
+            report["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["code"] == code),
+            "{key}"
+        );
+        call(&mut c, "document.register", json!({"document_type": key.wire(), "body": valid_example(*key), "issue_id": "ISSUE-1"})).await;
+    }
+    let err = call_err(
+        &mut c,
+        "document.register",
+        json!({"document_type": "plan", "body": {}}),
+    )
+    .await;
+    assert_eq!(stable(&err), Some("DOCUMENT.VALIDATE.FAILED"));
+    daemon.shutdown().await;
+
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let list = call(
+        &mut c,
+        "document.list",
+        json!({"issue_id": "ISSUE-1", "limit": 100}),
+    )
+    .await;
+    assert_eq!(
+        list["documents"].as_array().unwrap().len(),
+        17,
+        "documents survive restart"
+    );
+    let types = store_types(&mut c).await;
+    assert_eq!(
+        types
+            .iter()
+            .filter(|t| *t == "DOCUMENT.REGISTER.RECORDED")
+            .count(),
+        17,
+        "events reached the store"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ac2_fault_injected_bookmark_resume_after_restart() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    fx.faults.arm("lifecycle.accept.after_open", 1);
+    let err = call_err(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "issue_id": "ISSUE-2", "project_id": "proj"}),
+    )
+    .await;
+    assert_eq!(stable(&err), Some("FAULT.INJECTED"));
+    let id = call(&mut c, "workflow.list", json!({})).await["workflows"][0]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    daemon.shutdown().await;
+
+    // Restart: recovery redelivers the unrouted acceptance gate and resumes the workflow.
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let task = loop {
+        let t = first_task(&mut c, &id).await;
+        if !t.is_null() || Instant::now() > deadline {
+            break t;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(task["kind"], "acceptance", "{task}");
+    let r = call(&mut c, "task.respond", json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "accept-1", "response": "accept"})).await;
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let bms = call(
+        &mut c,
+        "workflow.bookmarks",
+        json!({"workflow_id": id, "open_only": true}),
+    )
+    .await;
+    assert!(bms["bookmarks"].as_array().unwrap().is_empty());
+    let mut ops = HashMap::new();
+    for call in fx.agent.calls() {
+        *ops.entry(call.op_id).or_insert(0) += 1;
+    }
+    assert!(
+        ops.values().all(|n| *n == 1),
+        "no provider turn was repeated: {ops:?}"
+    );
+    let orc = call(&mut c, "orc.status", json!({})).await;
+    assert_eq!(orc["boots"], 2);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
+    let fx = Fx::new();
+    let repo = fx.home.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    let base = json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-3", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"});
+
+    let mut dry = base.clone();
+    dry["dry_run"] = json!(true);
+    let s = call(&mut c, "workflow.start", dry).await;
+    assert_eq!(s["status"], "dry_run_completed", "{s}");
+    assert!(fx.forge.performed().is_empty() && fx.implementer.calls().is_empty());
+
+    fx.implementer.on(
+        ImplementPhase::Green,
+        &[("src/greet.rs", "pub fn greet() {}\n")],
+    );
+    fx.runner.outcomes(&[false, true]);
+    let s = call(&mut c, "workflow.start", base).await;
+    assert_eq!(s["status"], "completed", "{s}");
+    let performed: Vec<String> = fx
+        .forge
+        .performed()
+        .into_iter()
+        .map(|(r, _)| r.action_key)
+        .collect();
+    assert_eq!(
+        performed,
+        [
+            "effect:git.push",
+            "effect:forge.pr.create",
+            "effect:forge.pr.merge"
+        ]
+    );
+    let wt_root = std::fs::canonicalize(fx.home.root.path()).unwrap();
+    let worktrees = call(&mut c, "worktree.list", json!({})).await;
+    let wt = &worktrees["worktrees"][0];
+    assert!(
+        std::path::Path::new(wt["worktree_path"].as_str().unwrap()).starts_with(&wt_root),
+        "{wt}"
+    );
+    assert_eq!(
+        git(&repo, &["status", "--porcelain"]),
+        "",
+        "source checkout untouched"
+    );
+    let types = store_types(&mut c).await;
+    for ty in [
+        "WORKFLOW.RUN.STARTED",
+        "WORKFLOW.WORKTREE.CREATED",
+        "WORKFLOW.EFFECT.COMPLETED",
+        "SUBTHREAD.SPAWN.RECORDED",
+        "WORKFLOW.RUN.COMPLETED",
+    ] {
+        assert!(types.iter().any(|t| t == ty), "{ty} not in store");
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        let s = call(&mut c, "orc.status", json!({})).await;
+        if s["boots"] == 1 || Instant::now() > deadline {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let reply = call(
+        &mut c,
+        "orc.chat",
+        json!({"text": "hello orc", "project_id": "proj"}),
+    )
+    .await;
+    assert_eq!(reply["reply"], "Acknowledged: hello orc");
+    daemon.shutdown().await;
+
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let second = loop {
+        let s = call(&mut c, "orc.status", json!({})).await;
+        if s["boots"] == 2 || Instant::now() > deadline {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(first["orc_id"], second["orc_id"], "same resident orc");
+    assert_eq!(second["boots"], 2);
+    assert_eq!(second["turns"], 1, "turn history survives restart");
+    let m = call(
+        &mut c,
+        "orc.steer_mirror",
+        json!({"sub_thread_id": "wf-x:implement", "project_id": "proj", "text": "Use the helper."}),
+    )
+    .await;
+    assert_eq!(m["orc_turns"], 0);
+    assert_eq!(m["orc_tokens"], 0);
+    let after = call(&mut c, "orc.status", json!({})).await;
+    assert_eq!(after["turns"], second["turns"]);
+    assert_eq!(after["tokens"], second["tokens"]);
+    assert_eq!(fx.chat.calls().len(), 1, "no model call for a steer");
+    let tools = call(&mut c, "orc.tools", json!({})).await;
+    assert!(tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "workflow.start"));
+    let types = store_types(&mut c).await;
+    for ty in [
+        "ORC.AGENT.RESTORED",
+        "ORC.MESSAGE.SUBMITTED",
+        "ORC.MESSAGE.APPENDED",
+        "SUBTHREAD.STEER.SUBMITTED",
+    ] {
+        assert!(types.iter().any(|t| t == ty), "{ty} not in store");
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ac5_dial_floor_and_competing_task_view_cas() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    for bad in [69, 101] {
+        let e = call_err(&mut c, "governance.dial.set", json!({"value": bad})).await;
+        assert_eq!(stable(&e), Some("POLICY.DIAL.OUT_OF_RANGE"));
+    }
+    call(&mut c, "governance.dial.set", json!({"value": 100, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]})).await;
+    let floor = call(
+        &mut c,
+        "governance.policy.check",
+        json!({"action_key": "effect:git.push.force"}),
+    )
+    .await;
+    assert_eq!(
+        floor["decision"], "human",
+        "always-escalate floor applies at 100"
+    );
+    assert_eq!(floor["always_escalate"], true);
+    let merge = call(
+        &mut c,
+        "governance.policy.check",
+        json!({"action_key": "effect:forge.pr.merge"}),
+    )
+    .await;
+    assert_eq!(merge["decision"], "automated");
+    assert_eq!(
+        call(&mut c, "governance.dial.get", json!({})).await["value"],
+        100
+    );
+
+    let s = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "project_id": "proj"}),
+    )
+    .await;
+    assert_eq!(
+        s["status"], "waiting",
+        "plan override routes to a human even at 100"
+    );
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let task = first_task(&mut c, &id).await;
+    assert_eq!(task["action_key"], "document-type:plan");
+
+    let mut a = client(&daemon).await;
+    let mut b = client(&daemon).await;
+    let pa = json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "cas-a", "response": "accept"});
+    let pb = json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "cas-b", "response": "reject", "reason": "no"});
+    let (ra, rb) = tokio::join!(
+        a.call("task.respond", pa.clone()),
+        b.call("task.respond", pb)
+    );
+    let oks = [ra.is_ok(), rb.is_ok()];
+    assert_eq!(
+        oks.iter().filter(|x| **x).count(),
+        1,
+        "exactly one competing response wins: {ra:?} {rb:?}"
+    );
+    let loser = if ra.is_ok() {
+        rb.unwrap_err()
+    } else {
+        ra.unwrap_err()
+    };
+    assert_eq!(loser.rpc().and_then(stable), Some("TASK.REVISION.CONFLICT"));
+    let status = settle(&mut c, &id).await;
+    assert!(
+        status["status"] == "completed" || status["status"] == "rejected",
+        "{status}"
+    );
+    let types = store_types(&mut c).await;
+    for ty in [
+        "POLICY.AUTONOMY.CHANGED",
+        "TASK.GATE.OPENED",
+        "TASK.GATE.RESOLVED",
+        "LAWH.DECISION.PUBLISHED",
+        "LAWH.DECISION.LOCKED",
+    ] {
+        assert!(types.iter().any(|t| t == ty), "{ty} not in store");
+    }
+    assert_eq!(
+        types.iter().filter(|t| *t == "TASK.GATE.RESOLVED").count(),
+        1
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ac6_schedule_at_most_once_recovery() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    call(&mut c, "schedule.create", json!({"schedule_id": "triage-hourly", "project_id": "proj", "definition_id": "adl.triage", "trigger": {"kind": "cron", "expr": "0 * * * *"}})).await;
+    let ok = call(
+        &mut c,
+        "schedule.run_now",
+        json!({"schedule_id": "triage-hourly", "command_id": "run-1", "wait": true}),
+    )
+    .await;
+    assert_eq!(ok["workflow_status"], "completed");
+    // Crash right after claiming an occurrence, before it is dispatched.
+    fx.faults.arm("schedule.after_claim", 1);
+    let e = call_err(
+        &mut c,
+        "schedule.run_now",
+        json!({"schedule_id": "triage-hourly", "command_id": "run-2"}),
+    )
+    .await;
+    assert_eq!(stable(&e), Some("FAULT.INJECTED"));
+    daemon.shutdown().await;
+
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let states = loop {
+        let h = call(
+            &mut c,
+            "schedule.history",
+            json!({"schedule_id": "triage-hourly"}),
+        )
+        .await;
+        let states: Vec<String> = h["occurrences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["state"].as_str().unwrap().to_owned())
+            .collect();
+        if states.contains(&"unknown".to_owned()) || Instant::now() > deadline {
+            break states;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        states.contains(&"unknown".to_owned()),
+        "crashed claim surfaced as unknown: {states:?}"
+    );
+    // A retry of the crashed request never runs it a second time.
+    let dup = call(
+        &mut c,
+        "schedule.run_now",
+        json!({"schedule_id": "triage-hourly", "command_id": "run-2"}),
+    )
+    .await;
+    assert_eq!(dup["state"], "duplicate");
+    let wfs = call(&mut c, "workflow.list", json!({})).await;
+    assert_eq!(
+        wfs["workflows"].as_array().unwrap().len(),
+        1,
+        "only the first occurrence started a workflow"
+    );
+    call(
+        &mut c,
+        "schedule.pause",
+        json!({"schedule_id": "triage-hourly"}),
+    )
+    .await;
+    let list = call(&mut c, "schedule.list", json!({})).await;
+    assert_eq!(list["schedules"][0]["enabled"], false);
+    assert_eq!(list["schedules"][0]["attention"], 1);
+    call(
+        &mut c,
+        "schedule.resume",
+        json!({"schedule_id": "triage-hourly"}),
+    )
+    .await;
+    let types = store_types(&mut c).await;
+    for ty in [
+        "SCHEDULE.DEFINITION.CREATED",
+        "SCHEDULE.OCCURRENCE.CLAIMED",
+        "SCHEDULE.OCCURRENCE.UNKNOWN",
+        "SCHEDULE.DEFINITION.PAUSED",
+    ] {
+        assert!(types.iter().any(|t| t == ty), "{ty} not in store");
+    }
+    daemon.shutdown().await;
+}

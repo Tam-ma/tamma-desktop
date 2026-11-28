@@ -1,0 +1,31 @@
+[package]
+name = "tamma-workflows"
+description = "Typed work documents, the universal document lifecycle, the ADL workflow catalog, the resident orchestrator, autonomy governance and the at-most-once schedule ledger."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tamma-core.workspace = true
+tamma-git.workspace = true
+tamma-providers.workspace = true
+tamma-store.workspace = true
+hex.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

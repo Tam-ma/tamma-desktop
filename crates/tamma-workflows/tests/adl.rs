@@ -1,0 +1,302 @@
+//! D4-3 ADL catalog: dry run, isolated worktree TDD with a bounded CI/debug loop, diff review,
+//! governed push / PR / merge with an idempotent effect ledger.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{git, pending_task, respond, status, Harness};
+use serde_json::{json, Value};
+use tamma_workflows::documents::DocumentTypeKey as K;
+use tamma_workflows::ports::{
+    ImplementPhase, ImplementReport, ImplementRequest, Implementer, PortError,
+};
+
+fn adl(wf: &tamma_workflows::Workflows, repo: &std::path::Path, dry_run: bool) -> Value {
+    wf.workflow_start(
+        json!({
+            "definition_id": "adl.issue-to-pr",
+            "issue_id": "ISSUE-42",
+            "project_id": "proj",
+            "repo_path": repo.to_string_lossy(),
+            "test_command": ["cargo", "test"],
+            "brief": "Add a greeting module.",
+            "title": "Add greeting",
+            "dry_run": dry_run,
+        }),
+        "local:test",
+    )
+    .unwrap()
+}
+
+#[test]
+fn dry_run_stops_before_mutating_stages_and_reports_routing() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    // Acceptance gates still apply in a dry run; at dial 80 every planning document self-accepts.
+    wf.governance_dial_set(json!({"value": 80}), "local:test")
+        .unwrap();
+    let s = adl(&wf, &repo, true);
+    assert_eq!(s["status"], "dry_run_completed", "{s}");
+    let planned: Vec<&str> = s["outputs"]["planned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["stage_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(planned, ["implement", "diff_review", "push", "pr", "merge"]);
+    let merge = &s["outputs"]["planned"][4];
+    assert_eq!(
+        merge["decision"], "human",
+        "merge (95) needs a human at dial 80"
+    );
+    for stage in ["research", "ambiguity", "plan", "test_spec"] {
+        assert!(
+            s["accepted"][stage].is_string(),
+            "{stage} accepted in dry run"
+        );
+    }
+    assert!(
+        h.implementer.calls().is_empty(),
+        "no code written in a dry run"
+    );
+    assert!(
+        h.forge.performed().is_empty(),
+        "no external effects in a dry run"
+    );
+    assert!(
+        h.workspace.as_ref().unwrap().list(None).unwrap().is_empty(),
+        "no worktree in a dry run"
+    );
+}
+
+#[test]
+fn full_adl_cycle_in_an_isolated_worktree() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    // Dial 90: every document and push / PR are automated; merge (95) still needs a human.
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Red,
+        &[(
+            "tests/greeting.rs",
+            "#[test] fn greets() { assert_eq!(greet(), \"hi\"); }\n",
+        )],
+    );
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "src/greeting.rs",
+            "pub fn greet() -> &'static str { \"hello\" }\n",
+        )],
+    );
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[(
+            "src/greeting.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    // red fails (TDD), green still fails, the diagnosed fix passes.
+    h.runner.outcomes(&[false, false, true]);
+    // Crash once right after the push is dispatched (before its ledger row commits).
+    h.faults.arm("effect.after_dispatch", 1);
+    let err = wf
+        .workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-42", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["cargo", "test"], "title": "Add greeting"}), "local:test")
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("FAULT.INJECTED"));
+    drop(wf);
+    let wf = h.open();
+    let report = wf.recover().unwrap();
+    let id = report["resumed"][0]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(report["resumed"][0]["status"], "waiting", "{report}");
+
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["kind"], "action");
+    assert_eq!(task["action_key"], "effect:forge.pr.merge");
+    let r = respond(&wf, &task, "accept", json!({}));
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+
+    let st = status(&wf, &id);
+    // Worktree boundary: code lives in the managed worktree, never the source checkout.
+    let implement = &st["outputs"]["implement"];
+    let wt = h
+        .workspace
+        .as_ref()
+        .unwrap()
+        .get(implement["worktree_id"].as_str().unwrap())
+        .unwrap();
+    assert!(
+        wt.worktree_path.starts_with(h.base.join("state")),
+        "worktree under daemon state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.worktree_path.join("src/greeting.rs")).unwrap(),
+        "pub fn greet() -> &'static str { \"hi\" }\n"
+    );
+    assert!(
+        !repo.join("src/greeting.rs").exists(),
+        "source checkout untouched"
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert_eq!(
+        implement["red"]["passed"], false,
+        "red phase observed failing tests"
+    );
+    assert_eq!(implement["fix_attempt"], 1);
+    for call in h.runner.calls() {
+        assert_eq!(call.0, wt.worktree_path, "tests run inside the worktree");
+        assert_eq!(call.1, ["cargo", "test"]);
+    }
+    // The diff review targets the exact sealed head.
+    let review = wf
+        .document_get(json!({"document_id": st["accepted"]["diff_review"]}))
+        .unwrap();
+    assert_eq!(review["envelope"]["body"]["subject"]["kind"], "diff");
+    assert_eq!(
+        review["envelope"]["body"]["subject"]["revision"],
+        implement["head"]
+    );
+    // A diagnosis document drove the fix.
+    let diag = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::Diagnosis)
+        .count();
+    assert_eq!(diag, 1);
+    // Effects: exactly one push / PR / merge despite the crash (reconciled by effect key).
+    let performed: Vec<String> = h
+        .forge
+        .performed()
+        .into_iter()
+        .map(|(r, _)| r.action_key)
+        .collect();
+    assert_eq!(
+        performed,
+        [
+            "effect:git.push",
+            "effect:forge.pr.create",
+            "effect:forge.pr.merge"
+        ]
+    );
+    let merged = &h.forge.performed()[2].0;
+    assert_eq!(
+        merged.previous.as_ref().unwrap()["number"],
+        2,
+        "merge targets the created PR"
+    );
+    assert!(merged.branch.as_deref().unwrap().contains("tamma/wf/"));
+    let effects = h.events_of("WORKFLOW.EFFECT.COMPLETED");
+    assert!(effects
+        .iter()
+        .any(|e| e["action_key"] == "effect:git.push" && e["reconciled"] == true));
+    // Sub-thread lifecycle events for the desktop.
+    let spawns = h.events_of("SUBTHREAD.SPAWN.RECORDED");
+    assert!(spawns.iter().any(|s| s["agent"] == "implementer"));
+}
+
+#[derive(Debug)]
+struct EscapingImplementer;
+
+impl Implementer for EscapingImplementer {
+    fn implement(&self, _req: &ImplementRequest) -> Result<ImplementReport, PortError> {
+        Ok(ImplementReport {
+            changed_files: vec!["../outside.rs".into()],
+            summary: "escaped".into(),
+        })
+    }
+}
+
+#[test]
+fn worktree_boundary_and_fix_budget_are_enforced() {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.implementer = Arc::new(EscapingImplementer);
+    let events = h.events.clone();
+    let wf = tamma_workflows::Workflows::open(
+        cfg,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let s = adl(&wf, &repo, false);
+    assert_eq!(s["status"], "failed");
+    assert_eq!(
+        s["escalation"]["code"], "IMPLEMENT.BOUNDARY.VIOLATION",
+        "{s}"
+    );
+    drop(wf);
+
+    // Exhausted fix budget → typed escalation; a human grants one more round.
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.runner.outcomes(&[false, false, false, false, true]);
+    let s = adl(&wf, &repo, false);
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "escalation");
+    assert_eq!(task["reason"], "RoundsExhausted");
+    let r = respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Try the boundary case."}),
+    );
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert_eq!(
+        h.agent
+            .calls()
+            .into_iter()
+            .filter(|c| c.document_type == K::Diagnosis)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn cancel_closes_gates_and_blocks_stale_responses() {
+    let h = Harness::new();
+    let wf = h.open();
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    let c = wf
+        .workflow_cancel(
+            json!({"workflow_id": id, "reason": "superseded"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(c["tasks_cancelled"], 1);
+    let err = wf
+        .task_respond(json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "late", "response": "accept"}), "local:test")
+        .unwrap_err();
+    assert_eq!(err.code, tamma_core::ErrorCode::Conflict);
+    let err = wf
+        .workflow_resume(json!({"workflow_id": id}), "local:test")
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("WORKFLOW.STATE.TERMINAL"));
+    let list = wf.workflow_list(json!({})).unwrap();
+    assert!(list["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["id"] == "adl.issue-to-pr"));
+    assert_eq!(list["workflows"][0]["status"], "cancelled");
+}

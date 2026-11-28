@@ -1,0 +1,619 @@
+//! D4-2 durable bookmarks and the D4-5 Task View inbox.
+//!
+//! A bookmark is one suspended gate. Its identity is derived from
+//! `(workflow, generation, gate, subject, subject revision, attempt)` with an unambiguous
+//! encoding, so re-opening the same gate after a restart finds the same row. Consumption is a
+//! conditional update (`closed_at IS NULL`) inside the writer transaction: exactly one response
+//! wins. Task items are the human-facing projection of open bookmarks; each carries a
+//! revision, and a response must name the revision it saw (first completion wins, stale or
+//! competing responses get `Conflict`, an identical retry replays its receipt).
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::canonical::canonical_json;
+use crate::docs::parse;
+use crate::error::{Result, WorkflowError};
+use crate::events::ev;
+use crate::service::{receipt_lookup, receipt_store, Workflows};
+
+/// One durable gate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub bookmark_id: String,
+    pub workflow_id: String,
+    pub generation: i64,
+    pub gate: String,
+    pub subject_id: String,
+    pub subject_revision: String,
+    pub attempt: i64,
+    pub request: Value,
+    pub response_schema: String,
+    pub opened_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<Value>,
+}
+
+impl Bookmark {
+    pub fn is_open(&self) -> bool {
+        self.closed_at.is_none()
+    }
+}
+
+/// Deterministic bookmark identity.
+pub fn bookmark_id(
+    workflow_id: &str,
+    generation: i64,
+    gate: &str,
+    subject_id: &str,
+    subject_revision: &str,
+    attempt: i64,
+) -> String {
+    let key = json!([
+        workflow_id,
+        generation,
+        gate,
+        subject_id,
+        subject_revision,
+        attempt
+    ]);
+    let digest = Sha256::digest(canonical_json(&key).as_bytes());
+    format!("bm-{}", &hex::encode(digest)[..32])
+}
+
+const SELECT_BOOKMARK: &str = "SELECT bookmark_id, workflow_id, generation, gate, subject_id,
+    subject_revision, attempt, request, response_schema, opened_at, closed_at, consumed_by,
+    response FROM bookmarks";
+
+fn row_to_bookmark(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
+    let request: String = r.get(7)?;
+    let response: Option<String> = r.get(12)?;
+    Ok(Bookmark {
+        bookmark_id: r.get(0)?,
+        workflow_id: r.get(1)?,
+        generation: r.get(2)?,
+        gate: r.get(3)?,
+        subject_id: r.get(4)?,
+        subject_revision: r.get(5)?,
+        attempt: r.get(6)?,
+        request: serde_json::from_str(&request).unwrap_or(Value::Null),
+        response_schema: r.get(8)?,
+        opened_at: r.get(9)?,
+        closed_at: r.get(10)?,
+        consumed_by: r.get(11)?,
+        response: response.and_then(|s| serde_json::from_str(&s).ok()),
+    })
+}
+
+pub(crate) fn get_bookmark(conn: &Connection, id: &str) -> Result<Option<Bookmark>> {
+    Ok(conn
+        .query_row(
+            &format!("{SELECT_BOOKMARK} WHERE bookmark_id = ?1"),
+            [id],
+            row_to_bookmark,
+        )
+        .optional()?)
+}
+
+/// Gate coordinates.
+#[derive(Debug, Clone)]
+pub(crate) struct Gate<'a> {
+    pub workflow_id: &'a str,
+    pub generation: i64,
+    pub gate: &'a str,
+    pub subject_id: &'a str,
+    pub subject_revision: &'a str,
+    pub attempt: i64,
+}
+
+impl Gate<'_> {
+    pub fn id(&self) -> String {
+        bookmark_id(
+            self.workflow_id,
+            self.generation,
+            self.gate,
+            self.subject_id,
+            self.subject_revision,
+            self.attempt,
+        )
+    }
+}
+
+/// Opens a gate (idempotent: re-opening returns the existing bookmark). Returns
+/// `(bookmark, newly_opened)`.
+pub(crate) fn open_bookmark(
+    conn: &Connection,
+    g: &Gate<'_>,
+    request: &Value,
+    response_schema: &str,
+    now: &str,
+) -> Result<(Bookmark, bool)> {
+    let id = g.id();
+    if let Some(existing) = get_bookmark(conn, &id)? {
+        return Ok((existing, false));
+    }
+    conn.execute(
+        "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+            subject_revision, attempt, request, response_schema, opened_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            id,
+            g.workflow_id,
+            g.generation,
+            g.gate,
+            g.subject_id,
+            g.subject_revision,
+            g.attempt,
+            serde_json::to_string(request)?,
+            response_schema,
+            now
+        ],
+    )?;
+    ev(
+        "WORKFLOW.BOOKMARK.OPENED",
+        json!({
+            "workflow_id": g.workflow_id,
+            "status": "waiting",
+            "bookmark_id": id,
+            "gate": g.gate,
+            "subject_id": g.subject_id,
+            "subject_revision": g.subject_revision,
+            "attempt": g.attempt,
+            "generation": g.generation,
+        }),
+    )
+    .tag("workflowId", g.workflow_id)
+    .emit(conn)?;
+    let b = get_bookmark(conn, &id)?.ok_or_else(|| WorkflowError::internal("bookmark vanished"))?;
+    Ok((b, true))
+}
+
+/// Conditional consumption: `true` iff this call won the gate.
+pub(crate) fn consume_bookmark(
+    conn: &Connection,
+    id: &str,
+    principal: &str,
+    response: &Value,
+    now: &str,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE bookmarks SET closed_at = ?2, consumed_by = ?3, response = ?4
+         WHERE bookmark_id = ?1 AND closed_at IS NULL",
+        params![id, now, principal, serde_json::to_string(response)?],
+    )?;
+    if changed == 1 {
+        if let Some(b) = get_bookmark(conn, id)? {
+            ev(
+                "WORKFLOW.BOOKMARK.CONSUMED",
+                json!({
+                    "workflow_id": b.workflow_id,
+                    "status": "resumed",
+                    "bookmark_id": id,
+                    "gate": b.gate,
+                    "consumed_by": principal,
+                    "decision": response.get("decision").cloned().unwrap_or(Value::Null),
+                }),
+            )
+            .tag("workflowId", &b.workflow_id)
+            .emit(conn)?;
+        }
+    }
+    Ok(changed == 1)
+}
+
+/// The four Task View responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskResponse {
+    Accept,
+    RequestRevision,
+    Reject,
+    Escalate,
+}
+
+impl TaskResponse {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskResponse::Accept => "accept",
+            TaskResponse::RequestRevision => "request_revision",
+            TaskResponse::Reject => "reject",
+            TaskResponse::Escalate => "escalate",
+        }
+    }
+}
+
+/// A Task View inbox item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskItem {
+    pub task_id: String,
+    pub bookmark_id: String,
+    /// `acceptance` | `clarification` | `action` | `escalation`.
+    pub kind: String,
+    pub workflow_id: String,
+    pub issue_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub summary: String,
+    pub subject: Value,
+    pub action_key: String,
+    pub reason: String,
+    /// `normal` | `always_escalate` | `escalated`.
+    pub severity: String,
+    pub revision: i64,
+    /// `pending` | `resolved` | `cancelled`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const SELECT_TASK: &str = "SELECT task_id, bookmark_id, kind, workflow_id, issue_id, project_id,
+    title, summary, subject, action_key, reason, severity, revision, state, response,
+    resolved_by, created_at, updated_at FROM tasks";
+
+fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskItem> {
+    let subject: String = r.get(8)?;
+    let response: Option<String> = r.get(14)?;
+    Ok(TaskItem {
+        task_id: r.get(0)?,
+        bookmark_id: r.get(1)?,
+        kind: r.get(2)?,
+        workflow_id: r.get(3)?,
+        issue_id: r.get(4)?,
+        project_id: r.get(5)?,
+        title: r.get(6)?,
+        summary: r.get(7)?,
+        subject: serde_json::from_str(&subject).unwrap_or(Value::Null),
+        action_key: r.get(9)?,
+        reason: r.get(10)?,
+        severity: r.get(11)?,
+        revision: r.get(12)?,
+        state: r.get(13)?,
+        response: response.and_then(|s| serde_json::from_str(&s).ok()),
+        resolved_by: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+    })
+}
+
+pub(crate) fn get_task(conn: &Connection, id: &str) -> Result<Option<TaskItem>> {
+    Ok(conn
+        .query_row(
+            &format!("{SELECT_TASK} WHERE task_id = ?1"),
+            [id],
+            row_to_task,
+        )
+        .optional()?)
+}
+
+pub(crate) fn task_for_bookmark(conn: &Connection, bookmark_id: &str) -> Result<Option<TaskItem>> {
+    Ok(conn
+        .query_row(
+            &format!("{SELECT_TASK} WHERE bookmark_id = ?1"),
+            [bookmark_id],
+            row_to_task,
+        )
+        .optional()?)
+}
+
+/// Fields of a new inbox item.
+#[derive(Debug, Clone)]
+pub(crate) struct NewTask {
+    pub kind: &'static str,
+    pub workflow_id: String,
+    pub issue_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub summary: String,
+    pub subject: Value,
+    pub action_key: String,
+    pub reason: String,
+    pub always_escalate: bool,
+}
+
+fn options_for(kind: &str) -> Value {
+    let all = [
+        ("accept", "Accept"),
+        ("request_revision", "Request revision"),
+        ("reject", "Reject"),
+        ("escalate", "Escalate"),
+    ];
+    Value::Array(
+        all.iter()
+            .filter(|(id, _)| !(kind == "escalation" && *id == "accept"))
+            .map(|(id, label)| {
+                json!({"id": id, "label": label, "votes": 0, "recommended": *id == "accept" || (kind == "escalation" && *id == "request_revision")})
+            })
+            .collect(),
+    )
+}
+
+/// Creates the inbox item for an open bookmark (idempotent per bookmark: redelivery after a
+/// restart never duplicates it).
+pub(crate) fn create_task(
+    conn: &Connection,
+    bookmark_id: &str,
+    t: &NewTask,
+    now: &str,
+) -> Result<TaskItem> {
+    if let Some(existing) = task_for_bookmark(conn, bookmark_id)? {
+        return Ok(existing);
+    }
+    let task_id = format!("task-{}", &bookmark_id[3..]);
+    let severity = if t.always_escalate {
+        "always_escalate"
+    } else {
+        "normal"
+    };
+    conn.execute(
+        "INSERT INTO tasks (task_id, bookmark_id, kind, workflow_id, issue_id, project_id, title,
+            summary, subject, action_key, reason, severity, revision, state, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, 'pending', ?13, ?13)",
+        params![
+            task_id,
+            bookmark_id,
+            t.kind,
+            t.workflow_id,
+            t.issue_id,
+            t.project_id,
+            t.title,
+            t.summary,
+            serde_json::to_string(&t.subject)?,
+            t.action_key,
+            t.reason,
+            severity,
+            now
+        ],
+    )?;
+    ev(
+        "TASK.GATE.OPENED",
+        json!({
+            "task_id": task_id,
+            "status": "pending",
+            "kind": t.kind,
+            "workflow_id": t.workflow_id,
+            "issue_id": t.issue_id,
+            "project_id": t.project_id,
+            "bookmark_id": bookmark_id,
+            "action_key": t.action_key,
+            "severity": severity,
+            "revision": 1,
+            "title": t.title,
+        }),
+    )
+    .tag("workflowId", &t.workflow_id)
+    .tag("issueId", &t.issue_id)
+    .tag("projectId", &t.project_id)
+    .emit(conn)?;
+    // Desktop decision inbox (`LAWH.DECISION.PUBLISHED` in apps/desktop PROJECTED_TYPES).
+    ev(
+        "LAWH.DECISION.PUBLISHED",
+        json!({
+            "decisionId": task_id,
+            "projectId": t.project_id,
+            "title": t.title,
+            "summary": t.summary,
+            "url": "",
+            "severity": severity,
+            "options": options_for(t.kind),
+        }),
+    )
+    .tag("workflowId", &t.workflow_id)
+    .tag("projectId", &t.project_id)
+    .emit(conn)?;
+    get_task(conn, &task_id)?.ok_or_else(|| WorkflowError::internal("task vanished"))
+}
+
+/// Cancels every pending task of a workflow (cancel / generation bump).
+pub(crate) fn cancel_tasks(conn: &Connection, workflow_id: &str, now: &str) -> Result<usize> {
+    let ids: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending'")?;
+        let rows = stmt.query_map([workflow_id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for id in &ids {
+        conn.execute(
+            "UPDATE tasks SET state = 'cancelled', revision = revision + 1, updated_at = ?2 WHERE task_id = ?1",
+            params![id, now],
+        )?;
+        ev(
+            "TASK.GATE.CANCELLED",
+            json!({"task_id": id, "status": "cancelled", "workflow_id": workflow_id}),
+        )
+        .tag("workflowId", workflow_id)
+        .emit(conn)?;
+    }
+    Ok(ids.len())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxParams {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RespondParams {
+    pub task_id: String,
+    pub expected_revision: i64,
+    pub command_id: String,
+    pub response: TaskResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Clarification answers: `[{questionId, answer}]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Value>,
+    /// Clarified requirement text accompanying clarification answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarified_requirement: Option<String>,
+    /// Drive the resumed workflow before replying (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<bool>,
+}
+
+impl Workflows {
+    /// `task.inbox`: the same projection backs listing, counts and badges.
+    pub fn task_inbox(&self, raw: Value) -> Result<Value> {
+        let p: InboxParams = parse(raw)?;
+        let limit = i64::try_from(p.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50);
+        let state = p.state.unwrap_or_else(|| "pending".into());
+        if !["pending", "resolved", "cancelled", "all"].contains(&state.as_str()) {
+            return Err(WorkflowError::invalid(
+                "state must be pending | resolved | cancelled | all",
+            ));
+        }
+        let now_ms = self.now_ms();
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "{SELECT_TASK} WHERE (?1 = 'all' OR state = ?1) AND (?2 IS NULL OR workflow_id = ?2)
+                 ORDER BY created_at, task_id LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(params![state, p.workflow_id, limit], row_to_task)?;
+            let tasks: Vec<Value> = rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|t| {
+                    let created = time::OffsetDateTime::parse(
+                        &t.created_at,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .map(|d| i64::try_from(d.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
+                    .unwrap_or(now_ms);
+                    let mut v = serde_json::to_value(&t).unwrap_or(Value::Null);
+                    v["age_ms"] = json!((now_ms - created).max(0));
+                    v["actionable"] = json!(t.state == "pending");
+                    v
+                })
+                .collect();
+            let pending: i64 = c.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE state = 'pending'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(json!({"tasks": tasks, "pending_count": pending}))
+        })
+    }
+
+    /// `task.respond`: revisioned, first-completion-wins.
+    pub fn task_respond(&self, raw: Value, principal: &str) -> Result<Value> {
+        let p: RespondParams = parse(raw)?;
+        let normalized = serde_json::to_value(&p)?;
+        let now = self.now();
+        let outcome = self.tx(|tx| {
+            let (digest, replay) = receipt_lookup(tx, "task.respond", &p.command_id, &normalized)?;
+            if let Some(previous) = replay {
+                return Ok((previous, None, true));
+            }
+            let task = get_task(tx, &p.task_id)?.ok_or_else(|| WorkflowError::not_found(format!("task {} not found", p.task_id)))?;
+            let conflict = |why: &str| {
+                WorkflowError::conflict(format!("task {} {why}", task.task_id)).with_data(json!({
+                    "code": "TASK.REVISION.CONFLICT",
+                    "task_id": task.task_id,
+                    "revision": task.revision,
+                    "state": task.state,
+                }))
+            };
+            if task.state != "pending" {
+                return Err(conflict("is no longer pending"));
+            }
+            if task.revision != p.expected_revision {
+                return Err(conflict("moved to a newer revision"));
+            }
+            match p.response {
+                TaskResponse::RequestRevision if p.feedback.as_deref().is_none_or(|f| f.trim().is_empty()) => {
+                    return Err(WorkflowError::invalid("request_revision requires nonempty feedback"));
+                }
+                TaskResponse::Accept if task.kind == "escalation" => {
+                    return Err(WorkflowError::invalid("an escalated subject cannot be accepted; request a revision or reject it"));
+                }
+                TaskResponse::Accept if task.kind == "clarification" && p.answers.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty) => {
+                    return Err(WorkflowError::invalid("clarification answers are required"));
+                }
+                _ => {}
+            }
+            if p.response == TaskResponse::Escalate {
+                let changed = tx.execute(
+                    "UPDATE tasks SET revision = revision + 1, severity = 'escalated', updated_at = ?3
+                     WHERE task_id = ?1 AND revision = ?2 AND state = 'pending'",
+                    params![task.task_id, task.revision, now],
+                )?;
+                if changed != 1 {
+                    return Err(conflict("changed concurrently"));
+                }
+                ev("TASK.GATE.ESCALATED", json!({"task_id": task.task_id, "status": "escalated", "workflow_id": task.workflow_id, "revision": task.revision + 1, "reason": p.reason}))
+                    .tag("workflowId", &task.workflow_id)
+                    .emit(tx)?;
+                let updated = get_task(tx, &task.task_id)?;
+                let response = json!({"task": updated, "resumed": false});
+                receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
+                return Ok((response, None, false));
+            }
+            let decision = json!({
+                "decision": p.response.as_str(),
+                "feedback": p.feedback,
+                "reason": p.reason,
+                "answers": p.answers,
+                "clarified_requirement": p.clarified_requirement,
+                "by": principal,
+                "task_revision": task.revision,
+            });
+            let changed = tx.execute(
+                "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?3,
+                    resolved_by = ?4, updated_at = ?5
+                 WHERE task_id = ?1 AND revision = ?2 AND state = 'pending'",
+                params![task.task_id, task.revision, serde_json::to_string(&decision)?, principal, now],
+            )?;
+            if changed != 1 || !crate::tasks::consume_bookmark(tx, &task.bookmark_id, principal, &decision, &now)? {
+                // Rolls back the whole transaction: the competing response already won.
+                return Err(conflict("was already decided"));
+            }
+            ev("TASK.GATE.RESOLVED", json!({
+                "task_id": task.task_id,
+                "status": p.response.as_str(),
+                "workflow_id": task.workflow_id,
+                "revision": task.revision + 1,
+                "resolved_by": principal,
+            }))
+            .tag("workflowId", &task.workflow_id)
+            .tag("projectId", &task.project_id)
+            .emit(tx)?;
+            ev("LAWH.DECISION.LOCKED", json!({"decisionId": task.task_id, "optionId": p.response.as_str()}))
+                .tag("workflowId", &task.workflow_id)
+                .emit(tx)?;
+            let updated = get_task(tx, &task.task_id)?;
+            let response = json!({"task": updated, "resumed": true});
+            receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
+            Ok((response, Some(task.workflow_id), false))
+        })?;
+        let (mut response, workflow, replayed) = outcome;
+        if replayed {
+            response["replayed"] = json!(true);
+            return Ok(response);
+        }
+        if let Some(wf) = workflow {
+            if p.wait.unwrap_or(true) {
+                let status = self.drive(&wf)?;
+                response["workflow"] = json!({"workflow_id": wf, "status": status});
+            }
+        }
+        Ok(response)
+    }
+}

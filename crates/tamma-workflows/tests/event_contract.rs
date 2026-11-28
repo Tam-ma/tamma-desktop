@@ -1,0 +1,433 @@
+//! Every workflow / document / task / orchestrator event the runtime emits appends cleanly to a
+//! real `tamma-store` under the projection contract, folds into the read models, redelivers
+//! idempotently, and matches the payload fields the desktop projection reads.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use common::{pending_task, respond, Harness};
+use serde_json::{json, Value};
+use tamma_workflows::documents::DocumentTypeKey as K;
+use tamma_workflows::events::store_request;
+use tamma_workflows::ports::{
+    ChatReply, ImplementPhase, ImplementReport, ImplementRequest, Implementer, PortError, Scripted,
+    ToolCall,
+};
+
+#[derive(Debug)]
+struct Escaping;
+
+impl Implementer for Escaping {
+    fn implement(&self, _req: &ImplementRequest) -> Result<ImplementReport, PortError> {
+        Ok(ImplementReport {
+            changed_files: vec!["/etc/passwd".into()],
+            summary: String::new(),
+        })
+    }
+}
+
+fn has_null(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.iter().any(has_null),
+        Value::Object(o) => o.values().any(has_null),
+        _ => false,
+    }
+}
+
+/// Drives every producer at least once.
+fn exercise(h: &Harness, repo: &std::path::Path) {
+    let wf = h.open();
+    wf.recover().unwrap();
+    let repo_s = repo.to_string_lossy().to_string();
+
+    // D4-1 register + D4-5 dial / overrides.
+    wf.document_register(json!({"document_type": "findings", "body": tamma_workflows::documents::examples::valid_example(K::Findings), "issue_id": "ISSUE-1"})).unwrap();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+
+    // D4-3 full ADL with a red/green/fix loop, a crash after the push and a human merge.
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn f() {}\n")]);
+    h.runner.outcomes(&[false, false, true]);
+    h.faults.arm("effect.after_dispatch", 1);
+    let _ = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-2", "project_id": "proj", "repo_path": repo_s, "test_command": ["make", "test"]}), "local:test");
+    drop(wf);
+    let wf = h.open();
+    let report = wf.recover().unwrap();
+    let id = report["resumed"][0]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let task = pending_task(&wf, &id);
+    // Escalate first (revision bump), then accept with the new revision.
+    let esc = respond(&wf, &task, "escalate", json!({"reason": "second opinion"}));
+    respond(&wf, &esc["task"], "accept", json!({}));
+
+    // D4-2 repair, revise, reject at acceptance, clarification, ambiguity escalation.
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    h.agent.push_body(K::Findings, json!({}));
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![],
+        },
+    );
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    respond(&wf, &t, "reject", json!({"reason": "not now"}));
+    h.agent.push_body(K::AmbiguityAssessment, json!({"score": 0.3, "threshold": 0.5, "ambiguities": [{"id": "a1", "kind": "scope", "description": "Which?", "impact": "low"}], "recommendation": "clarify"}));
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    respond(
+        &wf,
+        &t,
+        "accept",
+        json!({"answers": [{"questionId": "a1", "answer": "All of them."}]}),
+    );
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "reject".into(),
+            issues: vec![],
+        },
+    );
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s["status"], "rejected",
+        "a unanimous review reject rejects the document"
+    );
+    for _ in 0..3 {
+        h.agent.push_body(K::TriageDecision, json!({}));
+    }
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.triage", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    respond(
+        &wf,
+        &t,
+        "request_revision",
+        json!({"feedback": "Follow the contract."}),
+    );
+    h.agent.push_body(
+        K::AmbiguityAssessment,
+        json!({"score": 0.9, "threshold": 0.5, "ambiguities": [], "recommendation": "escalate"}),
+    );
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    respond(&wf, &t, "reject", json!({}));
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    wf.workflow_cancel(json!({"workflow_id": s["workflow_id"]}), "local:test")
+        .unwrap();
+
+    // Failure + resume.
+    drop(wf);
+    let mut cfg = h.config();
+    cfg.ports.implementer = Arc::new(Escaping);
+    let events = h.events.clone();
+    let wf = tamma_workflows::Workflows::open(
+        cfg,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let s = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "project_id": "proj", "repo_path": repo_s, "test_command": ["make"]}), "local:test").unwrap();
+    assert_eq!(s["status"], "failed");
+    wf.workflow_resume(json!({"workflow_id": s["workflow_id"]}), "local:test")
+        .unwrap();
+
+    // D4-4 orc.
+    h.chat.push(ChatReply {
+        text: "ok".into(),
+        tool_calls: vec![
+            ToolCall {
+                tool: "workflow.list".into(),
+                args: json!({}),
+            },
+            ToolCall {
+                tool: "workflow.status".into(),
+                args: json!({}),
+            },
+            ToolCall {
+                tool: "mcp.invoke".into(),
+                args: json!({}),
+            },
+            ToolCall {
+                tool: "nope".into(),
+                args: json!({}),
+            },
+        ],
+        provider_instance_id: None,
+        output_tokens: 3,
+    });
+    wf.orc_chat(
+        json!({"text": "status?", "project_id": "proj"}),
+        "local:test",
+    )
+    .unwrap();
+    wf.orc_steer_mirror(json!({"sub_thread_id": "st-1", "project_id": "proj", "text": "go"}))
+        .unwrap();
+
+    // D4-6 schedules.
+    wf.schedule_create(json!({"schedule_id": "c1", "definition_id": "adl.triage", "trigger": {"kind": "cron", "expr": "*/5 * * * *"}}), "local:test").unwrap();
+    h.clock.advance(30 * 60_000);
+    let t = wf.schedule_tick().unwrap();
+    for f in t["fired"].as_array().unwrap() {
+        if let Some(w) = f["workflow_id"].as_str() {
+            wf.drive(w).unwrap();
+        }
+    }
+    wf.schedule_pause(json!({"schedule_id": "c1"}), "local:test")
+        .unwrap();
+    wf.schedule_resume(json!({"schedule_id": "c1"}), "local:test")
+        .unwrap();
+    wf.schedule_create(json!({"schedule_id": "q1", "definition_id": "adl.plan", "overlap": "queue_one", "trigger": {"kind": "file", "path_glob": "docs/**"}}), "local:test").unwrap();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    wf.schedule_trigger(json!({"schedule_id": "q1", "source_key": "a", "wait": true}))
+        .unwrap();
+    wf.schedule_trigger(json!({"schedule_id": "q1", "source_key": "b"}))
+        .unwrap();
+    wf.schedule_trigger(json!({"schedule_id": "q1", "source_key": "c"}))
+        .unwrap();
+    wf.schedule_create(json!({"schedule_id": "w1", "definition_id": "adl.triage", "trigger": {"kind": "webhook"}, "input": {"issue_id": "bad id!"}}), "local:test").unwrap();
+    let _ = wf.schedule_trigger(json!({"schedule_id": "w1", "source_key": "d1"}));
+    wf.schedule_trigger(json!({"schedule_id": "w1", "source_key": "d0", "occurred_at_ms": 0}))
+        .unwrap();
+    wf.schedule_create(json!({"schedule_id": "k1", "definition_id": "adl.triage", "trigger": {"kind": "git", "ref": "main"}}), "local:test").unwrap();
+    h.faults.arm("schedule.after_claim", 1);
+    let _ = wf.schedule_trigger(json!({"schedule_id": "k1", "source_key": "main@1"}));
+    drop(wf);
+    h.open().recover().unwrap();
+}
+
+#[test]
+fn every_emitted_event_appends_to_a_real_store() {
+    let (h, repo) = Harness::new().with_git();
+    exercise(&h, &repo);
+    let events = h.events.lock().unwrap().clone();
+    assert!(events.len() > 150, "{} events", events.len());
+
+    let store_dir = h.base.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store = tamma_store::Store::open_at(
+        &store_dir.join("tamma.db"),
+        &store_dir.join("blobs"),
+        tamma_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let base = h.base.to_string_lossy().to_string();
+    let mut seen = BTreeSet::new();
+    for e in &events {
+        seen.insert(e.event_type.clone());
+        assert!(
+            !has_null(&e.payload),
+            "{} carries a null (merge-patch would delete fields): {}",
+            e.event_type,
+            e.payload
+        );
+        let raw = serde_json::to_string(&e.payload).unwrap();
+        assert!(
+            !raw.contains(&base),
+            "{} leaks a local path: {raw}",
+            e.event_type
+        );
+        if let Some(s) = e.payload.get("status") {
+            assert!(
+                s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64),
+                "{} status {s}",
+                e.event_type
+            );
+        }
+        let key = match e.event_type.split('.').next().unwrap() {
+            "WORKFLOW" => Some("workflow_id"),
+            "DOCUMENT" => Some("document_id"),
+            "TASK" => Some("task_id"),
+            _ => None,
+        };
+        if let Some(k) = key {
+            assert!(
+                e.payload[k].as_str().is_some_and(|v| !v.is_empty()),
+                "{} lacks {k}",
+                e.event_type
+            );
+        }
+        let out = store
+            .append(store_request(e).unwrap())
+            .unwrap_or_else(|err| panic!("{} rejected: {err}", e.event_type));
+        assert!(!out.replayed && !out.is_conflict(), "{}", e.event_type);
+        // Redelivery (crash before `delivered_at`) replays the receipt, never duplicates.
+        let again = store.append(store_request(e).unwrap()).unwrap();
+        assert!(again.replayed, "{} redelivery must replay", e.event_type);
+    }
+    assert_eq!(
+        store.head().unwrap().as_sql(),
+        i64::try_from(events.len()).unwrap(),
+        "one stored event per outbox row"
+    );
+
+    // Read models folded.
+    let snap = store.snapshot().unwrap();
+    let rows = |name: &str| {
+        snap.tables
+            .iter()
+            .find(|t| t.name == name)
+            .map_or(0, |t| t.rows.len())
+    };
+    assert!(rows("workflows") >= 5);
+    assert!(rows("documents") >= 10);
+    assert!(rows("tasks_inbox") >= 4);
+
+    // Desktop PROJECTED_TYPES payload shapes.
+    let first = |ty: &str| {
+        events
+            .iter()
+            .find(|e| e.event_type == ty)
+            .unwrap_or_else(|| panic!("no {ty}"))
+            .payload
+            .clone()
+    };
+    let m = first("ORC.MESSAGE.APPENDED");
+    assert!(m["projectId"].is_string() && m["text"].is_string() && m["author"] == "orc");
+    let m = first("ORC.MESSAGE.SUBMITTED");
+    assert_eq!(m["author"], "user");
+    let st = first("SUBTHREAD.STEER.SUBMITTED");
+    assert!(
+        st["subThreadId"].is_string()
+            && st["text"].is_string()
+            && st["mentionsOrc"] == false
+            && st["orcTokens"] == 0
+    );
+    for ty in ["SUBTHREAD.SPAWN.RECORDED", "SUBTHREAD.STATUS.CHANGED"] {
+        for e in events.iter().filter(|e| e.event_type == ty) {
+            let p = &e.payload;
+            assert!(
+                p["subThreadId"].is_string()
+                    && p["projectId"].is_string()
+                    && p["agent"].is_string()
+                    && p["title"].is_string()
+            );
+            assert!(
+                ["running", "waiting", "error", "done"].contains(&p["status"].as_str().unwrap()),
+                "{p}"
+            );
+        }
+    }
+    for e in events
+        .iter()
+        .filter(|e| e.event_type == "POLICY.AUTONOMY.CHANGED")
+    {
+        let v = e.payload["value"].as_i64().unwrap();
+        assert!((70..=100).contains(&v));
+    }
+    let d = first("LAWH.DECISION.PUBLISHED");
+    assert!(
+        d["decisionId"].is_string()
+            && d["projectId"].is_string()
+            && d["title"].is_string()
+            && d["summary"].is_string()
+            && d["url"].is_string()
+    );
+    assert!(["normal", "always_escalate"].contains(&d["severity"].as_str().unwrap()));
+    for o in d["options"].as_array().unwrap() {
+        assert!(
+            o["id"].is_string()
+                && o["label"].is_string()
+                && o["votes"].is_number()
+                && o["recommended"].is_boolean()
+        );
+    }
+    let l = first("LAWH.DECISION.LOCKED");
+    assert!(l["decisionId"].is_string() && l["optionId"].is_string());
+
+    // Coverage: every event literal in the runtime source was produced by the scenario.
+    let re = regex::Regex::new(r#""([A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*\.[A-Z][A-Z0-9_]*)""#).unwrap();
+    let mut declared = BTreeSet::new();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|x| x == "rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for c in re.captures_iter(&text) {
+                let ty = c[1].to_owned();
+                // Stable error codes share the grammar; only event producers count.
+                if [
+                    "WORKFLOW.",
+                    "DOCUMENT.",
+                    "TASK.",
+                    "ORC.",
+                    "SUBTHREAD.",
+                    "POLICY.AUTONOMY",
+                    "LAWH.",
+                    "SCHEDULE.OCCURRENCE",
+                    "SCHEDULE.DEFINITION",
+                ]
+                .iter()
+                .any(|p| ty.starts_with(p))
+                    && !ty.contains(".FAILED\"")
+                    && ![
+                        "DOCUMENT.TYPE.UNKNOWN",
+                        "DOCUMENT.STATE.ILLEGAL_TRANSITION",
+                        "DOCUMENT.REVISION.EXISTS",
+                        "DOCUMENT.VALIDATE.FAILED",
+                        "WORKFLOW.DEFINITION.UNKNOWN",
+                        "WORKFLOW.STATE.TERMINAL",
+                        "TASK.REVISION.CONFLICT",
+                        "POLICY.AUTONOMY.CHANGED_UNUSED",
+                    ]
+                    .contains(&ty.as_str())
+                {
+                    declared.insert(ty);
+                }
+            }
+        }
+    }
+    // `automation:schedule.dispatch` cannot be disabled through the public API, so the denied
+    // branch is defensive only (same builder as every other occurrence event).
+    let missing: Vec<_> = declared
+        .difference(&seen)
+        .filter(|t| *t != "SCHEDULE.OCCURRENCE.DENIED")
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "never produced (untested contract): {missing:?}"
+    );
+}

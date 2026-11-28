@@ -1,0 +1,1353 @@
+//! D4-2 — the universal document lifecycle:
+//! `Produce → Validate → (bounded Repair) → Review (single | panel) → (bounded Revise) →
+//! Accept (orchestrator-routed)`, with typed escalation.
+//!
+//! The runner is a loop over a durable phase stored in `lifecycle_runs`. Every effect (a model
+//! turn) has a deterministic operation id derived from `(run, phase, round, attempt)` and a
+//! journal row in `lifecycle_ops`: an operation whose output is committed is **never**
+//! re-dispatched, so a crash at any boundary resumes from the latest committed state without a
+//! duplicate provider turn. Waits (acceptance, clarification, escalation) are durable
+//! bookmarks; the runner returns [`StageOutcome::Waiting`] and is re-entered when a decision
+//! consumes the bookmark.
+//!
+//! Only contract-valid bodies become documents. Invalid attempts stay in the journal with
+//! their ordered violations, which feed the next repair turn.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::docs::{
+    emit_doc, get_document, insert_document, next_revision, require_document, set_state,
+    StoredDocument,
+};
+use crate::documents::{
+    mint_envelope, validate_body, DocumentState, DocumentTypeKey, LifecycleOutcome, NewDocument,
+    Producer, ReferenceSets, ValidationReport, Violation,
+};
+use crate::error::{Result, WorkflowError};
+use crate::events::ev;
+use crate::governance::Decision;
+use crate::ports::{AgentInput, AgentOutput, AgentRequest, Subject};
+use crate::service::{new_id, Workflows};
+use crate::tasks::{consume_bookmark, create_task, get_bookmark, open_bookmark, Gate, NewTask};
+
+/// Declarative description of one lifecycle stage (part of a workflow definition).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageSpec {
+    pub stage_id: String,
+    pub document_type: DocumentTypeKey,
+    /// Producer role (e.g. `researcher`, `planner`).
+    pub role: String,
+    /// Producer action (the `agent-action:*` suffix).
+    pub action: String,
+    pub brief: String,
+    /// Earlier stages whose accepted documents are pinned inputs.
+    #[serde(default)]
+    pub input_stages: Vec<String>,
+    /// `0` = no review, `1` = single reviewer, `>1` = panel.
+    #[serde(default)]
+    pub reviewers: u32,
+    /// For a stage that itself produces a Review (diff / checkpoint review).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Subject>,
+    #[serde(default)]
+    pub refs: ReferenceSets,
+}
+
+/// Workflow context a stage runs in.
+#[derive(Debug, Clone)]
+pub(crate) struct StageCtx {
+    pub workflow_id: String,
+    pub issue_id: String,
+    pub project_id: String,
+    pub repo_id: Option<String>,
+    pub correlation_id: String,
+    pub generation: i64,
+    pub inputs: Vec<StoredDocument>,
+    /// Extra brief lines (clarification answers, failure evidence, …).
+    pub brief_extra: Vec<String>,
+}
+
+/// What a stage run reached.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StageOutcome {
+    Accepted { document_id: String },
+    Waiting { bookmark_id: String, kind: String },
+    Rejected { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Produce,
+    Review,
+    Accept,
+    AwaitDecision,
+    Done,
+    Rejected,
+}
+
+impl Phase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Phase::Produce => "produce",
+            Phase::Review => "review",
+            Phase::Accept => "accept",
+            Phase::AwaitDecision => "await_decision",
+            Phase::Done => "done",
+            Phase::Rejected => "rejected",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "produce" => Phase::Produce,
+            "review" => Phase::Review,
+            "accept" => Phase::Accept,
+            "await_decision" => Phase::AwaitDecision,
+            "done" => Phase::Done,
+            "rejected" => Phase::Rejected,
+            other => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Internal,
+                    "LIFECYCLE.STATE.INCONSISTENT",
+                    format!("unknown lifecycle phase {other:?}"),
+                ))
+            }
+        })
+    }
+}
+
+/// Mutable per-run context (repair inputs, notes, the open gate).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct RunContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Value>,
+    #[serde(default)]
+    violations: Vec<Violation>,
+    #[serde(default)]
+    notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bookmark_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate: Option<String>,
+    #[serde(default)]
+    escalations: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clarifications: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reject_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Run {
+    run_id: String,
+    stage_id: String,
+    lineage_id: String,
+    phase: Phase,
+    repair_attempt: u32,
+    round: u32,
+    current_document_id: Option<String>,
+    last_review_id: Option<String>,
+    context: RunContext,
+}
+
+fn load_run(conn: &Connection, run_id: &str) -> Result<Run> {
+    conn.query_row(
+        "SELECT run_id, stage_id, lineage_id, phase, repair_attempt, round, current_document_id,
+                last_review_id, context
+         FROM lifecycle_runs WHERE run_id = ?1",
+        [run_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+                r.get::<_, u32>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        },
+    )
+    .optional()?
+    .ok_or_else(|| WorkflowError::not_found(format!("lifecycle run {run_id} not found")))
+    .and_then(
+        |(run_id, stage_id, lineage_id, phase, repair, round, doc, review, ctx)| {
+            Ok(Run {
+                run_id,
+                stage_id,
+                lineage_id,
+                phase: Phase::parse(&phase)?,
+                repair_attempt: repair,
+                round,
+                current_document_id: doc,
+                last_review_id: review,
+                context: serde_json::from_str(&ctx)?,
+            })
+        },
+    )
+}
+
+fn save_run(conn: &Connection, run: &Run, outcome: Option<&str>, now: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE lifecycle_runs SET phase = ?2, repair_attempt = ?3, round = ?4,
+            current_document_id = ?5, last_review_id = ?6, context = ?7,
+            outcome = COALESCE(?8, outcome), updated_at = ?9
+         WHERE run_id = ?1",
+        params![
+            run.run_id,
+            run.phase.as_str(),
+            run.repair_attempt,
+            run.round,
+            run.current_document_id,
+            run.last_review_id,
+            serde_json::to_string(&run.context)?,
+            outcome,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Deterministic run id for `(workflow, stage, generation)`.
+pub(crate) fn run_id(workflow_id: &str, stage_id: &str, generation: i64) -> String {
+    format!("{workflow_id}:{stage_id}:g{generation}")
+}
+
+/// A committed operation result (`None` when the op has not completed).
+fn op_output(conn: &Connection, op_id: &str) -> Result<Option<Value>> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT status, output FROM lifecycle_ops WHERE op_id = ?1",
+            [op_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((status, Some(out))) if status == "done" => Some(serde_json::from_str(&out)?),
+        _ => None,
+    })
+}
+
+fn op_dispatch(conn: &Connection, op_id: &str, run_id: &str, kind: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO lifecycle_ops (op_id, run_id, kind, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'dispatched', ?4, ?4)
+         ON CONFLICT (op_id) DO UPDATE SET updated_at = excluded.updated_at",
+        params![op_id, run_id, kind, now],
+    )?;
+    Ok(())
+}
+
+fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) -> Result<Value> {
+    let stored = json!({
+        "body": output.body,
+        "raw_len": output.raw.len(),
+        "provider_instance_id": output.provider_instance_id,
+        "native_thread_id": output.native_thread_id,
+        "output_tokens": output.output_tokens,
+    });
+    conn.execute(
+        "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
+         WHERE op_id = ?1",
+        params![
+            op_id,
+            serde_json::to_string(&stored)?,
+            output.provider_instance_id,
+            now
+        ],
+    )?;
+    Ok(stored)
+}
+
+fn op_annotate(
+    conn: &Connection,
+    op_id: &str,
+    violations: &[Violation],
+    document_id: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE lifecycle_ops SET violations = ?2, document_id = ?3 WHERE op_id = ?1",
+        params![op_id, serde_json::to_string(violations)?, document_id],
+    )?;
+    Ok(())
+}
+
+fn output_violation() -> Violation {
+    Violation::new(
+        "OUTPUT.NOT_JSON",
+        String::new(),
+        "the producer reply did not contain a JSON object",
+        true,
+    )
+}
+
+fn agent_input(d: &StoredDocument) -> AgentInput {
+    AgentInput {
+        document_id: d.envelope.document_id.clone(),
+        document_type: d.envelope.document_type,
+        body: d.envelope.body.clone(),
+    }
+}
+
+fn lifecycle_event(
+    conn: &Connection,
+    ty: &'static str,
+    ctx: &StageCtx,
+    run: &Run,
+    status: &str,
+    extra: Value,
+) -> Result<()> {
+    let mut payload = json!({
+        "workflow_id": ctx.workflow_id,
+        "status": status,
+        "stage_id": run.stage_id,
+        "run_id": run.run_id,
+        "round": run.round,
+        "repair_attempt": run.repair_attempt,
+    });
+    if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    ev(ty, payload)
+        .tag("workflowId", &ctx.workflow_id)
+        .tag("issueId", &ctx.issue_id)
+        .tag("projectId", &ctx.project_id)
+        .emit(conn)
+}
+
+/// Aggregated panel verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Approve,
+    RequestChanges,
+    Reject,
+    Undecidable,
+}
+
+/// Deterministic panel aggregation (no hidden tie-breaker): any invalid or missing review, or
+/// a reject mixed with a non-reject, is undecidable; unanimous reject rejects; otherwise any
+/// request-changes (or blocking issue) requests changes; unanimous approve approves.
+fn aggregate(verdicts: &[Option<(String, bool)>]) -> Verdict {
+    if verdicts.is_empty() || verdicts.iter().any(Option::is_none) {
+        return Verdict::Undecidable;
+    }
+    let vs: Vec<(&str, bool)> = verdicts
+        .iter()
+        .flatten()
+        .map(|(v, blocking)| (v.as_str(), *blocking))
+        .collect();
+    let rejects = vs.iter().filter(|(v, _)| *v == "reject").count();
+    if rejects == vs.len() {
+        return Verdict::Reject;
+    }
+    if rejects > 0 {
+        return Verdict::Undecidable;
+    }
+    if vs
+        .iter()
+        .any(|(v, blocking)| *v == "request_changes" || *blocking)
+    {
+        Verdict::RequestChanges
+    } else {
+        Verdict::Approve
+    }
+}
+
+impl Workflows {
+    /// Runs (or re-enters) one lifecycle stage until it is accepted, waiting, or rejected.
+    pub(crate) fn run_stage(&self, ctx: &StageCtx, spec: &StageSpec) -> Result<StageOutcome> {
+        let run_id = run_id(&ctx.workflow_id, &spec.stage_id, ctx.generation);
+        let now = self.now();
+        self.tx(|tx| {
+            tx.execute(
+                "INSERT INTO lifecycle_runs (run_id, workflow_id, stage_id, generation, document_type,
+                    lineage_id, phase, repair_attempt, round, spec, context, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'produce', 0, 0, ?7, '{}', ?8, ?8)
+                 ON CONFLICT (workflow_id, stage_id, generation) DO NOTHING",
+                params![
+                    run_id,
+                    ctx.workflow_id,
+                    spec.stage_id,
+                    ctx.generation,
+                    spec.document_type.wire(),
+                    new_id(),
+                    serde_json::to_string(spec)?,
+                    now
+                ],
+            )?;
+            Ok(())
+        })?;
+        // Every iteration commits progress; the bound is a defensive guard against a phase
+        // reducer bug (each budget is itself bounded by `Limits`).
+        for _ in 0..256 {
+            let run = self.read(|c| load_run(c, &run_id))?;
+            let step = match run.phase {
+                Phase::Produce => self.step_produce(ctx, spec, run)?,
+                Phase::Review => self.step_review(ctx, spec, run)?,
+                Phase::Accept => self.step_accept(ctx, spec, run)?,
+                Phase::AwaitDecision => self.step_await(ctx, spec, run)?,
+                Phase::Done => Some(StageOutcome::Accepted {
+                    document_id: run.current_document_id.clone().ok_or_else(|| {
+                        WorkflowError::internal("an accepted lifecycle run has no document")
+                    })?,
+                }),
+                Phase::Rejected => Some(StageOutcome::Rejected {
+                    reason: run
+                        .context
+                        .reject_reason
+                        .clone()
+                        .unwrap_or_else(|| "rejected".into()),
+                }),
+            };
+            if let Some(outcome) = step {
+                return Ok(outcome);
+            }
+        }
+        Err(WorkflowError::internal(format!(
+            "lifecycle run {run_id} did not converge"
+        )))
+    }
+
+    fn call_agent(
+        &self,
+        op_id: &str,
+        run_id: &str,
+        kind: &str,
+        req: &AgentRequest,
+    ) -> Result<Value> {
+        if let Some(out) = self.read(|c| op_output(c, op_id))? {
+            return Ok(out);
+        }
+        let now = self.now();
+        self.tx(|tx| op_dispatch(tx, op_id, run_id, kind, &now))?;
+        let output = self.cfg.ports.agent.run(req).map_err(|e| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::Internal,
+                "LIFECYCLE.PROVIDER.FAILED",
+                format!("{kind} turn failed: {}", e.message),
+            )
+            .with_data(json!({"code": "LIFECYCLE.PROVIDER.FAILED", "retryable": e.retryable, "op_id": op_id}))
+        })?;
+        let now = self.now();
+        self.tx(|tx| op_complete(tx, op_id, &output, &now))
+    }
+
+    fn step_produce(
+        &self,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        mut run: Run,
+    ) -> Result<Option<StageOutcome>> {
+        let op_id = format!(
+            "{}:produce:r{}:a{}",
+            run.run_id, run.round, run.repair_attempt
+        );
+        let mut brief = spec.brief.clone();
+        for line in &ctx.brief_extra {
+            brief.push('\n');
+            brief.push_str(line);
+        }
+        let req = AgentRequest {
+            op_id: op_id.clone(),
+            workflow_id: ctx.workflow_id.clone(),
+            project_id: ctx.project_id.clone(),
+            issue_id: ctx.issue_id.clone(),
+            role: spec.role.clone(),
+            action: spec.action.clone(),
+            document_type: spec.document_type,
+            brief,
+            inputs: ctx.inputs.iter().map(agent_input).collect(),
+            previous: run.context.previous.clone(),
+            violations: run.context.violations.clone(),
+            review_notes: run.context.notes.clone(),
+            subject: spec.subject.clone(),
+            attempt: run.repair_attempt,
+            round: run.round,
+        };
+        let output = self.call_agent(&op_id, &run.run_id, "produce", &req)?;
+        self.cfg.faults.hit("lifecycle.produce.after_commit")?;
+        let body = output.get("body").filter(|b| b.is_object()).cloned();
+        let now = self.now();
+        let limits = self.cfg.limits.clone();
+        let escalated = self.tx(|tx| {
+            let report = match &body {
+                Some(b) => validate_body(spec.document_type, b, &spec.refs),
+                None => ValidationReport::from_violations(vec![output_violation()]),
+            };
+            let mut report = report;
+            if report.ok {
+                if let (Some(subject), Some(b)) = (&spec.subject, &body) {
+                    if b["subject"] != subject.to_value() {
+                        report = ValidationReport::from_violations(vec![Violation::new(
+                            "REVIEW.SUBJECT_MISMATCH",
+                            "/subject".into(),
+                            format!("the review must target exactly {}", subject.key()),
+                            true,
+                        )]);
+                    }
+                }
+            }
+            if !report.ok {
+                op_annotate(tx, &op_id, &report.violations, None)?;
+                let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
+                lifecycle_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.REPAIR_REQUESTED",
+                    ctx,
+                    &run,
+                    "repairing",
+                    json!({
+                        "document_type": spec.document_type.wire(),
+                        "violation_codes": codes,
+                    }),
+                )?;
+                if run.repair_attempt >= limits.max_repairs {
+                    self.escalate(
+                        tx,
+                        ctx,
+                        spec,
+                        &mut run,
+                        LifecycleOutcome::ValidationExhausted,
+                        json!({"violations": report.violations}),
+                        &now,
+                    )?;
+                    return Ok(true);
+                }
+                run.repair_attempt += 1;
+                run.context.previous = body.clone();
+                run.context.violations = report.violations;
+                save_run(tx, &run, None, &now)?;
+                return Ok(false);
+            }
+            let body = body.clone().unwrap_or(Value::Null);
+            let mut input_ids: Vec<String> = ctx
+                .inputs
+                .iter()
+                .map(|d| d.envelope.document_id.clone())
+                .collect();
+            if let Some(prev) = &run.current_document_id {
+                if !input_ids.contains(prev) {
+                    input_ids.push(prev.clone());
+                }
+            }
+            if let Some(review) = &run.last_review_id {
+                if !input_ids.contains(review) {
+                    input_ids.push(review.clone());
+                }
+            }
+            let doc = NewDocument {
+                document_type: spec.document_type,
+                body: body.clone(),
+                workflow_id: ctx.workflow_id.clone(),
+                issue_id: ctx.issue_id.clone(),
+                repo_id: ctx.repo_id.clone(),
+                producer: Producer {
+                    role: spec.role.clone(),
+                    action: spec.action.clone(),
+                },
+                input_ids,
+            };
+            let revision = next_revision(tx, &run.lineage_id)?;
+            let env = mint_envelope(
+                &doc,
+                new_id(),
+                run.lineage_id.clone(),
+                revision,
+                now.clone(),
+            );
+            insert_document(
+                tx,
+                &env,
+                &ctx.issue_id,
+                &ctx.correlation_id,
+                DocumentState::Draft,
+                None,
+                &now,
+            )?;
+            emit_doc(
+                tx,
+                "DOCUMENT.PRODUCE.RECORDED",
+                &env,
+                DocumentState::Draft,
+                json!({"op_id": op_id, "round": run.round}),
+            )?;
+            set_state(
+                tx,
+                &env.document_id,
+                DocumentState::Validated,
+                "validated",
+                None,
+                &now,
+            )?;
+            emit_doc(
+                tx,
+                "DOCUMENT.VALIDATE.PASSED",
+                &env,
+                DocumentState::Validated,
+                json!({"repair_attempts": run.repair_attempt}),
+            )?;
+            op_annotate(tx, &op_id, &[], Some(&env.document_id))?;
+            run.current_document_id = Some(env.document_id.clone());
+            run.repair_attempt = 0;
+            run.context.previous = None;
+            run.context.violations.clear();
+            if spec.document_type == DocumentTypeKey::AmbiguityAssessment {
+                match body["recommendation"].as_str() {
+                    Some("escalate") => {
+                        self.escalate(
+                            tx,
+                            ctx,
+                            spec,
+                            &mut run,
+                            LifecycleOutcome::AmbiguityAboveThreshold,
+                            json!({
+                                "score": body["score"], "threshold": body["threshold"],
+                            }),
+                            &now,
+                        )?;
+                        return Ok(true);
+                    }
+                    Some("clarify") => {
+                        self.open_clarification(tx, ctx, spec, &mut run, &body, &now)?;
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+            }
+            run.phase = if spec.reviewers > 0 {
+                Phase::Review
+            } else {
+                Phase::Accept
+            };
+            save_run(tx, &run, None, &now)?;
+            Ok(false)
+        })?;
+        self.cfg.faults.hit("lifecycle.validate.after_commit")?;
+        let _ = escalated;
+        Ok(None)
+    }
+
+    fn step_review(
+        &self,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        mut run: Run,
+    ) -> Result<Option<StageOutcome>> {
+        let doc_id = run
+            .current_document_id
+            .clone()
+            .ok_or_else(|| WorkflowError::internal("review phase without a document"))?;
+        let doc = self.read(|c| require_document(c, &doc_id))?;
+        let subject = Subject {
+            kind: "document".into(),
+            id: doc_id.clone(),
+            revision: doc.envelope.revision.to_string(),
+        };
+        let mut verdicts: Vec<Option<(String, bool)>> = Vec::new();
+        let mut bodies: Vec<Value> = Vec::new();
+        for i in 0..spec.reviewers {
+            let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
+            let req = AgentRequest {
+                op_id: op_id.clone(),
+                workflow_id: ctx.workflow_id.clone(),
+                project_id: ctx.project_id.clone(),
+                issue_id: ctx.issue_id.clone(),
+                role: if spec.reviewers > 1 {
+                    format!("reviewer-{}", i + 1)
+                } else {
+                    "reviewer".into()
+                },
+                action: "review".into(),
+                document_type: DocumentTypeKey::Review,
+                brief: format!(
+                    "Review the {} document against its contract and the issue.",
+                    spec.document_type.name()
+                ),
+                inputs: vec![agent_input(&doc)],
+                previous: None,
+                violations: Vec::new(),
+                review_notes: Vec::new(),
+                subject: Some(subject.clone()),
+                attempt: 0,
+                round: run.round,
+            };
+            let out = self.call_agent(&op_id, &run.run_id, "review", &req)?;
+            let body = out.get("body").filter(|b| b.is_object()).cloned();
+            let valid = body.as_ref().is_some_and(|b| {
+                validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok
+                    && b["subject"] == subject.to_value()
+            });
+            match body {
+                Some(b) if valid => {
+                    let blocking = b["issues"]
+                        .as_array()
+                        .is_some_and(|is| is.iter().any(|x| x["severity"] == "blocking"));
+                    verdicts.push(Some((
+                        b["verdict"].as_str().unwrap_or_default().to_owned(),
+                        blocking,
+                    )));
+                    bodies.push(b);
+                }
+                _ => verdicts.push(None),
+            }
+        }
+        let verdict = aggregate(&verdicts);
+        let now = self.now();
+        self.tx(|tx| {
+            if verdict == Verdict::Undecidable {
+                return self.escalate(
+                    tx,
+                    ctx,
+                    spec,
+                    &mut run,
+                    LifecycleOutcome::ReviewUndecidable,
+                    json!({
+                        "reviewers": spec.reviewers,
+                        "valid_reviews": bodies.len(),
+                    }),
+                    &now,
+                );
+            }
+            // Normalize the panel into one Review document (issues unioned, ids namespaced).
+            let mut issues = Vec::new();
+            let mut summaries = Vec::new();
+            for (i, b) in bodies.iter().enumerate() {
+                summaries.push(b["summary"].as_str().unwrap_or_default().to_owned());
+                for issue in b["issues"].as_array().cloned().unwrap_or_default() {
+                    let mut issue = issue;
+                    if bodies.len() > 1 {
+                        issue["id"] = json!(format!(
+                            "r{}-{}",
+                            i + 1,
+                            issue["id"].as_str().unwrap_or("issue")
+                        ));
+                    }
+                    issues.push(issue);
+                }
+            }
+            let verdict_wire = match verdict {
+                Verdict::Approve => "approve",
+                Verdict::RequestChanges => "request_changes",
+                _ => "reject",
+            };
+            let review_body = json!({
+                "subject": subject.to_value(),
+                "verdict": verdict_wire,
+                "summary": summaries.join(" "),
+                "issues": issues,
+            });
+            let review_doc = NewDocument {
+                document_type: DocumentTypeKey::Review,
+                body: review_body.clone(),
+                workflow_id: ctx.workflow_id.clone(),
+                issue_id: ctx.issue_id.clone(),
+                repo_id: ctx.repo_id.clone(),
+                producer: Producer {
+                    role: if spec.reviewers > 1 {
+                        "review-panel".into()
+                    } else {
+                        "reviewer".into()
+                    },
+                    action: "review".into(),
+                },
+                input_ids: vec![doc_id.clone()],
+            };
+            let env = mint_envelope(&review_doc, new_id(), new_id(), 1, now.clone());
+            insert_document(
+                tx,
+                &env,
+                &ctx.issue_id,
+                &ctx.correlation_id,
+                DocumentState::Validated,
+                None,
+                &now,
+            )?;
+            emit_doc(
+                tx,
+                "DOCUMENT.REVIEW.RECORDED",
+                &env,
+                DocumentState::Validated,
+                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers}),
+            )?;
+            run.last_review_id = Some(env.document_id.clone());
+            match verdict {
+                Verdict::Approve => {
+                    set_state(
+                        tx,
+                        &doc_id,
+                        DocumentState::Reviewed,
+                        "review approved",
+                        None,
+                        &now,
+                    )?;
+                    emit_doc(
+                        tx,
+                        "DOCUMENT.REVIEW.APPROVED",
+                        &doc.envelope,
+                        DocumentState::Reviewed,
+                        json!({"review_id": env.document_id}),
+                    )?;
+                    run.phase = Phase::Accept;
+                    save_run(tx, &run, None, &now)
+                }
+                Verdict::RequestChanges => {
+                    emit_doc(
+                        tx,
+                        "DOCUMENT.REVISION.REQUESTED",
+                        &doc.envelope,
+                        DocumentState::Validated,
+                        json!({"review_id": env.document_id, "round": run.round + 1}),
+                    )?;
+                    if run.round >= self.cfg.limits.max_rounds {
+                        return self.escalate(
+                            tx,
+                            ctx,
+                            spec,
+                            &mut run,
+                            LifecycleOutcome::RoundsExhausted,
+                            json!({"review_id": env.document_id}),
+                            &now,
+                        );
+                    }
+                    run.round += 1;
+                    run.context.previous = Some(doc.envelope.body.clone());
+                    run.context.notes = issues
+                        .iter()
+                        .map(|i| {
+                            format!(
+                                "[{}] {} → {}",
+                                i["severity"].as_str().unwrap_or("note"),
+                                i["description"].as_str().unwrap_or_default(),
+                                i["proposedAction"].as_str().unwrap_or_default()
+                            )
+                        })
+                        .collect();
+                    if run.context.notes.is_empty() {
+                        run.context.notes.push(
+                            review_body["summary"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
+                    }
+                    run.phase = Phase::Produce;
+                    save_run(tx, &run, None, &now)
+                }
+                _ => {
+                    set_state(
+                        tx,
+                        &doc_id,
+                        DocumentState::Rejected,
+                        "review rejected",
+                        None,
+                        &now,
+                    )?;
+                    emit_doc(
+                        tx,
+                        "DOCUMENT.REVIEW.REJECTED",
+                        &doc.envelope,
+                        DocumentState::Rejected,
+                        json!({"review_id": env.document_id}),
+                    )?;
+                    run.phase = Phase::Rejected;
+                    run.context.reject_reason = Some("review rejected the document".into());
+                    save_run(tx, &run, None, &now)
+                }
+            }
+        })?;
+        self.cfg.faults.hit("lifecycle.review.after_commit")?;
+        Ok(None)
+    }
+
+    /// Opens the mandatory acceptance gate (always — even at dial 100), then lets the resident
+    /// orchestrator route it.
+    fn step_accept(
+        &self,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        mut run: Run,
+    ) -> Result<Option<StageOutcome>> {
+        let doc_id = run
+            .current_document_id
+            .clone()
+            .ok_or_else(|| WorkflowError::internal("accept phase without a document"))?;
+        let now = self.now();
+        let bookmark_id = self.tx(|tx| {
+            let doc = require_document(tx, &doc_id)?;
+            let revision = doc.envelope.revision.to_string();
+            let gate = Gate {
+                workflow_id: &ctx.workflow_id,
+                generation: ctx.generation,
+                gate: "accept",
+                subject_id: &doc_id,
+                subject_revision: &revision,
+                attempt: i64::from(run.round),
+            };
+            let request = json!({
+                "document_id": doc_id,
+                "document_type": spec.document_type.wire(),
+                "lineage_id": doc.envelope.lineage_id,
+                "revision": doc.envelope.revision,
+                "review_id": run.last_review_id,
+                "stage_id": spec.stage_id,
+                "issue_id": ctx.issue_id,
+                "project_id": ctx.project_id,
+            });
+            let (bm, fresh) = open_bookmark(tx, &gate, &request, "acceptance-decision/v1", &now)?;
+            if fresh {
+                crate::orc::record_message(
+                    tx,
+                    &crate::orc::OrcMessage {
+                        channel: "acceptance",
+                        direction: "inbound",
+                        project_id: &ctx.project_id,
+                        kind: "acceptance.request",
+                        body: request.clone(),
+                        correlation_id: Some(&ctx.correlation_id),
+                        causation_id: Some(&bm.bookmark_id),
+                    },
+                    &now,
+                )?;
+                lifecycle_event(
+                    tx,
+                    "WORKFLOW.ACCEPTANCE.REQUESTED",
+                    ctx,
+                    &run,
+                    "waiting",
+                    json!({
+                        "document_id": doc_id, "bookmark_id": bm.bookmark_id,
+                    }),
+                )?;
+            }
+            run.phase = Phase::AwaitDecision;
+            run.context.bookmark_id = Some(bm.bookmark_id.clone());
+            run.context.gate = Some("accept".into());
+            save_run(tx, &run, None, &now)?;
+            Ok(bm.bookmark_id)
+        })?;
+        self.cfg.faults.hit("lifecycle.accept.after_open")?;
+        self.route_acceptance(&bookmark_id)?;
+        Ok(None)
+    }
+
+    /// The orchestrator's acceptance routing for one open `accept` bookmark: a fresh policy
+    /// read decides between self-acceptance (consumes the bookmark, no model turn) and a Task
+    /// View item. Idempotent — safe to redeliver after a restart.
+    pub(crate) fn route_acceptance(&self, bookmark_id: &str) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let Some(bm) = get_bookmark(tx, bookmark_id)? else {
+                return Ok(());
+            };
+            if !bm.is_open() || crate::tasks::task_for_bookmark(tx, bookmark_id)?.is_some() {
+                return Ok(());
+            }
+            let doc = require_document(tx, &bm.subject_id)?;
+            let key = doc.envelope.document_type;
+            let resolved = crate::policy::decide(tx, &key.action_key())?;
+            let project_id = bm.request["project_id"].as_str().unwrap_or("default").to_owned();
+            let orc = crate::orc::ensure_orc(tx, &now)?;
+            let decision = match resolved.decision {
+                Decision::Automated => "self_accept",
+                Decision::Human => "route_human",
+                Decision::Denied => "route_human",
+            };
+            crate::orc::record_message(tx, &crate::orc::OrcMessage {
+                channel: "acceptance",
+                direction: "outbound",
+                project_id: &project_id,
+                kind: "acceptance.route",
+                body: json!({"bookmark_id": bookmark_id, "decision": decision, "threshold": resolved.min_autonomy, "dial": resolved.dial}),
+                correlation_id: Some(&bm.workflow_id),
+                causation_id: Some(bookmark_id),
+            }, &now)?;
+            ev("ORC.ACCEPTANCE.ROUTED", json!({
+                "orcId": orc,
+                "projectId": project_id,
+                "workflowId": bm.workflow_id,
+                "bookmarkId": bookmark_id,
+                "documentId": bm.subject_id,
+                "documentType": key.wire(),
+                "decision": decision,
+                "dial": resolved.dial,
+                "threshold": resolved.min_autonomy,
+                "alwaysEscalate": resolved.always_escalate,
+            }))
+            .tag("workflowId", &bm.workflow_id)
+            .tag("projectId", &project_id)
+            .emit(tx)?;
+            if resolved.decision == Decision::Automated {
+                let principal = format!("orc:{orc}");
+                consume_bookmark(tx, bookmark_id, &principal, &json!({
+                    "decision": "accept",
+                    "by": principal,
+                    "dial": resolved.dial,
+                    "threshold": resolved.min_autonomy,
+                }), &now)?;
+                return Ok(());
+            }
+            let review = bm.request["review_id"].as_str().map(str::to_owned);
+            create_task(tx, bookmark_id, &NewTask {
+                kind: "acceptance",
+                workflow_id: bm.workflow_id.clone(),
+                issue_id: doc.issue_id.clone(),
+                project_id,
+                title: format!("Accept {} r{}", key.name(), doc.envelope.revision),
+                summary: format!(
+                    "{} for issue {} needs a local decision (dial {} < threshold {}){}.",
+                    key.name(),
+                    doc.issue_id,
+                    resolved.dial,
+                    if resolved.always_escalate { "AlwaysHuman".to_owned() } else { resolved.min_autonomy.to_string() },
+                    review.map(|r| format!("; review {r}")).unwrap_or_default()
+                ),
+                subject: json!({"kind": "document", "id": doc.envelope.document_id, "revision": doc.envelope.revision.to_string()}),
+                action_key: key.action_key(),
+                reason: if resolved.decision == Decision::Denied { "action disabled by policy".into() } else { "below autonomy threshold".into() },
+                always_escalate: resolved.always_escalate,
+            }, &now)?;
+            Ok(())
+        })
+    }
+
+    /// Re-enters a suspended run once its bookmark is consumed.
+    fn step_await(
+        &self,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        mut run: Run,
+    ) -> Result<Option<StageOutcome>> {
+        let bookmark_id = run
+            .context
+            .bookmark_id
+            .clone()
+            .ok_or_else(|| WorkflowError::internal("await phase without a bookmark"))?;
+        let gate = run.context.gate.clone().unwrap_or_default();
+        let bm = self
+            .read(|c| get_bookmark(c, &bookmark_id))?
+            .ok_or_else(|| WorkflowError::internal(format!("bookmark {bookmark_id} vanished")))?;
+        if bm.is_open() {
+            let kind = match gate.as_str() {
+                "accept" => "acceptance",
+                g => g,
+            };
+            return Ok(Some(StageOutcome::Waiting {
+                bookmark_id,
+                kind: kind.to_owned(),
+            }));
+        }
+        let response = bm.response.clone().unwrap_or(Value::Null);
+        let decision = response["decision"].as_str().unwrap_or_default().to_owned();
+        let feedback = response["feedback"].as_str().map(str::to_owned);
+        let now = self.now();
+        self.tx(|tx| {
+            run.context.bookmark_id = None;
+            run.context.gate = None;
+            let doc = match &run.current_document_id {
+                Some(id) => get_document(tx, id)?,
+                None => None,
+            };
+            match (gate.as_str(), decision.as_str()) {
+                ("accept", "accept") => {
+                    let doc = doc
+                        .ok_or_else(|| WorkflowError::internal("accepted run without document"))?;
+                    set_state(
+                        tx,
+                        &doc.envelope.document_id,
+                        DocumentState::Accepted,
+                        "accepted",
+                        None,
+                        &now,
+                    )?;
+                    emit_doc(
+                        tx,
+                        "DOCUMENT.ACCEPT.RECORDED",
+                        &doc.envelope,
+                        DocumentState::Accepted,
+                        json!({
+                            "accepted_by": bm.consumed_by, "bookmark_id": bookmark_id,
+                        }),
+                    )?;
+                    run.phase = Phase::Done;
+                }
+                ("clarification", "accept") => {
+                    run.context.clarifications = Some(json!({
+                        "answers": response["answers"],
+                        "clarified_requirement": response["clarified_requirement"],
+                    }));
+                    run.phase = if spec.reviewers > 0 {
+                        Phase::Review
+                    } else {
+                        Phase::Accept
+                    };
+                }
+                (_, "request_revision") => {
+                    if let Some(doc) = &doc {
+                        run.context.previous = Some(doc.envelope.body.clone());
+                        emit_doc(
+                            tx,
+                            "DOCUMENT.REVISION.REQUESTED",
+                            &doc.envelope,
+                            doc.state,
+                            json!({"by": bm.consumed_by, "round": run.round + 1}),
+                        )?;
+                    }
+                    run.round += 1;
+                    run.repair_attempt = 0;
+                    run.context.violations.clear();
+                    run.context.notes = feedback.clone().into_iter().collect();
+                    run.phase = Phase::Produce;
+                }
+                (_, "reject") => {
+                    if let Some(doc) = &doc {
+                        if doc.state.can_transition(DocumentState::Rejected) {
+                            set_state(
+                                tx,
+                                &doc.envelope.document_id,
+                                DocumentState::Rejected,
+                                "rejected by decision",
+                                None,
+                                &now,
+                            )?;
+                            emit_doc(
+                                tx,
+                                "DOCUMENT.ACCEPT.REJECTED",
+                                &doc.envelope,
+                                DocumentState::Rejected,
+                                json!({"by": bm.consumed_by}),
+                            )?;
+                        }
+                    }
+                    run.phase = Phase::Rejected;
+                    run.context.reject_reason = Some(
+                        response["reason"]
+                            .as_str()
+                            .map_or_else(|| format!("{gate} gate rejected"), str::to_owned),
+                    );
+                }
+                (g, d) => {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Internal,
+                        "LIFECYCLE.STATE.INCONSISTENT",
+                        format!("decision {d:?} is not valid at the {g:?} gate"),
+                    ))
+                }
+            }
+            lifecycle_event(
+                tx,
+                "WORKFLOW.LIFECYCLE.RESUMED",
+                ctx,
+                &run,
+                "running",
+                json!({"gate": gate, "decision": decision}),
+            )?;
+            save_run(tx, &run, None, &now)
+        })?;
+        Ok(None)
+    }
+
+    fn open_clarification(
+        &self,
+        tx: &Connection,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        run: &mut Run,
+        body: &Value,
+        now: &str,
+    ) -> Result<()> {
+        let doc_id = run.current_document_id.clone().unwrap_or_default();
+        let revision = run.round.to_string();
+        let gate = Gate {
+            workflow_id: &ctx.workflow_id,
+            generation: ctx.generation,
+            gate: "clarification",
+            subject_id: &doc_id,
+            subject_revision: &revision,
+            attempt: 0,
+        };
+        let questions: Vec<Value> = body["ambiguities"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| json!({"questionId": a["id"], "question": a["description"], "impact": a["impact"]}))
+            .collect();
+        let (bm, _) = open_bookmark(
+            tx,
+            &gate,
+            &json!({"questions": questions, "document_id": doc_id}),
+            "clarification-answers/v1",
+            now,
+        )?;
+        create_task(
+            tx,
+            &bm.bookmark_id,
+            &NewTask {
+                kind: "clarification",
+                workflow_id: ctx.workflow_id.clone(),
+                issue_id: ctx.issue_id.clone(),
+                project_id: ctx.project_id.clone(),
+                title: format!("Clarify issue {}", ctx.issue_id),
+                summary: format!("{} open question(s) block planning.", questions.len()),
+                subject: json!({"kind": "document", "id": doc_id, "revision": revision, "questions": questions}),
+                action_key: spec.document_type.action_key(),
+                reason: "ambiguity requires clarification".into(),
+                always_escalate: false,
+            },
+            now,
+        )?;
+        run.phase = Phase::AwaitDecision;
+        run.context.bookmark_id = Some(bm.bookmark_id);
+        run.context.gate = Some("clarification".into());
+        save_run(tx, run, None, now)?;
+        lifecycle_event(
+            tx,
+            "WORKFLOW.CLARIFICATION.REQUESTED",
+            ctx,
+            run,
+            "waiting",
+            json!({"questions": questions.len()}),
+        )
+    }
+
+    /// Typed escalation: the closed outcome, the full evidence bundle, a durable escalation
+    /// bookmark and a Task View item (request a revision or reject).
+    #[allow(clippy::too_many_arguments)]
+    fn escalate(
+        &self,
+        tx: &Connection,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        run: &mut Run,
+        outcome: LifecycleOutcome,
+        evidence: Value,
+        now: &str,
+    ) -> Result<()> {
+        if let Some(doc_id) = &run.current_document_id {
+            if let Some(doc) = get_document(tx, doc_id)? {
+                if doc.state.can_transition(DocumentState::Escalated) {
+                    set_state(
+                        tx,
+                        doc_id,
+                        DocumentState::Escalated,
+                        "escalated",
+                        Some(outcome.as_str()),
+                        now,
+                    )?;
+                    emit_doc(
+                        tx,
+                        "DOCUMENT.LIFECYCLE.ESCALATED",
+                        &doc.envelope,
+                        DocumentState::Escalated,
+                        json!({"outcome": outcome.as_str()}),
+                    )?;
+                }
+            }
+        }
+        run.context.escalations += 1;
+        let subject_id = run
+            .current_document_id
+            .clone()
+            .unwrap_or_else(|| run.run_id.clone());
+        let revision = format!("r{}", run.round);
+        let gate = Gate {
+            workflow_id: &ctx.workflow_id,
+            generation: ctx.generation,
+            gate: "escalation",
+            subject_id: &subject_id,
+            subject_revision: &revision,
+            attempt: run.context.escalations,
+        };
+        let request = json!({"outcome": outcome.as_str(), "stage_id": spec.stage_id, "evidence": evidence, "document_id": run.current_document_id});
+        let (bm, _) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", now)?;
+        create_task(
+            tx,
+            &bm.bookmark_id,
+            &NewTask {
+                kind: "escalation",
+                workflow_id: ctx.workflow_id.clone(),
+                issue_id: ctx.issue_id.clone(),
+                project_id: ctx.project_id.clone(),
+                title: format!(
+                    "Escalated: {} ({})",
+                    spec.document_type.name(),
+                    outcome.as_str()
+                ),
+                summary: format!(
+                    "Stage {} stopped with {}; request a revision or reject.",
+                    spec.stage_id,
+                    outcome.as_str()
+                ),
+                subject: json!({"kind": "lifecycle", "id": run.run_id, "document_id": run.current_document_id, "evidence": evidence}),
+                action_key: spec.document_type.action_key(),
+                reason: outcome.as_str().into(),
+                always_escalate: false,
+            },
+            now,
+        )?;
+        run.phase = Phase::AwaitDecision;
+        run.context.bookmark_id = Some(bm.bookmark_id);
+        run.context.gate = Some("escalation".into());
+        save_run(tx, run, Some(outcome.as_str()), now)?;
+        lifecycle_event(
+            tx,
+            "WORKFLOW.LIFECYCLE.ESCALATED",
+            ctx,
+            run,
+            "escalated",
+            json!({
+                "outcome": outcome.as_str(),
+                "document_type": spec.document_type.wire(),
+            }),
+        )
+    }
+
+    /// Clarification answers recorded by a stage run (fed into later briefs).
+    pub(crate) fn stage_clarifications(
+        &self,
+        workflow_id: &str,
+        stage_id: &str,
+        generation: i64,
+    ) -> Result<Option<Value>> {
+        let id = run_id(workflow_id, stage_id, generation);
+        self.read(|c| match load_run(c, &id) {
+            Ok(run) => Ok(run.context.clarifications),
+            Err(_) => Ok(None),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &str) -> Option<(String, bool)> {
+        Some((s.to_owned(), false))
+    }
+
+    #[test]
+    fn panel_aggregation_is_deterministic_and_typed() {
+        assert_eq!(aggregate(&[v("approve"), v("approve")]), Verdict::Approve);
+        assert_eq!(
+            aggregate(&[v("approve"), v("request_changes")]),
+            Verdict::RequestChanges
+        );
+        assert_eq!(aggregate(&[v("reject"), v("reject")]), Verdict::Reject);
+        assert_eq!(
+            aggregate(&[v("reject"), v("approve")]),
+            Verdict::Undecidable
+        );
+        assert_eq!(aggregate(&[v("approve"), None]), Verdict::Undecidable);
+        assert_eq!(
+            aggregate(&[Some(("approve".into(), true))]),
+            Verdict::RequestChanges
+        );
+        assert_eq!(aggregate(&[]), Verdict::Undecidable);
+    }
+}

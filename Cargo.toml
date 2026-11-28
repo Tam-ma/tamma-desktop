@@ -7,6 +7,7 @@ members = [
     "crates/tamma-providers",
     "crates/tamma-pty",
     "crates/tamma-store",
+    "crates/tamma-workflows",
     "crates/tammad",
 ]
 
@@ -24,6 +25,7 @@ tamma-git = { path = "crates/tamma-git" }
 tamma-providers = { path = "crates/tamma-providers" }
 tamma-pty = { path = "crates/tamma-pty" }
 tamma-store = { path = "crates/tamma-store" }
+tamma-workflows = { path = "crates/tamma-workflows" }
 tammad = { path = "crates/tammad" }
 
 base64 = "0.22"

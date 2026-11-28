@@ -1,0 +1,36 @@
+//! `tamma-workflows` — Epic D4: typed work documents, the universal document lifecycle, the
+//! ADL workflow catalog, the resident orchestrator, autonomy governance and the at-most-once
+//! schedule ledger.
+//!
+//! | Story | Module |
+//! |---|---|
+//! | D4-1 document registry, validators, lineage, persistence | [`documents`], [`docs`], [`canonical`] |
+//! | D4-2 lifecycle engine and durable bookmarks | [`lifecycle`], [`tasks`] |
+//! | D4-3 ADL catalog, worktree TDD, governed effects | [`engine`] |
+//! | D4-4 resident orchestrator and governed toolset | [`orc`] |
+//! | D4-5 autonomy dial, Action Catalog, Task View | [`governance`], [`policy`], [`tasks`] |
+//! | D4-6 schedule ledger | [`schedule`] |
+//!
+//! [`Workflows`] is the single service object the daemon owns. Every domain write commits with
+//! its DCB events in one SQLite transaction (the outbox in [`events`]); the daemon drains the
+//! outbox into `tamma-store`.
+
+pub mod canonical;
+pub mod db;
+pub mod docs;
+pub mod documents;
+pub mod engine;
+pub mod error;
+pub mod events;
+pub mod governance;
+pub mod lifecycle;
+pub mod orc;
+pub mod policy;
+pub mod ports;
+pub mod schedule;
+pub mod service;
+pub mod tasks;
+
+pub use error::{Result, WorkflowError};
+pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};
+pub use service::{Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig, FAULT_POINTS};

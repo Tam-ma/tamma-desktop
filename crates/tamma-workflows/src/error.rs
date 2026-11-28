@@ -1,0 +1,70 @@
+//! The crate's single error type: a JSON-RPC error code, a client-facing message and optional
+//! structured data (violations, the current revision on a conflict, ...).
+
+use serde_json::Value;
+use tamma_core::ErrorCode;
+
+/// A typed, client-facing failure.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("{message}")]
+pub struct WorkflowError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+pub type Result<T> = std::result::Result<T, WorkflowError>;
+
+impl WorkflowError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        WorkflowError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidParams, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+
+    /// A stable machine code (`DOCUMENT.TYPE.UNKNOWN`, `GOVERNANCE.DENIED`, ...) in `data.code`.
+    pub fn coded(code: ErrorCode, stable: &str, message: impl Into<String>) -> Self {
+        Self::new(code, message).with_data(serde_json::json!({ "code": stable }))
+    }
+
+    /// The stable machine code carried in `data.code`, if any.
+    pub fn stable_code(&self) -> Option<&str> {
+        self.data.as_ref()?.get("code")?.as_str()
+    }
+}
+
+impl From<rusqlite::Error> for WorkflowError {
+    fn from(e: rusqlite::Error) -> Self {
+        tracing::error!(error = %e, "workflow store failure");
+        WorkflowError::internal("internal workflow store error")
+    }
+}
+
+impl From<serde_json::Error> for WorkflowError {
+    fn from(e: serde_json::Error) -> Self {
+        WorkflowError::internal(format!("encoding failure: {e}"))
+    }
+}
