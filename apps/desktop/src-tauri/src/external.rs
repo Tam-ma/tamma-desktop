@@ -78,23 +78,33 @@ pub fn validate_url(raw: &str) -> Result<Url, ExternalError> {
     Ok(url)
 }
 
+/// The exact string handed to the OS launcher. `Url` serialization already
+/// percent-encodes spaces/quotes/angle brackets; commas are additionally
+/// encoded because some Windows launchers treat them as switch separators
+/// (e.g. explorer's `/root,` / `/select,`). Servers treat `%2C` like `,`.
+pub fn launcher_arg(url: &Url) -> String {
+    url.as_str().replace(',', "%2C")
+}
+
 /// Launch the validated target with direct argv (no shell interpolation).
 pub fn open(target: &ExternalTarget) -> Result<(), ExternalError> {
     use std::process::Command;
     let mut cmd = match target {
         ExternalTarget::Url { url } => {
-            let url = validate_url(url)?;
+            let arg = launcher_arg(&validate_url(url)?);
             if cfg!(target_os = "macos") {
                 let mut c = Command::new("open");
-                c.arg(url.as_str());
+                c.arg(arg);
                 c
             } else if cfg!(windows) {
-                let mut c = Command::new("explorer.exe");
-                c.arg(url.as_str());
+                // ShellExecute via url.dll hands the URL to the default
+                // browser. Never explorer.exe, which parses comma switches.
+                let mut c = Command::new("rundll32.exe");
+                c.args(["url.dll,FileProtocolHandler", arg.as_str()]);
                 c
             } else {
                 let mut c = Command::new("xdg-open");
-                c.arg(url.as_str());
+                c.arg(arg);
                 c
             }
         }
@@ -152,6 +162,19 @@ mod tests {
             )),
             Err(ExternalError::TooLong)
         );
+    }
+
+    #[test]
+    fn launcher_arg_neutralizes_comma_switches() {
+        let url = validate_url("https://x.dev/a,/root,C:%5CWindows?q=1,2").unwrap();
+        let arg = launcher_arg(&url);
+        assert!(!arg.contains(','), "{arg}");
+        assert_eq!(arg, "https://x.dev/a%2C/root%2CC:%5CWindows?q=1%2C2");
+        // Serialization always starts with the scheme, so it can never be
+        // mistaken for a launcher flag such as `-a` or `/select`.
+        assert!(arg.starts_with("https://"));
+        let quoted = validate_url("https://x.dev/\"a b\"").unwrap();
+        assert!(!launcher_arg(&quoted).contains(['"', ' ']));
     }
 
     #[test]
