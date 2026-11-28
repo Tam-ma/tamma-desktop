@@ -1313,7 +1313,6 @@ dependencies = [
  "tamma-core",
  "tempfile",
  "thiserror 2.0.21",
- "tracing",
  "uuid",
 ]
 
@@ -1330,7 +1329,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "uuid",
 ]
 

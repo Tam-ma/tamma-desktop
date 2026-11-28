@@ -4,7 +4,7 @@
 //! generation fence, sealed checkpoint, provider rollback capability, compatible turn (no
 //! managed integration, clean attribution), unchanged HEAD, no conflicts, and worktree content
 //! identical to the `after` snapshot. Only then are the turn's paths put back to their `before`
-//! content — through `git restore --worktree` (the user's index is untouched) and explicit
+//! content — through `checkout-index` from a private index (the user's index is untouched) and explicit
 //! removal of files the turn created. The result is verified against the `before` tree.
 
 use std::path::{Component, Path};
@@ -135,13 +135,26 @@ impl Workspace {
             remove_inside(wt, p)?;
         }
         if !restore.is_empty() {
-            self.git
+            // Check the `before` content out through a private index so the user's index is
+            // never written (even `restore --worktree` may refresh stat data in it).
+            let tmp = self.temp_path("restore-idx");
+            let result = self
+                .git
                 .cmd(wt)
-                .args(["restore", "--worktree", "--source"])
-                .arg(before)
-                .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
-                .stdin(nul_list(restore.iter().map(String::as_str)))
-                .run()?;
+                .index_file(&tmp)
+                .args(["read-tree", "--end-of-options", before.as_str()])
+                .run()
+                .and_then(|_| {
+                    self.git
+                        .cmd(wt)
+                        .index_file(&tmp)
+                        .args(["checkout-index", "--force", "-z", "--stdin"])
+                        .stdin(nul_list(restore.iter().map(String::as_str)))
+                        .run()
+                });
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp.with_extension("lock"));
+            result?;
         }
         let check = self.snapshot(wt)?;
         if check.tree != cp.before.tree {
