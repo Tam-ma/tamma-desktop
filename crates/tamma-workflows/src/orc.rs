@@ -204,6 +204,47 @@ fn bounded_text(text: &str) -> Result<String> {
     Ok(t.to_owned())
 }
 
+/// Fields the orchestrator may set on `workflow.start`. Everything that selects code to run
+/// or a place to run it (`repo_path`, `test_command`, `base_ref`), links a schedule occurrence
+/// (`occurrence_id`), or changes execution mode (`wait`) stays with authenticated local callers:
+/// model output must never choose a command line or a filesystem location.
+const ORC_START_FIELDS: &[&str] = &[
+    "definition_id",
+    "issue_id",
+    "project_id",
+    "brief",
+    "title",
+    "dry_run",
+    "command_id",
+];
+
+/// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
+/// [`ORC_START_FIELDS`] (an explicit failure the model can see, not a silent drop).
+fn orc_start_args(args: &Value, project: &str) -> Result<Value> {
+    let Some(obj) = args.as_object() else {
+        return Err(WorkflowError::invalid("`workflow.start` takes an object"));
+    };
+    let mut refused: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ORC_START_FIELDS.contains(k))
+        .collect();
+    if !refused.is_empty() {
+        refused.sort_unstable();
+        return Err(WorkflowError::invalid(format!(
+            "the orchestrator cannot set {} on `workflow.start` (allowed: {})",
+            refused.join(", "),
+            ORC_START_FIELDS.join(", ")
+        )));
+    }
+    let mut out = args.clone();
+    out["wait"] = json!(false);
+    if out.get("project_id").is_none() {
+        out["project_id"] = json!(project);
+    }
+    Ok(out)
+}
+
 impl Workflows {
     /// Restart hook: restores the resident orc (same id), counting the boot.
     pub(crate) fn orc_boot(&self) -> Result<Value> {
@@ -411,7 +452,7 @@ impl Workflows {
                 }
             }
         }
-        let mut args = if call.args.is_object() {
+        let args = if call.args.is_object() {
             call.args.clone()
         } else {
             json!({})
@@ -429,15 +470,17 @@ impl Workflows {
                 .hub
                 .as_ref()
                 .map_or_else(|| json!({"accounts": []}), |h| h.list(false))),
-            "workflow.start" => {
-                args["wait"] = json!(false);
-                if args.get("project_id").is_none() {
-                    args["project_id"] = json!(project);
-                }
-                self.workflow_start(args, &principal)
-            }
+            "workflow.start" => match orc_start_args(&args, project) {
+                Ok(args) => self.workflow_start(args, &principal),
+                Err(e) => Err(e),
+            },
             "workflow.cancel" => self.workflow_cancel(args, &principal),
-            "schedule.run_now" => self.schedule_run_now(args, &principal),
+            "schedule.run_now" => {
+                // Fires a human-defined schedule with its stored params; never blocks the turn.
+                let mut args = args;
+                args["wait"] = json!(false);
+                self.schedule_run_now(args, &principal)
+            }
             _ => Err(WorkflowError::invalid("unsupported tool")),
         };
         match result {
