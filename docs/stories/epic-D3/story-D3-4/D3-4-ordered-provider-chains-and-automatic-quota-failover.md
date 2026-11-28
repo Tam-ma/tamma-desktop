@@ -22,7 +22,7 @@ The run coordinator integrates D3-5's portable/native handoff and D3-6 budget re
 
 ## Acceptance Criteria
 
-1. **Deterministic precedence and ordering.** Project, role, phase and default chains resolve in the documented order. Eligible accounts on the same driver stay distinct. Invalid duplicate or unknown entries receive structured configuration errors.
+1. **Deterministic precedence, compatible model tiers, and ordering.** Project, role, phase and default chains resolve in the documented order, honoring user-classified **Compatible Model Tiers** (e.g., Frontier Architect vs Coding vs Fast/Triage), available providers/models, and per-role downgrade settings so failover never silently drops to an incompatible model tier. Eligible accounts on the same driver stay distinct. Invalid duplicate or unknown entries receive structured configuration errors.
 
 2. **Quota and error triggers.** An applicable weekly/session quota block switches immediately. Sustained classified transient errors trip configurable cooldown. One transient error or operator cancellation causes no automatic rotation.
 

@@ -48,7 +48,7 @@ Every flagship Tamma platform capability runs natively on a single machine with 
 - **Driver vs. Instance Separation:** Configure unlimited named accounts (`ProviderInstanceId`) per driver (`ProviderDriverKind`): Claude Code (`claudeAgent`), Codex (`codex`), Antigravity (`antigravity`), Kimi Code (`acpRegistry:kimi-code`), GLM Agent (`acpRegistry:glm-agent`), OpenCode (`opencode`), Cursor CLI (`cursor`), Gemini CLI, Pi, plus direct API / OpenRouter / local Ollama/LM Studio BYOK providers.
 - **Hard Account Isolation:** Each instance gets its own isolated profile directory, credential store (OS keychain or per-instance file store when OS keychain collides), accent color, display name, and sanitized launch environment (stripping ambient cloud/API env vars so accounts never bleed).
 - **Universal Live Usage & Limits for ALL Providers (Zero Limitation):** Extends `t3code`'s `ServerProviderUsageLimits` UX to **every** configured provider and account without limitation via a 3-tier engine: (1) **Native upstream quota probers** for every provider exposing quota/balance/credit endpoints (Claude, Codex, Antigravity, Kimi Code, GLM Agent, Cursor, Gemini CLI, OpenCode, Pi, OpenRouter, direct Anthropic/OpenAI/DeepSeek/xAI/Together/Fireworks APIs, `cliproxy` hubs), (2) **Passive header & response telemetry extraction** (`x-ratelimit-*`, `retry-after`, token usage, error-inferred window exhaustion) for any provider without a dedicated quota API, and (3) **User-declared rolling plan limits** (`5h`, `daily`, `weekly`, `monthly` token/request/spend caps + reset schedules) for opaque flat-rate subscriptions or local Ollama/LM Studio models. Every account renders unified `usedPercent` bars, `resetsAt` countdowns, burn-rate ETAs, **pooled capacity across multi-account chains**, historical usage graphs, and banked `resetCredits` redemption — across Desktop, CLI (`tamma accounts --usage`), and Mobile widgets.
-- **Automatic Quota Failover & Mid-Run Switching:** Ordered provider-account chains per role/phase (e.g., Architect: `claude_work → sol_6.2 → gemini_4_neon`; Implementer: `claude_personal → kimi_k3.1_pro → glm_5.3`). When an account hits its session/weekly cap or suffers sustained errors, the daemon automatically transitions to the next eligible instance using structured `ContextHandoff` (delta summary + workspace checkpoint) while retaining each provider's native thread continuity for when its quota resets.
+- **Automatic Quota Failover & Mid-Run Switching (Compatible Model Tiers):** Ordered provider-account chains per role/phase governed by **user-classified Compatible Model Tiers** (e.g., Frontier Architect tier: `claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-neon`; Coding/Fast tier: `claude-sonnet-5-5`, `kimi-code/k3.1-pro`, `glm-5.3`), available providers/accounts, and per-role settings. When an account hits its session/weekly cap or suffers sustained errors, the daemon automatically transitions across distinct providers within the permitted compatible tier using structured `ContextHandoff` (delta summary + workspace checkpoint) while retaining each provider's native thread continuity for when its quota resets. Same-vendor multi-account setups (Work/Personal) remain first-class via project pinning and explicit manual switching (ToS-safe default).
 
 ### 3.3 Two Local Modes Sharing One Native Daemon (`tammad`)
 - **CLI Mode (Preserved & Extended):**
@@ -131,3 +131,17 @@ Reimagines Tamma's existing source-control & tracker foundation specifically for
 - Multi-tenant organization management, SSO/SAML, tenant RBAC teams, or Stripe billing/invoicing (exclusively **Tamma SaaS**).
 - Multi-user shared cloud workspaces or platform-fronted token resale (TammaDesktop is strictly personal single-machine using user's own subscriptions & BYOK keys).
 - Requiring Docker, Kubernetes, or PostgreSQL to run locally (optional external integrations only).
+
+---
+
+## 8. Recorded Owner Decisions (Lawh — `--project tamma`)
+
+| Decision Key | Recorded Choice | Owner Notes / Implication |
+|---|---|---|
+| `saas-export-window` | **Immediate cutover** (`immediate-cutover`) | Remove single-user mode in `Tam-ma/tamma` immediately after `47-1` & `47-2` merge (no multi-release overlap). |
+| `tamma-desktop-repo` | **`Tam-ma/tamma-desktop` (Public from day 1)** (`tam-ma-public`) | Enforce strict no-secret / no-instance CI checks from commit 1. |
+| `contract-sharing-strategy` | **Versioned `@tamma/document-contracts`** (`versioned-schema-package`) | JSON Schema + TS/Rust codegen for 17 Typed Work Documents, DCB envelopes & Action Catalog keys. |
+| `kickoff-order` | **Dual-track parallel kickoff** (`dual-track-parallel`) | Start Desktop Core (`D2-1` + `D2-2` + `D1-1`/`D11-5`) in parallel with SaaS Extraction (`47-1` + `47-2`). |
+| `quota-failover-behavior` | **Auto-failover with `ContextHandoff`** (`auto-failover-handoff`) | Must depend on available models, providers, settings, and **user-classified compatible model tiers**. |
+| `connector-doc-sync-policy` | **Repo canonical with review on drift** (`repo-canonical-review-on-drift`) | Keep Linear synced and up-to-date continuously. |
+| `lawh-relationship` | **Native Reading Room + first-class external Lawh connector** (`native-plus-lawh-connector`) | Ship embedded local + multi-user Reading Room plus external Lawh connector (`Epic D10`). |
