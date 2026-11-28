@@ -1,0 +1,945 @@
+//! Live bridge between the desktop host and a running `tammad`.
+//!
+//! - On startup the host resolves `TAMMA_HOME` → `daemon.pid` / `daemon.sock`,
+//!   dials, and negotiates (`daemon.hello`). Only a successful handshake marks
+//!   the desktop as connected.
+//! - Once the UI's single listener is registered it calls `daemon_attach`; the
+//!   host hydrates through bounded `events.replay` pages, opens one
+//!   `events.subscribe`, and forwards every committed event onto the single
+//!   multiplexed [`EVENT_CHANNEL`] as `tammad.*` kinds.
+//! - Daemon-backed UI commands are narrow and typed: each one builds exactly
+//!   one validated DCB event and submits it with a fresh UUIDv7 `command_id`.
+//!   There is no generic passthrough.
+
+use crate::daemon_client::{
+    self, ClientError, DaemonClient, Endpoint, EndpointSource, NewEvent, Notification, Tag,
+};
+use crate::ipc::{self, BridgeState, CommandError, EVENT_CHANNEL};
+use crate::lifecycle::{LifecycleEvent, LifecycleState};
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tokio::sync::{mpsc, Mutex};
+
+/// How long a startup/reconnect attempt may take before we report "not running".
+pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Upper bound on events hydrated into the UI on attach (older history pages
+/// in on demand; the renderer caps its own projections too).
+pub const HYDRATE_CAP: u64 = 5_000;
+
+const MAX_TEXT_CHARS: usize = 16_000;
+const MAX_PROMPT_CHARS: usize = 4_000;
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
+
+// ---------------------------------------------------------------------------
+// Wire shapes for the UI
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonInfo {
+    pub name: String,
+    pub version: String,
+    pub protocol: String,
+    pub store_id: String,
+    pub head: u64,
+    pub endpoint_source: EndpointSource,
+    pub pid: Option<u32>,
+    pub features: Vec<String>,
+}
+
+/// `tammad.*` events share the single channel with `shell.*` events.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind")]
+pub enum BridgeEvent {
+    #[serde(rename = "tammad.connection")]
+    Connection {
+        state: ConnectionState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        daemon: Option<DaemonInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Committed DCB events in seq order. `reset` replaces the UI's live
+    /// projection (first hydration page, or after a daemon snapshot).
+    #[serde(rename = "tammad.events", rename_all = "camelCase")]
+    Events {
+        events: Vec<Value>,
+        high_water: u64,
+        reset: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Connected,
+    Draining,
+    Disconnected,
+}
+
+/// Honest command receipt: the UI reflects committed state only from events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Receipt {
+    pub command_id: String,
+    pub state: ReceiptState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptState {
+    Committed,
+    Denied,
+    /// Sent, but the connection dropped before the daemon answered.
+    Unknown,
+}
+
+pub fn emit_bridge<R: Runtime>(app: &AppHandle<R>, event: &BridgeEvent) {
+    let _ = app.emit(EVENT_CHANNEL, event);
+}
+
+fn err(code: &str, message: impl Into<String>) -> CommandError {
+    CommandError {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn client_err(e: &ClientError) -> CommandError {
+    err(e.code(), e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Link state
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct Inner {
+    client: Option<Arc<DaemonClient>>,
+    notes: Option<mpsc::Receiver<Notification>>,
+    endpoint: Option<Endpoint>,
+    endpoint_display: Option<String>,
+    last_error: Option<String>,
+}
+
+/// Snapshot of the link for `daemon_status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub connected: bool,
+    pub endpoint: String,
+    pub endpoint_present: bool,
+    pub reason: Option<String>,
+    pub daemon: Option<DaemonInfo>,
+}
+
+#[derive(Debug, Default)]
+pub struct DaemonLink {
+    inner: Mutex<Inner>,
+    /// Serializes connection attempts so startup and the first `daemon_status`
+    /// share one dial instead of racing two.
+    connecting: Mutex<()>,
+}
+
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+fn info_for(client: &DaemonClient, endpoint: Option<&Endpoint>) -> Option<DaemonInfo> {
+    let ack = client.ack()?;
+    Some(DaemonInfo {
+        name: ack.server.name,
+        version: ack.server.version,
+        protocol: format!("{}.{}", ack.protocol.major, ack.protocol.minor),
+        store_id: ack.store_id,
+        head: ack.head,
+        endpoint_source: endpoint.map_or(EndpointSource::Default, |e| e.source),
+        pid: endpoint.and_then(|e| e.pid),
+        features: ack.capabilities.features,
+    })
+}
+
+impl DaemonLink {
+    pub async fn client(&self) -> Option<Arc<DaemonClient>> {
+        let g = self.inner.lock().await;
+        g.client.clone().filter(|c| !c.is_closed())
+    }
+
+    async fn status(&self) -> LinkStatus {
+        let g = self.inner.lock().await;
+        let live = g.client.as_ref().filter(|c| !c.is_closed());
+        LinkStatus {
+            connected: live.is_some(),
+            endpoint: g
+                .endpoint_display
+                .clone()
+                .unwrap_or_else(|| "(unresolved)".into()),
+            endpoint_present: g.endpoint.as_ref().is_some_and(|e| e.path.exists()),
+            reason: if live.is_some() {
+                None
+            } else {
+                g.last_error.clone()
+            },
+            daemon: live.and_then(|c| info_for(c, g.endpoint.as_ref())),
+        }
+    }
+
+    /// Connect if not already connected. Never panics; failures land in
+    /// `reason` and the UI falls back to the labelled demo transport.
+    pub async fn ensure_connected<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
+        let _attempt = self.connecting.lock().await;
+        if self.client().await.is_some() {
+            return self.status().await;
+        }
+        let home = user_home();
+        let env = std::env::var("TAMMA_HOME").ok();
+        let Some(root) = ipc::tamma_home(env.as_deref(), home.as_deref()) else {
+            let mut g = self.inner.lock().await;
+            g.last_error = Some("TAMMA_HOME is not an absolute path — using demo data".into());
+            drop(g);
+            return self.status().await;
+        };
+        let endpoint = daemon_client::discover_endpoint(&root);
+        let mut g = self.inner.lock().await;
+        let endpoint = match endpoint {
+            Ok(e) => e,
+            Err(e) => {
+                g.endpoint = None;
+                g.endpoint_display = Some(ipc::redact_home(&root, home.as_deref()));
+                g.last_error = Some(format!("tammad is not running ({e}) — using demo data"));
+                drop(g);
+                return self.status().await;
+            }
+        };
+        g.endpoint_display = Some(ipc::redact_home(&endpoint.path, home.as_deref()));
+        g.endpoint = Some(endpoint.clone());
+        drop(g);
+
+        let result =
+            DaemonClient::connect(&endpoint.path, env!("CARGO_PKG_VERSION"), CONNECT_TIMEOUT).await;
+        let mut g = self.inner.lock().await;
+        match result {
+            Ok((client, notes)) => {
+                g.client = Some(client.clone());
+                g.notes = Some(notes);
+                g.last_error = None;
+                let info = info_for(&client, g.endpoint.as_ref());
+                drop(g);
+                self.spawn_watchdog(app.clone(), client);
+                emit_bridge(
+                    app,
+                    &BridgeEvent::Connection {
+                        state: ConnectionState::Connected,
+                        daemon: info,
+                        reason: None,
+                    },
+                );
+            }
+            Err(e) => {
+                let missing = matches!(&e, ClientError::Io(io)
+                    if matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused));
+                g.last_error = Some(if missing {
+                    "tammad is not running — using demo data".into()
+                } else {
+                    format!("could not attach to tammad ({e}) — using demo data")
+                });
+                drop(g);
+            }
+        }
+        self.status().await
+    }
+
+    /// Detect daemon loss (crash, drain-complete, or shutdown) and drive the
+    /// lifecycle honestly.
+    fn spawn_watchdog<R: Runtime>(self: &Arc<Self>, app: AppHandle<R>, client: Arc<DaemonClient>) {
+        let link = self.clone();
+        tauri::async_runtime::spawn(async move {
+            client.closed().await;
+            {
+                let mut g = link.inner.lock().await;
+                if g.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                    g.client = None;
+                    g.notes = None;
+                    g.last_error = Some("tammad closed the connection".into());
+                }
+            }
+            if let Some(state) = app.try_state::<BridgeState>() {
+                if state.lifecycle() == LifecycleState::DaemonDraining {
+                    let _ = state.apply(&app, LifecycleEvent::DaemonDrained);
+                    let _ = state.apply(&app, LifecycleEvent::DaemonStopped);
+                } else {
+                    let _ = state.apply(&app, LifecycleEvent::DaemonLost);
+                }
+            }
+            emit_bridge(
+                &app,
+                &BridgeEvent::Connection {
+                    state: ConnectionState::Disconnected,
+                    daemon: None,
+                    reason: Some("tammad closed the connection".into()),
+                },
+            );
+        });
+    }
+
+    /// Start forwarding the event stream. Called by the UI after its single
+    /// `listen()` is registered, so no event can be emitted into the void.
+    pub async fn attach<R: Runtime>(&self, app: AppHandle<R>) -> Result<DaemonInfo, CommandError> {
+        let mut g = self.inner.lock().await;
+        let client = g
+            .client
+            .clone()
+            .filter(|c| !c.is_closed())
+            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad is not connected"))?;
+        let info = info_for(&client, g.endpoint.as_ref())
+            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad handshake incomplete"))?;
+        let notes = g.notes.take();
+        drop(g);
+        match notes {
+            Some(notes) => {
+                tauri::async_runtime::spawn(forward(app, client, notes));
+            }
+            None => {
+                // Already forwarding (e.g. the webview reloaded): re-hydrate so
+                // the fresh UI starts from a complete projection.
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = hydrate(&app, &client, None).await {
+                        emit_bridge(&app, &disconnected_event(&e));
+                    }
+                });
+            }
+        }
+        Ok(info)
+    }
+
+    /// Submit one validated event and translate the outcome into a receipt.
+    pub async fn submit(&self, event: NewEvent) -> Result<Receipt, CommandError> {
+        let client = self
+            .client()
+            .await
+            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad is not connected"))?;
+        let (command_id, result) = client.submit(vec![event]).await;
+        Ok(receipt_for(command_id, result))
+    }
+}
+
+pub fn receipt_for(command_id: String, result: Result<Value, ClientError>) -> Receipt {
+    match result {
+        Ok(_) => Receipt {
+            command_id,
+            state: ReceiptState::Committed,
+            reason: None,
+        },
+        Err(e) if e.outcome_unknown() => Receipt {
+            command_id,
+            state: ReceiptState::Unknown,
+            reason: Some(e.to_string()),
+        },
+        Err(e) => Receipt {
+            command_id,
+            state: ReceiptState::Denied,
+            reason: Some(match e {
+                ClientError::Rpc(rpc) => rpc.message,
+                other => other.to_string(),
+            }),
+        },
+    }
+}
+
+fn disconnected_event(e: &ClientError) -> BridgeEvent {
+    BridgeEvent::Connection {
+        state: ConnectionState::Disconnected,
+        daemon: None,
+        reason: Some(e.to_string()),
+    }
+}
+
+/// Page `(from, head]` through `events.replay`, emitting one UI batch per page.
+/// `from = None` hydrates the most recent [`HYDRATE_CAP`] events with `reset`.
+/// Returns the cursor (last seq seen).
+async fn hydrate<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &DaemonClient,
+    from: Option<u64>,
+) -> Result<u64, ClientError> {
+    let reset = from.is_none();
+    let mut cursor = match from {
+        Some(seq) => seq,
+        None => {
+            let head = client
+                .status()
+                .await
+                .ok()
+                .and_then(|s| s.get("head").and_then(Value::as_u64))
+                .or_else(|| client.ack().map(|a| a.head))
+                .unwrap_or(0);
+            head.saturating_sub(HYDRATE_CAP)
+        }
+    };
+    let mut first = true;
+    loop {
+        let page = client.replay(cursor, daemon_client::REPLAY_WINDOW).await?;
+        let advanced = page.next_after_seq > cursor;
+        cursor = cursor.max(page.next_after_seq);
+        if first || !page.events.is_empty() {
+            emit_bridge(
+                app,
+                &BridgeEvent::Events {
+                    events: page.events,
+                    high_water: cursor,
+                    reset: reset && first,
+                },
+            );
+        }
+        first = false;
+        if !page.has_more || !advanced {
+            return Ok(cursor);
+        }
+    }
+}
+
+/// Hydrate, subscribe once, then forward notifications until the connection ends.
+async fn forward<R: Runtime>(
+    app: AppHandle<R>,
+    client: Arc<DaemonClient>,
+    mut notes: mpsc::Receiver<Notification>,
+) {
+    let store_id = client.ack().map(|a| a.store_id);
+    let mut cursor = match hydrate(&app, &client, None).await {
+        Ok(c) => c,
+        Err(e) => {
+            emit_bridge(&app, &disconnected_event(&e));
+            return;
+        }
+    };
+    match client.subscribe(cursor, store_id.as_deref()).await {
+        Ok(v) => {
+            if let Some(sync) = v.get("sync") {
+                cursor = apply_sync(&app, &client, sync, cursor).await;
+            }
+        }
+        Err(e) => {
+            emit_bridge(&app, &disconnected_event(&e));
+            return;
+        }
+    }
+    while let Some(note) = notes.recv().await {
+        match note.method.as_str() {
+            "events.delta" => {
+                let mut sync = note.params.clone();
+                if let Some(obj) = sync.as_object_mut() {
+                    obj.insert("mode".into(), json!("delta"));
+                }
+                cursor = apply_sync(&app, &client, &sync, cursor).await;
+            }
+            "events.snapshot" => {
+                // The gap was too large: rebuild the projection from bounded pages.
+                cursor = hydrate(&app, &client, None).await.unwrap_or(cursor);
+            }
+            "events.reset" => {
+                let after = note
+                    .params
+                    .get("after_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(cursor);
+                cursor = hydrate(&app, &client, Some(after)).await.unwrap_or(cursor);
+            }
+            "events.error" => {
+                let message = note
+                    .params
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("subscription failed")
+                    .to_owned();
+                emit_bridge(
+                    &app,
+                    &BridgeEvent::Connection {
+                        state: ConnectionState::Disconnected,
+                        daemon: None,
+                        reason: Some(message),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn apply_sync<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &DaemonClient,
+    sync: &Value,
+    cursor: u64,
+) -> u64 {
+    let high_water = sync
+        .get("high_water")
+        .and_then(Value::as_u64)
+        .unwrap_or(cursor);
+    match sync.get("mode").and_then(Value::as_str) {
+        Some("delta") => {
+            let events: Vec<Value> = sync
+                .get("events")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !events.is_empty() {
+                emit_bridge(
+                    app,
+                    &BridgeEvent::Events {
+                        events,
+                        high_water,
+                        reset: false,
+                    },
+                );
+            }
+            cursor.max(high_water)
+        }
+        Some("snapshot") => hydrate(app, client, None).await.unwrap_or(cursor),
+        _ => cursor,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event builders (pure, validated — one DCB event per UI command)
+// ---------------------------------------------------------------------------
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn check_id(field: &str, value: &str) -> Result<(), CommandError> {
+    if valid_id(value) {
+        Ok(())
+    } else {
+        Err(err(
+            "COMMAND.INVALID_ARGUMENT",
+            format!("{field} must be 1-128 characters of [A-Za-z0-9._:-]"),
+        ))
+    }
+}
+
+fn check_text(field: &str, value: &str, max: usize) -> Result<String, CommandError> {
+    let t = value.trim();
+    if t.is_empty() {
+        return Err(err("COMMAND.INVALID_ARGUMENT", format!("{field} is empty")));
+    }
+    if t.chars().count() > max {
+        return Err(err(
+            "COMMAND.INVALID_ARGUMENT",
+            format!("{field} exceeds {max} characters"),
+        ));
+    }
+    Ok(t.to_owned())
+}
+
+fn event(event_type: &str, payload: Value, tags: &[(&str, &str)]) -> NewEvent {
+    debug_assert!(daemon_client::valid_event_type(event_type));
+    NewEvent {
+        event_type: event_type.to_owned(),
+        payload,
+        tags: tags
+            .iter()
+            .filter(|(k, v)| daemon_client::valid_tag(k, v))
+            .map(|(k, v)| Tag {
+                key: (*k).to_owned(),
+                value: (*v).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+pub fn orc_send_event(project_id: &str, text: &str) -> Result<NewEvent, CommandError> {
+    check_id("projectId", project_id)?;
+    let text = check_text("message", text, MAX_TEXT_CHARS)?;
+    Ok(event(
+        "ORC.MESSAGE.SUBMITTED",
+        json!({"projectId": project_id, "text": text, "role": "user", "author": "you", "surface": "desktop"}),
+        &[("project", project_id)],
+    ))
+}
+
+pub fn steer_event(sub_thread_id: &str, text: &str) -> Result<NewEvent, CommandError> {
+    check_id("subThreadId", sub_thread_id)?;
+    let text = check_text("steer message", text, MAX_TEXT_CHARS)?;
+    let mentions_orc = text.split_whitespace().any(|w| {
+        w.trim_end_matches([',', '.', ':', '!', '?'])
+            .eq_ignore_ascii_case("@orc")
+    });
+    Ok(event(
+        "SUBTHREAD.STEER.SUBMITTED",
+        json!({"subThreadId": sub_thread_id, "text": text, "mentionsOrc": mentions_orc, "surface": "desktop"}),
+        &[("subthread", sub_thread_id)],
+    ))
+}
+
+pub const AUTONOMY_MIN: u8 = 70;
+pub const AUTONOMY_MAX: u8 = 100;
+
+pub fn autonomy_event(value: i64) -> Result<NewEvent, CommandError> {
+    if !(i64::from(AUTONOMY_MIN)..=i64::from(AUTONOMY_MAX)).contains(&value) {
+        return Err(err(
+            "COMMAND.INVALID_ARGUMENT",
+            format!("autonomy must be an integer within {AUTONOMY_MIN}-{AUTONOMY_MAX}"),
+        ));
+    }
+    Ok(event(
+        "POLICY.AUTONOMY.CHANGED",
+        json!({"value": value, "surface": "desktop"}),
+        &[("policy", "autonomy")],
+    ))
+}
+
+pub fn completed_event(project_id: &str, completed: bool) -> Result<NewEvent, CommandError> {
+    check_id("projectId", project_id)?;
+    Ok(event(
+        "PROJECT.COMPLETION.FLAGGED",
+        json!({"projectId": project_id, "completed": completed}),
+        &[("project", project_id)],
+    ))
+}
+
+pub fn lawh_vote_event(decision_id: &str, option_id: &str) -> Result<NewEvent, CommandError> {
+    check_id("decisionId", decision_id)?;
+    check_id("optionId", option_id)?;
+    Ok(event(
+        "LAWH.DECISION.VOTED",
+        json!({"decisionId": decision_id, "optionId": option_id, "voter": "you"}),
+        &[("decision", decision_id)],
+    ))
+}
+
+pub fn lawh_lock_event(decision_id: &str, option_id: &str) -> Result<NewEvent, CommandError> {
+    check_id("decisionId", decision_id)?;
+    check_id("optionId", option_id)?;
+    Ok(event(
+        "LAWH.DECISION.LOCKED",
+        json!({"decisionId": decision_id, "optionId": option_id, "lockedBy": "you"}),
+        &[("decision", decision_id)],
+    ))
+}
+
+/// Config Studio apply. The config is an object (schema-validated in the UI
+/// and again by the daemon's resolver); the host bounds its size and shape.
+pub fn config_apply_event(config: &Value, summary: &str) -> Result<NewEvent, CommandError> {
+    let Some(obj) = config.as_object() else {
+        return Err(err(
+            "COMMAND.INVALID_ARGUMENT",
+            "config must be a JSON object",
+        ));
+    };
+    let size = serde_json::to_vec(config)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if size > MAX_CONFIG_BYTES {
+        return Err(err(
+            "COMMAND.INVALID_ARGUMENT",
+            format!("config exceeds {MAX_CONFIG_BYTES} bytes"),
+        ));
+    }
+    let summary = if summary.trim().is_empty() {
+        "Config Studio change".to_owned()
+    } else {
+        check_text("summary", summary, 200)?
+    };
+    let mut payload = Map::new();
+    payload.insert("config".into(), Value::Object(obj.clone()));
+    payload.insert("summary".into(), json!(summary));
+    payload.insert("surface".into(), json!("desktop"));
+    Ok(event(
+        "CONFIG.CHANGE.APPLIED",
+        Value::Object(payload),
+        &[("config", "studio")],
+    ))
+}
+
+pub fn config_ask_event(prompt: &str) -> Result<NewEvent, CommandError> {
+    let prompt = check_text("prompt", prompt, MAX_PROMPT_CHARS)?;
+    Ok(event(
+        "CONFIG.ASSIST.REQUESTED",
+        json!({"prompt": prompt, "surface": "desktop"}),
+        &[("config", "studio")],
+    ))
+}
+
+pub fn task_focus_event(task_id: &str, project_id: &str) -> Result<NewEvent, CommandError> {
+    check_id("taskId", task_id)?;
+    check_id("projectId", project_id)?;
+    Ok(event(
+        "ORC.FOCUS.REQUESTED",
+        json!({"taskId": task_id, "projectId": project_id}),
+        &[("project", project_id), ("task", task_id)],
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+pub type Link<'a> = State<'a, Arc<DaemonLink>>;
+
+/// Begin forwarding the event stream onto `tammad:events`.
+#[tauri::command]
+pub async fn daemon_attach<R: Runtime>(
+    app: AppHandle<R>,
+    link: Link<'_>,
+) -> Result<DaemonInfo, CommandError> {
+    link.attach(app).await
+}
+
+#[tauri::command]
+pub async fn orc_send(
+    link: Link<'_>,
+    project_id: String,
+    text: String,
+) -> Result<Receipt, CommandError> {
+    link.submit(orc_send_event(&project_id, &text)?).await
+}
+
+#[tauri::command]
+pub async fn subthread_steer(
+    link: Link<'_>,
+    sub_thread_id: String,
+    text: String,
+) -> Result<Receipt, CommandError> {
+    link.submit(steer_event(&sub_thread_id, &text)?).await
+}
+
+#[tauri::command]
+pub async fn set_autonomy(link: Link<'_>, value: i64) -> Result<Receipt, CommandError> {
+    link.submit(autonomy_event(value)?).await
+}
+
+#[tauri::command]
+pub async fn set_project_completed(
+    link: Link<'_>,
+    project_id: String,
+    completed: bool,
+) -> Result<Receipt, CommandError> {
+    link.submit(completed_event(&project_id, completed)?).await
+}
+
+#[tauri::command]
+pub async fn lawh_vote(
+    link: Link<'_>,
+    decision_id: String,
+    option_id: String,
+) -> Result<Receipt, CommandError> {
+    link.submit(lawh_vote_event(&decision_id, &option_id)?)
+        .await
+}
+
+#[tauri::command]
+pub async fn lawh_lock(
+    link: Link<'_>,
+    decision_id: String,
+    option_id: String,
+) -> Result<Receipt, CommandError> {
+    link.submit(lawh_lock_event(&decision_id, &option_id)?)
+        .await
+}
+
+#[tauri::command]
+pub async fn config_apply(
+    link: Link<'_>,
+    config: Value,
+    summary: Option<String>,
+) -> Result<Receipt, CommandError> {
+    link.submit(config_apply_event(
+        &config,
+        summary.as_deref().unwrap_or(""),
+    )?)
+    .await
+}
+
+#[tauri::command]
+pub async fn config_ask_orc(link: Link<'_>, prompt: String) -> Result<Receipt, CommandError> {
+    link.submit(config_ask_event(&prompt)?).await
+}
+
+#[tauri::command]
+pub async fn task_focus(
+    link: Link<'_>,
+    task_id: String,
+    project_id: String,
+) -> Result<Receipt, CommandError> {
+    link.submit(task_focus_event(&task_id, &project_id)?).await
+}
+
+/// Confirmed, drain-aware stop via `daemon.shutdown`. Only reports success
+/// once tammad has acknowledged the drain.
+pub async fn request_shutdown<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &BridgeState,
+    link: &DaemonLink,
+) -> Result<(), CommandError> {
+    let client = link.client().await.ok_or_else(|| {
+        err(
+            "DAEMON.NOT_CONNECTED",
+            "drain request could not be delivered: tammad is not connected",
+        )
+    })?;
+    match client.shutdown().await {
+        Ok(true) => {
+            state.apply(app, LifecycleEvent::StopDaemonRequested { confirmed: true })?;
+            emit_bridge(
+                app,
+                &BridgeEvent::Connection {
+                    state: ConnectionState::Draining,
+                    daemon: None,
+                    reason: None,
+                },
+            );
+            Ok(())
+        }
+        Ok(false) => Err(err(
+            "DAEMON.DRAIN_REFUSED",
+            "tammad did not confirm the drain request",
+        )),
+        Err(e) => Err(client_err(&e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builders_produce_daemon_valid_events() {
+        for e in [
+            orc_send_event("tamma-desktop", " hi ").unwrap(),
+            steer_event("st-1", "go @orc.").unwrap(),
+            autonomy_event(82).unwrap(),
+            completed_event("p1", true).unwrap(),
+            lawh_vote_event("lawh-14", "opt-a").unwrap(),
+            lawh_lock_event("lawh-14", "opt-a").unwrap(),
+            config_apply_event(&json!({"preset": "balanced-75"}), "").unwrap(),
+            config_ask_event("never assign coding to glm").unwrap(),
+            task_focus_event("TAM-66", "tamma-desktop").unwrap(),
+        ] {
+            assert!(
+                daemon_client::valid_event_type(&e.event_type),
+                "{}",
+                e.event_type
+            );
+            assert!(e.payload.is_object());
+            for t in &e.tags {
+                assert!(daemon_client::valid_tag(&t.key, &t.value));
+            }
+        }
+        assert_eq!(orc_send_event("p", " hi ").unwrap().payload["text"], "hi");
+        assert_eq!(
+            steer_event("st-1", "go @orc.").unwrap().payload["mentionsOrc"],
+            true
+        );
+        assert_eq!(
+            steer_event("st-1", "email me@orcs.dev").unwrap().payload["mentionsOrc"],
+            false
+        );
+    }
+
+    #[test]
+    fn builders_reject_bad_input_without_echoing_it() {
+        assert_eq!(
+            orc_send_event("p", "   ").unwrap_err().code,
+            "COMMAND.INVALID_ARGUMENT"
+        );
+        let e = orc_send_event("../../etc/passwd", "x").unwrap_err();
+        assert!(!e.message.contains("passwd"));
+        assert!(autonomy_event(69).is_err());
+        assert!(autonomy_event(101).is_err());
+        assert!(autonomy_event(70).is_ok());
+        assert!(config_apply_event(&json!([1, 2]), "").is_err());
+        let huge = json!({"blob": "x".repeat(MAX_CONFIG_BYTES)});
+        assert!(config_apply_event(&huge, "").is_err());
+        assert!(lawh_vote_event("lawh-1", "opt a").is_err());
+        assert!(config_ask_event(&"x".repeat(MAX_PROMPT_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn receipts_are_honest() {
+        let ok = receipt_for("c1".into(), Ok(json!({})));
+        assert_eq!(ok.state, ReceiptState::Committed);
+        let lost = receipt_for("c2".into(), Err(ClientError::Closed));
+        assert_eq!(lost.state, ReceiptState::Unknown);
+        let denied = receipt_for(
+            "c3".into(),
+            Err(ClientError::Rpc(daemon_client::RpcError {
+                code: daemon_client::RPC_CONFLICT,
+                message: "consistency boundary changed".into(),
+                data: None,
+            })),
+        );
+        assert_eq!(denied.state, ReceiptState::Denied);
+        assert_eq!(
+            serde_json::to_value(&denied).unwrap(),
+            json!({"commandId": "c3", "state": "denied", "reason": "consistency boundary changed"})
+        );
+    }
+
+    #[test]
+    fn bridge_events_use_namespaced_kinds() {
+        let v = serde_json::to_value(BridgeEvent::Events {
+            events: vec![json!({"seq": 1})],
+            high_water: 1,
+            reset: true,
+        })
+        .unwrap();
+        assert_eq!(v["kind"], "tammad.events");
+        assert_eq!(v["highWater"], 1);
+        assert_eq!(v["reset"], true);
+        let v = serde_json::to_value(BridgeEvent::Connection {
+            state: ConnectionState::Draining,
+            daemon: None,
+            reason: None,
+        })
+        .unwrap();
+        assert_eq!(v, json!({"kind": "tammad.connection", "state": "draining"}));
+    }
+
+    /// End-to-end through the bridge's own submit path: a UI command becomes a
+    /// committed DCB event that streams back as a delta.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ui_command_round_trips_through_a_live_socket() {
+        let daemon = daemon_client::tests::mock::spawn("link").await;
+        let (client, mut notes) =
+            DaemonClient::connect(&daemon.socket, "0.1.0", Duration::from_secs(2))
+                .await
+                .unwrap();
+        let link = DaemonLink::default();
+        link.inner.lock().await.client = Some(client.clone());
+
+        let receipt = link
+            .submit(orc_send_event("tamma-desktop", "ship it").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(receipt.state, ReceiptState::Committed);
+        let delta = tokio::time::timeout(Duration::from_secs(2), notes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev = &delta.params["events"][0];
+        assert_eq!(ev["type"], "ORC.MESSAGE.SUBMITTED");
+        assert_eq!(ev["command_id"], receipt.command_id.as_str());
+        assert_eq!(ev["payload"]["text"], "ship it");
+        assert_eq!(ev["tags"][0]["key"], "project");
+
+        // After the daemon goes away, commands fail with a structured error.
+        assert!(client.shutdown().await.unwrap());
+        client.closed().await;
+        let e = link
+            .submit(orc_send_event("tamma-desktop", "late").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "DAEMON.NOT_CONNECTED");
+        let _ = std::fs::remove_dir_all(&daemon.root);
+    }
+}

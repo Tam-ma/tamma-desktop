@@ -10,6 +10,16 @@ fn main() {
             "stop_daemon",
             "open_externally",
             "set_close_behavior",
+            "daemon_attach",
+            "orc_send",
+            "subthread_steer",
+            "set_autonomy",
+            "set_project_completed",
+            "lawh_vote",
+            "lawh_lock",
+            "config_apply",
+            "config_ask_orc",
+            "task_focus",
         ]),
     ))
     .expect("failed to run tauri-build");

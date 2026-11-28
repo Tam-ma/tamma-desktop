@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-daemon-attach"
+description = "Enables the daemon_attach command without any pre-configured scope."
+commands.allow = ["daemon_attach"]
+
+[[permission]]
+identifier = "deny-daemon-attach"
+description = "Denies the daemon_attach command without any pre-configured scope."
+commands.deny = ["daemon_attach"]

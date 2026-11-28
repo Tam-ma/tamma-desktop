@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-subthread-steer"
+description = "Enables the subthread_steer command without any pre-configured scope."
+commands.allow = ["subthread_steer"]
+
+[[permission]]
+identifier = "deny-subthread-steer"
+description = "Denies the subthread_steer command without any pre-configured scope."
+commands.deny = ["subthread_steer"]

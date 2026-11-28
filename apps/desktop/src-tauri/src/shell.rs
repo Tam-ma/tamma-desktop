@@ -85,6 +85,18 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
 pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
 
+    // Attach to a running tammad in the background so the first paint never
+    // waits on the socket; the UI's `daemon_status` joins this same attempt.
+    {
+        let h = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(link) = h.try_state::<std::sync::Arc<crate::daemon_link::DaemonLink>>() {
+                let link = link.inner().clone();
+                let _ = link.ensure_connected(&h).await;
+            }
+        });
+    }
+
     // Tray status is generic: never prompt/code content (D5-1 AC4).
     let tray_items = tamma_items(app)?;
     let menu = Menu::with_items(app, &as_refs(&tray_items))?;

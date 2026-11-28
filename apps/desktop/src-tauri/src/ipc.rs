@@ -6,12 +6,13 @@
 //!   daemon, filesystem, shell or keychain.
 //! - Errors are structured `{ code, message }` and never echo secret input.
 
+use crate::daemon_link::{self, DaemonInfo, DaemonLink};
 use crate::deep_link::{self, DeepLinkRoute};
 use crate::external::{self, ExternalTarget};
 use crate::lifecycle::{self, CloseBehavior, DaemonEffect, LifecycleEvent, LifecycleState};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 /// The single multiplexed host→UI event channel.
@@ -182,7 +183,7 @@ pub fn route_deep_link<R: Runtime>(app: &AppHandle<R>, raw: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Daemon endpoint discovery (D1-1 conventions; the client protocol lands there)
+// Daemon endpoint discovery (D1-1 conventions; the live client is `daemon_link`)
 // ---------------------------------------------------------------------------
 
 /// Canonical state root: `TAMMA_HOME` if absolute, else `~/.tamma`.
@@ -206,10 +207,6 @@ pub fn redact_home(path: &Path, user_home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
-fn user_home() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStatus {
@@ -219,38 +216,8 @@ pub struct DaemonStatus {
     pub endpoint_present: bool,
     pub reason: Option<String>,
     pub lifecycle: LifecycleState,
-}
-
-fn discover_daemon(lifecycle: LifecycleState) -> DaemonStatus {
-    let home = user_home();
-    let env = std::env::var("TAMMA_HOME").ok();
-    let Some(root) = tamma_home(env.as_deref(), home.as_deref()) else {
-        return DaemonStatus {
-            connected: false,
-            endpoint: "(unresolved)".into(),
-            endpoint_present: false,
-            reason: Some("TAMMA_HOME is not an absolute path".into()),
-            lifecycle,
-        };
-    };
-    let (endpoint, present) = if cfg!(windows) {
-        (r"\\.\pipe\tamma-<user-sid>".to_owned(), false)
-    } else {
-        let sock = root.join("daemon.sock");
-        (redact_home(&sock, home.as_deref()), sock.exists())
-    };
-    let reason = if present {
-        "tammad endpoint found; the desktop daemon client lands with D1-1 — using demo transport"
-    } else {
-        "tammad is not running — using demo transport"
-    };
-    DaemonStatus {
-        connected: false,
-        endpoint,
-        endpoint_present: present,
-        reason: Some(reason.into()),
-        lifecycle,
-    }
+    /// Negotiated daemon identity; `None` unless `connected`.
+    pub daemon: Option<DaemonInfo>,
 }
 
 // ---------------------------------------------------------------------------
@@ -278,12 +245,21 @@ pub fn shell_info(state: State<'_, BridgeState>) -> ShellInfo {
     }
 }
 
+/// Resolve and (re)attach to `tammad`. A missing daemon is not an error: the
+/// UI falls back to its clearly labelled demo transport.
 #[tauri::command]
-pub fn daemon_status<R: Runtime>(app: AppHandle<R>, state: State<'_, BridgeState>) -> DaemonStatus {
-    if state.lifecycle() == LifecycleState::Starting {
+pub async fn daemon_status<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, BridgeState>,
+    link: State<'_, Arc<DaemonLink>>,
+) -> Result<DaemonStatus, CommandError> {
+    if matches!(
+        state.lifecycle(),
+        LifecycleState::Starting | LifecycleState::Detached | LifecycleState::Failed
+    ) {
         let _ = state.apply(&app, LifecycleEvent::BeginConnect);
     }
-    let status = discover_daemon(state.lifecycle());
+    let status = link.inner().ensure_connected(&app).await;
     if state.lifecycle() == LifecycleState::Connecting {
         let event = if status.connected {
             LifecycleEvent::DaemonAttached
@@ -292,10 +268,14 @@ pub fn daemon_status<R: Runtime>(app: AppHandle<R>, state: State<'_, BridgeState
         };
         let _ = state.apply(&app, event);
     }
-    DaemonStatus {
+    Ok(DaemonStatus {
+        connected: status.connected,
+        endpoint: status.endpoint,
+        endpoint_present: status.endpoint_present,
+        reason: status.reason,
         lifecycle: state.lifecycle(),
-        ..status
-    }
+        daemon: status.daemon,
+    })
 }
 
 #[tauri::command]
@@ -319,21 +299,23 @@ pub fn quit_ui<R: Runtime>(
     Ok(())
 }
 
-/// Governed, drain-aware daemon stop. Requires explicit confirmation.
+/// Governed, drain-aware daemon stop. Requires explicit confirmation and an
+/// attached daemon; succeeds only once `tammad` confirms `daemon.shutdown`.
 #[tauri::command]
-pub fn stop_daemon(state: State<'_, BridgeState>, confirmed: bool) -> Result<(), CommandError> {
+pub async fn stop_daemon<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, BridgeState>,
+    link: State<'_, Arc<DaemonLink>>,
+    confirmed: bool,
+) -> Result<(), CommandError> {
     // Validate (confirmation + attached state) without committing: the state
-    // only moves to `daemon_draining` once the drain request is delivered.
+    // only moves to `daemon_draining` once the drain request is acknowledged.
     let t = lifecycle::transition(
         state.lifecycle(),
         LifecycleEvent::StopDaemonRequested { confirmed },
     )?;
     debug_assert_eq!(t.daemon, DaemonEffect::RequestDrain);
-    // The drain RPC is a D1-1 client call; until it exists we must not pretend.
-    Err(CommandError::new(
-        "DAEMON.CLIENT_UNAVAILABLE",
-        "drain request could not be delivered: the tammad client is not available yet",
-    ))
+    daemon_link::request_shutdown(&app, &state, &link).await
 }
 
 #[tauri::command]
@@ -461,12 +443,5 @@ mod tests {
             redact_home(Path::new("/srv/tamma/daemon.sock"), Some(home)),
             "/srv/tamma/daemon.sock"
         );
-    }
-
-    #[test]
-    fn discovery_never_claims_a_connection_without_a_handshake() {
-        let s = discover_daemon(LifecycleState::Connecting);
-        assert!(!s.connected);
-        assert!(s.reason.is_some());
     }
 }
