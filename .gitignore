@@ -1,0 +1,33 @@
+# Rust / Cargo
+/target
+Cargo.lock.bak
+**/*.rs.bk
+
+# Node / pnpm / Svelte / Tauri
+node_modules/
+.svelte-kit/
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+
+# Local runtime state & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.mobileprovision
+.tamma/
+*.db
+*.db-wal
+*.db-shm
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

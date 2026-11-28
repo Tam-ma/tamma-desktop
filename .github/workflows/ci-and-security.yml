@@ -1,0 +1,95 @@
+name: CI & Public Repo Security Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  secret-and-instance-guard:
+    name: No-Secret & No-Instance Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Reject Personal Paths & Private Instance URLs
+        run: |
+          set -euo pipefail
+          # Reject local home-dir paths or private credentials committed into source/config
+          if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|C:\\\\Users\\\\[a-zA-Z0-9._-]+\\\\|sk-ant-|sk-proj-|ghp_[A-Za-z0-9]{20,}|lin_api_)' -- ':!docs/' ':!.github/workflows/ci-and-security.yml'; then
+            echo "::error::Found personal machine path or raw secret token in non-doc files!"
+            exit 1
+          fi
+          echo "No-secret & no-instance check passed."
+
+  docs-link-audit:
+    name: Docs Relative Link Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Relative Markdown Links
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          root = os.getcwd()
+          broken = []
+          total = 0
+          for dp, _, fns in os.walk(root):
+              if ".git" in dp or "node_modules" in dp or "target" in dp:
+                  continue
+              for fn in fns:
+                  if not fn.endswith(".md"):
+                      continue
+                  p = os.path.join(dp, fn)
+                  txt = open(p, encoding="utf-8").read()
+                  for m in re.finditer(r'\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)', txt):
+                      href = m.group(1).strip()
+                      if href.startswith(("http://", "https://", "mailto:", "tamma://")):
+                          continue
+                      total += 1
+                      target = os.path.normpath(os.path.join(dp, href))
+                      if not os.path.exists(target):
+                          broken.append((os.path.relpath(p, root), href))
+          print(f"Checked {total} relative links; broken={len(broken)}")
+          for b in broken[:20]:
+              print("BROKEN:", b)
+          if broken:
+              sys.exit(1)
+          PY
+
+  rust-workspace:
+    name: Rust Build, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Cargo Workspace
+        id: check
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.has_cargo == 'true'
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.has_cargo == 'true'
+      - name: Format, Clippy & Test
+        if: steps.check.outputs.has_cargo == 'true'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
