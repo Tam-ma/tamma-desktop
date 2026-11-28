@@ -202,6 +202,9 @@ pub fn stacked_repo(base: &Path) -> PathBuf {
     let repo = base.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // Repo-local identity: clean CI runners have no user config.
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(repo.join("README.md"), "# Demo\n").unwrap();
     std::fs::create_dir_all(repo.join("docs")).unwrap();
     std::fs::write(

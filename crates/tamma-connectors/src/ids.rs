@@ -132,6 +132,8 @@ pub fn normalize_host(raw: &str) -> Result<String> {
 pub fn validate_account_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()
         && id.len() <= 64
+        && !id.starts_with('.')
+        && !id.contains("..")
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'));
@@ -139,7 +141,7 @@ pub fn validate_account_id(id: &str) -> Result<()> {
         Ok(())
     } else {
         Err(ConnectorError::invalid(format!(
-            "invalid account id `{}`: expected 1-64 of [A-Za-z0-9_.@-]",
+            "invalid account id `{}`: expected 1-64 of [A-Za-z0-9_.@-], not starting with `.` or containing `..`",
             id.chars().take(80).collect::<String>()
         )))
     }
@@ -202,6 +204,14 @@ pub fn account_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_ids_cannot_traverse() {
+        for bad in [".", "..", "../x", ".hidden", "a..b", "a/b", ""] {
+            assert!(validate_account_id(bad).is_err(), "{bad}");
+        }
+        assert!(validate_account_id("gh-work.alice@corp").is_ok());
+    }
 
     #[test]
     fn hosts_normalize_and_reject_tricks() {

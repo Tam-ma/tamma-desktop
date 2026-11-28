@@ -168,6 +168,24 @@ pub fn restack_leg(
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = git.cmd(repo).args(["worktree", "prune"]).run_allow_fail();
     };
+    // Rewriting commits needs a committer identity (repo-local or user config is inherited);
+    // fail clearly instead of mislabeling git's refusal as a conflict.
+    match git.has_identity(&tmp) {
+        Ok(true) => {}
+        Ok(false) => {
+            cleanup(git);
+            return Err(ConnectorError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                codes::GIT_IDENTITY,
+                "git has no committer identity for this repository; set user.name and user.email",
+            )
+            .with_detail(serde_json::json!({"branch": branch})));
+        }
+        Err(e) => {
+            cleanup(git);
+            return Err(e.into());
+        }
+    }
     let rebase = git
         .cmd(&tmp)
         .args(["rebase", "--no-autostash", "--onto", new_base, old_base])
@@ -180,13 +198,24 @@ pub fn restack_leg(
         }
     };
     if !rebase.success() {
+        // Only unmerged paths are a conflict; anything else is a git failure surfaced as is.
+        let unmerged = git
+            .cmd(&tmp)
+            .args(["diff", "--name-only", "--diff-filter=U"])
+            .run_allow_fail()
+            .map(|o| o.text())
+            .unwrap_or_default();
         let _ = git.cmd(&tmp).args(["rebase", "--abort"]).run_allow_fail();
         cleanup(git);
-        return Err(ConnectorError::conflict(
-            codes::RESTACK_CONFLICT,
-            format!("restacking `{branch}` onto its parent conflicts; resolve it manually"),
-        )
-        .with_detail(serde_json::json!({"branch": branch})));
+        if !unmerged.is_empty() || rebase.stderr.contains("CONFLICT") {
+            let files: Vec<&str> = unmerged.lines().take(50).collect();
+            return Err(ConnectorError::conflict(
+                codes::RESTACK_CONFLICT,
+                format!("restacking `{branch}` onto its parent conflicts; resolve it manually"),
+            )
+            .with_detail(serde_json::json!({"branch": branch, "conflicted_paths": files})));
+        }
+        return Err(git_failure(branch, "rebase", &rebase.stderr));
     }
     let new_tip = match git.head(&tmp) {
         Ok(Some(h)) => h,
@@ -220,6 +249,22 @@ pub fn restack_leg(
         )),
         Err(e) => Err(e.into()),
     }
+}
+
+/// A non-conflict git failure with its (redacted, bounded) stderr.
+fn git_failure(branch: &str, op: &str, stderr: &str) -> ConnectorError {
+    let detail = tamma_core::redact::sanitize(stderr, 600);
+    let code = if stderr.contains("tell me who you are") || stderr.contains("empty ident") {
+        codes::GIT_IDENTITY
+    } else {
+        codes::GIT_FAILED
+    };
+    ConnectorError::coded(
+        tamma_core::ErrorCode::Internal,
+        code,
+        format!("git {op} failed while restacking `{branch}`: {detail}"),
+    )
+    .with_detail(serde_json::json!({"branch": branch, "stderr": detail}))
 }
 
 #[cfg(test)]

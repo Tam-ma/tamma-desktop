@@ -109,7 +109,14 @@ impl FileVault {
 
     fn account_dir(&self, account_id: &str) -> Result<PathBuf> {
         validate_account_id(account_id)?;
-        Ok(self.root.join(account_id))
+        // Defense in depth: exactly one normal path component, directly under the root.
+        let mut parts = std::path::Path::new(account_id).components();
+        match (parts.next(), parts.next()) {
+            (Some(std::path::Component::Normal(_)), None) => Ok(self.root.join(account_id)),
+            _ => Err(ConnectorError::invalid(
+                "account id must be a single path component",
+            )),
+        }
     }
 }
 
@@ -172,7 +179,13 @@ impl SecretVault for FileVault {
         let keep_name = keep.map(|g| format!("cred-{g}.secret"));
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if Some(&name) != keep_name.as_ref() {
+            // Only vault-owned files: `cred-<generation>.secret` and staging leftovers.
+            let owned = name.starts_with(".stage-")
+                || name
+                    .strip_prefix("cred-")
+                    .and_then(|r| r.strip_suffix(".secret"))
+                    .is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()));
+            if owned && Some(&name) != keep_name.as_ref() {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -287,6 +300,22 @@ fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_vault_prune_only_touches_its_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = FileVault::open(dir.path().join("vault")).unwrap();
+        v.stage("acct", 1, &Secret::new("s1").unwrap()).unwrap();
+        v.stage("acct", 2, &Secret::new("s2").unwrap()).unwrap();
+        let foreign = dir.path().join("vault/acct/notes.txt");
+        std::fs::write(&foreign, "keep").unwrap();
+        v.prune("acct", Some(2)).unwrap();
+        assert!(foreign.exists());
+        assert!(!dir.path().join("vault/acct/cred-1.secret").exists());
+        assert!(dir.path().join("vault/acct/cred-2.secret").exists());
+        assert!(v.prune("..", None).is_err());
+        assert!(v.stage(".", 1, &Secret::new("x").unwrap()).is_err());
+    }
 
     #[test]
     fn secret_debug_is_redacted() {

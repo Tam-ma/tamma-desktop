@@ -400,3 +400,32 @@ fn stack_merge_verifies_heads_and_restack_rebases_children() {
     let listed = fx.call("stack.list", json!({"repo_path": repo_s}));
     assert_eq!(listed["stacks"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn only_real_rebase_conflicts_are_restack_conflicts() {
+    let fx = Fx::new();
+    let repo = stacked_repo(fx.dir.path());
+    let repo_s = repo.to_string_lossy().to_string();
+    let created = fx.call(
+        "stack.create",
+        json!({"repo_path": repo_s, "trunk": "main", "legs": [{"branch": "feat-a"}]}),
+    );
+    let stack_id = created["stack"]["stack_id"].as_str().unwrap().to_owned();
+    // Trunk edits the same file feat-a added: a genuine conflict.
+    common::git(&repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("a.txt"), "trunk\n").unwrap();
+    common::git(&repo, &["add", "."]);
+    common::git(&repo, &["commit", "-q", "-m", "conflicting"]);
+    let before = rev(&repo, "feat-a");
+    let e = fx.err("stack.restack", json!({"stack_id": stack_id}));
+    assert_eq!(e.stable_code(), Some("STACK.RESTACK_CONFLICT"));
+    assert_eq!(
+        e.data.as_ref().unwrap()["conflicted_paths"],
+        json!(["a.txt"])
+    );
+    assert_eq!(
+        rev(&repo, "feat-a"),
+        before,
+        "a failed restack never moves the branch"
+    );
+}

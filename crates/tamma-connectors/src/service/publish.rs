@@ -336,6 +336,7 @@ impl Connectors {
         url: &str,
         project: &str,
         document_id: &str,
+        ops: &[String],
     ) -> Result<Option<Remote>> {
         let first = model::PROJECT_DOCUMENTS_FIRST;
         self.budgets
@@ -354,7 +355,10 @@ impl Connectors {
             .into_iter()
             .flatten()
             .filter_map(remote_of)
-            .find(|d| marker_field(&d.content, "document_id").as_deref() == Some(document_id)))
+            .find(|d| {
+                marker_field(&d.content, "document_id").as_deref() == Some(document_id)
+                    && marker_field(&d.content, "op").is_some_and(|op| ops.contains(&op))
+            }))
     }
 
     /// Retains a remote edit as a proposal (idempotent per remote body).
@@ -420,10 +424,30 @@ impl Connectors {
         let mut publication = self.read(|c| find_publication(c, &acct, &project, &source.key))?;
         if publication.is_none() {
             // Lost create response: adopt the marked remote document instead of creating twice.
-            if let Some(remote) = self.find_marked(&account, &url, &project, &source.document_id)? {
+            // Only a document carrying the op id of a create *this daemon* dispatched with an
+            // unknown outcome (same account, project and source key) is adopted; a marker
+            // anyone could paste into Linear is never trusted on its own.
+            let target = format!("publication:{acct}:{project}:{}", source.key);
+            let ambiguous: Vec<String> = self.read(|c| {
+                let mut stmt = c.prepare_cached(
+                    "SELECT command_id FROM outbox_mutations
+                     WHERE scope = 'tracker.linear.doc.publish' AND account_id = ?1 AND target = ?2
+                       AND state IN ('uncertain', 'dispatched')",
+                )?;
+                let rows = stmt.query_map(params![acct, target], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })?;
+            let found = if ambiguous.is_empty() {
+                None
+            } else {
+                self.find_marked(&account, &url, &project, &source.document_id, &ambiguous)?
+            };
+            if let Some(remote) = found {
                 let pid = format!("pub_{}", uuid::Uuid::now_v7().simple());
                 let now = tamma_core::now_rfc3339();
-                let rev = marker_field(&remote.content, "revision").unwrap_or_default();
+                // The remote revision claim is not trusted: an unknown revision forces the next
+                // publish to compare bodies and republish the accepted source.
+                let rev = String::new();
                 let rec = Publication {
                     publication_id: pid,
                     account_id: acct.clone(),
@@ -448,7 +472,12 @@ impl Connectors {
                         params![r2.publication_id, r2.account_id, r2.target_scope, r2.source_key, r2.remote_document_id,
                                 r2.title, r2.last_revision, r2.remote_body_digest, body, r2.remote_version, op, now],
                     )?;
-                    doc_event(&r2, "recovered", &rev, json!({})).emit(tx)
+                    tx.execute(
+                        "UPDATE outbox_mutations SET state = 'settled', detail = 'recovered from provenance marker',
+                            updated_at = ?3 WHERE scope = 'tracker.linear.doc.publish' AND command_id = ?1 AND target = ?2",
+                        params![op, target, now],
+                    )?;
+                    doc_event(&r2, "recovered", "unknown", json!({})).emit(tx)
                 })?;
                 publication = Some(rec);
             }
@@ -507,7 +536,8 @@ impl Connectors {
             Mutation {
                 scope: "tracker.linear.doc.publish",
                 principal,
-                command_id,
+                // The rendered marker's op id is the outbox command id (recovery key).
+                command_id: Some(op_id.clone()),
                 params: raw_params,
                 action_key: "effect:tracker.issue.update",
                 confirmed,

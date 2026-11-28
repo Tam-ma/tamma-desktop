@@ -44,6 +44,8 @@ pub mod codes {
     pub const STACK_DRIFT: &str = "STACK.DRIFT";
     pub const STACK_INVALID: &str = "STACK.INVALID";
     pub const RESTACK_CONFLICT: &str = "STACK.RESTACK_CONFLICT";
+    pub const GIT_IDENTITY: &str = "STACK.GIT_IDENTITY_REQUIRED";
+    pub const GIT_FAILED: &str = "STACK.GIT_FAILED";
     pub const PUBLISH_NOT_ACCEPTED: &str = "PUBLISH.NOT_ACCEPTED";
     pub const PUBLISH_CONFLICT: &str = "PUBLISH.REMOTE_CONFLICT";
     pub const PUBLISH_TOMBSTONED: &str = "PUBLISH.TOMBSTONED";

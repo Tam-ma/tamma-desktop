@@ -169,7 +169,7 @@ fn approved_revisions_publish_and_remote_edits_become_proposals() {
         "tracker.linear.doc.publish",
         json!({"linear_project_id": demo.project, "repo": src}),
     );
-    assert_eq!(out["status"], "unchanged", "{out}");
+    assert_eq!(out["status"], "updated", "{out}");
     assert_eq!(fx.fake.linear_documents().len(), 1);
     let doc = &fx.fake.linear_documents()[0];
     assert!(doc["content"]
