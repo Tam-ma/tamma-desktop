@@ -1,0 +1,47 @@
+import type { ServerHello } from "@tamma/document-contracts";
+import type { CommandArgs, CommandName, CommandResult, DaemonEvent, DaemonStatus } from "./types";
+
+export type Unsubscribe = () => void;
+export type EventSink = (event: DaemonEvent) => void;
+
+export interface ConnectionInfo {
+  /** Where daemon data comes from. `demo` is always labelled as such in the UI. */
+  source: "tammad" | "demo";
+  /** Whether native shell commands (tray, quit, deep links) are available. */
+  native: boolean;
+  handshake: ServerHello;
+  daemonStatus: DaemonStatus | null;
+  note: string;
+}
+
+/**
+ * The one boundary between the UI and the outside world. Exactly one
+ * transport is active per app instance, owned by the singleton daemon store.
+ */
+export interface Transport {
+  readonly name: string;
+  connect(): Promise<ConnectionInfo>;
+  /** Subscribe the single app-level sink. Implementations must support exactly one. */
+  subscribe(sink: EventSink): Promise<Unsubscribe>;
+  request<K extends CommandName>(command: K, args: CommandArgs<K>): Promise<CommandResult<K>>;
+  close(): void;
+}
+
+export class TransportError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "TransportError";
+  }
+}
+
+export function toTransportError(e: unknown): TransportError {
+  if (e instanceof TransportError) return e;
+  if (typeof e === "object" && e !== null && "code" in e && "message" in e) {
+    const { code, message } = e as { code: unknown; message: unknown };
+    return new TransportError(String(code), String(message));
+  }
+  return new TransportError("TRANSPORT.UNKNOWN", e instanceof Error ? e.message : String(e));
+}

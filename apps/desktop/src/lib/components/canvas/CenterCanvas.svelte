@@ -1,0 +1,34 @@
+<script lang="ts">
+  import { Pane, PaneGroup, PaneResizer } from "paneforge";
+  import { LOCKED_SIZES, ui } from "../../stores/ui.svelte";
+  import DockStrip from "../dock/DockStrip.svelte";
+  import SubThreadDock from "../dock/SubThreadDock.svelte";
+  import OrcThread from "./OrcThread.svelte";
+  import TopBar from "./TopBar.svelte";
+
+  let { heightPx = 800 }: { heightPx?: number } = $props();
+  // Locked 210 px dock default, expressed as a share of the canvas height.
+  const dockPct = $derived(Math.min(60, Math.max(15, (LOCKED_SIZES.dockPx / Math.max(heightPx, 1)) * 100)));
+</script>
+
+<section class="flex h-full min-h-0 min-w-0 flex-col bg-bg" aria-label="Main orc thread canvas" data-focus-region tabindex="-1" data-testid="center-canvas">
+  <TopBar />
+  <div class="min-h-0 flex-1">
+    {#if ui.dockMode === "maximized" && ui.showDock}
+      <SubThreadDock />
+    {:else}
+      <PaneGroup direction="vertical">
+        <Pane order={1} minSize={30}>
+          <OrcThread />
+        </Pane>
+        {#if ui.showDock}
+          <PaneResizer />
+          <Pane order={2} defaultSize={dockPct} minSize={12} maxSize={75}>
+            <SubThreadDock />
+          </Pane>
+        {/if}
+      </PaneGroup>
+    {/if}
+  </div>
+  {#if ui.showDockStrip}<DockStrip />{/if}
+</section>

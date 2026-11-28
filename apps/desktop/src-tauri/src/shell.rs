@@ -1,0 +1,243 @@
+//! Native shell wiring: menu, tray, deep links, detach-on-close and the
+//! navigation guard that keeps remote content out of the privileged webview.
+
+use crate::ipc::{self, BridgeState, MenuAction, ShellEvent};
+use crate::lifecycle::{CloseBehavior, LifecycleEvent};
+use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
+use tauri::tray::TrayIconBuilder;
+use tauri::{App, AppHandle, Manager, RunEvent, Runtime, Window, WindowEvent};
+use url::Url;
+
+/// Only bundled app assets (and the Vite dev server in debug builds) may be
+/// loaded into the privileged main webview.
+pub fn is_allowed_navigation(url: &Url, dev: bool) -> bool {
+    match (url.scheme(), url.host_str()) {
+        ("tauri", Some("localhost")) => true,
+        ("http" | "https", Some("tauri.localhost")) => true,
+        ("http", Some("localhost")) if dev => url.port() == Some(1420),
+        _ => false,
+    }
+}
+
+pub fn navigation_guard<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("tamma-nav-guard")
+        .on_navigation(|_webview, url| is_allowed_navigation(url, cfg!(debug_assertions)))
+        .build()
+}
+
+/// The Tamma items shared by the tray menu and the app-menu submenu.
+fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<MenuItemKind<R>>> {
+    use MenuAction as A;
+    let item = |a: MenuAction| -> tauri::Result<MenuItemKind<R>> {
+        Ok(MenuItemKind::MenuItem(MenuItem::with_id(
+            manager,
+            a.id(),
+            a.label(),
+            true,
+            None::<&str>,
+        )?))
+    };
+    let sep = || -> tauri::Result<MenuItemKind<R>> {
+        Ok(MenuItemKind::Predefined(PredefinedMenuItem::separator(
+            manager,
+        )?))
+    };
+    Ok(vec![
+        item(A::Open)?,
+        item(A::NewWorkflow)?,
+        item(A::Inbox)?,
+        item(A::CommandPalette)?,
+        item(A::Settings)?,
+        item(A::OpenInTerminal)?,
+        sep()?,
+        item(A::StopDaemon)?,
+        sep()?,
+        item(A::QuitUi)?,
+    ])
+}
+
+fn as_refs<R: Runtime>(items: &[MenuItemKind<R>]) -> Vec<&dyn IsMenuItem<R>> {
+    items.iter().map(|i| i as &dyn IsMenuItem<R>).collect()
+}
+
+fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    let Some(action) = MenuAction::from_id(id) else {
+        return;
+    };
+    match action {
+        MenuAction::QuitUi => {
+            if let Some(state) = app.try_state::<BridgeState>() {
+                if state.apply(app, LifecycleEvent::QuitUiRequested).is_ok() {
+                    app.exit(0);
+                }
+            }
+        }
+        MenuAction::Open => ipc::show_main_window(app),
+        // Everything else (including Stop daemon, which needs an in-app
+        // confirmation with busy-workflow reporting) is routed to the UI.
+        other => {
+            ipc::show_main_window(app);
+            ipc::emit(app, &ShellEvent::Menu { action: other });
+        }
+    }
+}
+
+pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = app.handle().clone();
+
+    // Tray status is generic: never prompt/code content (D5-1 AC4).
+    let tray_items = tamma_items(app)?;
+    let menu = Menu::with_items(app, &as_refs(&tray_items))?;
+    let mut tray = TrayIconBuilder::with_id("tamma-tray")
+        .tooltip("TammaDesktop")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray = tray.icon(icon);
+    }
+    // Some Linux desktops have no tray; the app menu remains the fallback.
+    if let Err(e) = tray.build(app) {
+        eprintln!("tray unavailable on this desktop: {e}");
+    }
+    // Keep the platform default app menu (Edit → copy/paste/select-all are
+    // required for text input on macOS) and add Tamma's items as a submenu.
+    let app_menu = Menu::default(app.handle())?;
+    let tamma = tamma_items(app)?;
+    app_menu.append(&Submenu::with_items(app, "Tamma", true, &as_refs(&tamma))?)?;
+    app.set_menu(app_menu)?;
+    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+
+    {
+        use tauri_plugin_deep_link::DeepLinkExt;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Err(e) = app.deep_link().register_all() {
+            eprintln!("tamma:// registration failed: {e}");
+        }
+        let h = handle.clone();
+        app.deep_link().on_open_url(move |event| {
+            for url in event.urls() {
+                ipc::show_main_window(&h);
+                ipc::route_deep_link(&h, url.as_str());
+            }
+        });
+        if let Ok(Some(urls)) = app.deep_link().get_current() {
+            for url in urls {
+                ipc::route_deep_link(&handle, url.as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Second launches (and their deep links, forwarded by the single-instance
+/// plugin's `deep-link` feature) focus the existing instance.
+pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, _cwd: String) {
+    ipc::show_main_window(app);
+}
+
+/// Closing the window detaches: it hides or destroys the webview according to
+/// the validated setting, and never stops `tammad`.
+pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if let WindowEvent::CloseRequested { api, .. } = event {
+        let app = window.app_handle();
+        let Some(state) = app.try_state::<BridgeState>() else {
+            return;
+        };
+        let _ = state.apply(app, LifecycleEvent::WindowCloseRequested);
+        if state.close_behavior() == CloseBehavior::Hide {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+    }
+}
+
+pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
+    match event {
+        // Last window destroyed without an explicit Quit UI: stay resident in
+        // the tray. An explicit `app.exit(code)` carries `Some(code)`.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => ipc::show_main_window(app),
+        _ => {
+            let _ = app;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn navigation_allows_only_bundled_assets() {
+        assert!(is_allowed_navigation(
+            &u("tauri://localhost/index.html"),
+            false
+        ));
+        assert!(is_allowed_navigation(&u("http://tauri.localhost/"), false));
+        assert!(!is_allowed_navigation(&u("https://evil.example/"), false));
+        assert!(!is_allowed_navigation(&u("http://localhost:1420/"), false));
+        assert!(!is_allowed_navigation(&u("file:///etc/passwd"), true));
+    }
+
+    #[test]
+    fn dev_server_allowed_only_in_dev_on_its_port() {
+        assert!(is_allowed_navigation(&u("http://localhost:1420/"), true));
+        assert!(!is_allowed_navigation(&u("http://localhost:8080/"), true));
+    }
+
+    #[test]
+    fn capability_grants_no_generic_privileged_plugins() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/main-window.json")).unwrap();
+        let perms: Vec<&str> = cap["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().expect("permissions are plain identifiers"))
+            .collect();
+        for p in &perms {
+            for banned in [
+                "fs:",
+                "shell:",
+                "opener:",
+                "keychain",
+                "stronghold",
+                "deep-link:",
+                "http:",
+                "process:",
+                "updater:",
+                "core:default",
+                "core:webview",
+                "core:window",
+            ] {
+                assert!(
+                    !p.starts_with(banned) && !p.contains(banned),
+                    "{p} grants {banned}"
+                );
+            }
+        }
+        assert!(perms.contains(&"core:event:allow-listen"));
+    }
+
+    #[test]
+    fn csp_is_restrictive() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let csp = conf["app"]["security"]["csp"].as_str().unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'self'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("frame-src 'none'"));
+        assert!(!csp.contains("unsafe-eval"));
+        assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+        assert_eq!(conf["app"]["withGlobalTauri"], false);
+    }
+}

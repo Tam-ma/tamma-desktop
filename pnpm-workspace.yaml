@@ -1,5 +1,6 @@
 packages:
   - "packages/*"
+  - "apps/*"
 
 # esbuild (via tsx/vitest) runs a postinstall that only verifies its native binary.
 allowBuilds:
