@@ -47,7 +47,7 @@ const MAX_SUBSCRIPTIONS: usize = 16;
 const MAX_ATTACHMENTS: usize = 16;
 
 /// Features added by this daemon on top of the core protocol set.
-const EXTRA_FEATURES: &[&str] = &["worktree", "pty", "providers", "workflows"];
+const EXTRA_FEATURES: &[&str] = &["worktree", "pty", "providers", "workflows", "connectors"];
 
 /// Daemon-wide state shared by every connection.
 #[derive(Debug)]
@@ -69,6 +69,9 @@ pub struct ServerState {
     /// Documents, workflows, the resident orchestrator, governance and schedules (Epic D4);
     /// `None` if its state failed to open.
     pub workflows: Option<Arc<tamma_workflows::Workflows>>,
+    /// Forge / tracker connectors, branch stacks and publication (Epic D8); `None` if its
+    /// state failed to open.
+    pub connectors: Option<Arc<tamma_connectors::Connectors>>,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -94,6 +97,7 @@ impl ServerState {
             workspace_roots: Vec::new(),
             providers: None,
             workflows: None,
+            connectors: None,
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
@@ -422,7 +426,8 @@ impl Conn {
                 || m.starts_with("worktree.")
                 || m.starts_with("pty.")
                 || m.starts_with("provider.")
-                || super::workflows::handles(m) =>
+                || super::workflows::handles(m)
+                || super::connectors::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -762,6 +767,9 @@ async fn dispatch(
     }
     if super::workflows::handles(method) {
         return super::workflows::dispatch(state, peer, method, raw).await;
+    }
+    if super::connectors::handles(method) {
+        return super::connectors::dispatch(state, peer, method, raw).await;
     }
     match method {
         "daemon.status" => {

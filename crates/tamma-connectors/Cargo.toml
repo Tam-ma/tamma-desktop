@@ -1,0 +1,29 @@
+[package]
+name = "tamma-connectors"
+description = "Multi-account forge and issue-tracker connectors for TammaDesktop: account vault, offline SQLite sync cache, transactional outbox, branch stacks over system Git, GitHub/GitLab/Gitea PR review, CI and guarded merge, the native Linear graph with bidirectional document publication, GitHub Projects v2 fields and Jira sprints/transitions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tamma-core.workspace = true
+tamma-git.workspace = true
+tamma-store.workspace = true
+base64.workspace = true
+hex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

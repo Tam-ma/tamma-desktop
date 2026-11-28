@@ -55,6 +55,10 @@ pub struct DaemonConfig {
     pub workflow_ports_injected: bool,
     /// Schedule ticker period (`None` disables the background ticker).
     pub schedule_tick: Option<Duration>,
+    /// Connector runtime settings (default `TAMMA_HOME/connectors`). The provider transport
+    /// defaults to an offline stub; effects are governed by the D4 Action Catalog whenever the
+    /// workflow runtime is open.
+    pub connectors: tamma_connectors::ConnectorsConfig,
 }
 
 impl DaemonConfig {
@@ -71,6 +75,7 @@ impl DaemonConfig {
             workflows: tamma_workflows::WorkflowsConfig::for_state_root(&state_root),
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
+            connectors: tamma_connectors::ConnectorsConfig::for_state_root(&state_root),
             state_root,
         }
     }
@@ -180,6 +185,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         &config,
         server_state.workspace.clone(),
         server_state.providers.clone(),
+    )
+    .await;
+    server_state.connectors = open_connectors(
+        &store,
+        &config,
+        server_state.workspace.clone(),
+        server_state.workflows.clone(),
     )
     .await;
     server_state.workspace_roots = config
@@ -328,6 +340,49 @@ async fn open_workflows(
     }
 }
 
+/// Opens the connector runtime (accounts, sync cache, stacks, forges, trackers) and runs its
+/// restart recovery. A corrupt connector database disables the D8 methods instead of failing
+/// daemon startup.
+async fn open_connectors(
+    store: &Store,
+    config: &DaemonConfig,
+    workspace: Option<Arc<tamma_git::Workspace>>,
+    workflows: Option<Arc<tamma_workflows::Workflows>>,
+) -> Option<Arc<tamma_connectors::Connectors>> {
+    let mut cfg = config.connectors.clone();
+    if cfg.workspace.is_none() {
+        cfg.workspace = workspace;
+    }
+    if let Some(wf) = &workflows {
+        cfg.governance = Arc::new(crate::ipc::WorkflowGovernance(Arc::downgrade(wf)));
+    }
+    let sink = tamma_connectors::store_sink(store.clone());
+    let opened = tokio::task::spawn_blocking(move || {
+        let svc = tamma_connectors::Connectors::open(cfg, sink)?;
+        if let Some(wf) = &workflows {
+            svc.set_document_source(crate::ipc::connector_document_source(wf));
+        }
+        let report = svc.recover()?;
+        svc.flush();
+        Ok::<_, tamma_connectors::ConnectorError>((svc, report))
+    })
+    .await;
+    match opened {
+        Ok(Ok((svc, report))) => {
+            tracing::info!(%report, "connector runtime recovered");
+            Some(Arc::new(svc))
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "connectors disabled");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "connector startup task failed");
+            None
+        }
+    }
+}
+
 /// Restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
 /// redelivery, resuming interrupted workflows) and the schedule ticker, both off the request
 /// path.
@@ -428,6 +483,9 @@ async fn serve(
     // the next start).
     if let Some(wf) = state.workflows.clone() {
         let _ = tokio::task::spawn_blocking(move || wf.flush()).await;
+    }
+    if let Some(c) = state.connectors.clone() {
+        let _ = tokio::task::spawn_blocking(move || c.flush()).await;
     }
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;

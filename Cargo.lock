@@ -1288,6 +1288,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-connectors"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tamma-core",
+ "tamma-git",
+ "tamma-store",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "tamma-core"
 version = "0.1.0"
 dependencies = [
@@ -1394,6 +1413,7 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
+ "tamma-connectors",
  "tamma-core",
  "tamma-git",
  "tamma-providers",

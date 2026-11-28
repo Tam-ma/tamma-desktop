@@ -15,6 +15,7 @@ tamma-git.workspace = true
 tamma-pty.workspace = true
 tamma-providers.workspace = true
 tamma-workflows.workspace = true
+tamma-connectors.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 serde.workspace = true

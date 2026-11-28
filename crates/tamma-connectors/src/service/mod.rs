@@ -1,0 +1,722 @@
+//! The [`Connectors`] service object the daemon owns.
+//!
+//! Every JSON method runs synchronously on a daemon blocking thread. Network calls happen
+//! outside the cache lock; cache rows, receipts and their DCB events commit together in one
+//! transaction and are then drained to the event store.
+//!
+//! Effects follow one durable protocol ([`Connectors::mutate`]):
+//! 1. a repeated `command_id` with the same normalized params returns the stored receipt
+//!    (a different payload is refused as ID reuse; an unresolved ambiguous dispatch is
+//!    reported as uncertain instead of being retried blindly);
+//! 2. the Action Catalog decides (`automated`, `human` → requires `confirmed: true` from the
+//!    human caller, `denied`);
+//! 3. the mutation is admitted durably with the account generation and an entity lease;
+//! 4. the account generation is rechecked at dispatch (a relink quarantines the intent);
+//! 5. the provider call runs; success commits cache + receipt + `CONNECTOR.MUTATION.SETTLED`
+//!    atomically, a lost response marks the mutation `uncertain`.
+
+mod accounts;
+mod forge;
+mod linear;
+mod publish;
+mod stacks;
+mod trackers;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use tamma_core::ErrorCode;
+
+use crate::error::{codes, ConnectorError, Result};
+use crate::events::{self, ev, EventSink};
+use crate::http::{now_epoch_secs, Api, Auth, Budgets, HttpTransport, UnconfiguredTransport};
+use crate::ids::ConnectorKind;
+use crate::vault::{FileVault, Secret, SecretRef, SecretVault};
+
+pub(crate) use accounts::Account;
+
+/// The routing decision for one governed action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Automated,
+    Human,
+    Denied,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Decision::Automated => "automated",
+            Decision::Human => "human",
+            Decision::Denied => "denied",
+        }
+    }
+}
+
+/// The Action Catalog port (the daemon wires the D4 autonomy policy in).
+pub trait Governance: Send + Sync + std::fmt::Debug {
+    fn decide(&self, action_key: &str) -> Decision;
+}
+
+/// Fail-safe default: every effect needs an explicit human confirmation.
+#[derive(Debug, Default)]
+pub struct ConfirmAll;
+
+impl Governance for ConfirmAll {
+    fn decide(&self, _action_key: &str) -> Decision {
+        Decision::Human
+    }
+}
+
+/// Test-only crash injection points.
+pub const FAULT_POINTS: &[&str] = &[
+    "forge.merge.after_dispatch",
+    "stack.merge.after_dispatch",
+    "publish.create.after_dispatch",
+];
+
+/// Armed fault points (each hit consumes one arm).
+#[derive(Debug, Default)]
+pub struct Faults {
+    armed: Mutex<HashMap<String, u32>>,
+}
+
+impl Faults {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn arm(&self, point: &str, times: u32) {
+        self.armed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(point.to_owned(), times);
+    }
+
+    pub(crate) fn hit(&self, point: &str) -> bool {
+        let mut map = self.armed.lock().unwrap_or_else(|p| p.into_inner());
+        match map.get_mut(point) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Connector runtime settings.
+#[derive(Debug, Clone)]
+pub struct ConnectorsConfig {
+    /// `TAMMA_HOME/connectors`.
+    pub root: PathBuf,
+    pub transport: Arc<dyn HttpTransport>,
+    /// Secret backend (default: `0600` files under `root/vault`).
+    pub vault: Option<Arc<dyn SecretVault>>,
+    pub governance: Arc<dyn Governance>,
+    pub faults: Arc<Faults>,
+    /// Shares per-repository locks with the worktree service when present.
+    pub workspace: Option<Arc<tamma_git::Workspace>>,
+    /// Cached data older than this is labeled stale.
+    pub stale_after_secs: u64,
+    /// Entity lease for one in-flight mutation.
+    pub lease_secs: u64,
+}
+
+impl ConnectorsConfig {
+    pub fn new(root: PathBuf) -> Self {
+        ConnectorsConfig {
+            root,
+            transport: Arc::new(UnconfiguredTransport),
+            vault: None,
+            governance: Arc::new(ConfirmAll),
+            faults: Faults::new(),
+            workspace: None,
+            stale_after_secs: 15 * 60,
+            lease_secs: 120,
+        }
+    }
+
+    pub fn for_state_root(root: &tamma_core::StateRoot) -> Self {
+        Self::new(root.path().join("connectors"))
+    }
+}
+
+/// Method prefixes served by the connector runtime.
+pub const METHODS: &[&str] = &[
+    "connector.account.bind",
+    "connector.account.list",
+    "connector.account.remove",
+    "connector.account.status",
+    "connector.sync.run",
+    "stack.create",
+    "stack.list",
+    "stack.status",
+    "stack.restack",
+    "stack.merge",
+    "forge.pr.create",
+    "forge.pr.read",
+    "forge.pr.list",
+    "forge.pr.review",
+    "forge.pr.respond",
+    "forge.pr.merge",
+    "forge.ci.checks",
+    "forge.ci.logs",
+    "forge.ci.rerun",
+    "tracker.linear.graph",
+    "tracker.linear.issue.list",
+    "tracker.linear.issue.update",
+    "tracker.linear.doc.publish",
+    "tracker.linear.doc.reconcile",
+    "tracker.github_projects.fields",
+    "tracker.github_projects.update",
+    "tracker.jira.sprints",
+    "tracker.jira.transitions",
+    "tracker.jira.transition",
+];
+
+/// The connector runtime.
+pub struct Connectors {
+    cfg: ConnectorsConfig,
+    conn: Mutex<Connection>,
+    sink: EventSink,
+    vault: Arc<dyn SecretVault>,
+    budgets: Budgets,
+    git: Option<tamma_git::Git>,
+    locks: tamma_git::RepoLocks,
+    flush_lock: Mutex<()>,
+    /// Supplies accepted D4 documents for publication (`None` → repository sources only).
+    documents: Mutex<Option<DocumentSource>>,
+}
+
+/// Loads a stored D4 document by id (`document.get` shape).
+pub type DocumentSource = Arc<dyn Fn(&str) -> Result<Value> + Send + Sync>;
+
+impl std::fmt::Debug for Connectors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connectors")
+            .field("root", &self.cfg.root)
+            .field("vault", &self.vault.backend())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn parse<T: DeserializeOwned>(raw: Value) -> Result<T> {
+    let raw = if raw.is_null() { json!({}) } else { raw };
+    serde_json::from_value(raw).map_err(|e| ConnectorError::invalid(format!("invalid params: {e}")))
+}
+
+/// A durable cache commit run after a successful remote effect.
+pub(crate) type Commit = Box<dyn FnOnce(&Transaction<'_>) -> Result<()> + Send>;
+
+/// One governed, idempotent effect.
+#[derive(Debug)]
+pub(crate) struct Mutation<'a> {
+    pub scope: &'static str,
+    pub principal: &'a str,
+    pub command_id: Option<String>,
+    pub params: &'a Value,
+    pub action_key: &'static str,
+    pub confirmed: bool,
+    pub account: &'a Account,
+    pub target: String,
+}
+
+impl Connectors {
+    pub fn open(cfg: ConnectorsConfig, sink: EventSink) -> Result<Self> {
+        std::fs::create_dir_all(&cfg.root)?;
+        let conn = crate::db::open(&cfg.root.join("connectors.sqlite"))?;
+        let vault: Arc<dyn SecretVault> = match &cfg.vault {
+            Some(v) => v.clone(),
+            None => Arc::new(FileVault::open(cfg.root.join("vault"))?),
+        };
+        let git = match &cfg.workspace {
+            Some(ws) => Some(ws.git().clone()),
+            None => tamma_git::Git::system().ok(),
+        };
+        let svc = Connectors {
+            cfg,
+            conn: Mutex::new(conn),
+            sink,
+            vault,
+            budgets: Budgets::new(),
+            git,
+            locks: tamma_git::RepoLocks::new(),
+            flush_lock: Mutex::new(()),
+            documents: Mutex::new(None),
+        };
+        Ok(svc)
+    }
+
+    /// Wires the accepted-document source (the daemon passes the D4 runtime).
+    pub fn set_document_source(&self, source: DocumentSource) {
+        *self.documents.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
+    }
+
+    pub fn handles(method: &str) -> bool {
+        METHODS.contains(&method)
+    }
+
+    /// Dispatches one JSON-RPC method.
+    pub fn call(&self, method: &str, principal: &str, raw: Value) -> Result<Value> {
+        match method {
+            "connector.account.bind" => self.account_bind(raw, principal),
+            "connector.account.list" => self.account_list(raw),
+            "connector.account.remove" => self.account_remove(raw),
+            "connector.account.status" => self.account_status(raw),
+            "connector.sync.run" => self.sync_run(raw),
+            "stack.create" => self.stack_create(raw),
+            "stack.list" => self.stack_list(raw),
+            "stack.status" => self.stack_status(raw),
+            "stack.restack" => self.stack_restack(raw),
+            "stack.merge" => self.stack_merge(raw, principal),
+            "forge.pr.create" => self.pr_create(raw, principal),
+            "forge.pr.read" => self.pr_read(raw),
+            "forge.pr.list" => self.pr_list(raw),
+            "forge.pr.review" => self.pr_review(raw, principal),
+            "forge.pr.respond" => self.pr_respond(raw, principal),
+            "forge.pr.merge" => self.pr_merge(raw, principal),
+            "forge.ci.checks" => self.ci_checks(raw),
+            "forge.ci.logs" => self.ci_logs(raw),
+            "forge.ci.rerun" => self.ci_rerun(raw, principal),
+            "tracker.linear.graph" => self.linear_graph(raw),
+            "tracker.linear.issue.list" => self.linear_issue_list(raw),
+            "tracker.linear.issue.update" => self.linear_issue_update(raw, principal),
+            "tracker.linear.doc.publish" => self.linear_doc_publish(raw, principal),
+            "tracker.linear.doc.reconcile" => self.linear_doc_reconcile(raw, principal),
+            "tracker.github_projects.fields" => self.gh_project_fields(raw),
+            "tracker.github_projects.update" => self.gh_project_update(raw, principal),
+            "tracker.jira.sprints" => self.jira_sprints(raw),
+            "tracker.jira.transitions" => self.jira_transitions(raw),
+            "tracker.jira.transition" => self.jira_transition(raw, principal),
+            other => Err(ConnectorError::new(
+                ErrorCode::MethodNotFound,
+                format!("unknown method `{other}`"),
+            )),
+        }
+    }
+
+    /// Restart recovery: ambiguous in-flight mutations become `uncertain` (never retried
+    /// blindly) and committed events are redelivered.
+    pub fn recover(&self) -> Result<Value> {
+        let now = tamma_core::now_rfc3339();
+        let uncertain = self.tx(|tx| {
+            let n = tx.execute(
+                "UPDATE outbox_mutations SET state = 'uncertain', updated_at = ?1
+                 WHERE state = 'dispatched'",
+                [&now],
+            )?;
+            tx.execute(
+                "UPDATE outbox_mutations SET state = 'failed', updated_at = ?1
+                 WHERE state = 'admitted'",
+                [&now],
+            )?;
+            Ok(n)
+        })?;
+        Ok(json!({"uncertain_mutations": uncertain}))
+    }
+
+    /// Drains committed events to the sink in commit order.
+    pub fn flush(&self) {
+        let _guard = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let batch = match self.read(|c| events::pending(c, 128)) {
+                Ok(b) => b,
+                Err(_) => return,
+            };
+            if batch.is_empty() {
+                return;
+            }
+            for (id, e) in batch {
+                if let Err(err) = (self.sink)(&e) {
+                    tracing::warn!(error = %err, "connector event delivery deferred");
+                    return;
+                }
+                if self.read(|c| events::mark_delivered(c, id)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        f(&conn)
+    }
+
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction, then drains the event outbox.
+    pub(crate) fn tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let out = {
+            let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            out
+        };
+        self.flush();
+        Ok(out)
+    }
+
+    pub(crate) fn scratch_dir(&self) -> PathBuf {
+        self.cfg.root.join("tmp")
+    }
+
+    pub(crate) fn git(&self) -> Result<&tamma_git::Git> {
+        self.git.as_ref().ok_or_else(|| {
+            ConnectorError::internal("system git is unavailable: branch stacks are disabled")
+        })
+    }
+
+    pub(crate) fn repo_locks(&self) -> &tamma_git::RepoLocks {
+        match &self.cfg.workspace {
+            Some(ws) => ws.locks(),
+            None => &self.locks,
+        }
+    }
+
+    pub(crate) fn faults(&self) -> &Faults {
+        &self.cfg.faults
+    }
+
+    pub(crate) fn stale_after(&self) -> u64 {
+        self.cfg.stale_after_secs
+    }
+
+    pub(crate) fn document_source(&self) -> Option<DocumentSource> {
+        self.documents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn auth_for(account: &Account) -> Auth {
+        match account.kind {
+            ConnectorKind::Github | ConnectorKind::Gitlab => Auth::Bearer,
+            ConnectorKind::Gitea => Auth::Token,
+            ConnectorKind::Linear if account.credential_kind == "oauth" => Auth::Bearer,
+            ConnectorKind::Linear => Auth::Raw,
+            ConnectorKind::Jira => Auth::Basic {
+                username: account.username.clone().unwrap_or_default(),
+            },
+        }
+    }
+
+    pub(crate) fn budget_key(account: &Account) -> String {
+        format!("{}|{}|{}", account.kind, account.host, account.principal_id)
+    }
+
+    fn secret(&self, account: &Account) -> Result<Secret> {
+        let reference: &SecretRef = account.vault_ref.as_ref().ok_or_else(|| {
+            ConnectorError::coded(
+                ErrorCode::InvalidRequest,
+                codes::AUTH_EXPIRED,
+                format!(
+                    "account `{}` has no credential; bind it again",
+                    account.account_id
+                ),
+            )
+        })?;
+        self.vault.resolve(&account.account_id, reference)
+    }
+
+    /// Runs `f` with the account's authenticated API handle (base defaults to the REST base).
+    pub(crate) fn with_api<T>(
+        &self,
+        account: &Account,
+        base: Option<&str>,
+        f: impl FnOnce(&Api<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let secret = self.secret(account)?;
+        let api = Api {
+            transport: &*self.cfg.transport,
+            base: base.unwrap_or(&account.api_base).to_owned(),
+            auth: Self::auth_for(account),
+            secret: &secret,
+            budgets: &self.budgets,
+            budget_key: Self::budget_key(account),
+        };
+        let r = f(&api);
+        if let Err(e) = &r {
+            if e.stable_code() == Some(codes::AUTH_EXPIRED) {
+                let _ = self.mark_auth(account, "expired");
+            }
+        }
+        r
+    }
+
+    fn mark_auth(&self, account: &Account, status: &str) -> Result<()> {
+        let now = tamma_core::now_rfc3339();
+        self.tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE connector_accounts SET auth_status = ?2, updated_at = ?3
+                 WHERE account_id = ?1 AND auth_status != ?2",
+                params![account.account_id, status, now],
+            )?;
+            if changed > 0 {
+                ev(
+                    "CONNECTOR.ACCOUNT.CHANGED",
+                    json!({
+                        "account_id": account.account_id, "kind": account.kind.as_str(),
+                        "host": account.host, "status": format!("auth_{status}"),
+                        "generation": account.generation,
+                    }),
+                )
+                .tag("accountId", &account.account_id)
+                .emit(tx)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs one governed, idempotent effect (see the module docs).
+    pub(crate) fn mutate(
+        &self,
+        m: Mutation<'_>,
+        f: impl FnOnce() -> Result<(Value, Commit)>,
+    ) -> Result<Value> {
+        let digest = {
+            let mut p = m.params.clone();
+            if let Some(o) = p.as_object_mut() {
+                o.remove("confirmed");
+                o.remove("command_id");
+            }
+            crate::publish::sha256_hex(
+                format!("{}\n{}", m.scope, serde_json::to_string(&p)?).as_bytes(),
+            )
+        };
+        if let Some(cid) = &m.command_id {
+            if cid.is_empty() || cid.len() > 128 || cid.chars().any(char::is_control) {
+                return Err(ConnectorError::invalid(
+                    "command_id must be 1-128 printable characters",
+                ));
+            }
+            let prior: Option<(String, String)> = self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT digest, response FROM receipts WHERE scope = ?1 AND command_id = ?2",
+                    params![m.scope, cid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+            })?;
+            if let Some((d, response)) = prior {
+                if d != digest {
+                    return Err(ConnectorError::coded(
+                        ErrorCode::CommandIdReuse,
+                        codes::COMMAND_REUSE,
+                        "command_id was already used with different parameters",
+                    ));
+                }
+                let mut v: Value = serde_json::from_str(&response)?;
+                v["replayed"] = json!(true);
+                return Ok(v);
+            }
+            let state: Option<String> = self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT state FROM outbox_mutations WHERE scope = ?1 AND command_id = ?2",
+                    params![m.scope, cid],
+                    |r| r.get(0),
+                )
+                .optional()?)
+            })?;
+            if matches!(state.as_deref(), Some("dispatched" | "uncertain")) {
+                return Err(ConnectorError::coded(
+                    ErrorCode::Conflict,
+                    codes::UNCERTAIN,
+                    "a previous attempt with this command_id has an unknown outcome; read the resource and retry with a new command_id",
+                ));
+            }
+        }
+        let decision = self.cfg.governance.decide(m.action_key);
+        let governance = json!({"action_key": m.action_key, "decision": decision.as_str(), "confirmed": m.confirmed});
+        match decision {
+            Decision::Denied => {
+                return Err(ConnectorError::coded(
+                    ErrorCode::InvalidRequest,
+                    codes::GOV_DENIED,
+                    format!("`{}` is disabled by the autonomy policy", m.action_key),
+                )
+                .with_detail(json!({"action_key": m.action_key})))
+            }
+            Decision::Human if !m.confirmed => {
+                return Err(ConnectorError::coded(
+                    ErrorCode::InvalidRequest,
+                    codes::GOV_CONFIRM,
+                    format!(
+                        "`{}` needs a human decision at the current autonomy dial; resend with `confirmed: true`",
+                        m.action_key
+                    ),
+                )
+                .with_detail(json!({"action_key": m.action_key, "decision": "human"})))
+            }
+            _ => {}
+        }
+        let command_id = m
+            .command_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let now = tamma_core::now_rfc3339();
+        let lease_until = i64::try_from(now_epoch_secs() + self.cfg.lease_secs).unwrap_or(i64::MAX);
+        let now_secs = i64::try_from(now_epoch_secs()).unwrap_or(0);
+        // Admission (durable, with its audit event) before any dispatch.
+        self.tx(|tx| {
+            let busy: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM outbox_mutations
+                 WHERE target = ?1 AND state IN ('admitted', 'dispatched') AND lease_until > ?2",
+                params![m.target, now_secs],
+                |r| r.get(0),
+            )?;
+            if busy > 0 {
+                return Err(ConnectorError::conflict(
+                    codes::IN_FLIGHT,
+                    "another mutation of this resource is in flight",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO outbox_mutations (scope, command_id, actor, action_key, account_id,
+                    account_generation, target, payload_digest, governance, state, lease_until,
+                    attempts, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'admitted', ?10, 1, ?11, ?11)
+                 ON CONFLICT (scope, command_id) DO UPDATE SET state = 'admitted',
+                    attempts = outbox_mutations.attempts + 1, lease_until = excluded.lease_until,
+                    updated_at = excluded.updated_at",
+                params![
+                    m.scope,
+                    command_id,
+                    m.principal,
+                    m.action_key,
+                    m.account.account_id,
+                    i64::try_from(m.account.generation).unwrap_or(0),
+                    m.target,
+                    digest,
+                    governance.to_string(),
+                    lease_until,
+                    now,
+                ],
+            )?;
+            ev(
+                "CONNECTOR.MUTATION.ADMITTED",
+                json!({"command_id": command_id, "action": m.scope, "account_id": m.account.account_id,
+                       "target": m.target, "governance": governance}),
+            )
+            .tag("accountId", &m.account.account_id)
+            .emit(tx)?;
+            Ok(())
+        })?;
+        // Dequeue: recheck the binding generation, then dispatch.
+        let current = self.read(|c| accounts::load(c, &m.account.account_id))?;
+        let fenced = current
+            .as_ref()
+            .is_none_or(|a| a.generation != m.account.generation || a.status != "active");
+        let set_state = |state: &str, detail: Option<&str>| -> Result<()> {
+            let now = tamma_core::now_rfc3339();
+            self.read(|c| {
+                c.execute(
+                    "UPDATE outbox_mutations SET state = ?3, detail = COALESCE(?4, detail), updated_at = ?5
+                     WHERE scope = ?1 AND command_id = ?2",
+                    params![m.scope, command_id, state, detail, now],
+                )?;
+                Ok(())
+            })
+        };
+        if fenced {
+            set_state(
+                "quarantined",
+                Some("account generation changed before dispatch"),
+            )?;
+            return Err(ConnectorError::conflict(
+                codes::STALE_GENERATION,
+                "the account was relinked or removed after this effect was admitted",
+            ));
+        }
+        set_state("dispatched", None)?;
+        match f() {
+            Ok((mut response, commit)) => {
+                let response_text = serde_json::to_string(&response)?;
+                let scope = m.scope;
+                let account_id = m.account.account_id.clone();
+                let target = m.target.clone();
+                let keep_receipt = m.command_id.is_some();
+                let cid = command_id.clone();
+                self.tx(move |tx| {
+                    commit(tx)?;
+                    let now = tamma_core::now_rfc3339();
+                    tx.execute(
+                        "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
+                         WHERE scope = ?1 AND command_id = ?2",
+                        params![scope, cid, now],
+                    )?;
+                    if keep_receipt {
+                        tx.execute(
+                            "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![scope, cid, digest, response_text, now],
+                        )?;
+                    }
+                    ev(
+                        "CONNECTOR.MUTATION.SETTLED",
+                        json!({"command_id": cid, "action": scope, "account_id": account_id,
+                               "target": target, "outcome": "settled", "governance": governance}),
+                    )
+                    .tag("accountId", &account_id)
+                    .emit(tx)?;
+                    Ok(())
+                })?;
+                response["command_id"] = json!(command_id);
+                Ok(response)
+            }
+            Err(e) => {
+                let outcome = if e.is_uncertain() {
+                    "uncertain"
+                } else {
+                    "failed"
+                };
+                let code = e.stable_code().unwrap_or("error").to_owned();
+                let scope = m.scope;
+                let account_id = m.account.account_id.clone();
+                let target = m.target.clone();
+                let cid = command_id.clone();
+                self.tx(move |tx| {
+                    tx.execute(
+                        "UPDATE outbox_mutations SET state = ?3, detail = ?4, updated_at = ?5
+                         WHERE scope = ?1 AND command_id = ?2",
+                        params![scope, cid, outcome, code, tamma_core::now_rfc3339()],
+                    )?;
+                    ev(
+                        "CONNECTOR.MUTATION.SETTLED",
+                        json!({"command_id": cid, "action": scope, "account_id": account_id,
+                               "target": target, "outcome": outcome, "error_code": code}),
+                    )
+                    .tag("accountId", &account_id)
+                    .emit(tx)?;
+                    Ok(())
+                })?;
+                Err(e.with_detail(json!({"command_id": command_id})))
+            }
+        }
+    }
+
+    /// Governance check for multi-step effects (stack merge) that do not use [`mutate`].
+    pub(crate) fn govern(&self, action_key: &str, confirmed: bool) -> Result<Value> {
+        let decision = self.cfg.governance.decide(action_key);
+        match decision {
+            Decision::Denied => Err(ConnectorError::coded(
+                ErrorCode::InvalidRequest,
+                codes::GOV_DENIED,
+                format!("`{action_key}` is disabled by the autonomy policy"),
+            )),
+            Decision::Human if !confirmed => Err(ConnectorError::coded(
+                ErrorCode::InvalidRequest,
+                codes::GOV_CONFIRM,
+                format!("`{action_key}` needs a human decision; resend with `confirmed: true`"),
+            )
+            .with_detail(json!({"action_key": action_key, "decision": "human"}))),
+            _ => Ok(
+                json!({"action_key": action_key, "decision": decision.as_str(), "confirmed": confirmed}),
+            ),
+        }
+    }
+}
