@@ -1,0 +1,32 @@
+{
+  "description": "Every task needs at least one file.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.TOO_SMALL",
+    "pointer": "/tasks/0/files"
+  },
+  "input": {
+    "summary": "Implement single-flight refresh with backoff.",
+    "tasks": [
+      {
+        "id": "P1",
+        "title": "Mutex",
+        "files": [],
+        "testIntent": "Two concurrent refreshes issue one network call.",
+        "dependsOn": []
+      },
+      {
+        "id": "P2",
+        "title": "Backoff",
+        "files": [
+          "src/auth/backoff.ts",
+          "src/auth/refresh.ts"
+        ],
+        "testIntent": "Failed refresh waits with jitter.",
+        "dependsOn": [
+          "P1"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "description": "A capability cannot be both required and optional.",
+  "layer": "semantic",
+  "expect": {
+    "code": "IPC.HELLO.CAPABILITY_REQUIRED_AND_OPTIONAL",
+    "pointer": "/optionalCapabilities/2"
+  },
+  "input": {
+    "method": "daemon.hello",
+    "protocol": {
+      "name": "tamma-ipc",
+      "major": 1,
+      "minor": 0
+    },
+    "contracts": {
+      "name": "@tamma/document-contracts",
+      "major": 1,
+      "minor": 0
+    },
+    "client": {
+      "kind": "cli",
+      "version": "0.1.0",
+      "instanceId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f10",
+      "processId": 4242
+    },
+    "encodings": [
+      "cbor",
+      "json"
+    ],
+    "maxFrameBytes": 1048576,
+    "requiredCapabilities": [
+      "event.query",
+      "sync.subscribe"
+    ],
+    "optionalCapabilities": [
+      "replay.stateAt",
+      "pty.stream",
+      "event.query"
+    ]
+  }
+}

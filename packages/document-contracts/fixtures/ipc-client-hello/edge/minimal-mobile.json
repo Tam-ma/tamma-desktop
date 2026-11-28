@@ -1,0 +1,27 @@
+{
+  "description": "Mobile hello with one encoding, no capabilities and the smallest frame.",
+  "input": {
+    "method": "daemon.hello",
+    "protocol": {
+      "name": "tamma-ipc",
+      "major": 1,
+      "minor": 0
+    },
+    "contracts": {
+      "name": "@tamma/document-contracts",
+      "major": 1,
+      "minor": 0
+    },
+    "client": {
+      "kind": "mobile",
+      "version": "1.0.0-beta.2",
+      "instanceId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f10"
+    },
+    "encodings": [
+      "json"
+    ],
+    "maxFrameBytes": 1024,
+    "requiredCapabilities": [],
+    "optionalCapabilities": []
+  }
+}

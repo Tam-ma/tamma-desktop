@@ -1,0 +1,52 @@
+{
+  "description": "A threat anchored only to a boundary.",
+  "input": {
+    "assets": [
+      {
+        "id": "AS1",
+        "name": "Provider credentials"
+      },
+      {
+        "id": "AS2",
+        "name": "Event store"
+      }
+    ],
+    "boundaries": [
+      {
+        "id": "B1",
+        "name": "Local IPC socket"
+      }
+    ],
+    "threats": [
+      {
+        "id": "TH1",
+        "stride": "information_disclosure",
+        "description": "Another local user reads credentials via the socket.",
+        "assetRefs": [],
+        "boundaryRefs": [
+          "B1"
+        ],
+        "mitigations": [
+          {
+            "id": "M1",
+            "description": "0600 socket in a private directory."
+          }
+        ]
+      },
+      {
+        "id": "TH2",
+        "stride": "tampering",
+        "description": "Disk corruption of the WAL.",
+        "assetRefs": [
+          "AS2"
+        ],
+        "boundaryRefs": [],
+        "mitigations": [],
+        "riskDecision": {
+          "decision": "accept",
+          "rationale": "Covered by backups and integrity checks."
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:acceptance-criteria",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of the AcceptanceCriteria Typed Work Document (document type 'acceptance-criteria').",
+  "properties": {
+    "criteria": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^AC-[1-9][0-9]{0,3}$",
+            "type": "string"
+          },
+          "observableOutcome": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "requirementRef": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "statement": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "requirementRef",
+          "statement",
+          "observableOutcome"
+        ],
+        "type": "object"
+      },
+      "maxItems": 256,
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "criteria"
+  ],
+  "title": "AcceptanceCriteria",
+  "type": "object",
+  "x-tamma-contract-kind": "document",
+  "x-tamma-contract-version": "1.0.0"
+}

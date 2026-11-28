@@ -1,0 +1,13 @@
+{
+  "description": "Largest allowed criterion number.",
+  "input": {
+    "criteria": [
+      {
+        "id": "AC-9999",
+        "requirementRef": "REQ-auth-1",
+        "statement": "Refresh is single-flight.",
+        "observableOutcome": "One refresh request per expiry under concurrency."
+      }
+    ]
+  }
+}

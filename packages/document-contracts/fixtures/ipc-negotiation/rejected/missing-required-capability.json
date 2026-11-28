@@ -1,0 +1,67 @@
+{
+  "description": "Required capability absent from the daemon fails closed.",
+  "server": {
+    "protocol": {
+      "major": 1,
+      "minor": 2
+    },
+    "contracts": {
+      "major": 1,
+      "minor": 0
+    },
+    "encodings": [
+      "json",
+      "cbor"
+    ],
+    "maxFrameBytes": 1048576,
+    "capabilities": [
+      "event.query",
+      "replay.stateAt",
+      "replay.timeline",
+      "sync.subscribe"
+    ],
+    "daemon": {
+      "version": "0.1.0",
+      "instanceId": "tammad-main"
+    }
+  },
+  "clientHello": {
+    "method": "daemon.hello",
+    "protocol": {
+      "name": "tamma-ipc",
+      "major": 1,
+      "minor": 0
+    },
+    "contracts": {
+      "name": "@tamma/document-contracts",
+      "major": 1,
+      "minor": 0
+    },
+    "client": {
+      "kind": "cli",
+      "version": "0.1.0",
+      "instanceId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f10",
+      "processId": 4242
+    },
+    "encodings": [
+      "cbor",
+      "json"
+    ],
+    "maxFrameBytes": 1048576,
+    "requiredCapabilities": [
+      "event.query",
+      "sync.subscribe",
+      "pty.stream"
+    ],
+    "optionalCapabilities": [
+      "replay.stateAt"
+    ]
+  },
+  "expected": {
+    "outcome": "rejected",
+    "code": "IPC.CAPABILITY.MISSING",
+    "missingCapabilities": [
+      "pty.stream"
+    ]
+  }
+}

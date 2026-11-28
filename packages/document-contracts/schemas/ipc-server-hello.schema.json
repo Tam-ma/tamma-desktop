@@ -1,0 +1,241 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:ipc-server-hello",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "daemon.hello response: negotiated versions and capabilities, or a fail-closed rejection.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "items": {
+            "maxLength": 96,
+            "pattern": "^[a-z][A-Za-z0-9]*(\\.[a-z][A-Za-z0-9_-]*)+$",
+            "type": "string"
+          },
+          "maxItems": 512,
+          "type": "array"
+        },
+        "contracts": {
+          "additionalProperties": false,
+          "properties": {
+            "major": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "minor": {
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "major",
+            "minor"
+          ],
+          "type": "object"
+        },
+        "daemon": {
+          "additionalProperties": false,
+          "properties": {
+            "instanceId": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            },
+            "version": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "instanceId"
+          ],
+          "type": "object"
+        },
+        "encoding": {
+          "enum": [
+            "json",
+            "cbor"
+          ],
+          "type": "string"
+        },
+        "maxFrameBytes": {
+          "maximum": 1048576,
+          "minimum": 1024,
+          "type": "integer"
+        },
+        "outcome": {
+          "const": "accepted",
+          "type": "string"
+        },
+        "protocol": {
+          "additionalProperties": false,
+          "properties": {
+            "major": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "minor": {
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "major",
+            "minor"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "outcome",
+        "protocol",
+        "contracts",
+        "encoding",
+        "maxFrameBytes",
+        "capabilities",
+        "daemon"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "enum": [
+                "IPC.HELLO.MALFORMED",
+                "IPC.PROTOCOL.MAJOR_MISMATCH",
+                "IPC.CONTRACT.MAJOR_MISMATCH",
+                "IPC.ENCODING.UNSUPPORTED",
+                "IPC.CAPABILITY.MISSING"
+              ],
+              "type": "string"
+            },
+            "message": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "missingCapabilities": {
+              "items": {
+                "maxLength": 96,
+                "pattern": "^[a-z][A-Za-z0-9]*(\\.[a-z][A-Za-z0-9_-]*)+$",
+                "type": "string"
+              },
+              "maxItems": 256,
+              "minItems": 1,
+              "type": "array"
+            },
+            "server": {
+              "additionalProperties": false,
+              "properties": {
+                "contracts": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "major": {
+                      "maximum": 65535,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "minor": {
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "major",
+                    "minor"
+                  ],
+                  "type": "object"
+                },
+                "protocol": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "major": {
+                      "maximum": 65535,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "minor": {
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "major",
+                    "minor"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "protocol",
+                "contracts"
+              ],
+              "type": "object"
+            },
+            "violations": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "message": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "pointer": {
+                    "maxLength": 1024,
+                    "type": "string"
+                  },
+                  "repairable": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "code",
+                  "pointer",
+                  "message",
+                  "repairable"
+                ],
+                "type": "object"
+              },
+              "maxItems": 64,
+              "type": "array"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "server"
+          ],
+          "type": "object"
+        },
+        "outcome": {
+          "const": "rejected",
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome",
+        "error"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ServerHello",
+  "x-tamma-contract-kind": "ipc",
+  "x-tamma-contract-version": "1.0.0"
+}

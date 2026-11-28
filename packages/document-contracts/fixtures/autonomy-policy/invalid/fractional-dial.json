@@ -1,0 +1,49 @@
+{
+  "description": "Dial is an integer.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_TYPE",
+    "pointer": "/globalDial"
+  },
+  "input": {
+    "policyVersion": 1,
+    "policyGeneration": 7,
+    "globalDial": 75.5,
+    "documentOverrides": [
+      {
+        "documentType": "design",
+        "autonomy": 90,
+        "acceptor": "human",
+        "routingGuidance": "Architecture changes need owner sign-off."
+      },
+      {
+        "documentType": "prose",
+        "acceptor": "orchestrator"
+      }
+    ],
+    "groupAssignments": [
+      {
+        "group": "external-comms",
+        "minAutonomy": 95
+      },
+      {
+        "group": "deploy-control",
+        "enabled": false
+      }
+    ],
+    "actionAssignments": [
+      {
+        "actionKey": "tool:shell_execute",
+        "minAutonomy": 80,
+        "enabled": true
+      }
+    ],
+    "alwaysEscalate": [
+      {
+        "actionKey": "effect:git.push.force",
+        "source": "shipped",
+        "reason": "Force-push rewrites shared history."
+      }
+    ]
+  }
+}

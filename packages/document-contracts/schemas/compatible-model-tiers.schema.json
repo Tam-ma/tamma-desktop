@@ -1,0 +1,188 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:compatible-model-tiers",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "User-classified Compatible Model Tiers and per-task routing/switching policy.",
+  "properties": {
+    "routes": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "allowRoles": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "chain": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "modelId": {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,127}$",
+                  "type": "string"
+                },
+                "providerInstanceId": {
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "providerInstanceId",
+                "modelId"
+              ],
+              "type": "object"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "denyRoles": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "switching": {
+            "additionalProperties": false,
+            "properties": {
+              "allowDowngradeAcrossTiers": {
+                "type": "boolean"
+              },
+              "autoReturnOnRecovery": {
+                "type": "boolean"
+              },
+              "policy": {
+                "enum": [
+                  "auto_within_tier",
+                  "auto_any_in_chain",
+                  "ask_before_switch",
+                  "pin_never_switch"
+                ],
+                "type": "string"
+              },
+              "preemptiveThresholdPercent": {
+                "maximum": 100,
+                "minimum": 50,
+                "type": "number"
+              }
+            },
+            "required": [
+              "policy",
+              "preemptiveThresholdPercent",
+              "autoReturnOnRecovery",
+              "allowDowngradeAcrossTiers"
+            ],
+            "type": "object"
+          },
+          "taskType": {
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": "string"
+          },
+          "tierId": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskType",
+          "tierId",
+          "chain",
+          "switching"
+        ],
+        "type": "object"
+      },
+      "maxItems": 128,
+      "type": "array"
+    },
+    "tiers": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "driver": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "claudeAgent",
+                        "codex",
+                        "antigravity",
+                        "opencode",
+                        "cursor",
+                        "gemini",
+                        "pi",
+                        "api",
+                        "openrouter",
+                        "ollama",
+                        "lmstudio"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "pattern": "^acpRegistry:[a-z0-9][a-z0-9-]{0,63}$",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "modelId": {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,127}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "modelId"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "models"
+        ],
+        "type": "object"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "type": "array"
+    },
+    "version": {
+      "const": 1,
+      "type": "number"
+    }
+  },
+  "required": [
+    "version",
+    "tiers",
+    "routes"
+  ],
+  "title": "CompatibleModelTiers",
+  "type": "object",
+  "x-tamma-contract-kind": "usage",
+  "x-tamma-contract-version": "1.0.0"
+}

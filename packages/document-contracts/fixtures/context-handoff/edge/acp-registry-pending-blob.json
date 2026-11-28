@@ -1,0 +1,49 @@
+{
+  "description": "Pending handoff to an ACP registry driver with a blob summary.",
+  "input": {
+    "handoffVersion": 1,
+    "handoffId": "ho-17",
+    "transferId": "xfer-17",
+    "reason": "switch",
+    "trigger": "quota_exhausted",
+    "sourcePoint": {
+      "appThreadId": "thr-main",
+      "branchId": "br-1",
+      "throughRunOrdinal": 8,
+      "eventSeq": "1880",
+      "checkpointId": "chk-8"
+    },
+    "sourceThreads": [
+      {
+        "providerThreadId": "pt-codex-work",
+        "providerInstanceId": "codex_work"
+      }
+    ],
+    "target": {
+      "runId": "run-9",
+      "providerInstanceId": "kimi_main",
+      "driver": "acpRegistry:kimi-code",
+      "modelId": "kimi-code/k3.1-pro"
+    },
+    "coveredRuns": [],
+    "checkpoint": {
+      "checkpointId": "chk-8",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "strategy": "delta_summary",
+    "summary": {
+      "kind": "blob",
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bytes": 48213
+    },
+    "generator": {
+      "kind": "model",
+      "providerInstanceId": "codex_work",
+      "modelId": "gpt-6.2-sol"
+    },
+    "status": "pending",
+    "version": 1,
+    "createdAt": "2026-11-28T10:05:00Z",
+    "updatedAt": "2026-11-28T10:05:02.5Z"
+  }
+}

@@ -1,0 +1,158 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:review",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of the Review Typed Work Document (document type 'review').",
+  "properties": {
+    "issues": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "enum": [
+              "correctness",
+              "security",
+              "performance",
+              "maintainability",
+              "style",
+              "test",
+              "documentation",
+              "other"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 8000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "location": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "file",
+                  "url",
+                  "event",
+                  "document",
+                  "commit",
+                  "issue",
+                  "log"
+                ],
+                "type": "string"
+              },
+              "lines": {
+                "additionalProperties": false,
+                "properties": {
+                  "end": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "start": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "start",
+                  "end"
+                ],
+                "type": "object"
+              },
+              "ref": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "ref"
+            ],
+            "type": "object"
+          },
+          "proposedAction": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "blocking",
+              "major",
+              "minor",
+              "nit"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "severity",
+          "category",
+          "description",
+          "proposedAction"
+        ],
+        "type": "object"
+      },
+      "maxItems": 256,
+      "type": "array"
+    },
+    "subject": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "document",
+            "checkpoint",
+            "diff"
+          ],
+          "type": "string"
+        },
+        "revision": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "summary": {
+      "maxLength": 8000,
+      "minLength": 1,
+      "type": "string"
+    },
+    "verdict": {
+      "enum": [
+        "approve",
+        "request_changes",
+        "reject"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "subject",
+    "verdict",
+    "summary",
+    "issues"
+  ],
+  "title": "Review",
+  "type": "object",
+  "x-tamma-contract-kind": "document",
+  "x-tamma-contract-version": "1.0.0"
+}

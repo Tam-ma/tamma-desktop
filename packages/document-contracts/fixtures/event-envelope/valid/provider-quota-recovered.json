@@ -1,0 +1,24 @@
+{
+  "description": "Quota recovery event tagged by provider instance.",
+  "input": {
+    "envelopeVersion": 1,
+    "seq": "1900",
+    "eventId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f00",
+    "type": "PROVIDER.QUOTA.RECOVERED",
+    "schemaVersion": 1,
+    "recordedAt": "2026-11-28T10:00:01.250Z",
+    "correlationId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f01",
+    "causationId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f02",
+    "commandId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f03",
+    "tags": [
+      {
+        "key": "providerInstanceId",
+        "value": "claude_work"
+      }
+    ],
+    "payload": {
+      "windowId": "weekly",
+      "verification": "post_reset_probe"
+    }
+  }
+}

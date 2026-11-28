@@ -1,0 +1,23 @@
+{
+  "description": "A single alternative with only cons is valid.",
+  "input": {
+    "context": "Refresh must be single-flight across the process.",
+    "alternatives": [
+      {
+        "id": "A1",
+        "title": "Keep as is",
+        "description": "No change.",
+        "tradeoffs": {
+          "pros": [],
+          "cons": [
+            "Bug remains"
+          ]
+        }
+      }
+    ],
+    "recommendation": {
+      "alternativeId": "A1",
+      "rationale": "The daemon is the single writer, so in-process suffices."
+    }
+  }
+}

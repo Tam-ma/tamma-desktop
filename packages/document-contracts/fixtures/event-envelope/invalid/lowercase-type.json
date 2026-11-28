@@ -1,0 +1,42 @@
+{
+  "description": "Type segments are upper snake case.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_FORMAT",
+    "pointer": "/type"
+  },
+  "input": {
+    "envelopeVersion": 1,
+    "seq": "1842",
+    "eventId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f00",
+    "type": "document.validate.failed",
+    "schemaVersion": 1,
+    "recordedAt": "2026-11-28T10:00:01.250Z",
+    "correlationId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f01",
+    "causationId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f02",
+    "commandId": "0193a5c2-7d4e-7b1a-9c3f-2e8d4b6a1f03",
+    "tags": [
+      {
+        "key": "documentId",
+        "value": "doc-plan-1"
+      },
+      {
+        "key": "issueId",
+        "value": "TAM-19"
+      },
+      {
+        "key": "workflowId",
+        "value": "wf-adl-42"
+      }
+    ],
+    "payload": {
+      "violations": [
+        {
+          "code": "PLAN.DEPENDENCY_CYCLE",
+          "pointer": "/tasks/0/dependsOn"
+        }
+      ],
+      "attempt": 2
+    }
+  }
+}

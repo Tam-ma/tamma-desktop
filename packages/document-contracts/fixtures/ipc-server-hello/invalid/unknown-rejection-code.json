@@ -1,0 +1,25 @@
+{
+  "description": "Rejection codes are a closed enum.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_VALUE",
+    "pointer": "/error/code"
+  },
+  "input": {
+    "outcome": "rejected",
+    "error": {
+      "code": "IPC.OOPS",
+      "message": "x",
+      "server": {
+        "protocol": {
+          "major": 1,
+          "minor": 2
+        },
+        "contracts": {
+          "major": 1,
+          "minor": 0
+        }
+      }
+    }
+  }
+}

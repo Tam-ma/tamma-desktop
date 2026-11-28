@@ -1,0 +1,37 @@
+{
+  "description": "Recommendation is required.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_TYPE",
+    "pointer": "/recommendation"
+  },
+  "input": {
+    "context": "Refresh must be single-flight across the process.",
+    "alternatives": [
+      {
+        "id": "A1",
+        "title": "In-process mutex",
+        "description": "Per-account async mutex.",
+        "tradeoffs": {
+          "pros": [
+            "Simple"
+          ],
+          "cons": [
+            "Single process only"
+          ]
+        }
+      },
+      {
+        "id": "A2",
+        "title": "File lock",
+        "description": "OS advisory lock.",
+        "tradeoffs": {
+          "pros": [
+            "Cross-process"
+          ],
+          "cons": []
+        }
+      }
+    ]
+  }
+}

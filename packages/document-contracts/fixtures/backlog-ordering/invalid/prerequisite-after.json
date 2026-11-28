@@ -1,0 +1,36 @@
+{
+  "description": "Prerequisites must precede dependents.",
+  "layer": "semantic",
+  "expect": {
+    "code": "BACKLOG.PREREQUISITE_AFTER_DEPENDENT",
+    "pointer": "/items/0/prerequisites/0"
+  },
+  "input": {
+    "rationale": "Fix auth reliability before shipping the upload UX.",
+    "items": [
+      {
+        "id": "TAM-10",
+        "position": 1,
+        "prerequisites": [
+          "TAM-14"
+        ]
+      },
+      {
+        "id": "TAM-11",
+        "position": 2,
+        "prerequisites": [
+          "TAM-10"
+        ]
+      },
+      {
+        "id": "TAM-14",
+        "position": 3,
+        "prerequisites": [
+          "TAM-10",
+          "TAM-11"
+        ],
+        "note": "Needs design sign-off."
+      }
+    ]
+  }
+}

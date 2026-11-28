@@ -1,0 +1,34 @@
+{
+  "description": "documentType must be one of the 17 wire keys.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_UNION",
+    "pointer": "/documentType"
+  },
+  "input": {
+    "envelopeVersion": 1,
+    "documentId": "doc-roadmap-1",
+    "documentType": "roadmap",
+    "lineageId": "lin-roadmap",
+    "revision": 1,
+    "schemaVersion": 1,
+    "workflowId": "wf-adl-42",
+    "issueId": "TAM-19",
+    "repoId": "tamma-desktop",
+    "producer": {
+      "role": "planner",
+      "action": "produce-plan"
+    },
+    "inputIds": [
+      "doc-findings-1"
+    ],
+    "contentDigest": "sha256:f66a87a7de1d003174b288a8ccad98a058688becf20155ddc47dbd2ac1718c60",
+    "createdAt": "2026-11-28T10:00:00Z",
+    "body": {
+      "audience": "engineering",
+      "format": "markdown",
+      "title": "Refresh postmortem",
+      "body": "## Summary\n\nRefresh races caused intermittent 401s."
+    }
+  }
+}

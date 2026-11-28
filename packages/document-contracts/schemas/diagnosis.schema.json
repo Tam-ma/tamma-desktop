@@ -1,0 +1,121 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:diagnosis",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of the Diagnosis Typed Work Document (document type 'diagnosis').",
+  "properties": {
+    "hypotheses": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "affectedFiles": {
+            "items": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^(?:\\.|\\.\\.[^/\\\\:]+|\\.[^./\\\\:][^/\\\\:]*|[^./\\\\:][^/\\\\:]*)(?:\\/(?:\\.|\\.\\.[^/\\\\:]+|\\.[^./\\\\:][^/\\\\:]*|[^./\\\\:][^/\\\\:]*))*$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "confidence": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "evidence": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "file",
+                    "url",
+                    "event",
+                    "document",
+                    "commit",
+                    "issue",
+                    "log"
+                  ],
+                  "type": "string"
+                },
+                "lines": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "end": {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "start": {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "start",
+                    "end"
+                  ],
+                  "type": "object"
+                },
+                "ref": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "ref"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "rank": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "statement": {
+            "maxLength": 8000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "rank",
+          "statement",
+          "confidence",
+          "evidence",
+          "affectedFiles"
+        ],
+        "type": "object"
+      },
+      "maxItems": 32,
+      "minItems": 1,
+      "type": "array"
+    },
+    "symptom": {
+      "maxLength": 8000,
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "symptom",
+    "hypotheses"
+  ],
+  "title": "Diagnosis",
+  "type": "object",
+  "x-tamma-contract-kind": "document",
+  "x-tamma-contract-version": "1.0.0"
+}

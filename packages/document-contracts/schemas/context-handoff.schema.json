@@ -1,0 +1,331 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:context-handoff",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Bounded, secret-free cross-provider context transfer for quota failover, manual switch and fork.",
+  "properties": {
+    "checkpoint": {
+      "additionalProperties": false,
+      "properties": {
+        "checkpointId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        },
+        "digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "checkpointId",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "coveredRuns": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "to": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "maxItems": 256,
+      "type": "array"
+    },
+    "createdAt": {
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+      "type": "string"
+    },
+    "generator": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "deterministic",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "model",
+              "type": "string"
+            },
+            "modelId": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,127}$",
+              "type": "string"
+            },
+            "providerInstanceId": {
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "providerInstanceId",
+            "modelId"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "handoffId": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "type": "string"
+    },
+    "handoffVersion": {
+      "const": 1,
+      "type": "number"
+    },
+    "reason": {
+      "enum": [
+        "switch",
+        "fork"
+      ],
+      "type": "string"
+    },
+    "sourcePoint": {
+      "additionalProperties": false,
+      "properties": {
+        "appThreadId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        },
+        "branchId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        },
+        "checkpointId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        },
+        "eventSeq": {
+          "pattern": "^[1-9][0-9]{0,18}$",
+          "type": "string"
+        },
+        "throughRunOrdinal": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "appThreadId",
+        "branchId",
+        "throughRunOrdinal",
+        "eventSeq",
+        "checkpointId"
+      ],
+      "type": "object"
+    },
+    "sourceThreads": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "providerInstanceId": {
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "type": "string"
+          },
+          "providerThreadId": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "providerThreadId",
+          "providerInstanceId"
+        ],
+        "type": "object"
+      },
+      "maxItems": 32,
+      "minItems": 1,
+      "type": "array"
+    },
+    "status": {
+      "enum": [
+        "pending",
+        "ready",
+        "failed",
+        "superseded"
+      ],
+      "type": "string"
+    },
+    "strategy": {
+      "enum": [
+        "native_resume",
+        "delta_summary",
+        "full_context",
+        "fresh_thread"
+      ],
+      "type": "string"
+    },
+    "summary": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "inline",
+              "type": "string"
+            },
+            "text": {
+              "maxLength": 32768,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "bytes": {
+              "maximum": 16777216,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "digest": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "blob",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "digest",
+            "bytes"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "target": {
+      "additionalProperties": false,
+      "properties": {
+        "driver": {
+          "anyOf": [
+            {
+              "enum": [
+                "claudeAgent",
+                "codex",
+                "antigravity",
+                "opencode",
+                "cursor",
+                "gemini",
+                "pi",
+                "api",
+                "openrouter",
+                "ollama",
+                "lmstudio"
+              ],
+              "type": "string"
+            },
+            {
+              "pattern": "^acpRegistry:[a-z0-9][a-z0-9-]{0,63}$",
+              "type": "string"
+            }
+          ]
+        },
+        "modelId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,127}$",
+          "type": "string"
+        },
+        "providerInstanceId": {
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "type": "string"
+        },
+        "providerThreadId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        },
+        "runId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "runId",
+        "providerInstanceId",
+        "driver",
+        "modelId"
+      ],
+      "type": "object"
+    },
+    "transferId": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "type": "string"
+    },
+    "trigger": {
+      "enum": [
+        "quota_exhausted",
+        "quota_threshold",
+        "transient_errors",
+        "quota_recovered",
+        "manual",
+        "policy"
+      ],
+      "type": "string"
+    },
+    "updatedAt": {
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+      "type": "string"
+    },
+    "version": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "handoffVersion",
+    "handoffId",
+    "transferId",
+    "reason",
+    "trigger",
+    "sourcePoint",
+    "sourceThreads",
+    "target",
+    "coveredRuns",
+    "checkpoint",
+    "strategy",
+    "generator",
+    "status",
+    "version",
+    "createdAt",
+    "updatedAt"
+  ],
+  "title": "ContextHandoff",
+  "type": "object",
+  "x-tamma-contract-kind": "failover",
+  "x-tamma-contract-version": "1.0.0"
+}

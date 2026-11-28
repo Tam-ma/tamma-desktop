@@ -1,0 +1,20 @@
+{
+  "description": "Fail-closed major mismatch rejection.",
+  "input": {
+    "outcome": "rejected",
+    "error": {
+      "code": "IPC.PROTOCOL.MAJOR_MISMATCH",
+      "message": "client protocol major 2 is incompatible with daemon major 1",
+      "server": {
+        "protocol": {
+          "major": 1,
+          "minor": 2
+        },
+        "contracts": {
+          "major": 1,
+          "minor": 0
+        }
+      }
+    }
+  }
+}

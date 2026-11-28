@@ -1,0 +1,11 @@
+{
+  "description": "At least one question is required.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.TOO_SMALL",
+    "pointer": "/questions"
+  },
+  "input": {
+    "questions": []
+  }
+}

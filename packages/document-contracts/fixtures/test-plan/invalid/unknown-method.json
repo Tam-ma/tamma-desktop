@@ -1,0 +1,44 @@
+{
+  "description": "Method is a closed enum.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_VALUE",
+    "pointer": "/cases/0/method"
+  },
+  "input": {
+    "risks": [
+      {
+        "id": "RK1",
+        "description": "Refresh storms during provider outages."
+      }
+    ],
+    "cases": [
+      {
+        "id": "TP1",
+        "covers": [
+          {
+            "kind": "criterion",
+            "ref": "AC-1"
+          }
+        ],
+        "method": "vibes",
+        "evidence": "CI job log with request counts."
+      },
+      {
+        "id": "TP2",
+        "covers": [
+          {
+            "kind": "risk",
+            "ref": "RK1"
+          },
+          {
+            "kind": "criterion",
+            "ref": "AC-2"
+          }
+        ],
+        "method": "property",
+        "evidence": "Property test seed corpus."
+      }
+    ]
+  }
+}

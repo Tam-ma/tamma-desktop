@@ -1,0 +1,39 @@
+{
+  "description": "Task IDs are unique.",
+  "layer": "semantic",
+  "expect": {
+    "code": "DECOMPOSITION.DUPLICATE_TASK_ID",
+    "pointer": "/tasks/2/id"
+  },
+  "input": {
+    "goal": "Make token refresh single-flight and resilient.",
+    "tasks": [
+      {
+        "id": "T1",
+        "title": "Add refresh mutex",
+        "description": "Serialize refreshes per account.",
+        "estimateHours": 3,
+        "dependsOn": []
+      },
+      {
+        "id": "T2",
+        "title": "Add jittered backoff",
+        "description": "Back off failed refreshes.",
+        "estimateHours": 2,
+        "dependsOn": [
+          "T1"
+        ]
+      },
+      {
+        "id": "T2",
+        "title": "Concurrency tests",
+        "description": "Race 50 callers against one expired token.",
+        "estimateHours": 4,
+        "dependsOn": [
+          "T1",
+          "T2"
+        ]
+      }
+    ]
+  }
+}

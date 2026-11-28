@@ -1,0 +1,25 @@
+{
+  "description": "Negotiated versions, encoding and granted capabilities.",
+  "input": {
+    "outcome": "accepted",
+    "protocol": {
+      "major": 1,
+      "minor": 0
+    },
+    "contracts": {
+      "major": 1,
+      "minor": 0
+    },
+    "encoding": "cbor",
+    "maxFrameBytes": 1048576,
+    "capabilities": [
+      "event.query",
+      "replay.stateAt",
+      "sync.subscribe"
+    ],
+    "daemon": {
+      "version": "0.1.0",
+      "instanceId": "tammad-main"
+    }
+  }
+}

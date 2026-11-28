@@ -1,0 +1,189 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:autonomy-policy",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Autonomy Dial (70-100) policy snapshot with per-document, group and action overrides and always-escalate floors.",
+  "properties": {
+    "actionAssignments": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "actionKey": {
+            "maxLength": 160,
+            "pattern": "^(agent-action|document-type|tool|effect|automation|platform-task):[a-z0-9][a-z0-9._-]{0,127}$",
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "minAutonomy": {
+            "maximum": 101,
+            "minimum": 70,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actionKey"
+        ],
+        "type": "object"
+      },
+      "maxItems": 4096,
+      "type": "array"
+    },
+    "alwaysEscalate": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "actionKey": {
+            "maxLength": 160,
+            "pattern": "^(agent-action|document-type|tool|effect|automation|platform-task):[a-z0-9][a-z0-9._-]{0,127}$",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "shipped",
+              "imported",
+              "user"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "actionKey",
+          "source",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "maxItems": 4096,
+      "type": "array"
+    },
+    "documentOverrides": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptor": {
+            "enum": [
+              "orchestrator",
+              "human",
+              "either"
+            ],
+            "type": "string"
+          },
+          "autonomy": {
+            "maximum": 100,
+            "minimum": 70,
+            "type": "integer"
+          },
+          "documentType": {
+            "enum": [
+              "findings",
+              "ambiguity-assessment",
+              "clarification",
+              "decomposition",
+              "plan",
+              "design",
+              "review",
+              "triage-decision",
+              "diagnosis",
+              "test-spec",
+              "acceptance-criteria",
+              "backlog-ordering",
+              "sprint-plan",
+              "test-plan",
+              "threat-model",
+              "ux-spec",
+              "prose"
+            ],
+            "type": "string"
+          },
+          "routingGuidance": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "documentType"
+        ],
+        "type": "object"
+      },
+      "maxItems": 17,
+      "type": "array"
+    },
+    "globalDial": {
+      "maximum": 100,
+      "minimum": 70,
+      "type": "integer"
+    },
+    "groupAssignments": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "group": {
+            "enum": [
+              "planning-and-analysis",
+              "authoring",
+              "review-and-acceptance",
+              "docs",
+              "code-read",
+              "code-write",
+              "command-execution",
+              "ci-and-test",
+              "source-control-read",
+              "source-control-write",
+              "issue-tracking",
+              "deploy-control",
+              "external-comms",
+              "model-invocation",
+              "secrets",
+              "platform-automation"
+            ],
+            "type": "string"
+          },
+          "minAutonomy": {
+            "maximum": 101,
+            "minimum": 70,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "group"
+        ],
+        "type": "object"
+      },
+      "maxItems": 16,
+      "type": "array"
+    },
+    "policyGeneration": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "policyVersion": {
+      "const": 1,
+      "type": "number"
+    }
+  },
+  "required": [
+    "policyVersion",
+    "policyGeneration",
+    "globalDial",
+    "documentOverrides",
+    "groupAssignments",
+    "actionAssignments",
+    "alwaysEscalate"
+  ],
+  "title": "AutonomyPolicy",
+  "type": "object",
+  "x-tamma-contract-kind": "governance",
+  "x-tamma-contract-version": "1.0.0"
+}

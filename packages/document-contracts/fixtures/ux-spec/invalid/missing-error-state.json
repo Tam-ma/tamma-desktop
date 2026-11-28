@@ -1,0 +1,60 @@
+{
+  "description": "Every screen specifies the error state.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_UNION",
+    "pointer": "/screens/0/states/error"
+  },
+  "input": {
+    "screens": [
+      {
+        "id": "inbox",
+        "name": "Task View",
+        "purpose": "Decide pending items.",
+        "states": {
+          "empty": {
+            "description": "All caught up."
+          },
+          "loading": {
+            "description": "Skeleton rows."
+          }
+        },
+        "accessibility": "Full keyboard navigation; decisions announce via live region."
+      },
+      {
+        "id": "detail",
+        "name": "Decision Detail",
+        "purpose": "Inspect evidence.",
+        "states": {
+          "empty": {
+            "notApplicable": true,
+            "reason": "Always opened with a subject."
+          },
+          "loading": {
+            "description": "Spinner."
+          },
+          "error": {
+            "description": "Inline error."
+          }
+        },
+        "accessibility": "Focus moves to the heading on open."
+      }
+    ],
+    "flows": [
+      {
+        "id": "decide",
+        "name": "Accept a decision",
+        "steps": [
+          {
+            "screenId": "inbox",
+            "action": "Select item"
+          },
+          {
+            "screenId": "detail",
+            "action": "Press Accept"
+          }
+        ]
+      }
+    ]
+  }
+}

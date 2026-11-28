@@ -1,0 +1,41 @@
+{
+  "description": "Confidence must not increase with rank.",
+  "layer": "semantic",
+  "expect": {
+    "code": "DIAGNOSIS.RANKING_UNSTABLE",
+    "pointer": "/hypotheses/1/confidence"
+  },
+  "input": {
+    "symptom": "Intermittent 401 during parallel uploads.",
+    "hypotheses": [
+      {
+        "id": "H1",
+        "rank": 1,
+        "statement": "Refresh race overwrites a newer token.",
+        "confidence": 0.8,
+        "evidence": [
+          {
+            "kind": "log",
+            "ref": "ci/run-1842"
+          }
+        ],
+        "affectedFiles": [
+          "src/auth/refresh.ts"
+        ]
+      },
+      {
+        "id": "H2",
+        "rank": 2,
+        "statement": "Clock skew expires tokens early.",
+        "confidence": 0.9,
+        "evidence": [
+          {
+            "kind": "event",
+            "ref": "seq:9001"
+          }
+        ],
+        "affectedFiles": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "description": "affectedFiles must stay inside the repository.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_FORMAT",
+    "pointer": "/hypotheses/0/affectedFiles/0"
+  },
+  "input": {
+    "symptom": "Intermittent 401 during parallel uploads.",
+    "hypotheses": [
+      {
+        "id": "H1",
+        "rank": 1,
+        "statement": "Refresh race overwrites a newer token.",
+        "confidence": 0.8,
+        "evidence": [
+          {
+            "kind": "log",
+            "ref": "ci/run-1842"
+          }
+        ],
+        "affectedFiles": [
+          "../outside/repo.ts"
+        ]
+      },
+      {
+        "id": "H2",
+        "rank": 2,
+        "statement": "Clock skew expires tokens early.",
+        "confidence": 0.15,
+        "evidence": [
+          {
+            "kind": "event",
+            "ref": "seq:9001"
+          }
+        ],
+        "affectedFiles": []
+      }
+    ]
+  }
+}

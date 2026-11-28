@@ -1,0 +1,43 @@
+{
+  "description": "Screens without flows are valid.",
+  "input": {
+    "screens": [
+      {
+        "id": "inbox",
+        "name": "Task View",
+        "purpose": "Decide pending items.",
+        "states": {
+          "empty": {
+            "description": "All caught up."
+          },
+          "loading": {
+            "description": "Skeleton rows."
+          },
+          "error": {
+            "description": "Retry banner with diagnostics link."
+          }
+        },
+        "accessibility": "Full keyboard navigation; decisions announce via live region."
+      },
+      {
+        "id": "detail",
+        "name": "Decision Detail",
+        "purpose": "Inspect evidence.",
+        "states": {
+          "empty": {
+            "notApplicable": true,
+            "reason": "Always opened with a subject."
+          },
+          "loading": {
+            "description": "Spinner."
+          },
+          "error": {
+            "description": "Inline error."
+          }
+        },
+        "accessibility": "Focus moves to the heading on open."
+      }
+    ],
+    "flows": []
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:test-spec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of the TestSpec Typed Work Document (document type 'test-spec').",
+  "properties": {
+    "cases": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "behavior": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expected": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "given": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "taskId": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "when": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "taskId",
+          "behavior",
+          "expected"
+        ],
+        "type": "object"
+      },
+      "maxItems": 512,
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "cases"
+  ],
+  "title": "TestSpec",
+  "type": "object",
+  "x-tamma-contract-kind": "document",
+  "x-tamma-contract-version": "1.0.0"
+}

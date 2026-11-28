@@ -1,0 +1,8 @@
+{
+  "description": "Arabic RTL content is valid prose.",
+  "input": {
+    "audience": "user",
+    "format": "markdown",
+    "body": "## ملخص\n\nتم إصلاح مشكلة تحديث الرمز."
+  }
+}

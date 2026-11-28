@@ -1,0 +1,40 @@
+{
+  "description": "Estimates exactly equal capacity.",
+  "input": {
+    "sprintId": "S-2026-48",
+    "capacityHours": 40,
+    "assignments": [
+      {
+        "taskId": "T1",
+        "assignee": "coder",
+        "estimateHours": 12
+      },
+      {
+        "taskId": "T2",
+        "assignee": "coder",
+        "estimateHours": 8
+      },
+      {
+        "taskId": "T3",
+        "assignee": "tester",
+        "estimateHours": 20
+      }
+    ],
+    "dependencies": [
+      {
+        "taskId": "T2",
+        "dependsOn": "T1"
+      },
+      {
+        "taskId": "T3",
+        "dependsOn": "T0"
+      }
+    ],
+    "carryover": [
+      {
+        "taskId": "T0",
+        "fromSprintId": "S-2026-47"
+      }
+    ]
+  }
+}

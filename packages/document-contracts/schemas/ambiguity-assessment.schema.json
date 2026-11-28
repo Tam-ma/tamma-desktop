@@ -1,0 +1,80 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:ambiguity-assessment",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of the AmbiguityAssessment Typed Work Document (document type 'ambiguity-assessment').",
+  "properties": {
+    "ambiguities": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "impact": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "scope",
+              "requirement",
+              "acceptance",
+              "technical",
+              "dependency",
+              "terminology"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "description",
+          "impact"
+        ],
+        "type": "object"
+      },
+      "maxItems": 128,
+      "type": "array"
+    },
+    "recommendation": {
+      "enum": [
+        "proceed",
+        "clarify",
+        "escalate"
+      ],
+      "type": "string"
+    },
+    "score": {
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "threshold": {
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    }
+  },
+  "required": [
+    "score",
+    "threshold",
+    "ambiguities",
+    "recommendation"
+  ],
+  "title": "AmbiguityAssessment",
+  "type": "object",
+  "x-tamma-contract-kind": "document",
+  "x-tamma-contract-version": "1.0.0"
+}

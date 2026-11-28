@@ -1,0 +1,34 @@
+{
+  "description": "Acyclic task graph with 2-8 hour estimates.",
+  "input": {
+    "goal": "Make token refresh single-flight and resilient.",
+    "tasks": [
+      {
+        "id": "T1",
+        "title": "Add refresh mutex",
+        "description": "Serialize refreshes per account.",
+        "estimateHours": 3,
+        "dependsOn": []
+      },
+      {
+        "id": "T2",
+        "title": "Add jittered backoff",
+        "description": "Back off failed refreshes.",
+        "estimateHours": 2,
+        "dependsOn": [
+          "T1"
+        ]
+      },
+      {
+        "id": "T3",
+        "title": "Concurrency tests",
+        "description": "Race 50 callers against one expired token.",
+        "estimateHours": 4,
+        "dependsOn": [
+          "T1",
+          "T2"
+        ]
+      }
+    ]
+  }
+}

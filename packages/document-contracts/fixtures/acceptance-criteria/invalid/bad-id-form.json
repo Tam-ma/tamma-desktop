@@ -1,0 +1,24 @@
+{
+  "description": "Criterion IDs use AC-<n>.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_FORMAT",
+    "pointer": "/criteria/0/id"
+  },
+  "input": {
+    "criteria": [
+      {
+        "id": "crit-1",
+        "requirementRef": "REQ-auth-1",
+        "statement": "Refresh is single-flight.",
+        "observableOutcome": "One refresh request per expiry under concurrency."
+      },
+      {
+        "id": "AC-2",
+        "requirementRef": "REQ-auth-2",
+        "statement": "Refresh failures back off.",
+        "observableOutcome": "Retry intervals grow with jitter up to 60s."
+      }
+    ]
+  }
+}

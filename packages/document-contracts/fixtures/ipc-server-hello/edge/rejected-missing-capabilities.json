@@ -1,0 +1,23 @@
+{
+  "description": "Rejection listing missing capabilities.",
+  "input": {
+    "outcome": "rejected",
+    "error": {
+      "code": "IPC.CAPABILITY.MISSING",
+      "message": "daemon lacks required capabilities: pty.stream",
+      "server": {
+        "protocol": {
+          "major": 1,
+          "minor": 2
+        },
+        "contracts": {
+          "major": 1,
+          "minor": 0
+        }
+      },
+      "missingCapabilities": [
+        "pty.stream"
+      ]
+    }
+  }
+}

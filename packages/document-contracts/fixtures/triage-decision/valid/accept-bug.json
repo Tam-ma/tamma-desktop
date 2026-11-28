@@ -1,0 +1,12 @@
+{
+  "description": "Closed-enum classification with reasoning.",
+  "input": {
+    "classification": {
+      "type": "bug",
+      "priority": "high",
+      "complexity": "small"
+    },
+    "disposition": "accept",
+    "reasoning": "Customer-facing auth failures with a clear reproduction."
+  }
+}

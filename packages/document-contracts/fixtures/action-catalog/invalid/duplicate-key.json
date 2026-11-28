@@ -1,0 +1,189 @@
+{
+  "description": "Keys are unique.",
+  "layer": "semantic",
+  "expect": {
+    "code": "CATALOG.DUPLICATE_KEY",
+    "pointer": "/descriptors/1/key"
+  },
+  "input": {
+    "catalogVersion": 1,
+    "descriptors": [
+      {
+        "key": "agent-action:triage-issue",
+        "group": "planning-and-analysis",
+        "risk": "read-only",
+        "escalatable": true,
+        "shippedMinAutonomy": 70,
+        "performers": [
+          "tammad.planning-and-analysis"
+        ],
+        "description": "Shipped descriptor for agent-action:triage-issue."
+      },
+      {
+        "key": "agent-action:triage-issue",
+        "group": "authoring",
+        "risk": "mutating",
+        "escalatable": true,
+        "shippedMinAutonomy": 75,
+        "performers": [
+          "tammad.authoring"
+        ],
+        "description": "Shipped descriptor for agent-action:implement-task."
+      },
+      {
+        "key": "document-type:plan",
+        "group": "review-and-acceptance",
+        "risk": "mutating",
+        "escalatable": true,
+        "shippedMinAutonomy": 80,
+        "performers": [
+          "tammad.review-and-acceptance"
+        ],
+        "description": "Shipped descriptor for document-type:plan."
+      },
+      {
+        "key": "agent-action:write-release-notes",
+        "group": "docs",
+        "risk": "mutating",
+        "escalatable": true,
+        "shippedMinAutonomy": 70,
+        "performers": [
+          "tammad.docs"
+        ],
+        "description": "Shipped descriptor for agent-action:write-release-notes."
+      },
+      {
+        "key": "tool:file_read",
+        "group": "code-read",
+        "risk": "read-only",
+        "escalatable": true,
+        "shippedMinAutonomy": 70,
+        "performers": [
+          "tammad.code-read"
+        ],
+        "description": "Shipped descriptor for tool:file_read."
+      },
+      {
+        "key": "tool:file_write",
+        "group": "code-write",
+        "risk": "mutating",
+        "escalatable": true,
+        "shippedMinAutonomy": 75,
+        "performers": [
+          "tammad.code-write"
+        ],
+        "description": "Shipped descriptor for tool:file_write."
+      },
+      {
+        "key": "tool:shell_execute",
+        "group": "command-execution",
+        "risk": "command",
+        "escalatable": true,
+        "shippedMinAutonomy": 85,
+        "performers": [
+          "tammad.command-execution"
+        ],
+        "description": "Shipped descriptor for tool:shell_execute."
+      },
+      {
+        "key": "effect:ci.run.trigger",
+        "group": "ci-and-test",
+        "risk": "command",
+        "escalatable": true,
+        "shippedMinAutonomy": 75,
+        "performers": [
+          "tammad.ci-and-test"
+        ],
+        "description": "Shipped descriptor for effect:ci.run.trigger."
+      },
+      {
+        "key": "tool:git_operations.read",
+        "group": "source-control-read",
+        "risk": "read-only",
+        "escalatable": true,
+        "shippedMinAutonomy": 70,
+        "performers": [
+          "tammad.source-control-read"
+        ],
+        "description": "Shipped descriptor for tool:git_operations.read."
+      },
+      {
+        "key": "effect:git.push.force",
+        "group": "source-control-write",
+        "risk": "destructive",
+        "escalatable": true,
+        "shippedMinAutonomy": 101,
+        "performers": [
+          "tammad.source-control-write"
+        ],
+        "description": "Shipped descriptor for effect:git.push.force."
+      },
+      {
+        "key": "effect:tracker.issue.update",
+        "group": "issue-tracking",
+        "risk": "mutating",
+        "escalatable": true,
+        "shippedMinAutonomy": 80,
+        "performers": [
+          "tammad.issue-tracking"
+        ],
+        "description": "Shipped descriptor for effect:tracker.issue.update."
+      },
+      {
+        "key": "effect:deploy.production",
+        "group": "deploy-control",
+        "risk": "destructive",
+        "escalatable": true,
+        "shippedMinAutonomy": 101,
+        "performers": [
+          "tammad.deploy-control"
+        ],
+        "description": "Shipped descriptor for effect:deploy.production."
+      },
+      {
+        "key": "effect:slack.message.send",
+        "group": "external-comms",
+        "risk": "mutating",
+        "escalatable": true,
+        "shippedMinAutonomy": 90,
+        "performers": [
+          "tammad.external-comms"
+        ],
+        "description": "Shipped descriptor for effect:slack.message.send."
+      },
+      {
+        "key": "effect:mcp.tool.invoke",
+        "group": "model-invocation",
+        "risk": "command",
+        "escalatable": true,
+        "shippedMinAutonomy": 101,
+        "performers": [
+          "tammad.model-invocation"
+        ],
+        "description": "Shipped descriptor for effect:mcp.tool.invoke."
+      },
+      {
+        "key": "effect:secret.rotate",
+        "group": "secrets",
+        "risk": "destructive",
+        "escalatable": true,
+        "shippedMinAutonomy": 101,
+        "performers": [
+          "tammad.secrets"
+        ],
+        "description": "Shipped descriptor for effect:secret.rotate."
+      },
+      {
+        "key": "automation:projection-rebuild",
+        "group": "platform-automation",
+        "risk": "mutating",
+        "escalatable": false,
+        "shippedMinAutonomy": 70,
+        "performers": [
+          "tammad.platform-automation"
+        ],
+        "description": "Shipped descriptor for automation:projection-rebuild."
+      }
+    ]
+  }
+}

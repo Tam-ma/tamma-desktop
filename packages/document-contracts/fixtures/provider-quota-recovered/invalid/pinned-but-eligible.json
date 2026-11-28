@@ -1,0 +1,30 @@
+{
+  "description": "pin_never_switch cannot be switch-back eligible.",
+  "layer": "semantic",
+  "expect": {
+    "code": "QUOTA_RECOVERED.SWITCH_BACK_NOT_PERMITTED",
+    "pointer": "/switchBack/eligible"
+  },
+  "input": {
+    "payloadVersion": 1,
+    "providerInstanceId": "codex_work",
+    "driver": "codex",
+    "windowId": "weekly",
+    "windowKind": "weekly",
+    "provenance": "upstream_probe",
+    "verification": "post_reset_probe",
+    "credentialGeneration": 3,
+    "observedUsedPercent": 2.5,
+    "previousExhaustedAt": "2026-11-21T09:00:00Z",
+    "recoveredAt": "2026-11-28T09:00:30Z",
+    "nextResetsAt": "2026-12-05T09:00:00Z",
+    "switchBack": {
+      "eligible": true,
+      "policy": "pin_never_switch",
+      "autoReturnOnRecovery": true,
+      "compatibleTierId": "frontier-architect",
+      "preservedProviderThreadId": "pt-codex-work",
+      "boundary": "next_safe_turn"
+    }
+  }
+}

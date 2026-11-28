@@ -1,0 +1,12 @@
+{
+  "description": "Dial at 100 with no overrides.",
+  "input": {
+    "policyVersion": 1,
+    "policyGeneration": 7,
+    "globalDial": 100,
+    "documentOverrides": [],
+    "groupAssignments": [],
+    "actionAssignments": [],
+    "alwaysEscalate": []
+  }
+}

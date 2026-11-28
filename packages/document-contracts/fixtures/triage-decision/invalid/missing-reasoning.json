@@ -1,0 +1,17 @@
+{
+  "description": "Reasoning is required.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.TOO_SMALL",
+    "pointer": "/reasoning"
+  },
+  "input": {
+    "classification": {
+      "type": "bug",
+      "priority": "high",
+      "complexity": "small"
+    },
+    "disposition": "accept",
+    "reasoning": ""
+  }
+}

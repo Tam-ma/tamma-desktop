@@ -1,0 +1,13 @@
+{
+  "description": "A one-item backlog.",
+  "input": {
+    "rationale": "Only one item.",
+    "items": [
+      {
+        "id": "TAM-1",
+        "position": 1,
+        "prerequisites": []
+      }
+    ]
+  }
+}

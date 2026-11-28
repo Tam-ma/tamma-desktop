@@ -1,0 +1,62 @@
+{
+  "description": "Covered run intervals cannot overlap.",
+  "layer": "semantic",
+  "expect": {
+    "code": "HANDOFF.INTERVALS_OVERLAP",
+    "pointer": "/coveredRuns/1"
+  },
+  "input": {
+    "handoffVersion": 1,
+    "handoffId": "ho-17",
+    "transferId": "xfer-17",
+    "reason": "switch",
+    "trigger": "quota_exhausted",
+    "sourcePoint": {
+      "appThreadId": "thr-main",
+      "branchId": "br-1",
+      "throughRunOrdinal": 8,
+      "eventSeq": "1880",
+      "checkpointId": "chk-8"
+    },
+    "sourceThreads": [
+      {
+        "providerThreadId": "pt-codex-work",
+        "providerInstanceId": "codex_work"
+      }
+    ],
+    "target": {
+      "runId": "run-9",
+      "providerInstanceId": "claude_personal",
+      "driver": "claudeAgent",
+      "modelId": "claude-sonnet-5-5"
+    },
+    "coveredRuns": [
+      {
+        "from": 1,
+        "to": 5
+      },
+      {
+        "from": 5,
+        "to": 8
+      }
+    ],
+    "checkpoint": {
+      "checkpointId": "chk-8",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "strategy": "delta_summary",
+    "summary": {
+      "kind": "inline",
+      "text": "Runs 1-5 implemented the mutex; runs 7-8 added backoff tests. Remaining: cap backoff at 60s."
+    },
+    "generator": {
+      "kind": "model",
+      "providerInstanceId": "codex_work",
+      "modelId": "gpt-6.2-sol"
+    },
+    "status": "ready",
+    "version": 1,
+    "createdAt": "2026-11-28T10:05:00Z",
+    "updatedAt": "2026-11-28T10:05:02.5Z"
+  }
+}

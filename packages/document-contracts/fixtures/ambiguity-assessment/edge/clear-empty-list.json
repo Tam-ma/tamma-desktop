@@ -1,0 +1,9 @@
+{
+  "description": "An empty ambiguity list is a valid clear assessment.",
+  "input": {
+    "score": 0,
+    "threshold": 0.5,
+    "ambiguities": [],
+    "recommendation": "proceed"
+  }
+}

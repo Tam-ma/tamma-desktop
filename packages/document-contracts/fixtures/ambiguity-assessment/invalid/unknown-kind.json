@@ -1,0 +1,21 @@
+{
+  "description": "Ambiguity kinds are a closed enum.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_VALUE",
+    "pointer": "/ambiguities/0/kind"
+  },
+  "input": {
+    "score": 0.35,
+    "threshold": 0.5,
+    "ambiguities": [
+      {
+        "id": "amb-1",
+        "kind": "vibes",
+        "description": "Undefined behavior when the session expires mid-upload.",
+        "impact": "medium"
+      }
+    ],
+    "recommendation": "proceed"
+  }
+}

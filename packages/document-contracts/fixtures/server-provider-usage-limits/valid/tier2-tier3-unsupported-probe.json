@@ -1,0 +1,31 @@
+{
+  "description": "Unsupported Tier 1 keeps Tier 2/3 observations.",
+  "input": {
+    "checkedAt": "2026-11-28T10:00:00Z",
+    "windows": [
+      {
+        "id": "rpm",
+        "kind": "custom",
+        "provenance": "passive_telemetry",
+        "usedPercent": 40,
+        "windowDurationMins": 1,
+        "resetsAt": "2026-11-28T10:01:00Z"
+      },
+      {
+        "id": "monthly-spend",
+        "kind": "monthly",
+        "provenance": "local_plan_limit",
+        "usedPercent": 18.25
+      }
+    ],
+    "externalUsage": {
+      "kind": "spend",
+      "used": 18.25,
+      "limit": 100,
+      "unit": "USD"
+    },
+    "unavailable": {
+      "reason": "unsupported"
+    }
+  }
+}
