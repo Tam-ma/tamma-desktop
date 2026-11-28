@@ -336,24 +336,26 @@ impl HarnessDriver {
             .or_else(|| self.spec.binary.clone())
     }
 
-    fn turn_args(&self, req: &TurnRequest) -> Vec<String> {
+    /// Harness argv for one turn. Untrusted text never reaches the option parser: option values
+    /// are bound with `--opt=value`, the user prompt follows the `--` end-of-options marker, and
+    /// identifiers (model, native thread) must be plain tokens that cannot start with `-`.
+    fn turn_args(&self, req: &TurnRequest) -> Result<Vec<String>, ProviderError> {
+        let model = safe_token("model", &req.model)?;
         let handoff = req.handoff.as_ref().filter(|h| !h.summary.is_empty());
-        match self.spec.parser {
+        Ok(match self.spec.parser {
             TurnParser::ClaudeJson => {
                 let mut a: Vec<String> = vec![
                     "-p".into(),
-                    req.input.clone(),
-                    "--output-format".into(),
-                    "json".into(),
-                    "--model".into(),
-                    req.model.clone(),
+                    "--output-format=json".into(),
+                    format!("--model={model}"),
                 ];
                 if let Some(t) = &req.native_thread_id {
-                    a.extend(["--resume".into(), t.clone()]);
+                    a.push(format!("--resume={}", safe_token("native thread id", t)?));
                 }
                 if let Some(h) = handoff {
-                    a.extend(["--append-system-prompt".into(), h.render()]);
+                    a.push(format!("--append-system-prompt={}", h.render()));
                 }
+                a.extend(["--".into(), req.input.clone()]);
                 a
             }
             TurnParser::CodexJsonl => {
@@ -365,13 +367,28 @@ impl HarnessDriver {
                     "exec".into(),
                     "--json".into(),
                     "--skip-git-repo-check".into(),
-                    "--model".into(),
-                    req.model.clone(),
+                    format!("--model={model}"),
+                    "--".into(),
                     prompt,
                 ]
             }
             TurnParser::None => Vec::new(),
-        }
+        })
+    }
+}
+
+/// Accepts an identifier only if it is a plain token (`[A-Za-z0-9][A-Za-z0-9._:/@-]*`, ≤256).
+fn safe_token<'a>(what: &str, v: &'a str) -> Result<&'a str, ProviderError> {
+    let mut chars = v.chars();
+    let ok = v.len() <= 256
+        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c));
+    if ok {
+        Ok(v)
+    } else {
+        Err(ProviderError::unsupported(format!(
+            "{what} is not a valid harness identifier"
+        )))
     }
 }
 
@@ -474,20 +491,20 @@ impl ProviderDriver for HarnessDriver {
         let program = self
             .program(&ctx.instance)
             .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
-        let captured = run_bounded(&program, &self.turn_args(req), ctx, self.spec.turn_timeout)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    ProviderError::new(
-                        ErrorKind::Unavailable,
-                        format!("`{program}` is not installed"),
-                    )
-                } else {
-                    ProviderError::new(
-                        ErrorKind::Unavailable,
-                        format!("could not start harness: {}", e.kind()),
-                    )
-                }
-            })?;
+        let args = self.turn_args(req)?;
+        let captured = run_bounded(&program, &args, ctx, self.spec.turn_timeout).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ProviderError::new(
+                    ErrorKind::Unavailable,
+                    format!("`{program}` is not installed"),
+                )
+            } else {
+                ProviderError::new(
+                    ErrorKind::Unavailable,
+                    format!("could not start harness: {}", e.kind()),
+                )
+            }
+        })?;
         if captured.timed_out {
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
@@ -584,5 +601,34 @@ mod tests {
             classify_text("prompt is too long").kind,
             ErrorKind::ContextOverflow
         );
+    }
+
+    #[test]
+    fn untrusted_turn_text_never_reaches_the_option_parser() {
+        let req = |model: &str, thread: Option<&str>| TurnRequest {
+            workflow_id: "wf".into(),
+            attempt_id: "a".into(),
+            model: model.into(),
+            input: "--dangerously-skip-permissions do it".into(),
+            handoff: None,
+            native_thread_id: thread.map(str::to_owned),
+            max_output_tokens: None,
+        };
+        for driver in [DriverKind::ClaudeAgent, DriverKind::Codex] {
+            let h = HarnessDriver::new(HarnessSpec::for_driver(&driver));
+            let a = h.turn_args(&req("claude-opus-5-5", Some("s-1"))).unwrap();
+            let dd = a.iter().position(|x| x == "--").unwrap();
+            assert_eq!(
+                dd,
+                a.len() - 2,
+                "prompt is the only positional after `--`: {a:?}"
+            );
+            assert_eq!(a[dd + 1], "--dangerously-skip-permissions do it");
+            assert!(a.iter().any(|x| x == "--model=claude-opus-5-5"));
+            assert!(h.turn_args(&req("--yolo", None)).is_err());
+            assert!(h.turn_args(&req("m x", None)).is_err());
+        }
+        let claude = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
+        assert!(claude.turn_args(&req("m", Some("--continue"))).is_err());
     }
 }
