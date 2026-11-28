@@ -1,21 +1,14 @@
-# Story D7-6: Remote PTY Writer Lease & Optional E2EE Backup
+# Story D7-6: Mobile Orchestrator (`orc`) Thread Control & Optional E2EE Backup
 
 Status: drafted
 
+> **Scope Revision (2026-11-28 — Owner Decision):** Remote PTY / raw shell terminal attach on mobile is **explicitly removed**. Like Claude Mobile / T3 Code Mobile — tailored to Tamma's architecture — the Mobile Companion talks directly to **Main Orchestrator (`orc`) threads** that launch, coordinate, and steer autonomous workflows and multi-provider sub-threads. Shell/PTY terminals remain strictly on Desktop & CLI (`D2-4`, `D5-5`). Filename kept stable for link continuity.
+
 ## User Story
 
-As a **power user who needs to run one command on a workflow's worktree from
-my phone (or rescue a stuck build at night) — and who wants my terminal
-history survivable across machines**,
-I want **remote terminal attach to any workflow's PTY with a single-writer
-lease (read-only tail by default, explicit takeover with a handoff the
-provider agent and the desktop both see), plus an optional passphrase-derived
-Argon2id + XChaCha20-Poly1305 encrypted backup/restore of terminal history
-where the passphrase never leaves my head**,
-So that **two writers can never interleave into garbage on the same PTY, the
-provider agent's writes pause (not die) when I take over and resume when I
-release, everything is lease-audited, and my backed-up scrollback is readable
-only by me — the daemon, the relay, and any storage see only ciphertext.**
+As a **developer controlling TammaDesktop from my phone**,
+I want **a first-class mobile conversation & supervision flow with my Main Orchestrator (`orc`) threads (launching workflows, steering active runs, inspecting launched sub-threads and typed documents, and switching model tiers/accounts) plus optional passphrase-encrypted backup/restore of local history if enabled**,
+So that **I drive my entire autonomous workstation cleanly through `orc` from anywhere — with zero cramped phone shell terminals.**
 
 ## Priority
 

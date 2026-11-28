@@ -89,7 +89,7 @@ development_status:
   D7-3-cloudflare-workers-do-e2ee-relay-and-offline-holding: drafted   # CF Workers + per-host DO SQLite + WS Hibernation opaque E2EE relay + 24h offline hold [P0]
   D7-4-expo-mobile-companion-inbox-workflows-diffs-and-cost: drafted   # Expo iOS/Android 5-tab companion: Inbox, Workflows/Diff, Issues, Cost/Quotas, Settings [P0]
   D7-5-push-live-activities-voice-and-offline-prompt-queue: drafted    # Generic push, iOS Live Activities, Android Live Updates, on-device voice, offline queue [P1]
-  D7-6-remote-pty-writer-lease-and-optional-e2ee-backup: drafted       # Single-writer remote PTY attach/takeover + optional Argon2id E2EE history backup [P2]
+  D7-6-remote-pty-writer-lease-and-optional-e2ee-backup: drafted       # Refocused per owner decision (no mobile PTY): Mobile Main Orchestrator (orc) Chat, Workflow Launch/Sub-Thread Control & Optional E2EE Backup [P1]
 
   # ── Epic D8: Local Source Control, Forges & Full Issue Tracker Connectors ──
   epic-D8: in-planning
