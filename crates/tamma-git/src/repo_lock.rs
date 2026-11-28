@@ -1,0 +1,152 @@
+//! Repository identity and per-repository mutation locks.
+//!
+//! The lock key is the **canonical Git common directory**: the main checkout, every linked
+//! worktree, and any symlinked or `..`-laden alias of them all resolve to the same key, so
+//! same-repository mutations serialize while distinct repositories progress concurrently.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{GitError, Result};
+use crate::runner::Git;
+
+/// Stable identity of one repository (shared by all of its worktrees).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RepoIdentity {
+    /// Canonical absolute path of the Git common directory.
+    pub common_dir: PathBuf,
+    /// First 16 hex digits of SHA-256 over the canonical common dir.
+    pub repo_id: String,
+    /// Top level of the checkout the caller named (canonical).
+    pub toplevel: PathBuf,
+}
+
+impl RepoIdentity {
+    /// Identifies the repository containing `path` (which must be an absolute directory inside
+    /// a non-bare checkout).
+    pub fn discover(git: &Git, path: &Path) -> Result<RepoIdentity> {
+        let not_repo = |reason: &str| GitError::NotARepository {
+            path: path.to_path_buf(),
+            reason: reason.to_owned(),
+        };
+        if !path.is_absolute() {
+            return Err(not_repo("path must be absolute"));
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|e| not_repo(&e.to_string()))?;
+        if !canonical.is_dir() {
+            return Err(not_repo("not a directory"));
+        }
+        let out = git
+            .cmd(&canonical)
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--show-toplevel",
+            ])
+            .run_allow_fail()?;
+        if !out.success() {
+            return Err(not_repo("not inside a Git checkout"));
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut lines = text.lines();
+        let (Some(common), Some(top)) = (lines.next(), lines.next()) else {
+            return Err(not_repo("bare repositories are not supported"));
+        };
+        let common_dir =
+            std::fs::canonicalize(common.trim()).map_err(|e| not_repo(&e.to_string()))?;
+        let toplevel = std::fs::canonicalize(top.trim()).map_err(|e| not_repo(&e.to_string()))?;
+        Ok(RepoIdentity {
+            repo_id: repo_id_for(&common_dir),
+            common_dir,
+            toplevel,
+        })
+    }
+}
+
+/// Derives the short repository id from a canonical common dir.
+pub fn repo_id_for(common_dir: &Path) -> String {
+    let digest = Sha256::digest(common_dir.to_string_lossy().as_bytes());
+    hex::encode(digest)[..16].to_owned()
+}
+
+/// Blocking per-repository mutex set keyed by canonical common dir.
+#[derive(Debug, Clone, Default)]
+pub struct RepoLocks {
+    inner: Arc<LocksInner>,
+}
+
+#[derive(Debug, Default)]
+struct LocksInner {
+    held: Mutex<HashSet<PathBuf>>,
+    released: Condvar,
+}
+
+/// Held while mutating one repository; released on drop.
+#[derive(Debug)]
+pub struct RepoGuard {
+    inner: Arc<LocksInner>,
+    key: PathBuf,
+}
+
+impl RepoLocks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Blocks until the repository is free, then holds it.
+    pub fn lock(&self, repo: &RepoIdentity) -> RepoGuard {
+        let key = repo.common_dir.clone();
+        let mut held = self
+            .inner
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while held.contains(&key) {
+            held = self
+                .inner
+                .released
+                .wait(held)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        held.insert(key.clone());
+        RepoGuard {
+            inner: self.inner.clone(),
+            key,
+        }
+    }
+
+    /// Acquires without blocking, or `None` when another operation holds the repository.
+    pub fn try_lock(&self, repo: &RepoIdentity) -> Option<RepoGuard> {
+        let mut held = self
+            .inner
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.contains(&repo.common_dir) {
+            return None;
+        }
+        held.insert(repo.common_dir.clone());
+        Some(RepoGuard {
+            inner: self.inner.clone(),
+            key: repo.common_dir.clone(),
+        })
+    }
+}
+
+impl Drop for RepoGuard {
+    fn drop(&mut self) {
+        let mut held = self
+            .inner
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.remove(&self.key);
+        drop(held);
+        self.inner.released.notify_all();
+    }
+}

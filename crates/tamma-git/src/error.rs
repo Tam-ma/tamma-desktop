@@ -1,0 +1,114 @@
+//! Git workspace errors and their protocol mapping.
+
+use std::path::PathBuf;
+
+use tamma_core::ErrorCode;
+
+/// Why a guarded restore was refused before any write happened.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum RestoreRefusal {
+    /// The caller's expected registry generation is stale.
+    GenerationMismatch { expected: u64, actual: u64 },
+    /// The turn has not been sealed with an `after` snapshot yet.
+    CheckpointOpen,
+    /// The worktree moved to a different HEAD since the checkpoint.
+    HeadMoved {
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    /// Worktree content changed since the checkpoint was sealed.
+    WorktreeChanged { paths: Vec<String> },
+    /// Unresolved merge conflicts are present.
+    Conflicted,
+    /// The turn spans a managed integration or has uncertain attribution, so reverting it would
+    /// also revert content the turn did not author.
+    IncompatibleTurn { detail: String },
+    /// The caller requires native provider rollback, which the provider cannot perform.
+    ProviderRollbackUnsupported,
+    /// The worktree is not in a state that admits writes.
+    NotActive { state: String },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GitError {
+    #[error("system git is unavailable: {0}")]
+    GitUnavailable(String),
+    #[error("git {command} failed (exit {code:?}): {stderr}")]
+    Command {
+        command: String,
+        code: Option<i32>,
+        stderr: String,
+    },
+    #[error("invalid ref `{reference}`: {reason}")]
+    InvalidRef { reference: String, reason: String },
+    #[error("ref `{reference}` is ambiguous: {candidates:?}")]
+    AmbiguousRef {
+        reference: String,
+        candidates: Vec<String>,
+    },
+    #[error("invalid workflow id `{0}`: expected 1-64 of [A-Za-z0-9_-]")]
+    InvalidWorkflowId(String),
+    #[error("invalid identifier `{0}`")]
+    InvalidId(String),
+    #[error("`{}` is not a usable Git repository: {reason}", path.display())]
+    NotARepository { path: PathBuf, reason: String },
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("worktree `{}` has uncommitted changes; pass force to discard them", path.display())]
+    Dirty { path: PathBuf },
+    #[error("worktree content kept changing while capturing a snapshot")]
+    Unstable,
+    #[error("restore refused: {0:?}")]
+    RestoreRefused(RestoreRefusal),
+    #[error("unsafe path `{0}`")]
+    UnsafePath(String),
+    #[error("registry: {0}")]
+    Registry(String),
+    #[error("simulated crash at fail point `{0}`")]
+    FailPoint(&'static str),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+impl GitError {
+    /// Maps the error onto the closest stable protocol code.
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            GitError::InvalidRef { .. }
+            | GitError::AmbiguousRef { .. }
+            | GitError::InvalidWorkflowId(_)
+            | GitError::InvalidId(_)
+            | GitError::NotARepository { .. }
+            | GitError::UnsafePath(_) => ErrorCode::InvalidParams,
+            GitError::NotFound(_) => ErrorCode::NotFound,
+            GitError::Conflict(_)
+            | GitError::Dirty { .. }
+            | GitError::Unstable
+            | GitError::RestoreRefused(_) => ErrorCode::Conflict,
+            _ => ErrorCode::Internal,
+        }
+    }
+
+    /// `true` when the message is safe and useful to return to a client verbatim.
+    pub fn is_client_facing(&self) -> bool {
+        self.code() != ErrorCode::Internal || matches!(self, GitError::Command { .. })
+    }
+
+    /// Structured detail for clients (refusal reasons, ambiguity candidates).
+    pub fn data(&self) -> Option<serde_json::Value> {
+        match self {
+            GitError::RestoreRefused(r) => serde_json::to_value(r).ok(),
+            GitError::AmbiguousRef { candidates, .. } => {
+                Some(serde_json::json!({ "candidates": candidates }))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T, E = GitError> = std::result::Result<T, E>;

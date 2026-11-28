@@ -38,16 +38,25 @@ pub struct DaemonConfig {
     pub drain_timeout: Duration,
     /// Time a new connection has to complete `daemon.hello`.
     pub hello_timeout: Duration,
+    /// Where managed worktrees and the registry live (default `TAMMA_HOME/worktrees`).
+    pub workspace: tamma_git::WorkspaceConfig,
+    /// Extra directories terminals may start in besides managed worktrees.
+    pub workspace_roots: Vec<PathBuf>,
+    /// Terminal supervisor limits.
+    pub pty: tamma_pty::SupervisorConfig,
 }
 
 impl DaemonConfig {
     pub fn new(state_root: StateRoot) -> Self {
         DaemonConfig {
-            state_root,
             store: StoreConfig::default(),
             max_connections: 64,
             drain_timeout: Duration::from_secs(10),
             hello_timeout: Duration::from_secs(10),
+            workspace: tamma_git::WorkspaceConfig::for_state_root(&state_root),
+            workspace_roots: Vec::new(),
+            pty: tamma_pty::SupervisorConfig::default(),
+            state_root,
         }
     }
 }
@@ -142,13 +151,20 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         return Err(StartError::Publish(e));
     }
 
+    let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
-    let state = Arc::new(ServerState::new(
-        store.clone(),
-        root,
-        shutdown.clone(),
-        config.hello_timeout,
-    ));
+    let mut server_state =
+        ServerState::new(store.clone(), root, shutdown.clone(), config.hello_timeout);
+    let pty = Arc::new(tamma_pty::PtySupervisor::new(config.pty.clone()));
+    pty.set_event_sink(crate::ipc::terminal_event_sink(store.clone()));
+    server_state.pty = pty;
+    server_state.workspace = workspace;
+    server_state.workspace_roots = config
+        .workspace_roots
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    let state = Arc::new(server_state);
     tracing::info!(pid = info.pid, endpoint = %info.endpoint.display(), store_id = %info.store_id, "tammad ready");
     let task = tokio::spawn(serve(state, listener, lock, config));
     Ok(RunningDaemon {
@@ -156,6 +172,60 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         shutdown,
         task,
     })
+}
+
+/// Opens the Git workspace registry and reconciles it with Git (restart recovery). A missing
+/// `git` binary disables `worktree.*` methods instead of failing daemon startup.
+async fn open_workspace(
+    store: &Store,
+    config: tamma_git::WorkspaceConfig,
+) -> Option<Arc<tamma_git::Workspace>> {
+    let store = store.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        let ws = tamma_git::Workspace::open(config)?;
+        let report = ws.reconcile();
+        Ok::<_, tamma_git::GitError>((ws, report))
+    })
+    .await;
+    match opened {
+        Ok(Ok((ws, report))) => {
+            let ws = Arc::new(ws);
+            // Only a reconciliation that changed or found something is a fact worth recording;
+            // a clean boot appends nothing.
+            let event = match &report {
+                Ok(r) if *r == tamma_git::ReconcileReport::default() => None,
+                Ok(r) => {
+                    tracing::warn!(report = ?r, "worktree registry reconciled at startup");
+                    Some((
+                        "WORKTREE.RECONCILE.SUCCEEDED",
+                        serde_json::to_value(r).unwrap_or_default(),
+                    ))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "worktree reconciliation failed at startup");
+                    Some((
+                        "WORKTREE.RECONCILE.FAILED",
+                        serde_json::json!({"error": e.to_string()}),
+                    ))
+                }
+            };
+            if let Some((ty, payload)) = event {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::ipc::record_event(&store, ty, payload, &[]);
+                })
+                .await;
+            }
+            Some(ws)
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "Git workspaces disabled");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Git workspace startup task failed");
+            None
+        }
+    }
 }
 
 async fn reject_overloaded(stream: crate::ipc::transport::BoxStream) {
@@ -214,6 +284,9 @@ async fn serve(
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
     }
+    // Stop owned terminals (and record their exits) before the store closes.
+    let pty = state.pty.clone();
+    let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     listener.cleanup();

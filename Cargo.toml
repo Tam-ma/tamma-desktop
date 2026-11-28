@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/tamma-cli", "crates/tamma-core", "crates/tamma-store", "crates/tammad"]
+members = [
+    "crates/tamma-cli",
+    "crates/tamma-core",
+    "crates/tamma-git",
+    "crates/tamma-pty",
+    "crates/tamma-store",
+    "crates/tammad",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,14 +19,19 @@ publish = false
 
 [workspace.dependencies]
 tamma-core = { path = "crates/tamma-core" }
+tamma-git = { path = "crates/tamma-git" }
+tamma-pty = { path = "crates/tamma-pty" }
 tamma-store = { path = "crates/tamma-store" }
 tammad = { path = "crates/tammad" }
 
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hex = "0.4"
+nix = { version = "0.28", default-features = false, features = ["signal", "process"] }
+portable-pty = "0.9"
 regex = "1"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
