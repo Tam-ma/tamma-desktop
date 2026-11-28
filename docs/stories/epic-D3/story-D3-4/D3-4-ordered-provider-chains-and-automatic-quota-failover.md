@@ -32,6 +32,8 @@ The run coordinator integrates D3-5's portable/native handoff and D3-6 budget re
 
 5. **Audit and policy controls.** Replay explains chain revision, failure, exclusions and selected account. A forbidden action stays denied through fallback and a budget-blocked candidate cannot start.
 
+6. **ToS-safe official-harness and cross-provider guard.** Every subscription account runs strictly through its official CLI/SDK/ACP harness (no OAuth token extraction or header spoofing). Automatic quota-exhaustion failover rotates **across distinct provider vendors** (or from a subscription to an explicit BYOK/API key account) and refuses by default to auto-rotate across multiple consumer accounts of the *same* vendor (matching T3 Code's ToS anti-ban policy). Separate Work/Personal accounts on the same vendor are selected via explicit project pinning or explicit user-initiated manual switch.
+
 ## Technical Notes
 
 A chain edit applies at the next selection episode. Defaults are configurable. Capture effective policy and chain revision in the decision evidence.

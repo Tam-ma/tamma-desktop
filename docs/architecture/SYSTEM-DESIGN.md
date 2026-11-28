@@ -10,6 +10,7 @@
 - [Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors](./SOURCE-CONTROL-AND-FULL-CONNECTORS.md)
 - [Thread/Sub-Thread Orchestrator Model & Full Tamma Configuration System](./ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md)
 - [Interactive Reading Room & Multi-User Isolated Decision Server (Lawh Integration)](./READING-ROOM-AND-DECISION-SERVER.md)
+- [Native Persistent Browser, 60fps Embedded Simulators & Governed OS/Xcode Computer-Use](./NATIVE-BROWSER-DEVICES-AND-COMPUTER-USE.md)
 
 ---
 
@@ -122,6 +123,8 @@ TammaDesktop/
 │   ├── tamma-workflows/         # Universal DocumentLifecycle engine, bookmarks/re-entry, ADL orchestrator, scheduler
 │   ├── tamma-remote/            # mDNS/LAN listener, Tailscale discovery, E2EE Cloudflare relay client, pairing manager
 │   ├── tamma-connectors/        # Local source-control/forge connectors (GH/GL/Gitea) + full Linear/GH Projects v2/Jira connectors & SQLite cache
+│   ├── tamma-computer-use/      # Native OS Accessibility (AXUIElement/UIA/AT-SPI2), window capture, CGEvent/SendInput, Xcode/IDE hooks, lease & kill switch
+│   ├── tamma-cli/               # Pure-Rust CLI & ratatui TUI (<15 ms startup, ~10 MiB RAM, thin IPC client to tammad)
 │   └── tammad/                  # Headless daemon binary (IPC socket/pipe server, lifecycle supervisor, telemetry)
 ├── apps/
 │   ├── desktop/                 # Tauri 2 Rust host + React/Vite/Tailwind UI (120Hz virtualized surfaces)

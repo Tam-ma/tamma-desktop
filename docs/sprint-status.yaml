@@ -20,6 +20,7 @@ documents:
     - docs/architecture/SOURCE-CONTROL-AND-FULL-CONNECTORS.md
     - docs/architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md
     - docs/architecture/READING-ROOM-AND-DECISION-SERVER.md
+    - docs/architecture/NATIVE-BROWSER-DEVICES-AND-COMPUTER-USE.md
   design:
     - docs/design/DESKTOP-UI-UX-DESIGN.md
     - docs/design/CLI-MODE-AND-HANDOFF-DESIGN.md
@@ -114,3 +115,11 @@ development_status:
   D10-4-local-tammad-reading-room-and-17-doc-html-publishers: drafted   # Embedded offline Reading Room in tammad + HTML publishers for Tamma's 17 Typed Work Documents & diffs/charts [P0]
   D10-5-multi-user-agent-connect-live-events-and-tamma-bridge: drafted  # Tenant-scoped agent connect/keys, live WS ping DO per (tenant,project), wait/listen + Task View / Orchestrator sync [P1]
   D10-6-cross-tenant-isolation-and-hostile-sandbox-security-suite: drafted # Automated cross-tenant isolation tests, hostile iframe suite (Chromium/WebKit/Firefox), upload secret scanner [P0]
+
+  # ── Epic D11: Native Persistent Browser, Embedded Simulators, OS/Xcode Computer-Use & Pure-Rust CLI ──
+  epic-D11: in-planning
+  D11-1-persistent-native-child-browser-and-external-cdp-bridge: drafted # Native wry child WebView with named persistent login profiles + isolated Lawh sandbox + External Browser CDP [P0]
+  D11-2-embedded-ios-screen-capture-and-android-scrcpy-simulators: drafted # 60fps embedded iOS Simulator (ScreenCaptureKit + CoreSimulator + remote Mac SSH) & Android (scrcpy/adb) pane [P0]
+  D11-3-governed-native-os-computer-use-accessibility-and-input: drafted # crates/tamma-computer-use: AXUIElement/UIA/AT-SPI2 semantic refs, window-scoped capture, CGEvent/SendInput [P0]
+  D11-4-xcode-ide-automation-and-computer-use-safety-leases: drafted     # xcodebuild/simctl/Xcode Previews & dialogs + app-scoped lease, human-mouse auto-pause & Cmd+Shift+Esc kill switch [P0]
+  D11-5-pure-rust-native-cli-and-ratatui-tui: drafted                    # crates/tamma-cli (clap + ratatui): <15ms startup, ~10MiB RAM, zero Node dependency, full tammad IPC parity [P0]

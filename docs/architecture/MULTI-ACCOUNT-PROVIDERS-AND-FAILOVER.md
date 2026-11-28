@@ -5,6 +5,20 @@
 
 A workflow keeps one canonical conversation and workspace lineage in the daemon. Each provider instance owns its authentication, model catalog, native sessions, usage observations, and launch state. Ordered provider chains route by instance and preserve each eligible native conversation when switching back. [System design](./SYSTEM-DESIGN.md) · [Epic D3](../stories/epic-D3/README.md) · [Local event sourcing](./EVENT-SOURCING-AND-WORKFLOWS.md)
 
+## 0. ToS-Safe Official Harness & Subscription Compliance (T3 Code Pattern)
+
+TammaDesktop operates strictly as a **Control Plane** over official vendor harnesses — never as an OAuth token extractor, header spoofer, or reverse-engineered subscription proxy:
+
+1. **Official Harnesses & Logins Only:** Every subscription executes exclusively through the vendor's official local CLI, SDK, app-server, or ACP runtime owned and signed in by the user on their machine:
+   - **Claude Code:** Official `claude` CLI / Anthropic Agent SDK with native `claude auth login` and official `CLAUDE_CONFIG_DIR` isolation (keeping 1.0× 5-hour meter parity; never extracting OAuth tokens or spoofing third-party headers).
+   - **Codex / ChatGPT:** Official `codex app-server` / Codex CLI via OpenAI's official ChatGPT plan sharing or `codex login`, using `CODEX_HOME` (and optional shadow home for shared work/personal thread continuation).
+   - **Google Antigravity:** Official `antigravity-acp` runtime with official Google browser sign-in and isolated `GEMINI_HOME` profile directories.
+   - **Kimi Code, GLM Agent, DeepSeek Harness, etc.:** Official **Agent Client Protocol (ACP) Registry** (ACP v2 preview with v1 fallback) or local official ACP binaries; each vendor's binary owns its auth, sandbox, and tools.
+   - **Cursor, Grok Build, OpenCode, Pi, Muse Code:** Official local CLI / RPC modes using the user's own local logins.
+   - **OpenRouter / BYOK API Keys / Local Models:** Official explicit API key / endpoint environment overrides (never colliding with cached consumer subscription logins).
+2. **Cross-Provider Auto-Failover Only (No Same-Vendor Account-Farming Rotation):** Following T3 Code's explicit ToS safety guidance (`t3code/docs/user/faq.md`), automated quota failover rotates **across distinct providers** (e.g., `Claude → Codex → Antigravity → Kimi → GLM → BYOK/OpenRouter`) or from a subscription to a paid API key — **never** silently auto-cycling across a pool of multiple consumer accounts on the *same* vendor (which risks provider anti-abuse / ToS bans). Separate Work and Personal accounts on the same vendor are supported via **explicit project pinning** (e.g., work repos → Work account, personal repos → Personal account) or **explicit user-initiated manual switch**. External user-managed hubs (`CLIProxyAPI`) remain strictly user-operated and report-only in Usage → Limits unless explicitly mapped by the user.
+3. **Control-Plane Injection via `tamma-mcp`:** TammaDesktop hands workflows, typed documents, DCB events, worktrees, Linear/Forge connectors, and orchestration primitives to each official harness through standard `tamma-mcp` — preserving each vendor's native sandbox, approvals, and billing rules.
+
 ## 1. Identity, lifecycle, and isolation
 
 | Name | Meaning |

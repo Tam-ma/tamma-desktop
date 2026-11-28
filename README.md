@@ -9,7 +9,7 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 1. **Full Tamma Engine on One Machine** — Embedded SQLite WAL DCB Event Sourcing + projections + time-travel replay, all 17 Typed Work Documents, Universal `DocumentLifecycle` (`produce → validate → review → revise → accept`), ADL autonomous workflows, Resident Orchestrator Agent, Autonomy Dial (`70–100`), Task View inbox, and Action Catalog Governance — zero Docker, zero Postgres required.
 2. **Multi-Account Subscriptions & Quota Auto-Failover** — T3 Code-inspired `ProviderDriverKind` / `ProviderInstanceId` multi-account isolation (multiple accounts per provider with isolated profiles & OS keychain credentials), live session/weekly/monthly quota window tracking, automatic failover across accounts/providers when weekly limits are reached, and portable `ContextHandoff` with native continuity.
 3. **Two Local Modes Sharing One Native Daemon (`tammad`)**:
-   - **CLI Mode** — Preserves and extends the existing `tamma` CLI (`init`, `start`, `status`, `inbox`, `dial`, `cost`, `pair`, `accounts`, `desktop`, Ink TUI & headless service mode).
+   - **CLI Mode** — Pure-Rust native CLI & `ratatui` TUI (`<15 ms` startup, `~10 MiB` RAM, zero Node runtime required) preserving and extending the `tamma` CLI (`init`, `start`, `status`, `inbox`, `dial`, `cost`, `pair`, `accounts`, `threads`, `desktop` & headless service mode).
    - **Desktop Mode** — Low-latency, low-memory, cross-platform **Tauri 2** native desktop app (macOS, Windows, Linux; target ≤40 MiB daemon idle, ≤180 MiB total desktop tree idle, ≤1s cold open, 120Hz/60fps UI) combining T3 Code/Claude Code/Codex control-plane UX (worktrees, turn-scoped diffs, PTY terminal, live app preview, PR/CI panel, command palette) with Tamma's autonomy drivetrain (Autonomy Dial, Task View, DAG board, Document Lineage, DCB Timeline Scrubber).
 4. **Mobile Remote Companion (iOS & Android)** — React Native / Expo companion app paired via short-lived QR + DPoP host-approved device keys, connecting directly over LAN/mDNS or Tailscale with automatic fallback to a zero-knowledge **E2EE Cloudflare Workers + Durable Objects relay** (inspired by `Hamza-Labs-Core/saqr` and `T3 Connect` — Noise / XChaCha20-Poly1305, Argon2id key recovery, iOS Live Activities, Android Live Updates, push notifications, voice quick-prompt, offline prompt queue).
 5. **Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors** — T3 Code-grade local source control (stacked PRs, PR watch, CI log tailing & reruns, inline review threads, AI review guides, merge readiness, branch/worktree stacks, multi-account Git/Forge identity) rebuilt natively on `tammad` + **full-fidelity issue tracker connectors** (not a limited flat bridge): full **Linear** connector (Teams, Initiatives, Projects, Milestones, Cycles, Parent/Sub-issue Epics, Priorities, Relations, Team Labels, Project Documents, Attachments, Webhooks), full **GitHub Issues & Projects v2**, and **Jira**, backed by OS keychain OAuth and an offline-capable local SQLite sync cache.
@@ -25,6 +25,7 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 - [Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors](docs/architecture/SOURCE-CONTROL-AND-FULL-CONNECTORS.md)
 - [Thread/Sub-Thread Orchestrator Model & Full Tamma Configuration System](docs/architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md)
 - [Interactive Reading Room & Multi-User Isolated Decision Server (Lawh Integration)](docs/architecture/READING-ROOM-AND-DECISION-SERVER.md)
+- [Native Persistent Browser, 60fps Embedded Simulators & Governed OS/Xcode Computer-Use](docs/architecture/NATIVE-BROWSER-DEVICES-AND-COMPUTER-USE.md)
 
 ### UI/UX Design & Design Stories
 - [Desktop UI/UX Design Specification](docs/design/DESKTOP-UI-UX-DESIGN.md)
@@ -45,6 +46,7 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 - [Epic D8 — Local Source Control, Forges & Full Issue Tracker Connectors (Linear, GitHub, Jira)](docs/stories/epic-D8/README.md)
 - [Epic D9 — Thread/Sub-Thread Orchestrator Tree & Full Local Tamma Config Studio](docs/stories/epic-D9/README.md)
 - [Epic D10 — Interactive Reading Room & Multi-User Isolated Decision Server (Lawh Integration)](docs/stories/epic-D10/README.md)
+- [Epic D11 — Native Persistent Browser, Embedded iOS/Android Simulators, OS/Xcode Computer-Use & Pure-Rust CLI](docs/stories/epic-D11/README.md)
 
 ### Companion Repository
 - **Tamma SaaS Pure Extraction (`Tam-ma/tamma`)**: `docs/architecture/SAAS-PURE-EXTRACTION-DESIGN.md` & `docs/stories/epic-47/README.md`
