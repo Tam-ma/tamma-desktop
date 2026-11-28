@@ -6,7 +6,7 @@
 //!
 //! | Driver | Binary | Turn protocol in this build |
 //! |---|---|---|
-//! | `claudeAgent` | `claude` | `-p --output-format json` result object, `--resume`, `--append-system-prompt` handoff |
+//! | `claudeAgent` | `claude` | `-p --output-format json` result object, `--resume`, handoff quoted in the user turn |
 //! | `codex` | `codex` | `exec --json` JSONL events (portable handoff in the prompt) |
 //! | `antigravity`, `gemini`, `opencode`, `cursor`, `pi`, `acpRegistry:*` | vendor binary | quiet version health; structured turns gated behind their adapters (reported `unsupported` before any effect) |
 //! | API / OpenRouter / Ollama / LM Studio | — | no implicit network probes; turns gated behind the HTTP adapter |
@@ -341,7 +341,11 @@ impl HarnessDriver {
     /// identifiers (model, native thread) must be plain tokens that cannot start with `-`.
     fn turn_args(&self, req: &TurnRequest) -> Result<Vec<String>, ProviderError> {
         let model = safe_token("model", &req.model)?;
-        let handoff = req.handoff.as_ref().filter(|h| !h.summary.is_empty());
+        // Handoff context rides in the user turn as quoted untrusted data, never as a system prompt.
+        let prompt = req
+            .handoff
+            .as_ref()
+            .map_or_else(|| req.input.clone(), |h| h.framed_prompt(&req.input));
         Ok(match self.spec.parser {
             TurnParser::ClaudeJson => {
                 let mut a: Vec<String> = vec![
@@ -352,17 +356,10 @@ impl HarnessDriver {
                 if let Some(t) = &req.native_thread_id {
                     a.push(format!("--resume={}", safe_token("native thread id", t)?));
                 }
-                if let Some(h) = handoff {
-                    a.push(format!("--append-system-prompt={}", h.render()));
-                }
-                a.extend(["--".into(), req.input.clone()]);
+                a.extend(["--".into(), prompt]);
                 a
             }
             TurnParser::CodexJsonl => {
-                let prompt = match handoff {
-                    Some(h) => format!("{}\n\n---\nUser request:\n{}", h.render(), req.input),
-                    None => req.input.clone(),
-                };
                 vec![
                     "exec".into(),
                     "--json".into(),
