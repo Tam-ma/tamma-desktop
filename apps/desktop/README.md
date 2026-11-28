@@ -1,4 +1,4 @@
-# @tamma/desktop — TammaDesktop shell (Story D5-1)
+# @tamma/desktop — TammaDesktop (Stories D5-1 … D5-5, D9-4 UI)
 
 Tauri 2 + Svelte 5 (Runes) native control plane for `tammad`, implementing the
 locked 4-zone focus-first layout from
@@ -21,6 +21,24 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 | Bottom sub-thread dock: tabs, `Done (N)`, split, maximize, strip | `⌘J` | `src/lib/components/dock/` |
 | Right pane: Lawh / Browser / Simulator / Diff·PR, Auto-open, Open Externally ↗ | `⌘⇧B` | `src/lib/components/right/` |
 
+The Left Nav bottom bar (**Settings · Usage · Tasks · Reading**) and the top-bar quota pill open **global views** inside the center zone, so the 4-zone shell never changes shape. `Esc` or **Back to orc** returns to the thread.
+
+| View | What it does | Component |
+|---|---|---|
+| Config Studio | Simple Mode and two-way-synced Power TOML (line-numbered errors). Presets: Balanced 75, Multi-Sub Optimizer, Strict Review, Full Auto. Also per-task model priority, role allow/deny chips, live **Simulate Routing**, per-section Reset, Undo, and an **Ask orc to configure** diff preview card | `views/ConfigStudio.svelte`, `lib/config/` |
+| Providers & Quotas | Every subscription with three meters (Live, Passive, Plan Cap; hatched when unknown), Compatible Model Tiers, the failover trail, and the `PROVIDER.QUOTA.RECOVERED` switch-back indicator | `views/ProvidersDashboard.svelte` |
+| Tasks | Synced issues by status, milestones and priorities. **Focus in orc** drops a task divider into the project thread | `views/TasksBoard.svelte` |
+| Reading Room | Every Lawh decision across projects, with inline vote and lock. Always-escalate decisions need an explicit acknowledgement | `views/ReadingRoom.svelte`, `lawh/DecisionCard.svelte` |
+
+The right pane tabs are:
+
+- **Lawh:** the same interactive decision cards.
+- **Browser:** a persisted URL and device preset. Live previews render in a separate unprivileged webview, because the app CSP keeps `frame-src 'none'`.
+- **Simulator.**
+- **Diff / PR:** a virtualized, turn-scoped hunk viewer with a file filter and a PR/checks card.
+
+Every tab has **Open Externally ↗**, validated host-side (https anywhere, plain http only on loopback), and the persisted **Auto-open** switch.
+
 `⌘K` opens the command palette (layout, panes, task-divider jump, project switch, Quit UI / Stop daemon). `F6` cycles focus regions. On Windows/Linux, `⌘` is `Ctrl`.
 
 ## Anti-leak architecture
@@ -31,12 +49,36 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
 ## Transports
 
-`selectTransport()` composes two sources:
+`selectTransport()` picks the data source:
 
-- The **native shell**: Tauri commands plus the `tammad:events` channel, used for lifecycle, menu/tray and deep-link events.
-- A **data source**: until the D1-1 daemon client exists, this is the in-process `DemoTransport`. It performs a real `daemon.hello` negotiation via `@tamma/document-contracts`, and the UI labels its data **Demo data**.
+- **Native shell, `tammad` running.** On startup the Rust host discovers `TAMMA_HOME/daemon.pid` / `daemon.sock`. It verifies the endpoint (socket inside `TAMMA_HOME`, peer UID equals ours; on Windows, the pipe server PID matches the pid file). It then speaks tammad's framed JSON-RPC 2.0: a 4-byte big-endian length, a kind byte `0x01`, then JSON. The calls are `daemon.hello`, `ping`, `status`, `shutdown`, `events.subscribe`, `events.replay` and `command.submit`. The host hydrates recent history, subscribes from that cursor, and forwards everything on the single `tammad:events` channel. A live session starts from an **empty** projection with no demo rows. **Stop daemon** sends a real `daemon.shutdown` and reports *draining* only once tammad confirms.
+- **Native shell, `tammad` not running.** The UI uses the in-process `DemoTransport`, clearly labelled **Demo data — tammad is not running**, and **Connect** retries. Shell commands (quit, stop, Open Externally) still go to the host.
+- **Plain browser** (`pnpm dev`, tests). Only the demo transport runs, and native-only commands fail honestly with `DEMO.NATIVE_UNAVAILABLE`.
 
-In a plain browser (`pnpm dev`, tests), only the demo transport runs, and native-only commands fail with `DEMO.NATIVE_UNAVAILABLE`.
+### Live event contract
+
+UI commands become validated DCB events. Each is submitted with a UUIDv7 `command_id`, and the UI receipt is `committed`, `denied` or `unknown`.
+
+| Command | Event |
+|---|---|
+| `orc_send` | `ORC.MESSAGE.SUBMITTED` |
+| `subthread_steer` | `SUBTHREAD.STEER.SUBMITTED` |
+| `set_autonomy` | `POLICY.AUTONOMY.CHANGED` |
+| `set_project_completed` | `PROJECT.COMPLETION.FLAGGED` |
+| `lawh_vote` | `LAWH.DECISION.VOTED` |
+| `lawh_lock` | `LAWH.DECISION.LOCKED` |
+| `config_apply` | `CONFIG.CHANGE.APPLIED` |
+| `config_ask_orc` | `CONFIG.ASSIST.REQUESTED` |
+| `task_focus` | `ORC.FOCUS.REQUESTED` |
+
+`src/lib/stores/projection.ts` projects committed events into UI state. The full list of types it understands is `PROJECTED_TYPES`. Payloads are type-checked field by field, events are de-duplicated by decimal `seq`, and unknown types appear only in the raw DCB log.
+
+Test against a real daemon:
+
+```bash
+cargo run -p tammad -- run --home /tmp/td-live &
+TAMMA_DESKTOP_LIVE_HOME=/tmp/td-live cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml real_tammad_smoke -- --ignored --nocapture
+```
 
 ## Native host (`src-tauri/`)
 
@@ -48,8 +90,7 @@ In a plain browser (`pnpm dev`, tests), only the demo transport runs, and native
 
 ## Not in this slice (tracked follow-ups)
 
-- **D1-1 daemon client:** the native socket/pipe client. `daemon_status` reports `connected: false` and `stop_daemon` returns `DAEMON.CLIENT_UNAVAILABLE` rather than pretending.
-- **`tauri-specta` binding generation:** today the TS types in `src/lib/ipc/types.ts` mirror the Rust serde shapes by hand, and Rust tests pin those shapes.
-- **Remaining D5-1 platform work:** signing, notarization and the updater; keychain brokering; native notifications; RSS/latency telemetry.
-- **Later D5 stories:** embedded preview and simulator surfaces (D5-5), and the diff/PR inspector (D5-4).
-- **CI coverage:** the desktop crate is not yet built by CI. The root Rust job only covers the root Cargo workspace.
+- **Producers for richer events.** tammad does not emit `PROVIDER.*`, `TASK.ISSUE.SYNCED`, `LAWH.DECISION.PUBLISHED` or the other projected types yet. Until it does, those live panels show honest empty states.
+- **`WORKSPACE.DIFF.CAPTURED` blobs.** Resolving them waits for the D5-4 diff reader. Live diffs appear once they are projected.
+- **`tauri-specta` binding generation.** TS types still mirror the Rust serde shapes by hand, and Rust tests pin those shapes.
+- **Remaining platform work.** Signing, notarization and the updater; keychain brokering; native notifications; the embedded preview/simulator webviews.

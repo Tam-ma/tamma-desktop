@@ -1,9 +1,11 @@
 /**
- * Typed wire contract between the Svelte UI, the Tauri host (`src-tauri/src/ipc.rs`)
- * and `tammad`. Shell types mirror the Rust serde shapes exactly; daemon types are
- * the UI-side projection the D1-1 client will deliver (served by the demo
- * transport until then).
+ * Typed wire contract between the Svelte UI, the Tauri host (`src-tauri/src/ipc.rs`,
+ * `daemon_link.rs`) and `tammad`. Shell types mirror the Rust serde shapes exactly.
+ * Daemon types are the UI-side projection: built from committed DCB events when
+ * attached to a live `tammad` (`lib/stores/projection.ts`), or served by the
+ * clearly labelled demo daemon otherwise.
  */
+import type { ConfigChange, StudioConfig } from "../config/studio";
 
 // ---------------------------------------------------------------------------
 // Shell (native host) types — mirror src-tauri/src/{ipc,lifecycle,deep_link}.rs
@@ -58,13 +60,43 @@ export interface ShellInfo {
   lifecycle: LifecycleState;
 }
 
+/** Negotiated identity of a live tammad (mirrors `daemon_link::DaemonInfo`). */
+export interface DaemonInfo {
+  name: string;
+  version: string;
+  protocol: string;
+  storeId: string;
+  /** Committed head at negotiation — a decimal string (seqs never lose precision). */
+  head: string;
+  endpointSource: "pid_file" | "default";
+  pid: number | null;
+  features: string[];
+}
+
 export interface DaemonStatus {
   connected: boolean;
   endpoint: string;
   endpointPresent: boolean;
   reason: string | null;
   lifecycle: LifecycleState;
+  daemon: DaemonInfo | null;
 }
+
+/** A committed tammad event exactly as `tamma_core::StoredEvent` serializes it. */
+export interface StoredEvent {
+  seq: string;
+  event_id: string;
+  type: string;
+  schema_version: number;
+  recorded_at: string;
+  correlation_id: string;
+  causation_id?: string;
+  command_id?: string;
+  payload: Record<string, unknown> | null;
+  tags: { key: string; value: string }[];
+}
+
+export type LiveConnectionState = "connected" | "draining" | "disconnected";
 
 export type ExternalTarget = { kind: "url"; url: string } | { kind: "simulator" };
 
@@ -174,6 +206,14 @@ export interface QuotaState {
   level: "ok" | "warn" | "critical" | "unknown";
 }
 
+export interface DecisionOption {
+  id: string;
+  label: string;
+  detail?: string;
+  votes: number;
+  recommended?: boolean;
+}
+
 export interface LawhDecision {
   id: string;
   projectId: string;
@@ -181,6 +221,123 @@ export interface LawhDecision {
   summary: string;
   url: string;
   status: "pending" | "decided";
+  at: number;
+  severity: "normal" | "always_escalate";
+  options: DecisionOption[];
+  /** The option this user voted for (votes are revisable until locked). */
+  myVote: string | null;
+  /** Set once the decision is locked; final. */
+  lockedOption: string | null;
+}
+
+// -- Providers & quotas (D6-4 / D9-4) ----------------------------------------
+
+export type AccountStatus = "active" | "standby" | "exhausted" | "cooldown";
+
+/** One usage window. `pct: null` = unknown (hatched), never a fake zero. */
+export interface UsageMeter {
+  pct: number | null;
+  resetsAt: number | null;
+  observedAt: number | null;
+}
+
+export interface ProviderAccount {
+  id: string;
+  provider: string;
+  account: string;
+  plan: string;
+  status: AccountStatus;
+  /** Provider-reported, real time (rate-limit headers / usage API). */
+  live: UsageMeter;
+  /** Inferred from local usage logs when the provider reports nothing. */
+  passive: UsageMeter;
+  /** The plan's hard cap for the billing window. */
+  planCap: { used: number; cap: number; unit: string } | null;
+  /** Model ids (`provider/model`) this account can serve. */
+  models: string[];
+}
+
+export interface ModelTier {
+  id: string;
+  label: string;
+  models: string[];
+}
+
+export type FailoverReason = "exhausted" | "recovered" | "manual" | "error";
+
+export interface FailoverEntry {
+  id: string;
+  at: number;
+  from: string;
+  to: string;
+  reason: FailoverReason;
+  task: string;
+}
+
+// -- Tasks (Linear / GitHub / Jira intake) -----------------------------------
+
+export type TaskStatus = "backlog" | "todo" | "in_progress" | "in_review" | "done";
+export type TaskPriority = "urgent" | "high" | "medium" | "low" | "none";
+
+export interface TaskItem {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  milestoneId: string | null;
+  projectId: string | null;
+  source: "linear" | "github" | "jira";
+  url: string;
+  assignee: string | null;
+  labels: string[];
+}
+
+export interface Milestone {
+  id: string;
+  name: string;
+  projectId: string | null;
+  targetDate: string | null;
+  /** 0–1 */
+  progress: number;
+}
+
+// -- Turn-scoped diffs (D5-4) -------------------------------------------------
+
+export interface DiffLine {
+  id: string;
+  kind: "hunk" | "ctx" | "add" | "del";
+  oldNo: number | null;
+  newNo: number | null;
+  text: string;
+}
+
+export interface DiffFile {
+  path: string;
+  status: "added" | "modified" | "deleted" | "renamed";
+  additions: number;
+  deletions: number;
+  lines: DiffLine[];
+}
+
+export interface TurnDiff {
+  id: string;
+  projectId: string;
+  scope: "turn" | "task";
+  label: string;
+  at: number;
+  files: DiffFile[];
+}
+
+// -- Config Studio ------------------------------------------------------------
+
+export interface ConfigProposal {
+  id: string;
+  prompt: string;
+  summary: string;
+  changes: ConfigChange[];
+  config: StudioConfig;
+  notUnderstood: string[];
+  status: "pending" | "applied" | "dismissed";
   at: number;
 }
 
@@ -206,6 +363,14 @@ export interface DaemonSnapshot {
   decisions: LawhDecision[];
   preview: PreviewState | null;
   simulator: SimulatorState | null;
+  accounts: ProviderAccount[];
+  tiers: ModelTier[];
+  failover: FailoverEntry[];
+  config: StudioConfig;
+  proposals: ConfigProposal[];
+  tasks: TaskItem[];
+  milestones: Milestone[];
+  diffs: TurnDiff[];
 }
 
 /** Command receipts are honest: the UI only reflects committed state from events. */
@@ -232,6 +397,14 @@ export type DaemonEvent =
   | { kind: "lawh.decision"; decision: LawhDecision }
   | { kind: "preview.started"; preview: PreviewState }
   | { kind: "simulator.booted"; simulator: SimulatorState }
+  | { kind: "account.upsert"; account: ProviderAccount }
+  | { kind: "failover"; entry: FailoverEntry }
+  | { kind: "config"; config: StudioConfig }
+  | { kind: "config.proposal"; proposal: ConfigProposal }
+  | { kind: "task.upsert"; task: TaskItem }
+  | { kind: "diff"; diff: TurnDiff }
+  | { kind: "tammad.connection"; state: LiveConnectionState; daemon?: DaemonInfo; reason?: string }
+  | { kind: "tammad.events"; events: StoredEvent[]; highWater: string; reset: boolean }
   | { kind: "shell.lifecycle"; state: LifecycleState }
   | { kind: "shell.deep_link"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { kind: "shell.deep_link_rejected"; code: string; message: string }
@@ -254,11 +427,18 @@ export interface CommandMap {
   stop_daemon: { args: { confirmed: boolean }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
   set_close_behavior: { args: { behavior: CloseBehavior }; result: CloseBehavior };
-  // tammad commands (D1-1 client; served by the demo daemon until then)
+  // Live tammad bridge (src-tauri/src/daemon_link.rs)
+  daemon_attach: { args: NoArgs; result: DaemonInfo };
+  // tammad commands: each submits ONE typed DCB event live; served by the demo daemon otherwise
   orc_send: { args: { projectId: string; text: string }; result: Receipt };
   subthread_steer: { args: { subThreadId: string; text: string }; result: Receipt };
   set_autonomy: { args: { value: number }; result: Receipt };
   set_project_completed: { args: { projectId: string; completed: boolean }; result: Receipt };
+  lawh_vote: { args: { decisionId: string; optionId: string }; result: Receipt };
+  lawh_lock: { args: { decisionId: string; optionId: string }; result: Receipt };
+  config_apply: { args: { config: StudioConfig; summary: string }; result: Receipt };
+  config_ask_orc: { args: { prompt: string }; result: Receipt };
+  task_focus: { args: { taskId: string; projectId: string }; result: Receipt };
 }
 
 export type CommandName = keyof CommandMap;
@@ -273,6 +453,7 @@ export const SHELL_COMMANDS = [
   "stop_daemon",
   "open_externally",
   "set_close_behavior",
+  "daemon_attach",
 ] as const satisfies readonly CommandName[];
 
 export type ShellCommand = (typeof SHELL_COMMANDS)[number];
@@ -280,6 +461,19 @@ export type ShellCommand = (typeof SHELL_COMMANDS)[number];
 export function isShellCommand(name: CommandName): name is ShellCommand {
   return (SHELL_COMMANDS as readonly string[]).includes(name);
 }
+
+/** Daemon-backed commands; routed to tammad when live, to the demo daemon otherwise. */
+export const DAEMON_COMMANDS = [
+  "orc_send",
+  "subthread_steer",
+  "set_autonomy",
+  "set_project_completed",
+  "lawh_vote",
+  "lawh_lock",
+  "config_apply",
+  "config_ask_orc",
+  "task_focus",
+] as const satisfies readonly CommandName[];
 
 export const AUTONOMY_MIN = 70;
 export const AUTONOMY_MAX = 100;

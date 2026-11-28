@@ -1,0 +1,533 @@
+/**
+ * Live projection: committed tammad DCB events (`StoredEvent`) → UI state.
+ *
+ * The daemon is an event store; this is the desktop's read model over it.
+ * Each recognised `AGGREGATE.ACTION.STATUS` type maps to one state change;
+ * unknown types are kept only in the raw DCB log (never misinterpreted).
+ * Payloads are untrusted JSON: every field is type-checked before use.
+ */
+import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
+import type {
+  AccountStatus,
+  DecisionOption,
+  FailoverReason,
+  LawhDecision,
+  OrcItem,
+  Project,
+  ProviderAccount,
+  StoredEvent,
+  SubThreadStatus,
+  TaskItem,
+  TaskPriority,
+  TaskStatus,
+  UsageMeter,
+} from "../ipc/types";
+import type { DaemonState, Effect } from "./reducer";
+
+/** Event types the desktop projects (documented contract for tammad producers). */
+export const PROJECTED_TYPES = [
+  "PROJECT.REGISTRATION.RECORDED",
+  "PROJECT.COMPLETION.FLAGGED",
+  "ORC.MESSAGE.SUBMITTED",
+  "ORC.MESSAGE.APPENDED",
+  "ORC.FOCUS.REQUESTED",
+  "SUBTHREAD.SPAWN.RECORDED",
+  "SUBTHREAD.STATUS.CHANGED",
+  "SUBTHREAD.OUTPUT.APPENDED",
+  "SUBTHREAD.STEER.SUBMITTED",
+  "SUBTHREAD.STEER.REPLIED",
+  "POLICY.AUTONOMY.CHANGED",
+  "PROVIDER.QUOTA.UPDATED",
+  "PROVIDER.QUOTA.EXHAUSTED",
+  "PROVIDER.FAILOVER.SWITCHED",
+  "PROVIDER.QUOTA.RECOVERED",
+  "LAWH.DECISION.PUBLISHED",
+  "LAWH.DECISION.VOTED",
+  "LAWH.DECISION.LOCKED",
+  "CONFIG.CHANGE.APPLIED",
+  "CONFIG.PROPOSAL.PUBLISHED",
+  "TASK.ISSUE.SYNCED",
+  "WORKSPACE.DIFF.CAPTURED",
+  "PREVIEW.SERVER.STARTED",
+  "SIMULATOR.DEVICE.BOOTED",
+] as const;
+
+/** Raw events kept for the DCB log view; projections hold the real state. */
+export const MAX_DCB_LOG = 500;
+
+/** Compare decimal seq strings without losing precision. */
+export function seqGreater(a: string, b: string): boolean {
+  const x = a.replace(/^0+(?=\d)/, "");
+  const y = b.replace(/^0+(?=\d)/, "");
+  return x.length !== y.length ? x.length > y.length : x > y;
+}
+
+type Payload = Record<string, unknown>;
+const str = (p: Payload, k: string): string | null => (typeof p[k] === "string" && (p[k] as string).length > 0 ? (p[k] as string) : null);
+const num = (p: Payload, k: string): number | null => (typeof p[k] === "number" && Number.isFinite(p[k]) ? (p[k] as number) : null);
+const bool = (p: Payload, k: string): boolean | null => (typeof p[k] === "boolean" ? (p[k] as boolean) : null);
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | null =>
+  typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : null;
+
+function at(ev: StoredEvent): number {
+  const t = Date.parse(ev.recorded_at);
+  return Number.isNaN(t) ? Date.now() : t;
+}
+
+function ensureProject(state: DaemonState, id: string, name?: string | null): Project {
+  let p = state.projects.find((x) => x.id === id);
+  if (!p) {
+    p = {
+      id,
+      name: name ?? id,
+      scratch: false,
+      branch: null,
+      pr: null,
+      status: "idle",
+      currentTask: "",
+      activeSubThreads: 0,
+      pendingDecisions: 0,
+      completed: false,
+    };
+    state.projects.push(p);
+    if (state.activeProjectId === null) state.activeProjectId = id;
+  }
+  return p;
+}
+
+function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
+  ensureProject(state, projectId);
+  const thread = (state.threads[projectId] ??= []);
+  const i = thread.findIndex((x) => x.id === item.id);
+  if (i >= 0) thread[i] = item;
+  else thread.push(item);
+}
+
+function meter(v: unknown): UsageMeter | null {
+  if (typeof v !== "object" || v === null) return null;
+  const m = v as Payload;
+  const pct = num(m, "pct");
+  return {
+    pct: pct === null ? null : Math.max(0, Math.min(100, Math.round(pct))),
+    resetsAt: num(m, "resetsAt"),
+    observedAt: num(m, "observedAt"),
+  };
+}
+
+const ACCOUNT_STATUSES: readonly AccountStatus[] = ["active", "standby", "exhausted", "cooldown"];
+
+function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
+  const id = str(p, "accountId");
+  if (!id) return null;
+  let a = state.accounts.find((x) => x.id === id);
+  if (!a) {
+    a = {
+      id,
+      provider: str(p, "provider") ?? id,
+      account: str(p, "account") ?? "",
+      plan: str(p, "plan") ?? "",
+      status: "standby",
+      live: { pct: null, resetsAt: null, observedAt: null },
+      passive: { pct: null, resetsAt: null, observedAt: null },
+      planCap: null,
+      models: [],
+    };
+    state.accounts.push(a);
+  }
+  a.provider = str(p, "provider") ?? a.provider;
+  a.account = str(p, "account") ?? a.account;
+  a.plan = str(p, "plan") ?? a.plan;
+  a.status = oneOf(p["status"], ACCOUNT_STATUSES) ?? a.status;
+  a.live = meter(p["live"]) ?? a.live;
+  a.passive = meter(p["passive"]) ?? a.passive;
+  if (Array.isArray(p["models"])) a.models = strList(p["models"]);
+  const cap = p["planCap"];
+  if (typeof cap === "object" && cap !== null) {
+    const c = cap as Payload;
+    const used = num(c, "used");
+    const max = num(c, "cap");
+    if (used !== null && max !== null && max > 0) a.planCap = { used, cap: max, unit: str(c, "unit") ?? "requests" };
+  }
+  return a;
+}
+
+/** The quota pill mirrors the active account (honest "unknown" when none). */
+export function syncQuotaPill(state: DaemonState): void {
+  const a = state.accounts.find((x) => x.status === "active");
+  if (!a) return;
+  const pct = a.live.pct ?? a.passive.pct;
+  state.quota = {
+    provider: a.provider,
+    account: a.account,
+    sessionPct: pct,
+    weeklyPct: a.passive.pct,
+    level: pct === null ? "unknown" : pct >= 95 ? "critical" : pct >= 90 ? "warn" : "ok",
+  };
+}
+
+function setStatus(state: DaemonState, id: string | null, status: AccountStatus): void {
+  const a = id ? state.accounts.find((x) => x.id === id) : undefined;
+  if (a) a.status = status;
+}
+
+function failover(state: DaemonState, ev: StoredEvent, from: string, to: string, reason: FailoverReason, task: string): void {
+  if (state.failover.some((f) => f.id === ev.event_id)) return;
+  state.failover.push({ id: ev.event_id, at: at(ev), from, to, reason, task });
+  if (state.failover.length > 200) state.failover.splice(0, state.failover.length - 200);
+}
+
+function decision(state: DaemonState, id: string): LawhDecision | undefined {
+  return state.decisions.find((d) => d.id === id);
+}
+
+function options(v: unknown): DecisionOption[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((o): DecisionOption[] => {
+    if (typeof o !== "object" || o === null) return [];
+    const p = o as Payload;
+    const id = str(p, "id");
+    const label = str(p, "label");
+    if (!id || !label) return [];
+    const detail = str(p, "detail");
+    return [{ id, label, votes: num(p, "votes") ?? 0, recommended: bool(p, "recommended") ?? false, ...(detail ? { detail } : {}) }];
+  });
+}
+
+/** Structural guard for configs arriving from the daemon. */
+export function asStudioConfig(v: unknown): StudioConfig | null {
+  if (typeof v !== "object" || v === null) return null;
+  const c = v as Partial<StudioConfig>;
+  if (typeof c.autonomy !== "number" || typeof c.switching !== "object" || typeof c.review !== "object") return null;
+  if (typeof c.tasks !== "object" || typeof c.roles !== "object" || c.tasks === null || c.roles === null) return null;
+  const merged: StudioConfig = {
+    ...DEFAULT_CONFIG,
+    ...c,
+    switching: { ...DEFAULT_CONFIG.switching, ...c.switching },
+    review: { ...DEFAULT_CONFIG.review, ...c.review },
+    tasks: Object.fromEntries(TASK_KINDS.map((k) => [k, strList((c.tasks as Record<string, unknown>)[k])])) as StudioConfig["tasks"],
+    roles: Object.fromEntries(
+      ROLES.map((r) => {
+        const role = (c.roles as Record<string, unknown>)[r] as Payload | undefined;
+        return [r, { allow: strList(role?.["allow"]), deny: strList(role?.["deny"]) }];
+      }),
+    ) as StudioConfig["roles"],
+  };
+  return validateConfig(merged).length === 0 ? merged : null;
+}
+
+const SUB_STATUSES: readonly SubThreadStatus[] = ["running", "waiting", "error", "done"];
+const TASK_STATUSES: readonly TaskStatus[] = ["backlog", "todo", "in_progress", "in_review", "done"];
+const PRIORITIES: readonly TaskPriority[] = ["urgent", "high", "medium", "low", "none"];
+
+export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects: Effect[]): void {
+  const p: Payload = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+  switch (ev.type) {
+    case "PROJECT.REGISTRATION.RECORDED": {
+      const id = str(p, "projectId");
+      if (!id) return;
+      const proj = ensureProject(state, id, str(p, "name"));
+      proj.name = str(p, "name") ?? proj.name;
+      proj.branch = str(p, "branch") ?? proj.branch;
+      proj.currentTask = str(p, "currentTask") ?? proj.currentTask;
+      proj.scratch = bool(p, "scratch") ?? proj.scratch;
+      return;
+    }
+    case "PROJECT.COMPLETION.FLAGGED": {
+      const id = str(p, "projectId");
+      const completed = bool(p, "completed");
+      if (!id || completed === null) return;
+      ensureProject(state, id).completed = completed;
+      return;
+    }
+    case "ORC.MESSAGE.SUBMITTED":
+    case "ORC.MESSAGE.APPENDED": {
+      const projectId = str(p, "projectId");
+      const text = str(p, "text");
+      if (!projectId || !text) return;
+      const orc = ev.type === "ORC.MESSAGE.APPENDED";
+      pushThread(state, projectId, {
+        kind: "message",
+        id: ev.event_id,
+        role: orc ? "orc" : "user",
+        author: str(p, "author") ?? (orc ? "orc" : "you"),
+        text,
+        at: at(ev),
+        streaming: false,
+      });
+      return;
+    }
+    case "ORC.FOCUS.REQUESTED": {
+      const projectId = str(p, "projectId");
+      const taskId = str(p, "taskId");
+      if (!projectId || !taskId) return;
+      const title = state.tasks.find((t) => t.id === taskId)?.title;
+      pushThread(state, projectId, {
+        kind: "divider",
+        id: ev.event_id,
+        taskId,
+        label: `Task · ${taskId}${title ? ` ${title}` : ""}`,
+        at: at(ev),
+      });
+      ensureProject(state, projectId).currentTask = `${taskId}${title ? ` · ${title}` : ""}`;
+      return;
+    }
+    case "SUBTHREAD.SPAWN.RECORDED":
+    case "SUBTHREAD.STATUS.CHANGED": {
+      const id = str(p, "subThreadId");
+      if (!id) return;
+      const status = oneOf(p["status"], SUB_STATUSES);
+      const existing = state.subThreads.find((s) => s.id === id);
+      if (existing) {
+        if (status) existing.status = status;
+        existing.title = str(p, "title") ?? existing.title;
+        return;
+      }
+      const projectId = str(p, "projectId");
+      if (!projectId) return;
+      ensureProject(state, projectId);
+      state.subThreads.push({
+        id,
+        projectId,
+        agent: str(p, "agent") ?? "agent",
+        title: str(p, "title") ?? "",
+        status: status ?? "running",
+        lines: [],
+      });
+      return;
+    }
+    case "SUBTHREAD.OUTPUT.APPENDED":
+    case "SUBTHREAD.STEER.SUBMITTED":
+    case "SUBTHREAD.STEER.REPLIED": {
+      const id = str(p, "subThreadId");
+      const text = str(p, "text");
+      const sub = id ? state.subThreads.find((s) => s.id === id) : undefined;
+      if (!sub || !text) return;
+      const who = ev.type === "SUBTHREAD.STEER.SUBMITTED" ? "user" : ev.type === "SUBTHREAD.STEER.REPLIED" ? "agent" : (oneOf(p["who"], ["agent", "tool"] as const) ?? "agent");
+      if (!sub.lines.some((l) => l.id === ev.event_id)) sub.lines.push({ id: ev.event_id, who, text, at: at(ev) });
+      if (ev.type === "SUBTHREAD.STEER.SUBMITTED") {
+        // Silent mirror into orc's thread: 0 orc tokens unless @orc was named.
+        const loud = bool(p, "mentionsOrc") ?? false;
+        pushThread(state, sub.projectId, {
+          kind: "intervention",
+          id: `iv-${ev.event_id}`,
+          subThreadId: sub.id,
+          agent: sub.agent,
+          userText: text,
+          agentReply: "",
+          at: at(ev),
+          silent: !loud,
+          orcTokens: num(p, "orcTokens") ?? 0,
+        });
+      } else if (ev.type === "SUBTHREAD.STEER.REPLIED") {
+        const steerId = str(p, "steerEventId");
+        const thread = state.threads[sub.projectId] ?? [];
+        const card = thread.find((x) => x.kind === "intervention" && (steerId ? x.id === `iv-${steerId}` : x.subThreadId === sub.id && !x.agentReply));
+        if (card && card.kind === "intervention") card.agentReply = text;
+      }
+      return;
+    }
+    case "POLICY.AUTONOMY.CHANGED": {
+      const v = num(p, "value");
+      if (v !== null && Number.isInteger(v) && v >= 70 && v <= 100) state.autonomy = v;
+      return;
+    }
+    case "PROVIDER.QUOTA.UPDATED": {
+      if (upsertAccount(state, p)) syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER.QUOTA.EXHAUSTED": {
+      const id = str(p, "accountId");
+      if (!id) return;
+      upsertAccount(state, { ...p, status: "exhausted" });
+      const to = str(p, "to");
+      if (to) {
+        setStatus(state, to, "active");
+        failover(state, ev, id, to, "exhausted", str(p, "task") ?? "");
+      }
+      syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER.FAILOVER.SWITCHED": {
+      const from = str(p, "from");
+      const to = str(p, "to");
+      if (!from || !to) return;
+      setStatus(state, from, "standby");
+      setStatus(state, to, "active");
+      failover(state, ev, from, to, oneOf(p["reason"], ["exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
+      syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER.QUOTA.RECOVERED": {
+      const id = str(p, "accountId");
+      if (!id) return;
+      const acct = upsertAccount(state, p);
+      const from = str(p, "switchedFrom");
+      if (from && acct) {
+        // auto_return_on_recovery: the daemon switched back to the primary.
+        setStatus(state, from, "standby");
+        acct.status = "active";
+        failover(state, ev, from, id, "recovered", str(p, "task") ?? "");
+        effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${acct.provider} ${acct.account}` });
+      } else if (acct && acct.status === "exhausted") {
+        acct.status = "standby";
+      }
+      syncQuotaPill(state);
+      return;
+    }
+    case "LAWH.DECISION.PUBLISHED": {
+      const id = str(p, "decisionId");
+      const projectId = str(p, "projectId");
+      const title = str(p, "title");
+      if (!id || !projectId || !title) return;
+      const existing = decision(state, id);
+      const d: LawhDecision = {
+        id,
+        projectId,
+        title,
+        summary: str(p, "summary") ?? "",
+        url: str(p, "url") ?? "",
+        status: existing?.status ?? "pending",
+        at: at(ev),
+        severity: oneOf(p["severity"], ["normal", "always_escalate"] as const) ?? "normal",
+        options: options(p["options"]),
+        myVote: existing?.myVote ?? null,
+        lockedOption: existing?.lockedOption ?? null,
+      };
+      if (existing) Object.assign(existing, d);
+      else state.decisions.push(d);
+      ensureProject(state, projectId);
+      pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title, severity: d.severity, at: d.at });
+      if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
+      return;
+    }
+    case "LAWH.DECISION.VOTED": {
+      const d = decision(state, str(p, "decisionId") ?? "");
+      const optionId = str(p, "optionId");
+      if (!d || !optionId || d.lockedOption) return;
+      const opt = d.options.find((o) => o.id === optionId);
+      if (!opt) return;
+      if (str(p, "voter") === "you") {
+        if (d.myVote === optionId) return;
+        const prev = d.options.find((o) => o.id === d.myVote);
+        if (prev) prev.votes = Math.max(0, prev.votes - 1);
+        d.myVote = optionId;
+      }
+      opt.votes += 1;
+      return;
+    }
+    case "LAWH.DECISION.LOCKED": {
+      const d = decision(state, str(p, "decisionId") ?? "");
+      const optionId = str(p, "optionId");
+      if (!d || !optionId || !d.options.some((o) => o.id === optionId)) return;
+      d.lockedOption = optionId;
+      d.status = "decided";
+      return;
+    }
+    case "CONFIG.CHANGE.APPLIED": {
+      const c = asStudioConfig(p["config"]);
+      if (c) state.config = c;
+      return;
+    }
+    case "CONFIG.PROPOSAL.PUBLISHED": {
+      const id = str(p, "proposalId") ?? ev.event_id;
+      const c = asStudioConfig(p["config"]);
+      if (!c) return;
+      const changes = Array.isArray(p["changes"])
+        ? (p["changes"] as unknown[]).flatMap((x) => {
+            if (typeof x !== "object" || x === null) return [];
+            const ch = x as Payload;
+            const path = str(ch, "path");
+            return path ? [{ path, before: String(ch["before"] ?? ""), after: String(ch["after"] ?? "") }] : [];
+          })
+        : [];
+      if (state.proposals.some((x) => x.id === id)) return;
+      state.proposals.push({
+        id,
+        prompt: str(p, "prompt") ?? "",
+        summary: str(p, "summary") ?? "orc proposed a config change",
+        changes,
+        config: c,
+        notUnderstood: strList(p["notUnderstood"]),
+        status: "pending",
+        at: at(ev),
+      });
+      return;
+    }
+    case "TASK.ISSUE.SYNCED": {
+      const id = str(p, "taskId");
+      const title = str(p, "title");
+      if (!id || !title) return;
+      const task: TaskItem = {
+        id,
+        title,
+        status: oneOf(p["status"], TASK_STATUSES) ?? "todo",
+        priority: oneOf(p["priority"], PRIORITIES) ?? "none",
+        milestoneId: str(p, "milestoneId"),
+        projectId: str(p, "projectId"),
+        source: oneOf(p["source"], ["linear", "github", "jira"] as const) ?? "linear",
+        url: str(p, "url") ?? "",
+        assignee: str(p, "assignee"),
+        labels: strList(p["labels"]),
+      };
+      const i = state.tasks.findIndex((t) => t.id === id);
+      if (i >= 0) state.tasks[i] = task;
+      else state.tasks.push(task);
+      return;
+    }
+    case "PREVIEW.SERVER.STARTED": {
+      const url = str(p, "url");
+      const port = num(p, "port");
+      if (!url || port === null) return;
+      state.preview = { url, port, status: "ready" };
+      effects.push({ type: "attention", tab: "browser" });
+      return;
+    }
+    case "SIMULATOR.DEVICE.BOOTED": {
+      const name = str(p, "name");
+      const platform = oneOf(p["platform"], ["ios", "android"] as const);
+      if (!name || !platform) return;
+      state.simulator = { name, platform, status: "booted" };
+      effects.push({ type: "attention", tab: "simulator" });
+      return;
+    }
+    default:
+      // WORKSPACE.DIFF.CAPTURED carries blob refs resolved by D5-4's diff reader;
+      // unrecognised types stay visible in the DCB log only.
+      return;
+  }
+}
+
+/** Apply a `tammad.events` batch: dedupe by seq, keep a bounded raw log. */
+export function applyStoredEvents(state: DaemonState, events: readonly StoredEvent[], reset: boolean, effects: Effect[]): void {
+  if (reset) resetLiveProjection(state);
+  for (const ev of events) {
+    if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
+    if (!seqGreater(ev.seq, state.lastSeq)) continue;
+    state.lastSeq = ev.seq;
+    state.dcb.push(ev);
+    projectStoredEvent(state, ev, effects);
+  }
+  if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);
+}
+
+/** A live session starts from an empty, honest projection (no demo rows). */
+export function resetLiveProjection(state: DaemonState): void {
+  state.projects = [];
+  state.activeProjectId = null;
+  state.threads = {};
+  state.subThreads = [];
+  state.decisions = [];
+  state.accounts = [];
+  state.failover = [];
+  state.proposals = [];
+  state.tasks = [];
+  state.milestones = [];
+  state.diffs = [];
+  state.preview = null;
+  state.simulator = null;
+  state.config = structuredClone(DEFAULT_CONFIG);
+  state.quota = { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" };
+  state.dcb = [];
+  state.lastSeq = "0";
+}

@@ -1,41 +1,128 @@
 <!--
   Collapsible Right Pane (⌘⇧B): Lawh Decisions · Browser · Simulator · Diff/PR.
   Auto-open (persisted) slides it in on new attention; every tab offers
-  "Open Externally ↗" through the native broker (validated host-side).
+  "Open Externally ↗" through the native broker (validated host-side: https
+  anywhere, plain http only on loopback).
 -->
 <script lang="ts">
-  import { Switch, Tabs } from "bits-ui";
-  import type { ExternalTarget } from "../../ipc/types";
+  import { Tabs } from "bits-ui";
+  import type { DiffFile, DiffLine, ExternalTarget } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import type { RightTab } from "../../stores/reducer";
-  import { ui } from "../../stores/ui.svelte";
+  import { PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
+  import DecisionCard from "../lawh/DecisionCard.svelte";
+  import Icon, { type IconName } from "../primitives/Icon.svelte";
+  import VirtualStream from "../primitives/VirtualStream.svelte";
 
-  const TABS: { id: RightTab; label: string }[] = [
-    { id: "lawh", label: "Lawh Decisions" },
-    { id: "browser", label: "Browser" },
-    { id: "simulator", label: "Simulator" },
-    { id: "diff", label: "Diff / PR" },
+  const TABS: { id: RightTab; label: string; short: string; icon: IconName }[] = [
+    { id: "lawh", label: "Lawh Decisions", short: "Lawh", icon: "vote" },
+    { id: "browser", label: "Browser", short: "Browser", icon: "globe" },
+    { id: "simulator", label: "Simulator", short: "Sim", icon: "smartphone" },
+    { id: "diff", label: "Diff / PR", short: "Diff", icon: "fileDiff" },
+  ];
+  const DEVICES: { id: DevicePreset; label: string; icon: IconName; w: string }[] = [
+    { id: "desktop", label: "Desktop", icon: "monitor", w: "100%" },
+    { id: "tablet", label: "Tablet", icon: "tablet", w: "768px" },
+    { id: "phone", label: "Phone", icon: "smartphone", w: "390px" },
   ];
 
   let externalError = $state<string | null>(null);
 
+  // -- Lawh -------------------------------------------------------------------
   const projectDecisions = $derived(
-    daemon.state.decisions.filter((d) => d.projectId === daemon.state.activeProjectId || d.status === "pending"),
+    daemon.state.decisions
+      .filter((d) => d.projectId === daemon.state.activeProjectId || d.status === "pending" || d.id === ui.focusDecision)
+      .slice()
+      .sort((a, b) => (a.id === ui.focusDecision ? -1 : b.id === ui.focusDecision ? 1 : a.status === b.status ? b.at - a.at : a.status === "pending" ? -1 : 1)),
   );
+
+  // -- Browser (persisted URL + device across sessions) -----------------------
+  function loadPreview(): { url: string; device: DevicePreset } {
+    try {
+      const raw = JSON.parse(localStorage.getItem(PREVIEW_STORAGE_KEY) ?? "null") as unknown;
+      if (raw && typeof raw === "object") {
+        const r = raw as Record<string, unknown>;
+        const device = DEVICES.some((d) => d.id === r["device"]) ? (r["device"] as DevicePreset) : "desktop";
+        return { url: typeof r["url"] === "string" ? r["url"] : "", device };
+      }
+    } catch {
+      /* storage unavailable or corrupt: fall back to defaults */
+    }
+    return { url: "", device: "desktop" };
+  }
+  const saved = loadPreview();
+  let browserUrl = $state(saved.url);
+  let device = $state<DevicePreset>(saved.device);
+  let urlDraft = $state(saved.url);
+  $effect(() => {
+    const payload = JSON.stringify({ url: browserUrl, device });
+    try {
+      localStorage.setItem(PREVIEW_STORAGE_KEY, payload);
+    } catch {
+      /* best effort */
+    }
+  });
+  // A running dev server becomes the default URL when the user hasn't typed one.
+  $effect(() => {
+    const p = daemon.state.preview;
+    if (p && !browserUrl) {
+      browserUrl = p.url;
+      urlDraft = p.url;
+    }
+  });
+  /** Mirror of the host-side rule so the button state is honest before the round trip. */
+  function openable(raw: string): boolean {
+    try {
+      const u = new URL(raw);
+      if (u.username || u.password) return false;
+      return u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname));
+    } catch {
+      return false;
+    }
+  }
+  function commitUrl(e: SubmitEvent): void {
+    e.preventDefault();
+    let v = urlDraft.trim();
+    if (v && !/^[a-z]+:\/\//i.test(v)) v = /^(localhost|127\.0\.0\.1)(:|\/|$)/.test(v) ? `http://${v}` : `https://${v}`;
+    urlDraft = v;
+    browserUrl = v;
+  }
+  const deviceWidth = $derived(DEVICES.find((d) => d.id === device)?.w ?? "100%");
+
+  // -- Diff (flattened + virtualized; rows keyed by line id) -------------------
+  type DiffRow = { id: string; kind: "file"; file: DiffFile } | { id: string; kind: "line"; line: DiffLine };
+  let fileFilter = $state<string | null>(null);
+  const diff = $derived(daemon.activeDiff);
+  $effect(() => {
+    if (diff && fileFilter && !diff.files.some((f) => f.path === fileFilter)) fileFilter = null;
+  });
+  const diffRows = $derived.by((): DiffRow[] => {
+    if (!diff) return [];
+    const out: DiffRow[] = [];
+    for (const f of diff.files) {
+      if (fileFilter && f.path !== fileFilter) continue;
+      out.push({ id: `file:${diff.id}:${f.path}`, kind: "file", file: f });
+      for (const l of f.lines) out.push({ id: `${diff.id}:${l.id}`, kind: "line", line: l });
+    }
+    return out;
+  });
+  const totals = $derived(diff ? diff.files.reduce((t, f) => ({ add: t.add + f.additions, del: t.del + f.deletions }), { add: 0, del: 0 }) : null);
+  const pr = $derived(daemon.activeProject?.pr ?? null);
+  const FILE_STATUS: Record<DiffFile["status"], string> = { added: "A", modified: "M", deleted: "D", renamed: "R" };
 
   /** What "Open Externally ↗" opens for each tab (null = nothing to open yet). */
   const externalTarget = $derived.by((): ExternalTarget | null => {
     switch (ui.rightTab) {
       case "lawh": {
-        const d = daemon.pendingDecisions[0] ?? daemon.state.decisions[0];
+        const d = projectDecisions[0];
         return d ? { kind: "url", url: d.url } : null;
       }
       case "browser":
-        return daemon.state.preview ? { kind: "url", url: daemon.state.preview.url } : null;
+        return openable(browserUrl) ? { kind: "url", url: browserUrl } : null;
       case "simulator":
         return daemon.state.simulator?.platform === "ios" ? { kind: "simulator" } : null;
       case "diff":
-        return daemon.activeProject?.pr ? { kind: "url", url: daemon.activeProject.pr.url } : null;
+        return pr ? { kind: "url", url: pr.url } : null;
     }
   });
 
@@ -51,81 +138,172 @@
   }
 </script>
 
+{#snippet diffRow(r: DiffRow)}
+  {#if r.kind === "file"}
+    <div class="flex h-8 items-center gap-2 border-y border-border bg-surface-2 px-3 font-sans text-xs">
+      <span class="w-4 text-center font-mono text-[10px] font-bold text-muted">{FILE_STATUS[r.file.status]}</span>
+      <span class="min-w-0 flex-1 truncate font-mono font-medium" title={r.file.path}>{r.file.path}</span>
+      <span class="text-ok">+{r.file.additions}</span><span class="text-danger">−{r.file.deletions}</span>
+    </div>
+  {:else if r.line.kind === "hunk"}
+    <div class="truncate bg-info/10 px-3 py-0.5 text-info">{r.line.text}</div>
+  {:else}
+    <div class="flex {r.line.kind === 'add' ? 'bg-ok/10' : r.line.kind === 'del' ? 'bg-danger/10' : ''}">
+      <span class="w-9 shrink-0 pr-1 text-right text-faint select-none">{r.line.oldNo ?? ""}</span>
+      <span class="w-9 shrink-0 pr-1 text-right text-faint select-none">{r.line.newNo ?? ""}</span>
+      <span class="w-4 shrink-0 text-center select-none {r.line.kind === 'add' ? 'text-ok' : r.line.kind === 'del' ? 'text-danger' : 'text-faint'}">{r.line.kind === "add" ? "+" : r.line.kind === "del" ? "−" : ""}</span>
+      <span class="min-w-0 flex-1 pr-3 break-all whitespace-pre-wrap">{r.line.text}</span>
+    </div>
+  {/if}
+{/snippet}
+
 <aside class="flex h-full min-h-0 flex-col bg-surface" aria-label="Preview and decisions pane" data-testid="right-pane">
   <Tabs.Root value={ui.rightTab} onValueChange={(v) => ui.setRightTab(v as RightTab)} class="flex min-h-0 flex-1 flex-col">
-    <Tabs.List class="flex h-9 shrink-0 items-center gap-0.5 border-b border-border px-1.5">
+    <Tabs.List class="grid h-11 shrink-0 grid-cols-4 gap-1 border-b border-border px-1.5 py-1.5">
       {#each TABS as tab (tab.id)}
         <Tabs.Trigger
           value={tab.id}
-          class="relative rounded px-2 py-1 text-xs text-muted data-[state=active]:bg-raised data-[state=active]:text-fg"
+          aria-label={tab.label}
+          title={tab.label}
+          class="relative flex min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg data-[state=active]:bg-raised data-[state=active]:text-fg data-[state=active]:shadow-sm"
         >
-          {tab.label}
-          {#if ui.attentionBadges[tab.id]}<span class="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-accent" aria-label="new"></span>{/if}
+          <Icon name={tab.icon} size={15} />
+          <span class="truncate">{tab.short}</span>
+          {#if ui.attentionBadges[tab.id]}<span class="absolute top-1 right-1 size-1.5 rounded-full bg-accent" aria-label="new"></span>{/if}
         </Tabs.Trigger>
       {/each}
     </Tabs.List>
 
-    <div class="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-[11px] text-muted">
-      <label class="flex items-center gap-1.5">
-        <Switch.Root
-          checked={ui.autoOpen}
-          onCheckedChange={(v) => ui.setAutoOpen(v)}
+    <div class="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3 text-xs text-muted">
+      <label class="flex cursor-pointer items-center gap-2" title="Slide this pane in automatically when orc needs your attention">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={ui.autoOpen}
           aria-label="Auto-open"
-          class="inline-flex h-3.5 w-6 items-center rounded-full bg-raised px-0.5 data-[state=checked]:bg-accent"
+          class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {ui.autoOpen ? 'bg-accent' : 'bg-raised ring-1 ring-border-strong'}"
+          onclick={() => ui.setAutoOpen(!ui.autoOpen)}
         >
-          <Switch.Thumb class="block size-2.5 rounded-full bg-fg transition-transform data-[state=checked]:translate-x-2.5" />
-        </Switch.Root>
+          <span class="block size-3 rounded-full bg-white shadow transition-transform {ui.autoOpen ? 'translate-x-3.5' : 'translate-x-0.5'}"></span>
+        </button>
         Auto-open
       </label>
-      <button
-        type="button"
-        class="ml-auto rounded border border-border px-2 py-0.5 hover:text-fg disabled:opacity-40"
-        disabled={!externalTarget}
-        onclick={() => void openExternally()}
-      >Open Externally ↗</button>
+      <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? "Open in the system browser / Simulator.app" : "Nothing to open for this tab yet"}>
+        Open Externally ↗
+      </button>
     </div>
-    {#if externalError}<p class="px-3 py-1 text-[11px] text-danger" role="alert">{externalError}</p>{/if}
+    {#if externalError}<p class="border-b border-border bg-danger/10 px-3 py-1.5 text-xs text-danger" role="alert">{externalError}</p>{/if}
 
+    <!-- Lawh ---------------------------------------------------------------->
     <Tabs.Content value="lawh" class="min-h-0 flex-1 overflow-y-auto p-3">
-      {#each projectDecisions as d (d.id)}
-        <article class="mb-2 rounded-md border border-border bg-bg p-3 text-xs">
-          <div class="flex items-center gap-2">
-            <span class={d.status === "pending" ? "text-warn" : "text-ok"}>{d.status === "pending" ? "⚑ pending" : "✓ decided"}</span>
-            <span class="ml-auto text-muted">{d.id}</span>
+      <div class="flex flex-col gap-3">
+        {#each projectDecisions as d (d.id)}
+          <DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} />
+        {:else}
+          <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
+            <Icon name="vote" size={26} class="text-faint" />
+            No Lawh decisions yet. orc publishes them here when a human must decide.
           </div>
-          <h3 class="mt-1 text-sm font-semibold">{d.title}</h3>
-          <p class="mt-1 text-muted">{d.summary}</p>
-        </article>
-      {:else}
-        <p class="text-xs text-muted">No Lawh decisions yet. orc publishes them here when a human must decide.</p>
-      {/each}
+        {/each}
+        {#if daemon.state.decisions.length}
+          <button type="button" class="btn btn-sm btn-ghost self-center" onclick={() => ui.openView("inbox")}><Icon name="inbox" size={13} />All decisions in Reading Room</button>
+        {/if}
+      </div>
     </Tabs.Content>
 
-    <Tabs.Content value="browser" class="min-h-0 flex-1 p-3 text-xs text-muted">
-      {#if daemon.state.preview}
-        <p class="text-fg">Preview: <span class="font-mono">{daemon.state.preview.url}</span> ({daemon.state.preview.status})</p>
-      {:else}
-        <p>No app preview running.</p>
-      {/if}
-      <p class="mt-2">Embedded previews run in a separate unprivileged webview with no IPC/fs/shell access (D5-5).</p>
+    <!-- Browser ------------------------------------------------------------->
+    <Tabs.Content value="browser" class="flex min-h-0 flex-1 flex-col">
+      <form class="flex shrink-0 items-center gap-1.5 border-b border-border p-2" onsubmit={commitUrl}>
+        <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-border bg-bg px-2 focus-within:border-accent">
+          <Icon name="globe" size={13} class="shrink-0 text-faint" />
+          <input class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" aria-label="Preview URL" placeholder="localhost:5173" bind:value={urlDraft} spellcheck="false" autocomplete="off" />
+        </div>
+        <button type="submit" class="icon-btn" aria-label="Load URL" title="Load"><Icon name="arrowRight" size={16} /></button>
+      </form>
+      <div class="flex shrink-0 items-center gap-1 border-b border-border px-2 py-1.5" role="group" aria-label="Device preset">
+        {#each DEVICES as d (d.id)}
+          <button type="button" class="icon-btn" aria-pressed={device === d.id} aria-label={d.label} title="{d.label} · {d.w}" onclick={() => (device = d.id)}><Icon name={d.icon} size={16} /></button>
+        {/each}
+        {#if daemon.state.preview}
+          <span class="ml-auto flex items-center gap-1.5 text-[11px] {daemon.state.preview.status === 'ready' ? 'text-ok' : 'text-warn'}">
+            <span class="size-1.5 rounded-full bg-current"></span>dev server :{daemon.state.preview.port} · {daemon.state.preview.status}
+          </span>
+        {/if}
+      </div>
+      <div class="flex min-h-0 flex-1 justify-center overflow-auto bg-bg p-3">
+        <div class="flex h-full max-w-full flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border-strong bg-surface p-6 text-center text-xs text-muted" style:width={deviceWidth} data-testid="browser-frame">
+          <Icon name={DEVICES.find((d) => d.id === device)?.icon ?? "monitor"} size={30} class="text-faint" />
+          {#if browserUrl}
+            <p class="max-w-full truncate font-mono text-fg" title={browserUrl}>{browserUrl}</p>
+            <p>Live previews render in a separate unprivileged webview with no IPC, fs or shell access (D5-5). This pane keeps your URL and device across restarts.</p>
+            {#if !openable(browserUrl)}<p class="text-warn">Only https URLs (or http on localhost) can be previewed.</p>{/if}
+          {:else}
+            <p>Enter a URL or start a dev server — orc will point the preview here automatically.</p>
+          {/if}
+        </div>
+      </div>
     </Tabs.Content>
 
-    <Tabs.Content value="simulator" class="min-h-0 flex-1 p-3 text-xs text-muted">
+    <!-- Simulator ----------------------------------------------------------->
+    <Tabs.Content value="simulator" class="min-h-0 flex-1 overflow-y-auto p-3">
       {#if daemon.state.simulator}
-        <p class="text-fg">{daemon.state.simulator.name} · {daemon.state.simulator.platform} · {daemon.state.simulator.status}</p>
+        {@const sim = daemon.state.simulator}
+        <div class="card flex items-center gap-3 p-3">
+          <span class="flex size-10 items-center justify-center rounded-lg bg-raised"><Icon name="smartphone" size={20} /></span>
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-sm font-semibold">{sim.name}</p>
+            <p class="text-xs text-muted">{sim.platform === "ios" ? "iOS Simulator" : "Android Emulator"}</p>
+          </div>
+          <span class="chip {sim.status === 'booted' ? 'border-ok/40 bg-ok/10 text-ok' : sim.status === 'booting' ? 'border-warn/40 bg-warn/10 text-warn' : 'text-muted'}">{sim.status}</span>
+        </div>
+        <div class="mx-auto mt-4 flex aspect-[9/19] w-48 flex-col items-center justify-center gap-2 rounded-[2rem] border-4 border-border-strong bg-bg p-4 text-center text-[11px] text-muted" data-testid="simulator-frame">
+          <Icon name="smartphone" size={24} class="text-faint" />
+          {sim.status === "booted" ? "Device mirroring opens externally" : "Waiting for the device to boot…"}
+        </div>
+        {#if sim.platform !== "ios"}<p class="mt-3 text-center text-[11px] text-muted">Open Externally is available for the iOS Simulator only.</p>{/if}
       {:else}
-        <p>No simulator booted. Devices are discovered from installed Xcode / Android SDK tooling only (D5-5).</p>
+        <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
+          <Icon name="smartphone" size={26} class="text-faint" />
+          No simulator booted. Devices are discovered from installed Xcode / Android SDK tooling only (D5-5).
+        </div>
       {/if}
     </Tabs.Content>
 
-    <Tabs.Content value="diff" class="min-h-0 flex-1 p-3 text-xs text-muted">
-      {#if daemon.activeProject?.pr}
-        {@const pr = daemon.activeProject.pr}
-        <p class="text-fg">PR #{pr.number} · {pr.state} · checks {pr.checks}</p>
-      {:else}
-        <p>No PR for this project yet.</p>
+    <!-- Diff / PR ----------------------------------------------------------->
+    <Tabs.Content value="diff" class="flex min-h-0 flex-1 flex-col">
+      {#if pr}
+        <div class="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-xs" data-testid="pr-card">
+          <Icon name="pr" size={15} class="text-accent" />
+          <span class="font-semibold">PR #{pr.number}</span>
+          <span class="chip !h-5 text-[10px]">{pr.state}</span>
+          <span class="ml-auto flex items-center gap-1 {pr.checks === 'passing' ? 'text-ok' : pr.checks === 'failing' ? 'text-danger' : 'text-warn'}">
+            <Icon name={pr.checks === "passing" ? "check" : pr.checks === "failing" ? "x" : "circleDashed"} size={13} stroke={2.25} />checks {pr.checks}
+          </span>
+        </div>
       {/if}
-      <p class="mt-2">Turn-scoped diffs and the PR/CI inspector land in D5-4.</p>
+      {#if diff && totals}
+        <div class="shrink-0 border-b border-border px-3 py-2">
+          <p class="flex items-center gap-2 text-xs">
+            <span class="chip !h-5 text-[10px] uppercase">{diff.scope}</span>
+            <span class="min-w-0 flex-1 truncate font-medium" title={diff.label}>{diff.label}</span>
+            <span class="text-ok">+{totals.add}</span><span class="text-danger">−{totals.del}</span>
+          </p>
+          <div class="mt-2 flex flex-wrap gap-1" role="group" aria-label="Changed files">
+            <button type="button" class="chip {fileFilter === null ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === null} onclick={() => (fileFilter = null)}>All {diff.files.length}</button>
+            {#each diff.files as f (f.path)}
+              <button type="button" class="chip max-w-full font-mono {fileFilter === f.path ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === f.path} title={f.path} onclick={() => (fileFilter = fileFilter === f.path ? null : f.path)}>
+                <span class="truncate">{f.path.split("/").at(-1)}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+        <VirtualStream items={diffRows} row={diffRow} label="Diff hunks" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-[11px] leading-5" testId="diff-viewer" />
+      {:else}
+        <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
+          <Icon name="fileDiff" size={26} class="text-faint" />
+          {pr ? "No turn-scoped diff yet — orc posts one after each coding turn." : "No PR or diff for this project yet."}
+        </div>
+      {/if}
     </Tabs.Content>
   </Tabs.Root>
 </aside>

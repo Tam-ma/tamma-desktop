@@ -3,6 +3,7 @@
   import { LOCKED_SIZES, ui } from "../../stores/ui.svelte";
   import DockStrip from "../dock/DockStrip.svelte";
   import SubThreadDock from "../dock/SubThreadDock.svelte";
+  import GlobalView from "../views/GlobalView.svelte";
   import OrcThread from "./OrcThread.svelte";
   import TopBar from "./TopBar.svelte";
 
@@ -19,7 +20,7 @@
     {:else}
       <PaneGroup direction="vertical">
         <Pane order={1} minSize={30}>
-          <OrcThread />
+          {#if ui.view === "orc"}<OrcThread />{:else}<GlobalView />{/if}
         </Pane>
         {#if ui.showDock}
           <PaneResizer />

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "../primitives/Icon.svelte";
   import { DropdownMenu } from "bits-ui";
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
   import type { SubThreadStatus } from "../../ipc/types";
@@ -37,44 +38,45 @@
 </script>
 
 <section class="flex h-full min-h-0 flex-col bg-surface" aria-label="Sub-thread dock" data-testid="subthread-dock">
-  <div class="flex h-8 shrink-0 items-center gap-1 border-b border-border px-2" role="tablist" aria-label="Active sub-threads">
+  <div class="flex h-10 shrink-0 items-center gap-1 border-b border-border px-2" role="tablist" aria-label="Active sub-threads">
     {#each tabs as sub (sub.id)}
       <button
         type="button"
         role="tab"
         aria-selected={primary?.id === sub.id}
-        class="flex items-center gap-1.5 rounded px-2 py-0.5 text-xs {primary?.id === sub.id ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}"
+        class="flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors {primary?.id === sub.id ? 'bg-raised text-fg shadow-sm' : 'text-muted hover:bg-surface-2 hover:text-fg'}"
         onclick={(e) => select(sub.id, e)}
       >
         <StatusDot tone={tone[sub.status]} label={statusLabel[sub.status]} />@{sub.agent}
       </button>
     {/each}
-    {#if tabs.length === 0}<span class="px-2 text-xs text-muted">No active sub-threads</span>{/if}
+    {#if tabs.length === 0}<span class="flex items-center gap-1.5 px-2 text-xs text-muted"><Icon name="terminal" size={14} />No active sub-threads</span>{/if}
 
     <div class="ml-auto flex items-center gap-1">
       <DropdownMenu.Root>
-        <DropdownMenu.Trigger class="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted hover:text-fg" disabled={done.length === 0}>
-          Done ({done.length}) ▾
+        <DropdownMenu.Trigger class="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-40" disabled={done.length === 0} aria-label="Done sub-threads ({done.length})">
+          <Icon name="checkCircle" size={13} />Done {done.length}<Icon name="chevronDown" size={12} />
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
-          <DropdownMenu.Content class="z-50 min-w-48 rounded-md border border-border bg-surface p-1 text-xs shadow-xl" sideOffset={4}>
+          <DropdownMenu.Content class="z-50 min-w-56 rounded-lg border border-border bg-surface p-1 text-xs shadow-xl" sideOffset={4}>
             {#each done as sub (sub.id)}
-              <DropdownMenu.Item class="cursor-default rounded px-2 py-1 data-highlighted:bg-raised" onSelect={() => (ui.dockTab = sub.id)}>
+              <DropdownMenu.Item class="cursor-default rounded-md px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => (ui.dockTab = sub.id)}>
                 @{sub.agent} — {sub.title}
               </DropdownMenu.Item>
             {/each}
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
-      <button type="button" class="dock-btn" aria-pressed={ui.dockSplit} aria-label="2-up split" title="2-up split (⌥-click a tab to fill the right side)" onclick={() => ui.toggleDockSplit()}>⫿</button>
-      <button type="button" class="dock-btn" aria-pressed={ui.dockMode === "maximized"} aria-label="Maximize dock" title="Maximize" onclick={() => ui.toggleDockMaximize()}>⤢</button>
-      <button type="button" class="dock-btn" aria-label="Collapse dock (⌘J)" title="Collapse ⌘J" onclick={() => ui.setDockMode("collapsed")}>⌄</button>
+      <span class="mx-0.5 h-5 w-px bg-border" aria-hidden="true"></span>
+      <button type="button" class="icon-btn" aria-pressed={ui.dockSplit} aria-label="2-up split" title="2-up split (⌥-click a tab to fill the right side)" onclick={() => ui.toggleDockSplit()}><Icon name="split" size={16} /></button>
+      <button type="button" class="icon-btn" aria-pressed={ui.dockMode === "maximized"} aria-label="Maximize dock" title={ui.dockMode === "maximized" ? "Restore" : "Maximize"} onclick={() => ui.toggleDockMaximize()}><Icon name={ui.dockMode === "maximized" ? "minimize" : "maximize"} size={16} /></button>
+      <button type="button" class="icon-btn" aria-label="Collapse dock (⌘J)" title="Collapse · ⌘J" onclick={() => ui.setDockMode("collapsed")}><Icon name="chevronDown" size={16} /></button>
     </div>
   </div>
 
   <div class="min-h-0 flex-1">
     {#if !primary}
-      <div class="flex h-full items-center justify-center text-xs text-muted">Sub-threads spawned by orc appear here.</div>
+      <div class="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted"><Icon name="terminal" size={22} class="text-faint" />Sub-threads spawned by orc appear here.</div>
     {:else if ui.dockSplit && secondary}
       <PaneGroup direction="horizontal">
         <Pane defaultSize={50} minSize={20}><SubThreadView sub={primary} /></Pane>
@@ -87,15 +89,3 @@
   </div>
 </section>
 
-<style>
-  .dock-btn {
-    border-radius: 0.25rem;
-    padding: 0 0.375rem;
-    color: var(--color-muted);
-  }
-  .dock-btn:hover,
-  .dock-btn[aria-pressed="true"] {
-    color: var(--color-fg);
-    background: var(--color-raised);
-  }
-</style>

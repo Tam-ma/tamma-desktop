@@ -37,10 +37,14 @@ pub enum LifecycleEvent {
     BeginConnect,
     DaemonAttached,
     DaemonUnavailable,
+    /// The live connection to an attached daemon dropped (crash or external stop).
+    DaemonLost,
     WindowCloseRequested,
     WindowReopened,
     QuitUiRequested,
-    StopDaemonRequested { confirmed: bool },
+    StopDaemonRequested {
+        confirmed: bool,
+    },
     DaemonDrained,
     DaemonStopped,
     Fatal,
@@ -97,6 +101,7 @@ pub fn transition(
         (S::Starting | S::Detached | S::Failed, E::BeginConnect) => to(S::Connecting),
         (S::Connecting, E::DaemonAttached) => to(S::Ready),
         (S::Connecting, E::DaemonUnavailable) => to(S::Detached),
+        (S::Ready | S::Background | S::Connecting, E::DaemonLost) => to(S::Detached),
         (S::Ready | S::Detached, E::WindowCloseRequested) => to(S::Background),
         (S::Background, E::WindowReopened) => to(S::Ready),
         // Quitting the UI never touches the daemon: work keeps running in tammad.
@@ -189,6 +194,17 @@ mod tests {
             transition(t.next, E::DaemonStopped).unwrap().next,
             S::Detached
         );
+    }
+
+    #[test]
+    fn losing_the_daemon_detaches_without_a_daemon_effect() {
+        for s in [S::Ready, S::Background, S::Connecting] {
+            let t = transition(s, E::DaemonLost).unwrap();
+            assert_eq!(t.next, S::Detached);
+            assert_eq!(t.daemon, DaemonEffect::None);
+        }
+        // A drain in progress is completed by DaemonDrained, not "lost".
+        assert!(transition(S::DaemonDraining, E::DaemonLost).is_err());
     }
 
     #[test]

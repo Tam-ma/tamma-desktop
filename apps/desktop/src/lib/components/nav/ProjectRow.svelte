@@ -1,10 +1,12 @@
 <script lang="ts">
   import type { Project } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
+  import Icon from "../primitives/Icon.svelte";
   import StatusDot from "../primitives/StatusDot.svelte";
 
   let { project }: { project: Project } = $props();
-  const active = $derived(daemon.state.activeProjectId === project.id);
+  const active = $derived(daemon.state.activeProjectId === project.id && ui.view === "orc");
   const tone = $derived(
     project.status === "running" ? "running" : project.status === "waiting_decision" ? "waiting" : "idle",
   );
@@ -12,14 +14,18 @@
     project.status === "running" ? "running" : project.status === "waiting_decision" ? "waiting on decision" : "idle",
   );
   let error = $state<string | null>(null);
+  let busy = $state(false);
 
   async function toggleCompleted(): Promise<void> {
     error = null;
+    busy = true;
     try {
       const r = await daemon.setProjectCompleted(project.id, !project.completed);
       if (r.state !== "committed") error = r.reason ?? "not changed";
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
     }
   }
 </script>
@@ -27,30 +33,40 @@
 <li class="group relative">
   <button
     type="button"
-    class="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left {active ? 'bg-raised' : 'hover:bg-surface-2'}"
+    class="flex w-full items-start gap-2.5 rounded-lg py-2 pr-2.5 pl-2.5 text-left {project.scratch ? '' : 'group-focus-within:pr-9 group-hover:pr-9'} transition-colors {active ? 'bg-raised' : 'hover:bg-surface-2'}"
     aria-current={active ? "page" : undefined}
-    onclick={() => daemon.selectProject(project.id)}
+    onclick={() => {
+      daemon.selectProject(project.id);
+      ui.closeView();
+    }}
   >
-    <span class="pt-1"><StatusDot {tone} label={statusLabel} /></span>
+    <span class="pt-1.5"><StatusDot {tone} label={statusLabel} /></span>
     <span class="min-w-0 flex-1">
-      <span class="flex items-center gap-1.5">
-        <span class="truncate font-medium {project.completed ? 'text-muted' : ''}">{project.name}</span>
-        {#if project.activeSubThreads > 0}
-          <span class="rounded bg-surface-2 px-1 text-[10px] text-muted" title="active sub-threads">{project.activeSubThreads}</span>
-        {/if}
-        {#if project.pendingDecisions > 0}
-          <span class="rounded bg-danger/20 px-1 text-[10px] text-danger" title="pending decisions">⚑{project.pendingDecisions}</span>
-        {/if}
-      </span>
-      <span class="block truncate text-[11px] text-muted">{project.currentTask}</span>
+      <span class="block truncate font-medium {project.completed ? 'text-muted' : ''}" title={project.name}>{project.name}</span>
+      {#if project.currentTask || project.activeSubThreads > 0 || project.pendingDecisions > 0}
+        <span class="mt-0.5 flex items-center gap-1.5">
+          <span class="min-w-0 flex-1 truncate text-[11px] text-muted">{project.currentTask ?? ""}</span>
+          {#if project.activeSubThreads > 0}
+            <span class="shrink-0 rounded-md bg-surface-2 px-1.5 text-[10px] leading-4 font-medium text-muted" title="{project.activeSubThreads} active sub-threads">{project.activeSubThreads}</span>
+          {/if}
+          {#if project.pendingDecisions > 0}
+            <span class="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-danger/15 px-1.5 text-[10px] leading-4 font-semibold text-danger" title="{project.pendingDecisions} pending decisions">
+              <Icon name="flag" size={10} stroke={2.25} />{project.pendingDecisions}
+            </span>
+          {/if}
+        </span>
+      {/if}
     </span>
   </button>
-  <button
-    type="button"
-    class="absolute top-1.5 right-1 hidden rounded px-1 text-[10px] text-muted group-focus-within:block group-hover:block hover:text-fg"
-    aria-label={project.completed ? `Re-activate ${project.name}` : `Mark ${project.name} completed`}
-    title={project.completed ? "Re-activate" : "Mark completed"}
-    onclick={() => void toggleCompleted()}
-  >{project.completed ? "↺" : "✓"}</button>
-  {#if error}<p class="px-2 text-[10px] text-danger" role="alert">{error}</p>{/if}
+  {#if !project.scratch}
+    <button
+      type="button"
+      class="icon-btn absolute top-1.5 right-1 !h-7 !w-7 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+      aria-label={project.completed ? `Re-activate ${project.name}` : `Mark ${project.name} completed`}
+      title={project.completed ? "Re-activate (move back to Active)" : "Mark completed"}
+      disabled={busy}
+      onclick={() => void toggleCompleted()}
+    ><Icon name={project.completed ? "rotateCcw" : "checkCircle"} size={16} /></button>
+  {/if}
+  {#if error}<p class="px-2.5 pb-1 text-[11px] text-danger" role="alert">{error}</p>{/if}
 </li>

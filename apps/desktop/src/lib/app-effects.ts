@@ -21,10 +21,10 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           ui.paletteOpen = true;
           return;
         case "settings":
-          ui.utility = "settings";
+          ui.view = "config";
           return;
         case "inbox":
-          ui.openRight("lawh");
+          ui.view = "inbox";
           return;
         case "stop_daemon":
           ui.stopDaemonOpen = true;
@@ -55,11 +55,15 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           return;
         }
         case "inbox":
+          ui.view = "inbox";
+          if (r.decisionId) ui.focusDecision = r.decisionId;
+          return;
         case "decision":
+          ui.focusDecision = r.decisionId;
           ui.openRight("lawh");
           return;
         case "settings":
-          ui.utility = "settings";
+          ui.view = "config";
           return;
         case "pair":
           ui.notice = { level: "info", message: "Mobile pairing arrives with epic D7." };

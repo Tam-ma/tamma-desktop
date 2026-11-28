@@ -1,8 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "Least-privilege allowlist for the main window: one event stream plus the app's typed commands. No fs/shell/keychain/opener/deep-link frontend plugins are granted.",
-  "windows": ["main"],
+  "description": "Least-privilege allowlist for the main window: one event stream plus the app's typed commands (shell + narrow, typed tammad commands \u2014 no generic daemon passthrough). No fs/shell/keychain/opener/deep-link frontend plugins are granted.",
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -12,6 +14,16 @@
     "allow-quit-ui",
     "allow-stop-daemon",
     "allow-open-externally",
-    "allow-set-close-behavior"
+    "allow-set-close-behavior",
+    "allow-daemon-attach",
+    "allow-orc-send",
+    "allow-subthread-steer",
+    "allow-set-autonomy",
+    "allow-set-project-completed",
+    "allow-lawh-vote",
+    "allow-lawh-lock",
+    "allow-config-apply",
+    "allow-config-ask-orc",
+    "allow-task-focus"
   ]
 }

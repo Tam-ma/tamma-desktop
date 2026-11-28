@@ -4,6 +4,7 @@
   unless the message mentions @orc).
 -->
 <script lang="ts">
+  import Icon from "../primitives/Icon.svelte";
   import type { SubThread } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import VirtualStream from "../primitives/VirtualStream.svelte";
@@ -29,10 +30,10 @@
 </script>
 
 <div class="flex h-full min-h-0 flex-col" data-testid="subthread-view" data-subthread={sub.id}>
-  <div class="flex items-center gap-2 border-b border-border px-3 py-1 text-[11px] text-muted">
+  <div class="flex h-8 items-center gap-2 border-b border-border px-3 text-[11px] text-muted">
     <span class="font-semibold text-fg">@{sub.agent}</span>
-    <span class="truncate">{sub.title}</span>
-    <span class="ml-auto">{sub.status}</span>
+    <span class="min-w-0 truncate">{sub.title}</span>
+    <span class="ml-auto shrink-0">{sub.status === "waiting" ? "waiting on you" : sub.status}</span>
   </div>
   <VirtualStream items={sub.lines} label="@{sub.agent} sub-thread output" class="flex-1 px-3 py-1" estimateSize={22}>
     {#snippet row(line)}
@@ -40,19 +41,19 @@
     {/snippet}
   </VirtualStream>
   <form
-    class="flex gap-2 border-t border-border p-1.5"
+    class="flex items-center gap-1.5 border-t border-border p-2"
     onsubmit={(e) => {
       e.preventDefault();
       void steer();
     }}
   >
     <input
-      class="min-w-0 flex-1 rounded border border-border bg-bg px-2 py-1 text-xs placeholder:text-muted focus:border-steer focus:outline-none"
+      class="h-8 min-w-0 flex-1 rounded-lg border border-border bg-bg px-2.5 text-xs placeholder:text-faint focus:border-steer focus:outline-none"
       placeholder="Steer @{sub.agent} directly (silently mirrored to orc)…"
       aria-label="Steer @{sub.agent}"
       bind:value={text}
     />
-    <button type="submit" class="rounded bg-steer/20 px-2 text-xs text-steer disabled:opacity-40" disabled={!text.trim()}>Steer</button>
+    <button type="submit" class="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-steer/15 px-3 text-xs font-medium text-steer hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim()}><Icon name="send" size={13} />Steer</button>
   </form>
   {#if error}<p class="px-3 pb-1 text-[11px] text-danger" role="alert">{error}</p>{/if}
 </div>

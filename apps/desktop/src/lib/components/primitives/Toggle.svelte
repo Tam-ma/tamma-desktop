@@ -1,0 +1,28 @@
+<!-- Accessible switch (role="switch") with a visible label. -->
+<script lang="ts">
+  let {
+    checked,
+    label,
+    hint = undefined,
+    onchange,
+    disabled = false,
+  }: { checked: boolean; label: string; hint?: string; onchange: (v: boolean) => void; disabled?: boolean } = $props();
+</script>
+
+<label class="flex cursor-pointer items-start justify-between gap-4 py-1.5 {disabled ? 'opacity-50' : ''}">
+  <span class="min-w-0">
+    <span class="block text-[13px]">{label}</span>
+    {#if hint}<span class="block text-xs text-muted">{hint}</span>{/if}
+  </span>
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    aria-label={label}
+    {disabled}
+    class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {checked ? 'bg-accent' : 'bg-raised ring-1 ring-border-strong'}"
+    onclick={() => onchange(!checked)}
+  >
+    <span class="block size-4 rounded-full bg-white shadow transition-transform {checked ? 'translate-x-[18px]' : 'translate-x-0.5'}"></span>
+  </button>
+</label>

@@ -16,6 +16,8 @@ import {
   type ClientHello,
   type ServerHello,
 } from "@tamma/document-contracts";
+import { proposeConfig } from "../config/assist";
+import { validateConfig } from "../config/studio";
 import { demoSnapshot } from "./demo-data";
 import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "./transport";
 import { TransportError } from "./transport";
@@ -132,6 +134,16 @@ export class DemoTransport implements Transport {
         return this.setAutonomy(args as CommandArgs<"set_autonomy">);
       case "set_project_completed":
         return this.setCompleted(args as CommandArgs<"set_project_completed">);
+      case "lawh_vote":
+        return this.lawhVote(args as CommandArgs<"lawh_vote">);
+      case "lawh_lock":
+        return this.lawhLock(args as CommandArgs<"lawh_lock">);
+      case "config_apply":
+        return this.configApply(args as CommandArgs<"config_apply">);
+      case "config_ask_orc":
+        return this.configAsk(args as CommandArgs<"config_ask_orc">);
+      case "task_focus":
+        return this.taskFocus(args as CommandArgs<"task_focus">);
       default:
         throw new TransportError(
           "DEMO.NATIVE_UNAVAILABLE",
@@ -244,6 +256,140 @@ export class DemoTransport implements Transport {
     return this.receipt();
   }
 
+  private lawhVote({ decisionId, optionId }: CommandArgs<"lawh_vote">): Receipt {
+    const d = this.state.decisions.find((x) => x.id === decisionId);
+    if (!d) return this.receipt("denied", "unknown decision");
+    if (d.lockedOption) return this.receipt("denied", "decision is locked");
+    const opt = d.options.find((o) => o.id === optionId);
+    if (!opt) return this.receipt("denied", "unknown option");
+    if (d.myVote !== optionId) {
+      const prev = d.options.find((o) => o.id === d.myVote);
+      if (prev) prev.votes = Math.max(0, prev.votes - 1);
+      opt.votes += 1;
+      d.myVote = optionId;
+    }
+    this.emit({ kind: "lawh.decision", decision: structuredClone(d) });
+    return this.receipt();
+  }
+
+  private lawhLock({ decisionId, optionId }: CommandArgs<"lawh_lock">): Receipt {
+    const d = this.state.decisions.find((x) => x.id === decisionId);
+    if (!d) return this.receipt("denied", "unknown decision");
+    if (d.lockedOption) return this.receipt("denied", "decision is already locked");
+    if (!d.options.some((o) => o.id === optionId)) return this.receipt("denied", "unknown option");
+    d.lockedOption = optionId;
+    d.status = "decided";
+    this.emit({ kind: "lawh.decision", decision: structuredClone(d) });
+    const project = this.state.projects.find((p) => p.id === d.projectId);
+    if (project && project.pendingDecisions > 0) {
+      project.pendingDecisions -= 1;
+      this.emit({ kind: "project.upsert", project: { ...project } });
+    }
+    return this.receipt();
+  }
+
+  private configApply({ config }: CommandArgs<"config_apply">): Receipt {
+    const issues = validateConfig(config);
+    if (issues.length > 0) return this.receipt("denied", issues[0]?.message ?? "invalid config");
+    this.state.config = structuredClone(config);
+    this.emit({ kind: "config", config: structuredClone(config) });
+    for (const p of this.state.proposals) {
+      if (p.status === "pending" && JSON.stringify(p.config) === JSON.stringify(config)) {
+        p.status = "applied";
+        this.emit({ kind: "config.proposal", proposal: structuredClone(p) });
+      }
+    }
+    if (config.autonomy !== this.state.autonomy) {
+      this.state.autonomy = config.autonomy;
+      this.emit({ kind: "autonomy", value: config.autonomy });
+    }
+    return this.receipt();
+  }
+
+  private configAsk({ prompt }: CommandArgs<"config_ask_orc">): Receipt {
+    const trimmed = prompt.trim();
+    if (!trimmed) return this.receipt("denied", "empty request");
+    const result = proposeConfig(this.state.config, trimmed);
+    const proposal = {
+      id: this.id("cfgp"),
+      prompt: trimmed,
+      summary:
+        result.changes.length === 0
+          ? "orc found nothing to change for that request."
+          : `orc proposes ${result.changes.length} change${result.changes.length === 1 ? "" : "s"}.`,
+      changes: result.changes,
+      config: result.config,
+      notUnderstood: result.notUnderstood,
+      status: "pending" as const,
+      at: this.opts.now(),
+    };
+    this.state.proposals.push(proposal);
+    this.later(this.opts.replyDelayMs, () => this.emit({ kind: "config.proposal", proposal: structuredClone(proposal) }));
+    return this.receipt();
+  }
+
+  private taskFocus({ taskId, projectId }: CommandArgs<"task_focus">): Receipt {
+    const task = this.state.tasks.find((t) => t.id === taskId);
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!task) return this.receipt("denied", "unknown task");
+    if (!project) return this.receipt("denied", "unknown project");
+    const now = this.opts.now();
+    this.emit({ kind: "orc.item", projectId, item: { kind: "divider", id: this.id("div"), taskId, label: `Task · ${taskId} ${task.title}`, at: now } });
+    project.currentTask = `${taskId} · ${task.title}`;
+    project.status = "running";
+    this.emit({ kind: "project.upsert", project: { ...project } });
+    const replyId = this.id("orc");
+    this.later(this.opts.replyDelayMs, () =>
+      this.emit({
+        kind: "orc.item",
+        projectId,
+        item: { kind: "message", id: replyId, role: "orc", author: "orc", text: `Focusing on ${taskId}: ${task.title}. Pulling the issue context and planning sub-threads now.`, at: this.opts.now(), streaming: false },
+      }),
+    );
+    if (task.status === "todo" || task.status === "backlog") {
+      task.status = "in_progress";
+      this.emit({ kind: "task.upsert", task: { ...task } });
+    }
+    return this.receipt();
+  }
+
+  /** Quota climbs on the active account; at the failover threshold the demo
+   * daemon fails over, then switches back once the window "recovers". */
+  private quotaTick(): void {
+    const active = this.state.accounts.find((a) => a.status === "active");
+    if (!active || active.live.pct === null) return;
+    const primary = this.state.accounts[0];
+    const backup = this.state.accounts.find((a) => a.id !== active.id && a.status === "standby");
+    if (active === primary && active.live.pct >= this.state.config.switching.failoverAtPct && backup) {
+      active.status = "exhausted";
+      backup.status = "active";
+      this.emit({ kind: "account.upsert", account: structuredClone(active) });
+      this.emit({ kind: "account.upsert", account: structuredClone(backup) });
+      this.emit({ kind: "failover", entry: { id: this.id("fo"), at: this.opts.now(), from: active.id, to: backup.id, reason: "exhausted", task: "D5-1 layout" } });
+      this.recoverIn = 3;
+      return;
+    }
+    if (this.recoverIn !== null && primary) {
+      this.recoverIn -= 1;
+      if (this.recoverIn <= 0 && this.state.config.switching.autoReturnOnRecovery) {
+        this.recoverIn = null;
+        active.status = "standby";
+        primary.status = "active";
+        primary.live = { ...primary.live, pct: 4 };
+        this.emit({ kind: "account.upsert", account: structuredClone(active) });
+        this.emit({ kind: "account.upsert", account: structuredClone(primary) });
+        this.emit({ kind: "failover", entry: { id: this.id("fo"), at: this.opts.now(), from: active.id, to: primary.id, reason: "recovered", task: "D5-1 layout" } });
+        return;
+      }
+    }
+    if (active.live.pct < 99) {
+      active.live = { ...active.live, pct: active.live.pct + 1, observedAt: this.opts.now() };
+      this.emit({ kind: "account.upsert", account: structuredClone(active) });
+    }
+  }
+
+  private recoverIn: number | null = null;
+
   private startAutoplay(): void {
     let i = 0;
     this.autoplayTimer = setInterval(() => {
@@ -255,11 +401,7 @@ export class DemoTransport implements Transport {
         subThreadId: step.subThreadId,
         line: { id: this.id("auto"), who: "agent", text: step.text, at: this.opts.now() },
       });
-      const q = this.state.quota;
-      if (q.sessionPct !== null && q.sessionPct < 95) {
-        q.sessionPct += 1;
-        this.emit({ kind: "quota", quota: { ...q, level: q.sessionPct >= 90 ? "warn" : "ok" } });
-      }
+      this.quotaTick();
     }, 4000);
   }
 

@@ -2,31 +2,47 @@
 
 /* Design tokens (DESIGN-SYSTEM-AND-COMPONENTS). Dark is the default theme. */
 @theme {
-  --color-bg: #0e1117;
-  --color-surface: #141922;
-  --color-surface-2: #1a202b;
+  --color-bg: #0d1016;
+  --color-surface: #13171f;
+  --color-surface-2: #191e28;
   --color-raised: #212836;
-  --color-border: #262e3b;
-  --color-fg: #e6e9ef;
-  --color-muted: #8b95a7;
+  --color-border: #272f3d;
+  --color-border-strong: #364053;
+  --color-fg: #e7eaf0;
+  --color-muted: #94a0b4;
+  --color-faint: #66728a;
   --color-accent: #2dd4bf;
+  --color-on-accent: #04201c;
   --color-steer: #a78bfa;
   --color-ok: #4ade80;
   --color-warn: #f5b041;
-  --color-danger: #f0606a;
+  --color-danger: #f26b73;
+  --color-info: #60a5fa;
   --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
+  --shadow-pop: 0 10px 30px -10px rgb(0 0 0 / 0.55), 0 2px 6px -2px rgb(0 0 0 / 0.4);
 }
 
+/* Light theme: every semantic color is re-tuned for ≥ 4.5:1 text contrast on white. */
 @media (prefers-color-scheme: light) {
   :root:not(.dark) {
-    --color-bg: #f7f8fa;
+    --color-bg: #f5f6f8;
     --color-surface: #ffffff;
-    --color-surface-2: #f1f3f6;
-    --color-raised: #e9ecf1;
-    --color-border: #dde1e8;
-    --color-fg: #151922;
-    --color-muted: #5b6475;
+    --color-surface-2: #f0f2f5;
+    --color-raised: #e6e9ee;
+    --color-border: #dadee6;
+    --color-border-strong: #c3c9d4;
+    --color-fg: #131722;
+    --color-muted: #545e70;
+    --color-faint: #7a8496;
+    --color-accent: #0f766e;
+    --color-on-accent: #ffffff;
+    --color-steer: #6d28d9;
+    --color-ok: #15803d;
+    --color-warn: #a35a00;
+    --color-danger: #c62f3a;
+    --color-info: #1d4ed8;
+    --shadow-pop: 0 10px 30px -12px rgb(15 23 42 / 0.25), 0 2px 6px -2px rgb(15 23 42 / 0.12);
   }
 }
 
@@ -43,6 +59,7 @@ body {
   color: var(--color-fg);
   font-family: var(--font-sans);
   font-size: 13px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -51,8 +68,14 @@ body {
   outline-offset: 1px;
 }
 
+button:not(:disabled),
+[role="tab"]:not([aria-disabled="true"]) {
+  cursor: pointer;
+}
+
 [data-pane-resizer] {
   background: var(--color-border);
+  transition: background 120ms ease;
 }
 [data-pane-resizer][data-direction="horizontal"] {
   width: 1px;
@@ -60,8 +83,156 @@ body {
 [data-pane-resizer][data-direction="vertical"] {
   height: 1px;
 }
+[data-pane-resizer]:hover,
 [data-pane-resizer][data-active] {
   background: var(--color-accent);
+}
+
+/* Shared, consistent controls. Components compose these instead of ad-hoc styles. */
+@layer components {
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    flex-shrink: 0;
+    border-radius: 0.5rem;
+    color: var(--color-muted);
+    transition:
+      background 120ms ease,
+      color 120ms ease,
+      box-shadow 120ms ease;
+  }
+  .icon-btn:hover {
+    color: var(--color-fg);
+    background: var(--color-surface-2);
+  }
+  .icon-btn[aria-pressed="true"],
+  .icon-btn[data-active="true"] {
+    color: var(--color-fg);
+    background: var(--color-raised);
+    box-shadow: inset 0 0 0 1px var(--color-border-strong);
+  }
+  .icon-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    height: 2rem;
+    padding: 0 0.75rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--color-border);
+    background: var(--color-surface);
+    color: var(--color-fg);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    white-space: nowrap;
+    transition:
+      background 120ms ease,
+      border-color 120ms ease;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--color-surface-2);
+    border-color: var(--color-border-strong);
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .btn-sm {
+    height: 1.75rem;
+    padding: 0 0.625rem;
+    font-size: 0.75rem;
+  }
+  .btn-primary {
+    background: var(--color-accent);
+    border-color: transparent;
+    color: var(--color-on-accent);
+    font-weight: 600;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--color-accent) 88%, var(--color-fg));
+    border-color: transparent;
+  }
+  .btn-danger {
+    background: var(--color-danger);
+    border-color: transparent;
+    color: #fff;
+    font-weight: 600;
+  }
+  .btn-ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--color-muted);
+  }
+  .btn-ghost:hover:not(:disabled) {
+    color: var(--color-fg);
+    background: var(--color-surface-2);
+    border-color: transparent;
+  }
+
+  .card {
+    border: 1px solid var(--color-border);
+    background: var(--color-surface);
+    border-radius: 0.75rem;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    height: 1.5rem;
+    padding: 0 0.5rem;
+    border-radius: 999px;
+    border: 1px solid var(--color-border);
+    font-size: 0.75rem;
+    white-space: nowrap;
+  }
+
+  .eyebrow {
+    font-size: 0.6875rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-muted);
+  }
+
+  .field {
+    height: 2rem;
+    width: 100%;
+    border-radius: 0.5rem;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg);
+    padding: 0 0.625rem;
+    color: var(--color-fg);
+    font-size: 0.8125rem;
+  }
+  .field::placeholder {
+    color: var(--color-faint);
+  }
+  .field:focus {
+    outline: none;
+    border-color: var(--color-accent);
+  }
+
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    height: 1.125rem;
+    padding: 0 0.3rem;
+    border-radius: 0.25rem;
+    border: 1px solid var(--color-border);
+    background: var(--color-surface-2);
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    color: var(--color-muted);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -56,7 +56,12 @@ function safeStorage(): Storage | null {
   }
 }
 
-export type UtilityPanel = "settings" | "usage" | "tasks" | null;
+/** Global views open in the center zone; the 4-zone shell stays intact. */
+export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox";
+export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox"];
+
+export const PREVIEW_STORAGE_KEY = "tamma.desktop.preview.v1";
+export type DevicePreset = "desktop" | "tablet" | "phone";
 
 export interface PendingRoute {
   prompt: string;
@@ -75,13 +80,16 @@ export class UiStore {
 
   paletteOpen = $state(false);
   stopDaemonOpen = $state(false);
-  utility = $state<UtilityPanel>(null);
+  view = $state<GlobalView>("orc");
   pendingNewWorkflow = $state<PendingRoute | null>(null);
   notice = $state<{ level: "info" | "error"; message: string } | null>(null);
 
   /** Selected sub-thread tabs (primary + 2-up split partner). */
   dockTab = $state<string | null>(null);
   dockSplitTab = $state<string | null>(null);
+
+  /** Lawh decision to highlight in the Reading Room / right pane. */
+  focusDecision = $state<string | null>(null);
 
   /** Orc stream row to scroll to (⌘K task jump); cleared once handled. */
   jumpTarget = $state<string | null>(null);
@@ -195,6 +203,15 @@ export class UiStore {
     this.leaveZen();
     this.rightOpen = true;
     this.setRightTab(tab);
+  }
+
+  /** Open a global view; selecting the active one again returns to orc. */
+  openView(view: GlobalView): void {
+    this.view = this.view === view && view !== "orc" ? "orc" : view;
+  }
+
+  closeView(): void {
+    this.view = "orc";
   }
 
   setAutoOpen(on: boolean): void {

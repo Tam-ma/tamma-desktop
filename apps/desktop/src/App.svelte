@@ -10,10 +10,10 @@
   import CenterCanvas from "./lib/components/canvas/CenterCanvas.svelte";
   import LeftNav from "./lib/components/nav/LeftNav.svelte";
   import RightPane from "./lib/components/right/RightPane.svelte";
+  import Icon from "./lib/components/primitives/Icon.svelte";
   import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
   import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
   import StopDaemonDialog from "./lib/components/shell/StopDaemonDialog.svelte";
-  import UtilityDialog from "./lib/components/shell/UtilityDialog.svelte";
   import { selectTransport } from "./lib/ipc/select";
   import type { Transport } from "./lib/ipc/transport";
   import { isMacPlatform, resolveShortcut } from "./lib/keybindings";
@@ -74,16 +74,15 @@
 
   {#if ui.notice}
     <div
-      class="fixed right-4 bottom-4 z-50 flex max-w-sm items-start gap-2 rounded-md border px-3 py-2 text-xs shadow-xl {ui.notice.level === 'error' ? 'border-danger/50 bg-surface text-danger' : 'border-border bg-surface'}"
+      class="fixed right-4 bottom-4 z-50 flex max-w-sm items-start gap-2 rounded-lg border px-3 py-2.5 text-xs shadow-xl {ui.notice.level === 'error' ? 'border-danger/50 bg-surface text-danger' : 'border-border bg-surface'}"
       role={ui.notice.level === "error" ? "alert" : "status"}
     >
       <span class="flex-1">{ui.notice.message}</span>
-      <button type="button" class="text-muted hover:text-fg" aria-label="Dismiss" onclick={() => (ui.notice = null)}>✕</button>
+      <button type="button" class="-m-1 flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-2 hover:text-fg" aria-label="Dismiss" onclick={() => (ui.notice = null)}><Icon name="x" size={14} /></button>
     </div>
   {/if}
 </div>
 
 <CommandPalette />
 <StopDaemonDialog />
-<UtilityDialog />
 <NewWorkflowConfirm />

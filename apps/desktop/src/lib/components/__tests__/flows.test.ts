@@ -1,0 +1,198 @@
+// End-to-end UI flows over the demo transport: global views, Lawh voting,
+// Open Externally, completion flags and the Autonomy Dial. Every assertion
+// waits on the daemon's event (never an optimistic local write).
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../../../App.svelte";
+import { DemoTransport } from "../../ipc/demo-transport";
+import { daemon } from "../../stores/daemon.svelte";
+import { ui } from "../../stores/ui.svelte";
+
+async function renderShell() {
+  render(App, { props: { transport: new DemoTransport({ replyDelayMs: 0 }) } });
+  await waitFor(() => expect(screen.getByTestId("orc-stream")).toBeInTheDocument());
+  // The store is an app singleton; start every flow on the same project.
+  daemon.selectProject("tamma-desktop");
+}
+const nav = () => screen.getByTestId("left-nav");
+
+describe("Global views & interactive panes", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    ui.load();
+    ui.zen = false;
+    ui.view = "orc";
+    ui.focusDecision = null;
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("left-nav utility buttons open each global view in the center zone and toggle back to orc", async () => {
+    await renderShell();
+    const cases = [
+      ["Settings", "Config Studio"],
+      ["Usage", "Providers & Quotas"],
+      ["Tasks", "Tasks"],
+      ["Reading", "Reading Room"],
+    ] as const;
+    for (const [button, title] of cases) {
+      await userEvent.click(within(nav()).getByRole("button", { name: new RegExp(`^${button}`) }));
+      const view = await screen.findByTestId("global-view");
+      expect(within(view).getByRole("heading", { level: 1 })).toHaveTextContent(title);
+      expect(within(nav()).getByRole("button", { name: new RegExp(`^${button}`) })).toHaveAttribute("aria-pressed", "true");
+      // Shell stays intact around the view.
+      expect(screen.getByTestId("left-nav")).toBeInTheDocument();
+      expect(screen.getByTestId("subthread-dock")).toBeInTheDocument();
+    }
+    await userEvent.click(within(nav()).getByRole("button", { name: /^Reading/ }));
+    await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
+    expect(screen.getByTestId("orc-stream")).toBeInTheDocument();
+  });
+
+  it("Esc and 'Back to orc' leave a global view", async () => {
+    await renderShell();
+    await userEvent.click(screen.getByTestId("quota-pill"));
+    expect(await screen.findByTestId("providers-dashboard")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
+    await userEvent.click(within(nav()).getByRole("button", { name: /^Tasks/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Back to orc thread/ }));
+    await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
+  });
+
+  it("Config Studio: preset → apply, Power TOML errors, simulate routing failover", async () => {
+    await renderShell();
+    await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
+    const studio = await screen.findByTestId("config-studio");
+    expect(within(studio).getByTestId("config-status")).toHaveTextContent("In sync with tammad");
+
+    await userEvent.click(within(studio).getByRole("radio", { name: /Full Auto/ }));
+    expect(within(studio).getByTestId("config-status")).toHaveTextContent(/unapplied change/);
+    await userEvent.click(within(studio).getByRole("button", { name: /^Apply$/ }));
+    await waitFor(() => expect(within(studio).getByTestId("config-status")).toHaveTextContent("In sync with tammad"));
+    // The daemon's committed autonomy follows the preset.
+    await waitFor(() => expect(screen.getByRole("button", { name: /Autonomy dial 100/ })).toBeInTheDocument());
+    expect(within(studio).getByRole("button", { name: /Undo/ })).toBeEnabled();
+
+    // Power TOML: a bad value surfaces a line-numbered issue and blocks Apply.
+    await userEvent.click(within(studio).getByRole("tab", { name: /Power TOML/ }));
+    const toml = within(studio).getByRole("textbox", { name: "Config TOML" }) as HTMLTextAreaElement;
+    expect(toml.value).toMatch(/autonomy = 100/);
+    await fireEvent.input(toml, { target: { value: toml.value.replace("autonomy = 100", "autonomy = 12") } });
+    await waitFor(() => expect(within(studio).getByTestId("toml-issues")).toHaveTextContent(/L\d+\s*autonomy must be/));
+    expect(within(studio).getByRole("button", { name: /^Apply$/ })).toBeDisabled();
+    await userEvent.click(within(studio).getByRole("button", { name: "Discard" }));
+
+    // Simulate: exhaust the primary account → routing fails over.
+    const sim = within(studio).getByTestId("simulate-routing");
+    const before = within(sim).getByTestId("sim-result").textContent;
+    await userEvent.click(within(sim).getByRole("button", { name: /Claude Max/ }));
+    await waitFor(() => expect(within(sim).getByTestId("sim-result").textContent).not.toBe(before));
+    expect(within(sim).getByRole("button", { name: /Claude Max/ })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("Ask orc to configure returns a diff preview card that can be applied", async () => {
+    await renderShell();
+    await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
+    const studio = await screen.findByTestId("config-studio");
+    await userEvent.type(within(studio).getByRole("textbox", { name: "Describe the config change" }), "use astra 6.2 instead of sol and never assign coding to glm");
+    await userEvent.click(within(studio).getByRole("button", { name: /Ask orc/ }));
+    const card = await within(studio).findByTestId("config-proposal");
+    expect(card).toHaveTextContent(/Astra/i);
+    await userEvent.click(within(card).getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(within(studio).queryByTestId("config-proposal")).toBeNull());
+  });
+
+  it("Providers & Quotas shows 3-tier meters, tiers and the failover trail with switch-back", async () => {
+    await renderShell();
+    await userEvent.click(screen.getByTestId("quota-pill"));
+    const dash = await screen.findByTestId("providers-dashboard");
+    const claude = within(dash).getByTestId("account-claude-max");
+    for (const label of ["Live", "Passive", "Plan cap"]) expect(within(claude).getAllByText(label).length).toBeGreaterThan(0);
+    expect(within(dash).getByTestId("recovery-indicator")).toHaveTextContent(/Back on/);
+    expect(within(dash).getByTestId("failover-trail").querySelectorAll("li").length).toBe(3);
+    expect(within(dash).getByLabelText("Compatible model tiers")).toBeInTheDocument();
+  });
+
+  it("Tasks: 'Focus in orc' drops a divider into the project thread and returns to orc", async () => {
+    await renderShell();
+    await userEvent.click(within(nav()).getByRole("button", { name: /^Tasks/ }));
+    const board = await screen.findByTestId("tasks-board");
+    expect(within(board).getByTestId("column-in_progress")).toHaveTextContent("TAM-57");
+    await userEvent.click(within(board).getByRole("button", { name: "Focus TAM-57 in orc" }));
+    await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
+    expect(daemon.state.activeProjectId).toBe("tamma-saas");
+    await waitFor(() => expect(daemon.activeThread.some((i) => i.kind === "divider" && /TAM-57/.test(i.label))).toBe(true));
+  });
+
+  it("Lawh: vote, then lock — counts and lock render from daemon events", async () => {
+    await renderShell();
+    ui.openRight("lawh");
+    const pane = await screen.findByTestId("right-pane");
+    const card = within(pane).getByTestId("decision-lawh-14");
+    const lock = within(card).getByRole("button", { name: /Lock decision/ });
+    expect(lock).toBeDisabled();
+    await userEvent.click(within(card).getByRole("radio", { name: /Nonce every inline style/ }));
+    await waitFor(() => expect(within(card).getByRole("radio", { name: /Nonce every inline style/ })).toHaveAttribute("aria-checked", "true"));
+    await userEvent.click(within(card).getByRole("button", { name: /Lock decision/ }));
+    await waitFor(() => expect(within(card).getByText("Locked")).toBeInTheDocument());
+    expect(within(card).queryByRole("button", { name: /Lock decision/ })).toBeNull();
+    expect(daemon.state.decisions.find((d) => d.id === "lawh-14")?.lockedOption).toBe("nonce");
+  });
+
+  it("Lawh: always-escalate decisions need an explicit acknowledgement before locking", async () => {
+    await renderShell();
+    await userEvent.click(within(nav()).getByRole("button", { name: /^Reading/ }));
+    const room = await screen.findByTestId("reading-room");
+    const card = within(room).getByTestId("decision-lawh-15");
+    await userEvent.click(within(card).getByRole("radio", { name: /Add jitter/ }));
+    await waitFor(() => expect(within(card).getByRole("radio", { name: /Add jitter/ })).toHaveAttribute("aria-checked", "true"));
+    expect(within(card).getByRole("button", { name: /Lock decision/ })).toBeDisabled();
+    await userEvent.click(within(card).getByRole("checkbox"));
+    expect(within(card).getByRole("button", { name: /Lock decision/ })).toBeEnabled();
+  });
+
+  it("Open Externally ↗ routes each tab's target through the native broker", async () => {
+    await renderShell();
+    const spy = vi.spyOn(daemon, "request");
+    ui.openRight("diff");
+    const pane = await screen.findByTestId("right-pane");
+    expect(within(pane).getByTestId("pr-card")).toHaveTextContent("PR #2");
+    expect(within(pane).getByTestId("diff-viewer")).toBeInTheDocument();
+    await userEvent.click(within(pane).getByRole("button", { name: /Open Externally ↗/ }));
+    expect(spy).toHaveBeenCalledWith("open_externally", { target: { kind: "url", url: expect.stringMatching(/^https:\/\/github\.com\//) } });
+    // Demo sessions report the honest native-only error instead of pretending.
+    expect(await within(pane).findByRole("alert")).toHaveTextContent(/native TammaDesktop shell/);
+
+    await userEvent.click(within(pane).getByRole("tab", { name: "Browser" }));
+    expect(within(pane).getByRole("button", { name: /Open Externally ↗/ })).toBeDisabled();
+    const url = within(pane).getByRole("textbox", { name: "Preview URL" });
+    await userEvent.type(url, "localhost:5173{Enter}");
+    expect(within(pane).getByRole("button", { name: /Open Externally ↗/ })).toBeEnabled();
+    expect(JSON.parse(localStorage.getItem("tamma.desktop.preview.v1") ?? "{}")).toMatchObject({ url: "http://localhost:5173" });
+  });
+
+  it("Auto-open switch persists", async () => {
+    await renderShell();
+    ui.openRight("lawh");
+    const pane = await screen.findByTestId("right-pane");
+    const sw = within(pane).getByRole("switch", { name: "Auto-open" });
+    expect(sw).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(sw);
+    expect(sw).toHaveAttribute("aria-checked", "false");
+    expect(ui.autoOpen).toBe(false);
+  });
+
+  it("flags a project Completed and re-activates it", async () => {
+    await renderShell();
+    expect(within(nav()).getByText(/Completed \(1\)/)).toBeInTheDocument();
+    await userEvent.click(within(nav()).getByRole("button", { name: "Mark TammaDesktop completed" }));
+    await waitFor(() => expect(within(nav()).getByText(/Completed \(2\)/)).toBeInTheDocument());
+    if (!ui.completedOpen) await userEvent.click(within(nav()).getByText(/Completed \(2\)/));
+    await userEvent.click(await within(nav()).findByRole("button", { name: "Re-activate TammaDesktop" }));
+    await waitFor(() => expect(within(nav()).getByText(/Completed \(1\)/)).toBeInTheDocument());
+  });
+});
