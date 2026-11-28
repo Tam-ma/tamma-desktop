@@ -436,6 +436,7 @@ async fn service_mode_streams_json_lines() {
     let v = next_line(&mut line_rx).await;
     assert_eq!(v["event"], "daemon.event", "{v}");
     assert_eq!(v["data"]["payload"]["line"], "svc");
+    assert!(!v.to_string().contains("zz-hunter2-secret"), "{v}");
 
     let status = std::process::Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -502,4 +503,50 @@ fn bootstrap_start_status_stop() {
         .output()
         .unwrap();
     assert_eq!(code(&out), 5);
+}
+
+/// Daemon-supplied payloads are untrusted: secrets are redacted from `--json` / service output
+/// and terminal control sequences never reach human output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn untrusted_payloads_are_redacted_and_escaped() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    submit(
+        &mut c,
+        "WORKFLOW.STEP.COMPLETED",
+        json!({"workflow_id": "wf-x", "status": "running", "api_key": "zz-secret-value-987",
+               "message": "hi\u{1b}]0;pwned\u{7}\u{1b}[2J"}),
+        json!([{"key": "workflowId", "value": "wf-x"}]),
+    )
+    .await;
+    submit(
+        &mut c,
+        "APPROVAL.REQUEST.PENDING",
+        json!({"approval_id": "ap-x", "workflow_id": "wf-x", "title": "evil\u{1b}[31mred"}),
+        json!([{"key": "workflowId", "value": "wf-x"}]),
+    )
+    .await;
+
+    let out = tamma_async(home.path(), &["replay", "wf-x", "--json"]).await;
+    assert_eq!(code(&out), 0);
+    let raw = String::from_utf8_lossy(&out.stdout);
+    assert!(!raw.contains("zz-secret-value-987"), "{raw}");
+    assert_eq!(stdout_json(&out)["count"], 2);
+
+    for args in [&["replay", "wf-x"][..], &["inbox"], &["threads"]] {
+        let out = tamma_async(home.path(), args).await;
+        assert_eq!(code(&out), 0, "{args:?}");
+        assert!(
+            !out.stdout.contains(&0x1b) && !out.stdout.contains(&0x07),
+            "{args:?} leaked a control character: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("zz-secret-value-987"));
+    }
+    let out = tamma_async(home.path(), &["inbox", "approve", "nope\u{1b}[2J"]).await;
+    assert_eq!(code(&out), 6);
+    assert!(!out.stderr.contains(&0x1b));
+
+    daemon.shutdown().await;
 }

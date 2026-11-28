@@ -55,22 +55,11 @@ impl Ctx {
     }
 }
 
-/// Scrubs secrets from projected state before it is printed (design §11).
-fn redacted(value: &Value) -> Value {
-    let raw = value.to_string();
-    let clean = tamma_core::redact::redact(&raw);
-    if clean == raw {
-        value.clone()
-    } else {
-        serde_json::from_str(&clean).unwrap_or(Value::String(clean))
-    }
-}
-
 fn row_json(row: &ProjectionRow) -> Value {
     json!({
         "id": row.id,
         "status": row.status,
-        "state": redacted(&row.state),
+        "state": format::redacted(&row.state),
         "created_seq": row.created_seq,
         "last_seq": row.last_seq,
         "updated_at": row.updated_at,
@@ -515,7 +504,7 @@ pub async fn replay(ctx: &Ctx, args: &ReplayArgs) -> Result<Outcome, CliError> {
             "through_seq": through,
             "head": head,
             "count": events.len(),
-            "events": events,
+            "events": events.iter().map(format::redacted_event).collect::<Vec<_>>(),
         }),
         human,
     ))

@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use tamma_cli::cli::Cli;
+use tamma_cli::format::sanitize;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -15,7 +16,7 @@ fn main() -> ExitCode {
             if json {
                 println!("{}", outcome.json);
             } else if !outcome.human.is_empty() {
-                println!("{}", outcome.human);
+                println!("{}", sanitize(&outcome.human, true));
             }
             ExitCode::from(outcome.exit.code())
         }
@@ -23,7 +24,7 @@ fn main() -> ExitCode {
             if json {
                 println!("{}", e.to_json());
             } else {
-                eprintln!("error: {e}");
+                eprintln!("error: {}", sanitize(&e.message, true));
             }
             ExitCode::from(e.exit.code())
         }

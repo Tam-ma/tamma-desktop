@@ -30,8 +30,48 @@ pub fn short_time(rfc3339: &str) -> String {
     t.replacen('T', " ", 1)
 }
 
-/// Truncates to `max` characters with an ellipsis.
+/// Replaces C0/C1 control characters (ESC, CR, BEL, CSI, …) so daemon-supplied text can never
+/// drive the terminal. `keep_newlines` preserves `\n` for multi-line human output.
+pub fn sanitize(s: &str, keep_newlines: bool) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() && !(keep_newlines && c == '\n') {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Single-line terminal-safe text.
+pub fn clean(s: &str) -> String {
+    sanitize(s, false)
+}
+
+/// Scrubs secrets from any JSON value before it leaves the process (design §11).
+pub fn redacted(value: &serde_json::Value) -> serde_json::Value {
+    let raw = value.to_string();
+    let scrubbed = tamma_core::redact::redact(&raw);
+    if scrubbed == raw {
+        value.clone()
+    } else {
+        serde_json::from_str(&scrubbed).unwrap_or(serde_json::Value::String(scrubbed))
+    }
+}
+
+/// A stored event with its payload redacted, ready for `--json` / service output.
+pub fn redacted_event(e: &StoredEvent) -> serde_json::Value {
+    let mut v = serde_json::to_value(e).unwrap_or(serde_json::Value::Null);
+    if let Some(payload) = v.get_mut("payload") {
+        *payload = redacted(payload);
+    }
+    v
+}
+
+/// Truncates to `max` characters with an ellipsis; control characters are replaced.
 pub fn clip(s: &str, max: usize) -> String {
+    let s = &clean(s);
     if s.chars().count() <= max {
         s.to_owned()
     } else {
@@ -140,6 +180,20 @@ mod tests {
             ],
         );
         assert_eq!(t, "ID       STATE\na        pending\nlong-id  x");
+    }
+
+    #[test]
+    fn escapes_and_secrets_are_neutralized() {
+        assert_eq!(
+            clean("a\u{1b}[2Jb\rc\u{9b}d"),
+            "a\u{FFFD}[2Jb\u{FFFD}c\u{FFFD}d"
+        );
+        assert_eq!(sanitize("x\ny\u{7}", true), "x\ny\u{FFFD}");
+        let t = table(&["ID"], &[vec!["evil\u{1b}]0;pwned\u{7}".into()]]);
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'));
+        let v = redacted(&json!({"access_token": "abc123secretvalue", "ok": 1}));
+        assert!(!v.to_string().contains("abc123secretvalue"));
+        assert_eq!(v["ok"], 1);
     }
 
     #[test]

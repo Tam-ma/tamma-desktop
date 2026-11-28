@@ -66,8 +66,8 @@ fn conn_span(conn: &Conn) -> Span<'static> {
 }
 
 fn render_title(frame: &mut Frame, app: &App, area: Rect) {
-    let project = app.model.project_name().unwrap_or_else(|| "local".into());
-    let scope = app.attach.as_deref().unwrap_or("all workflows");
+    let project = format::clean(&app.model.project_name().unwrap_or_else(|| "local".into()));
+    let scope = format::clean(app.attach.as_deref().unwrap_or("all workflows"));
     let left = format!(" Tamma ─ {project} ─ {scope} ");
     let conn = conn_span(&app.conn);
     let pad = (area.width as usize).saturating_sub(left.chars().count() + conn.width() + 1);
@@ -180,17 +180,17 @@ fn render_inbox(frame: &mut Frame, app: &App, area: Rect) {
     let items: Vec<ListItem> = decisions
         .iter()
         .map(|d| {
-            let title = if d.title.is_empty() { &d.id } else { &d.title };
+            let title = format::clean(if d.title.is_empty() { &d.id } else { &d.title });
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    format!("{} ", d.id),
+                    format!("{} ", format::clean(&d.id)),
                     Style::new().add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(title.clone()),
+                Span::raw(title),
                 Span::styled(
                     d.workflow_id
                         .as_deref()
-                        .map(|w| format!("  {w}"))
+                        .map(|w| format!("  {}", format::clean(w)))
                         .unwrap_or_default(),
                     Style::new().fg(Color::DarkGray),
                 ),
@@ -236,7 +236,12 @@ fn render_threads(frame: &mut Frame, app: &App, area: Rect) {
             Style::new()
         };
         spans.push(Span::styled(
-            format!("{} {} {}", t.id, thread_icon(&t.status), t.status),
+            format!(
+                "{} {} {}",
+                format::clean(&t.id),
+                thread_icon(&t.status),
+                format::clean(&t.status)
+            ),
             style,
         ));
     }
@@ -249,11 +254,11 @@ fn render_threads(frame: &mut Frame, app: &App, area: Rect) {
 fn render_hint(frame: &mut Frame, app: &App, area: Rect) {
     let line = match &app.flash {
         Some(f) if f.error => Line::from(Span::styled(
-            format!(" ✗ {}", f.text),
+            format!(" ✗ {}", format::clean(&f.text)),
             Style::new().fg(Color::Red),
         )),
         Some(f) => Line::from(Span::styled(
-            format!(" {}", f.text),
+            format!(" {}", format::clean(&f.text)),
             Style::new().fg(Color::Cyan),
         )),
         None if app.show_help => Line::from(format!(" {HELP}")),

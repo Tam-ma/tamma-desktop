@@ -177,9 +177,9 @@ pub async fn run_service(root: StateRoot, bootstrap: bool) -> Result<(), CliErro
                 emit(json!({"event": "service.reconnecting", "attempt": attempt, "reason": reason}))
             }
             NetEvent::Sync(tamma_store::SyncResponse::Delta { events, .. })
-            | NetEvent::Events { events, .. } => events
-                .into_iter()
-                .all(|e| emit(json!({"event": "daemon.event", "data": e}))),
+            | NetEvent::Events { events, .. } => events.into_iter().all(|e| {
+                emit(json!({"event": "daemon.event", "data": crate::format::redacted_event(&e)}))
+            }),
             NetEvent::Sync(tamma_store::SyncResponse::Snapshot {
                 high_water, reason, ..
             }) => emit(
