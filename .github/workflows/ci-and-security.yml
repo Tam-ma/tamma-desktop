@@ -18,15 +18,16 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Gitleaks Secret Scan
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Gitleaks CLI Secret Scan (OSS)
+        run: |
+          set -euo pipefail
+          GITLEAKS_VER="8.21.2"
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" | tar -xz -C /usr/local/bin gitleaks
+          gitleaks git --no-banner --redact --verbose .
 
       - name: Reject Personal Paths & Private Instance URLs
         run: |
           set -euo pipefail
-          # Reject local home-dir paths or private credentials committed into source/config
           if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|C:\\\\Users\\\\[a-zA-Z0-9._-]+\\\\|sk-ant-|sk-proj-|ghp_[A-Za-z0-9]{20,}|lin_api_)' -- ':!docs/' ':!.github/workflows/ci-and-security.yml'; then
             echo "::error::Found personal machine path or raw secret token in non-doc files!"
             exit 1
@@ -38,13 +39,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Relative Markdown Links
+      - name: Verify Intra-Repo Relative Markdown Links
         run: |
           python3 - <<'PY'
           import os, re, sys
-          root = os.getcwd()
+          root = os.path.realpath(os.getcwd())
           broken = []
           total = 0
+          skipped_external = 0
           for dp, _, fns in os.walk(root):
               if ".git" in dp or "node_modules" in dp or "target" in dp:
                   continue
@@ -57,16 +59,48 @@ jobs:
                       href = m.group(1).strip()
                       if href.startswith(("http://", "https://", "mailto:", "tamma://")):
                           continue
-                      total += 1
                       target = os.path.normpath(os.path.join(dp, href))
+                      # Skip intentional cross-repo sibling references (e.g. ../../../Tamma/... or ../../../t3code/...)
+                      if not (target == root or target.startswith(root + os.sep)):
+                          skipped_external += 1
+                          continue
+                      total += 1
                       if not os.path.exists(target):
                           broken.append((os.path.relpath(p, root), href))
-          print(f"Checked {total} relative links; broken={len(broken)}")
+          print(f"Checked {total} intra-repo links (skipped {skipped_external} cross-repo sibling refs); broken={len(broken)}")
           for b in broken[:20]:
               print("BROKEN:", b)
           if broken:
               sys.exit(1)
           PY
+
+  ts-contracts:
+    name: TypeScript & Contracts Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check pnpm Workspace
+        id: check
+        run: |
+          if [ -f pnpm-workspace.yaml ]; then
+            echo "has_pnpm=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_pnpm=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: pnpm/action-setup@v4
+        if: steps.check.outputs.has_pnpm == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.has_pnpm == 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install, Typecheck, Test & Schema Drift Check
+        if: steps.check.outputs.has_pnpm == 'true'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm schemas:check
 
   rust-workspace:
     name: Rust Build, Clippy & Tests
