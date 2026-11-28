@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/tamma-cli",
+    "crates/tamma-connectors",
     "crates/tamma-core",
     "crates/tamma-git",
     "crates/tamma-providers",
@@ -20,6 +21,7 @@ repository = "https://github.com/Tam-ma/tamma-desktop"
 publish = false
 
 [workspace.dependencies]
+tamma-connectors = { path = "crates/tamma-connectors" }
 tamma-core = { path = "crates/tamma-core" }
 tamma-git = { path = "crates/tamma-git" }
 tamma-providers = { path = "crates/tamma-providers" }

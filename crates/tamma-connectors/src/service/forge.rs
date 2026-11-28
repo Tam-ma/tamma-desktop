@@ -1,0 +1,1032 @@
+//! `forge.pr.*` and `forge.ci.*` (D8-3): pull request lifecycle, review publication, CI
+//! normalization with attempt history, bounded log tailing, selective job rerun and guarded
+//! merge — all through the governed mutation protocol.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::accounts::{Account, Sel};
+use super::{parse, Commit, Connectors, Mutation};
+use crate::error::{codes, ConnectorError, Result};
+use crate::events::ev;
+use crate::forge::{
+    adapter, latest_attempts, readiness, CheckRun, ForgeConnector, InlineComment, MergeStrategy,
+    NewPr, PullRequest, Reply, ReviewEvent, ReviewSubmission,
+};
+use crate::ids::validate_repo;
+
+/// A cached check with its attempt number and observation time.
+type CachedCheck = (CheckRun, i64, String);
+
+/// Default and maximum CI log slice.
+const LOG_SLICE: usize = 64 * 1024;
+const LOG_SLICE_MAX: usize = 256 * 1024;
+
+pub(crate) fn forge_of(account: &Account) -> Result<&'static dyn ForgeConnector> {
+    adapter(account.kind).ok_or_else(|| {
+        ConnectorError::coded(
+            tamma_core::ErrorCode::InvalidParams,
+            codes::ACCOUNT_KIND,
+            format!("account `{}` is not a forge account", account.account_id),
+        )
+    })
+}
+
+pub(crate) fn upsert_pr(
+    conn: &Connection,
+    account_id: &str,
+    repo: &str,
+    pr: &PullRequest,
+    now: &str,
+) -> Result<bool> {
+    let prev: Option<(String, String)> = conn
+        .prepare_cached(
+            "SELECT head_sha, state FROM cached_prs WHERE account_id = ?1 AND repo = ?2 AND number = ?3",
+        )?
+        .query_row(params![account_id, repo, pr.number as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    conn.prepare_cached(
+        "INSERT INTO cached_prs (account_id, repo, number, title, state, draft, head_ref, head_sha,
+            base_ref, merged, merge_sha, mergeable, url, source_version, observed_at, tombstone)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0)
+         ON CONFLICT (account_id, repo, number) DO UPDATE SET title = excluded.title,
+            state = excluded.state, draft = excluded.draft, head_ref = excluded.head_ref,
+            head_sha = excluded.head_sha, base_ref = excluded.base_ref, merged = excluded.merged,
+            merge_sha = excluded.merge_sha, mergeable = excluded.mergeable, url = excluded.url,
+            source_version = excluded.source_version, observed_at = excluded.observed_at",
+    )?
+    .execute(params![
+        account_id,
+        repo,
+        pr.number as i64,
+        pr.title,
+        pr.state,
+        pr.draft,
+        pr.head_ref,
+        pr.head_sha,
+        pr.base_ref,
+        pr.merged,
+        pr.merge_sha,
+        pr.mergeable,
+        pr.url,
+        pr.updated_at,
+        now,
+    ])?;
+    Ok(prev.is_none_or(|(h, s)| h != pr.head_sha || s != pr.state))
+}
+
+pub(crate) fn load_pr(
+    conn: &Connection,
+    account_id: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Option<(PullRequest, String)>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT number, title, state, draft, head_ref, head_sha, base_ref, merged, merge_sha,
+                    mergeable, url, source_version, observed_at
+             FROM cached_prs WHERE account_id = ?1 AND repo = ?2 AND number = ?3",
+        )?
+        .query_row(params![account_id, repo, number as i64], |r| {
+            Ok((
+                PullRequest {
+                    number: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    title: r.get(1)?,
+                    body: String::new(),
+                    state: r.get(2)?,
+                    draft: r.get(3)?,
+                    head_ref: r.get(4)?,
+                    head_sha: r.get(5)?,
+                    base_ref: r.get(6)?,
+                    merged: r.get(7)?,
+                    merge_sha: r.get(8)?,
+                    mergeable: r.get(9)?,
+                    url: r.get(10)?,
+                    updated_at: r.get(11)?,
+                },
+                r.get(12)?,
+            ))
+        })
+        .optional()?)
+}
+
+fn pr_json(pr: &PullRequest) -> Value {
+    serde_json::to_value(pr).unwrap_or(Value::Null)
+}
+
+/// Upserts observed checks, assigning attempt numbers per `(head, name)`. Returns the rows
+/// that changed (new attempt or new status) for `CI.ATTEMPT.CHANGED`.
+fn ingest_checks(
+    conn: &Connection,
+    account_id: &str,
+    repo: &str,
+    checks: &[CheckRun],
+    now: &str,
+) -> Result<Vec<(CheckRun, i64)>> {
+    let mut changed = Vec::new();
+    // Oldest provider ids first so attempts are numbered in creation order.
+    let mut ordered: Vec<&CheckRun> = checks.iter().collect();
+    ordered.sort_by(|a, b| (a.check_id.len(), &a.check_id).cmp(&(b.check_id.len(), &b.check_id)));
+    for c in ordered {
+        let prev: Option<(String, Option<String>, i64)> = conn
+            .prepare_cached(
+                "SELECT status, conclusion, attempt FROM cached_ci_checks
+                 WHERE account_id = ?1 AND repo = ?2 AND check_id = ?3",
+            )?
+            .query_row(params![account_id, repo, c.check_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let attempt = match &prev {
+            Some((_, _, a)) => *a,
+            None => {
+                let n: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM cached_ci_checks
+                     WHERE account_id = ?1 AND repo = ?2 AND head_sha = ?3 AND name = ?4",
+                    params![account_id, repo, c.head_sha, c.name],
+                    |r| r.get(0),
+                )?;
+                n + 1
+            }
+        };
+        conn.prepare_cached(
+            "INSERT INTO cached_ci_checks (account_id, repo, head_sha, check_id, name, attempt, status,
+                conclusion, provider, rerunnable, required, observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11)
+             ON CONFLICT (account_id, repo, check_id) DO UPDATE SET status = excluded.status,
+                conclusion = excluded.conclusion, observed_at = excluded.observed_at",
+        )?
+        .execute(params![
+            account_id, repo, c.head_sha, c.check_id, c.name, attempt, c.status, c.conclusion,
+            c.provider, c.rerunnable, now
+        ])?;
+        let differs = prev.is_none_or(|(s, conc, _)| s != c.status || conc != c.conclusion);
+        if differs {
+            changed.push((c.clone(), attempt));
+        }
+    }
+    Ok(changed)
+}
+
+fn cached_checks(
+    conn: &Connection,
+    account_id: &str,
+    repo: &str,
+    sha: &str,
+) -> Result<Vec<CachedCheck>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT check_id, name, status, conclusion, head_sha, provider, rerunnable, attempt, observed_at
+         FROM cached_ci_checks WHERE account_id = ?1 AND repo = ?2 AND head_sha = ?3
+         ORDER BY name, attempt",
+    )?;
+    let rows = stmt.query_map(params![account_id, repo, sha], |r| {
+        Ok((
+            CheckRun {
+                check_id: r.get(0)?,
+                name: r.get(1)?,
+                status: r.get(2)?,
+                conclusion: r.get(3)?,
+                head_sha: r.get(4)?,
+                provider: r.get(5)?,
+                rerunnable: r.get(6)?,
+            },
+            r.get(7)?,
+            r.get(8)?,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn check_json(c: &CheckRun, attempt: i64) -> Value {
+    json!({
+        "check_id": c.check_id, "job_id": c.check_id, "name": c.name, "attempt": attempt,
+        "status": c.status, "conclusion": c.conclusion, "head_sha": c.head_sha,
+        "provider": c.provider, "rerunnable": c.rerunnable, "external": !c.rerunnable,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct PrCreateParams {
+    #[serde(flatten)]
+    sel: Sel,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    head: Option<String>,
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    stack_id: Option<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrRef {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    sha: Option<String>,
+    #[serde(default)]
+    refresh: Option<bool>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    number: u64,
+    event: ReviewEvent,
+    #[serde(default)]
+    body: String,
+    /// The head SHA the reviewer read.
+    commit_sha: String,
+    #[serde(default)]
+    base_sha: Option<String>,
+    #[serde(default)]
+    comments: Vec<InlineComment>,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RespondParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    number: u64,
+    thread_id: String,
+    body: String,
+    #[serde(default)]
+    resolve: bool,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    number: u64,
+    expected_head_sha: String,
+    #[serde(default)]
+    strategy: MergeStrategy,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct LogParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    job_id: String,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RerunParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    job_id: String,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+fn validate_sha(field: &str, sha: &str) -> Result<()> {
+    if sha.len() >= 7 && sha.len() <= 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(ConnectorError::invalid(format!(
+            "`{field}` must be a hex commit id"
+        )))
+    }
+}
+
+fn validate_job(job: &str) -> Result<()> {
+    if !job.is_empty()
+        && job.len() <= 64
+        && job
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(())
+    } else {
+        Err(ConnectorError::invalid("invalid `job_id`"))
+    }
+}
+
+impl Connectors {
+    /// Creates (or reconciles to an existing open) PR for one head.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_one_pr(
+        &self,
+        principal: &str,
+        account: &Account,
+        repo: &str,
+        new: NewPr,
+        stack: Option<(String, String)>,
+        command_id: Option<String>,
+        confirmed: bool,
+    ) -> Result<Value> {
+        let forge = forge_of(account)?;
+        account.require_writable("pull_requests")?;
+        let params =
+            json!({"repo": repo, "pr": new, "stack": stack, "account_id": account.account_id});
+        let target = format!("pr:{}:{repo}:{}", account.account_id, new.head);
+        let account_id = account.account_id.clone();
+        let repo_s = repo.to_owned();
+        self.mutate(
+            Mutation {
+                scope: "forge.pr.create",
+                principal,
+                command_id,
+                params: &params,
+                action_key: "effect:forge.pr.create",
+                confirmed,
+                account,
+                target,
+            },
+            move || {
+                // Lookup-before-create: an earlier lost response already produced this PR.
+                let existing = self.with_api(account, None, |api| forge.list_prs(api, &repo_s))?;
+                let (pr, reconciled) = match existing
+                    .into_iter()
+                    .find(|p| p.state == "open" && p.head_ref == new.head && p.base_ref == new.base)
+                {
+                    Some(p) => (p, true),
+                    None => (self.with_api(account, None, |api| forge.create_pr(api, &repo_s, &new))?, false),
+                };
+                let response = json!({"pr": pr_json(&pr), "reconciled": reconciled, "stack": stack.as_ref().map(|(s, b)| json!({"stack_id": s, "branch": b}))});
+                let commit: Commit = Box::new(move |tx| {
+                    let now = tamma_core::now_rfc3339();
+                    upsert_pr(tx, &account_id, &repo_s, &pr, &now)?;
+                    if let Some((stack_id, branch)) = &stack {
+                        tx.execute(
+                            "UPDATE stack_legs SET pr_number = ?3 WHERE stack_id = ?1 AND branch = ?2",
+                            params![stack_id, branch, pr.number as i64],
+                        )?;
+                        tx.execute(
+                            "UPDATE stacks SET account_id = ?2, forge_repo = ?3, updated_at = ?4 WHERE stack_id = ?1",
+                            params![stack_id, account_id, repo_s, now],
+                        )?;
+                    }
+                    ev(
+                        "PR.LINK.CHANGED",
+                        json!({
+                            "account_id": account_id, "repo": repo_s, "number": pr.number,
+                            "head_ref": pr.head_ref, "head_sha": pr.head_sha, "base_ref": pr.base_ref,
+                            "status": "linked", "reconciled": reconciled,
+                            "stack_id": stack.as_ref().map(|(s, _)| s.clone()),
+                        }),
+                    )
+                    .tag("accountId", &account_id)
+                    .tag("repo", &repo_s)
+                    .tag("stackId", stack.as_ref().map(|(s, _)| s.as_str()).unwrap_or(""))
+                    .emit(tx)?;
+                    Ok(())
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    pub(super) fn pr_create(&self, raw: Value, principal: &str) -> Result<Value> {
+        let p: PrCreateParams = parse(raw)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        if let Some(stack_id) = &p.stack_id {
+            let stack = self.load_stack(stack_id)?;
+            let repo = p
+                .repo
+                .clone()
+                .or_else(|| stack.forge_repo.clone())
+                .ok_or_else(|| ConnectorError::invalid("`repo` is required"))?;
+            validate_repo(&repo)?;
+            // Root-first: each leg targets its parent branch.
+            let mut created = Vec::new();
+            for leg in &stack.legs {
+                if p.head.as_ref().is_some_and(|h| *h != leg.branch) {
+                    continue;
+                }
+                if leg.pr_number.is_some() && p.head.is_none() {
+                    continue;
+                }
+                let new = NewPr {
+                    title: p
+                        .title
+                        .clone()
+                        .filter(|_| p.head.is_some())
+                        .unwrap_or_else(|| leg.branch.clone()),
+                    body: p.body.clone().unwrap_or_default(),
+                    head: leg.branch.clone(),
+                    base: leg.parent_branch.clone(),
+                    draft: p.draft,
+                };
+                let cid = p.command_id.as_ref().map(|c| format!("{c}:{}", leg.branch));
+                created.push(self.create_one_pr(
+                    principal,
+                    &account,
+                    &repo,
+                    new,
+                    Some((stack.stack_id.clone(), leg.branch.clone())),
+                    cid,
+                    p.confirmed,
+                )?);
+            }
+            return Ok(json!({"stack_id": stack.stack_id, "created": created}));
+        }
+        let repo = p
+            .repo
+            .clone()
+            .ok_or_else(|| ConnectorError::invalid("`repo` is required"))?;
+        validate_repo(&repo)?;
+        let (Some(head), Some(base)) = (p.head.clone(), p.base.clone()) else {
+            return Err(ConnectorError::invalid(
+                "`head` and `base` are required without `stack_id`",
+            ));
+        };
+        crate::stack::validate_branch(&head)?;
+        crate::stack::validate_branch(&base)?;
+        let new = NewPr {
+            title: p.title.clone().unwrap_or_else(|| head.clone()),
+            body: p.body.clone().unwrap_or_default(),
+            head,
+            base,
+            draft: p.draft,
+        };
+        self.create_one_pr(
+            principal,
+            &account,
+            &repo,
+            new,
+            None,
+            p.command_id,
+            p.confirmed,
+        )
+    }
+
+    /// Fresh PR read (falls back to the cache when offline).
+    pub(crate) fn fetch_pr(
+        &self,
+        account: &Account,
+        repo: &str,
+        number: u64,
+    ) -> Result<(PullRequest, bool)> {
+        let forge = forge_of(account)?;
+        match self.with_api(account, None, |api| forge.get_pr(api, repo, number)) {
+            Ok(pr) => {
+                let now = tamma_core::now_rfc3339();
+                self.tx(|tx| {
+                    upsert_pr(tx, &account.account_id, repo, &pr, &now)?;
+                    Ok(())
+                })?;
+                Ok((pr, false))
+            }
+            Err(e) if e.stable_code() == Some(codes::OFFLINE) => {
+                let cached = self.read(|c| load_pr(c, &account.account_id, repo, number))?;
+                cached.map(|(pr, _)| (pr, true)).ok_or(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn pr_read(&self, raw: Value) -> Result<Value> {
+        let p: PrRef = parse(raw)?;
+        validate_repo(&p.repo)?;
+        let number = p
+            .number
+            .ok_or_else(|| ConnectorError::invalid("`number` is required"))?;
+        let account = self.resolve(&p.sel, "forge")?;
+        let (pr, stale) = self.fetch_pr(&account, &p.repo, number)?;
+        let checks = self.read(|c| cached_checks(c, &account.account_id, &p.repo, &pr.head_sha))?;
+        let runs: Vec<CheckRun> = checks.iter().map(|(c, _, _)| c.clone()).collect();
+        Ok(json!({
+            "pr": pr_json(&pr),
+            "stale": stale,
+            "readiness": {"blockers": readiness(&pr, &runs, &pr.head_sha)},
+            "capabilities": forge_of(&account)?.capabilities(),
+        }))
+    }
+
+    pub(super) fn pr_list(&self, raw: Value) -> Result<Value> {
+        let p: PrRef = parse(raw)?;
+        validate_repo(&p.repo)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        let mut stale = false;
+        if p.refresh.unwrap_or(true) {
+            match self.sync_repo(&account, &p.repo) {
+                Ok(_) => {}
+                Err(e) if e.stable_code() == Some(codes::OFFLINE) => stale = true,
+                Err(e) => return Err(e),
+            }
+        }
+        let prs = self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT number FROM cached_prs WHERE account_id = ?1 AND repo = ?2 AND tombstone = 0
+                 AND (?3 IS NULL OR state = ?3) ORDER BY number",
+            )?;
+            let numbers: Vec<i64> = stmt
+                .query_map(params![account.account_id, p.repo, p.state], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut out = Vec::new();
+            for n in numbers {
+                if let Some((pr, observed)) = load_pr(
+                    c,
+                    &account.account_id,
+                    &p.repo,
+                    u64::try_from(n).unwrap_or(0),
+                )? {
+                    let mut v = pr_json(&pr);
+                    v["observed_at"] = json!(observed);
+                    out.push(v);
+                }
+            }
+            Ok(out)
+        })?;
+        let freshness = self.read(|c| {
+            crate::cache::freshness(
+                c,
+                &account.account_id,
+                &format!("repo:{}", p.repo),
+                self.stale_after(),
+            )
+        })?;
+        Ok(
+            json!({"prs": prs, "stale": stale || freshness["stale"].as_bool().unwrap_or(true), "freshness": freshness}),
+        )
+    }
+
+    /// Refreshes every PR of a repository into the cache.
+    pub(crate) fn sync_repo(&self, account: &Account, repo: &str) -> Result<Value> {
+        let forge = forge_of(account)?;
+        let prs = self.with_api(account, None, |api| forge.list_prs(api, repo))?;
+        let now = tamma_core::now_rfc3339();
+        let resource = format!("repo:{repo}");
+        let n = prs.len();
+        self.tx(|tx| {
+            let mut changed = 0;
+            for pr in &prs {
+                if upsert_pr(tx, &account.account_id, repo, pr, &now)? {
+                    changed += 1;
+                }
+            }
+            crate::cache::commit_cursor(tx, &account.account_id, &resource, "pull_requests", None, "complete", None, 0, &now)?;
+            ev(
+                "CONNECTOR.SYNC.COMMITTED",
+                json!({"account_id": account.account_id, "resource": resource,
+                       "streams": {"pull_requests": n}, "changed": changed, "partial": false, "status": "committed"}),
+            )
+            .tag("accountId", &account.account_id)
+            .tag("repo", repo)
+            .emit(tx)?;
+            Ok(())
+        })?;
+        Ok(json!({"resource": resource, "pull_requests": n}))
+    }
+
+    pub(super) fn pr_review(&self, raw: Value, principal: &str) -> Result<Value> {
+        let raw_params = raw.clone();
+        let p: ReviewParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        validate_sha("commit_sha", &p.commit_sha)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        let forge = forge_of(&account)?;
+        account.require_writable(if p.comments.is_empty() {
+            "pull_requests"
+        } else {
+            "review_inline"
+        })?;
+        // Reviewed-head guard before anything is published.
+        let (pr, _) = self.fetch_pr(&account, &p.repo, p.number)?;
+        if pr.head_sha != p.commit_sha {
+            return Err(ConnectorError::conflict(
+                codes::STALE_ANCHOR,
+                "the pull request head moved since this review was drafted; re-anchor the comments",
+            )
+            .with_detail(json!({"reviewed_head": p.commit_sha, "current_head": pr.head_sha})));
+        }
+        let review = ReviewSubmission {
+            event: p.event,
+            body: p.body.clone(),
+            commit_sha: p.commit_sha.clone(),
+            base_sha: p.base_sha.clone(),
+            comments: p.comments.clone(),
+        };
+        let target = format!("pr:{}:{}:{}", account.account_id, p.repo, p.number);
+        let account_id = account.account_id.clone();
+        let repo = p.repo.clone();
+        let number = p.number;
+        self.mutate(
+            Mutation {
+                scope: "forge.pr.review",
+                principal,
+                command_id: p.command_id.clone(),
+                params: &raw_params,
+                action_key: "effect:external.message.send",
+                confirmed: p.confirmed,
+                account: &account,
+                target,
+            },
+            || {
+                let result = self.with_api(&account, None, |api| forge.review(api, &repo, number, &review))?;
+                let response = json!({"review": result});
+                let commit: Commit = Box::new(move |tx| {
+                    ev(
+                        "PR.REVIEW.POSTED",
+                        json!({"account_id": account_id, "repo": repo, "number": number,
+                               "review_id": result.id, "state": result.state, "commit_sha": result.commit_sha,
+                               "inline_comments": result.comment_ids.len()}),
+                    )
+                    .tag("accountId", &account_id)
+                    .tag("repo", &repo)
+                    .emit(tx)
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    pub(super) fn pr_respond(&self, raw: Value, principal: &str) -> Result<Value> {
+        let raw_params = raw.clone();
+        let p: RespondParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        crate::ids::validate_remote_id("thread_id", &p.thread_id)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        let forge = forge_of(&account)?;
+        account.require_writable(if p.resolve {
+            "review_resolve"
+        } else {
+            "review_reply"
+        })?;
+        let reply = Reply {
+            thread_id: p.thread_id.clone(),
+            body: p.body.clone(),
+            resolve: p.resolve,
+        };
+        let target = format!("thread:{}:{}:{}", account.account_id, p.repo, p.thread_id);
+        let account_id = account.account_id.clone();
+        let (repo, number) = (p.repo.clone(), p.number);
+        self.mutate(
+            Mutation {
+                scope: "forge.pr.respond",
+                principal,
+                command_id: p.command_id.clone(),
+                params: &raw_params,
+                action_key: "effect:external.message.send",
+                confirmed: p.confirmed,
+                account: &account,
+                target,
+            },
+            || {
+                let r = self.with_api(&account, None, |api| {
+                    forge.reply(api, &repo, number, &reply)
+                })?;
+                let response = json!({"reply": r});
+                let thread = reply.thread_id.clone();
+                let commit: Commit = Box::new(move |tx| {
+                    ev(
+                        "PR.REPLY.POSTED",
+                        json!({"account_id": account_id, "repo": repo, "number": number,
+                               "thread_id": thread, "comment_id": r.id, "resolved": r.resolved}),
+                    )
+                    .tag("accountId", &account_id)
+                    .tag("repo", &repo)
+                    .emit(tx)
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    /// Fresh checks for a head: cached with attempt numbers, change events emitted.
+    pub(crate) fn refresh_checks(
+        &self,
+        account: &Account,
+        repo: &str,
+        sha: &str,
+    ) -> Result<(Vec<CachedCheck>, bool)> {
+        let forge = forge_of(account)?;
+        let stale = match self.with_api(account, None, |api| forge.checks(api, repo, sha)) {
+            Ok(runs) => {
+                let now = tamma_core::now_rfc3339();
+                self.tx(|tx| {
+                    let changed = ingest_checks(tx, &account.account_id, repo, &runs, &now)?;
+                    for (c, attempt) in changed {
+                        ev(
+                            "CI.ATTEMPT.CHANGED",
+                            json!({"account_id": account.account_id, "repo": repo, "head_sha": c.head_sha,
+                                   "check_id": c.check_id, "name": c.name, "attempt": attempt,
+                                   "status": c.status, "conclusion": c.conclusion, "provider": c.provider}),
+                        )
+                        .tag("accountId", &account.account_id)
+                        .tag("repo", repo)
+                        .emit(tx)?;
+                    }
+                    Ok(())
+                })?;
+                false
+            }
+            Err(e) if e.stable_code() == Some(codes::OFFLINE) => true,
+            Err(e) => return Err(e),
+        };
+        Ok((
+            self.read(|c| cached_checks(c, &account.account_id, repo, sha))?,
+            stale,
+        ))
+    }
+
+    pub(super) fn ci_checks(&self, raw: Value) -> Result<Value> {
+        let p: PrRef = parse(raw)?;
+        validate_repo(&p.repo)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        let (sha, pr) = match (p.number, &p.sha) {
+            (Some(n), _) => {
+                let (pr, _) = self.fetch_pr(&account, &p.repo, n)?;
+                (pr.head_sha.clone(), Some(pr))
+            }
+            (None, Some(sha)) => {
+                validate_sha("sha", sha)?;
+                (sha.clone(), None)
+            }
+            (None, None) => return Err(ConnectorError::invalid("pass `number` or `sha`")),
+        };
+        let (rows, stale) = self.refresh_checks(&account, &p.repo, &sha)?;
+        let runs: Vec<CheckRun> = rows.iter().map(|(c, _, _)| c.clone()).collect();
+        let latest: Vec<Value> = latest_attempts(&runs)
+            .into_iter()
+            .map(|c| {
+                let attempt = rows
+                    .iter()
+                    .find(|(r, _, _)| r.check_id == c.check_id)
+                    .map_or(1, |(_, a, _)| *a);
+                check_json(c, attempt)
+            })
+            .collect();
+        let mut out = json!({
+            "head_sha": sha,
+            "stale": stale,
+            "checks": rows.iter().map(|(c, a, _)| check_json(c, *a)).collect::<Vec<_>>(),
+            "latest": latest,
+        });
+        if let Some(pr) = pr {
+            let blockers = readiness(&pr, &runs, &pr.head_sha);
+            out["readiness"] = json!({"ready": blockers.is_empty(), "blockers": blockers});
+        }
+        Ok(out)
+    }
+
+    pub(super) fn ci_logs(&self, raw: Value) -> Result<Value> {
+        let p: LogParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        validate_job(&p.job_id)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        let forge = forge_of(&account)?;
+        if !forge.capabilities().ci_logs {
+            return Err(crate::forge::unsupported(account.kind, "CI job logs"));
+        }
+        let full = self.with_api(&account, None, |api| forge.job_log(api, &p.repo, &p.job_id))?;
+        // Signed URLs and credentials never leave the daemon.
+        let text = tamma_core::redact::redact(&full);
+        let total = text.len();
+        let max = p.max_bytes.unwrap_or(LOG_SLICE).clamp(1, LOG_SLICE_MAX);
+        let requested = p.offset.unwrap_or(0);
+        let (start, reset) = if requested > total {
+            (0, true)
+        } else {
+            (requested, false)
+        };
+        let mut start = start;
+        while start < total && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = (start + max).min(total);
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let attempt: Option<i64> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT attempt FROM cached_ci_checks WHERE account_id = ?1 AND repo = ?2 AND check_id = ?3",
+                params![account.account_id, p.repo, p.job_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })?;
+        Ok(json!({
+            "job_id": p.job_id,
+            "attempt": attempt,
+            "offset": start,
+            "next_offset": end,
+            "total_bytes": total,
+            "eof": end >= total,
+            "reset": reset,
+            "data": &text[start..end],
+        }))
+    }
+
+    pub(super) fn ci_rerun(&self, raw: Value, principal: &str) -> Result<Value> {
+        let raw_params = raw.clone();
+        let p: RerunParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        validate_job(&p.job_id)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        let forge = forge_of(&account)?;
+        account.require_writable("ci_rerun_job")?;
+        let cached: Option<(String, String, i64, bool)> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT name, head_sha, attempt, rerunnable FROM cached_ci_checks
+                 WHERE account_id = ?1 AND repo = ?2 AND check_id = ?3",
+                params![account.account_id, p.repo, p.job_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+        })?;
+        let (name, head, attempt, rerunnable) = cached.ok_or_else(|| {
+            ConnectorError::not_found("unknown job; refresh forge.ci.checks first")
+        })?;
+        if !rerunnable {
+            return Err(ConnectorError::unsupported(
+                "this check is reported by an external provider; rerun it there",
+            ));
+        }
+        let target = format!("job:{}:{}:{}", account.account_id, p.repo, p.job_id);
+        let account_id = account.account_id.clone();
+        let repo = p.repo.clone();
+        let job = p.job_id.clone();
+        self.mutate(
+            Mutation {
+                scope: "forge.ci.rerun",
+                principal,
+                command_id: p.command_id.clone(),
+                params: &raw_params,
+                action_key: "effect:ci.run.trigger",
+                confirmed: p.confirmed,
+                account: &account,
+                target,
+            },
+            || {
+                self.with_api(&account, None, |api| forge.rerun_job(api, &repo, &job))?;
+                let response = json!({"requested": true, "job_id": job, "name": name, "head_sha": head, "previous_attempt": attempt});
+                let commit: Commit = Box::new(move |tx| {
+                    ev(
+                        "CI.RERUN.REQUESTED",
+                        json!({"account_id": account_id, "repo": repo, "job_id": job, "name": name,
+                               "head_sha": head, "previous_attempt": attempt}),
+                    )
+                    .tag("accountId", &account_id)
+                    .tag("repo", &repo)
+                    .emit(tx)
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    /// Guarded merge of one PR: fresh readiness, provider-enforced expected head.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_one(
+        &self,
+        principal: &str,
+        account: &Account,
+        repo: &str,
+        number: u64,
+        expected_head_sha: &str,
+        strategy: MergeStrategy,
+        command_id: Option<String>,
+        confirmed: bool,
+        fault_point: &'static str,
+    ) -> Result<Value> {
+        let forge = forge_of(account)?;
+        account.require_writable("merge")?;
+        let (pr, stale) = self.fetch_pr(account, repo, number)?;
+        if stale {
+            return Err(ConnectorError::coded(
+                tamma_core::ErrorCode::Internal,
+                codes::OFFLINE,
+                "merge readiness needs a fresh provider observation",
+            ));
+        }
+        if pr.merged {
+            // Positive reconciliation: an earlier (possibly lost) merge already landed.
+            return Ok(
+                json!({"merged": true, "already_merged": true, "merge_sha": pr.merge_sha, "pr": pr_json(&pr)}),
+            );
+        }
+        let (rows, _) = self.refresh_checks(account, repo, &pr.head_sha)?;
+        let runs: Vec<CheckRun> = rows.iter().map(|(c, _, _)| c.clone()).collect();
+        let blockers = readiness(&pr, &runs, expected_head_sha);
+        let account_id = account.account_id.clone();
+        self.tx(|tx| {
+            ev(
+                "PR.READINESS.CHANGED",
+                json!({"account_id": account_id, "repo": repo, "number": number, "head_sha": pr.head_sha,
+                       "expected_head_sha": expected_head_sha, "ready": blockers.is_empty(), "blockers": blockers}),
+            )
+            .tag("accountId", &account_id)
+            .tag("repo", repo)
+            .emit(tx)
+        })?;
+        if !blockers.is_empty() {
+            let code = if blockers.iter().any(|b| b == "head_mismatch") {
+                codes::HEAD_MISMATCH
+            } else {
+                codes::NOT_READY
+            };
+            return Err(ConnectorError::conflict(
+                code,
+                format!("pull request #{number} is not ready to merge"),
+            )
+            .with_detail(json!({"blockers": blockers, "head_sha": pr.head_sha})));
+        }
+        let params = json!({"repo": repo, "number": number, "expected_head_sha": expected_head_sha, "strategy": strategy, "account_id": account_id});
+        let target = format!("pr:{account_id}:{repo}:{number}");
+        let repo_s = repo.to_owned();
+        let expected = expected_head_sha.to_owned();
+        self.mutate(
+            Mutation {
+                scope: "forge.pr.merge",
+                principal,
+                command_id,
+                params: &params,
+                action_key: "effect:forge.pr.merge",
+                confirmed,
+                account,
+                target,
+            },
+            move || {
+                let outcome = self.with_api(account, None, |api| forge.merge(api, &repo_s, number, &expected, strategy))?;
+                if self.faults().hit(fault_point) {
+                    return Err(ConnectorError::coded(
+                        tamma_core::ErrorCode::Internal,
+                        codes::UNCERTAIN,
+                        "simulated crash after the merge was dispatched",
+                    ));
+                }
+                let response = json!({"merged": outcome.merged, "merge_sha": outcome.sha, "expected_head_sha": expected});
+                let commit: Commit = Box::new(move |tx| {
+                    let now = tamma_core::now_rfc3339();
+                    tx.execute(
+                        "UPDATE cached_prs SET merged = 1, state = 'merged', merge_sha = ?4, observed_at = ?5
+                         WHERE account_id = ?1 AND repo = ?2 AND number = ?3",
+                        params![account_id, repo_s, number as i64, outcome.sha, now],
+                    )?;
+                    ev(
+                        "PR.MERGE.SETTLED",
+                        json!({"account_id": account_id, "repo": repo_s, "number": number,
+                               "merged": outcome.merged, "merge_sha": outcome.sha,
+                               "expected_head_sha": expected, "strategy": strategy.as_str()}),
+                    )
+                    .tag("accountId", &account_id)
+                    .tag("repo", &repo_s)
+                    .emit(tx)
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    pub(super) fn pr_merge(&self, raw: Value, principal: &str) -> Result<Value> {
+        let p: MergeParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        validate_sha("expected_head_sha", &p.expected_head_sha)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        self.merge_one(
+            principal,
+            &account,
+            &p.repo,
+            p.number,
+            &p.expected_head_sha,
+            p.strategy,
+            p.command_id,
+            p.confirmed,
+            "forge.merge.after_dispatch",
+        )
+    }
+}
