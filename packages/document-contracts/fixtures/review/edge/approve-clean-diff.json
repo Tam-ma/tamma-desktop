@@ -1,0 +1,13 @@
+{
+  "description": "Approval with no issues against a diff subject.",
+  "input": {
+    "subject": {
+      "kind": "diff",
+      "id": "chk-7..chk-8",
+      "revision": "chk-8"
+    },
+    "verdict": "approve",
+    "summary": "Looks good.",
+    "issues": []
+  }
+}

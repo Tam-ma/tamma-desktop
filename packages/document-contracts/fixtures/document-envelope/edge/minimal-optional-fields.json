@@ -1,0 +1,25 @@
+{
+  "description": "No issue/repo IDs and no inputs.",
+  "input": {
+    "envelopeVersion": 1,
+    "documentId": "doc-prose-1",
+    "documentType": "prose",
+    "lineageId": "lin-prose",
+    "revision": 1,
+    "schemaVersion": 1,
+    "workflowId": "wf-adl-42",
+    "producer": {
+      "role": "planner",
+      "action": "produce-plan"
+    },
+    "inputIds": [],
+    "contentDigest": "sha256:f66a87a7de1d003174b288a8ccad98a058688becf20155ddc47dbd2ac1718c60",
+    "createdAt": "2026-11-28T10:00:00Z",
+    "body": {
+      "audience": "engineering",
+      "format": "markdown",
+      "title": "Refresh postmortem",
+      "body": "## Summary\n\nRefresh races caused intermittent 401s."
+    }
+  }
+}

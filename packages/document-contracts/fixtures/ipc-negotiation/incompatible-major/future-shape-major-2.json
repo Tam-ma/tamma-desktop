@@ -1,0 +1,49 @@
+{
+  "description": "A v2 hello with unknown fields still reports MAJOR_MISMATCH, not MALFORMED.",
+  "server": {
+    "protocol": {
+      "major": 1,
+      "minor": 2
+    },
+    "contracts": {
+      "major": 1,
+      "minor": 0
+    },
+    "encodings": [
+      "json",
+      "cbor"
+    ],
+    "maxFrameBytes": 1048576,
+    "capabilities": [
+      "event.query",
+      "replay.stateAt",
+      "replay.timeline",
+      "sync.subscribe"
+    ],
+    "daemon": {
+      "version": "0.1.0",
+      "instanceId": "tammad-main"
+    }
+  },
+  "clientHello": {
+    "method": "daemon.hello.v2",
+    "protocol": {
+      "name": "tamma-ipc",
+      "major": 2,
+      "minor": 0,
+      "transport": "quic"
+    },
+    "contracts": {
+      "name": "@tamma/document-contracts",
+      "major": 2,
+      "minor": 0
+    },
+    "session": {
+      "resumeToken": "opaque"
+    }
+  },
+  "expected": {
+    "outcome": "rejected",
+    "code": "IPC.PROTOCOL.MAJOR_MISMATCH"
+  }
+}

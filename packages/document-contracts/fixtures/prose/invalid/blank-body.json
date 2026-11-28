@@ -1,0 +1,14 @@
+{
+  "description": "Body must contain non-whitespace content.",
+  "layer": "semantic",
+  "expect": {
+    "code": "PROSE.BODY_BLANK",
+    "pointer": "/body"
+  },
+  "input": {
+    "audience": "engineering",
+    "format": "markdown",
+    "title": "Refresh postmortem",
+    "body": "   \n"
+  }
+}

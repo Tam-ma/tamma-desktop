@@ -1,0 +1,98 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:action-catalog",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Action Catalog descriptors: composite keys, 16 canonical groups, risk, shipped MinAutonomy.",
+  "properties": {
+    "catalogVersion": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "descriptors": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "escalatable": {
+            "type": "boolean"
+          },
+          "group": {
+            "enum": [
+              "planning-and-analysis",
+              "authoring",
+              "review-and-acceptance",
+              "docs",
+              "code-read",
+              "code-write",
+              "command-execution",
+              "ci-and-test",
+              "source-control-read",
+              "source-control-write",
+              "issue-tracking",
+              "deploy-control",
+              "external-comms",
+              "model-invocation",
+              "secrets",
+              "platform-automation"
+            ],
+            "type": "string"
+          },
+          "key": {
+            "maxLength": 160,
+            "pattern": "^(agent-action|document-type|tool|effect|automation|platform-task):[a-z0-9][a-z0-9._-]{0,127}$",
+            "type": "string"
+          },
+          "performers": {
+            "items": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "risk": {
+            "enum": [
+              "read-only",
+              "mutating",
+              "command",
+              "destructive"
+            ],
+            "type": "string"
+          },
+          "shippedMinAutonomy": {
+            "maximum": 101,
+            "minimum": 70,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "group",
+          "risk",
+          "escalatable",
+          "shippedMinAutonomy",
+          "performers",
+          "description"
+        ],
+        "type": "object"
+      },
+      "maxItems": 4096,
+      "minItems": 16,
+      "type": "array"
+    }
+  },
+  "required": [
+    "catalogVersion",
+    "descriptors"
+  ],
+  "title": "ActionCatalog",
+  "type": "object",
+  "x-tamma-contract-kind": "governance",
+  "x-tamma-contract-version": "1.0.0"
+}

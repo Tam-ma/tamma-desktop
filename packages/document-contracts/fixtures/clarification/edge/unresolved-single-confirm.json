@@ -1,0 +1,12 @@
+{
+  "description": "A single pending confirm question without resolution.",
+  "input": {
+    "questions": [
+      {
+        "id": "q-1",
+        "type": "confirm",
+        "prompt": "Confirm the API stays backwards compatible?"
+      }
+    ]
+  }
+}

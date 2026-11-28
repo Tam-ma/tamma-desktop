@@ -1,0 +1,161 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:provider-quota-recovered",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Payload of PROVIDER.QUOTA.RECOVERED, driving automatic switch-back at the next safe turn boundary.",
+  "properties": {
+    "credentialGeneration": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "driver": {
+      "anyOf": [
+        {
+          "enum": [
+            "claudeAgent",
+            "codex",
+            "antigravity",
+            "opencode",
+            "cursor",
+            "gemini",
+            "pi",
+            "api",
+            "openrouter",
+            "ollama",
+            "lmstudio"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^acpRegistry:[a-z0-9][a-z0-9-]{0,63}$",
+          "type": "string"
+        }
+      ]
+    },
+    "modelScope": {
+      "items": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,127}$",
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "type": "array"
+    },
+    "nextResetsAt": {
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+      "type": "string"
+    },
+    "observedUsedPercent": {
+      "maximum": 100,
+      "minimum": 0,
+      "type": "number"
+    },
+    "payloadVersion": {
+      "const": 1,
+      "type": "number"
+    },
+    "previousExhaustedAt": {
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+      "type": "string"
+    },
+    "provenance": {
+      "enum": [
+        "upstream_probe",
+        "passive_telemetry",
+        "local_plan_limit"
+      ],
+      "type": "string"
+    },
+    "providerInstanceId": {
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "type": "string"
+    },
+    "recoveredAt": {
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+      "type": "string"
+    },
+    "switchBack": {
+      "additionalProperties": false,
+      "properties": {
+        "autoReturnOnRecovery": {
+          "type": "boolean"
+        },
+        "boundary": {
+          "const": "next_safe_turn",
+          "type": "string"
+        },
+        "compatibleTierId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        },
+        "eligible": {
+          "type": "boolean"
+        },
+        "policy": {
+          "enum": [
+            "auto_within_tier",
+            "auto_any_in_chain",
+            "ask_before_switch",
+            "pin_never_switch"
+          ],
+          "type": "string"
+        },
+        "preservedProviderThreadId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "eligible",
+        "policy",
+        "autoReturnOnRecovery",
+        "boundary"
+      ],
+      "type": "object"
+    },
+    "verification": {
+      "enum": [
+        "post_reset_probe",
+        "observed_success",
+        "plan_window_rollover"
+      ],
+      "type": "string"
+    },
+    "windowId": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "type": "string"
+    },
+    "windowKind": {
+      "enum": [
+        "session",
+        "daily",
+        "weekly",
+        "monthly",
+        "custom",
+        "other"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "payloadVersion",
+    "providerInstanceId",
+    "driver",
+    "windowId",
+    "windowKind",
+    "provenance",
+    "verification",
+    "credentialGeneration",
+    "observedUsedPercent",
+    "recoveredAt",
+    "switchBack"
+  ],
+  "title": "ProviderQuotaRecovered",
+  "type": "object",
+  "x-tamma-contract-kind": "failover",
+  "x-tamma-contract-version": "1.0.0"
+}

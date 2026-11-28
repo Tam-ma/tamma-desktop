@@ -1,0 +1,35 @@
+{
+  "description": "A hello without protocol.major is malformed.",
+  "server": {
+    "protocol": {
+      "major": 1,
+      "minor": 2
+    },
+    "contracts": {
+      "major": 1,
+      "minor": 0
+    },
+    "encodings": [
+      "json",
+      "cbor"
+    ],
+    "maxFrameBytes": 1048576,
+    "capabilities": [
+      "event.query",
+      "replay.stateAt",
+      "replay.timeline",
+      "sync.subscribe"
+    ],
+    "daemon": {
+      "version": "0.1.0",
+      "instanceId": "tammad-main"
+    }
+  },
+  "clientHello": {
+    "method": "daemon.hello"
+  },
+  "expected": {
+    "outcome": "rejected",
+    "code": "IPC.HELLO.MALFORMED"
+  }
+}

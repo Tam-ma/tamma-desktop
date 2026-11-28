@@ -1,0 +1,57 @@
+{
+  "description": "Later revision names its parent.",
+  "input": {
+    "envelopeVersion": 1,
+    "documentId": "doc-review-3",
+    "documentType": "review",
+    "lineageId": "lin-review",
+    "revision": 3,
+    "schemaVersion": 1,
+    "workflowId": "wf-adl-42",
+    "issueId": "TAM-19",
+    "repoId": "tamma-desktop",
+    "producer": {
+      "role": "planner",
+      "action": "produce-plan"
+    },
+    "inputIds": [
+      "doc-findings-1"
+    ],
+    "contentDigest": "sha256:965a34439f09fca85f296b62a22f28e7944c1af5d377b77cd0e93feb35c057c3",
+    "createdAt": "2026-11-28T10:00:00.123Z",
+    "body": {
+      "subject": {
+        "kind": "document",
+        "id": "doc-plan-42",
+        "revision": "3"
+      },
+      "verdict": "request_changes",
+      "summary": "Backoff lacks an upper bound.",
+      "issues": [
+        {
+          "id": "R1",
+          "severity": "blocking",
+          "category": "correctness",
+          "description": "Unbounded backoff can stall a workflow forever.",
+          "proposedAction": "Cap backoff at 60s."
+        },
+        {
+          "id": "R2",
+          "severity": "nit",
+          "category": "style",
+          "description": "Rename helper.",
+          "proposedAction": "Use refreshOnce.",
+          "location": {
+            "kind": "file",
+            "ref": "src/auth/refresh.ts",
+            "lines": {
+              "start": 12,
+              "end": 12
+            }
+          }
+        }
+      ]
+    },
+    "parentRevision": 2
+  }
+}

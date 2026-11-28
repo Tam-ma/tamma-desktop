@@ -1,0 +1,13 @@
+{
+  "description": "Duplicate disposition references the original issue.",
+  "input": {
+    "classification": {
+      "type": "bug",
+      "priority": "high",
+      "complexity": "small"
+    },
+    "disposition": "duplicate",
+    "reasoning": "Customer-facing auth failures with a clear reproduction.",
+    "duplicateOf": "TAM-12"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "description": "Risk coverage must resolve.",
+  "layer": "semantic",
+  "expect": {
+    "code": "TEST_PLAN.UNRESOLVED_RISK",
+    "pointer": "/cases/1/covers/0/ref"
+  },
+  "input": {
+    "risks": [
+      {
+        "id": "RK1",
+        "description": "Refresh storms during provider outages."
+      }
+    ],
+    "cases": [
+      {
+        "id": "TP1",
+        "covers": [
+          {
+            "kind": "criterion",
+            "ref": "AC-1"
+          }
+        ],
+        "method": "integration",
+        "evidence": "CI job log with request counts."
+      },
+      {
+        "id": "TP2",
+        "covers": [
+          {
+            "kind": "risk",
+            "ref": "RK9"
+          },
+          {
+            "kind": "criterion",
+            "ref": "AC-2"
+          }
+        ],
+        "method": "property",
+        "evidence": "Property test seed corpus."
+      }
+    ]
+  }
+}

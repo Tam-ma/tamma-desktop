@@ -1,0 +1,16 @@
+{
+  "description": "Score exactly at threshold may still proceed.",
+  "input": {
+    "score": 0.5,
+    "threshold": 0.5,
+    "ambiguities": [
+      {
+        "id": "amb-1",
+        "kind": "acceptance",
+        "description": "Undefined behavior when the session expires mid-upload.",
+        "impact": "medium"
+      }
+    ],
+    "recommendation": "proceed"
+  }
+}

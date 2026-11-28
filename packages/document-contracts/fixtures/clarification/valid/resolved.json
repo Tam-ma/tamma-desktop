@@ -1,0 +1,34 @@
+{
+  "description": "Questions with a resolution that references them.",
+  "input": {
+    "questions": [
+      {
+        "id": "q-1",
+        "type": "open",
+        "prompt": "What should happen to partial uploads when the session expires?"
+      },
+      {
+        "id": "q-2",
+        "type": "choice",
+        "prompt": "Which storage tier holds partial uploads?",
+        "options": [
+          "hot",
+          "cold"
+        ]
+      }
+    ],
+    "resolution": {
+      "answers": [
+        {
+          "questionId": "q-1",
+          "answer": "Resume after re-authentication for up to 24 hours."
+        },
+        {
+          "questionId": "q-2",
+          "answer": "hot"
+        }
+      ],
+      "clarifiedRequirement": "Partial uploads persist in hot storage for 24h and resume after re-authentication."
+    }
+  }
+}

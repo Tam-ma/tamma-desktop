@@ -1,0 +1,13 @@
+{
+  "description": "Given/when are optional.",
+  "input": {
+    "cases": [
+      {
+        "id": "TC1",
+        "taskId": "T1",
+        "behavior": "Smoke",
+        "expected": "Starts"
+      }
+    ]
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "description": "A task cannot depend on itself.",
+  "layer": "semantic",
+  "expect": {
+    "code": "PLAN.SELF_DEPENDENCY",
+    "pointer": "/tasks/1/dependsOn"
+  },
+  "input": {
+    "summary": "Implement single-flight refresh with backoff.",
+    "tasks": [
+      {
+        "id": "P1",
+        "title": "Mutex",
+        "files": [
+          "src/auth/refresh.ts"
+        ],
+        "testIntent": "Two concurrent refreshes issue one network call.",
+        "dependsOn": []
+      },
+      {
+        "id": "P2",
+        "title": "Backoff",
+        "files": [
+          "src/auth/backoff.ts",
+          "src/auth/refresh.ts"
+        ],
+        "testIntent": "Failed refresh waits with jitter.",
+        "dependsOn": [
+          "P2"
+        ]
+      }
+    ]
+  }
+}

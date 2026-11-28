@@ -1,0 +1,39 @@
+{
+  "description": "Cases map to criteria or risks with method and evidence.",
+  "input": {
+    "risks": [
+      {
+        "id": "RK1",
+        "description": "Refresh storms during provider outages."
+      }
+    ],
+    "cases": [
+      {
+        "id": "TP1",
+        "covers": [
+          {
+            "kind": "criterion",
+            "ref": "AC-1"
+          }
+        ],
+        "method": "integration",
+        "evidence": "CI job log with request counts."
+      },
+      {
+        "id": "TP2",
+        "covers": [
+          {
+            "kind": "risk",
+            "ref": "RK1"
+          },
+          {
+            "kind": "criterion",
+            "ref": "AC-2"
+          }
+        ],
+        "method": "property",
+        "evidence": "Property test seed corpus."
+      }
+    ]
+  }
+}

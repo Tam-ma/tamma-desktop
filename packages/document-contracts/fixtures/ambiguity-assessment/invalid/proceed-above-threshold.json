@@ -1,0 +1,21 @@
+{
+  "description": "Cannot proceed above threshold.",
+  "layer": "semantic",
+  "expect": {
+    "code": "AMBIGUITY.PROCEED_ABOVE_THRESHOLD",
+    "pointer": "/recommendation"
+  },
+  "input": {
+    "score": 0.8,
+    "threshold": 0.5,
+    "ambiguities": [
+      {
+        "id": "amb-1",
+        "kind": "acceptance",
+        "description": "Undefined behavior when the session expires mid-upload.",
+        "impact": "medium"
+      }
+    ],
+    "recommendation": "proceed"
+  }
+}

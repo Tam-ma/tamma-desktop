@@ -1,0 +1,8 @@
+{
+  "description": "An investigation that found nothing is valid.",
+  "input": {
+    "summary": "No defects found in the audited module.",
+    "evidence": [],
+    "findings": []
+  }
+}

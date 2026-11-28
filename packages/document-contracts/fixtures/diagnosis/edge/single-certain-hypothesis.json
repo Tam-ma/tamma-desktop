@@ -1,0 +1,23 @@
+{
+  "description": "One hypothesis at full confidence.",
+  "input": {
+    "symptom": "Build fails on Windows.",
+    "hypotheses": [
+      {
+        "id": "H1",
+        "rank": 1,
+        "statement": "Path separator assumption.",
+        "confidence": 1,
+        "evidence": [
+          {
+            "kind": "commit",
+            "ref": "abc1234"
+          }
+        ],
+        "affectedFiles": [
+          "build.rs"
+        ]
+      }
+    ]
+  }
+}

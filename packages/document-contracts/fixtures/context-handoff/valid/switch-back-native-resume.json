@@ -1,0 +1,52 @@
+{
+  "description": "Switch-back to a preserved native thread with complete coverage.",
+  "input": {
+    "handoffVersion": 1,
+    "handoffId": "ho-17",
+    "transferId": "xfer-17",
+    "reason": "switch",
+    "trigger": "quota_recovered",
+    "sourcePoint": {
+      "appThreadId": "thr-main",
+      "branchId": "br-1",
+      "throughRunOrdinal": 8,
+      "eventSeq": "1880",
+      "checkpointId": "chk-8"
+    },
+    "sourceThreads": [
+      {
+        "providerThreadId": "pt-codex-work",
+        "providerInstanceId": "codex_work"
+      }
+    ],
+    "target": {
+      "runId": "run-12",
+      "providerThreadId": "pt-codex-work",
+      "providerInstanceId": "codex_work",
+      "driver": "codex",
+      "modelId": "gpt-6.2-sol"
+    },
+    "coveredRuns": [
+      {
+        "from": 1,
+        "to": 5
+      },
+      {
+        "from": 7,
+        "to": 8
+      }
+    ],
+    "checkpoint": {
+      "checkpointId": "chk-8",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "strategy": "native_resume",
+    "generator": {
+      "kind": "deterministic"
+    },
+    "status": "ready",
+    "version": 1,
+    "createdAt": "2026-11-28T10:05:00Z",
+    "updatedAt": "2026-11-28T10:05:02.5Z"
+  }
+}

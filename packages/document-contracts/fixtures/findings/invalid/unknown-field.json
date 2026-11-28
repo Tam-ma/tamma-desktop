@@ -1,0 +1,55 @@
+{
+  "description": "Objects are closed.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.UNRECOGNIZED_KEYS",
+    "pointer": ""
+  },
+  "input": {
+    "summary": "Token refresh races cause intermittent 401s under concurrent requests.",
+    "evidence": [
+      {
+        "id": "ev-1",
+        "source": {
+          "kind": "file",
+          "ref": "src/auth/refresh.ts",
+          "lines": {
+            "start": 40,
+            "end": 72
+          }
+        }
+      },
+      {
+        "id": "ev-2",
+        "source": {
+          "kind": "log",
+          "ref": "ci/run-1842#step-test"
+        }
+      }
+    ],
+    "findings": [
+      {
+        "id": "f-1",
+        "rank": 1,
+        "title": "Concurrent refresh is not single-flight",
+        "detail": "Two callers can both refresh and the slower write wins.",
+        "score": 0.92,
+        "evidenceIds": [
+          "ev-1",
+          "ev-2"
+        ]
+      },
+      {
+        "id": "f-2",
+        "rank": 2,
+        "title": "Refresh errors are retried without backoff",
+        "detail": "Retry storm amplifies the race.",
+        "score": 0.61,
+        "evidenceIds": [
+          "ev-1"
+        ]
+      }
+    ],
+    "confidence": 0.5
+  }
+}

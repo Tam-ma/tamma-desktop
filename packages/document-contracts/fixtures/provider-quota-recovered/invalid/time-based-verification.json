@@ -1,0 +1,30 @@
+{
+  "description": "Elapsed reset time alone never verifies recovery.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_VALUE",
+    "pointer": "/verification"
+  },
+  "input": {
+    "payloadVersion": 1,
+    "providerInstanceId": "codex_work",
+    "driver": "codex",
+    "windowId": "weekly",
+    "windowKind": "weekly",
+    "provenance": "upstream_probe",
+    "verification": "reset_time_elapsed",
+    "credentialGeneration": 3,
+    "observedUsedPercent": 2.5,
+    "previousExhaustedAt": "2026-11-21T09:00:00Z",
+    "recoveredAt": "2026-11-28T09:00:30Z",
+    "nextResetsAt": "2026-12-05T09:00:00Z",
+    "switchBack": {
+      "eligible": true,
+      "policy": "auto_within_tier",
+      "autoReturnOnRecovery": true,
+      "compatibleTierId": "frontier-architect",
+      "preservedProviderThreadId": "pt-codex-work",
+      "boundary": "next_safe_turn"
+    }
+  }
+}

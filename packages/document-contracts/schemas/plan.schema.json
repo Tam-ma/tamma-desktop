@@ -1,0 +1,72 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:plan",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of the Plan Typed Work Document (document type 'plan').",
+  "properties": {
+    "summary": {
+      "maxLength": 8000,
+      "minLength": 1,
+      "type": "string"
+    },
+    "tasks": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "dependsOn": {
+            "items": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "files": {
+            "items": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^[^/\\\\][^\\\\]*$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "testIntent": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "files",
+          "testIntent",
+          "dependsOn"
+        ],
+        "type": "object"
+      },
+      "maxItems": 128,
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "summary",
+    "tasks"
+  ],
+  "title": "Plan",
+  "type": "object",
+  "x-tamma-contract-kind": "document",
+  "x-tamma-contract-version": "1.0.0"
+}

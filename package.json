@@ -1,0 +1,15 @@
+{
+  "name": "tamma-desktop",
+  "private": true,
+  "description": "TammaDesktop pnpm workspace (TypeScript contracts and frontends; the Rust daemon lives in the Cargo workspace).",
+  "license": "UNLICENSED",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm -r --if-present test",
+    "schemas:check": "pnpm -r --if-present schemas:check"
+  }
+}

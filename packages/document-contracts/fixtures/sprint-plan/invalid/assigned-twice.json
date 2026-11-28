@@ -1,0 +1,45 @@
+{
+  "description": "A task is assigned once.",
+  "layer": "semantic",
+  "expect": {
+    "code": "SPRINT.TASK_ASSIGNED_TWICE",
+    "pointer": "/assignments/1/taskId"
+  },
+  "input": {
+    "sprintId": "S-2026-48",
+    "capacityHours": 40,
+    "assignments": [
+      {
+        "taskId": "T1",
+        "assignee": "coder",
+        "estimateHours": 12
+      },
+      {
+        "taskId": "T1",
+        "assignee": "coder",
+        "estimateHours": 8
+      },
+      {
+        "taskId": "T3",
+        "assignee": "tester",
+        "estimateHours": 16
+      }
+    ],
+    "dependencies": [
+      {
+        "taskId": "T2",
+        "dependsOn": "T1"
+      },
+      {
+        "taskId": "T3",
+        "dependsOn": "T0"
+      }
+    ],
+    "carryover": [
+      {
+        "taskId": "T0",
+        "fromSprintId": "S-2026-47"
+      }
+    ]
+  }
+}

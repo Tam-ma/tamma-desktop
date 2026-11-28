@@ -1,0 +1,39 @@
+{
+  "description": "Each alternative explains a tradeoff.",
+  "layer": "semantic",
+  "expect": {
+    "code": "DESIGN.TRADEOFFS_MISSING",
+    "pointer": "/alternatives/1/tradeoffs"
+  },
+  "input": {
+    "context": "Refresh must be single-flight across the process.",
+    "alternatives": [
+      {
+        "id": "A1",
+        "title": "In-process mutex",
+        "description": "Per-account async mutex.",
+        "tradeoffs": {
+          "pros": [
+            "Simple"
+          ],
+          "cons": [
+            "Single process only"
+          ]
+        }
+      },
+      {
+        "id": "A2",
+        "title": "File lock",
+        "description": "OS advisory lock.",
+        "tradeoffs": {
+          "pros": [],
+          "cons": []
+        }
+      }
+    ],
+    "recommendation": {
+      "alternativeId": "A1",
+      "rationale": "The daemon is the single writer, so in-process suffices."
+    }
+  }
+}

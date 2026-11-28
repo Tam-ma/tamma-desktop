@@ -1,0 +1,56 @@
+{
+  "description": "Window IDs are stable and unique.",
+  "layer": "semantic",
+  "expect": {
+    "code": "USAGE.DUPLICATE_WINDOW_ID",
+    "pointer": "/windows/2/id"
+  },
+  "input": {
+    "checkedAt": "2026-11-28T10:00:00Z",
+    "windows": [
+      {
+        "id": "session-5h",
+        "kind": "session",
+        "provenance": "upstream_probe",
+        "label": "5-hour session",
+        "usedPercent": 34,
+        "resetsAt": "2026-11-28T13:00:00Z",
+        "windowDurationMins": 300
+      },
+      {
+        "id": "weekly",
+        "kind": "weekly",
+        "provenance": "upstream_probe",
+        "usedPercent": 71.5,
+        "resetsAt": "2026-12-01T00:00:00Z"
+      },
+      {
+        "id": "weekly",
+        "kind": "weekly",
+        "provenance": "upstream_probe",
+        "usedPercent": 12,
+        "scope": {
+          "modelIds": [
+            "claude-opus-5-5"
+          ]
+        }
+      }
+    ],
+    "zeroSpendCap": true,
+    "resetCredits": {
+      "available": 2,
+      "nextExpiresAt": "2026-12-31T00:00:00Z",
+      "nextCreditId": "rc-1",
+      "options": [
+        {
+          "id": "rc-weekly",
+          "label": "Weekly reset",
+          "description": "Resets the weekly window.",
+          "count": 2,
+          "expiresAt": "2026-12-31T00:00:00Z"
+        }
+      ]
+    },
+    "credentialFingerprint": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "description": "contentDigest must match the canonical body.",
+  "layer": "semantic",
+  "expect": {
+    "code": "DOCUMENT.CONTENT_DIGEST_MISMATCH",
+    "pointer": "/contentDigest"
+  },
+  "input": {
+    "envelopeVersion": 1,
+    "documentId": "doc-plan-1",
+    "documentType": "plan",
+    "lineageId": "lin-plan",
+    "revision": 1,
+    "schemaVersion": 1,
+    "workflowId": "wf-adl-42",
+    "issueId": "TAM-19",
+    "repoId": "tamma-desktop",
+    "producer": {
+      "role": "planner",
+      "action": "produce-plan"
+    },
+    "inputIds": [
+      "doc-findings-1"
+    ],
+    "contentDigest": "sha256:353aab97704d43e3d60c4b3c00ecd4c92fb62eef22b0c3b0cffe3c6e7ed04b83",
+    "createdAt": "2026-11-28T10:00:00Z",
+    "body": {
+      "summary": "tampered",
+      "tasks": [
+        {
+          "id": "P1",
+          "title": "Mutex",
+          "files": [
+            "src/auth/refresh.ts"
+          ],
+          "testIntent": "Two concurrent refreshes issue one network call.",
+          "dependsOn": []
+        },
+        {
+          "id": "P2",
+          "title": "Backoff",
+          "files": [
+            "src/auth/backoff.ts",
+            "src/auth/refresh.ts"
+          ],
+          "testIntent": "Failed refresh waits with jitter.",
+          "dependsOn": [
+            "P1"
+          ]
+        }
+      ]
+    }
+  }
+}

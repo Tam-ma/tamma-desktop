@@ -1,0 +1,36 @@
+{
+  "description": "Blocking issue with request_changes verdict.",
+  "input": {
+    "subject": {
+      "kind": "document",
+      "id": "doc-plan-42",
+      "revision": "3"
+    },
+    "verdict": "request_changes",
+    "summary": "Backoff lacks an upper bound.",
+    "issues": [
+      {
+        "id": "R1",
+        "severity": "blocking",
+        "category": "correctness",
+        "description": "Unbounded backoff can stall a workflow forever.",
+        "proposedAction": "Cap backoff at 60s."
+      },
+      {
+        "id": "R2",
+        "severity": "nit",
+        "category": "style",
+        "description": "Rename helper.",
+        "proposedAction": "Use refreshOnce.",
+        "location": {
+          "kind": "file",
+          "ref": "src/auth/refresh.ts",
+          "lines": {
+            "start": 12,
+            "end": 12
+          }
+        }
+      }
+    ]
+  }
+}

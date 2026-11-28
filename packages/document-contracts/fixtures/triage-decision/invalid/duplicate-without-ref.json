@@ -1,0 +1,17 @@
+{
+  "description": "Duplicate disposition needs duplicateOf.",
+  "layer": "semantic",
+  "expect": {
+    "code": "TRIAGE.DUPLICATE_REFERENCE_MISSING",
+    "pointer": "/duplicateOf"
+  },
+  "input": {
+    "classification": {
+      "type": "bug",
+      "priority": "high",
+      "complexity": "small"
+    },
+    "disposition": "duplicate",
+    "reasoning": "Customer-facing auth failures with a clear reproduction."
+  }
+}

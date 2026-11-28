@@ -1,0 +1,42 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:prose",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of the Prose Typed Work Document (document type 'prose').",
+  "properties": {
+    "audience": {
+      "enum": [
+        "engineering",
+        "product",
+        "executive",
+        "user",
+        "operator",
+        "general"
+      ],
+      "type": "string"
+    },
+    "body": {
+      "maxLength": 65536,
+      "minLength": 1,
+      "type": "string"
+    },
+    "format": {
+      "const": "markdown",
+      "type": "string"
+    },
+    "title": {
+      "maxLength": 200,
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "audience",
+    "format",
+    "body"
+  ],
+  "title": "Prose",
+  "type": "object",
+  "x-tamma-contract-kind": "document",
+  "x-tamma-contract-version": "1.0.0"
+}

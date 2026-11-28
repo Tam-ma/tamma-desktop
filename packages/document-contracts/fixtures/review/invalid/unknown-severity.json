@@ -1,0 +1,41 @@
+{
+  "description": "Severity is a closed enum.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_VALUE",
+    "pointer": "/issues/0/severity"
+  },
+  "input": {
+    "subject": {
+      "kind": "document",
+      "id": "doc-plan-42",
+      "revision": "3"
+    },
+    "verdict": "request_changes",
+    "summary": "Backoff lacks an upper bound.",
+    "issues": [
+      {
+        "id": "R1",
+        "severity": "critical",
+        "category": "correctness",
+        "description": "Unbounded backoff can stall a workflow forever.",
+        "proposedAction": "Cap backoff at 60s."
+      },
+      {
+        "id": "R2",
+        "severity": "nit",
+        "category": "style",
+        "description": "Rename helper.",
+        "proposedAction": "Use refreshOnce.",
+        "location": {
+          "kind": "file",
+          "ref": "src/auth/refresh.ts",
+          "lines": {
+            "start": 12,
+            "end": 12
+          }
+        }
+      }
+    ]
+  }
+}

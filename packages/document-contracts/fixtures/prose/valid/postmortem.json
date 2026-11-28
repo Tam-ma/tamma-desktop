@@ -1,0 +1,9 @@
+{
+  "description": "Bounded Markdown with an audience tag.",
+  "input": {
+    "audience": "engineering",
+    "format": "markdown",
+    "title": "Refresh postmortem",
+    "body": "## Summary\n\nRefresh races caused intermittent 401s."
+  }
+}

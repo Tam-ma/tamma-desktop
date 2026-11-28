@@ -1,0 +1,41 @@
+{
+  "description": "Ranks are contiguous from 1.",
+  "layer": "semantic",
+  "expect": {
+    "code": "DIAGNOSIS.RANK_NOT_CONTIGUOUS",
+    "pointer": "/hypotheses/1/rank"
+  },
+  "input": {
+    "symptom": "Intermittent 401 during parallel uploads.",
+    "hypotheses": [
+      {
+        "id": "H1",
+        "rank": 1,
+        "statement": "Refresh race overwrites a newer token.",
+        "confidence": 0.8,
+        "evidence": [
+          {
+            "kind": "log",
+            "ref": "ci/run-1842"
+          }
+        ],
+        "affectedFiles": [
+          "src/auth/refresh.ts"
+        ]
+      },
+      {
+        "id": "H2",
+        "rank": 3,
+        "statement": "Clock skew expires tokens early.",
+        "confidence": 0.15,
+        "evidence": [
+          {
+            "kind": "event",
+            "ref": "seq:9001"
+          }
+        ],
+        "affectedFiles": []
+      }
+    ]
+  }
+}

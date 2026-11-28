@@ -1,0 +1,22 @@
+{
+  "description": "Local plan window rollover with ask-before-switch policy.",
+  "input": {
+    "payloadVersion": 1,
+    "providerInstanceId": "ollama_local",
+    "driver": "ollama",
+    "windowId": "daily-tokens",
+    "windowKind": "daily",
+    "provenance": "local_plan_limit",
+    "verification": "plan_window_rollover",
+    "credentialGeneration": 3,
+    "observedUsedPercent": 2.5,
+    "recoveredAt": "2026-11-28T09:00:30Z",
+    "nextResetsAt": "2026-12-05T09:00:00Z",
+    "switchBack": {
+      "eligible": false,
+      "policy": "ask_before_switch",
+      "autoReturnOnRecovery": true,
+      "boundary": "next_safe_turn"
+    }
+  }
+}

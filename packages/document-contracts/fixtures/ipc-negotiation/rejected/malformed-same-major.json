@@ -1,0 +1,58 @@
+{
+  "description": "A same-major hello with an invalid shape is malformed.",
+  "server": {
+    "protocol": {
+      "major": 1,
+      "minor": 2
+    },
+    "contracts": {
+      "major": 1,
+      "minor": 0
+    },
+    "encodings": [
+      "json",
+      "cbor"
+    ],
+    "maxFrameBytes": 1048576,
+    "capabilities": [
+      "event.query",
+      "replay.stateAt",
+      "replay.timeline",
+      "sync.subscribe"
+    ],
+    "daemon": {
+      "version": "0.1.0",
+      "instanceId": "tammad-main"
+    }
+  },
+  "clientHello": {
+    "method": "daemon.hello",
+    "protocol": {
+      "name": "tamma-ipc",
+      "major": 1,
+      "minor": 0
+    },
+    "contracts": {
+      "name": "@tamma/document-contracts",
+      "major": 1,
+      "minor": 0
+    },
+    "encodings": [
+      "cbor",
+      "json"
+    ],
+    "maxFrameBytes": 1048576,
+    "requiredCapabilities": [
+      "event.query",
+      "sync.subscribe"
+    ],
+    "optionalCapabilities": [
+      "replay.stateAt",
+      "pty.stream"
+    ]
+  },
+  "expected": {
+    "outcome": "rejected",
+    "code": "IPC.HELLO.MALFORMED"
+  }
+}

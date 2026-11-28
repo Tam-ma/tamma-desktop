@@ -1,0 +1,19 @@
+{
+  "description": "No declared risks.",
+  "input": {
+    "risks": [],
+    "cases": [
+      {
+        "id": "TP1",
+        "covers": [
+          {
+            "kind": "criterion",
+            "ref": "AC-1"
+          }
+        ],
+        "method": "integration",
+        "evidence": "CI job log with request counts."
+      }
+    ]
+  }
+}

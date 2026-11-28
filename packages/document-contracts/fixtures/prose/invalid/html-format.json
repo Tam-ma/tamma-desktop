@@ -1,0 +1,14 @@
+{
+  "description": "Only markdown is accepted.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.INVALID_VALUE",
+    "pointer": "/format"
+  },
+  "input": {
+    "audience": "engineering",
+    "format": "html",
+    "title": "Refresh postmortem",
+    "body": "## Summary\n\nRefresh races caused intermittent 401s."
+  }
+}

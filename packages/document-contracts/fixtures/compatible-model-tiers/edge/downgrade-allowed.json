@@ -1,0 +1,107 @@
+{
+  "description": "Explicitly allowed cross-tier fallback with a pinned policy.",
+  "input": {
+    "version": 1,
+    "tiers": [
+      {
+        "id": "frontier-architect",
+        "label": "Frontier Architect",
+        "models": [
+          {
+            "modelId": "claude-opus-5-5",
+            "driver": "claudeAgent"
+          },
+          {
+            "modelId": "gpt-6.2-sol",
+            "driver": "codex"
+          },
+          {
+            "modelId": "gemini-4-neon"
+          }
+        ]
+      },
+      {
+        "id": "coding-standard",
+        "label": "Coding / Fast",
+        "models": [
+          {
+            "modelId": "claude-sonnet-5-5"
+          },
+          {
+            "modelId": "kimi-code/k3.1-pro",
+            "driver": "acpRegistry:kimi-code"
+          },
+          {
+            "modelId": "glm-5.3",
+            "driver": "acpRegistry:glm-agent"
+          }
+        ]
+      },
+      {
+        "id": "ux-design",
+        "label": "UX Design",
+        "models": [
+          {
+            "modelId": "glm-5.3"
+          },
+          {
+            "modelId": "gemini-4-neon"
+          }
+        ]
+      }
+    ],
+    "routes": [
+      {
+        "taskType": "architecture",
+        "tierId": "frontier-architect",
+        "chain": [
+          {
+            "providerInstanceId": "claude_work",
+            "modelId": "claude-opus-5-5"
+          },
+          {
+            "providerInstanceId": "codex_work",
+            "modelId": "gpt-6.2-sol"
+          }
+        ],
+        "switching": {
+          "policy": "auto_within_tier",
+          "preemptiveThresholdPercent": 95,
+          "autoReturnOnRecovery": true,
+          "allowDowngradeAcrossTiers": false
+        },
+        "allowRoles": [
+          "architect",
+          "planner"
+        ]
+      },
+      {
+        "taskType": "coding",
+        "tierId": "coding-standard",
+        "chain": [
+          {
+            "providerInstanceId": "claude_work",
+            "modelId": "claude-sonnet-5-5"
+          },
+          {
+            "providerInstanceId": "kimi_main",
+            "modelId": "kimi-code/k3.1-pro"
+          },
+          {
+            "providerInstanceId": "ollama_local",
+            "modelId": "qwen3-coder:32b"
+          }
+        ],
+        "switching": {
+          "policy": "pin_never_switch",
+          "preemptiveThresholdPercent": 50,
+          "autoReturnOnRecovery": true,
+          "allowDowngradeAcrossTiers": true
+        },
+        "denyRoles": [
+          "ux-designer"
+        ]
+      }
+    ]
+  }
+}

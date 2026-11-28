@@ -1,0 +1,78 @@
+{
+  "$id": "urn:tamma:document-contracts:v1:triage-decision",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of the TriageDecision Typed Work Document (document type 'triage-decision').",
+  "properties": {
+    "classification": {
+      "additionalProperties": false,
+      "properties": {
+        "complexity": {
+          "enum": [
+            "trivial",
+            "small",
+            "medium",
+            "large",
+            "epic"
+          ],
+          "type": "string"
+        },
+        "priority": {
+          "enum": [
+            "urgent",
+            "high",
+            "medium",
+            "low",
+            "none"
+          ],
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "bug",
+            "feature",
+            "chore",
+            "docs",
+            "security",
+            "question"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "priority",
+        "complexity"
+      ],
+      "type": "object"
+    },
+    "disposition": {
+      "enum": [
+        "accept",
+        "defer",
+        "reject",
+        "duplicate",
+        "needs_info"
+      ],
+      "type": "string"
+    },
+    "duplicateOf": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "type": "string"
+    },
+    "reasoning": {
+      "maxLength": 8000,
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "classification",
+    "disposition",
+    "reasoning"
+  ],
+  "title": "TriageDecision",
+  "type": "object",
+  "x-tamma-contract-kind": "document",
+  "x-tamma-contract-version": "1.0.0"
+}

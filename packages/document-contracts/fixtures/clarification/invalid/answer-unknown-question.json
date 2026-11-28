@@ -1,0 +1,39 @@
+{
+  "description": "Resolution answers must reference declared questions.",
+  "layer": "semantic",
+  "expect": {
+    "code": "CLARIFICATION.UNRESOLVED_QUESTION",
+    "pointer": "/resolution/answers/1/questionId"
+  },
+  "input": {
+    "questions": [
+      {
+        "id": "q-1",
+        "type": "open",
+        "prompt": "What should happen to partial uploads when the session expires?"
+      },
+      {
+        "id": "q-2",
+        "type": "choice",
+        "prompt": "Which storage tier holds partial uploads?",
+        "options": [
+          "hot",
+          "cold"
+        ]
+      }
+    ],
+    "resolution": {
+      "answers": [
+        {
+          "questionId": "q-1",
+          "answer": "Resume after re-authentication for up to 24 hours."
+        },
+        {
+          "questionId": "q-7",
+          "answer": "hot"
+        }
+      ],
+      "clarifiedRequirement": "Partial uploads persist in hot storage for 24h and resume after re-authentication."
+    }
+  }
+}

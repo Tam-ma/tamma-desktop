@@ -1,0 +1,21 @@
+{
+  "description": "Unique cases bound to tasks.",
+  "input": {
+    "cases": [
+      {
+        "id": "TC1",
+        "taskId": "T1",
+        "behavior": "Concurrent refresh is single-flight",
+        "given": "An expired token",
+        "when": "50 callers request it",
+        "expected": "Exactly one refresh request is sent"
+      },
+      {
+        "id": "TC2",
+        "taskId": "T2",
+        "behavior": "Failed refresh backs off",
+        "expected": "Second attempt waits at least 500ms"
+      }
+    ]
+  }
+}

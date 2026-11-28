@@ -1,0 +1,49 @@
+{
+  "description": "AlwaysHuman (101) is not a user-settable dial value.",
+  "layer": "shape",
+  "expect": {
+    "code": "SHAPE.TOO_BIG",
+    "pointer": "/globalDial"
+  },
+  "input": {
+    "policyVersion": 1,
+    "policyGeneration": 7,
+    "globalDial": 101,
+    "documentOverrides": [
+      {
+        "documentType": "design",
+        "autonomy": 90,
+        "acceptor": "human",
+        "routingGuidance": "Architecture changes need owner sign-off."
+      },
+      {
+        "documentType": "prose",
+        "acceptor": "orchestrator"
+      }
+    ],
+    "groupAssignments": [
+      {
+        "group": "external-comms",
+        "minAutonomy": 95
+      },
+      {
+        "group": "deploy-control",
+        "enabled": false
+      }
+    ],
+    "actionAssignments": [
+      {
+        "actionKey": "tool:shell_execute",
+        "minAutonomy": 80,
+        "enabled": true
+      }
+    ],
+    "alwaysEscalate": [
+      {
+        "actionKey": "effect:git.push.force",
+        "source": "shipped",
+        "reason": "Force-push rewrites shared history."
+      }
+    ]
+  }
+}
