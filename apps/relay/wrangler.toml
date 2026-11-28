@@ -1,0 +1,49 @@
+# TammaDesktop zero-knowledge relay — Cloudflare Workers + per-host Durable Objects.
+#
+# Template only: no account id, routes, zone or secrets are committed.
+#   - account: set CLOUDFLARE_ACCOUNT_ID in your shell/CI (never in this file)
+#   - secrets: `wrangler secret put PUSH_GATEWAY_TOKEN [--env staging]`
+#   - custom domain: add a `routes` entry in your own untracked override
+# See ops/DEPLOY.md.
+
+name = "tamma-relay"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "HOST_RELAY"
+class_name = "HostRelayDO"
+
+# SQLite-backed Durable Objects (required for ctx.storage.sql).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["HostRelayDO"]
+
+[vars]
+# Optional: daemon-operated push gateway that turns { wakeCode } into an APNs/FCM wake.
+# PUSH_GATEWAY_URL = "https://push.example.invalid/v1/wake"
+# Optional: public origin for DPoP htu checks when served behind a proxy/custom domain.
+# RELAY_PUBLIC_ORIGIN = "https://relay.example.invalid"
+
+# Optional ingress gate (Workers Rate Limiting). Recommended for production;
+# the DO additionally enforces per-device connect/frame budgets.
+# [[ratelimits]]
+# name = "INGRESS_RATE_LIMITER"
+# namespace_id = "1001"
+# simple = { limit = 60, period = 60 }
+
+[observability]
+enabled = true
+
+# Staging runs the soak + packet-capture suites before production rotation.
+[env.staging]
+name = "tamma-relay-staging"
+
+[[env.staging.durable_objects.bindings]]
+name = "HOST_RELAY"
+class_name = "HostRelayDO"
+
+[[env.staging.migrations]]
+tag = "v1"
+new_sqlite_classes = ["HostRelayDO"]
