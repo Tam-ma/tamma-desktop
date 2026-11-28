@@ -1,0 +1,318 @@
+//! D4-2 lifecycle engine + bookmarks, D4-5 Task View CAS.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use common::{pending_task, respond, status, Harness};
+use serde_json::{json, Value};
+use tamma_workflows::documents::DocumentTypeKey as K;
+use tamma_workflows::ports::Scripted;
+
+fn start(wf: &tamma_workflows::Workflows, def: &str) -> Value {
+    wf.workflow_start(json!({"definition_id": def, "issue_id": "ISSUE-1", "project_id": "proj", "brief": "Add rate limiting."}), "local:test")
+        .unwrap()
+}
+
+fn no_duplicate_turns(h: &Harness) {
+    let mut seen = HashMap::new();
+    for c in h.agent.calls() {
+        *seen.entry(c.op_id.clone()).or_insert(0) += 1;
+    }
+    let dups: Vec<_> = seen.iter().filter(|(_, n)| **n > 1).collect();
+    assert!(dups.is_empty(), "duplicate provider turns: {dups:?}");
+}
+
+#[test]
+fn repair_review_revise_and_human_accept() {
+    let h = Harness::new();
+    let wf = h.open();
+    // Research: one invalid production → one bounded repair.
+    h.agent
+        .push_body(K::Findings, json!({"findings": "not an array"}));
+    // Plan review: request changes once, then approve the revision.
+    h.agent.push(K::Review, Scripted::Review {
+        verdict: "request_changes".into(),
+        issues: vec![json!({"id": "i-1", "severity": "major", "category": "correctness", "description": "Missing rollback task.", "proposedAction": "Add a rollback task."})],
+    });
+    let s = start(&wf, "adl.plan");
+    // Dial 75 < plan threshold 80 → the orchestrator routes acceptance to a human.
+    assert_eq!(s["status"], "waiting", "{s}");
+    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    assert_eq!(task["kind"], "acceptance");
+    assert_eq!(task["action_key"], "document-type:plan");
+    let r = respond(&wf, &task, "accept", json!({}));
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+
+    let calls = h.agent.calls();
+    let findings: Vec<_> = calls
+        .iter()
+        .filter(|c| c.document_type == K::Findings)
+        .collect();
+    assert_eq!(findings.len(), 2, "one repair turn");
+    assert!(
+        !findings[1].violations.is_empty(),
+        "repair turn carries violations"
+    );
+    let plans: Vec<_> = calls
+        .iter()
+        .filter(|c| c.document_type == K::Plan)
+        .collect();
+    assert_eq!(plans.len(), 2, "one revision round");
+    assert!(
+        plans[1].review_notes.iter().any(|n| n.contains("rollback")),
+        "review notes fed back"
+    );
+    no_duplicate_turns(&h);
+
+    // Lineage: two plan revisions, the second accepted, a review per round.
+    let st = status(&wf, s["workflow_id"].as_str().unwrap());
+    let plan_id = st["accepted"]["plan"].as_str().unwrap();
+    let lineage = wf
+        .document_lineage(json!({"document_id": plan_id}))
+        .unwrap();
+    let revisions = lineage["revisions"].as_array().unwrap();
+    assert_eq!(revisions.len(), 2, "{lineage}");
+    let doc = wf.document_get(json!({"document_id": plan_id})).unwrap();
+    assert_eq!(doc["state"], "accepted");
+    assert_eq!(doc["envelope"]["revision"], 2);
+    assert_eq!(doc["envelope"]["parentRevision"], 1);
+    let types = h.event_types();
+    for ty in [
+        "DOCUMENT.PRODUCE.RECORDED",
+        "DOCUMENT.VALIDATE.PASSED",
+        "WORKFLOW.LIFECYCLE.REPAIR_REQUESTED",
+        "DOCUMENT.REVISION.REQUESTED",
+        "DOCUMENT.REVIEW.APPROVED",
+        "WORKFLOW.ACCEPTANCE.REQUESTED",
+        "ORC.ACCEPTANCE.ROUTED",
+        "TASK.GATE.OPENED",
+        "LAWH.DECISION.PUBLISHED",
+        "TASK.GATE.RESOLVED",
+        "LAWH.DECISION.LOCKED",
+        "DOCUMENT.ACCEPT.RECORDED",
+        "WORKFLOW.RUN.COMPLETED",
+    ] {
+        assert!(types.iter().any(|t| t == ty), "missing {ty}");
+    }
+    // Self-accepted findings / ambiguity were routed by the orc without a task.
+    let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
+    assert!(routed
+        .iter()
+        .any(|r| r["decision"] == "self_accept" && r["documentType"] == "findings"));
+}
+
+#[test]
+fn typed_escalations_and_human_recovery() {
+    let h = Harness::new();
+    let wf = h.open();
+    for _ in 0..3 {
+        h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
+    }
+    let s = start(&wf, "adl.triage");
+    assert_eq!(s["status"], "waiting");
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "escalation");
+    assert_eq!(task["reason"], "ValidationExhausted");
+    // An escalated subject cannot be accepted, only revised or rejected.
+    let err = wf
+        .task_respond(json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "c-x", "response": "accept"}), "local:test")
+        .unwrap_err();
+    assert_eq!(err.code, tamma_core::ErrorCode::InvalidParams);
+    let r = respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Use the contract exactly."}),
+    );
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let triage_calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::TriageDecision)
+        .collect();
+    assert_eq!(triage_calls.len(), 4);
+    assert_eq!(
+        triage_calls[3].review_notes,
+        vec!["Use the contract exactly.".to_owned()]
+    );
+
+    // Ambiguity above threshold → typed escalation; reject ends the workflow.
+    h.agent.push_body(K::AmbiguityAssessment, json!({"score": 0.9, "threshold": 0.5, "ambiguities": [{"id": "a1", "kind": "scope", "description": "Which endpoints?", "impact": "high"}], "recommendation": "escalate"}));
+    let s = start(&wf, "adl.plan");
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["reason"], "AmbiguityAboveThreshold");
+    let r = respond(&wf, &task, "reject", json!({"reason": "out of scope"}));
+    assert_eq!(r["workflow"]["status"], "rejected");
+
+    // Panel disagreement (approve vs reject) is undecidable, never a hidden tie-break.
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "reject".into(),
+            issues: vec![],
+        },
+    );
+    let s = start(&wf, "adl.plan");
+    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    // Single reviewer rejecting → document rejected, workflow rejected.
+    assert!(task.is_null() || task["kind"] != "acceptance");
+    assert_eq!(
+        status(&wf, s["workflow_id"].as_str().unwrap())["status"],
+        "rejected"
+    );
+}
+
+#[test]
+fn clarification_gate_feeds_answers_forward() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push_body(K::AmbiguityAssessment, json!({"score": 0.4, "threshold": 0.5, "ambiguities": [{"id": "a1", "kind": "acceptance", "description": "What is the limit?", "impact": "medium"}], "recommendation": "clarify"}));
+    let s = start(&wf, "adl.plan");
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "clarification");
+    assert_eq!(task["subject"]["questions"][0]["questionId"], "a1");
+    let err = wf
+        .task_respond(json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "c-empty", "response": "accept"}), "local:test")
+        .unwrap_err();
+    assert!(err.message.contains("answers"));
+    respond(
+        &wf,
+        &task,
+        "accept",
+        json!({"answers": [{"questionId": "a1", "answer": "100 requests per minute"}]}),
+    );
+    let plan_call = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.document_type == K::Plan)
+        .expect("plan produced");
+    assert!(
+        plan_call.brief.contains("100 requests per minute"),
+        "{}",
+        plan_call.brief
+    );
+}
+
+#[test]
+fn competing_task_responses_first_completion_wins() {
+    let h = Harness::new();
+    let wf = Arc::new(h.open());
+    let s = start(&wf, "adl.plan");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let task = pending_task(&wf, &id);
+    let results: Vec<_> = std::thread::scope(|scope| {
+        (0..8)
+            .map(|i| {
+                let wf = wf.clone();
+                let task = task.clone();
+                scope.spawn(move || {
+                    wf.task_respond(
+                        json!({
+                            "task_id": task["task_id"],
+                            "expected_revision": task["revision"],
+                            "command_id": format!("race-{i}"),
+                            "response": if i % 2 == 0 { "accept" } else { "reject" },
+                            "wait": false,
+                        }),
+                        &format!("local:user-{i}"),
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|j| j.join().unwrap())
+            .collect()
+    });
+    let winners: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
+    assert_eq!(winners.len(), 1, "exactly one response wins: {results:?}");
+    for loser in results.iter().filter_map(|r| r.as_ref().err()) {
+        assert_eq!(loser.code, tamma_core::ErrorCode::Conflict);
+        assert_eq!(loser.stable_code(), Some("TASK.REVISION.CONFLICT"));
+    }
+    let winner = winners[0].as_ref().unwrap();
+    let winning_cmd = results.iter().position(Result::is_ok).unwrap();
+    // An identical retry of the winning command replays its receipt.
+    let replay = wf
+        .task_respond(
+            json!({
+                "task_id": task["task_id"],
+                "expected_revision": task["revision"],
+                "command_id": format!("race-{winning_cmd}"),
+                "response": if winning_cmd % 2 == 0 { "accept" } else { "reject" },
+                "wait": false,
+            }),
+            "local:retry",
+        )
+        .unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["task"], winner["task"]);
+    // The human gate's bookmark was consumed exactly once.
+    let consumed = h
+        .events_of("WORKFLOW.BOOKMARK.CONSUMED")
+        .into_iter()
+        .filter(|e| {
+            e["gate"] == "accept"
+                && e["consumed_by"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("local:")
+        })
+        .count();
+    assert_eq!(consumed, 1);
+    let final_status = wf.drive(&id).unwrap();
+    assert!(final_status == "completed" || final_status == "rejected");
+}
+
+#[test]
+fn fault_injection_resumes_from_latest_committed_state() {
+    for point in [
+        "lifecycle.produce.after_commit",
+        "lifecycle.validate.after_commit",
+        "lifecycle.review.after_commit",
+        "lifecycle.accept.after_open",
+        "workflow.stage.after_commit",
+    ] {
+        let h = Harness::new();
+        {
+            let wf = h.open();
+            wf.recover().unwrap();
+            h.faults.arm(point, 1);
+            let err = wf
+                .workflow_start(json!({"definition_id": "adl.plan", "issue_id": "ISSUE-9", "project_id": "proj"}), "local:test")
+                .unwrap_err();
+            assert_eq!(err.stable_code(), Some("FAULT.INJECTED"), "{point}");
+        } // "crash": the runtime is dropped mid-workflow.
+        let wf = h.open();
+        let report = wf.recover().unwrap();
+        assert_eq!(report["orc"]["boots"], 2, "{point}: orc restored");
+        let id = report["resumed"][0]["workflow_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{point}: nothing resumed: {report}"))
+            .to_owned();
+        assert_eq!(
+            report["resumed"][0]["status"], "waiting",
+            "{point}: {report}"
+        );
+        let task = pending_task(&wf, &id);
+        assert_eq!(task["kind"], "acceptance", "{point}");
+        let r = respond(&wf, &task, "accept", json!({}));
+        assert_eq!(r["workflow"]["status"], "completed", "{point}");
+        no_duplicate_turns(&h);
+        let plans = h
+            .agent
+            .calls()
+            .into_iter()
+            .filter(|c| c.document_type == K::Plan)
+            .count();
+        assert_eq!(plans, 1, "{point}: the plan was produced exactly once");
+        assert_eq!(wf.outbox_pending().unwrap(), 0);
+    }
+}

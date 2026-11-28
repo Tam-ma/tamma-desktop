@@ -1,0 +1,421 @@
+//! The [`Workflows`] service: the single owner of the workflow database, the outbox drain,
+//! the effect ports and restart recovery. Every public operation is synchronous (the daemon
+//! calls it from blocking threads); database transactions are short and never span an effect.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::Value;
+use tamma_core::{ErrorCode, RequestDigest};
+use tamma_providers::clock::{Clock, SystemClock};
+
+use crate::error::{Result, WorkflowError};
+use crate::events::{self, EventSink};
+use crate::ports::{
+    Agent, ChatModel, CommandRunner, Forge, Implementer, LocalChat, NoForge, ProcessRunner,
+    UnavailableAgent, UnavailableImplementer,
+};
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Bounded retry/round budgets (structural policy, recorded per lifecycle run).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// Repair turns after an invalid production (inner repair ring).
+    pub max_repairs: u32,
+    /// Revise → validate → review rounds after "request changes".
+    pub max_rounds: u32,
+    /// Fix → re-verify attempts after a failing local test run.
+    pub max_fix_attempts: u32,
+    /// Hard timeout of one local test command.
+    pub test_timeout: Duration,
+    /// Queued occurrences per schedule under `queue_one`.
+    pub max_queued_occurrences: u32,
+    /// Grace window: a cron occurrence older than this when evaluated is "missed".
+    pub misfire_grace_ms: i64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_repairs: 2,
+            max_rounds: 2,
+            max_fix_attempts: 2,
+            test_timeout: Duration::from_secs(600),
+            max_queued_occurrences: 1,
+            misfire_grace_ms: 60_000,
+        }
+    }
+}
+
+/// Effect ports used by the runtime.
+#[derive(Debug, Clone)]
+pub struct Ports {
+    pub agent: Arc<dyn Agent>,
+    pub implementer: Arc<dyn Implementer>,
+    pub runner: Arc<dyn CommandRunner>,
+    pub forge: Arc<dyn Forge>,
+    /// The resident orchestrator's chat model.
+    pub chat: Arc<dyn ChatModel>,
+    /// Daemon-managed Git worktrees (`None` when system git is unavailable).
+    pub workspace: Option<Arc<tamma_git::Workspace>>,
+    /// Provider accounts, quotas and costs for the orchestrator's read tools.
+    pub hub: Option<Arc<tamma_providers::ProviderHub>>,
+}
+
+impl Default for Ports {
+    fn default() -> Self {
+        Ports {
+            agent: Arc::new(UnavailableAgent),
+            implementer: Arc::new(UnavailableImplementer),
+            runner: Arc::new(ProcessRunner),
+            forge: Arc::new(NoForge),
+            chat: Arc::new(LocalChat),
+            workspace: None,
+            hub: None,
+        }
+    }
+}
+
+/// Named crash points for fault-injection tests. Arming a point makes the next pass through it
+/// fail *as if the daemon died there*: everything committed before it stays committed.
+#[derive(Debug, Default)]
+pub struct Faults {
+    armed: Mutex<HashMap<String, u32>>,
+}
+
+/// Every supported fault point.
+pub const FAULT_POINTS: &[&str] = &[
+    "lifecycle.produce.after_commit",
+    "lifecycle.validate.after_commit",
+    "lifecycle.review.after_commit",
+    "lifecycle.accept.after_open",
+    "workflow.stage.after_commit",
+    "effect.after_dispatch",
+    "schedule.after_claim",
+];
+
+impl Faults {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Faults::default())
+    }
+
+    /// Fails the next `times` passes through `point`.
+    pub fn arm(&self, point: &str, times: u32) {
+        lock(&self.armed).insert(point.to_owned(), times);
+    }
+
+    pub fn clear(&self) {
+        lock(&self.armed).clear();
+    }
+
+    pub(crate) fn hit(&self, point: &str) -> Result<()> {
+        let mut armed = lock(&self.armed);
+        match armed.get_mut(point) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                Err(WorkflowError::coded(
+                    ErrorCode::Internal,
+                    "FAULT.INJECTED",
+                    format!("injected fault at {point}"),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Construction parameters.
+#[derive(Debug, Clone)]
+pub struct WorkflowsConfig {
+    /// `TAMMA_HOME/workflows`.
+    pub dir: PathBuf,
+    pub ports: Ports,
+    pub clock: Arc<dyn Clock>,
+    pub faults: Arc<Faults>,
+    pub limits: Limits,
+    /// Drive recovered workflows during [`Workflows::recover`].
+    pub resume_on_recover: bool,
+}
+
+impl WorkflowsConfig {
+    pub fn new(dir: PathBuf) -> Self {
+        WorkflowsConfig {
+            dir,
+            ports: Ports::default(),
+            clock: Arc::new(SystemClock),
+            faults: Faults::new(),
+            limits: Limits::default(),
+            resume_on_recover: true,
+        }
+    }
+
+    pub fn for_state_root(root: &tamma_core::StateRoot) -> Self {
+        Self::new(root.path().join("workflows"))
+    }
+}
+
+/// Asks the host to drive a workflow in the background (the daemon spawns a blocking task).
+pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
+
+/// The workflow runtime.
+pub struct Workflows {
+    conn: Mutex<Connection>,
+    sink: EventSink,
+    flush_lock: Mutex<()>,
+    pub(crate) cfg: WorkflowsConfig,
+    /// Workflows being driven → "another drive was requested meanwhile".
+    pub(crate) driving: Mutex<HashMap<String, bool>>,
+    /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
+    pub(crate) drive_done: Condvar,
+    kicker: Mutex<Option<Kicker>>,
+}
+
+impl std::fmt::Debug for Workflows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Workflows")
+            .field("dir", &self.cfg.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Workflows {
+    /// Opens the database (WAL recovery + migrations) without running recovery.
+    pub fn open(cfg: WorkflowsConfig, sink: EventSink) -> Result<Self> {
+        std::fs::create_dir_all(&cfg.dir)
+            .map_err(|e| WorkflowError::internal(format!("creating workflow dir: {e}")))?;
+        let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"))?;
+        Ok(Workflows {
+            conn: Mutex::new(conn),
+            sink,
+            flush_lock: Mutex::new(()),
+            cfg,
+            driving: Mutex::new(HashMap::new()),
+            drive_done: Condvar::new(),
+            kicker: Mutex::new(None),
+        })
+    }
+
+    /// Installs the background driver used by non-waiting starts, responses and schedules.
+    pub fn set_kicker(&self, kicker: Kicker) {
+        *lock(&self.kicker) = Some(kicker);
+    }
+
+    /// Requests a background drive (no-op without a kicker: callers then drive inline).
+    pub(crate) fn kick(&self, workflow_id: &str) {
+        let kicker = lock(&self.kicker).clone();
+        if let Some(k) = kicker {
+            k(workflow_id.to_owned());
+        }
+    }
+
+    pub fn config(&self) -> &WorkflowsConfig {
+        &self.cfg
+    }
+
+    pub fn faults(&self) -> &Arc<Faults> {
+        &self.cfg.faults
+    }
+
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.cfg.clock.now_ms()
+    }
+
+    /// UTC RFC 3339 millisecond timestamp from the injectable clock.
+    pub(crate) fn now(&self) -> String {
+        rfc3339_ms(self.now_ms())
+    }
+
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction, then drains the outbox.
+    pub(crate) fn tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let out = {
+            let mut conn = lock(&self.conn);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            out
+        };
+        self.flush();
+        Ok(out)
+    }
+
+    /// Runs a read-only closure against the connection.
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = lock(&self.conn);
+        f(&conn)
+    }
+
+    /// Delivers committed outbox events to the sink in commit order. Returns how many were
+    /// delivered; stops at the first sink failure (retried on the next flush).
+    pub fn flush(&self) -> usize {
+        let _guard = lock(&self.flush_lock);
+        let mut delivered = 0;
+        loop {
+            let batch = match self.read(|c| events::pending(c, 64)) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading the workflow outbox failed");
+                    return delivered;
+                }
+            };
+            if batch.is_empty() {
+                return delivered;
+            }
+            for (id, event) in batch {
+                if let Err(e) = (self.sink)(&event) {
+                    tracing::warn!(error = %e, event_type = %event.event_type, "event sink rejected an outbox event; will retry");
+                    return delivered;
+                }
+                if let Err(e) = self.read(|c| events::mark_delivered(c, id)) {
+                    tracing::warn!(error = %e, "marking an outbox event delivered failed");
+                    return delivered;
+                }
+                delivered += 1;
+            }
+        }
+    }
+
+    /// Undelivered outbox depth (diagnostics).
+    pub fn outbox_pending(&self) -> Result<usize> {
+        self.read(|c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
+    }
+
+    /// Restart recovery: re-delivers the outbox, boots the resident orchestrator, marks
+    /// interrupted schedule claims `unknown`, redelivers pending acceptance requests and drives
+    /// workflows that were mid-stage when the daemon stopped.
+    pub fn recover(&self) -> Result<Value> {
+        self.flush();
+        let orc = self.orc_boot()?;
+        let unknown = self.schedule_recover()?;
+        let rerouted = self.redeliver_acceptance()?;
+        let mut resumed = Vec::new();
+        if self.cfg.resume_on_recover {
+            for wf in self.running_workflows()? {
+                match self.drive(&wf) {
+                    Ok(status) => {
+                        resumed.push(serde_json::json!({"workflow_id": wf, "status": status}))
+                    }
+                    Err(e) => {
+                        tracing::warn!(workflow_id = %wf, error = %e, "workflow resume failed");
+                        resumed.push(serde_json::json!({"workflow_id": wf, "error": e.message}));
+                    }
+                }
+            }
+        }
+        Ok(serde_json::json!({
+            "orc": orc,
+            "schedule_unknown": unknown,
+            "acceptance_redelivered": rerouted,
+            "resumed": resumed,
+        }))
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub fn rfc3339_ms(ms: i64) -> String {
+    let t = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    t.format(&fmt)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00.000Z".into())
+}
+
+/// Idempotency receipt lookup: same `(scope, command_id)` + same digest replays the stored
+/// response; a different digest is an ID-reuse error.
+pub(crate) fn receipt_lookup(
+    tx: &Connection,
+    scope: &str,
+    command_id: &str,
+    params_value: &Value,
+) -> Result<(String, Option<Value>)> {
+    let digest = RequestDigest::compute(scope, params_value)
+        .as_str()
+        .to_owned();
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT digest, response FROM receipts WHERE scope = ?1 AND command_id = ?2",
+            params![scope, command_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((d, _)) if d != digest => Err(WorkflowError::new(
+            ErrorCode::CommandIdReuse,
+            format!("command_id {command_id} was already used with different parameters"),
+        )),
+        Some((_, response)) => Ok((digest, Some(serde_json::from_str(&response)?))),
+        None => Ok((digest, None)),
+    }
+}
+
+pub(crate) fn receipt_store(
+    tx: &Connection,
+    scope: &str,
+    command_id: &str,
+    digest: &str,
+    response: &Value,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            scope,
+            command_id,
+            digest,
+            serde_json::to_string(response)?,
+            tamma_core::now_rfc3339()
+        ],
+    )?;
+    Ok(())
+}
+
+/// A fresh UUIDv7 string.
+pub(crate) fn new_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+/// Bounds and validates a client-supplied identifier (`StableId` grammar).
+pub(crate) fn stable_id(field: &str, v: &str) -> Result<()> {
+    if crate::documents::schemas::is_stable_id(v) {
+        Ok(())
+    } else {
+        Err(WorkflowError::invalid(format!(
+            "`{field}` must be a stable identifier ([A-Za-z0-9][A-Za-z0-9._:-]{{0,127}})"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_are_contract_utc() {
+        let s = rfc3339_ms(1_764_324_000_123);
+        assert!(s.ends_with('Z') && s.contains(".123"), "{s}");
+        assert!(crate::documents::shape::is_utc_timestamp(&s));
+    }
+
+    #[test]
+    fn faults_fire_exactly_n_times() {
+        let f = Faults::default();
+        f.arm("x", 1);
+        assert!(f.hit("x").is_err());
+        assert!(f.hit("x").is_ok());
+        assert!(f.hit("y").is_ok());
+    }
+}

@@ -46,6 +46,15 @@ pub struct DaemonConfig {
     pub pty: tamma_pty::SupervisorConfig,
     /// Provider hub settings (default `TAMMA_HOME/providers`, official harness drivers).
     pub providers: tamma_providers::HubConfig,
+    /// Workflow runtime settings (default `TAMMA_HOME/workflows`). Its `ports` are used only
+    /// when `workflow_ports_injected` is set; otherwise the daemon binds production ports
+    /// (provider-backed agents and orchestrator chat when a provider hub is open).
+    pub workflows: tamma_workflows::WorkflowsConfig,
+    /// Use `workflows.ports` as given (deterministic tests). Unset workspace / hub ports are
+    /// still filled from the daemon's own services.
+    pub workflow_ports_injected: bool,
+    /// Schedule ticker period (`None` disables the background ticker).
+    pub schedule_tick: Option<Duration>,
 }
 
 impl DaemonConfig {
@@ -59,6 +68,9 @@ impl DaemonConfig {
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
             providers: tamma_providers::HubConfig::for_state_root(&state_root),
+            workflows: tamma_workflows::WorkflowsConfig::for_state_root(&state_root),
+            workflow_ports_injected: false,
+            schedule_tick: Some(Duration::from_secs(30)),
             state_root,
         }
     }
@@ -163,12 +175,22 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.pty = pty;
     server_state.workspace = workspace;
     server_state.providers = open_providers(&store, config.providers.clone()).await;
+    server_state.workflows = open_workflows(
+        &store,
+        &config,
+        server_state.workspace.clone(),
+        server_state.providers.clone(),
+    )
+    .await;
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
     let state = Arc::new(server_state);
+    if let Some(wf) = state.workflows.clone() {
+        start_workflow_background(wf, config.schedule_tick, shutdown.clone());
+    }
     tracing::info!(pid = info.pid, endpoint = %info.endpoint.display(), store_id = %info.store_id, "tammad ready");
     let task = tokio::spawn(serve(state, listener, lock, config));
     Ok(RunningDaemon {
@@ -254,6 +276,95 @@ async fn open_providers(
     }
 }
 
+/// Opens the workflow runtime (documents, lifecycle, orchestrator, governance, schedules). A
+/// corrupt workflow database disables the D4 methods instead of failing daemon startup.
+async fn open_workflows(
+    store: &Store,
+    config: &DaemonConfig,
+    workspace: Option<Arc<tamma_git::Workspace>>,
+    hub: Option<Arc<tamma_providers::ProviderHub>>,
+) -> Option<Arc<tamma_workflows::Workflows>> {
+    let mut cfg = config.workflows.clone();
+    if !config.workflow_ports_injected {
+        cfg.ports = tamma_workflows::Ports::default();
+        if let Some(hub) = &hub {
+            cfg.ports.agent = Arc::new(tamma_workflows::ports::HubAgent::new(hub.clone()));
+            cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone()));
+        }
+    }
+    if cfg.ports.workspace.is_none() {
+        cfg.ports.workspace = workspace;
+    }
+    if cfg.ports.hub.is_none() {
+        cfg.ports.hub = hub;
+    }
+    let sink = tamma_workflows::store_sink(store.clone());
+    match tokio::task::spawn_blocking(move || tamma_workflows::Workflows::open(cfg, sink)).await {
+        Ok(Ok(wf)) => {
+            let wf = Arc::new(wf);
+            // Background drives for non-waiting starts, responses and scheduled dispatches.
+            let handle = tokio::runtime::Handle::current();
+            let weak = Arc::downgrade(&wf);
+            wf.set_kicker(Arc::new(move |workflow_id: String| {
+                let weak = weak.clone();
+                handle.spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.drive(&workflow_id) {
+                            tracing::warn!(workflow_id, error = %e, "background workflow drive failed");
+                        }
+                    }
+                });
+            }));
+            Some(wf)
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "workflows disabled");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "workflow startup task failed");
+            None
+        }
+    }
+}
+
+/// Restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
+/// redelivery, resuming interrupted workflows) and the schedule ticker, both off the request
+/// path.
+fn start_workflow_background(
+    wf: Arc<tamma_workflows::Workflows>,
+    tick: Option<Duration>,
+    shutdown: CancellationToken,
+) {
+    let recovering = wf.clone();
+    let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
+        Ok(report) => tracing::info!(%report, "workflow runtime recovered"),
+        Err(e) => tracing::warn!(error = %e, "workflow recovery failed"),
+    });
+    let Some(period) = tick else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _ = recovery.await;
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let wf = wf.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = wf.schedule_tick() {
+                            tracing::warn!(error = %e, "schedule tick failed");
+                        }
+                    })
+                    .await;
+                }
+            }
+        }
+    });
+}
+
 async fn reject_overloaded(stream: crate::ipc::transport::BoxStream) {
     use futures_util::SinkExt;
     let mut framed = tokio_util::codec::FramedWrite::new(stream, FrameCodec::default());
@@ -313,6 +424,11 @@ async fn serve(
     // Stop owned terminals (and record their exits) before the store closes.
     let pty = state.pty.clone();
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    // Deliver any committed workflow events before the store closes (the rest redeliver at
+    // the next start).
+    if let Some(wf) = state.workflows.clone() {
+        let _ = tokio::task::spawn_blocking(move || wf.flush()).await;
+    }
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     listener.cleanup();

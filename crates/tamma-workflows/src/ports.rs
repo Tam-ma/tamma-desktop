@@ -1,0 +1,886 @@
+//! Effect ports. The workflow scheduler is the deterministic execution owner; everything that
+//! talks to a model, the filesystem, a process or a forge goes through one of these traits and
+//! runs **outside** SQLite transactions.
+//!
+//! | Port | Production | Deterministic test double |
+//! |---|---|---|
+//! | [`Agent`] (produce / review documents) | [`HubAgent`] over `tamma-providers` | [`ScriptedAgent`] |
+//! | [`Implementer`] (edit code in a worktree) | [`UnavailableImplementer`] until harness tool turns land | [`ScriptedImplementer`] |
+//! | [`CommandRunner`] (local tests) | [`ProcessRunner`] (argv only, no shell, cleared env) | any closure-backed impl |
+//! | [`Forge`] (push / PR / merge) | [`NoForge`] until D6 connectors land | [`RecordingForge`] |
+//! | [`ChatModel`] (orchestrator chat turns) | [`HubChat`] over `tamma-providers` | [`ScriptedChat`] / [`LocalChat`] |
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Debug;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::documents::{examples, prompt_contract, DocumentTypeKey, Violation};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A failed effect call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
+pub struct PortError {
+    pub message: String,
+    /// The same logical operation may be retried.
+    pub retryable: bool,
+    /// The external effect may have happened (reconcile before retry).
+    #[serde(default)]
+    pub outcome_unknown: bool,
+}
+
+impl PortError {
+    pub fn fatal(message: impl Into<String>) -> Self {
+        PortError {
+            message: message.into(),
+            retryable: false,
+            outcome_unknown: false,
+        }
+    }
+
+    pub fn retryable(message: impl Into<String>) -> Self {
+        PortError {
+            message: message.into(),
+            retryable: true,
+            outcome_unknown: false,
+        }
+    }
+}
+
+/// A pinned input document handed to a producer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentInput {
+    pub document_id: String,
+    pub document_type: DocumentTypeKey,
+    pub body: Value,
+}
+
+/// A review subject (`<kind>:<id>@<revision>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    pub kind: String,
+    pub id: String,
+    pub revision: String,
+}
+
+impl Subject {
+    pub fn key(&self) -> String {
+        format!("{}:{}@{}", self.kind, self.id, self.revision)
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({"kind": self.kind, "id": self.id, "revision": self.revision})
+    }
+}
+
+/// One produce/review turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentRequest {
+    /// Stable operation id: retries of the same logical turn reuse it.
+    pub op_id: String,
+    pub workflow_id: String,
+    pub project_id: String,
+    pub issue_id: String,
+    pub role: String,
+    pub action: String,
+    pub document_type: DocumentTypeKey,
+    pub brief: String,
+    pub inputs: Vec<AgentInput>,
+    #[serde(default)]
+    pub previous: Option<Value>,
+    #[serde(default)]
+    pub violations: Vec<Violation>,
+    #[serde(default)]
+    pub review_notes: Vec<String>,
+    #[serde(default)]
+    pub subject: Option<Subject>,
+    pub attempt: u32,
+    pub round: u32,
+}
+
+impl AgentRequest {
+    /// The bounded prompt sent to a model (contract + brief + pinned inputs + repair context).
+    pub fn render_prompt(&self) -> String {
+        const MAX_INPUT: usize = 16 * 1024;
+        let mut out = prompt_contract(self.document_type);
+        out.push_str(&format!(
+            "\nRole: {} / action: {}\n",
+            self.role, self.action
+        ));
+        out.push_str(&format!(
+            "Issue: {}\nBrief: {}\n",
+            self.issue_id, self.brief
+        ));
+        if let Some(s) = &self.subject {
+            out.push_str(&format!("Review subject: {}\n", s.key()));
+        }
+        for input in &self.inputs {
+            let mut body = input.body.to_string();
+            if body.len() > MAX_INPUT {
+                let mut cut = MAX_INPUT;
+                while !body.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                body.truncate(cut);
+                body.push_str("…[truncated]");
+            }
+            out.push_str(&format!(
+                "Input {} ({}): {body}\n",
+                input.document_id, input.document_type
+            ));
+        }
+        if let Some(prev) = &self.previous {
+            out.push_str(&format!("Previous output: {prev}\n"));
+        }
+        for v in &self.violations {
+            out.push_str(&format!(
+                "Violation {} at {}: {}\n",
+                v.code, v.pointer, v.message
+            ));
+        }
+        for n in &self.review_notes {
+            out.push_str(&format!("Review note: {n}\n"));
+        }
+        out.push_str("Reply with only the JSON object.\n");
+        out
+    }
+}
+
+/// What a producer returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentOutput {
+    /// Parsed JSON body, or `None` when the model did not return a JSON object.
+    pub body: Option<Value>,
+    pub raw: String,
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
+    #[serde(default)]
+    pub native_thread_id: Option<String>,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+/// Produces or reviews typed documents.
+pub trait Agent: Send + Sync + Debug {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError>;
+}
+
+/// Extracts the outermost JSON object from model output.
+pub fn extract_json_object(raw: &str) -> Option<Value> {
+    if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(raw.trim()) {
+        return Some(v);
+    }
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    (end > start)
+        .then(|| serde_json::from_str::<Value>(&raw[start..=end]).ok())
+        .flatten()
+        .filter(Value::is_object)
+}
+
+/// Provider-backed agent: one fenced `tamma-providers` turn per request, routed by role.
+#[derive(Debug, Clone)]
+pub struct HubAgent {
+    hub: Arc<tamma_providers::ProviderHub>,
+}
+
+impl HubAgent {
+    pub fn new(hub: Arc<tamma_providers::ProviderHub>) -> Self {
+        HubAgent { hub }
+    }
+}
+
+impl Agent for HubAgent {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        let spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+            "workflow_id": req.workflow_id,
+            "input": req.render_prompt(),
+            "project_id": req.project_id,
+            "role": req.role,
+            "task_type": req.document_type.wire(),
+            "phase": req.action,
+            "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
+            "max_output_tokens": 8192,
+        }))
+        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        let v = self
+            .hub
+            .run_turn(spec)
+            .map_err(|e| PortError::retryable(e.message))?;
+        if v["status"] != "completed" {
+            return Err(PortError {
+                message: format!("provider turn {}", v["status"].as_str().unwrap_or("failed")),
+                retryable: true,
+                outcome_unknown: v["reconcile_required"] == true,
+            });
+        }
+        let raw = v["output"].as_str().unwrap_or_default().to_owned();
+        Ok(AgentOutput {
+            body: extract_json_object(&raw),
+            raw,
+            provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
+            native_thread_id: v["native_thread_id"].as_str().map(str::to_owned),
+            output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
+        })
+    }
+}
+
+/// An agent that always fails (no provider account is available).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableAgent;
+
+impl Agent for UnavailableAgent {
+    fn run(&self, _req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        Err(PortError::retryable(
+            "no provider account is available for workflow agents",
+        ))
+    }
+}
+
+/// Scripted output for one call.
+#[derive(Debug, Clone)]
+pub enum Scripted {
+    Body(Value),
+    Raw(String),
+    Fail(PortError),
+    /// A contract-valid Review of the request's exact subject with this verdict and issues.
+    Review {
+        verdict: String,
+        issues: Vec<Value>,
+    },
+}
+
+/// Deterministic agent: per-document-type queues, falling back to contract-valid defaults
+/// derived from the golden examples (reviews approve their exact subject; test specs bind one
+/// case to each planned task).
+#[derive(Debug, Default)]
+pub struct ScriptedAgent {
+    queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
+    calls: Mutex<Vec<AgentRequest>>,
+}
+
+impl ScriptedAgent {
+    pub fn new() -> Arc<Self> {
+        Arc::new(ScriptedAgent::default())
+    }
+
+    pub fn push(&self, key: DocumentTypeKey, s: Scripted) {
+        lock(&self.queues).entry(key).or_default().push_back(s);
+    }
+
+    pub fn push_body(&self, key: DocumentTypeKey, body: Value) {
+        self.push(key, Scripted::Body(body));
+    }
+
+    /// Every request received, in order.
+    pub fn calls(&self) -> Vec<AgentRequest> {
+        lock(&self.calls).clone()
+    }
+
+    /// Default contract-valid body for a request.
+    pub fn default_body(req: &AgentRequest) -> Value {
+        let mut body = examples::valid_example(req.document_type);
+        match req.document_type {
+            DocumentTypeKey::Review => {
+                let subject = req.subject.clone().unwrap_or(Subject {
+                    kind: "document".into(),
+                    id: "unknown".into(),
+                    revision: "1".into(),
+                });
+                body = json!({
+                    "subject": subject.to_value(),
+                    "verdict": "approve",
+                    "summary": format!("Reviewed {} for {}.", subject.key(), req.issue_id),
+                    "issues": [],
+                });
+            }
+            DocumentTypeKey::TestSpec => {
+                let tasks: Vec<String> = req
+                    .inputs
+                    .iter()
+                    .filter(|i| i.document_type == DocumentTypeKey::Plan)
+                    .flat_map(|i| {
+                        i.body["tasks"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|t| t["id"].as_str().map(str::to_owned))
+                    })
+                    .collect();
+                if !tasks.is_empty() {
+                    body = json!({"cases": tasks.iter().map(|t| json!({
+                        "id": format!("TC-{t}"),
+                        "taskId": t,
+                        "behavior": format!("Task {t} behaves as planned."),
+                        "expected": "The behavior is observable in the test run.",
+                    })).collect::<Vec<_>>()});
+                }
+            }
+            DocumentTypeKey::Clarification => {
+                if let Some(o) = body.as_object_mut() {
+                    o.remove("resolution");
+                }
+            }
+            _ => {}
+        }
+        body
+    }
+}
+
+impl Agent for ScriptedAgent {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        lock(&self.calls).push(req.clone());
+        let next = lock(&self.queues)
+            .get_mut(&req.document_type)
+            .and_then(VecDeque::pop_front);
+        let (body, raw) = match next {
+            Some(Scripted::Fail(e)) => return Err(e),
+            Some(Scripted::Raw(raw)) => (extract_json_object(&raw), raw),
+            Some(Scripted::Body(b)) => (Some(b.clone()), b.to_string()),
+            Some(Scripted::Review { verdict, issues }) => {
+                let mut b = Self::default_body(req);
+                b["verdict"] = json!(verdict);
+                b["issues"] = json!(issues);
+                (Some(b.clone()), b.to_string())
+            }
+            None => {
+                let b = Self::default_body(req);
+                (Some(b.clone()), b.to_string())
+            }
+        };
+        Ok(AgentOutput {
+            body,
+            raw,
+            provider_instance_id: Some("scripted".into()),
+            native_thread_id: Some(format!("scripted-{}", req.op_id)),
+            output_tokens: 16,
+        })
+    }
+}
+
+/// Coding phase inside a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImplementPhase {
+    /// Write failing tests first.
+    Red,
+    /// Make them pass.
+    Green,
+    /// Fix after a failing verification, guided by a Diagnosis.
+    Fix,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImplementRequest {
+    pub workflow_id: String,
+    pub worktree_path: PathBuf,
+    pub phase: ImplementPhase,
+    pub plan: Value,
+    #[serde(default)]
+    pub test_spec: Option<Value>,
+    #[serde(default)]
+    pub diagnosis: Option<Value>,
+    pub attempt: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImplementReport {
+    pub changed_files: Vec<String>,
+    pub summary: String,
+}
+
+/// Edits code inside a daemon-managed worktree.
+pub trait Implementer: Send + Sync + Debug {
+    fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError>;
+}
+
+/// No coding agent is bound: implementation stages escalate instead of pretending.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableImplementer;
+
+impl Implementer for UnavailableImplementer {
+    fn implement(&self, _req: &ImplementRequest) -> Result<ImplementReport, PortError> {
+        Err(PortError::fatal(
+            "no coding agent is bound to worktree implementation stages",
+        ))
+    }
+}
+
+/// `(relative path, contents)` pairs written by one scripted phase.
+pub type ScriptedFiles = Vec<(String, String)>;
+
+/// Writes scripted files per phase (queued per phase, in order).
+#[derive(Debug, Default)]
+pub struct ScriptedImplementer {
+    queues: Mutex<HashMap<ImplementPhase, VecDeque<ScriptedFiles>>>,
+    calls: Mutex<Vec<ImplementRequest>>,
+}
+
+impl ScriptedImplementer {
+    pub fn new() -> Arc<Self> {
+        Arc::new(ScriptedImplementer::default())
+    }
+
+    pub fn on(&self, phase: ImplementPhase, files: &[(&str, &str)]) {
+        lock(&self.queues).entry(phase).or_default().push_back(
+            files
+                .iter()
+                .map(|(p, c)| ((*p).to_owned(), (*c).to_owned()))
+                .collect(),
+        );
+    }
+
+    pub fn calls(&self) -> Vec<ImplementRequest> {
+        lock(&self.calls).clone()
+    }
+}
+
+/// Resolves `rel` strictly inside `root` (no absolute paths, no `..`).
+pub fn contained(root: &Path, rel: &str) -> Option<PathBuf> {
+    let p = Path::new(rel);
+    if rel.is_empty()
+        || p.components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    Some(root.join(p))
+}
+
+impl Implementer for ScriptedImplementer {
+    fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
+        lock(&self.calls).push(req.clone());
+        let files = lock(&self.queues)
+            .get_mut(&req.phase)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_default();
+        let mut changed = Vec::new();
+        for (rel, contents) in files {
+            let path = contained(&req.worktree_path, &rel)
+                .ok_or_else(|| PortError::fatal(format!("path escapes the worktree: {rel}")))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| PortError::fatal(e.to_string()))?;
+            }
+            std::fs::write(&path, contents).map_err(|e| PortError::fatal(e.to_string()))?;
+            changed.push(rel);
+        }
+        Ok(ImplementReport {
+            summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
+            changed_files: changed,
+        })
+    }
+}
+
+/// Result of a local command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutcome {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    /// Last bytes of combined stdout/stderr (bounded).
+    pub output_tail: String,
+}
+
+impl CommandOutcome {
+    pub fn passed(&self) -> bool {
+        self.exit_code == Some(0) && !self.timed_out
+    }
+}
+
+/// Runs a declared argv in a worktree.
+pub trait CommandRunner: Send + Sync + Debug {
+    fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome;
+}
+
+/// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
+/// environment except `PATH`, stdin closed, bounded output tail, hard timeout.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcessRunner;
+
+const TAIL_BYTES: usize = 8 * 1024;
+
+fn tail(bytes: &[u8]) -> String {
+    let start = bytes.len().saturating_sub(TAIL_BYTES);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+impl CommandRunner for ProcessRunner {
+    fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
+        let Some((program, args)) = argv.split_first() else {
+            return CommandOutcome {
+                exit_code: None,
+                timed_out: false,
+                output_tail: "empty command".into(),
+            };
+        };
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let child = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                return CommandOutcome {
+                    exit_code: None,
+                    timed_out: false,
+                    output_tail: format!("spawn failed: {e}"),
+                }
+            }
+        };
+        let readers: Vec<_> = [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|mut r| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = r.read_to_end(&mut buf);
+                buf
+            })
+        })
+        .collect();
+        let deadline = Instant::now() + timeout;
+        let (exit_code, timed_out) = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break (status.code(), false),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break (None, true);
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break (None, false),
+            }
+        };
+        let mut combined = Vec::new();
+        for r in readers {
+            combined.extend(r.join().unwrap_or_default());
+        }
+        CommandOutcome {
+            exit_code,
+            timed_out,
+            output_tail: tail(&combined),
+        }
+    }
+}
+
+/// Deterministic runner: queued outcomes (`true` = pass), then passing; records each call.
+#[derive(Debug, Default)]
+pub struct ScriptedRunner {
+    queue: Mutex<VecDeque<bool>>,
+    calls: Mutex<Vec<(PathBuf, Vec<String>)>>,
+}
+
+impl ScriptedRunner {
+    pub fn new() -> Arc<Self> {
+        Arc::new(ScriptedRunner::default())
+    }
+
+    /// Queues the next outcomes in order.
+    pub fn outcomes(&self, results: &[bool]) {
+        lock(&self.queue).extend(results.iter().copied());
+    }
+
+    pub fn calls(&self) -> Vec<(PathBuf, Vec<String>)> {
+        lock(&self.calls).clone()
+    }
+}
+
+impl CommandRunner for ScriptedRunner {
+    fn run(&self, cwd: &Path, argv: &[String], _timeout: Duration) -> CommandOutcome {
+        lock(&self.calls).push((cwd.to_path_buf(), argv.to_vec()));
+        let pass = lock(&self.queue).pop_front().unwrap_or(true);
+        CommandOutcome {
+            exit_code: Some(if pass { 0 } else { 1 }),
+            timed_out: false,
+            output_tail: if pass {
+                "test result: ok".into()
+            } else {
+                "test result: FAILED (1 failed)".into()
+            },
+        }
+    }
+}
+
+/// A governed external effect request (push / PR / merge).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectRequest {
+    /// Stable idempotency key (`<workflow>:<stage>:<generation>`).
+    pub effect_key: String,
+    pub action_key: String,
+    pub workflow_id: String,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub previous: Option<Value>,
+}
+
+/// Remote forge (Git push, pull requests, merges).
+pub trait Forge: Send + Sync + Debug {
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError>;
+    /// Looks the effect up remotely by its idempotency key after an ambiguous dispatch.
+    fn reconcile(&self, effect_key: &str) -> Option<Value>;
+}
+
+/// No forge connector is configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoForge;
+
+impl Forge for NoForge {
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        Err(PortError::fatal(format!(
+            "no forge connector is configured for {}",
+            req.action_key
+        )))
+    }
+
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+}
+
+/// Idempotent in-memory forge that records every effect.
+#[derive(Debug, Default)]
+pub struct RecordingForge {
+    done: Mutex<Vec<(EffectRequest, Value)>>,
+}
+
+impl RecordingForge {
+    pub fn new() -> Arc<Self> {
+        Arc::new(RecordingForge::default())
+    }
+
+    /// Distinct effects performed, in order.
+    pub fn performed(&self) -> Vec<(EffectRequest, Value)> {
+        lock(&self.done).clone()
+    }
+}
+
+impl Forge for RecordingForge {
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        let mut done = lock(&self.done);
+        if let Some((_, v)) = done.iter().find(|(r, _)| r.effect_key == req.effect_key) {
+            return Ok(v.clone());
+        }
+        let n = done.len() + 1;
+        let result = match req.action_key.as_str() {
+            "effect:git.push" => json!({"pushed": req.branch, "head": req.head}),
+            "effect:forge.pr.create" => json!({"number": n, "url": format!("local://pr/{n}")}),
+            "effect:forge.pr.merge" => json!({"merged": true, "pr": req.previous}),
+            other => json!({"performed": other}),
+        };
+        done.push((req.clone(), result.clone()));
+        Ok(result)
+    }
+
+    fn reconcile(&self, effect_key: &str) -> Option<Value> {
+        lock(&self.done)
+            .iter()
+            .find(|(r, _)| r.effect_key == effect_key)
+            .map(|(_, v)| v.clone())
+    }
+}
+
+/// One orchestrator chat turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatRequest {
+    pub message_id: String,
+    pub project_id: String,
+    /// Bounded, grounded prompt (status context + toolset + the user's text).
+    pub prompt: String,
+    pub text: String,
+}
+
+/// A tool call proposed by the model (executed only through the governed gateway).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+/// The model's reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatReply {
+    pub text: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+/// The orchestrator's model.
+pub trait ChatModel: Send + Sync + Debug {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError>;
+}
+
+/// Provider-backed chat: one `tamma-providers` turn with role `orchestrator`. A reply line that
+/// is a JSON object `{"tool": …, "args": …}` is a proposed tool call.
+#[derive(Debug, Clone)]
+pub struct HubChat {
+    hub: Arc<tamma_providers::ProviderHub>,
+}
+
+impl HubChat {
+    pub fn new(hub: Arc<tamma_providers::ProviderHub>) -> Self {
+        HubChat { hub }
+    }
+}
+
+impl ChatModel for HubChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+            "workflow_id": format!("orc-{}", req.project_id),
+            "input": req.prompt,
+            "project_id": req.project_id,
+            "role": "orchestrator",
+            "task_type": "chat",
+            "phase": "chat",
+            "task": "orchestrator chat",
+            "max_output_tokens": 4096,
+        }))
+        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        let v = self
+            .hub
+            .run_turn(spec)
+            .map_err(|e| PortError::retryable(e.message))?;
+        if v["status"] != "completed" {
+            return Err(PortError::retryable(format!(
+                "provider turn {}",
+                v["status"].as_str().unwrap_or("failed")
+            )));
+        }
+        let raw = v["output"].as_str().unwrap_or_default().to_owned();
+        let mut text = Vec::new();
+        let mut tool_calls = Vec::new();
+        for line in raw.lines() {
+            match serde_json::from_str::<ToolCall>(line.trim()) {
+                Ok(call) if line.trim_start().starts_with('{') => tool_calls.push(call),
+                _ => text.push(line),
+            }
+        }
+        Ok(ChatReply {
+            text: text.join("\n").trim().to_owned(),
+            tool_calls,
+            provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
+            output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
+        })
+    }
+}
+
+/// Deterministic fallback when no provider account is configured: acknowledges the message
+/// and points at the local status tools (no model, no tokens).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalChat;
+
+impl ChatModel for LocalChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        Ok(ChatReply {
+            text: format!(
+                "No provider account is configured, so I can't reason about \"{}\" yet. I recorded it; the status, inbox and workflow tools still work.",
+                req.text.chars().take(80).collect::<String>()
+            ),
+            tool_calls: Vec::new(),
+            provider_instance_id: None,
+            output_tokens: 0,
+        })
+    }
+}
+
+/// Deterministic test double: queued replies, then a fixed acknowledgement.
+#[derive(Debug, Default)]
+pub struct ScriptedChat {
+    queue: Mutex<VecDeque<ChatReply>>,
+    calls: Mutex<Vec<ChatRequest>>,
+}
+
+impl ScriptedChat {
+    pub fn new() -> Arc<Self> {
+        Arc::new(ScriptedChat::default())
+    }
+
+    pub fn push(&self, reply: ChatReply) {
+        lock(&self.queue).push_back(reply);
+    }
+
+    pub fn calls(&self) -> Vec<ChatRequest> {
+        lock(&self.calls).clone()
+    }
+}
+
+impl ChatModel for ScriptedChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        lock(&self.calls).push(req.clone());
+        Ok(lock(&self.queue).pop_front().unwrap_or_else(|| ChatReply {
+            text: format!("Acknowledged: {}", req.text),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 8,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_extraction_tolerates_prose() {
+        assert_eq!(
+            extract_json_object("Sure!\n```json\n{\"a\": 1}\n```"),
+            Some(json!({"a": 1}))
+        );
+        assert_eq!(extract_json_object("no json here"), None);
+        assert_eq!(extract_json_object("[1,2]"), None);
+    }
+
+    #[test]
+    fn containment() {
+        let root = Path::new("/w");
+        assert!(contained(root, "src/a.rs").is_some());
+        assert!(contained(root, "../x").is_none());
+        assert!(contained(root, "/etc/passwd").is_none());
+        assert!(contained(root, "a/../../b").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_runner_runs_argv_without_a_shell_and_times_out() {
+        let dir = std::env::temp_dir();
+        let ok = ProcessRunner.run(&dir, &["true".into()], Duration::from_secs(5));
+        assert!(ok.passed());
+        let slow = ProcessRunner.run(
+            &dir,
+            &["sleep".into(), "5".into()],
+            Duration::from_millis(100),
+        );
+        assert!(slow.timed_out && !slow.passed());
+    }
+}

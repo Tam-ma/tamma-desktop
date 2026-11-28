@@ -1,0 +1,1482 @@
+//! D4-3 — the ADL workflow catalog and the deterministic stage engine.
+//!
+//! A workflow is a pinned, versioned list of stages (`workflows.graph`), executed one at a time
+//! by [`Workflows::drive`]. Every document stage is a D4-2 lifecycle (no bespoke
+//! review/accept loops); implementation runs in an isolated daemon-managed Git worktree
+//! (red → green → bounded diagnose/fix, all inside the worktree boundary); external effects
+//! (push, PR, merge) are governed by the autonomy policy and recorded in an idempotent effect
+//! ledger. A dry run executes the read-only document stages and stops before the first
+//! mutating stage, reporting what would run and how each action would be routed.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::docs::{parse, require_document};
+use crate::documents::{DocumentTypeKey, LifecycleOutcome, ReferenceSets};
+use crate::error::{Result, WorkflowError};
+use crate::events::ev;
+use crate::governance::Decision;
+use crate::lifecycle::{StageCtx, StageOutcome, StageSpec};
+use crate::ports::{contained, EffectRequest, ImplementPhase, ImplementRequest, Subject};
+use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Workflows};
+use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate, NewTask};
+
+/// One stage of a workflow definition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StageDef {
+    /// A universal document lifecycle. `review_of` names an implementation stage whose diff is
+    /// the review subject.
+    Lifecycle {
+        spec: Box<StageSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_of: Option<String>,
+    },
+    /// Isolated-worktree TDD with a bounded local CI/debug loop.
+    Implement {
+        stage_id: String,
+        plan_stage: String,
+        test_spec_stage: String,
+    },
+    /// A governed external effect.
+    Effect {
+        stage_id: String,
+        action_key: String,
+    },
+}
+
+impl StageDef {
+    pub fn id(&self) -> &str {
+        match self {
+            StageDef::Lifecycle { spec, .. } => &spec.stage_id,
+            StageDef::Implement { stage_id, .. } | StageDef::Effect { stage_id, .. } => stage_id,
+        }
+    }
+
+    /// Mutates a repository or the outside world (dry runs stop here).
+    pub fn mutating(&self) -> bool {
+        !matches!(self, StageDef::Lifecycle { .. })
+    }
+
+    /// The governing action key.
+    pub fn action_key(&self) -> String {
+        match self {
+            StageDef::Lifecycle { spec, .. } => spec.document_type.action_key(),
+            StageDef::Implement { .. } => "agent-action:implement-task".into(),
+            StageDef::Effect { action_key, .. } => action_key.clone(),
+        }
+    }
+
+    fn agent(&self) -> &str {
+        match self {
+            StageDef::Lifecycle { spec, .. } => &spec.role,
+            StageDef::Implement { .. } => "implementer",
+            StageDef::Effect { .. } => "forge",
+        }
+    }
+}
+
+/// A versioned catalog entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowDefinition {
+    pub id: String,
+    pub version: u32,
+    pub title: String,
+    pub description: String,
+    pub stages: Vec<StageDef>,
+}
+
+fn lc(
+    stage: &str,
+    key: DocumentTypeKey,
+    role: &str,
+    action: &str,
+    brief: &str,
+    inputs: &[&str],
+    reviewers: u32,
+) -> StageDef {
+    StageDef::Lifecycle {
+        spec: Box::new(StageSpec {
+            stage_id: stage.into(),
+            document_type: key,
+            role: role.into(),
+            action: action.into(),
+            brief: brief.into(),
+            input_stages: inputs.iter().map(|s| (*s).to_owned()).collect(),
+            reviewers,
+            subject: None,
+            refs: ReferenceSets::default(),
+        }),
+        review_of: None,
+    }
+}
+
+/// The shipped ADL catalog.
+pub fn catalog() -> Vec<WorkflowDefinition> {
+    use DocumentTypeKey as K;
+    let research = lc(
+        "research",
+        K::Findings,
+        "researcher",
+        "research-context",
+        "Gather evidence-cited findings for the issue.",
+        &[],
+        0,
+    );
+    let ambiguity = lc(
+        "ambiguity",
+        K::AmbiguityAssessment,
+        "analyst",
+        "assess-ambiguity",
+        "Score the issue's ambiguity against the threshold.",
+        &["research"],
+        0,
+    );
+    let plan = lc(
+        "plan",
+        K::Plan,
+        "planner",
+        "plan-work",
+        "Plan the change as ordered, testable tasks.",
+        &["research", "ambiguity"],
+        1,
+    );
+    let test_spec = lc(
+        "test_spec",
+        K::TestSpec,
+        "planner",
+        "plan-work",
+        "Bind at least one test case to every planned task.",
+        &["plan"],
+        0,
+    );
+    let mut diff_review = lc(
+        "diff_review",
+        K::Review,
+        "reviewer",
+        "review-diff",
+        "Review the exact implementation diff against the plan and test spec.",
+        &["plan", "test_spec"],
+        0,
+    );
+    if let StageDef::Lifecycle { review_of, .. } = &mut diff_review {
+        *review_of = Some("implement".into());
+    }
+    vec![
+        WorkflowDefinition {
+            id: "adl.issue-to-pr".into(),
+            version: 1,
+            title: "Issue to merged PR".into(),
+            description: "Research → ambiguity → plan → test spec → isolated worktree TDD (local CI/debug loop) → diff review → acceptance → governed push / PR / merge.".into(),
+            stages: vec![
+                research.clone(),
+                ambiguity.clone(),
+                plan.clone(),
+                test_spec,
+                StageDef::Implement { stage_id: "implement".into(), plan_stage: "plan".into(), test_spec_stage: "test_spec".into() },
+                diff_review,
+                StageDef::Effect { stage_id: "push".into(), action_key: "effect:git.push".into() },
+                StageDef::Effect { stage_id: "pr".into(), action_key: "effect:forge.pr.create".into() },
+                StageDef::Effect { stage_id: "merge".into(), action_key: "effect:forge.pr.merge".into() },
+            ],
+        },
+        WorkflowDefinition {
+            id: "adl.plan".into(),
+            version: 1,
+            title: "Research and plan".into(),
+            description: "Research → ambiguity → reviewed plan (read-only).".into(),
+            stages: vec![research, ambiguity, plan],
+        },
+        WorkflowDefinition {
+            id: "adl.triage".into(),
+            version: 1,
+            title: "Triage an issue".into(),
+            description: "Classify and route one issue (read-only).".into(),
+            stages: vec![lc("triage", K::TriageDecision, "triager", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
+        },
+    ]
+}
+
+pub fn definition(id: &str) -> Option<WorkflowDefinition> {
+    catalog().into_iter().find(|d| d.id == id)
+}
+
+/// A persisted workflow instance.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkflowRow {
+    pub workflow_id: String,
+    pub definition_id: String,
+    pub definition_version: u32,
+    pub issue_id: String,
+    pub project_id: String,
+    pub correlation_id: String,
+    pub status: String,
+    pub stage_index: usize,
+    pub generation: i64,
+    pub dry_run: bool,
+    #[serde(skip)]
+    pub params: Value,
+    pub graph: Vec<StageDef>,
+    pub accepted: BTreeMap<String, String>,
+    pub outputs: Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const SELECT_WORKFLOW: &str =
+    "SELECT workflow_id, definition_id, definition_version, issue_id, project_id,
+    correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs,
+    escalation, occurrence_id, created_at, updated_at FROM workflows";
+
+fn row_to_workflow(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRow> {
+    let js = |i: usize| -> rusqlite::Result<Value> {
+        let s: String = r.get(i)?;
+        Ok(serde_json::from_str(&s).unwrap_or(Value::Null))
+    };
+    let escalation: Option<String> = r.get(14)?;
+    Ok(WorkflowRow {
+        workflow_id: r.get(0)?,
+        definition_id: r.get(1)?,
+        definition_version: r.get(2)?,
+        issue_id: r.get(3)?,
+        project_id: r.get(4)?,
+        correlation_id: r.get(5)?,
+        status: r.get(6)?,
+        stage_index: usize::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+        generation: r.get(8)?,
+        dry_run: r.get::<_, i64>(9)? != 0,
+        params: js(10)?,
+        graph: serde_json::from_value(js(11)?).unwrap_or_default(),
+        accepted: serde_json::from_value(js(12)?).unwrap_or_default(),
+        outputs: js(13)?.as_object().cloned().unwrap_or_default(),
+        escalation: escalation.and_then(|s| serde_json::from_str(&s).ok()),
+        occurrence_id: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+    })
+}
+
+pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> {
+    conn.query_row(
+        &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
+        [id],
+        row_to_workflow,
+    )
+    .optional()?
+    .ok_or_else(|| WorkflowError::not_found(format!("workflow {id} not found")))
+}
+
+/// Result of one engine step.
+enum Step {
+    Done {
+        document_id: Option<String>,
+        output: Option<Value>,
+    },
+    Waiting {
+        bookmark_id: String,
+        kind: String,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+impl From<StageOutcome> for Step {
+    fn from(o: StageOutcome) -> Self {
+        match o {
+            StageOutcome::Accepted { document_id } => Step::Done {
+                document_id: Some(document_id),
+                output: None,
+            },
+            StageOutcome::Waiting { bookmark_id, kind } => Step::Waiting { bookmark_id, kind },
+            StageOutcome::Rejected { reason } => Step::Rejected { reason },
+        }
+    }
+}
+
+struct DriveClaim<'a> {
+    wf: &'a Workflows,
+    id: String,
+}
+
+impl<'a> DriveClaim<'a> {
+    /// Claims the single driver slot, or records that the active driver must look again
+    /// (no lost wake-ups when a decision lands while another thread is driving).
+    fn take(wf: &'a Workflows, id: &str) -> Option<Self> {
+        let mut driving = lock(&wf.driving);
+        if let Some(rerun) = driving.get_mut(id) {
+            *rerun = true;
+            return None;
+        }
+        driving.insert(id.to_owned(), false);
+        Some(DriveClaim {
+            wf,
+            id: id.to_owned(),
+        })
+    }
+
+    /// `true` if another drive was requested while this one ran (the flag is cleared).
+    fn rerun_requested(&self) -> bool {
+        lock(&self.wf.driving)
+            .get_mut(&self.id)
+            .is_some_and(|r| std::mem::replace(r, false))
+    }
+}
+
+impl Drop for DriveClaim<'_> {
+    fn drop(&mut self) {
+        lock(&self.wf.driving).remove(&self.id);
+        self.wf.drive_done.notify_all();
+    }
+}
+
+/// Upper bound a synchronous caller waits for another thread's drive of the same workflow.
+const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn sub_thread(
+    conn: &Connection,
+    wf: &WorkflowRow,
+    stage: &StageDef,
+    ty: &'static str,
+    status: &str,
+) -> Result<()> {
+    let id = format!("{}:{}", wf.workflow_id, stage.id());
+    ev(
+        ty,
+        json!({
+            "subThreadId": id,
+            "projectId": wf.project_id,
+            "agent": stage.agent(),
+            "title": format!("{} · {}", stage.id(), wf.issue_id),
+            "status": status,
+            "workflowId": wf.workflow_id,
+        }),
+    )
+    .tag("workflowId", &wf.workflow_id)
+    .tag("projectId", &wf.project_id)
+    .emit(conn)
+}
+
+fn wf_event(
+    conn: &Connection,
+    ty: &'static str,
+    wf: &WorkflowRow,
+    status: &str,
+    extra: Value,
+) -> Result<()> {
+    let mut payload = json!({
+        "workflow_id": wf.workflow_id,
+        "status": status,
+        "definition_id": wf.definition_id,
+        "issue_id": wf.issue_id,
+        "project_id": wf.project_id,
+        "generation": wf.generation,
+    });
+    if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    ev(ty, payload)
+        .tag("workflowId", &wf.workflow_id)
+        .tag("issueId", &wf.issue_id)
+        .tag("projectId", &wf.project_id)
+        .emit(conn)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StartParams {
+    definition_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brief: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dry_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    occurrence_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowRef {
+    workflow_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    wait: Option<bool>,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListParams {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BookmarkParams {
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    open_only: Option<bool>,
+}
+
+impl Workflows {
+    /// `workflow.start`.
+    pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
+        let p: StartParams = parse(raw)?;
+        let normalized = serde_json::to_value(&p)?;
+        let def = definition(&p.definition_id).ok_or_else(|| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "WORKFLOW.DEFINITION.UNKNOWN",
+                format!("unknown workflow definition {:?}", p.definition_id),
+            )
+        })?;
+        for (field, v) in [
+            ("issue_id", &p.issue_id),
+            ("project_id", &p.project_id),
+            ("repo_id", &p.repo_id),
+        ] {
+            if let Some(v) = v {
+                stable_id(field, v)?;
+            }
+        }
+        if let Some(cmd) = &p.test_command {
+            if cmd.is_empty()
+                || cmd.len() > 64
+                || cmd
+                    .iter()
+                    .any(|a| a.is_empty() || a.len() > 4096 || a.contains('\0'))
+            {
+                return Err(WorkflowError::invalid(
+                    "`test_command` must be a non-empty argv (≤ 64 args)",
+                ));
+            }
+        }
+        let now = self.now();
+        let (workflow_id, replay) = self.tx(|tx| {
+            if let Some(cid) = &p.command_id {
+                if let (_, Some(previous)) = receipt_lookup(tx, "workflow.start", cid, &normalized)? {
+                    return Ok((previous["workflow_id"].as_str().unwrap_or_default().to_owned(), Some(previous)));
+                }
+            }
+            let workflow_id = format!("wf-{}", new_id());
+            let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
+            let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
+            let params = json!({
+                "repo_id": p.repo_id, "repo_path": p.repo_path, "base_ref": p.base_ref,
+                "test_command": p.test_command, "brief": p.brief, "title": p.title, "input": p.input,
+                "started_by": principal,
+            });
+            tx.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
+                    correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs,
+                    occurrence_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', 0, 1, ?7, ?8, ?9, '{}', '{}', ?10, ?11, ?11)",
+                params![
+                    workflow_id, def.id, def.version, issue_id, project_id, new_id(),
+                    i64::from(p.dry_run.unwrap_or(false)), serde_json::to_string(&params)?,
+                    serde_json::to_string(&def.stages)?, p.occurrence_id, now
+                ],
+            )?;
+            let wf = load_workflow(tx, &workflow_id)?;
+            wf_event(tx, "WORKFLOW.RUN.STARTED", &wf, "running", json!({
+                "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": def.stages.len(),
+            }))?;
+            if let Some(first) = def.stages.first() {
+                sub_thread(tx, &wf, first, "SUBTHREAD.SPAWN.RECORDED", "running")?;
+            }
+            if let Some(cid) = &p.command_id {
+                let (digest, _) = receipt_lookup(tx, "workflow.start", cid, &normalized)?;
+                receipt_store(tx, "workflow.start", cid, &digest, &json!({"workflow_id": workflow_id}))?;
+            }
+            Ok((workflow_id, None))
+        })?;
+        if replay.is_none() {
+            if p.wait.unwrap_or(true) {
+                self.drive(&workflow_id)?;
+            } else {
+                self.kick(&workflow_id);
+            }
+        }
+        let mut status = self.workflow_status(json!({"workflow_id": workflow_id}))?;
+        status["replayed"] = json!(replay.is_some());
+        Ok(status)
+    }
+
+    /// `workflow.status`.
+    pub fn workflow_status(&self, raw: Value) -> Result<Value> {
+        let p: WorkflowRef = parse(raw)?;
+        self.read(|c| {
+            let wf = load_workflow(c, &p.workflow_id)?;
+            let stages: Vec<Value> = wf
+                .graph
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let state = if i < wf.stage_index {
+                        "done"
+                    } else if i == wf.stage_index {
+                        match wf.status.as_str() {
+                            "running" => "running",
+                            "waiting" => "waiting",
+                            "failed" => "error",
+                            "dry_run_completed" => "planned",
+                            other => other,
+                        }
+                    } else if wf.dry_run && s.mutating() {
+                        "planned"
+                    } else {
+                        "pending"
+                    };
+                    json!({
+                        "stage_id": s.id(),
+                        "kind": match s { StageDef::Lifecycle { .. } => "lifecycle", StageDef::Implement { .. } => "implement", StageDef::Effect { .. } => "effect" },
+                        "action_key": s.action_key(),
+                        "state": state,
+                        "document_id": wf.accepted.get(s.id()),
+                    })
+                })
+                .collect();
+            let mut stmt = c.prepare("SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL ORDER BY opened_at")?;
+            let open: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut stmt = c.prepare("SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending' ORDER BY created_at")?;
+            let tasks: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut v = serde_json::to_value(&wf)?;
+            v["stages"] = json!(stages);
+            v["open_bookmarks"] = json!(open);
+            v["pending_tasks"] = json!(tasks);
+            Ok(v)
+        })
+    }
+
+    /// `workflow.list`: instances plus the catalog.
+    pub fn workflow_list(&self, raw: Value) -> Result<Value> {
+        let p: ListParams = parse(raw)?;
+        let limit = i64::try_from(p.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50);
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "{SELECT_WORKFLOW} WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at DESC, workflow_id LIMIT ?2"
+            ))?;
+            let rows: Vec<Value> = stmt
+                .query_map(params![p.status, limit], row_to_workflow)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|w| json!({
+                    "workflow_id": w.workflow_id, "definition_id": w.definition_id, "status": w.status,
+                    "issue_id": w.issue_id, "project_id": w.project_id, "dry_run": w.dry_run,
+                    "stage": w.graph.get(w.stage_index).map(StageDef::id), "updated_at": w.updated_at,
+                }))
+                .collect();
+            let definitions: Vec<Value> = catalog()
+                .into_iter()
+                .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
+                .collect();
+            Ok(json!({"workflows": rows, "definitions": definitions}))
+        })
+    }
+
+    /// `workflow.bookmarks`.
+    pub fn workflow_bookmarks(&self, raw: Value) -> Result<Value> {
+        let p: BookmarkParams = parse(raw)?;
+        let open_only = p.open_only.unwrap_or(false);
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT bookmark_id FROM bookmarks WHERE (?1 IS NULL OR workflow_id = ?1)
+                 AND (?2 = 0 OR closed_at IS NULL) ORDER BY opened_at, bookmark_id LIMIT 200",
+            )?;
+            let ids: Vec<String> = stmt
+                .query_map(params![p.workflow_id, i64::from(open_only)], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut out = Vec::new();
+            for id in ids {
+                if let Some(b) = get_bookmark(c, &id)? {
+                    out.push(b);
+                }
+            }
+            Ok(json!({"bookmarks": out}))
+        })
+    }
+
+    /// `workflow.resume`: re-drives a waiting or failed workflow from its latest committed
+    /// state (completed stages and committed operations are never re-run).
+    pub fn workflow_resume(&self, raw: Value, principal: &str) -> Result<Value> {
+        let p: WorkflowRef = parse(raw)?;
+        let now = self.now();
+        self.tx(|tx| {
+            let wf = load_workflow(tx, &p.workflow_id)?;
+            match wf.status.as_str() {
+                "running" | "waiting" => Ok(()),
+                "failed" => {
+                    tx.execute(
+                        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1",
+                        params![wf.workflow_id, now],
+                    )?;
+                    wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
+                }
+                other => Err(WorkflowError::conflict(format!("workflow {} is {other} and cannot resume", wf.workflow_id))
+                    .with_data(json!({"code": "WORKFLOW.STATE.TERMINAL", "status": other}))),
+            }
+        })?;
+        if p.wait.unwrap_or(true) {
+            self.drive(&p.workflow_id)?;
+        } else {
+            self.kick(&p.workflow_id);
+        }
+        self.workflow_status(json!({"workflow_id": p.workflow_id}))
+    }
+
+    /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
+    /// so stale responses can never resume it.
+    pub fn workflow_cancel(&self, raw: Value, principal: &str) -> Result<Value> {
+        let p: WorkflowRef = parse(raw)?;
+        let now = self.now();
+        let normalized = json!({"workflow_id": p.workflow_id, "reason": p.reason});
+        self.tx(|tx| {
+            if let Some(cid) = &p.command_id {
+                if let (_, Some(previous)) = receipt_lookup(tx, "workflow.cancel", cid, &normalized)? {
+                    return Ok(previous);
+                }
+            }
+            let wf = load_workflow(tx, &p.workflow_id)?;
+            if !matches!(wf.status.as_str(), "running" | "waiting" | "failed") {
+                return Err(WorkflowError::conflict(format!("workflow {} is already {}", wf.workflow_id, wf.status))
+                    .with_data(json!({"code": "WORKFLOW.STATE.TERMINAL", "status": wf.status})));
+            }
+            tx.execute(
+                "UPDATE bookmarks SET closed_at = ?2, consumed_by = 'cancelled' WHERE workflow_id = ?1 AND closed_at IS NULL",
+                params![wf.workflow_id, now],
+            )?;
+            let cancelled = cancel_tasks(tx, &wf.workflow_id, &now)?;
+            tx.execute(
+                "UPDATE workflows SET status = 'cancelled', generation = generation + 1, updated_at = ?2 WHERE workflow_id = ?1",
+                params![wf.workflow_id, now],
+            )?;
+            wf_event(tx, "WORKFLOW.RUN.CANCELLED", &wf, "cancelled", json!({"cancelled_by": principal, "reason": p.reason, "tasks_cancelled": cancelled}))?;
+            if let Some(stage) = wf.graph.get(wf.stage_index) {
+                sub_thread(tx, &wf, stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
+            }
+            self.finish_occurrence(tx, &wf, "cancelled", &now)?;
+            let response = json!({"workflow_id": wf.workflow_id, "status": "cancelled", "tasks_cancelled": cancelled});
+            if let Some(cid) = &p.command_id {
+                let (digest, _) = receipt_lookup(tx, "workflow.cancel", cid, &normalized)?;
+                receipt_store(tx, "workflow.cancel", cid, &digest, &response)?;
+            }
+            Ok(response)
+        })
+    }
+
+    /// Workflows to re-drive after a restart.
+    pub(crate) fn running_workflows(&self) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c.prepare("SELECT workflow_id FROM workflows WHERE status IN ('running', 'waiting') ORDER BY created_at")?;
+            let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
+        })
+    }
+
+    /// Open acceptance gates the orchestrator has not routed yet (crash between opening a gate
+    /// and routing it): route them again.
+    pub(crate) fn redeliver_acceptance(&self) -> Result<usize> {
+        let ids: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT b.bookmark_id FROM bookmarks b LEFT JOIN tasks t ON t.bookmark_id = b.bookmark_id
+                 WHERE b.gate = 'accept' AND b.closed_at IS NULL AND t.task_id IS NULL ORDER BY b.opened_at",
+            )?;
+            let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
+        })?;
+        for id in &ids {
+            self.route_acceptance(id)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Drives a workflow until it waits, finishes or fails. Single driver per workflow: a
+    /// concurrent call returns the current status immediately.
+    pub fn drive(&self, workflow_id: &str) -> Result<String> {
+        let Some(claim) = DriveClaim::take(self, workflow_id) else {
+            // Another thread is driving and will look again (rerun flag); wait for it so the
+            // caller observes the outcome of its own command, not a mid-drive snapshot.
+            let deadline = std::time::Instant::now() + DRIVE_WAIT;
+            let mut driving = lock(&self.driving);
+            while driving.contains_key(workflow_id) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                driving = match self.drive_done.wait_timeout(driving, left) {
+                    Ok((g, _)) => g,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+            }
+            drop(driving);
+            return self
+                .read(|c| load_workflow(c, workflow_id))
+                .map(|w| w.status);
+        };
+        for _ in 0..512 {
+            let wf = self.read(|c| load_workflow(c, workflow_id))?;
+            if !matches!(wf.status.as_str(), "running" | "waiting") {
+                return Ok(wf.status);
+            }
+            match self.drive_step(&wf) {
+                Ok(Some(status)) if status == "waiting" && claim.rerun_requested() => {}
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
+                Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
+                Err(e) => {
+                    self.fail_workflow(&wf, &e)?;
+                    return Ok("failed".into());
+                }
+            }
+        }
+        Err(WorkflowError::internal(format!(
+            "workflow {workflow_id} did not converge"
+        )))
+    }
+
+    fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<()> {
+        let now = self.now();
+        let error = json!({"message": e.message, "code": e.stable_code(), "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting')",
+                params![wf.workflow_id, serde_json::to_string(&error)?, now],
+            )?;
+            wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": e.stable_code(), "message": e.message}))?;
+            if let Some(stage) = wf.graph.get(wf.stage_index) {
+                sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "error")?;
+            }
+            Ok(())
+        })
+    }
+
+    fn finish_occurrence(
+        &self,
+        tx: &Connection,
+        wf: &WorkflowRow,
+        state: &str,
+        now: &str,
+    ) -> Result<()> {
+        if let Some(occ) = &wf.occurrence_id {
+            tx.execute(
+                "UPDATE occurrences SET state = ?2, updated_at = ?3 WHERE occurrence_id = ?1",
+                params![occ, state, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn drive_step(&self, wf: &WorkflowRow) -> Result<Option<String>> {
+        let now = self.now();
+        let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
+            self.tx(|tx| {
+                tx.execute("UPDATE workflows SET status = 'completed', updated_at = ?2 WHERE workflow_id = ?1", params![wf.workflow_id, now])?;
+                wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "completed", json!({"accepted": wf.accepted.len()}))?;
+                self.finish_occurrence(tx, wf, "completed", &now)
+            })?;
+            return Ok(Some("completed".into()));
+        };
+        if wf.dry_run && stage.mutating() {
+            let planned: Vec<Value> = self.read(|c| {
+                wf.graph[wf.stage_index..]
+                    .iter()
+                    .map(|s| {
+                        let r = crate::policy::decide(c, &s.action_key())?;
+                        Ok(json!({"stage_id": s.id(), "action_key": s.action_key(), "decision": r.decision, "threshold": r.min_autonomy}))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            self.tx(|tx| {
+                let mut outputs = wf.outputs.clone();
+                outputs.insert("planned".into(), json!(planned));
+                tx.execute(
+                    "UPDATE workflows SET status = 'dry_run_completed', outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                    params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
+                )?;
+                wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "dry_run_completed", json!({"planned_stages": planned.len(), "dry_run": true}))?;
+                sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
+                self.finish_occurrence(tx, wf, "completed", &now)
+            })?;
+            return Ok(Some("dry_run_completed".into()));
+        }
+        if wf.status == "waiting" {
+            self.tx(|tx| {
+                tx.execute("UPDATE workflows SET status = 'running', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'waiting'", params![wf.workflow_id, now])?;
+                Ok(())
+            })?;
+        }
+        let step = match &stage {
+            StageDef::Lifecycle { spec, review_of } => {
+                let mut spec = (**spec).clone();
+                if let Some(src) = review_of {
+                    let subject: Subject = serde_json::from_value(
+                        wf.outputs
+                            .get(src)
+                            .and_then(|o| o.get("subject"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    )
+                    .map_err(|_| {
+                        WorkflowError::internal(format!("stage {src} recorded no review subject"))
+                    })?;
+                    spec.subject = Some(subject);
+                }
+                let ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
+                self.run_stage(&ctx, &spec)?.into()
+            }
+            StageDef::Implement {
+                stage_id,
+                plan_stage,
+                test_spec_stage,
+            } => self.run_implement(wf, stage_id, plan_stage, test_spec_stage)?,
+            StageDef::Effect {
+                stage_id,
+                action_key,
+            } => self.run_effect(wf, stage_id, action_key)?,
+        };
+        let now = self.now();
+        match step {
+            Step::Done {
+                document_id,
+                output,
+            } => {
+                self.tx(|tx| {
+                    let cur = load_workflow(tx, &wf.workflow_id)?;
+                    if cur.generation != wf.generation || cur.stage_index != wf.stage_index || cur.status != "running" {
+                        return Ok(());
+                    }
+                    let mut accepted = cur.accepted.clone();
+                    if let Some(d) = &document_id {
+                        accepted.insert(stage.id().to_owned(), d.clone());
+                    }
+                    let mut outputs = cur.outputs.clone();
+                    if let Some(o) = output.clone() {
+                        outputs.insert(stage.id().to_owned(), o);
+                    }
+                    tx.execute(
+                        "UPDATE workflows SET stage_index = stage_index + 1, accepted = ?2, outputs = ?3, updated_at = ?4 WHERE workflow_id = ?1",
+                        params![wf.workflow_id, serde_json::to_string(&accepted)?, serde_json::to_string(&outputs)?, now],
+                    )?;
+                    wf_event(tx, "WORKFLOW.STAGE.COMPLETED", wf, "running", json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "document_id": document_id}))?;
+                    sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
+                    if let Some(next) = wf.graph.get(wf.stage_index + 1) {
+                        if !(wf.dry_run && next.mutating()) {
+                            sub_thread(tx, wf, next, "SUBTHREAD.SPAWN.RECORDED", "running")?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok(None)
+            }
+            Step::Waiting { bookmark_id, kind } => {
+                self.tx(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE workflows SET status = 'waiting', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'running'",
+                        params![wf.workflow_id, now],
+                    )?;
+                    if changed == 1 {
+                        wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": kind}))?;
+                        sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting")?;
+                    }
+                    Ok(())
+                })?;
+                Ok(Some("waiting".into()))
+            }
+            Step::Rejected { reason } => {
+                self.tx(|tx| {
+                    tx.execute("UPDATE workflows SET status = 'rejected', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                        params![wf.workflow_id, serde_json::to_string(&json!({"reason": reason, "stage_id": stage.id()}))?, now])?;
+                    wf_event(tx, "WORKFLOW.RUN.REJECTED", wf, "rejected", json!({"stage_id": stage.id(), "reason": reason}))?;
+                    sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
+                    self.finish_occurrence(tx, wf, "rejected", &now)
+                })?;
+                Ok(Some("rejected".into()))
+            }
+        }
+    }
+
+    fn stage_ctx(
+        &self,
+        wf: &WorkflowRow,
+        input_stages: &[String],
+        mut extra: Vec<String>,
+    ) -> Result<StageCtx> {
+        let inputs = self.read(|c| {
+            input_stages
+                .iter()
+                .filter_map(|s| wf.accepted.get(s))
+                .map(|id| require_document(c, id))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        if let Some(brief) = wf.params["brief"].as_str() {
+            extra.insert(0, format!("Issue brief: {brief}"));
+        }
+        if let Some(c) = self.stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)? {
+            extra.push(format!("Clarifications: {c}"));
+        }
+        Ok(StageCtx {
+            workflow_id: wf.workflow_id.clone(),
+            issue_id: wf.issue_id.clone(),
+            project_id: wf.project_id.clone(),
+            repo_id: wf.params["repo_id"].as_str().map(str::to_owned),
+            correlation_id: wf.correlation_id.clone(),
+            generation: wf.generation,
+            inputs,
+            brief_extra: extra,
+        })
+    }
+
+    fn save_stage_state(&self, workflow_id: &str, stage_id: &str, state: &Value) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let wf = load_workflow(tx, workflow_id)?;
+            let mut outputs = wf.outputs.clone();
+            outputs.insert(stage_id.to_owned(), state.clone());
+            tx.execute(
+                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                params![workflow_id, serde_json::to_string(&outputs)?, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Opens (or re-reads) a governed approval gate for `action_key` on this stage. Returns
+    /// `Ok(None)` when approved, `Some(step)` when waiting or declined.
+    fn action_gate(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        title: &str,
+    ) -> Result<Option<Step>> {
+        let now = self.now();
+        let resolved = self.read(|c| crate::policy::decide(c, action_key))?;
+        match resolved.decision {
+            Decision::Automated => return Ok(None),
+            Decision::Denied => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "GOVERNANCE.DENIED",
+                    format!("{action_key} is disabled by policy"),
+                ))
+            }
+            Decision::Human => {}
+        }
+        let revision = format!("g{}", wf.generation);
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "action",
+            subject_id: stage_id,
+            subject_revision: &revision,
+            attempt: 0,
+        };
+        let bm = self.tx(|tx| {
+            let (bm, _) = open_bookmark(tx, &gate, &json!({"action_key": action_key, "stage_id": stage_id}), "action-approval/v1", &now)?;
+            if bm.is_open() {
+                create_task(tx, &bm.bookmark_id, &NewTask {
+                    kind: "action",
+                    workflow_id: wf.workflow_id.clone(),
+                    issue_id: wf.issue_id.clone(),
+                    project_id: wf.project_id.clone(),
+                    title: title.to_owned(),
+                    summary: format!(
+                        "{action_key} needs a local decision (dial {} < threshold {}).",
+                        resolved.dial,
+                        if resolved.always_escalate { "AlwaysHuman".to_owned() } else { resolved.min_autonomy.to_string() }
+                    ),
+                    subject: json!({"kind": "action", "id": stage_id, "action_key": action_key}),
+                    action_key: action_key.to_owned(),
+                    reason: "below autonomy threshold".into(),
+                    always_escalate: resolved.always_escalate,
+                }, &now)?;
+            }
+            Ok(bm)
+        })?;
+        if bm.is_open() {
+            return Ok(Some(Step::Waiting {
+                bookmark_id: bm.bookmark_id,
+                kind: "action".into(),
+            }));
+        }
+        match bm.response.as_ref().and_then(|r| r["decision"].as_str()) {
+            Some("accept") => Ok(None),
+            other => Ok(Some(Step::Rejected {
+                reason: format!("{action_key} was declined ({})", other.unwrap_or("closed")),
+            })),
+        }
+    }
+
+    fn run_implement(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        plan_stage: &str,
+        test_spec_stage: &str,
+    ) -> Result<Step> {
+        if let Some(step) = self.action_gate(
+            wf,
+            stage_id,
+            "agent-action:implement-task",
+            &format!("Implement {}", wf.issue_id),
+        )? {
+            return Ok(step);
+        }
+        let ws = self.cfg.ports.workspace.clone().ok_or_else(|| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "IMPLEMENT.WORKSPACE.UNAVAILABLE",
+                "system git is unavailable; worktree stages cannot run",
+            )
+        })?;
+        let repo_path = wf.params["repo_path"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    "IMPLEMENT.REPO.MISSING",
+                    "an implementation stage needs `repo_path`",
+                )
+            })?;
+        let argv: Vec<String> =
+            serde_json::from_value(wf.params["test_command"].clone()).map_err(|_| {
+                WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    "IMPLEMENT.TEST_COMMAND.MISSING",
+                    "an implementation stage needs `test_command` (TDD)",
+                )
+            })?;
+        let git_err = |e: tamma_git::GitError| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "IMPLEMENT.GIT.FAILED",
+                e.to_string(),
+            )
+        };
+        let mut state = wf
+            .outputs
+            .get(stage_id)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        // 1. Isolated worktree (reused after a restart).
+        let worktree_id = match state["worktree_id"].as_str() {
+            Some(id) => id.to_owned(),
+            None => {
+                let existing = ws
+                    .list(None)
+                    .map_err(git_err)?
+                    .into_iter()
+                    .find(|r| r.workflow_id == wf.workflow_id);
+                let rec = match existing {
+                    Some(r) => r,
+                    None => ws
+                        .create(&tamma_git::worktrees::CreateRequest {
+                            repo_path: repo_path.clone(),
+                            workflow_id: wf.workflow_id.clone(),
+                            base_ref: wf.params["base_ref"].as_str().unwrap_or("HEAD").to_owned(),
+                            mode: tamma_git::registry::CheckoutMode::Branch,
+                        })
+                        .map_err(git_err)?,
+                };
+                state["worktree_id"] = json!(rec.worktree_id);
+                state["branch"] = json!(rec.branch);
+                state["base_oid"] = json!(rec.resolved_base_oid);
+                self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+                let now = self.now();
+                self.tx(|tx| wf_event(tx, "WORKFLOW.WORKTREE.CREATED", wf, "running", json!({"stage_id": stage_id, "worktree_id": rec.worktree_id, "branch": rec.branch})))?;
+                let _ = now;
+                rec.worktree_id
+            }
+        };
+        let root = ws.active_path(&worktree_id).map_err(git_err)?;
+        let turn = format!("{stage_id}-g{}", wf.generation);
+        let checkpoint = match ws.checkpoint_for_turn(&worktree_id, &turn) {
+            Ok(cp) => cp,
+            Err(_) => ws
+                .checkpoint_begin(&worktree_id, &wf.workflow_id, &turn)
+                .map_err(git_err)?,
+        };
+        let (plan, test_spec) = self.read(|c| {
+            let get = |s: &str| -> Result<Option<Value>> {
+                wf.accepted
+                    .get(s)
+                    .map(|id| require_document(c, id).map(|d| d.envelope.body))
+                    .transpose()
+            };
+            Ok((
+                get(plan_stage)?.unwrap_or(Value::Null),
+                get(test_spec_stage)?,
+            ))
+        })?;
+        let implement = |phase: ImplementPhase,
+                         diagnosis: Option<Value>,
+                         attempt: u32|
+         -> Result<Value> {
+            let report = self
+                .cfg
+                .ports
+                .implementer
+                .implement(&ImplementRequest {
+                    workflow_id: wf.workflow_id.clone(),
+                    worktree_path: root.clone(),
+                    phase,
+                    plan: plan.clone(),
+                    test_spec: test_spec.clone(),
+                    diagnosis,
+                    attempt,
+                })
+                .map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.AGENT.FAILED",
+                        e.message,
+                    )
+                })?;
+            if let Some(bad) = report
+                .changed_files
+                .iter()
+                .find(|f| contained(&root, f).is_none())
+            {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "IMPLEMENT.BOUNDARY.VIOLATION",
+                    format!("{bad:?} is outside the managed worktree"),
+                ));
+            }
+            let outcome = self
+                .cfg
+                .ports
+                .runner
+                .run(&root, &argv, self.cfg.limits.test_timeout);
+            Ok(
+                json!({"changed_files": report.changed_files, "summary": report.summary, "passed": outcome.passed(), "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": outcome.output_tail}),
+            )
+        };
+        // 2. Red: failing tests first.
+        if state.get("red").is_none() {
+            let red = implement(ImplementPhase::Red, None, 0)?;
+            state["red"] = red;
+            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+        }
+        // 3. Green.
+        if state.get("green").is_none() {
+            let green = implement(ImplementPhase::Green, None, 0)?;
+            state["passed"] = green["passed"].clone();
+            state["last_failure"] = green["output_tail"].clone();
+            state["green"] = green;
+            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+        }
+        // 4. Bounded diagnose → fix → verify loop.
+        while state["passed"] != true {
+            let attempt =
+                u32::try_from(state["fix_attempt"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+            if attempt >= self.cfg.limits.max_fix_attempts {
+                match self.implement_escalation(wf, stage_id, attempt, &state)? {
+                    Some(step) => return Ok(step),
+                    None => {
+                        state["fix_attempt"] = json!(0);
+                        state["escalations"] =
+                            json!(state["escalations"].as_u64().unwrap_or(0) + 1);
+                        self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+                        continue;
+                    }
+                }
+            }
+            let n = attempt
+                + 1
+                + 10 * u32::try_from(state["escalations"].as_u64().unwrap_or(0)).unwrap_or(0);
+            let spec = StageSpec {
+                stage_id: format!("{stage_id}-diagnose-{n}"),
+                document_type: DocumentTypeKey::Diagnosis,
+                role: "debugger".into(),
+                action: "diagnose-failure".into(),
+                brief: "Diagnose the failing local test run and rank hypotheses.".into(),
+                input_stages: vec![plan_stage.to_owned()],
+                reviewers: 0,
+                subject: None,
+                refs: ReferenceSets::default(),
+            };
+            let failure = format!(
+                "Failing test output: {}",
+                state["last_failure"].as_str().unwrap_or_default()
+            );
+            let ctx = self.stage_ctx(wf, &spec.input_stages, vec![failure])?;
+            let diagnosis_id = match self.run_stage(&ctx, &spec)? {
+                StageOutcome::Accepted { document_id } => document_id,
+                other => return Ok(other.into()),
+            };
+            let diagnosis = self
+                .read(|c| require_document(c, &diagnosis_id))?
+                .envelope
+                .body;
+            let fix = implement(ImplementPhase::Fix, Some(diagnosis), attempt + 1)?;
+            state["passed"] = fix["passed"].clone();
+            state["last_failure"] = fix["output_tail"].clone();
+            state["fix_attempt"] = json!(attempt + 1);
+            let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
+            fixes.push(json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"]}));
+            state["fixes"] = json!(fixes);
+            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+        }
+        // 5. Seal the checkpoint: the exact diff becomes the review subject.
+        let sealed = match ws.checkpoint(&checkpoint.checkpoint_id).map_err(git_err)? {
+            cp if cp.after.is_some() => cp,
+            _ => ws
+                .checkpoint_end(&checkpoint.checkpoint_id)
+                .map_err(git_err)?,
+        };
+        let head = sealed
+            .after
+            .as_ref()
+            .map(|s| s.commit.clone())
+            .unwrap_or_default();
+        state["checkpoint_id"] = json!(sealed.checkpoint_id);
+        state["head"] = json!(head);
+        state["subject"] = json!({"kind": "diff", "id": format!("wt-{worktree_id}").chars().take(128).collect::<String>(), "revision": head});
+        Ok(Step::Done {
+            document_id: None,
+            output: Some(state),
+        })
+    }
+
+    /// Fix budget exhausted: typed escalation (a human may grant another round or reject).
+    /// `Ok(None)` = granted.
+    fn implement_escalation(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        attempt: u32,
+        state: &Value,
+    ) -> Result<Option<Step>> {
+        let now = self.now();
+        let escalations = state["escalations"].as_i64().unwrap_or(0);
+        let revision = format!("g{}", wf.generation);
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "escalation",
+            subject_id: stage_id,
+            subject_revision: &revision,
+            attempt: escalations,
+        };
+        let bm = self.tx(|tx| {
+            let (bm, fresh) = open_bookmark(tx, &gate, &json!({"outcome": LifecycleOutcome::RoundsExhausted.as_str(), "stage_id": stage_id, "fix_attempts": attempt}), "escalation-decision/v1", &now)?;
+            if fresh {
+                create_task(tx, &bm.bookmark_id, &NewTask {
+                    kind: "escalation",
+                    workflow_id: wf.workflow_id.clone(),
+                    issue_id: wf.issue_id.clone(),
+                    project_id: wf.project_id.clone(),
+                    title: format!("Escalated: tests still failing after {attempt} fix attempt(s)"),
+                    summary: format!("The local CI/debug loop for {} is exhausted; request another round or reject.", wf.issue_id),
+                    subject: json!({"kind": "stage", "id": stage_id, "last_failure": state["last_failure"]}),
+                    action_key: "agent-action:implement-task".into(),
+                    reason: LifecycleOutcome::RoundsExhausted.as_str().into(),
+                    always_escalate: false,
+                }, &now)?;
+                wf_event(tx, "WORKFLOW.LIFECYCLE.ESCALATED", wf, "escalated", json!({"stage_id": stage_id, "outcome": LifecycleOutcome::RoundsExhausted.as_str()}))?;
+            }
+            Ok(bm)
+        })?;
+        if bm.is_open() {
+            return Ok(Some(Step::Waiting {
+                bookmark_id: bm.bookmark_id,
+                kind: "escalation".into(),
+            }));
+        }
+        match bm.response.as_ref().and_then(|r| r["decision"].as_str()) {
+            Some("request_revision") => Ok(None),
+            _ => Ok(Some(Step::Rejected {
+                reason: "implementation escalation rejected".into(),
+            })),
+        }
+    }
+
+    /// A governed external effect with an idempotent ledger. A crash after dispatch leaves the
+    /// row `dispatched`; recovery reconciles with the forge by effect key before re-dispatching
+    /// under the same key (never a second logical effect).
+    fn run_effect(&self, wf: &WorkflowRow, stage_id: &str, action_key: &str) -> Result<Step> {
+        let effect_key = format!("{}:{stage_id}:g{}", wf.workflow_id, wf.generation);
+        let row: Option<(String, Option<String>)> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT state, result FROM effects WHERE effect_key = ?1",
+                [&effect_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        if let Some((state, Some(result))) = &row {
+            if state == "done" {
+                return Ok(Step::Done {
+                    document_id: None,
+                    output: Some(serde_json::from_str(result)?),
+                });
+            }
+        }
+        if row.is_none() {
+            if let Some(step) = self.action_gate(
+                wf,
+                stage_id,
+                action_key,
+                &format!("{action_key} for {}", wf.issue_id),
+            )? {
+                return Ok(step);
+            }
+        }
+        let implement = wf.graph.iter().find_map(|s| match s {
+            StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
+            _ => None,
+        });
+        let previous = wf.graph[..wf.stage_index]
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                StageDef::Effect { stage_id, .. } => wf.outputs.get(stage_id).cloned(),
+                _ => None,
+            });
+        let req = EffectRequest {
+            effect_key: effect_key.clone(),
+            action_key: action_key.to_owned(),
+            workflow_id: wf.workflow_id.clone(),
+            branch: implement
+                .and_then(|o| o["branch"].as_str())
+                .map(str::to_owned),
+            head: implement
+                .and_then(|o| o["head"].as_str())
+                .map(str::to_owned),
+            title: wf.params["title"]
+                .as_str()
+                .map_or_else(|| format!("Resolve {}", wf.issue_id), str::to_owned),
+            previous,
+        };
+        let now = self.now();
+        let reconciled = if row.is_some() {
+            self.cfg.ports.forge.reconcile(&effect_key)
+        } else {
+            None
+        };
+        let result = match reconciled {
+            Some(v) => v,
+            None => {
+                self.tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO effects (effect_key, workflow_id, action_key, state, request, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'dispatched', ?4, ?5, ?5)
+                         ON CONFLICT (effect_key) DO UPDATE SET updated_at = excluded.updated_at",
+                        params![effect_key, wf.workflow_id, action_key, serde_json::to_string(&req)?, now],
+                    )?;
+                    Ok(())
+                })?;
+                let v = self.cfg.ports.forge.perform(&req).map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "EFFECT.DISPATCH.FAILED",
+                        format!("{action_key}: {}", e.message),
+                    )
+                })?;
+                self.cfg.faults.hit("effect.after_dispatch")?;
+                v
+            }
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE effects SET state = 'done', result = ?2, updated_at = ?3 WHERE effect_key = ?1",
+                params![effect_key, serde_json::to_string(&result)?, now],
+            )?;
+            wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some()}))
+        })?;
+        Ok(Step::Done {
+            document_id: None,
+            output: Some(result),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_is_lifecycle_based_and_well_formed() {
+        let cat = catalog();
+        assert!(cat.iter().any(|d| d.id == "adl.issue-to-pr"));
+        for def in &cat {
+            let mut seen = std::collections::HashSet::new();
+            for (i, s) in def.stages.iter().enumerate() {
+                assert!(seen.insert(s.id().to_owned()), "duplicate stage {}", s.id());
+                assert!(
+                    crate::governance::shipped_catalog()
+                        .get(&s.action_key())
+                        .is_some(),
+                    "{} ungoverned",
+                    s.action_key()
+                );
+                if let StageDef::Lifecycle { spec, review_of } = s {
+                    for input in &spec.input_stages {
+                        assert!(
+                            def.stages[..i].iter().any(|p| p.id() == input),
+                            "{} reads a later stage",
+                            spec.stage_id
+                        );
+                    }
+                    if let Some(src) = review_of {
+                        assert!(def.stages[..i].iter().any(|p| p.id() == src));
+                    }
+                }
+            }
+        }
+        // The ADL order: research → plan → TDD → review → PR / merge.
+        let adl = definition("adl.issue-to-pr").expect("adl");
+        let ids: Vec<&str> = adl.stages.iter().map(StageDef::id).collect();
+        assert_eq!(
+            ids,
+            [
+                "research",
+                "ambiguity",
+                "plan",
+                "test_spec",
+                "implement",
+                "diff_review",
+                "push",
+                "pr",
+                "merge"
+            ]
+        );
+    }
+}

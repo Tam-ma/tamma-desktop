@@ -6,6 +6,7 @@ pub mod router;
 pub mod rpc;
 mod terminal;
 pub mod transport;
+mod workflows;
 mod workspace;
 
 pub(crate) use providers::event_sink as provider_event_sink;
