@@ -43,6 +43,11 @@ const OUTBOUND_QUEUE: usize = 64;
 const MAX_INFLIGHT: usize = 32;
 /// Concurrent subscriptions per connection.
 const MAX_SUBSCRIPTIONS: usize = 16;
+/// Concurrent terminal attachments per connection.
+const MAX_ATTACHMENTS: usize = 16;
+
+/// Features added by this daemon on top of the core protocol set.
+const EXTRA_FEATURES: &[&str] = &["worktree", "pty"];
 
 /// Daemon-wide state shared by every connection.
 #[derive(Debug)]
@@ -53,7 +58,14 @@ pub struct ServerState {
     pub shutdown: CancellationToken,
     pub connections: AtomicUsize,
     pub hello_timeout: Duration,
+    /// Git workspace service; `None` when system git was unavailable at start.
+    pub workspace: Option<Arc<tamma_git::Workspace>>,
+    /// Terminal supervisor (owns every PTY independently of connections).
+    pub pty: Arc<tamma_pty::PtySupervisor>,
+    /// Extra directories (besides managed worktrees) terminals may start in.
+    pub workspace_roots: Vec<std::path::PathBuf>,
     next_subscription: AtomicU64,
+    next_connection: AtomicU64,
 }
 
 impl ServerState {
@@ -70,7 +82,13 @@ impl ServerState {
             shutdown,
             connections: AtomicUsize::new(0),
             hello_timeout,
+            workspace: None,
+            pty: Arc::new(tamma_pty::PtySupervisor::new(
+                tamma_pty::SupervisorConfig::default(),
+            )),
+            workspace_roots: Vec::new(),
             next_subscription: AtomicU64::new(1),
+            next_connection: AtomicU64::new(1),
         }
     }
 }
@@ -97,7 +115,7 @@ fn store_error(e: StoreError) -> RpcError {
     RpcError::new(e.code(), message)
 }
 
-fn params<T: serde::de::DeserializeOwned>(raw: Option<Value>) -> Result<T, RpcError> {
+pub(crate) fn params<T: serde::de::DeserializeOwned>(raw: Option<Value>) -> Result<T, RpcError> {
     let value = match raw {
         None | Some(Value::Null) => json!({}),
         Some(v) => v,
@@ -121,10 +139,10 @@ fn encode(value: &impl Serialize) -> Result<Bytes, RpcError> {
 
 /// Outbound side of a connection.
 #[derive(Debug, Clone)]
-struct Outbox(mpsc::Sender<Bytes>);
+pub(crate) struct Outbox(mpsc::Sender<Bytes>);
 
 impl Outbox {
-    async fn respond(&self, id: Value, result: Result<Value, RpcError>) {
+    pub(crate) async fn respond(&self, id: Value, result: Result<Value, RpcError>) {
         let response = match result {
             Ok(v) => Response::ok(id.clone(), v),
             Err(e) => Response::err(id.clone(), e),
@@ -139,7 +157,7 @@ impl Outbox {
         let _ = self.0.send(bytes).await;
     }
 
-    async fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
         let bytes = encode(&Notification::new(method, params))?;
         self.0
             .send(bytes)
@@ -175,6 +193,11 @@ struct UnsubscribeParams {
     subscription_id: u64,
 }
 
+#[derive(Debug, Deserialize)]
+struct DetachParams {
+    attachment_id: u64,
+}
+
 /// Mutable per-connection state.
 struct Conn {
     state: Arc<ServerState>,
@@ -183,6 +206,8 @@ struct Conn {
     cancel: CancellationToken,
     inflight: Arc<Semaphore>,
     subscriptions: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    attachments: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    conn_id: u64,
     negotiated: bool,
 }
 
@@ -215,6 +240,8 @@ pub async fn serve_connection(state: Arc<ServerState>, stream: BoxStream, peer: 
         out: Outbox(tx),
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
         subscriptions: Arc::new(Mutex::new(HashMap::new())),
+        attachments: Arc::new(Mutex::new(HashMap::new())),
+        conn_id: state.next_connection.fetch_add(1, Ordering::Relaxed),
         negotiated: false,
     };
     let hello_deadline = tokio::time::sleep(state.hello_timeout);
@@ -259,6 +286,10 @@ pub async fn serve_connection(state: Arc<ServerState>, stream: BoxStream, peer: 
     // stop subscriptions, then let the writer flush whatever is queued.
     let _ = conn.inflight.acquire_many(MAX_INFLIGHT as u32).await;
     conn.cancel.cancel();
+    // Terminals outlive their viewers: only this connection's writer leases are released.
+    let pty = state.pty.clone();
+    let conn_id = conn.conn_id;
+    let _ = tokio::task::spawn_blocking(move || pty.disconnect(conn_id)).await;
     drop(conn);
     let _ = writer_task.await;
     state.connections.fetch_sub(1, Ordering::SeqCst);
@@ -362,7 +393,28 @@ impl Conn {
                 });
                 self.out.respond(id, result).await;
             }
-            "daemon.status" | "events.replay" | "command.submit" => {
+            "pty.attach" => self.attach(id, request.params),
+            "pty.detach" => {
+                let result = params::<DetachParams>(request.params).map(|p| {
+                    let removed = self
+                        .attachments
+                        .lock()
+                        .map(|mut a| a.remove(&p.attachment_id))
+                        .ok()
+                        .flatten();
+                    if let Some(token) = &removed {
+                        token.cancel();
+                    }
+                    json!({"detached": removed.is_some()})
+                });
+                self.out.respond(id, result).await;
+            }
+            m if m == "daemon.status"
+                || m == "events.replay"
+                || m == "command.submit"
+                || m.starts_with("worktree.")
+                || m.starts_with("pty.") =>
+            {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
                         .respond(
@@ -378,8 +430,10 @@ impl Conn {
                 let state = self.state.clone();
                 let out = self.out.clone();
                 let peer = self.peer.clone();
+                let conn_id = self.conn_id;
                 tokio::spawn(async move {
-                    let result = dispatch(&state, &peer, &request.method, request.params).await;
+                    let result =
+                        dispatch(&state, &peer, conn_id, &request.method, request.params).await;
                     out.respond(id, result).await;
                     drop(permit);
                 });
@@ -449,7 +503,12 @@ impl Conn {
                 version: env!("CARGO_PKG_VERSION").into(),
             },
             encoding: negotiated.encoding,
-            capabilities: tamma_core::Capabilities::server(),
+            capabilities: {
+                let mut caps = tamma_core::Capabilities::server();
+                caps.features
+                    .extend(EXTRA_FEATURES.iter().map(|f| (*f).to_owned()));
+                caps
+            },
             store_id: self.state.store.store_id().to_owned(),
             head,
         };
@@ -463,6 +522,51 @@ impl Conn {
             )
             .await;
         Flow::Continue
+    }
+
+    fn attach(&mut self, id: Value, raw: Option<Value>) {
+        let out = self.out.clone();
+        let parsed = params::<super::terminal::AttachParams>(raw).and_then(|p| {
+            let t = self
+                .state
+                .pty
+                .get(&p.terminal_id)
+                .map_err(super::terminal::pty_error)?;
+            Ok((p, t))
+        });
+        let (p, terminal) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                tokio::spawn(async move { out.respond(id, Err(e)).await });
+                return;
+            }
+        };
+        let mut attachments = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if attachments.len() >= MAX_ATTACHMENTS {
+            drop(attachments);
+            tokio::spawn(async move {
+                out.respond(
+                    id,
+                    Err(RpcError::new(ErrorCode::Overloaded, "too many attachments")),
+                )
+                .await;
+            });
+            return;
+        }
+        let attachment_id = self.state.next_subscription.fetch_add(1, Ordering::Relaxed);
+        let token = self.cancel.child_token();
+        attachments.insert(attachment_id, token.clone());
+        drop(attachments);
+        let registry = self.attachments.clone();
+        tokio::spawn(async move {
+            super::terminal::run_attachment(terminal, out, id, attachment_id, p, token).await;
+            if let Ok(mut a) = registry.lock() {
+                a.remove(&attachment_id);
+            }
+        });
     }
 
     fn subscribe(&mut self, id: Value, raw: Option<Value>) {
@@ -634,9 +738,16 @@ async fn run_subscription(
 async fn dispatch(
     state: &Arc<ServerState>,
     peer: &Peer,
+    conn_id: u64,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    if method.starts_with("worktree.") {
+        return super::workspace::dispatch(state, method, raw).await;
+    }
+    if method.starts_with("pty.") {
+        return super::terminal::dispatch(state, peer, conn_id, method, raw).await;
+    }
     match method {
         "daemon.status" => {
             let store = state.store.clone();

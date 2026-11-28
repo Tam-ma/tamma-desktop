@@ -1,0 +1,239 @@
+//! Durable worktree and checkpoint registry.
+//!
+//! The registry is a single JSON manifest under `TAMMA_HOME/worktrees/registry.json`, rewritten
+//! atomically (write temp → fsync → rename) on every mutation. An intent row (`pending`) is
+//! persisted **before** any Git I/O so that a crash between `git worktree add` and the
+//! registry/event transaction can be reconciled on restart (see [`crate::reconcile`]).
+//!
+//! Git stays authoritative for checkout registration; the manifest records ownership and the
+//! daemon's view (requested ref, resolved OID, generation fence, checkpoints).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::checkpoint::TurnCheckpoint;
+use crate::error::{GitError, Result};
+
+const MANIFEST_VERSION: u32 = 1;
+
+/// Ownership lifecycle of a managed worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ownership {
+    /// Intent persisted; Git checkout may or may not exist yet.
+    Pending,
+    /// Registered with Git at the expected path, branch and base.
+    Active,
+    /// Something exists at the reserved path that the daemon cannot prove it owns. Preserved.
+    Orphaned,
+    /// Recorded as active but Git no longer lists the checkout. Preserved for inspection.
+    Missing,
+}
+
+impl Ownership {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ownership::Pending => "pending",
+            Ownership::Active => "active",
+            Ownership::Orphaned => "orphaned",
+            Ownership::Missing => "missing",
+        }
+    }
+}
+
+/// How the checkout's HEAD is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutMode {
+    /// A reserved managed branch `tamma/wf/<workflow-id>` created at the resolved OID.
+    #[default]
+    Branch,
+    /// Detached HEAD at the resolved OID.
+    Detached,
+}
+
+/// One managed worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRecord {
+    pub worktree_id: String,
+    pub repo_id: String,
+    pub repo_common_dir: PathBuf,
+    pub workflow_id: String,
+    pub worktree_path: PathBuf,
+    pub mode: CheckoutMode,
+    /// Full managed branch ref (`refs/heads/tamma/wf/<id>`) in branch mode.
+    pub branch: Option<String>,
+    pub requested_base_ref: String,
+    pub resolved_base_ref: Option<String>,
+    pub resolved_base_oid: String,
+    pub head: Option<String>,
+    pub ownership_state: Ownership,
+    /// Crash-cleanup handle recorded with the intent and as the Git worktree lock reason.
+    pub operation_id: String,
+    /// Monotonic fence bumped on every daemon-initiated content mutation.
+    pub generation: u64,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Manifest {
+    pub version: u32,
+    pub worktrees: Vec<WorktreeRecord>,
+    pub checkpoints: Vec<TurnCheckpoint>,
+}
+
+impl Manifest {
+    pub fn load(path: &Path) -> Result<Manifest> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                if manifest.version != MANIFEST_VERSION {
+                    return Err(GitError::Registry(format!(
+                        "unsupported registry version {}",
+                        manifest.version
+                    )));
+                }
+                Ok(manifest)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Manifest {
+                version: MANIFEST_VERSION,
+                ..Manifest::default()
+            }),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Atomically replaces the manifest on disk.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| GitError::Registry("registry path has no parent".into()))?;
+        let tmp = dir.join(format!(".registry-{}.tmp", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(self)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        sync_dir(dir);
+        Ok(())
+    }
+
+    pub fn worktree(&self, id: &str) -> Option<&WorktreeRecord> {
+        self.worktrees.iter().find(|w| w.worktree_id == id)
+    }
+
+    pub fn worktree_mut(&mut self, id: &str) -> Option<&mut WorktreeRecord> {
+        self.worktrees.iter_mut().find(|w| w.worktree_id == id)
+    }
+
+    pub fn checkpoint(&self, id: &str) -> Option<&TurnCheckpoint> {
+        self.checkpoints.iter().find(|c| c.checkpoint_id == id)
+    }
+
+    pub fn checkpoint_mut(&mut self, id: &str) -> Option<&mut TurnCheckpoint> {
+        self.checkpoints.iter_mut().find(|c| c.checkpoint_id == id)
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(f) = std::fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
+
+/// Validates a workflow id used as a path component and branch suffix.
+pub fn validate_workflow_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !id.starts_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(GitError::InvalidWorkflowId(id.chars().take(80).collect()))
+    }
+}
+
+/// Validates a caller-supplied opaque id (run, turn) stored in the registry.
+pub fn validate_opaque_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'));
+    if ok {
+        Ok(())
+    } else {
+        Err(GitError::InvalidId(id.chars().take(80).collect()))
+    }
+}
+
+/// `TAMMA_HOME/worktrees` layout helpers.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub root: PathBuf,
+}
+
+impl Layout {
+    pub fn manifest(&self) -> PathBuf {
+        self.root.join("registry.json")
+    }
+
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.root.join(".tmp")
+    }
+
+    pub fn repo_dir(&self, repo_id: &str) -> PathBuf {
+        self.root.join(repo_id)
+    }
+
+    pub fn worktree_path(&self, repo_id: &str, workflow_id: &str) -> PathBuf {
+        self.repo_dir(repo_id).join(workflow_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_ids() {
+        assert!(validate_workflow_id("wf-1_A").is_ok());
+        for bad in ["", "-x", "a/b", "..", "a b", &"x".repeat(65)] {
+            assert!(validate_workflow_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn manifest_round_trip_is_atomic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("registry.json");
+        let m = Manifest::load(&path).unwrap();
+        assert_eq!(m.version, MANIFEST_VERSION);
+        m.save(&path).unwrap();
+        let again = Manifest::load(&path).unwrap();
+        assert!(again.worktrees.is_empty());
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+}

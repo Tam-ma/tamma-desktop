@@ -20,7 +20,9 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 |---|---|
 | [`tamma-core`](crates/tamma-core) | `AGGREGATE.ACTION.STATUS` event envelope, tags, decimal-string `Seq`, UUIDv7 command ids, protocol negotiation, `TAMMA_HOME` resolution, secret redaction |
 | [`tamma-store`](crates/tamma-store) | Single-writer SQLite WAL DCB event store: immutable `dcb_events`/`dcb_event_tags`, transactional CQRS projections, `command_receipts`, 128-event cursor sync with snapshot fallback, historical replay, content-addressed blobs |
-| [`tammad`](crates/tammad) | Headless Tokio daemon: single-instance lock, `0600` Unix socket / Windows Named Pipe, 1 MiB length-prefixed JSON-RPC 2.0, `daemon.*`, `events.*`, `command.submit`, redacted JSON logs, graceful drain |
+| [`tamma-git`](crates/tamma-git) | Safe system-Git runner (argv only, scrubbed env, literal pathspecs, unambiguous refs), daemon-owned worktree registry under `TAMMA_HOME/worktrees`, per-repo locks, restart reconciliation, turn checkpoints via a private index, turn-scoped paged diffs, guarded rollback |
+| [`tamma-pty`](crates/tamma-pty) | Unix PTY / Windows ConPTY terminal supervisor: 5,000-line / 8 MiB scrollback ring with exact offsets and epoch-checked cursors, single-writer fencing lease, process-tree cleanup |
+| [`tammad`](crates/tammad) | Headless Tokio daemon: single-instance lock, `0600` Unix socket / Windows Named Pipe, 1 MiB length-prefixed JSON-RPC 2.0, `daemon.*`, `events.*`, `command.submit`, `worktree.*`, `pty.*`, redacted JSON logs, graceful drain |
 
 ```sh
 cargo fmt --all -- --check

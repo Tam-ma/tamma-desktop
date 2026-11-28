@@ -1,0 +1,423 @@
+//! Managed worktree lifecycle: create at an exact base OID, list, remove.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{GitError, Result};
+use crate::registry::{validate_workflow_id, CheckoutMode, Ownership, WorktreeRecord};
+use crate::repo_lock::{RepoGuard, RepoIdentity};
+use crate::runner::split_nul;
+use crate::{FailPoint, Workspace};
+
+/// Prefix of managed branches.
+pub const MANAGED_BRANCH_PREFIX: &str = "tamma/wf/";
+
+/// `worktree.create` input.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateRequest {
+    /// Any path inside the source repository (main checkout or a linked worktree).
+    pub repo_path: PathBuf,
+    pub workflow_id: String,
+    /// Local branch, remote-tracking branch, tag, full ref, `HEAD` or commit id.
+    pub base_ref: String,
+    #[serde(default)]
+    pub mode: CheckoutMode,
+}
+
+/// `worktree.remove` options.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoveOptions {
+    /// Discard uncommitted changes in a registered managed worktree.
+    #[serde(default)]
+    pub force: bool,
+    /// Optional generation fence; the removal is refused if the record moved on.
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveOutcome {
+    pub worktree_id: String,
+    pub removed_path: PathBuf,
+    /// Set when the managed branch carried commits beyond its base and was kept.
+    pub branch_retained: Option<String>,
+}
+
+/// One entry of `git worktree list --porcelain -z`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitWorktreeEntry {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    pub locked: Option<String>,
+    pub prunable: Option<String>,
+}
+
+impl Workspace {
+    /// Creates a managed worktree for `workflow_id` at exactly the commit `base_ref` resolves
+    /// to (resolved under the repository lock).
+    pub fn create(&self, req: &CreateRequest) -> Result<WorktreeRecord> {
+        validate_workflow_id(&req.workflow_id)?;
+        let repo = RepoIdentity::discover(&self.git, &req.repo_path)?;
+        let _guard = self.locks.lock(&repo);
+
+        if let Some(existing) = self.read(|m| {
+            m.worktrees
+                .iter()
+                .find(|w| w.repo_id == repo.repo_id && w.workflow_id == req.workflow_id)
+                .cloned()
+        }) {
+            return Err(GitError::Conflict(format!(
+                "workflow {} already has worktree {} ({})",
+                req.workflow_id,
+                existing.worktree_id,
+                existing.ownership_state.as_str()
+            )));
+        }
+
+        let resolved = self.git.resolve_commit(&repo.toplevel, &req.base_ref)?;
+        let path = self.layout.worktree_path(&repo.repo_id, &req.workflow_id);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(GitError::Conflict(format!(
+                "reserved path {} already exists; it is preserved until reconciled",
+                path.display()
+            )));
+        }
+        let branch_short = format!("{MANAGED_BRANCH_PREFIX}{}", req.workflow_id);
+        let branch_full = format!("refs/heads/{branch_short}");
+        if req.mode == CheckoutMode::Branch {
+            let exists = self
+                .git
+                .cmd(&repo.toplevel)
+                .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+                .arg(&branch_full)
+                .run_allow_fail()?
+                .success();
+            if exists {
+                return Err(GitError::Conflict(format!(
+                    "managed branch {branch_short} already exists"
+                )));
+            }
+        }
+        std::fs::create_dir_all(self.layout.repo_dir(&repo.repo_id))?;
+
+        let now = tamma_core::now_rfc3339();
+        let record = WorktreeRecord {
+            worktree_id: uuid::Uuid::now_v7().to_string(),
+            repo_id: repo.repo_id.clone(),
+            repo_common_dir: repo.common_dir.clone(),
+            workflow_id: req.workflow_id.clone(),
+            worktree_path: path.clone(),
+            mode: req.mode,
+            branch: (req.mode == CheckoutMode::Branch).then(|| branch_full.clone()),
+            requested_base_ref: req.base_ref.clone(),
+            resolved_base_ref: resolved.full_ref.clone(),
+            resolved_base_oid: resolved.oid.clone(),
+            head: None,
+            ownership_state: Ownership::Pending,
+            operation_id: uuid::Uuid::now_v7().to_string(),
+            generation: 0,
+            created_at: now.clone(),
+            updated_at: now,
+            note: None,
+        };
+        // Durable intent before any Git I/O.
+        self.mutate(|m| {
+            m.worktrees.push(record.clone());
+            Ok(())
+        })?;
+
+        let reason = format!("tamma-op:{}", record.operation_id);
+        let mut cmd = self.git.cmd(&repo.toplevel).args([
+            "worktree",
+            "add",
+            "--lock",
+            "--reason",
+            reason.as_str(),
+        ]);
+        cmd = match req.mode {
+            CheckoutMode::Branch => cmd.args(["-b", branch_short.as_str()]),
+            CheckoutMode::Detached => cmd.arg("--detach"),
+        };
+        let added = cmd
+            .arg("--end-of-options")
+            .arg(&path)
+            .arg(&resolved.oid)
+            .run();
+        if let Err(e) = added {
+            // Git did not register a checkout; drop the intent. A partially created directory
+            // is removed only when it is empty.
+            let _ = std::fs::remove_dir(&path);
+            self.mutate(|m| {
+                m.worktrees.retain(|w| w.worktree_id != record.worktree_id);
+                Ok(())
+            })?;
+            return Err(e);
+        }
+        if self.config.fail_point == Some(FailPoint::AfterWorktreeAdd) {
+            return Err(GitError::FailPoint("after_worktree_add"));
+        }
+
+        let head = self.git.head(&path)?;
+        let entries = self.git_worktrees(&repo.toplevel)?;
+        let registered = entries.iter().find(|e| same_path(&e.path, &path));
+        let verified = head.as_deref() == Some(resolved.oid.as_str())
+            && registered.is_some_and(|e| match req.mode {
+                CheckoutMode::Branch => e.branch.as_deref() == Some(branch_full.as_str()),
+                CheckoutMode::Detached => e.detached,
+            });
+        self.mutate(|m| {
+            let rec = m
+                .worktree_mut(&record.worktree_id)
+                .ok_or_else(|| GitError::Registry("intent row vanished".into()))?;
+            rec.head = head.clone();
+            rec.updated_at = tamma_core::now_rfc3339();
+            if verified {
+                rec.ownership_state = Ownership::Active;
+                rec.generation = 1;
+            } else {
+                rec.ownership_state = Ownership::Orphaned;
+                rec.note = Some("post-create verification failed".into());
+            }
+            Ok(())
+        })?;
+        if !verified {
+            return Err(GitError::Conflict(format!(
+                "worktree at {} did not verify at {}; preserved as orphaned",
+                path.display(),
+                resolved.oid
+            )));
+        }
+        self.get(&record.worktree_id)
+    }
+
+    /// One record by id.
+    pub fn get(&self, worktree_id: &str) -> Result<WorktreeRecord> {
+        self.read(|m| m.worktree(worktree_id).cloned())
+            .ok_or_else(|| GitError::NotFound(format!("worktree {worktree_id}")))
+    }
+
+    /// Managed worktrees, optionally limited to the repository containing `repo_path`.
+    pub fn list(&self, repo_path: Option<&Path>) -> Result<Vec<WorktreeRecord>> {
+        let repo_id = match repo_path {
+            Some(p) => Some(RepoIdentity::discover(&self.git, p)?.repo_id),
+            None => None,
+        };
+        Ok(self.read(|m| {
+            m.worktrees
+                .iter()
+                .filter(|w| repo_id.as_ref().is_none_or(|id| *id == w.repo_id))
+                .cloned()
+                .collect()
+        }))
+    }
+
+    /// Removes a managed worktree. Dirty checkouts are refused unless `force`; unregistered
+    /// paths (foreign content) are never deleted.
+    pub fn remove(&self, worktree_id: &str, opts: &RemoveOptions) -> Result<RemoveOutcome> {
+        let rec = self.get(worktree_id)?;
+        let _guard = self.lock_record(&rec);
+        let rec = self.get(worktree_id)?;
+        if let Some(expected) = opts.expected_generation {
+            if expected != rec.generation {
+                return Err(GitError::Conflict(format!(
+                    "generation is {}, expected {expected}",
+                    rec.generation
+                )));
+            }
+        }
+        let repo_dir = &rec.repo_common_dir;
+        let entries = self.git_worktrees(repo_dir)?;
+        let registered = entries
+            .iter()
+            .any(|e| same_path(&e.path, &rec.worktree_path));
+        if registered {
+            if !opts.force && self.is_dirty(&rec.worktree_path)? {
+                return Err(GitError::Dirty {
+                    path: rec.worktree_path.clone(),
+                });
+            }
+            let _ = self
+                .git
+                .cmd(repo_dir)
+                .args(["worktree", "unlock", "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .run_allow_fail();
+            let mut cmd = self.git.cmd(repo_dir).args(["worktree", "remove"]);
+            if opts.force {
+                cmd = cmd.arg("--force");
+            }
+            cmd.arg("--end-of-options").arg(&rec.worktree_path).run()?;
+        } else if std::fs::symlink_metadata(&rec.worktree_path).is_ok() {
+            return Err(GitError::Conflict(format!(
+                "{} exists but is not a registered worktree; it is preserved",
+                rec.worktree_path.display()
+            )));
+        }
+
+        let mut branch_retained = None;
+        if let Some(branch) = &rec.branch {
+            let tip = self
+                .git
+                .cmd(repo_dir)
+                .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+                .arg(branch)
+                .run_allow_fail()?;
+            if tip.success() {
+                let short = branch.trim_start_matches("refs/heads/");
+                if tip.text() == rec.resolved_base_oid {
+                    self.git
+                        .cmd(repo_dir)
+                        .args(["branch", "-D", "--end-of-options", short])
+                        .run()?;
+                } else {
+                    branch_retained = Some(short.to_owned());
+                }
+            }
+        }
+
+        let pins: Vec<String> = self.read(|m| {
+            m.checkpoints
+                .iter()
+                .filter(|c| c.worktree_id == rec.worktree_id)
+                .flat_map(|c| c.pin_refs())
+                .collect()
+        });
+        for pin in pins {
+            let _ = self
+                .git
+                .cmd(repo_dir)
+                .args(["update-ref", "-d", "--end-of-options"])
+                .arg(&pin)
+                .run_allow_fail();
+        }
+        self.mutate(|m| {
+            m.worktrees.retain(|w| w.worktree_id != rec.worktree_id);
+            m.checkpoints.retain(|c| c.worktree_id != rec.worktree_id);
+            Ok(())
+        })?;
+        Ok(RemoveOutcome {
+            worktree_id: rec.worktree_id.clone(),
+            removed_path: rec.worktree_path.clone(),
+            branch_retained,
+        })
+    }
+
+    /// Locks the repository a record belongs to.
+    pub(crate) fn lock_record(&self, rec: &WorktreeRecord) -> RepoGuard {
+        self.locks.lock(&RepoIdentity {
+            common_dir: rec.repo_common_dir.clone(),
+            repo_id: rec.repo_id.clone(),
+            toplevel: rec.repo_common_dir.clone(),
+        })
+    }
+
+    /// `true` when the checkout has any tracked change or non-ignored untracked file.
+    pub fn is_dirty(&self, worktree: &Path) -> Result<bool> {
+        let out = self
+            .git
+            .cmd(worktree)
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+            .run()?;
+        Ok(!out.stdout.is_empty())
+    }
+
+    /// Parses `git worktree list --porcelain -z`.
+    pub fn git_worktrees(&self, repo_dir: &Path) -> Result<Vec<GitWorktreeEntry>> {
+        let out = self
+            .git
+            .cmd(repo_dir)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .run()?;
+        Ok(parse_worktree_porcelain(&out.stdout))
+    }
+}
+
+/// Parses NUL-delimited porcelain output: fields separated by NUL, records by an empty field.
+pub fn parse_worktree_porcelain(bytes: &[u8]) -> Vec<GitWorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<GitWorktreeEntry> = None;
+    for field in bytes.split(|b| *b == 0) {
+        if field.is_empty() {
+            if let Some(e) = current.take() {
+                entries.push(e);
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(field);
+        let (key, value) = match text.split_once(' ') {
+            Some((k, v)) => (k.to_owned(), Some(v.to_owned())),
+            None => (text.into_owned(), None),
+        };
+        if key == "worktree" {
+            if let Some(e) = current.take() {
+                entries.push(e);
+            }
+            current = Some(GitWorktreeEntry {
+                path: PathBuf::from(value.unwrap_or_default()),
+                ..GitWorktreeEntry::default()
+            });
+            continue;
+        }
+        let Some(e) = current.as_mut() else { continue };
+        match key.as_str() {
+            "HEAD" => e.head = value,
+            "branch" => e.branch = value,
+            "detached" => e.detached = true,
+            "bare" => e.bare = true,
+            "locked" => e.locked = Some(value.unwrap_or_default()),
+            "prunable" => e.prunable = Some(value.unwrap_or_default()),
+            _ => {}
+        }
+    }
+    if let Some(e) = current {
+        entries.push(e);
+    }
+    entries
+}
+
+/// Path equality that tolerates aliases (canonicalizes when both exist).
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// NUL-separated stdin payload for `--pathspec-from-file=- --pathspec-file-nul`.
+pub(crate) fn nul_list<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for p in paths {
+        buf.extend_from_slice(p.as_bytes());
+        buf.push(0);
+    }
+    buf
+}
+
+/// Lossy UTF-8 paths from NUL-separated output.
+pub(crate) fn nul_paths(bytes: &[u8]) -> Vec<String> {
+    split_nul(bytes)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_porcelain() {
+        let raw = b"worktree /r\0HEAD aaaa\0branch refs/heads/main\0\0worktree /w\0HEAD bbbb\0detached\0locked tamma-op:1\0\0";
+        let e = parse_worktree_porcelain(raw);
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].branch.as_deref(), Some("refs/heads/main"));
+        assert!(e[1].detached);
+        assert_eq!(e[1].locked.as_deref(), Some("tamma-op:1"));
+    }
+}

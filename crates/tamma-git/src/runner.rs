@@ -1,0 +1,544 @@
+//! Safe system-Git runner.
+//!
+//! Every Git invocation is a direct `Command::new(git).args(argv)` — never a shell string — with
+//! a scrubbed environment:
+//!
+//! * inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, … are removed so a caller's
+//!   environment can never redirect a command at another repository or index;
+//! * `GIT_LITERAL_PATHSPECS=1` makes every pathspec literal (no glob or `:(magic)`);
+//! * `GIT_OPTIONAL_LOCKS=0` keeps read commands such as `status` from rewriting the user's index;
+//! * `GIT_TERMINAL_PROMPT=0` and a null editor keep Git from ever blocking on interaction.
+//!
+//! User-supplied refs go through [`validate_user_ref`] and are then resolved to exactly one full
+//! commit OID by [`Git::resolve_commit`], which refuses ambiguous names. Commands that take
+//! positional revisions or paths always pass `--end-of-options` / `--` separators.
+
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{GitError, Result};
+
+/// Inherited variables that could redirect Git at another repository, index or object store.
+const SCRUBBED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
+    "GIT_PAGER",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
+/// Stderr kept in errors (bounded so a noisy failure cannot bloat logs or responses).
+const MAX_STDERR: usize = 4096;
+
+/// Identity used for daemon-authored snapshot commits (never pushed anywhere).
+pub const CHECKPOINT_IDENT_NAME: &str = "Tamma Checkpoint";
+pub const CHECKPOINT_IDENT_EMAIL: &str = "checkpoint@tamma.invalid";
+
+/// The system Git binary.
+#[derive(Debug, Clone)]
+pub struct Git {
+    binary: PathBuf,
+    version: String,
+}
+
+/// Captured process output.
+#[derive(Debug, Clone)]
+pub struct GitOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    pub code: Option<i32>,
+}
+
+impl GitOutput {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// Stdout as trimmed UTF-8 (lossy).
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).trim().to_owned()
+    }
+}
+
+/// A builder for one Git invocation.
+#[derive(Debug)]
+pub struct GitCmd<'a> {
+    git: &'a Git,
+    cwd: PathBuf,
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+    stdin: Option<Vec<u8>>,
+}
+
+impl Git {
+    /// Detects `git` on `PATH`.
+    pub fn system() -> Result<Git> {
+        Self::with_binary(PathBuf::from("git"))
+    }
+
+    /// Uses an explicit binary (verified with `git --version`).
+    pub fn with_binary(binary: PathBuf) -> Result<Git> {
+        let out = Command::new(&binary)
+            .arg("--version")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
+        if !out.status.success() {
+            return Err(GitError::GitUnavailable(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ));
+        }
+        let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Ok(Git { binary, version })
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Starts a command running in `cwd`.
+    pub fn cmd(&self, cwd: &Path) -> GitCmd<'_> {
+        GitCmd {
+            git: self,
+            cwd: cwd.to_path_buf(),
+            args: Vec::new(),
+            env: Vec::new(),
+            stdin: None,
+        }
+    }
+
+    /// Resolves a validated user ref to exactly one commit.
+    ///
+    /// Accepts `HEAD`, a fully qualified `refs/...` name, a short name that matches exactly one
+    /// of `refs/heads/`, `refs/remotes/` or `refs/tags/`, or an unambiguous hex commit id.
+    /// Anything matching more than one of those is refused as ambiguous, even when every
+    /// candidate happens to point at the same commit today.
+    pub fn resolve_commit(&self, repo: &Path, user_ref: &str) -> Result<ResolvedRef> {
+        validate_user_ref(user_ref)?;
+        let invalid = |reason: &str| GitError::InvalidRef {
+            reference: user_ref.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let mut candidates: Vec<(String, RefKind)> = Vec::new();
+        if user_ref == "HEAD" {
+            candidates.push(("HEAD".into(), RefKind::Head));
+        } else if user_ref.starts_with("refs/") {
+            if self.ref_exists(repo, user_ref)? {
+                candidates.push((user_ref.to_owned(), RefKind::FullRef));
+            }
+        } else {
+            let names = [
+                (format!("refs/heads/{user_ref}"), RefKind::LocalBranch),
+                (format!("refs/remotes/{user_ref}"), RefKind::RemoteTracking),
+                (format!("refs/tags/{user_ref}"), RefKind::Tag),
+            ];
+            let out = self
+                .cmd(repo)
+                .args(["for-each-ref", "--format=%(refname)", "--"])
+                .args(names.iter().map(|(n, _)| n.as_str()))
+                .run()?;
+            let existing: Vec<String> = out.text().lines().map(str::to_owned).collect();
+            for (name, kind) in names {
+                if existing.contains(&name) {
+                    candidates.push((name, kind));
+                }
+            }
+            if is_hex_oid_prefix(user_ref) {
+                let probe = self
+                    .cmd(repo)
+                    .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+                    .arg(format!("{user_ref}^{{commit}}"))
+                    .run_allow_fail()?;
+                if probe.success() {
+                    let oid = probe.text();
+                    if oid.starts_with(&user_ref.to_ascii_lowercase()) {
+                        candidates.push((oid, RefKind::Commit));
+                    }
+                } else if probe.stderr.contains("ambiguous") {
+                    return Err(GitError::AmbiguousRef {
+                        reference: user_ref.to_owned(),
+                        candidates: vec![format!("multiple objects share prefix {user_ref}")],
+                    });
+                }
+            }
+        }
+        match candidates.len() {
+            0 => Err(invalid(
+                "does not name a local branch, remote-tracking branch, tag or commit",
+            )),
+            1 => {
+                let (name, kind) = candidates.remove(0);
+                let out = self
+                    .cmd(repo)
+                    .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+                    .arg(format!("{name}^{{commit}}"))
+                    .run_allow_fail()?;
+                if !out.success() {
+                    return Err(invalid("does not resolve to a commit"));
+                }
+                let oid = out.text();
+                if !is_full_oid(&oid) {
+                    return Err(invalid("resolved to an unexpected object id"));
+                }
+                Ok(ResolvedRef {
+                    requested: user_ref.to_owned(),
+                    full_ref: (kind != RefKind::Commit).then_some(name),
+                    kind,
+                    oid,
+                })
+            }
+            _ => Err(GitError::AmbiguousRef {
+                reference: user_ref.to_owned(),
+                candidates: candidates.into_iter().map(|(n, _)| n).collect(),
+            }),
+        }
+    }
+
+    fn ref_exists(&self, repo: &Path, full: &str) -> Result<bool> {
+        let out = self
+            .cmd(repo)
+            .args(["for-each-ref", "--format=%(refname)", "--", full])
+            .run()?;
+        Ok(out.text().lines().any(|l| l == full))
+    }
+
+    /// `HEAD` as a full OID, or `None` on an unborn branch.
+    pub fn head(&self, worktree: &Path) -> Result<Option<String>> {
+        let out = self
+            .cmd(worktree)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .run_allow_fail()?;
+        Ok(out.success().then(|| out.text()))
+    }
+
+    /// `true` when `ancestor` is an ancestor of (or equal to) `descendant`.
+    pub fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+        let out = self
+            .cmd(repo)
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                "--end-of-options",
+                ancestor,
+                descendant,
+            ])
+            .run_allow_fail()?;
+        match out.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(command_error(&["merge-base"], &out)),
+        }
+    }
+
+    /// Fails unless the repository can create commits (used to supply a fallback identity).
+    pub fn has_identity(&self, repo: &Path) -> Result<bool> {
+        Ok(self
+            .cmd(repo)
+            .args(["var", "GIT_COMMITTER_IDENT"])
+            .run_allow_fail()?
+            .success())
+    }
+}
+
+impl<'a> GitCmd<'a> {
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_owned());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.args
+            .extend(args.into_iter().map(|a| a.as_ref().to_owned()));
+        self
+    }
+
+    pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.env
+            .push((key.as_ref().to_owned(), value.as_ref().to_owned()));
+        self
+    }
+
+    /// Uses a private index file instead of the worktree's real index.
+    pub fn index_file(self, path: &Path) -> Self {
+        self.env("GIT_INDEX_FILE", path)
+    }
+
+    /// Supplies the fixed checkpoint identity (author and committer).
+    pub fn checkpoint_identity(self) -> Self {
+        self.env("GIT_AUTHOR_NAME", CHECKPOINT_IDENT_NAME)
+            .env("GIT_AUTHOR_EMAIL", CHECKPOINT_IDENT_EMAIL)
+            .env("GIT_COMMITTER_NAME", CHECKPOINT_IDENT_NAME)
+            .env("GIT_COMMITTER_EMAIL", CHECKPOINT_IDENT_EMAIL)
+    }
+
+    pub fn stdin(mut self, bytes: Vec<u8>) -> Self {
+        self.stdin = Some(bytes);
+        self
+    }
+
+    fn build(&self) -> Command {
+        let mut cmd = Command::new(&self.git.binary);
+        cmd.current_dir(&self.cwd);
+        for key in SCRUBBED_ENV {
+            cmd.env_remove(key);
+        }
+        cmd.env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_EDITOR", "true")
+            .env("GIT_MERGE_AUTOEDIT", "no")
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "");
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        cmd.args([
+            "--no-pager",
+            "-c",
+            "core.quotepath=off",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "advice.detachedHead=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.pager=cat",
+        ]);
+        cmd.args(&self.args);
+        cmd.stdin(if self.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// Runs and returns output regardless of exit status.
+    pub fn run_allow_fail(self) -> Result<GitOutput> {
+        let mut cmd = self.build();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
+        // Feed stdin from a thread so a large input cannot deadlock against a full stdout pipe.
+        let writer = match (self.stdin, child.stdin.take()) {
+            (Some(bytes), Some(mut pipe)) => Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            })),
+            _ => None,
+        };
+        let out = child.wait_with_output()?;
+        if let Some(w) = writer {
+            let _ = w.join();
+        }
+        let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        truncate_utf8(&mut stderr, MAX_STDERR);
+        Ok(GitOutput {
+            stdout: out.stdout,
+            stderr,
+            code: out.status.code(),
+        })
+    }
+
+    /// Runs and fails on a non-zero exit.
+    pub fn run(self) -> Result<GitOutput> {
+        let summary: Vec<String> = self
+            .args
+            .iter()
+            .take(2)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let out = self.run_allow_fail()?;
+        if out.success() {
+            Ok(out)
+        } else {
+            let refs: Vec<&str> = summary.iter().map(String::as_str).collect();
+            Err(command_error(&refs, &out))
+        }
+    }
+}
+
+pub(crate) fn command_error(args: &[&str], out: &GitOutput) -> GitError {
+    GitError::Command {
+        command: args.join(" "),
+        code: out.code,
+        stderr: out.stderr.clone(),
+    }
+}
+
+fn truncate_utf8(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut cut = max;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push('…');
+    }
+}
+
+/// How a user ref was interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefKind {
+    Head,
+    LocalBranch,
+    RemoteTracking,
+    Tag,
+    FullRef,
+    Commit,
+}
+
+/// A user ref resolved to one commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedRef {
+    pub requested: String,
+    pub full_ref: Option<String>,
+    pub kind: RefKind,
+    pub oid: String,
+}
+
+/// Rejects ref expressions and anything that could be parsed as an option.
+///
+/// Only plain names (`main`, `origin/main`, `refs/tags/v1`, `HEAD`) and hex commit ids are
+/// accepted: revision operators (`~ ^ : @{ ..`), globs, whitespace, control characters and a
+/// leading `-` are refused up front, before Git ever sees the string.
+pub fn validate_user_ref(reference: &str) -> Result<()> {
+    let fail = |reason: &str| {
+        Err(GitError::InvalidRef {
+            reference: reference.chars().take(128).collect(),
+            reason: reason.to_owned(),
+        })
+    };
+    if reference.is_empty() || reference.len() > 255 {
+        return fail("must be 1-255 bytes");
+    }
+    if reference.starts_with('-') {
+        return fail("must not start with `-`");
+    }
+    if reference
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return fail("must not contain whitespace or control characters");
+    }
+    if reference.contains("..") || reference.contains("@{") || reference.contains("//") {
+        return fail("revision expressions are not accepted");
+    }
+    if reference
+        .chars()
+        .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+    {
+        return fail("revision operators and globs are not accepted");
+    }
+    if reference.starts_with('/')
+        || reference.ends_with('/')
+        || reference.ends_with('.')
+        || reference.ends_with(".lock")
+        || reference == "@"
+        || reference.split('/').any(|c| c.starts_with('.'))
+    {
+        return fail("is not a valid ref name");
+    }
+    Ok(())
+}
+
+fn is_hex_oid_prefix(s: &str) -> bool {
+    (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A full SHA-1 or SHA-256 object id.
+pub fn is_full_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Splits NUL-terminated output.
+pub fn split_nul(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split(|b| *b == 0).filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_expressions_and_options() {
+        for bad in [
+            "",
+            "-n",
+            "--output=x",
+            "main~1",
+            "main^",
+            "HEAD@{1}",
+            "a..b",
+            "a...b",
+            "main:file",
+            "fe*",
+            "with space",
+            "line\nbreak",
+            "/abs",
+            "trail/",
+            "x.lock",
+            ".hidden",
+            "a/.b",
+            "@",
+            "a//b",
+            "back\\slash",
+        ] {
+            assert!(
+                validate_user_ref(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        for good in [
+            "main",
+            "origin/main",
+            "refs/tags/v1.0",
+            "HEAD",
+            "abc123",
+            "feature/x-1",
+        ] {
+            assert!(
+                validate_user_ref(good).is_ok(),
+                "{good:?} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn oid_shapes() {
+        assert!(is_full_oid(&"a".repeat(40)));
+        assert!(is_full_oid(&"0".repeat(64)));
+        assert!(!is_full_oid(&"A".repeat(40)));
+        assert!(!is_full_oid("abc"));
+    }
+}
