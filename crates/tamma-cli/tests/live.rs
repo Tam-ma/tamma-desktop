@@ -1,0 +1,505 @@
+//! Live round-trips against a real `tammad` (in-process or spawned by the CLI itself).
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::process::Stdio;
+use std::time::Duration;
+
+use common::*;
+use serde_json::{json, Value};
+use tamma_cli::session;
+use tamma_cli::tui::net::{self, NetCommand, NetConfig, NetEvent};
+use tamma_store::SyncResponse;
+use tokio::sync::mpsc;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_ping_and_daemon_status() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    seed(&mut client(&daemon).await).await;
+
+    let out = tamma_async(home.path(), &["status", "--json"]).await;
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let v = stdout_json(&out);
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["command"], "status");
+    assert_eq!(v["daemon"]["running"], true);
+    assert_eq!(v["daemon"]["bootstrapped"], false);
+    assert_eq!(v["daemon"]["pid"], std::process::id());
+    assert_eq!(v["daemon"]["store_id"], daemon.info.store_id.as_str());
+    assert_eq!(v["daemon"]["protocol"], json!({"major": 1, "minor": 0}));
+    assert_eq!(v["inbox"]["pending"], 1);
+    assert_eq!(v["workflows"]["total"], 2);
+    assert_eq!(v["providers"]["total"], 1);
+    assert_eq!(v["autonomy"]["value"], 85);
+    assert_eq!(v["autonomy"]["source"], "default");
+
+    let out = tamma_async(home.path(), &["status"]).await;
+    let human = String::from_utf8_lossy(&out.stdout);
+    assert!(human.contains("● running"), "{human}");
+    assert!(human.contains("1 pending decision(s)"));
+
+    let out = tamma_async(home.path(), &["status", "--workflow", "wf-1", "--json"]).await;
+    let v = stdout_json(&out);
+    assert_eq!(v["workflow"]["status"], "running");
+    assert_eq!(v["workflow"]["pending_decisions"][0]["id"], "ap-1");
+    let out = tamma_async(home.path(), &["status", "--workflow", "nope", "--json"]).await;
+    assert_eq!(code(&out), 6);
+    assert_eq!(stdout_json(&out)["error"]["workflowId"], "nope");
+
+    let out = tamma_async(home.path(), &["daemon", "ping", "--json"]).await;
+    assert_eq!(code(&out), 0);
+    let v = stdout_json(&out);
+    assert_eq!(v["pong"], true);
+    assert!(v["rtt_us"].as_u64().is_some());
+
+    let out = tamma_async(home.path(), &["daemon", "status", "--json"]).await;
+    assert_eq!(code(&out), 0);
+    assert_eq!(stdout_json(&out)["daemon"]["running"], true);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbox_decisions_and_conflicts() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    seed(&mut client(&daemon).await).await;
+
+    let out = tamma_async(home.path(), &["inbox", "--json"]).await;
+    assert_eq!(code(&out), 0);
+    let v = stdout_json(&out);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["items"][0]["id"], "ap-1");
+    assert_eq!(v["items"][0]["kind"], "approval");
+    assert_eq!(v["items"][0]["state"], "request_pending");
+    assert_eq!(v["items"][0]["workflowId"], "wf-1");
+    assert_eq!(v["items"][0]["title"], "Merge PR #12");
+
+    let out = tamma_async(home.path(), &["inbox", "--state", "all", "--json"]).await;
+    assert_eq!(stdout_json(&out)["count"], 2);
+    let out = tamma_async(home.path(), &["inbox", "--state", "approved", "--json"]).await;
+    assert_eq!(stdout_json(&out)["items"][0]["id"], "ap-0");
+
+    let out = tamma_async(home.path(), &["inbox"]).await;
+    let table = String::from_utf8_lossy(&out.stdout);
+    assert!(table.starts_with("ID"), "{table}");
+    assert!(table.contains("Merge PR #12"));
+
+    let out = tamma_async(home.path(), &["inbox", "approve", "ap-1", "--json"]).await;
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let v = stdout_json(&out);
+    assert_eq!(v["command"], "inbox.approve");
+    assert_eq!(v["state"], "approved");
+    assert!(v["receipt"].is_object());
+
+    let out = tamma_async(home.path(), &["inbox", "--json"]).await;
+    assert_eq!(stdout_json(&out)["count"], 0);
+
+    // Second decision on a resolved item: conflict, not a fake success.
+    let out = tamma_async(home.path(), &["inbox", "reject", "ap-1", "--json"]).await;
+    assert_eq!(code(&out), 7);
+    assert_eq!(stdout_json(&out)["error"]["category"], "conflict");
+
+    let out = tamma_async(home.path(), &["inbox", "approve", "ap-404"]).await;
+    assert_eq!(code(&out), 6);
+
+    // The decision is in the event trail with its tags.
+    let out = tamma_async(home.path(), &["replay", "wf-1", "--json"]).await;
+    let v = stdout_json(&out);
+    let last = v["events"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["type"], "APPROVAL.RESPOND.COMPLETED");
+    assert_eq!(last["payload"]["decided_by"], "cli");
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_decision_loses_on_the_dcb_boundary() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    seed(&mut c).await;
+    let mut m = tamma_cli::model::load(&mut c).await.unwrap();
+    let item = m.pending_decisions().remove(0);
+    // Desktop answers first…
+    submit(
+        &mut c,
+        "APPROVAL.RESPOND.COMPLETED",
+        json!({"approval_id": "ap-1", "status": "rejected"}),
+        json!([{"key": "approvalId", "value": "ap-1"}]),
+    )
+    .await;
+    // …so the CLI's stale view of the item conflicts instead of overwriting it.
+    let err = tamma_cli::model::decide(&mut c, &item, tamma_cli::model::Decision::Approve, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit, tamma_cli::exit::Exit::Conflict);
+    m = tamma_cli::model::load(&mut c).await.unwrap();
+    assert_eq!(m.row("approvals", "ap-1").unwrap().status, "rejected");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_accounts_and_threads() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    seed(&mut client(&daemon).await).await;
+
+    let out = tamma_async(home.path(), &["dial", "--json"]).await;
+    assert_eq!(stdout_json(&out)["autonomy"]["value"], 85);
+    let out = tamma_async(home.path(), &["dial", "92", "--json"]).await;
+    assert_eq!(code(&out), 0);
+    let v = stdout_json(&out);
+    assert_eq!(v["updated"], true);
+    assert_eq!(v["autonomy"]["value"], 92);
+    assert_eq!(v["autonomy"]["source"], "daemon");
+    let out = tamma_async(
+        home.path(),
+        &["dial", "75", "--document-type", "prd", "--json"],
+    )
+    .await;
+    assert_eq!(stdout_json(&out)["autonomy"]["documentType"], "prd");
+    // Per-document override does not change the global value…
+    let out = tamma_async(home.path(), &["dial"]).await;
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "dial 92 (global, source: daemon)"
+    );
+    // …and other document types fall back to it.
+    let out = tamma_async(home.path(), &["dial", "--document-type", "adr", "--json"]).await;
+    assert_eq!(stdout_json(&out)["autonomy"]["value"], 92);
+
+    let out = tamma_async(home.path(), &["accounts", "--usage", "--json"]).await;
+    let v = stdout_json(&out);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["accounts"][0]["id"], "claude_work");
+    assert_eq!(v["accounts"][0]["usage"][0]["state"]["used_pct"], 42);
+    let raw = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !raw.contains("super-secret-value-123"),
+        "secret leaked: {raw}"
+    );
+    let out = tamma_async(home.path(), &["accounts", "--usage"]).await;
+    let table = String::from_utf8_lossy(&out.stdout);
+    assert!(table.contains("weekly 42%"), "{table}");
+    assert!(!table.contains("super-secret"));
+
+    let out = tamma_async(home.path(), &["threads", "--json"]).await;
+    let v = stdout_json(&out);
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["threads"][0]["id"], "wf-1", "most recently active first");
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_reads_existing_history() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    seed(&mut client(&daemon).await).await;
+
+    let out = tamma_async(home.path(), &["replay", "wf-1", "--json"]).await;
+    assert_eq!(code(&out), 0);
+    let v = stdout_json(&out);
+    assert_eq!(v["replay"], true);
+    assert_eq!(v["workflowId"], "wf-1");
+    let events = v["events"].as_array().unwrap();
+    assert_eq!(events.len(), 5); // start, approval request, three steps
+    assert!(events.iter().all(|e| e["tags"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"key": "workflowId", "value": "wf-1"}))));
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|e| e["seq"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "ordered by seq");
+
+    let after = seqs[2].to_string();
+    let out = tamma_async(
+        home.path(),
+        &["replay", "wf-1", "--after-seq", &after, "--json"],
+    )
+    .await;
+    let v = stdout_json(&out);
+    assert_eq!(v["count"], 2);
+    let out = tamma_async(home.path(), &["replay", "wf-1", "--limit", "1", "--json"]).await;
+    assert_eq!(stdout_json(&out)["count"], 1);
+    let through = seqs[1].to_string();
+    let out = tamma_async(
+        home.path(),
+        &["replay", "wf-1", "--through-seq", &through, "--json"],
+    )
+    .await;
+    assert_eq!(stdout_json(&out)["count"], 2);
+
+    let out = tamma_async(home.path(), &["replay", "wf-1"]).await;
+    let human = String::from_utf8_lossy(&out.stdout);
+    assert!(human.contains("read-only"));
+    assert!(
+        human
+            .lines()
+            .any(|l| l.contains("WORKFLOW.STEP.COMPLETED") && l.contains("message=step 2")),
+        "{human}"
+    );
+
+    let out = tamma_async(home.path(), &["replay", "wf-404", "--json"]).await;
+    assert_eq!(code(&out), 6);
+    let out = tamma_async(
+        home.path(),
+        &["replay", "wf-1", "--after-seq", "5", "--through-seq", "5"],
+    )
+    .await;
+    assert_eq!(code(&out), 2);
+
+    daemon.shutdown().await;
+}
+
+/// More history than the 128-event replay window: hydration goes through the snapshot path
+/// and must produce the same inbox as the delta path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_hydration_matches_delta() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    seed(&mut c).await;
+    let delta_model = tamma_cli::model::load(&mut c).await.unwrap();
+    for i in 0..140 {
+        submit(
+            &mut c,
+            "LOG.WRITE.COMPLETED",
+            json!({"line": format!("noise {i}")}),
+            json!([]),
+        )
+        .await;
+    }
+    let snap_model = tamma_cli::model::load(&mut c).await.unwrap();
+    assert!(snap_model.head > delta_model.head);
+    assert_eq!(snap_model.tables, delta_model.tables);
+
+    let out = tamma_async(home.path(), &["inbox", "--json"]).await;
+    assert_eq!(stdout_json(&out)["items"][0]["id"], "ap-1");
+    daemon.shutdown().await;
+}
+
+async fn next_event(
+    rx: &mut mpsc::Receiver<NetEvent>,
+    pred: impl Fn(&NetEvent) -> bool,
+) -> NetEvent {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let ev = rx.recv().await.expect("worker stopped");
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a network event")
+}
+
+/// The TUI's network worker: hydrate, stream live `events.subscribe` deltas, run commands,
+/// and recover the subscription across a daemon restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_streams_and_recovers() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    seed(&mut c).await;
+
+    let s = session::try_attach(&home.root).await.unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (ev_tx, mut ev_rx) = mpsc::channel(256);
+    let worker = tokio::spawn(net::run(
+        home.root.clone(),
+        Some(s),
+        NetConfig::default(),
+        cmd_rx,
+        ev_tx,
+    ));
+
+    next_event(&mut ev_rx, |e| matches!(e, NetEvent::Connected { .. })).await;
+    match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Sync(_))).await {
+        NetEvent::Sync(SyncResponse::Delta { events, .. }) => assert_eq!(events.len(), 11),
+        other => panic!("{other:?}"),
+    }
+    next_event(&mut ev_rx, |e| matches!(e, NetEvent::Dial(_))).await;
+
+    // Live delta from another client.
+    submit(
+        &mut c,
+        "WORKFLOW.STEP.COMPLETED",
+        json!({"workflow_id": "wf-1", "status": "running", "message": "live"}),
+        json!([{"key": "workflowId", "value": "wf-1"}]),
+    )
+    .await;
+    match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
+        NetEvent::Events { events, .. } => assert_eq!(events[0].payload["message"], "live"),
+        other => panic!("{other:?}"),
+    }
+
+    // Commands run on the worker without blocking the caller.
+    cmd_tx.send(NetCommand::SetDial(77)).await.unwrap();
+    let (mut dial_seen, mut delta_seen) = (false, false);
+    while !(dial_seen && delta_seen) {
+        match next_event(&mut ev_rx, |e| {
+            matches!(e, NetEvent::Dial(_) | NetEvent::Events { .. })
+        })
+        .await
+        {
+            NetEvent::Dial(d) => dial_seen = d.value == 77,
+            NetEvent::Events { events, .. } => {
+                delta_seen |= events
+                    .iter()
+                    .any(|e| e.event_type.as_str() == "ACTION.POLICY.UPDATED");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Daemon goes away → Reconnecting; a new daemon on the same root → resubscribed.
+    drop(c);
+    daemon.shutdown().await;
+    next_event(&mut ev_rx, |e| matches!(e, NetEvent::Reconnecting { .. })).await;
+    let daemon = home.start().await;
+    next_event(&mut ev_rx, |e| matches!(e, NetEvent::Connected { .. })).await;
+    match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Sync(_))).await {
+        // Resumed from the cursor: nothing was missed, nothing is replayed twice.
+        NetEvent::Sync(SyncResponse::Delta { events, .. }) => assert!(events.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    let mut c = client(&daemon).await;
+    submit(
+        &mut c,
+        "LOG.WRITE.COMPLETED",
+        json!({"line": "after restart"}),
+        json!([]),
+    )
+    .await;
+    match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
+        NetEvent::Events { events, .. } => assert_eq!(events[0].payload["line"], "after restart"),
+        other => panic!("{other:?}"),
+    }
+
+    drop(cmd_tx);
+    let _ = tokio::time::timeout(WAIT, worker).await;
+    daemon.shutdown().await;
+}
+
+async fn next_line(rx: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+    tokio::time::timeout(WAIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// `tamma start --mode service` streams new events as JSON lines and exits 0 on SIGTERM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_mode_streams_json_lines() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    seed(&mut c).await;
+
+    let mut child = tamma_cmd(home.path(), &["start", "--mode", "service"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str(&line) {
+                let _ = line_tx.send(v);
+            }
+        }
+    });
+    assert_eq!(next_line(&mut line_rx).await["event"], "service.ready");
+    assert_eq!(next_line(&mut line_rx).await["event"], "service.connected");
+    // Starts at the head: history is not dumped. Wait until subscribed, then commit.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    submit(
+        &mut c,
+        "LOG.WRITE.COMPLETED",
+        json!({"line": "svc"}),
+        json!([]),
+    )
+    .await;
+    let v = next_line(&mut line_rx).await;
+    assert_eq!(v["event"], "daemon.event", "{v}");
+    assert_eq!(v["data"]["payload"]["line"], "svc");
+
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exit = tokio::task::spawn_blocking(move || child.wait().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(exit.code(), Some(0));
+    daemon.shutdown().await;
+}
+
+/// Stops a daemon the CLI spawned, even if an assertion fails.
+struct StopOnDrop<'a>(&'a std::path::Path);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = tamma(self.0, &["daemon", "stop"]);
+    }
+}
+
+/// Auto-bootstrap: the single `tamma` binary spawns its embedded daemon entry mode, clients
+/// converge on it, and `daemon stop` drains it.
+#[test]
+fn bootstrap_start_status_stop() {
+    let home = Home::new();
+    let _guard = StopOnDrop(home.path());
+
+    let out = tamma(home.path(), &["daemon", "start", "--json"]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let v = stdout_json(&out);
+    assert_eq!(v["status"], "started");
+    let pid = v["pid"].as_u64().unwrap();
+    assert_ne!(pid, u64::from(std::process::id()));
+
+    let out = tamma(home.path(), &["daemon", "start", "--json"]);
+    assert_eq!(stdout_json(&out)["status"], "already_running");
+    assert_eq!(stdout_json(&out)["pid"], pid);
+
+    let out = tamma(home.path(), &["status", "--json"]);
+    let v = stdout_json(&out);
+    assert_eq!(v["daemon"]["pid"], pid);
+    assert_eq!(v["daemon"]["bootstrapped"], false);
+
+    let out = tamma(home.path(), &["daemon", "stop", "--json"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(stdout_json(&out)["stopped"], true);
+    let out = tamma(home.path(), &["daemon", "status"]);
+    assert_eq!(code(&out), 5);
+
+    // A daemon-backed command with bootstrap allowed starts it on demand.
+    let out = tamma_cmd(home.path(), &["status", "--json"])
+        .env_remove("TAMMA_NO_BOOTSTRAP")
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout_json(&out)["daemon"]["bootstrapped"], true);
+    // …but never when disabled.
+    let out = tamma(home.path(), &["daemon", "stop"]);
+    assert_eq!(code(&out), 0);
+    let out = tamma_cmd(home.path(), &["status", "--no-bootstrap"])
+        .env_remove("TAMMA_NO_BOOTSTRAP")
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 5);
+}

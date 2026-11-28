@@ -1,0 +1,35 @@
+[package]
+name = "tamma-cli"
+description = "Pure-Rust native `tamma` CLI and ratatui TUI: a thin authenticated IPC client of tammad."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tamma"
+path = "src/main.rs"
+
+[lib]
+name = "tamma_cli"
+path = "src/lib.rs"
+
+[dependencies]
+tamma-core.workspace = true
+tamma-store.workspace = true
+tammad.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,143 @@
+//! Daemon-less CLI contracts: argument parsing, help/version, exit codes and `--json` errors.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+
+#[test]
+fn version_and_help() {
+    let home = Home::new();
+    let out = tamma(home.path(), &["--version"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("tamma {}", env!("CARGO_PKG_VERSION"))
+    );
+    let out = tamma(home.path(), &["--help"]);
+    assert_eq!(code(&out), 0);
+    let help = String::from_utf8_lossy(&out.stdout);
+    for cmd in [
+        "status", "daemon", "inbox", "dial", "accounts", "threads", "replay", "start", "desktop",
+    ] {
+        assert!(help.contains(cmd), "help is missing `{cmd}`:\n{help}");
+    }
+    let out = tamma(home.path(), &["replay", "--help"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--after-seq"));
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let home = Home::new();
+    for args in [
+        &["dial", "69"][..],
+        &["dial", "101"],
+        &["status", "--bogus"],
+        &["replay"],
+        &["start", "-i", "--mode", "service"],
+        &["daemon"],
+        &["nonsense"],
+    ] {
+        let out = tamma(home.path(), args);
+        assert_eq!(
+            code(&out),
+            2,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn daemon_unavailable_is_exit_5_with_json_error() {
+    let home = Home::new();
+    let out = tamma(home.path(), &["status"]);
+    assert_eq!(code(&out), 5);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tammad is not running"));
+    assert!(out.stdout.is_empty(), "human errors go to stderr");
+
+    let out = tamma(home.path(), &["inbox", "--json"]);
+    assert_eq!(code(&out), 5);
+    let v = stdout_json(&out);
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], 5);
+    assert_eq!(v["error"]["category"], "daemon_unavailable");
+    assert_eq!(v["error"]["retryable"], true);
+
+    let out = tamma(home.path(), &["daemon", "ping"]);
+    assert_eq!(code(&out), 5);
+}
+
+#[test]
+fn daemon_status_and_stop_when_stopped() {
+    let home = Home::new();
+    let out = tamma(home.path(), &["daemon", "status", "--json"]);
+    assert_eq!(code(&out), 5);
+    let v = stdout_json(&out);
+    assert_eq!(v["command"], "daemon.status");
+    assert_eq!(v["daemon"]["running"], false);
+
+    let out = tamma(home.path(), &["daemon", "stop", "--json"]);
+    assert_eq!(code(&out), 0, "stop is idempotent");
+    assert_eq!(stdout_json(&out)["stopped"], false);
+}
+
+#[test]
+fn desktop_route_without_launch() {
+    let home = Home::new();
+    let out = tamma(
+        home.path(),
+        &["desktop", "--workflow", "wf 1", "--no-launch", "--json"],
+    );
+    assert_eq!(code(&out), 0);
+    let v = stdout_json(&out);
+    assert_eq!(v["route"], "tamma://workflow/wf%201");
+    assert_eq!(v["launched"], false);
+    assert_eq!(v["workflowId"], "wf 1");
+    let out = tamma(home.path(), &["desktop", "--no-launch"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tamma://inbox");
+}
+
+#[test]
+fn interactive_mode_refuses_redirected_io() {
+    let home = Home::new();
+    for args in [&[][..], &["start"], &["start", "-i"]] {
+        let out = tamma(home.path(), args);
+        assert_eq!(code(&out), 2, "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("needs a terminal"));
+    }
+}
+
+#[test]
+fn relative_home_is_a_config_error() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tamma"))
+        .args(["--home", "relative/dir", "status", "--json"])
+        .env("TAMMA_NO_BOOTSTRAP", "1")
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 3);
+    assert_eq!(stdout_json(&out)["error"]["category"], "config");
+}
+
+/// Smoke check of the cold-start path (the 15 ms budget is measured on release builds; this
+/// guards against accidentally doing runtime/socket/state work before argument parsing).
+#[test]
+fn version_cold_start_is_fast() {
+    let home = Home::new();
+    let _ = tamma(home.path(), &["--version"]); // warm the page cache
+    let mut samples: Vec<Duration> = (0..15)
+        .map(|_| {
+            let t = Instant::now();
+            let out = tamma(home.path(), &["--version"]);
+            assert_eq!(code(&out), 0);
+            t.elapsed()
+        })
+        .collect();
+    samples.sort();
+    let p50 = samples[samples.len() / 2];
+    eprintln!("tamma --version p50 = {p50:?} (debug build)");
+    assert!(p50 < Duration::from_millis(250), "p50 {p50:?}");
+}
