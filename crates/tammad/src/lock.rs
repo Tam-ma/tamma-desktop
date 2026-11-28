@@ -1,0 +1,133 @@
+//! Single-instance arbitration.
+//!
+//! The daemon holds an exclusive OS advisory lock (`flock` on Unix, `LockFileEx` on Windows) on
+//! `<state root>/daemon.lock` for its whole lifetime. The kernel drops the lock when the process
+//! dies — even on `SIGKILL` — so a crashed owner never wedges the next startup. Because the
+//! state root is canonicalized first, two processes reaching it through different aliases
+//! contend for the same lock. `daemon.pid` carries attach metadata and is only ever written or
+//! removed by the lock holder.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tamma_core::{ProtocolVersion, StateRoot};
+
+/// Metadata published by the running instance in `daemon.pid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PidInfo {
+    pub pid: u32,
+    pub version: String,
+    pub protocol: ProtocolVersion,
+    pub endpoint: PathBuf,
+    pub store_id: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    #[error("another tammad instance holds the state root lock")]
+    Held { holder: Option<PidInfo> },
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// The held lock. Dropping it releases the lock; [`InstanceLock::release`] also removes
+/// `daemon.pid` first.
+#[derive(Debug)]
+pub struct InstanceLock {
+    file: File,
+    pid_path: PathBuf,
+}
+
+fn open_private(path: &std::path::Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Reads the published metadata, if any.
+pub fn read_pid_info(root: &StateRoot) -> Option<PidInfo> {
+    let raw = std::fs::read(root.pid_path()).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+impl InstanceLock {
+    /// Tries to become the single instance for `root` without blocking.
+    pub fn acquire(root: &StateRoot) -> Result<InstanceLock, LockError> {
+        let file = open_private(&root.lock_path())?;
+        match file.try_lock() {
+            Ok(()) => Ok(InstanceLock {
+                file,
+                pid_path: root.pid_path(),
+            }),
+            Err(TryLockError::WouldBlock) => Err(LockError::Held {
+                holder: read_pid_info(root),
+            }),
+            Err(TryLockError::Error(e)) => Err(LockError::Io(e)),
+        }
+    }
+
+    /// Atomically publishes attach metadata (temp file + rename, `0600`).
+    pub fn publish(&mut self, info: &PidInfo) -> io::Result<()> {
+        let tmp = self.pid_path.with_extension("pid.tmp");
+        {
+            let mut f = OpenOptions::new();
+            f.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                f.mode(0o600);
+            }
+            let mut f = f.open(&tmp)?;
+            f.write_all(&serde_json::to_vec_pretty(info)?)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.pid_path)?;
+        // Also record the pid in the lock file for operators using `lsof`/`fuser`.
+        self.file.set_len(0)?;
+        (&self.file).write_all(format!("{}\n", info.pid).as_bytes())?;
+        Ok(())
+    }
+
+    /// Removes `daemon.pid`, then releases the lock.
+    pub fn release(self) {
+        let _ = std::fs::remove_file(&self.pid_path);
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_acquire_is_held_until_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(tmp.path()).unwrap();
+        let mut first = InstanceLock::acquire(&root).unwrap();
+        first
+            .publish(&PidInfo {
+                pid: 42,
+                version: "test".into(),
+                protocol: tamma_core::PROTOCOL_VERSION,
+                endpoint: root.socket_path(),
+                store_id: "s".into(),
+                started_at: tamma_core::now_rfc3339(),
+            })
+            .unwrap();
+        match InstanceLock::acquire(&root) {
+            Err(LockError::Held { holder: Some(info) }) => assert_eq!(info.pid, 42),
+            other => panic!("expected Held, got {other:?}"),
+        }
+        first.release();
+        assert!(!root.pid_path().exists());
+        InstanceLock::acquire(&root).unwrap();
+    }
+}

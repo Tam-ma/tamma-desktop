@@ -14,6 +14,24 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 4. **Mobile Remote Companion (iOS & Android)** — React Native / Expo companion app paired via short-lived QR + DPoP host-approved device keys, connecting directly over LAN/mDNS or Tailscale with automatic fallback to a zero-knowledge **E2EE Cloudflare Workers + Durable Objects relay** (inspired by `Hamza-Labs-Core/saqr` and `T3 Connect` — Noise / XChaCha20-Poly1305, Argon2id key recovery, iOS Live Activities, Android Live Updates, push notifications, voice quick-prompt, offline prompt queue).
 5. **Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors** — T3 Code-grade local source control (stacked PRs, PR watch, CI log tailing & reruns, inline review threads, AI review guides, merge readiness, branch/worktree stacks, multi-account Git/Forge identity) rebuilt natively on `tammad` + **full-fidelity issue tracker connectors** (not a limited flat bridge): full **Linear** connector (Teams, Initiatives, Projects, Milestones, Cycles, Parent/Sub-issue Epics, Priorities, Relations, Team Labels, Project Documents, Attachments, Webhooks), full **GitHub Issues & Projects v2**, and **Jira**, backed by OS keychain OAuth and an offline-capable local SQLite sync cache.
 
+## Rust Workspace (Epic D2 foundation)
+
+| Crate | Purpose |
+|---|---|
+| [`tamma-core`](crates/tamma-core) | `AGGREGATE.ACTION.STATUS` event envelope, tags, decimal-string `Seq`, UUIDv7 command ids, protocol negotiation, `TAMMA_HOME` resolution, secret redaction |
+| [`tamma-store`](crates/tamma-store) | Single-writer SQLite WAL DCB event store: immutable `dcb_events`/`dcb_event_tags`, transactional CQRS projections, `command_receipts`, 128-event cursor sync with snapshot fallback, historical replay, content-addressed blobs |
+| [`tammad`](crates/tammad) | Headless Tokio daemon: single-instance lock, `0600` Unix socket / Windows Named Pipe, 1 MiB length-prefixed JSON-RPC 2.0, `daemon.*`, `events.*`, `command.submit`, redacted JSON logs, graceful drain |
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+cargo run -p tammad -- run --home /tmp/tamma-dev     # start (or attach to) the daemon
+cargo run -p tammad -- status --home /tmp/tamma-dev  # daemon.status as JSON
+cargo run -p tammad -- stop --home /tmp/tamma-dev    # graceful shutdown
+```
+
 ## Documentation Index
 
 ### Product & System Specifications
