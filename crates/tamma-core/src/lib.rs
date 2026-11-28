@@ -1,0 +1,46 @@
+//! Core domain types shared by every TammaDesktop crate.
+//!
+//! * [`event`] — the immutable DCB event envelope (`AGGREGATE.ACTION.STATUS`) and tag index types.
+//! * [`seq`] — the monotonic committed sequence number (decimal string on the wire).
+//! * [`command`] — idempotent command identity (UUIDv7), principals, request digests and
+//!   Dynamic Consistency Boundary selectors.
+//! * [`protocol`] — IPC protocol version and capability negotiation (fail-closed on major drift).
+//! * [`paths`] — canonical `TAMMA_HOME` state-root resolution.
+//! * [`redact`] — secret scrubbing and byte budgets applied before any diagnostic is serialized.
+//! * [`error`] — shared error type and stable JSON-RPC application error codes.
+
+pub mod command;
+pub mod error;
+pub mod event;
+pub mod paths;
+pub mod protocol;
+pub mod redact;
+pub mod seq;
+
+pub use command::{CommandId, EventFilter, PrincipalId, RequestDigest};
+pub use error::{CoreError, ErrorCode};
+pub use event::{EventType, NewEvent, StoredEvent, Tag};
+pub use paths::StateRoot;
+pub use protocol::{Capabilities, Hello, HelloAck, ProtocolVersion, PROTOCOL_VERSION};
+pub use seq::Seq;
+
+/// Hard ceiling for any single IPC frame body (kind byte + payload): 1 MiB.
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of matching events delivered as a live delta before a client is handed a
+/// compact snapshot instead.
+pub const REPLAY_WINDOW: usize = 128;
+
+/// Upper bound for a single serialized event payload stored inline in SQLite. Anything larger
+/// belongs in the content-addressed blob store and is referenced by digest.
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = 256 * 1024;
+
+/// Current UTC time as an RFC 3339 string with millisecond precision.
+pub fn now_rfc3339() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    let now = now
+        .replace_nanosecond(now.millisecond() as u32 * 1_000_000)
+        .unwrap_or(now);
+    now.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| now.unix_timestamp().to_string())
+}

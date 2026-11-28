@@ -1,0 +1,196 @@
+//! Canonical state-root resolution.
+//!
+//! All local modes share one state root: `$TAMMA_HOME` when set, otherwise `~/.tamma`. The
+//! root is created owner-only (`0700` on Unix) and canonicalized, so two processes reaching it
+//! through different aliases (symlinks, `..` segments) agree on one identity — and therefore on
+//! one lock file and one socket.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::CoreError;
+
+/// Environment variable overriding the state root.
+pub const TAMMA_HOME_ENV: &str = "TAMMA_HOME";
+
+/// Longest socket path we allow. `sun_path` is 104 bytes on macOS and 108 on Linux, including
+/// the trailing NUL.
+pub const MAX_UNIX_SOCKET_PATH: usize = 103;
+
+/// The canonical, owner-only daemon state directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StateRoot {
+    root: PathBuf,
+}
+
+impl StateRoot {
+    /// Resolves from `$TAMMA_HOME` or `~/.tamma`, creating it if needed.
+    pub fn resolve() -> Result<Self, CoreError> {
+        Self::resolve_from(std::env::var_os(TAMMA_HOME_ENV).map(PathBuf::from))
+    }
+
+    /// Resolves an explicit override (or the default when `None`).
+    pub fn resolve_from(explicit: Option<PathBuf>) -> Result<Self, CoreError> {
+        let raw = match explicit {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => default_root()?,
+        };
+        Self::open(&raw)
+    }
+
+    /// Creates (if needed), secures and canonicalizes `path`.
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        if !path.is_absolute() {
+            return Err(CoreError::StateRoot(format!(
+                "state root must be an absolute path (got `{}`)",
+                path.display()
+            )));
+        }
+        std::fs::create_dir_all(path)?;
+        let root = std::fs::canonicalize(path)?;
+        if !root.is_dir() {
+            return Err(CoreError::StateRoot(format!(
+                "`{}` is not a directory",
+                root.display()
+            )));
+        }
+        secure_dir(&root)?;
+        let state = StateRoot { root };
+        for dir in [state.blobs_dir(), state.logs_dir()] {
+            std::fs::create_dir_all(&dir)?;
+            secure_dir(&dir)?;
+        }
+        Ok(state)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join("tamma.db")
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.root.join("daemon.lock")
+    }
+
+    pub fn pid_path(&self) -> PathBuf {
+        self.root.join("daemon.pid")
+    }
+
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.root.join("blobs")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.logs_dir().join("tammad.jsonl")
+    }
+
+    /// The local IPC endpoint. On Unix this is `daemon.sock` inside the private root; on
+    /// Windows it is a user-scoped Named Pipe name derived from the canonical root.
+    pub fn socket_path(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(self.pipe_name())
+        }
+        #[cfg(not(windows))]
+        {
+            self.root.join("daemon.sock")
+        }
+    }
+
+    /// Deterministic Named Pipe name: `\\.\pipe\tamma-<digest of canonical root>`. Pipe names
+    /// are per-machine, so the owner-SID DACL (not the name) is the access boundary.
+    pub fn pipe_name(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.root.to_string_lossy().as_bytes());
+        format!(r"\\.\pipe\tamma-{}", &hex::encode(digest)[..16])
+    }
+
+    /// Validates the Unix socket path fits `sun_path`.
+    pub fn check_socket_path(&self) -> Result<(), CoreError> {
+        let len = self.socket_path().as_os_str().len();
+        if cfg!(unix) && len > MAX_UNIX_SOCKET_PATH {
+            return Err(CoreError::StateRoot(format!(
+                "socket path is {len} bytes; Unix sockets allow at most {MAX_UNIX_SOCKET_PATH}. \
+                 Set {TAMMA_HOME_ENV} to a shorter directory."
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn default_root() -> Result<PathBuf, CoreError> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| {
+            CoreError::StateRoot(format!(
+                "cannot determine home directory; set {TAMMA_HOME_ENV}"
+            ))
+        })?;
+    Ok(PathBuf::from(home).join(".tamma"))
+}
+
+#[cfg(unix)]
+fn secure_dir(path: &Path) -> Result<(), CoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path)?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_dir(_path: &Path) -> Result<(), CoreError> {
+    // Windows inherits the per-user profile ACL; the daemon's pipe carries its own DACL.
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_private_root_and_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(&tmp.path().join("state")).unwrap();
+        assert!(root.blobs_dir().is_dir());
+        assert!(root.logs_dir().is_dir());
+        assert!(root.db_path().ends_with("tamma.db"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(root.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn rejects_relative_root() {
+        assert!(StateRoot::open(Path::new("relative/state")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_resolve_to_one_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let dotted = tmp.path().join("real/../real");
+        let a = StateRoot::open(&real).unwrap();
+        let b = StateRoot::open(&alias).unwrap();
+        let c = StateRoot::open(&dotted).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(a.lock_path(), b.lock_path());
+        assert_eq!(a.pipe_name(), c.pipe_name());
+    }
+}
