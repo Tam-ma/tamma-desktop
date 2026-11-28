@@ -1,0 +1,41 @@
+{
+  "name": "@tamma/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TammaDesktop \u2014 Tauri 2 + Svelte 5 (Runes) native control plane for tammad (Story D5-1).",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "test": "vitest run",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@internationalized/date": "^3.10.0",
+    "@tamma/document-contracts": "workspace:*",
+    "@tanstack/svelte-virtual": "^3.13.54",
+    "@tauri-apps/api": "~2.12.5",
+    "bits-ui": "^2.22.0",
+    "paneforge": "^1.0.2",
+    "svelte": "^5.59.2"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "~2.12.6",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/svelte": "^5.4.2",
+    "@testing-library/user-event": "^14.6.1",
+    "@tsconfig/svelte": "^5.0.9",
+    "@types/node": "^24.10.0",
+    "jsdom": "^27.0.0",
+    "svelte-check": "^4.7.8",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~5.9.3",
+    "vite": "^8.4.0",
+    "vitest": "^4.1.12"
+  }
+}

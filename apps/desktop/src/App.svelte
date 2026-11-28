@@ -1,0 +1,89 @@
+<!--
+  Locked 4-zone focus-first layout (DESKTOP-UI-UX-DESIGN §2):
+  Left Nav (⌘B, 0 px when hidden) · Center orc canvas (+ bottom dock ⌘J) ·
+  Right pane (⌘⇧B). Zen (⌘\) hides left + right + bottom together.
+-->
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { Pane, PaneGroup, PaneResizer } from "paneforge";
+  import { wireEffects } from "./lib/app-effects";
+  import CenterCanvas from "./lib/components/canvas/CenterCanvas.svelte";
+  import LeftNav from "./lib/components/nav/LeftNav.svelte";
+  import RightPane from "./lib/components/right/RightPane.svelte";
+  import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
+  import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
+  import StopDaemonDialog from "./lib/components/shell/StopDaemonDialog.svelte";
+  import UtilityDialog from "./lib/components/shell/UtilityDialog.svelte";
+  import { selectTransport } from "./lib/ipc/select";
+  import type { Transport } from "./lib/ipc/transport";
+  import { isMacPlatform, resolveShortcut } from "./lib/keybindings";
+  import { daemon } from "./lib/stores/daemon.svelte";
+  import { LOCKED_SIZES, ui } from "./lib/stores/ui.svelte";
+
+  let { transport = undefined }: { transport?: Transport } = $props();
+
+  let innerWidth = $state(1440);
+  let innerHeight = $state(900);
+  const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent);
+
+  // Locked px defaults expressed as percentages of the current window.
+  const pct = (px: number) => Math.min(45, Math.max(8, (px / Math.max(innerWidth, 1)) * 100));
+  const leftPct = $derived(pct(LOCKED_SIZES.leftPx));
+  const rightPct = $derived(pct(LOCKED_SIZES.rightPx));
+  const centerMinPct = $derived(Math.min(80, (LOCKED_SIZES.centerMinPx / Math.max(innerWidth, 1)) * 100));
+
+  onMount(() => {
+    const offEffects = wireEffects(daemon, ui);
+    void daemon.start(transport ?? selectTransport());
+    return () => {
+      offEffects();
+      daemon.stop();
+    };
+  });
+
+  function onKeydown(e: KeyboardEvent): void {
+    const action = resolveShortcut(e, isMac);
+    if (!action) return;
+    e.preventDefault();
+    ui.dispatch(action);
+  }
+</script>
+
+<svelte:window bind:innerWidth bind:innerHeight onkeydown={onKeydown} />
+
+<div class="flex h-full flex-col" data-testid="app-shell" data-zen={ui.zen}>
+  <div class="min-h-0 flex-1">
+    <PaneGroup direction="horizontal">
+      {#if ui.showLeft}
+        <Pane id="zone-left" order={1} defaultSize={leftPct} minSize={10} maxSize={35}>
+          <div class="h-full" data-focus-region tabindex="-1"><LeftNav /></div>
+        </Pane>
+        <PaneResizer />
+      {/if}
+      <Pane id="zone-center" order={2} minSize={centerMinPct}>
+        <CenterCanvas heightPx={innerHeight} />
+      </Pane>
+      {#if ui.showRight}
+        <PaneResizer />
+        <Pane id="zone-right" order={3} defaultSize={rightPct} minSize={15} maxSize={55}>
+          <div class="h-full" data-focus-region tabindex="-1"><RightPane /></div>
+        </Pane>
+      {/if}
+    </PaneGroup>
+  </div>
+
+  {#if ui.notice}
+    <div
+      class="fixed right-4 bottom-4 z-50 flex max-w-sm items-start gap-2 rounded-md border px-3 py-2 text-xs shadow-xl {ui.notice.level === 'error' ? 'border-danger/50 bg-surface text-danger' : 'border-border bg-surface'}"
+      role={ui.notice.level === "error" ? "alert" : "status"}
+    >
+      <span class="flex-1">{ui.notice.message}</span>
+      <button type="button" class="text-muted hover:text-fg" aria-label="Dismiss" onclick={() => (ui.notice = null)}>✕</button>
+    </div>
+  {/if}
+</div>
+
+<CommandPalette />
+<StopDaemonDialog />
+<UtilityDialog />
+<NewWorkflowConfirm />

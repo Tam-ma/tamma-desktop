@@ -1,0 +1,16 @@
+fn main() {
+    // Declaring the app's commands in the manifest makes every command
+    // deny-by-default: the webview can only call what a capability grants.
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "shell_info",
+            "daemon_status",
+            "validate_deep_link",
+            "quit_ui",
+            "stop_daemon",
+            "open_externally",
+            "set_close_behavior",
+        ]),
+    ))
+    .expect("failed to run tauri-build");
+}

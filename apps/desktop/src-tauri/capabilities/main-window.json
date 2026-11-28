@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window",
+  "description": "Least-privilege allowlist for the main window: one event stream plus the app's typed commands. No fs/shell/keychain/opener/deep-link frontend plugins are granted.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-shell-info",
+    "allow-daemon-status",
+    "allow-validate-deep-link",
+    "allow-quit-ui",
+    "allow-stop-daemon",
+    "allow-open-externally",
+    "allow-set-close-behavior"
+  ]
+}

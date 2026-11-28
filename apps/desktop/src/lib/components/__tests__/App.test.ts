@@ -1,0 +1,110 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import App from "../../../App.svelte";
+import { DemoTransport } from "../../ipc/demo-transport";
+import { isMacPlatform } from "../../keybindings";
+import { daemon } from "../../stores/daemon.svelte";
+import { ui } from "../../stores/ui.svelte";
+
+// Pick ⌘ vs Ctrl exactly as the app does (jsdom's UA reflects the host OS).
+const mac = isMacPlatform(navigator.userAgent);
+const press = (key: string, mods: { shift?: boolean } = {}) =>
+  fireEvent.keyDown(window, { key, metaKey: mac, ctrlKey: !mac, shiftKey: mods.shift ?? false });
+
+async function renderShell() {
+  render(App, { props: { transport: new DemoTransport({ replyDelayMs: 0 }) } });
+  await waitFor(() => expect(screen.getByTestId("orc-stream")).toBeInTheDocument());
+}
+
+describe("Locked 4-zone shell", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    ui.load();
+    ui.zen = false;
+  });
+  afterEach(() => cleanup());
+
+  it("renders left nav, center orc canvas with dock, and keeps the right pane collapsed", async () => {
+    await renderShell();
+    const nav = screen.getByTestId("left-nav");
+    expect(within(nav).getByText("Scratch")).toBeInTheDocument();
+    expect(within(nav).getByText("TammaDesktop")).toBeInTheDocument();
+    expect(within(nav).getByText(/Completed \(1\)/)).toBeInTheDocument();
+    for (const label of ["Settings", "Usage", "Tasks", "Reading"]) {
+      expect(within(nav).getByRole("button", { name: new RegExp(label) })).toBeInTheDocument();
+    }
+    expect(screen.getByTestId("subthread-dock")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /@astra/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Done \(2\)/ })).toBeInTheDocument();
+    expect(screen.queryByTestId("right-pane")).toBeNull();
+    expect(screen.getByTestId("branch-pill")).toHaveTextContent("PR #2");
+    expect(screen.getByRole("button", { name: /Autonomy dial 75/ })).toBeInTheDocument();
+    expect(screen.getByText("Demo data")).toBeInTheDocument();
+  });
+
+  it("⌘B removes the left nav entirely (0 px, no residual rail) and restores it", async () => {
+    await renderShell();
+    press("b");
+    await waitFor(() => expect(screen.queryByTestId("left-nav")).toBeNull());
+    expect(document.querySelector("#zone-left")).toBeNull();
+    press("b");
+    await waitFor(() => expect(screen.getByTestId("left-nav")).toBeInTheDocument());
+  });
+
+  it("⌘J collapses the dock to a 1-line live strip; ⌘⇧B opens the right pane", async () => {
+    await renderShell();
+    press("j");
+    await waitFor(() => expect(screen.getByTestId("dock-strip")).toHaveTextContent(/Sub-threads · 2 running · 1 waiting/));
+    expect(screen.queryByTestId("subthread-dock")).toBeNull();
+
+    press("B", { shift: true });
+    const pane = await screen.findByTestId("right-pane");
+    for (const tab of ["Lawh Decisions", "Browser", "Simulator", "Diff / PR"]) {
+      expect(within(pane).getByRole("tab", { name: new RegExp(tab) })).toBeInTheDocument();
+    }
+    expect(within(pane).getByRole("button", { name: /Open Externally ↗/ })).toBeInTheDocument();
+    expect(within(pane).getByRole("switch", { name: "Auto-open" })).toBeInTheDocument();
+  });
+
+  it("⌘\\ Zen hides left, right and bottom together, then restores", async () => {
+    await renderShell();
+    press("B", { shift: true });
+    await screen.findByTestId("right-pane");
+    press("\\");
+    await waitFor(() => {
+      expect(screen.queryByTestId("left-nav")).toBeNull();
+      expect(screen.queryByTestId("right-pane")).toBeNull();
+      expect(screen.queryByTestId("subthread-dock")).toBeNull();
+      expect(screen.queryByTestId("dock-strip")).toBeNull();
+    });
+    expect(screen.getByTestId("center-canvas")).toBeInTheDocument();
+    press("\\");
+    await waitFor(() => expect(screen.getByTestId("right-pane")).toBeInTheDocument());
+    expect(screen.getByTestId("left-nav")).toBeInTheDocument();
+  });
+
+  it("direct sub-thread steering mirrors a silent intervention card into the orc thread", async () => {
+    await renderShell();
+    await userEvent.click(screen.getByRole("tab", { name: /@kimi/ }));
+    const input = screen.getByRole("textbox", { name: "Steer @kimi" });
+    await userEvent.type(input, "yes, widen bursts to 33 ms{Enter}");
+    await waitFor(() => {
+      const cards = screen.getAllByTestId("intervention-card");
+      expect(cards.some((c) => /Direct → @kimi · Silent · 0 orc tokens/.test(c.textContent ?? ""))).toBe(true);
+    });
+    expect(input).toHaveValue("");
+  });
+
+  it("opens the command palette with ⌘K", async () => {
+    await renderShell();
+    press("k");
+    expect(await screen.findByPlaceholderText(/Type a command/)).toBeInTheDocument();
+    expect(screen.getByText("Task · D5-1 native shell & 4-zone layout", { selector: "span" })).toBeInTheDocument();
+  });
+
+  it("holds exactly one IPC subscription for the whole shell", async () => {
+    await renderShell();
+    expect(daemon.subscriptionCount).toBe(1);
+  });
+});
