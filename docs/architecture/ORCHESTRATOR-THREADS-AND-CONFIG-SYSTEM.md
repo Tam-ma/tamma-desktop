@@ -75,7 +75,8 @@ Every Resident Orchestrator thread receives the local `tamma-mcp` toolset (match
 4. **`thread_transfer(action: fork | merge_back, source_point)`**:
    - `fork`: branches a thread/checkpoint onto another provider or experimental branch.
    - `merge_back`: distills a child or forked thread's typed documents, diffs, and summary back into the parent orchestrator thread.
-5. **`thread_read` / `task_cancel` / `worktree_handoff`**: Full inspection, cancellation (cascading cleanly to grandchildren + cleaning up temporary worktrees), and seamless promotion of a thread into its own Git worktree.
+5. **`thread_switch_provider(thread_id, target_provider_instance_id, target_model, reason)`**: Lets `orc` itself proactively switch any sub-thread — or its own root thread — to another compatible-tier provider/model at a safe turn boundary via `ContextHandoff` whenever `orc` sees an account approaching/hitting its session or weekly limit (`PROVIDER.QUOTA.THRESHOLD` / `PROVIDER.QUOTA.EXHAUSTED`) or receives a live user routing preference (subject to Compatible Model Tiers, ToS-safe cross-provider rules, and Action Catalog audit).
+6. **`thread_read` / `task_cancel` / `worktree_handoff`**: Full inspection, cancellation (cascading cleanly to grandchildren + cleaning up temporary worktrees), and seamless promotion of a thread into its own Git worktree.
 
 ### 2.3 Automatic Cross-Provider Failover Across Threads & Sub-Threads
 When any running thread or sub-thread hits a **session or weekly quota limit** (or repeated 429/5xx errors):

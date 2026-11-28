@@ -30,6 +30,8 @@ The D4 resident `orc` uses a scoped `tamma-mcp` command surface over D9-1 and th
 
 4. **Mid-run quota failover.** Quota exhaustion and configured 429/5xx streaks switch the same thread to the next eligible account at a safe boundary via `ContextHandoff`. Parent and clients receive status. Manual reassignment uses the same pipeline.
 
+5. **Proactive orchestrator limit awareness and `orc`-initiated provider switching.** `orc` reads live 3-tier usage/limits (`Live`/`Observed`/`Local Plan`, `usedPercent`, `resetsAt`, burn-rate ETA, and user-classified Compatible Model Tiers) for every configured account and receives proactive threshold/exhaustion wakeups (`PROVIDER.QUOTA.THRESHOLD`, `PROVIDER.QUOTA.EXHAUSTED`). `orc` can invoke the governed `thread_switch_provider(thread_id, target_provider_instance_id, target_model, reason)` tool to proactively switch any waiting/active sub-thread — or its own root thread — via `ContextHandoff` at a safe boundary, respecting Compatible Model Tiers, ToS-safe cross-provider rules, and user routing constraints (audited as `THREAD.PROVIDER.SWITCHED`).
+
 ## Technical Notes
 
 ‘All providers’ is the capability inventory. Actual delegation is limited by the current project, role, budget and account admission policy. [Implementation plan](./implementation-plan.md)
