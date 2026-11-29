@@ -16,7 +16,7 @@
   import StopDaemonDialog from "./lib/components/shell/StopDaemonDialog.svelte";
   import { selectTransport } from "./lib/ipc/select";
   import type { Transport } from "./lib/ipc/transport";
-  import { isMacPlatform, resolveShortcut } from "./lib/keybindings";
+  import { isMacPlatform } from "./lib/keybindings";
   import { daemon } from "./lib/stores/daemon.svelte";
   import { LOCKED_SIZES, ui } from "./lib/stores/ui.svelte";
 
@@ -42,7 +42,8 @@
   });
 
   function onKeydown(e: KeyboardEvent): void {
-    const action = resolveShortcut(e, isMac);
+    if (e.defaultPrevented) return;
+    const action = ui.keys.resolve(e, isMac);
     if (!action) return;
     e.preventDefault();
     ui.dispatch(action);
@@ -56,7 +57,7 @@
     <PaneGroup direction="horizontal">
       {#if ui.showLeft}
         <Pane id="zone-left" order={1} defaultSize={leftPct} minSize={10} maxSize={35}>
-          <div class="h-full" data-focus-region tabindex="-1"><LeftNav /></div>
+          <div class="h-full" data-focus-region="left" aria-label="Left navigation" role="region" tabindex="-1"><LeftNav /></div>
         </Pane>
         <PaneResizer />
       {/if}
@@ -66,7 +67,7 @@
       {#if ui.showRight}
         <PaneResizer />
         <Pane id="zone-right" order={3} defaultSize={rightPct} minSize={15} maxSize={55}>
-          <div class="h-full" data-focus-region tabindex="-1"><RightPane /></div>
+          <div class="h-full" data-focus-region="right" aria-label="Right inspector" role="region" tabindex="-1"><RightPane /></div>
         </Pane>
       {/if}
     </PaneGroup>

@@ -6,6 +6,7 @@
 import type { DaemonStore } from "./stores/daemon.svelte";
 import type { Effect } from "./stores/reducer";
 import type { UiStore } from "./stores/ui.svelte";
+import { applyWorkflowRoute, openInTerminal } from "./shell/actions";
 
 export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): void {
   switch (effect.type) {
@@ -18,7 +19,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
     case "menu":
       switch (effect.action) {
         case "command_palette":
-          ui.paletteOpen = true;
+          ui.openPalette();
           return;
         case "settings":
           ui.view = "config";
@@ -32,9 +33,12 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
         case "new_workflow":
           ui.notice = { level: "info", message: "Type your request in the orc composer to start a workflow." };
           return;
-        case "open_in_terminal":
-          ui.notice = { level: "info", message: "Open in Terminal arrives with the D1-5 CLI handoff." };
+        case "open_in_terminal": {
+          const id = daemon.state.activeProjectId;
+          if (id) void openInTerminal(id, ui.handoff?.workflowId === id ? (ui.handoff.cursor ?? undefined) : undefined, ui);
+          else ui.notice = { level: "info", message: "Select a workflow to open it in a terminal." };
           return;
+        }
         case "open":
         case "quit_ui":
           return;
@@ -47,13 +51,9 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           // Never auto-executed: requires explicit confirmation, then only stages a draft.
           ui.pendingNewWorkflow = { prompt: r.prefill.prompt ?? "", source: r.prefill.source ?? null };
           return;
-        case "workflow": {
-          const project = daemon.state.projects.find((p) => p.id === r.workflowId);
-          if (project) daemon.selectProject(project.id);
-          else ui.notice = { level: "error", message: `Unknown workflow ${r.workflowId}` };
-          if (r.view === "pr") ui.openRight("diff");
+        case "workflow":
+          applyWorkflowRoute(r, daemon, ui);
           return;
-        }
         case "inbox":
           ui.view = "inbox";
           if (r.decisionId) ui.focusDecision = r.decisionId;

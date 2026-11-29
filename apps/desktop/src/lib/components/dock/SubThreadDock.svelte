@@ -46,7 +46,7 @@
   }
 </script>
 
-<section class="flex h-full min-h-0 flex-col bg-surface" aria-label="Sub-thread dock" data-testid="subthread-dock">
+<section class="flex h-full min-h-0 flex-col bg-surface" aria-label="Sub-thread dock" data-testid="subthread-dock" data-focus-region="dock" tabindex="-1">
   <div class="flex h-10 shrink-0 items-center gap-1 border-b border-border px-2">
     <div class="seg mr-1.5" role="radiogroup" aria-label="Dock panel">
       {#each PANELS as p (p.id)}

@@ -50,7 +50,7 @@ export interface NewWorkflowPrefill {
 
 export type DeepLinkRoute =
   | { route: "new"; prefill: NewWorkflowPrefill }
-  | { route: "workflow"; workflowId: string; view: "thread" | "pr" }
+  | { route: "workflow"; workflowId: string; view: "thread" | "pr"; cursor?: number; tab?: "thread" | "pr" | "diff" | "lawh" | "terminal" }
   | { route: "inbox"; decisionId?: string }
   | { route: "decision"; decisionId: string }
   | { route: "pair"; sessionId: string }

@@ -3,12 +3,14 @@
  * presentation state (never daemon truth) and persists the user's layout
  * preferences — including the right pane's Auto-open toggle.
  */
-import type { ShortcutAction } from "../keybindings";
+import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "../keybindings";
+import type { HandoffReceipt } from "../shell/handoff";
 import type { RightTab } from "./reducer";
 
 export type DockMode = "open" | "collapsed" | "maximized";
 export type DockPanel = "threads" | "terminal" | "tree";
-export type ThemePref = "system" | "dark" | "light";
+export type ThemePref = "system" | "dark" | "light" | "high-contrast";
+export type ResolvedTheme = "dark" | "light" | "high-contrast";
 export type UsageTab = "usage" | "limits";
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
 
@@ -44,7 +46,7 @@ const DEFAULTS: Persisted = {
 };
 
 const DOCK_PANELS: readonly DockPanel[] = ["threads", "terminal", "tree"];
-const THEMES: readonly ThemePref[] = ["system", "dark", "light"];
+export const THEMES: readonly ThemePref[] = ["system", "dark", "light", "high-contrast"];
 const USAGE_RANGES: readonly UsageRange[] = ["24h", "7d", "30d", "90d"];
 
 const RIGHT_TABS: readonly RightTab[] = ["lawh", "browser", "simulator", "diff"];
@@ -74,8 +76,13 @@ function safeStorage(): Storage | null {
 }
 
 /** Global views open in the center zone; the 4-zone shell stays intact. */
-export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox";
-export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox"];
+export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings";
+export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings"];
+
+/** `true` when the OS asks for reduced motion (animations are also disabled in CSS). */
+export function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
 
 export const PREVIEW_STORAGE_KEY = "tamma.desktop.preview.v1";
 export type DevicePreset = "desktop" | "tablet" | "phone";
@@ -122,6 +129,16 @@ export class UiStore {
   /** Orc stream row to scroll to (⌘K task jump); cleared once handled. */
   jumpTarget = $state<string | null>(null);
 
+  /** Last inbound live handoff (D1-5): which workflow / cursor / mode it focused. */
+  handoff = $state<HandoffReceipt | null>(null);
+
+  /** Rebindable shortcuts (D5-6); `keysVersion` makes label reads reactive. */
+  readonly keys: KeybindingRegistry;
+  keysVersion = $state(0);
+
+  /** Element focused before a modal surface opened (restored on Escape / close). */
+  private lastFocus: HTMLElement | null = null;
+
   /** Composer drafts per project; only cleared on a committed receipt. */
   drafts = $state<Record<string, string>>({});
 
@@ -135,7 +152,46 @@ export class UiStore {
   showDockStrip = $derived(!this.zen && this.dockMode === "collapsed");
 
   constructor(private readonly storage: Storage | null = safeStorage()) {
+    this.keys = new KeybindingRegistry(storage);
     this.load();
+  }
+
+  /** Current label for a shortcut on this platform (reactive). */
+  shortcutLabel(action: ShortcutAction, isMac: boolean): string {
+    void this.keysVersion;
+    return this.keys.label(action, isMac);
+  }
+
+  setBinding(action: ShortcutAction, chord: string): SetBindingResult {
+    const r = this.keys.set(action, chord);
+    if (r.ok) this.keysVersion += 1;
+    return r;
+  }
+
+  resetBindings(action?: ShortcutAction): void {
+    this.keys.reset(action);
+    this.keysVersion += 1;
+  }
+
+  /** Remember what had focus before opening a modal surface. */
+  rememberFocus(): void {
+    if (typeof document === "undefined") return;
+    const a = document.activeElement;
+    this.lastFocus = a instanceof HTMLElement && a !== document.body ? a : null;
+  }
+
+  /** Return focus to where it was (Escape / close); `false` when nothing was remembered. */
+  restoreFocus(): boolean {
+    const el = this.lastFocus;
+    this.lastFocus = null;
+    if (!el || !el.isConnected) return false;
+    el.focus();
+    return true;
+  }
+
+  openPalette(): void {
+    if (!this.paletteOpen) this.rememberFocus();
+    this.paletteOpen = true;
   }
 
   load(): void {
@@ -255,7 +311,7 @@ export class UiStore {
   }
 
   /** Effective theme for the current system preference. */
-  get resolvedTheme(): "dark" | "light" {
+  get resolvedTheme(): ResolvedTheme {
     if (this.theme !== "system") return this.theme;
     const light = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: light)").matches;
     return light ? "light" : "dark";
@@ -267,9 +323,9 @@ export class UiStore {
     this.save();
   }
 
-  /** Sun/moon toggle: flip the effective theme and pin it. */
+  /** Sun/moon toggle: flip the effective theme and pin it (high contrast → light). */
   toggleTheme(): void {
-    this.setTheme(this.resolvedTheme === "dark" ? "light" : "dark");
+    this.setTheme(this.resolvedTheme === "light" ? "dark" : "light");
   }
 
   applyTheme(): void {
@@ -326,7 +382,7 @@ export class UiStore {
       case "toggleZen":
         return this.toggleZen();
       case "openPalette":
-        this.paletteOpen = true;
+        this.openPalette();
         return;
       case "openUsage":
         if (this.view === "providers") this.closeView();
@@ -347,13 +403,29 @@ export class UiStore {
   }
 }
 
+/** Landmark order for F6 cycling: LeftNav → MainCanvas → BottomDock → RightInspector. */
+export const FOCUS_REGION_ORDER = ["left", "main", "dock", "right"] as const;
+
+/** Visible landmarks in canonical F6 order (unnamed regions follow, in DOM order). */
+export function focusRegions(root: ParentNode = document): HTMLElement[] {
+  const regions = Array.from(root.querySelectorAll<HTMLElement>("[data-focus-region]"));
+  const rank = (el: HTMLElement): number => {
+    const i = (FOCUS_REGION_ORDER as readonly string[]).indexOf(el.dataset["focusRegion"] ?? "");
+    return i < 0 ? FOCUS_REGION_ORDER.length : i;
+  };
+  return regions.map((el, i) => ({ el, i })).sort((a, b) => rank(a.el) - rank(b.el) || a.i - b.i).map((x) => x.el);
+}
+
 /** F6 focus-region cycling across `[data-focus-region]` landmarks (§13). */
 export function cycleFocusRegion(dir: 1 | -1, root: ParentNode = document): void {
-  const regions = Array.from(root.querySelectorAll<HTMLElement>("[data-focus-region]"));
+  const regions = focusRegions(root);
   if (regions.length === 0) return;
   const active = document.activeElement;
-  const current = regions.findIndex((r) => active instanceof Node && r.contains(active));
-  const next = regions[(current + dir + regions.length) % regions.length];
+  // Regions nest (the dock lives inside the main canvas): the innermost one owns focus.
+  const owners = regions.filter((r) => active instanceof Node && r.contains(active));
+  const owner = owners.find((r) => !owners.some((o) => o !== r && r.contains(o)));
+  const current = owner ? regions.indexOf(owner) : -1;
+  const next = current < 0 && dir < 0 ? regions[regions.length - 1] : regions[(current + dir + regions.length) % regions.length];
   next?.focus();
 }
 

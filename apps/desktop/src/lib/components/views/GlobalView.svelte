@@ -11,18 +11,22 @@
   import UsageLimits from "./UsageLimits.svelte";
   import ReadingRoom from "./ReadingRoom.svelte";
   import TasksBoard from "./TasksBoard.svelte";
+  import KeybindingsEditor from "./KeybindingsEditor.svelte";
 
   const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = {
     config: { title: "Config Studio", subtitle: "Presets, routing priorities and role policy — no TOML required.", icon: "settings" },
     providers: { title: "Usage & Limits", subtitle: "Tokens and API-equivalent cost, pooled subscription windows and the failover chain.", icon: "usage" },
     tasks: { title: "Tasks", subtitle: "Synced issues and milestones — focus orc on any of them in one click.", icon: "kanban" },
     inbox: { title: "Reading Room", subtitle: "Every Lawh decision waiting on a human, across projects.", icon: "book" },
+    keybindings: { title: "Keybindings", subtitle: "Rebind any shortcut; conflicts are refused and every change can be reset.", icon: "command" },
   };
   const view = $derived(ui.view === "orc" ? null : ui.view);
   const meta = $derived(view ? META[view] : null);
 
   function onKeydown(e: KeyboardEvent): void {
     if (e.key !== "Escape" || e.defaultPrevented) return;
+    // Escape while recording a shortcut cancels the recording, not the view.
+    if (document.querySelector("[data-testid=keybindings-editor] .animate-pulse")) return;
     const t = e.target instanceof Element ? e.target : null;
     if (t?.closest("[role=dialog], [data-popover-content]")) return;
     // Only when focus is in the view (or nowhere) — Esc in the dock or right pane stays theirs.
@@ -53,6 +57,8 @@
         <UsageLimits />
       {:else if view === "tasks"}
         <TasksBoard />
+      {:else if view === "keybindings"}
+        <KeybindingsEditor />
       {:else}
         <ReadingRoom />
       {/if}

@@ -1,0 +1,900 @@
+//! Headless service and scripting commands (D1-2) plus the extended control-plane families
+//! (D1-4). Every function is a thin wrapper over one daemon RPC family: the CLI never decides
+//! policy, never resolves a decision locally, and never invents values the daemon did not
+//! report. Each returns an [`Outcome`] carrying the stable `--json` body and a human view.
+
+use std::fmt::Write as _;
+use std::io::{BufRead, IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use tamma_core::CommandId;
+
+use crate::cli::{
+    ConfigAction, CostArgs, DevicesAction, ImportArgs, LawhAction, PairArgs, QuotasArgs,
+    RespondOption, RunArgs, StopArgs, ThreadsAction,
+};
+use crate::commands::{Ctx, Outcome};
+use crate::exit::{CliError, Exit};
+use crate::format;
+use crate::session::Session;
+
+// ── shared helpers ──────────────────────────────────────────────────────────────────────────
+
+/// Features the negotiated daemon advertises in its `daemon.hello` acknowledgement.
+pub fn features(s: &Session) -> Vec<String> {
+    s.client
+        .ack
+        .as_ref()
+        .map(|a| a.capabilities.features.clone())
+        .unwrap_or_default()
+}
+
+/// Fails with an honest "unsupported" error when the daemon lacks `feature`.
+pub fn require(s: &Session, feature: &str, what: &str) -> Result<(), CliError> {
+    if features(s).iter().any(|f| f == feature) {
+        Ok(())
+    } else {
+        Err(CliError::unsupported(feature, what))
+    }
+}
+
+/// First string among `keys` (terminal-safe), or `-`.
+pub fn cell(v: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|k| match v.get(*k) {
+            Some(Value::String(s)) if !s.is_empty() => Some(format::clean(s)),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            Some(Value::Bool(b)) => Some(b.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "-".into())
+}
+
+/// Renders `rows` (objects) as a table of `columns` = `(header, candidate keys)`.
+pub fn table_of(rows: &[Value], columns: &[(&str, &[&str])], empty: &str) -> String {
+    if rows.is_empty() {
+        return empty.to_owned();
+    }
+    let headers: Vec<&str> = columns.iter().map(|(h, _)| *h).collect();
+    let body: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| columns.iter().map(|(_, keys)| cell(r, keys)).collect())
+        .collect();
+    format::table(&headers, &body)
+}
+
+fn array(v: &Value, key: &str) -> Vec<Value> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, CliError> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::env::current_dir()?.join(path))
+}
+
+fn path_string(path: &Path) -> Result<String, CliError> {
+    Ok(absolute(path)?.to_string_lossy().into_owned())
+}
+
+/// `config set` values: JSON when it parses (`90`, `true`, `{"a":1}`), otherwise a string.
+pub fn parse_value(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+}
+
+// ── run / stop ──────────────────────────────────────────────────────────────────────────────
+
+pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "workflows", "`tamma run`")?;
+    let mut params = json!({
+        "definition_id": args.definition,
+        "command_id": CommandId::generate().to_string(),
+    });
+    if let Some(t) = &args.title {
+        params["title"] = json!(t);
+    }
+    if let Some(b) = &args.brief {
+        params["brief"] = json!(b);
+    }
+    if let Some(r) = &args.repo {
+        params["repo_path"] = json!(path_string(r)?);
+    }
+    if let Some(i) = &args.issue {
+        params["issue_id"] = json!(i);
+    }
+    if args.dry_run {
+        params["dry_run"] = json!(true);
+    }
+    let status = s.client.call("workflow.start", params).await?;
+    let wf = cell(&status, &["workflow_id"]);
+    let state = cell(&status, &["status"]);
+    let stages = array(&status, "stages");
+    let mut human = format!("workflow {wf} · {state}");
+    for st in &stages {
+        let _ = write!(
+            human,
+            "\n  {:<10} {}",
+            cell(st, &["state"]),
+            cell(st, &["stage_id"])
+        );
+    }
+    let pending = array(&status, "pending_tasks");
+    if !pending.is_empty() {
+        let _ = write!(
+            human,
+            "\n{} decision(s) waiting: `tamma inbox --state pending`",
+            pending.len()
+        );
+    }
+    // A workflow legitimately waiting on a human exits 9 so CI can tell it from success.
+    let exit = if state == "waiting" && !pending.is_empty() {
+        Exit::Governance
+    } else if state == "failed" {
+        Exit::ExecutionFailed
+    } else {
+        Exit::Ok
+    };
+    let mut body = json!({"workflowId": wf, "workflow": format::redacted(&status)});
+    if exit == Exit::Governance {
+        body["state"] = json!("waiting_for_decision");
+    }
+    Ok(Outcome::with_exit("run", body, human, exit))
+}
+
+/// Reads one confirmation line from the terminal. Non-interactive callers must pass `--yes`.
+fn confirm(prompt: &str) -> Result<bool, CliError> {
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::usage(
+            "refusing to stop a workflow without confirmation; pass --yes in scripts",
+        ));
+    }
+    eprint!("{prompt} [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES"))
+}
+
+pub async fn stop(ctx: &Ctx, args: &StopArgs, json_mode: bool) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "workflows", "`tamma stop`")?;
+    let wf = args.workflow_id.as_str();
+    if !args.yes {
+        if json_mode {
+            return Err(CliError::usage("`tamma stop --json` requires --yes"));
+        }
+        // The CLI runtime is single-threaded and idle while the user answers.
+        let ok = confirm(&format!(
+            "Cancel workflow {}? The daemon keeps running.",
+            format::clean(wf)
+        ))?;
+        if !ok {
+            return Ok(Outcome::with_exit(
+                "stop",
+                json!({"workflowId": wf, "cancelled": false}),
+                "not cancelled".into(),
+                Exit::Interrupted,
+            ));
+        }
+    }
+    let mut params = json!({
+        "workflow_id": wf,
+        "command_id": CommandId::generate().to_string(),
+    });
+    if let Some(r) = &args.reason {
+        params["reason"] = json!(r);
+    }
+    let result = s
+        .client
+        .call("workflow.cancel", params)
+        .await
+        .map_err(|e| CliError::from(e).with_workflow(wf))?;
+    let human = format!(
+        "cancelled {} (receipt {})",
+        format::clean(wf),
+        cell(&result, &["command_id", "receipt", "status"])
+    );
+    Ok(Outcome::ok(
+        "stop",
+        json!({"workflowId": wf, "cancelled": true, "receipt": format::redacted(&result)}),
+        human,
+    ))
+}
+
+// ── config ──────────────────────────────────────────────────────────────────────────────────
+
+pub async fn config(ctx: &Ctx, action: &ConfigAction) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "config", "`tamma config`")?;
+    let repo = |r: &Option<PathBuf>| -> Result<Option<String>, CliError> {
+        r.as_deref().map(path_string).transpose()
+    };
+    match action {
+        ConfigAction::Resolve { repo: r, section } => {
+            let mut p = json!({});
+            if let Some(r) = repo(r)? {
+                p["repo_path"] = json!(r);
+            }
+            if let Some(sec) = section {
+                p["section"] = json!(sec);
+            }
+            let v = format::redacted(&s.client.call("config.resolve", p).await?);
+            let human =
+                serde_json::to_string_pretty(v.get("config").unwrap_or(&v)).unwrap_or_default();
+            Ok(Outcome::ok("config.resolve", json!({"resolved": v}), human))
+        }
+        ConfigAction::Layers { repo: r } => {
+            let mut p = json!({});
+            if let Some(r) = repo(r)? {
+                p["repo_path"] = json!(r);
+            }
+            let v = format::redacted(&s.client.call("config.layers", p).await?);
+            let layers = match v.get("layers") {
+                Some(Value::Array(a)) => a.clone(),
+                Some(Value::Object(m)) => m
+                    .iter()
+                    .map(|(k, l)| {
+                        let mut l = l.clone();
+                        if l.get("layer").is_none() {
+                            l["layer"] = json!(k);
+                        }
+                        l
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let human = table_of(
+                &layers,
+                &[
+                    ("LAYER", &["layer", "name", "scope"]),
+                    ("SOURCE", &["source", "path", "origin"]),
+                    ("STATUS", &["status", "present", "loaded"]),
+                ],
+                "no configuration layers",
+            );
+            Ok(Outcome::ok("config.layers", json!({"layers": v}), human))
+        }
+        ConfigAction::Validate { repo: r, file } => {
+            let mut p = json!({});
+            if let Some(r) = repo(r)? {
+                p["repo_path"] = json!(r);
+            }
+            if let Some(f) = file {
+                let content = std::fs::read_to_string(f).map_err(|e| {
+                    CliError::new(Exit::Config, format!("cannot read {}: {e}", f.display()))
+                })?;
+                p["content"] = json!(content);
+                p["format"] = json!("toml");
+            }
+            let v = s.client.call("config.validate", p).await?;
+            let valid = v["valid"].as_bool().unwrap_or(false);
+            let diagnostics = array(&v, "diagnostics");
+            let mut human = if valid {
+                "configuration is valid".to_owned()
+            } else {
+                "configuration is INVALID".to_owned()
+            };
+            for d in &diagnostics {
+                let _ = write!(
+                    human,
+                    "\n  {} {}",
+                    cell(d, &["severity", "level"]),
+                    cell(d, &["message", "detail"])
+                );
+            }
+            Ok(Outcome::with_exit(
+                "config.validate",
+                json!({"valid": valid, "diagnostics": format::redacted(&json!(diagnostics))}),
+                human,
+                if valid { Exit::Ok } else { Exit::Config },
+            ))
+        }
+        ConfigAction::Set {
+            path,
+            value,
+            scope,
+            repo: r,
+            expected_generation,
+        } => {
+            let mut p = json!({"path": path, "value": parse_value(value)});
+            if let Some(sc) = scope {
+                p["scope"] = json!(sc);
+            }
+            if let Some(r) = repo(r)? {
+                p["repo_path"] = json!(r);
+            }
+            if let Some(g) = expected_generation {
+                p["expected_generation"] = json!(g);
+            }
+            let v = format::redacted(&s.client.call("config.set_local", p).await?);
+            Ok(Outcome::ok(
+                "config.set",
+                json!({"path": path, "result": v}),
+                format!(
+                    "set {} ({})",
+                    format::clean(path),
+                    cell(&v, &["digest", "generation"])
+                ),
+            ))
+        }
+    }
+}
+
+// ── import ──────────────────────────────────────────────────────────────────────────────────
+
+pub async fn import(ctx: &Ctx, args: &ImportArgs) -> Result<Outcome, CliError> {
+    let archive = absolute(&args.archive)?;
+    if !archive.is_file() {
+        return Err(CliError::new(
+            Exit::NotFound,
+            format!("archive {} does not exist", archive.display()),
+        ));
+    }
+    let mut s = ctx.session().await?;
+    require(&s, "threads", "`tamma import`")?;
+    let v = format::redacted(
+        &s.client
+            .call(
+                "import.legacy_v1",
+                json!({"archive_path": archive.to_string_lossy(), "dry_run": args.dry_run}),
+            )
+            .await?,
+    );
+    let human = format!(
+        "{} import {} · status {} · export {}",
+        if args.dry_run { "dry-run" } else { "committed" },
+        cell(&v, &["import_id", "importId"]),
+        cell(&v, &["status"]),
+        cell(&v, &["export_id", "exportId"]),
+    );
+    Ok(Outcome::ok(
+        "import",
+        json!({"dry_run": args.dry_run, "import": v}),
+        human,
+    ))
+}
+
+// ── threads ─────────────────────────────────────────────────────────────────────────────────
+
+fn tree_lines(node: &Value, depth: usize, out: &mut String) {
+    let _ = writeln!(
+        out,
+        "{}{} {} [{}] {}",
+        "  ".repeat(depth),
+        if depth == 0 { "●" } else { "└" },
+        cell(node, &["thread_id"]),
+        cell(node, &["status", "work_state"]),
+        cell(node, &["title", "role_id"]),
+    );
+    for child in array(node, "children") {
+        tree_lines(&child, depth + 1, out);
+    }
+}
+
+pub async fn threads_action(ctx: &Ctx, action: &ThreadsAction) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "threads", "`tamma threads`")?;
+    match action {
+        ThreadsAction::List => unreachable_list(),
+        ThreadsAction::Tree { thread_id } => {
+            let v = format::redacted(
+                &s.client
+                    .call("thread.tree", json!({"thread_id": thread_id}))
+                    .await?,
+            );
+            let root = v.get("tree").or_else(|| v.get("root")).unwrap_or(&v);
+            let mut human = String::new();
+            tree_lines(root, 0, &mut human);
+            Ok(Outcome::ok(
+                "threads.tree",
+                json!({"threadId": thread_id, "tree": v}),
+                human.trim_end().to_owned(),
+            ))
+        }
+        ThreadsAction::Delegate {
+            parent,
+            role,
+            task,
+            title,
+            isolation,
+        } => {
+            let mut p = json!({"parent_thread_id": parent, "role": role, "task": task});
+            if let Some(t) = title {
+                p["title"] = json!(t);
+            }
+            if let Some(i) = isolation {
+                p["isolation"] = json!(i);
+            }
+            let v = format::redacted(&s.client.call("thread.delegate", p).await?);
+            Ok(Outcome::ok(
+                "threads.delegate",
+                json!({"parentThreadId": parent, "child": v}),
+                format!(
+                    "delegated to {} ({})",
+                    cell(&v, &["thread_id", "child_thread_id"]),
+                    format::clean(role)
+                ),
+            ))
+        }
+        ThreadsAction::Steer { thread_id, text } => {
+            let v = format::redacted(
+                &s.client
+                    .call(
+                        "thread.steer",
+                        json!({"thread_id": thread_id, "text": text}),
+                    )
+                    .await?,
+            );
+            Ok(Outcome::ok(
+                "threads.steer",
+                json!({"threadId": thread_id, "result": v}),
+                format!("steer queued for {}", format::clean(thread_id)),
+            ))
+        }
+    }
+}
+
+fn unreachable_list() -> Result<Outcome, CliError> {
+    Err(CliError::internal(
+        "`threads list` is served by commands::threads",
+    ))
+}
+
+// ── inbox respond ───────────────────────────────────────────────────────────────────────────
+
+/// Live Task View rows (`task.inbox`) when the daemon serves workflows; empty otherwise.
+pub async fn task_rows(s: &mut Session, state: &str) -> Result<Vec<Value>, CliError> {
+    if !features(s).iter().any(|f| f == "workflows") {
+        return Ok(Vec::new());
+    }
+    let v = s
+        .client
+        .call("task.inbox", json!({"state": state, "limit": 200}))
+        .await?;
+    Ok(array(&v, "tasks"))
+}
+
+pub async fn inbox_respond(
+    ctx: &Ctx,
+    id: &str,
+    option: RespondOption,
+    feedback: Option<&str>,
+    revision: Option<i64>,
+) -> Result<Outcome, CliError> {
+    if matches!(option, RespondOption::Revise | RespondOption::Reject)
+        && feedback.is_none_or(|f| f.trim().is_empty())
+    {
+        return Err(CliError::usage(format!(
+            "--option {} requires feedback (-m)",
+            match option {
+                RespondOption::Revise => "revise",
+                _ => "reject",
+            }
+        )));
+    }
+    let mut s = ctx.session().await?;
+    require(&s, "workflows", "`tamma inbox respond`")?;
+    let task = task_rows(&mut s, "all")
+        .await?
+        .into_iter()
+        .find(|t| t["task_id"].as_str() == Some(id))
+        .ok_or_else(|| CliError::new(Exit::NotFound, format!("unknown task `{id}`")))?;
+    if task["state"].as_str() != Some("pending") {
+        let mut e = CliError::new(
+            Exit::Conflict,
+            format!(
+                "task `{id}` is already {} (another surface resolved it first)",
+                crate::model::task_status(&task)
+            ),
+        );
+        e.retryable = false;
+        return Err(e);
+    }
+    let expected = revision.or_else(|| task["revision"].as_i64()).unwrap_or(1);
+    let command_id = CommandId::generate().to_string();
+    let mut p = json!({
+        "task_id": id,
+        "expected_revision": expected,
+        "command_id": command_id,
+        "response": option.wire(),
+    });
+    if let Some(f) = feedback {
+        if option == RespondOption::Escalate {
+            p["reason"] = json!(f);
+        } else {
+            p["feedback"] = json!(f);
+        }
+    }
+    let result = s.client.call("task.respond", p).await?;
+    let status = crate::model::pill_for_status(option.wire());
+    Ok(Outcome::ok(
+        "inbox.respond",
+        json!({
+            "id": id,
+            "state": status,
+            "pill": status,
+            "revision": expected,
+            "commandId": command_id,
+            "workflowId": task["workflow_id"],
+            "result": format::redacted(&result),
+        }),
+        format!("{status} {} (revision {expected})", format::clean(id)),
+    ))
+}
+
+// ── quotas / cost ───────────────────────────────────────────────────────────────────────────
+
+pub async fn quotas(ctx: &Ctx, args: &QuotasArgs) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "providers", "`tamma quotas`")?;
+    let mut p = json!({});
+    if let Some(i) = &args.instance {
+        p["instance_id"] = json!(i);
+    }
+    let v = format::redacted(&s.client.call("provider.quota.snapshot", p).await?);
+    let mut rows = Vec::new();
+    for acct in array(&v, "accounts")
+        .into_iter()
+        .chain(array(&v, "instances"))
+    {
+        let windows = array(&acct, "windows");
+        if windows.is_empty() {
+            rows.push(acct.clone());
+        }
+        for w in windows {
+            let mut r = w.clone();
+            r["instance_id"] = acct.get("instance_id").cloned().unwrap_or(Value::Null);
+            rows.push(r);
+        }
+    }
+    let human = table_of(
+        &rows,
+        &[
+            ("INSTANCE", &["instance_id", "instanceId"]),
+            ("WINDOW", &["window", "kind", "name"]),
+            ("USED %", &["used_pct", "percent", "utilization"]),
+            ("RESETS", &["resets_at", "reset_at"]),
+            ("STATUS", &["status", "probe_status", "source"]),
+        ],
+        "no quota observations (probe accounts with `tamma accounts --usage`)",
+    );
+    Ok(Outcome::ok("quotas", json!({"quotas": v}), human))
+}
+
+/// Cost bucket names in the 3-bucket ledger.
+pub const COST_BUCKETS: [&str; 3] = ["actual", "estimated", "imputed"];
+
+pub async fn cost(ctx: &Ctx, args: &CostArgs) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "providers", "`tamma cost`")?;
+    let mut p = json!({});
+    if let Some(sc) = &args.scope {
+        p["scope"] = json!(sc);
+    }
+    let v = format::redacted(&s.client.call("provider.budget.status", p).await?);
+    let mut human = String::new();
+    for bucket in COST_BUCKETS {
+        let amount = v
+            .pointer(&format!("/spend/{bucket}/usd"))
+            .or_else(|| v.pointer(&format!("/{bucket}/usd")))
+            .and_then(Value::as_str)
+            .unwrap_or("unavailable");
+        let _ = writeln!(human, "{bucket:<10} {amount}");
+    }
+    let budgets = array(&v, "budgets");
+    if !budgets.is_empty() {
+        human.push_str(&table_of(
+            &budgets,
+            &[
+                ("SCOPE", &["scope"]),
+                ("PERIOD", &["period", "window"]),
+                ("CAP", &["cap_usd", "limit_usd"]),
+                ("STATE", &["state", "status"]),
+            ],
+            "",
+        ));
+    }
+    Ok(Outcome::ok(
+        "cost",
+        json!({"buckets": COST_BUCKETS, "budget": v}),
+        human.trim_end().to_owned(),
+    ))
+}
+
+// ── pair / devices ──────────────────────────────────────────────────────────────────────────
+
+/// Daemon feature that serves pairing and the device registry (`tamma-saqr`).
+pub const PAIRING_FEATURE: &str = "saqr";
+
+pub async fn pair(ctx: &Ctx, args: &PairArgs) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, PAIRING_FEATURE, "`tamma pair`")?;
+    let v = s
+        .client
+        .call(
+            "pair.create",
+            json!({"command_id": CommandId::generate().to_string()}),
+        )
+        .await?;
+    // The payload is sensitive while valid: only shown when explicitly requested.
+    let mut body = json!({
+        "sessionId": v["session_id"],
+        "expiresAt": v["expires_at"],
+        "confirmation": v["confirmation_code"],
+    });
+    let mut human = format!(
+        "pairing session {} · confirm code {} on the device · expires {}",
+        cell(&v, &["session_id"]),
+        cell(&v, &["confirmation_code"]),
+        cell(&v, &["expires_at"])
+    );
+    if args.show_payload {
+        body["payload"] = v["payload"].clone();
+        let _ = write!(human, "\n{}", cell(&v, &["payload"]));
+    }
+    Ok(Outcome::ok("pair", body, human))
+}
+
+pub async fn devices(ctx: &Ctx, action: &DevicesAction) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, PAIRING_FEATURE, "`tamma devices`")?;
+    match action {
+        DevicesAction::List => {
+            let v = format::redacted(&s.client.call("device.list", json!({})).await?);
+            let devices = array(&v, "devices");
+            let human = table_of(
+                &devices,
+                &[
+                    ("DEVICE", &["device_id", "id"]),
+                    ("NAME", &["name", "label"]),
+                    ("STATE", &["state", "status"]),
+                    ("LAST SEEN", &["last_seen_at", "last_seen"]),
+                ],
+                "no paired devices",
+            );
+            Ok(Outcome::ok(
+                "devices.list",
+                json!({"count": devices.len(), "devices": devices}),
+                human,
+            ))
+        }
+        DevicesAction::Approve { id } | DevicesAction::Revoke { id } => {
+            let (method, verb) = match action {
+                DevicesAction::Approve { .. } => ("device.approve", "approved"),
+                _ => ("device.revoke", "revoked"),
+            };
+            let v = s
+                .client
+                .call(
+                    method,
+                    json!({"device_id": id, "command_id": CommandId::generate().to_string()}),
+                )
+                .await?;
+            Ok(Outcome::ok(
+                method,
+                json!({"deviceId": id, "state": verb, "result": format::redacted(&v)}),
+                format!("{verb} {}", format::clean(id)),
+            ))
+        }
+    }
+}
+
+// ── lawh ────────────────────────────────────────────────────────────────────────────────────
+
+fn with_workspace(mut p: Value, workspace: Option<&String>) -> Value {
+    if let Some(w) = workspace {
+        p["workspace"] = json!(w);
+    }
+    p
+}
+
+pub async fn lawh(ctx: &Ctx, action: &LawhAction) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "lawh", "`tamma lawh`")?;
+    match action {
+        LawhAction::Pages {
+            workspace,
+            status,
+            limit,
+        } => {
+            let mut p = json!({});
+            if let Some(st) = status {
+                p["status"] = json!(st);
+            }
+            if let Some(l) = limit {
+                p["limit"] = json!(l);
+            }
+            let v = format::redacted(
+                &s.client
+                    .call("lawh.pages", with_workspace(p, workspace.as_ref()))
+                    .await?,
+            );
+            let pages = array(&v, "pages");
+            let human = table_of(
+                &pages,
+                &[
+                    ("PAGE", &["pageId", "page_id", "id"]),
+                    ("TITLE", &["title", "slug"]),
+                    ("STATUS", &["status"]),
+                    ("VERSION", &["version", "currentVersion"]),
+                ],
+                "no pages",
+            );
+            Ok(Outcome::ok(
+                "lawh.pages",
+                json!({"count": pages.len(), "pages": pages}),
+                human,
+            ))
+        }
+        LawhAction::Decisions {
+            workspace,
+            page,
+            status,
+        } => {
+            let mut p = json!({});
+            if let Some(pg) = page {
+                p["page"] = json!(pg);
+            }
+            if let Some(st) = status {
+                p["status"] = json!(st);
+            }
+            let v = format::redacted(
+                &s.client
+                    .call("lawh.decisions", with_workspace(p, workspace.as_ref()))
+                    .await?,
+            );
+            let decisions = array(&v, "decisions");
+            let human = table_of(
+                &decisions,
+                &[
+                    ("DECISION", &["decisionId"]),
+                    ("PAGE", &["pageId"]),
+                    ("KEY", &["key"]),
+                    ("STATUS", &["status"]),
+                    ("REV", &["revision"]),
+                    ("SEQ", &["answerSeq"]),
+                ],
+                "no decisions",
+            );
+            Ok(Outcome::ok(
+                "lawh.decisions",
+                json!({"count": decisions.len(), "decisions": decisions}),
+                human,
+            ))
+        }
+        LawhAction::Answer {
+            decision_id,
+            option,
+            workspace,
+            notes,
+            revision,
+            expected_seq,
+        } => {
+            // Compare-and-swap inputs default to what the daemon reports right now.
+            let (rev, seq) = match (revision, expected_seq) {
+                (Some(r), Some(q)) => (*r, *q),
+                _ => {
+                    let v = s
+                        .client
+                        .call(
+                            "lawh.decisions",
+                            with_workspace(json!({}), workspace.as_ref()),
+                        )
+                        .await?;
+                    let d = array(&v, "decisions")
+                        .into_iter()
+                        .find(|d| d["decisionId"].as_str() == Some(decision_id.as_str()))
+                        .ok_or_else(|| {
+                            CliError::new(
+                                Exit::NotFound,
+                                format!("unknown decision `{decision_id}`"),
+                            )
+                        })?;
+                    (
+                        revision.unwrap_or_else(|| d["revision"].as_i64().unwrap_or(1)),
+                        expected_seq.unwrap_or_else(|| d["answerSeq"].as_i64().unwrap_or(0)),
+                    )
+                }
+            };
+            let mut p = json!({
+                "decision_id": decision_id,
+                "revision": rev,
+                "option_id": option,
+                "expected_seq": seq,
+                "idempotency_key": CommandId::generate().to_string(),
+            });
+            if let Some(n) = notes {
+                p["notes"] = json!(n);
+            }
+            let v = format::redacted(
+                &s.client
+                    .call(
+                        "lawh.decision_answer",
+                        with_workspace(p, workspace.as_ref()),
+                    )
+                    .await?,
+            );
+            Ok(Outcome::ok(
+                "lawh.answer",
+                json!({"decisionId": decision_id, "option": option, "revision": rev, "result": v}),
+                format!(
+                    "answered {} with `{}` (revision {rev})",
+                    format::clean(decision_id),
+                    format::clean(option)
+                ),
+            ))
+        }
+        LawhAction::Comments { page, workspace } => {
+            let v = format::redacted(
+                &s.client
+                    .call(
+                        "lawh.comments",
+                        with_workspace(json!({"page": page}), workspace.as_ref()),
+                    )
+                    .await?,
+            );
+            let threads = array(&v, "threads");
+            let comments = if threads.is_empty() {
+                array(&v, "comments")
+            } else {
+                threads
+            };
+            let human = table_of(
+                &comments,
+                &[
+                    ("COMMENT", &["commentId", "threadId", "id"]),
+                    ("SECTION", &["sectionId", "section"]),
+                    ("AUTHOR", &["author", "authorName"]),
+                    ("STATE", &["state", "status"]),
+                    ("BODY", &["body", "text"]),
+                ],
+                "no comments",
+            );
+            Ok(Outcome::ok(
+                "lawh.comments",
+                json!({"page": page, "count": comments.len(), "comments": v}),
+                human,
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_values_parse_as_json_then_string() {
+        assert_eq!(parse_value("90"), json!(90));
+        assert_eq!(parse_value("true"), json!(true));
+        assert_eq!(parse_value("{\"a\":1}"), json!({"a": 1}));
+        assert_eq!(parse_value("claude-opus"), json!("claude-opus"));
+    }
+
+    #[test]
+    fn cells_are_terminal_safe_and_tables_render() {
+        let rows = vec![
+            json!({"id": "a\u{1b}[2J", "n": 3}),
+            json!({"id": "b", "flag": true}),
+        ];
+        let t = table_of(&rows, &[("ID", &["id"]), ("N", &["n", "flag"])], "empty");
+        assert!(!t.contains('\u{1b}'));
+        assert!(t.contains("true"));
+        assert_eq!(table_of(&[], &[("ID", &["id"])], "empty"), "empty");
+        assert_eq!(cell(&json!({}), &["x"]), "-");
+    }
+
+    #[test]
+    fn respond_options_map_to_task_view_wire_values() {
+        assert_eq!(RespondOption::Accept.wire(), "accept");
+        assert_eq!(RespondOption::Revise.wire(), "request_revision");
+        assert_eq!(RespondOption::Reject.wire(), "reject");
+        assert_eq!(RespondOption::Escalate.wire(), "escalate");
+    }
+}

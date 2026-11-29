@@ -21,7 +21,11 @@ pub enum Exit {
     Unavailable = 5,
     NotFound = 6,
     Conflict = 7,
+    ExecutionFailed = 8,
     Governance = 9,
+    Exhausted = 10,
+    GateFailed = 11,
+    Integrity = 12,
     Interrupted = 130,
 }
 
@@ -40,7 +44,11 @@ impl Exit {
             Exit::Unavailable => "daemon_unavailable",
             Exit::NotFound => "not_found",
             Exit::Conflict => "conflict",
+            Exit::ExecutionFailed => "execution_failed",
             Exit::Governance => "governance",
+            Exit::Exhausted => "budget_exhausted",
+            Exit::GateFailed => "gate_failed",
+            Exit::Integrity => "integrity",
             Exit::Interrupted => "interrupted",
         }
     }
@@ -53,6 +61,10 @@ pub struct CliError {
     pub message: String,
     pub retryable: bool,
     pub workflow_id: Option<String>,
+    /// Daemon feature this command needs but the live daemon does not advertise.
+    pub unsupported_feature: Option<String>,
+    /// Machine code from the daemon's error `data.code` (e.g. `TASK.REVISION.CONFLICT`).
+    pub daemon_code: Option<String>,
 }
 
 impl CliError {
@@ -62,7 +74,23 @@ impl CliError {
             message: message.into(),
             retryable: matches!(exit, Exit::Unavailable | Exit::Conflict),
             workflow_id: None,
+            unsupported_feature: None,
+            daemon_code: None,
         }
+    }
+
+    /// The live daemon does not advertise `feature`: an honest, non-retryable exit `5`.
+    pub fn unsupported(feature: &str, what: &str) -> Self {
+        let mut e = Self::new(
+            Exit::Unavailable,
+            format!(
+                "{what} needs daemon feature `{feature}`, which this tammad does not advertise; \
+                 upgrade tammad (see `tamma daemon status`)"
+            ),
+        );
+        e.retryable = false;
+        e.unsupported_feature = Some(feature.to_owned());
+        e
     }
 
     pub fn usage(message: impl Into<String>) -> Self {
@@ -79,7 +107,7 @@ impl CliError {
 
     /// A live daemon answered with an incompatible protocol version.
     pub fn is_protocol_mismatch(&self) -> bool {
-        self.exit == Exit::Unavailable && !self.retryable
+        self.exit == Exit::Unavailable && !self.retryable && self.unsupported_feature.is_none()
     }
 
     pub fn with_workflow(mut self, workflow_id: &str) -> Self {
@@ -97,6 +125,13 @@ impl CliError {
         });
         if let Some(wf) = &self.workflow_id {
             error["workflowId"] = json!(wf);
+        }
+        if let Some(f) = &self.unsupported_feature {
+            error["category"] = json!("unsupported");
+            error["feature"] = json!(f);
+        }
+        if let Some(c) = &self.daemon_code {
+            error["daemonCode"] = json!(c);
         }
         json!({"schema_version": JSON_SCHEMA_VERSION, "ok": false, "error": error})
     }
@@ -134,7 +169,19 @@ impl From<ClientError> for CliError {
                     | Some(ErrorCode::HelloRequired) => Exit::Unavailable,
                     _ => Exit::Internal,
                 };
-                CliError::new(exit, rpc.message.clone())
+                let daemon_code = rpc
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let exit = daemon_code
+                    .as_deref()
+                    .and_then(exit_for_code)
+                    .unwrap_or(exit);
+                let mut err = CliError::new(exit, rpc.message.clone());
+                err.daemon_code = daemon_code;
+                err
             }
             ClientError::Io(_) | ClientError::Closed | ClientError::Timeout => {
                 CliError::unavailable(format!("lost connection to tammad: {e}"))
@@ -143,6 +190,21 @@ impl From<ClientError> for CliError {
                 CliError::internal(format!("unexpected daemon response: {e}"))
             }
         }
+    }
+}
+
+/// Refines the exit code from a daemon machine code (design §9).
+pub fn exit_for_code(code: &str) -> Option<Exit> {
+    let family = code.split('.').next().unwrap_or_default();
+    match family {
+        "GOVERNANCE" => Some(Exit::Governance),
+        "BUDGET" | "QUOTA" => Some(Exit::Exhausted),
+        "IMPORT" => Some(match code {
+            "IMPORT.EXPORT_ID_CONFLICT" | "IMPORT.ID_COLLISION" => Exit::Conflict,
+            _ => Exit::Integrity,
+        }),
+        _ if code.ends_with(".CONFLICT") => Some(Exit::Conflict),
+        _ => None,
     }
 }
 
@@ -181,6 +243,36 @@ mod tests {
         let closed: CliError = ClientError::Closed.into();
         assert_eq!(closed.exit, Exit::Unavailable);
         assert!(closed.retryable);
+    }
+
+    #[test]
+    fn daemon_codes_refine_exit_codes() {
+        let cases = [
+            ("GOVERNANCE.DENIED", Exit::Governance),
+            ("BUDGET.RESERVE.DENIED", Exit::Exhausted),
+            ("IMPORT.CHECKSUM_MISMATCH", Exit::Integrity),
+            ("IMPORT.EXPORT_ID_CONFLICT", Exit::Conflict),
+            ("TASK.REVISION.CONFLICT", Exit::Conflict),
+        ];
+        for (code, exit) in cases {
+            let rpc = RpcError::new(ErrorCode::InvalidParams, "x")
+                .with_data(serde_json::json!({ "code": code }));
+            let err: CliError = ClientError::Rpc(rpc).into();
+            assert_eq!(err.exit, exit, "{code}");
+            assert_eq!(err.daemon_code.as_deref(), Some(code));
+        }
+        assert_eq!(exit_for_code("POLICY.DIAL.OUT_OF_RANGE"), None);
+    }
+
+    #[test]
+    fn unsupported_feature_is_not_a_protocol_mismatch() {
+        let e = CliError::unsupported("saqr", "`tamma pair`");
+        assert_eq!(e.exit, Exit::Unavailable);
+        assert!(!e.retryable);
+        assert!(!e.is_protocol_mismatch());
+        let v = e.to_json();
+        assert_eq!(v["error"]["category"], "unsupported");
+        assert_eq!(v["error"]["feature"], "saqr");
     }
 
     #[test]

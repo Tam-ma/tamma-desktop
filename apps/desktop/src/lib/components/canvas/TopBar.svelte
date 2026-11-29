@@ -3,6 +3,8 @@
   import { SHORTCUT_LABELS } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { attachCommand, isHandoffId } from "../../shell/handoff";
+  import { openInTerminal } from "../../shell/actions";
   import Icon from "../primitives/Icon.svelte";
   import AutonomyDial from "./AutonomyDial.svelte";
   import QuotaPill from "./QuotaPill.svelte";
@@ -15,6 +17,9 @@
     project?.pr?.checks === "passing" ? "check" : project?.pr?.checks === "failing" ? "x" : "circleDashed",
   );
   const live = $derived(daemon.state.live);
+  /** The handoff cursor: whatever this surface has rendered for the workflow. */
+  const cursor = $derived(ui.handoff?.workflowId === project?.id ? (ui.handoff?.cursor ?? undefined) : undefined);
+  const attachTitle = $derived(project && isHandoffId(project.id) ? `Copy "${attachCommand(project.id, cursor)}" to continue this workflow in a terminal` : "");
   let reconnecting = $state(false);
 
   async function reconnect(): Promise<void> {
@@ -69,6 +74,11 @@
   </div>
 
   <div class="flex shrink-0 items-center gap-2">
+    {#if project && isHandoffId(project.id)}
+      <button type="button" class="btn btn-sm btn-ghost shrink-0" data-testid="open-in-terminal" title={attachTitle} onclick={() => void openInTerminal(project.id, cursor)}>
+        <Icon name="terminal" size={13} /><span class="hidden @[56rem]:inline">Open in terminal</span>
+      </button>
+    {/if}
     <AutonomyDial />
     <QuotaPill />
     <div class="ml-1 flex items-center gap-0.5 border-l border-border pl-2" role="group" aria-label="Pane toggles">
@@ -76,7 +86,7 @@
       <button type="button" class="icon-btn" aria-pressed={ui.showDock} aria-label="Toggle sub-thread dock ({SHORTCUT_LABELS.toggleDock})" title="Bottom dock · {SHORTCUT_LABELS.toggleDock}" onclick={() => ui.toggleDock()}><Icon name="sbBottom" size={17} filled={ui.showDock} /></button>
       <button type="button" class="icon-btn" aria-pressed={ui.showRight} aria-label="Toggle right pane ({SHORTCUT_LABELS.toggleRight})" title="Inspector · {SHORTCUT_LABELS.toggleRight}" onclick={() => ui.toggleRight()}><Icon name="sbRight" size={17} filled={ui.showRight} /></button>
       <button type="button" class="icon-btn" aria-pressed={ui.zen} aria-label="Zen focus ({SHORTCUT_LABELS.toggleZen})" title="Zen focus · {SHORTCUT_LABELS.toggleZen}" onclick={() => ui.toggleZen()}><Icon name="zen" size={17} filled={ui.zen} /></button>
-      <button type="button" class="icon-btn" aria-label="Switch to {ui.resolvedTheme === 'dark' ? 'light' : 'dark'} theme" title="Theme" data-testid="theme-toggle" onclick={() => ui.toggleTheme()}><Icon name={ui.resolvedTheme === "dark" ? "sun" : "moon"} size={16} /></button>
+      <button type="button" class="icon-btn" aria-label="Switch to {ui.resolvedTheme === 'light' ? 'dark' : 'light'} theme" title="Theme" data-testid="theme-toggle" onclick={() => ui.toggleTheme()}><Icon name={ui.resolvedTheme === "light" ? "moon" : "sun"} size={16} /></button>
     </div>
   </div>
 </header>
