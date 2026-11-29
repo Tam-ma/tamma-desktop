@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">تمّا</string>
+    <string name="nav_inbox">الوارد</string>
+    <string name="nav_orc">orc</string>
+    <string name="nav_workflows">مسارات العمل</string>
+    <string name="nav_quotas">الحصص</string>
+    <string name="nav_settings">الإعدادات</string>
+
+    <string name="palette_title">انتقال إلى</string>
+    <string name="palette_hint">Ctrl+K · Ctrl+1–5</string>
+
+    <string name="inbox_empty">لا شيء يحتاجك الآن</string>
+    <string name="action_approve">موافقة</string>
+    <string name="action_reject">رفض</string>
+    <string name="action_acknowledge">أفهم أن هذا إجراء يتطلب التصعيد دائمًا</string>
+    <string name="action_bulk_approve">الموافقة على %1$d من القرارات الروتينية</string>
+    <string name="always_escalate">تصعيد دائم — مطلوب قرار</string>
+    <string name="decision_required">مطلوب قرار</string>
+
+    <string name="composer_hint">راسل orc في %1$s</string>
+    <string name="composer_send">إرسال إلى orc</string>
+    <string name="composer_queue">إضافة إلى قائمة الانتظار على هذا الهاتف</string>
+    <string name="composer_mode_queue">انتظار</string>
+    <string name="composer_mode_steer">توجيه</string>
+    <string name="voice_hold">اضغط مطولًا للتحدث</string>
+    <string name="voice_review">راجع قبل الإرسال</string>
+    <string name="dial_title">مؤشر الاستقلالية</string>
+    <string name="dial_lower">خفض الاستقلالية بمقدار 1</string>
+    <string name="dial_raise">رفع الاستقلالية بمقدار 1</string>
+    <string name="dial_pending">بانتظار محطة العمل: %1$d</string>
+    <string name="subthreads_toggle">المحادثات الفرعية</string>
+    <string name="steer_bar">توجيه سريع</string>
+
+    <string name="workflow_stop">إيقاف</string>
+    <string name="workflow_stop_confirm">تأكيد الإيقاف</string>
+    <string name="workflow_keep_running">متابعة التشغيل</string>
+    <string name="diff_load_more">تحميل المزيد</string>
+
+    <string name="quotas_usage">الاستخدام</string>
+    <string name="quotas_limits">الحدود</string>
+    <string name="quotas_spend">الإنفاق</string>
+    <string name="quotas_unknown">غير معروف</string>
+    <string name="spend_actual">فعلي</string>
+    <string name="spend_estimated">تقديري</string>
+    <string name="spend_imputed">محتسب</string>
+
+    <string name="settings_route">الاتصال</string>
+    <string name="settings_pairing">إقران محطة عمل</string>
+    <string name="settings_devices">الأجهزة المقترنة</string>
+    <string name="settings_revoke">إلغاء</string>
+    <string name="settings_revoke_prompt">اكتب اسم الجهاز لإلغائه</string>
+    <string name="settings_quiet_hours">ساعات الهدوء</string>
+    <string name="settings_time_sensitive">السماح لقرارات التصعيد الدائم بتجاوز ساعات الهدوء</string>
+    <string name="settings_voice">الكلام</string>
+    <string name="settings_queue">قائمة الانتظار دون اتصال</string>
+    <string name="settings_privacy">بيان خصوصية المُرحِّل</string>
+    <string name="settings_dynamic_color">ألوان Material You</string>
+    <string name="settings_sas_prompt">اكتب الرمز الظاهر على حاسوبك</string>
+
+    <string name="detail_placeholder">اختر عنصرًا</string>
+    <string name="reading_room_open_link">فتح هذا الرابط خارج تمّا؟</string>
+    <string name="reading_room_open">فتح</string>
+    <string name="cancel">إلغاء</string>
+
+    <string name="widget_label">ملخص تمّا</string>
+    <string name="widget_description">القرارات المعلّقة وهامش الحصص</string>
+    <string name="widget_pending">%1$d قرارات معلّقة</string>
+    <string name="widget_quota">حد الخمس ساعات %1$s</string>
+
+    <string name="channel_wake">التنبيهات</string>
+    <string name="channel_wake_desc">تنبيهات عامة «تمّا يحتاج انتباهك». لا تحتوي أبدًا على محتواك.</string>
+    <string name="channel_escalations">قرارات التصعيد الدائم</string>
+    <string name="channel_live">تحديثات مباشرة</string>
+    <string name="live_update_title">مسار عمل قيد التشغيل</string>
+</resources>
