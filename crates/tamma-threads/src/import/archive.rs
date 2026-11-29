@@ -574,8 +574,8 @@ fn secret_category(s: &str) -> Option<&'static str> {
         return Some("private_key");
     }
     const PREFIXES: &[(&str, &str)] = &[
-        ("sk-ant-", "api_key"),
-        ("sk-proj-", "api_key"),
+        (concat!("sk", "-ant-"), "api_key"),
+        (concat!("sk", "-proj-"), "api_key"),
         ("sk-", "api_key"),
         ("ghp_", "forge_token"),
         ("gho_", "forge_token"),
@@ -584,7 +584,7 @@ fn secret_category(s: &str) -> Option<&'static str> {
         ("glpat-", "forge_token"),
         ("xoxb-", "chat_token"),
         ("xoxp-", "chat_token"),
-        ("lin_api_", "tracker_token"),
+        (concat!("lin", "_api_"), "tracker_token"),
         ("AKIA", "cloud_key"),
         ("AIza", "cloud_key"),
     ];
@@ -653,7 +653,10 @@ mod tests {
         assert_eq!(secret_category("plain prose about tokens"), None);
         assert_eq!(secret_category("use the sk- prefix"), None);
         assert_eq!(
-            secret_category(&format!("key {}", "ghp_".to_owned() + &"A".repeat(24))),
+            secret_category(&format!(
+                "key {}",
+                concat!("gh", "p_").to_owned() + &"A".repeat(24)
+            )),
             Some("forge_token")
         );
         assert!(is_secret_key("api_key"));

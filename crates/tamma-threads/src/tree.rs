@@ -568,12 +568,28 @@ impl Threads {
         let repo_root = repo.map(PathBuf::from);
         let key = crate::catalog::project_key(repo_root.as_deref());
         let runtime = self.read(|c| crate::catalog::runtime_overrides(c, &key))?;
-        Ok(config::resolve(&config::Inputs {
+        let resolved = config::resolve(&config::Inputs {
             global_dir: self.cfg.global_dir.clone(),
             repo_root,
             local_candidate: None,
             runtime,
-        }))
+        });
+        // Fail closed: a layer that tries to weaken a governance floor blocks admission until
+        // it is fixed (the merged floors stay intact either way).
+        let floors: Vec<Value> = resolved
+            .errors()
+            .iter()
+            .filter(|d| d.code == codes::CONFIG_FLOOR || d.code == codes::CONFIG_SECRET)
+            .map(|d| json!({"code": d.code, "path": d.path, "layer": d.layer}))
+            .collect();
+        if !floors.is_empty() {
+            return Err(ThreadsError::conflict(
+                codes::CONFIG_FLOOR,
+                "the effective config violates a governance floor; fix it before launching work",
+            )
+            .with_detail(json!({"diagnostics": floors})));
+        }
+        Ok(resolved)
     }
 
     // -------------------------------------------------------------- create / read

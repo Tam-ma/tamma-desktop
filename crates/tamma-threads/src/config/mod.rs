@@ -379,6 +379,20 @@ fn read_bounded(root: &Path, path: &Path, diags: &mut Vec<Diagnostic>) -> Option
     if !meta.is_file() {
         return None;
     }
+    // A symlinked intermediate directory (e.g. `agents/` or `skills/<name>/`) must not lead
+    // outside the layer root.
+    let contained = match (std::fs::canonicalize(root), std::fs::canonicalize(path)) {
+        (Ok(r), Ok(p)) => p.starts_with(&r),
+        _ => false,
+    };
+    if !contained {
+        diags.push(Diagnostic::warning(
+            "CONFIG.PATH_ESCAPE",
+            rel,
+            "config files must live inside their layer directory (symlinked directories are not followed)",
+        ));
+        return None;
+    }
     if meta.len() > MAX_FILE_BYTES {
         diags.push(Diagnostic::error(
             "CONFIG.FILE_TOO_LARGE",
@@ -488,6 +502,20 @@ fn frontmatter(body: &str) -> Value {
 /// Loads one directory layer (`~/.tamma` or `<repo>/.tamma`).
 pub fn load_dir(layer: Layer, root: &Path) -> LayerDoc {
     let mut out = LayerDoc::empty(layer);
+    // A repository cannot redirect its config layer elsewhere with a symlinked `.tamma`.
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink())
+        && layer != Layer::Global
+    {
+        out.diagnostics.push(
+            Diagnostic::warning(
+                "CONFIG.SYMLINK_IGNORED",
+                ".tamma",
+                "a symlinked config layer directory is not followed",
+            )
+            .in_layer(layer),
+        );
+        return out;
+    }
     if !root.is_dir() {
         return out;
     }
@@ -727,10 +755,22 @@ fn merge(
                     prov.insert(child, layer.wire());
                     continue;
                 }
+                // Governance composes monotonically: an upper layer can never replace a
+                // floor-bearing table or list with a value of a different shape (layer_checks
+                // reports it).
+                let shape_change = child.starts_with("governance")
+                    && d.get(k).is_some_and(|old| {
+                        (old.is_object() && !v.is_object()) || (old.is_array() && !v.is_array())
+                    });
+                if shape_change {
+                    continue;
+                }
                 match d.get_mut(k) {
                     Some(existing) if existing.is_object() && v.is_object() => {
                         merge(existing, v, layer, &child, prov);
                     }
+                    // Union floors only grow: a non-list upper value never replaces the floor
+                    // (layer_checks reports it as an error).
                     Some(Value::Array(existing)) if is_union_path(&child) => {
                         if let Value::Array(items) = v {
                             for item in items {
@@ -738,9 +778,10 @@ fn merge(
                                     existing.push(item.clone());
                                 }
                             }
+                            prov.insert(child, layer.wire());
                         }
-                        prov.insert(child, layer.wire());
                     }
+                    None if is_union_path(&child) && !v.is_array() => {}
                     _ => {
                         let floor = match (child.as_str(), d.get(k), v) {
                             ("governance.min_autonomy", Some(old), new) => Some(json!(old
@@ -751,6 +792,13 @@ fn merge(
                                 .as_u64()
                                 .unwrap_or(100)
                                 .min(new.as_u64().unwrap_or(100)))),
+                            ("governance.panel.min_members", Some(old), new) => Some(json!(old
+                                .as_u64()
+                                .unwrap_or(2)
+                                .max(new.as_u64().unwrap_or(0)))),
+                            ("governance.panel.require_distinct_families", Some(old), new) => {
+                                Some(json!(*old != json!(false) || *new != json!(false)))
+                            }
                             _ => None,
                         };
                         prov.retain(|p, _| !p.starts_with(&format!("{child}.")));
@@ -990,7 +1038,67 @@ fn layer_checks(l: &LayerDoc) -> Vec<Diagnostic> {
             }
         }
     }
+    if l.doc.get("governance").is_some_and(|g| !g.is_object())
+        || l.doc["governance"]
+            .get("panel")
+            .is_some_and(|p| !p.is_object())
+    {
+        out.push(
+            Diagnostic::error(
+                "CONFIG.GOVERNANCE_FLOOR",
+                "governance",
+                "governance and governance.panel must be tables; floors cannot be replaced",
+            )
+            .in_layer(l.layer),
+        );
+    }
     let g = &l.doc["governance"];
+    let mut lists: Vec<(String, &Value)> = ["always_escalate", "denied_actions"]
+        .iter()
+        .filter_map(|k| g.get(*k).map(|v| (format!("governance.{k}"), v)))
+        .collect();
+    if let Some(roles) = l.doc["roles"].as_object() {
+        for (id, r) in roles {
+            if let Some(v) = r.get("denied_tools") {
+                lists.push((format!("roles.{id}.denied_tools"), v));
+            }
+        }
+    }
+    for (path, v) in lists {
+        let ok = v.as_array().is_some_and(|a| a.iter().all(Value::is_string));
+        if !ok {
+            out.push(
+                Diagnostic::error(
+                    "CONFIG.GOVERNANCE_FLOOR",
+                    path,
+                    "governance floors are lists of strings; they can only be extended",
+                )
+                .in_layer(l.layer),
+            );
+        }
+    }
+    for (k, ok) in [
+        (
+            "min_members",
+            g["panel"]["min_members"].is_null() || g["panel"]["min_members"].is_u64(),
+        ),
+        (
+            "require_distinct_families",
+            g["panel"]["require_distinct_families"].is_null()
+                || g["panel"]["require_distinct_families"] == json!(true),
+        ),
+    ] {
+        if !ok {
+            out.push(
+                Diagnostic::error(
+                    "CONFIG.GOVERNANCE_FLOOR",
+                    format!("governance.panel.{k}"),
+                    "review-panel independence cannot be weakened",
+                )
+                .in_layer(l.layer),
+            );
+        }
+    }
     if g["allow_ci_agent_dispatch"] == json!(true) {
         out.push(
             Diagnostic::error(
@@ -1315,13 +1423,22 @@ pub fn context_mounts(r: &Resolved, repo_trusted: bool, role: Option<&str>) -> V
     let mut blocked = Vec::new();
     if let Some(m) = r.value["mcp"]["servers"].as_object() {
         for (name, s) in m {
-            let layer = r
+            // Repo-controlled if the repository (or local layer) set *any* field of the server:
+            // changing args / env of a trusted command is as dangerous as the command itself.
+            let prefix = format!("mcp.servers.{name}");
+            let layers: Vec<&str> = r
                 .provenance
-                .get(&format!("mcp.servers.{name}.command"))
-                .or_else(|| r.provenance.get(&format!("mcp.servers.{name}")))
-                .copied()
-                .unwrap_or("builtin");
-            let from_repo = matches!(layer, "repo" | "local") && s.get("command").is_some();
+                .iter()
+                .filter(|(p, _)| *p == &prefix || p.starts_with(&format!("{prefix}.")))
+                .map(|(_, l)| *l)
+                .collect();
+            let repo_touched = layers.iter().any(|l| matches!(*l, "repo" | "local"));
+            let layer = if repo_touched {
+                "repo"
+            } else {
+                layers.first().copied().unwrap_or("builtin")
+            };
+            let from_repo = repo_touched && s.get("command").is_some();
             let roles = strs(&s["roles"]);
             let applies = role_id
                 .as_deref()

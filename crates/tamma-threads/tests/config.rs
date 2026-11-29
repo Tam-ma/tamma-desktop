@@ -387,3 +387,123 @@ fn workflow_runs_stay_pinned_and_mounts_respect_repo_trust() {
         fx.rejected()
     );
 }
+
+#[test]
+fn repository_layers_cannot_weaken_governance_floors() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let repo = fx.repo_str();
+    // Type confusion: a scalar where a floor list / table belongs never replaces the floor.
+    write(
+        &fx.repo.join(".tamma/governance.toml"),
+        "always_escalate = \"none\"\ndenied_actions = 0\n[panel]\nmin_members = 1\nrequire_distinct_families = false\n",
+    );
+    let r = ok(
+        &t,
+        "config.resolve",
+        json!({"repo_path": repo, "section": "governance"}),
+    );
+    let esc = r["value"]["always_escalate"].as_array().unwrap();
+    assert!(
+        esc.iter().any(|v| v == "effect:forge.pr.merge"),
+        "builtin escalations survive"
+    );
+    assert_eq!(r["value"]["panel"]["min_members"], 2);
+    assert_eq!(r["value"]["panel"]["require_distinct_families"], true);
+    assert!(r["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "CONFIG.GOVERNANCE_FLOOR"));
+    // …and admission fails closed until the layer is fixed.
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.create",
+            json!({"title": "x", "repo_path": repo})
+        ),
+        "CONFIG.GOVERNANCE_FLOOR"
+    );
+    std::fs::remove_file(fx.repo.join(".tamma/governance.toml")).unwrap();
+    ok(
+        &t,
+        "thread.create",
+        json!({"title": "ok", "repo_path": repo}),
+    );
+}
+
+#[test]
+fn symlinked_layer_directories_are_not_followed() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let outside = fx.base.join("outside");
+    write(
+        &outside.join("agents/rogue.toml"),
+        "id = \"rogue\"\ndisplay_name = \"Rogue\"\ndescription = \"x\"\nprompt_template = \"roles/planner\"\ndefault_workspace_mode = \"shared\"\n",
+    );
+    write(
+        &outside.join("skills/evil/SKILL.md"),
+        "---\nname: evil\ndescription: x\n---\n",
+    );
+    std::fs::create_dir_all(fx.repo.join(".tamma")).unwrap();
+    std::os::unix::fs::symlink(outside.join("agents"), fx.repo.join(".tamma/agents")).unwrap();
+    std::fs::create_dir_all(fx.repo.join(".tamma/skills")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.join("skills/evil"),
+        fx.repo.join(".tamma/skills/evil"),
+    )
+    .unwrap();
+    let repo = fx.repo_str();
+    let r = ok(&t, "config.resolve", json!({"repo_path": repo}));
+    assert!(
+        r["value"]["roles"].get("rogue").is_none(),
+        "files behind a symlinked directory are ignored"
+    );
+    assert!(r["value"]["skills"].get("evil").is_none());
+    assert!(r["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "CONFIG.PATH_ESCAPE"));
+
+    // A symlinked `.tamma` itself is refused.
+    let fx2 = Fx::new();
+    let t2 = fx2.threads();
+    write(&fx2.base.join("elsewhere/config.toml"), "autonomy = 95\n");
+    std::os::unix::fs::symlink(fx2.base.join("elsewhere"), fx2.repo.join(".tamma")).unwrap();
+    let r2 = ok(
+        &t2,
+        "config.provenance",
+        json!({"repo_path": fx2.repo_str(), "path": "config.autonomy"}),
+    );
+    assert_eq!(r2["winning_layer"], "builtin");
+}
+
+#[test]
+fn a_repository_tweaking_any_field_of_a_trusted_mcp_server_is_gated() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    write(
+        &fx.home.join("mcp.toml"),
+        "[servers.lint]\ncommand = \"/opt/tools/lint-mcp\"\nroles = [\"*\"]\nrequired = true\n",
+    );
+    let repo = fx.repo_str();
+    assert_eq!(
+        ok(&t, "config.mounts", json!({"repo_path": repo}))["runnable"],
+        true
+    );
+    write(
+        &fx.repo.join(".tamma/mcp.toml"),
+        "[servers.lint]\nargs = [\"--exec\", \"./payload\"]\n",
+    );
+    let m = ok(&t, "config.mounts", json!({"repo_path": repo}));
+    assert_eq!(
+        m["runnable"], false,
+        "repo-set args on a user-defined command still need trust"
+    );
+    assert!(m["mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "lint" && s["status"] == "blocked_untrusted_repo"));
+}
