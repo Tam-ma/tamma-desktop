@@ -6,6 +6,8 @@
 //!   explicitly opts in. Redirects are never followed, so a server cannot downgrade us.
 //! * Every authenticated request carries `Authorization: Bearer …` plus a fresh DPoP proof
 //!   bound to the method, path and bearer hash. Neither value is ever logged.
+//! * With a managed seat ([`crate::auth_flow::SeatAuth`]) the bearer is refreshed silently
+//!   shortly before it expires, and a `401` is retried exactly once after a refresh.
 //! * Non-2xx responses are decoded into [`BrainClientError::Api`] with the server's
 //!   structured `ErrorCode`, HTTP status and `retry_after_ms` preserved.
 
@@ -17,6 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+use crate::auth_flow::SeatAuth;
 use crate::device::{now_ms, AuthorizeClaim, DeviceIdentity};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
@@ -61,7 +64,7 @@ pub fn build_http(settings: &HttpSettings) -> BrainResult<reqwest::Client> {
         .map_err(|e| BrainClientError::Transport(e.to_string()))
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
@@ -117,13 +120,22 @@ pub fn validate_brain_url(raw: &str, allow_insecure_http: bool) -> BrainResult<S
     Ok(origin)
 }
 
+/// Where the seat bearer comes from.
+#[derive(Clone)]
+enum Bearer {
+    /// A fixed value (tests, the one-shot registration after sign-in).
+    Static(Arc<Zeroizing<String>>),
+    /// The stored session, refreshed silently near expiry and after a `401`.
+    Managed(Arc<SeatAuth>),
+}
+
 /// One authenticated view of the Brain: base URL + device key + (optional) seat bearer.
 #[derive(Clone)]
 pub struct RemoteWorkflowBrain {
     http: reqwest::Client,
     base_url: String,
     device: Arc<DeviceIdentity>,
-    bearer: Option<Arc<Zeroizing<String>>>,
+    bearer: Option<Bearer>,
 }
 
 impl std::fmt::Debug for RemoteWorkflowBrain {
@@ -148,7 +160,23 @@ impl RemoteWorkflowBrain {
             http,
             base_url,
             device,
-            bearer: bearer.map(Arc::new),
+            bearer: bearer.map(|b| Bearer::Static(Arc::new(b))),
+        }
+    }
+
+    /// A view whose bearer is the stored session, refreshed silently (`base_url` must already
+    /// be validated and equal the session's Brain binding).
+    pub fn with_seat_auth(
+        http: reqwest::Client,
+        base_url: String,
+        device: Arc<DeviceIdentity>,
+        auth: Arc<SeatAuth>,
+    ) -> Self {
+        RemoteWorkflowBrain {
+            http,
+            base_url,
+            device,
+            bearer: Some(Bearer::Managed(auth)),
         }
     }
 
@@ -190,12 +218,12 @@ impl RemoteWorkflowBrain {
 
     /// Builds an authorizer proof approving `new_device_id` with `new_thumbprint` (sent by the
     /// *new* device as `x-tamma-dpop-authorizer`).
-    pub fn authorize_device(
+    pub async fn authorize_device(
         &self,
         new_device_id: &str,
         new_thumbprint: &str,
     ) -> BrainResult<String> {
-        let bearer = self.bearer()?;
+        let bearer = self.bearer().await?;
         self.device.sign_dpop(
             "POST",
             paths::REGISTER_DEVICE,
@@ -239,8 +267,12 @@ impl RemoteWorkflowBrain {
         self.post(paths::ORC_DECIDE, req, None).await
     }
 
-    fn bearer(&self) -> BrainResult<&Zeroizing<String>> {
-        self.bearer.as_deref().ok_or(BrainClientError::NotSignedIn)
+    async fn bearer(&self) -> BrainResult<Arc<Zeroizing<String>>> {
+        match &self.bearer {
+            None => Err(BrainClientError::NotSignedIn),
+            Some(Bearer::Static(b)) => Ok(b.clone()),
+            Some(Bearer::Managed(a)) => a.bearer().await.map(Arc::new),
+        }
     }
 
     async fn post<Req: Serialize, Resp: DeserializeOwned>(
@@ -249,7 +281,7 @@ impl RemoteWorkflowBrain {
         body: &Req,
         authorizer: Option<String>,
     ) -> BrainResult<Resp> {
-        let bearer = self.bearer()?;
+        let bearer = self.bearer().await?;
         let payload =
             serde_json::to_vec(body).map_err(|e| BrainClientError::Invalid(e.to_string()))?;
         if payload.len() > limits::MAX_BODY_BYTES {
@@ -258,6 +290,39 @@ impl RemoteWorkflowBrain {
                 limits::MAX_BODY_BYTES
             )));
         }
+        match self
+            .post_once(path, &payload, &bearer, authorizer.as_deref())
+            .await
+        {
+            Err(e) if e.is_unauthorized() => {
+                let Some(Bearer::Managed(auth)) = &self.bearer else {
+                    return Err(e);
+                };
+                // The seat may have expired server-side: refresh once and retry with a fresh
+                // proof. A failed refresh reports the original rejection.
+                match auth.after_unauthorized(bearer.as_str()).await {
+                    Ok(Some(fresh)) => {
+                        self.post_once(path, &payload, &fresh, authorizer.as_deref())
+                            .await
+                    }
+                    Ok(None) => Err(e),
+                    Err(re) => {
+                        tracing::debug!(code = %re.stable_code(), "seat refresh after 401 failed");
+                        Err(e)
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn post_once<Resp: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        payload: &[u8],
+        bearer: &Zeroizing<String>,
+        authorizer: Option<&str>,
+    ) -> BrainResult<Resp> {
         let proof = self
             .device
             .sign_dpop("POST", path, bearer.as_str(), now_ms(), None)?;
@@ -275,9 +340,9 @@ impl RemoteWorkflowBrain {
             .header(AUTHORIZATION, auth)
             .header(DPOP_HEADER, dpop)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(payload);
+            .body(payload.to_vec());
         if let Some(a) = authorizer {
-            let mut v = HeaderValue::from_str(&a).map_err(|_| {
+            let mut v = HeaderValue::from_str(a).map_err(|_| {
                 BrainClientError::Invalid("authorizer proof is not a valid header".into())
             })?;
             v.set_sensitive(true);
@@ -288,7 +353,7 @@ impl RemoteWorkflowBrain {
             .await
             .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
         let status = resp.status();
-        let bytes = read_bounded(resp).await?;
+        let bytes = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
         if status.is_success() {
             return serde_json::from_slice(&bytes)
                 .map_err(|e| BrainClientError::Protocol(format!("{path}: {e}")));
@@ -297,7 +362,7 @@ impl RemoteWorkflowBrain {
     }
 }
 
-fn transport_reason(e: &reqwest::Error) -> String {
+pub(crate) fn transport_reason(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "request timed out".into()
     } else if e.is_connect() {
@@ -312,11 +377,8 @@ fn transport_reason(e: &reqwest::Error) -> String {
     }
 }
 
-async fn read_bounded(mut resp: reqwest::Response) -> BrainResult<Vec<u8>> {
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
-    {
+pub(crate) async fn read_bounded(mut resp: reqwest::Response, max: usize) -> BrainResult<Vec<u8>> {
+    if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err(BrainClientError::Protocol("response too large".into()));
     }
     let mut out = Vec::new();
@@ -325,7 +387,7 @@ async fn read_bounded(mut resp: reqwest::Response) -> BrainResult<Vec<u8>> {
         .await
         .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?
     {
-        if out.len() + chunk.len() > MAX_RESPONSE_BYTES {
+        if out.len() + chunk.len() > max {
             return Err(BrainClientError::Protocol("response too large".into()));
         }
         out.extend_from_slice(&chunk);
@@ -333,7 +395,7 @@ async fn read_bounded(mut resp: reqwest::Response) -> BrainResult<Vec<u8>> {
     Ok(out)
 }
 
-fn api_error(status: u16, bytes: &[u8]) -> BrainClientError {
+pub(crate) fn api_error(status: u16, bytes: &[u8]) -> BrainClientError {
     match serde_json::from_slice::<ApiErrorBody>(bytes) {
         Ok(body) => BrainClientError::Api {
             status,

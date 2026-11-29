@@ -3,6 +3,10 @@
  * shapes so `lib/brain/tamma-ai` normalizes demo and live data identically. Like the real
  * daemon, Free mode refuses remote runs with `ENTITLEMENT.TAMMA_AI_REQUIRED`, and the demo
  * never asks for, stores or returns a credential or any directive content.
+ *
+ * Wave 16B: the demo simulates the browser sign-in — `brain_login_start` returns a pending
+ * user code and link, and the sign-in is approved on the second `brain_login_status` poll
+ * (auto-registering the device when Tamma AI is on).
  */
 import type { DaemonOp } from "./daemon-ops";
 import { TransportError } from "./transport";
@@ -27,6 +31,22 @@ interface DemoRun {
   updated_at: string;
 }
 
+interface DemoLogin {
+  login_id: string;
+  status: "pending" | "completed" | "denied" | "expired" | "failed" | "cancelled";
+  user_code?: string;
+  verification_uri?: string;
+  verification_uri_complete?: string;
+  expires_at_ms?: number;
+  seat_tier?: string;
+  tamma_ai_enabled?: boolean;
+  device_registered?: boolean;
+}
+
+const DEMO_AUTH_URL = "https://desktop.tamma.dev";
+/** Status polls before the demo "user" approves in the browser. */
+const DEMO_APPROVE_AFTER_POLLS = 2;
+
 /** Playbooks the demo Brain knows; anything else is a retired version. */
 const KNOWN_WORKFLOWS = new Set(["feature.v1", "bugfix.v1", "review.v1"]);
 
@@ -34,7 +54,9 @@ export class DemoBrain {
   private enabled = false;
   private readonly url = "https://brain.tamma.dev";
   private registered = false;
-  private readonly signedIn = true;
+  private signedIn = true;
+  private login: DemoLogin | null = null;
+  private polls = 0;
   private runs: DemoRun[] = [];
   private seq = 0;
 
@@ -55,9 +77,26 @@ export class DemoBrain {
       device_registered: this.registered,
       signed_in: this.signedIn,
       seat_tier: this.signedIn ? "pro" : "free",
+      tamma_ai_entitled: this.signedIn,
+      seat_refreshable: this.signedIn,
+      auth_url: DEMO_AUTH_URL,
+      auth_url_source: "default",
+      active_login: this.login ? { ...this.login } : null,
       active_runs: 0,
       updated_at: this.iso(),
     };
+  }
+
+  private loginFor(id: string | undefined): DemoLogin {
+    if (!this.login || (id !== undefined && id !== this.login.login_id)) throw new TransportError("BRAIN.NOT_FOUND", "not found: no sign-in has been started");
+    return this.login;
+  }
+
+  private finishLogin(l: DemoLogin, status: DemoLogin["status"]): void {
+    l.status = status;
+    delete l.user_code;
+    delete l.verification_uri;
+    delete l.verification_uri_complete;
   }
 
   private run(id: string): DemoRun {
@@ -132,6 +171,49 @@ export class DemoBrain {
         const live = r.status === "running" || r.status === "awaiting_children";
         if (live) r.status = "cancelled";
         return { run_id: r.run_id, cancelled: live };
+      }
+      case "brain_login_start": {
+        if (this.login?.status === "pending") return { ...this.login };
+        this.seq += 1;
+        this.polls = 0;
+        const code = "TAMA-D3MO";
+        this.login = {
+          login_id: `login-demo-${this.seq}`,
+          status: "pending",
+          user_code: code,
+          verification_uri: `${DEMO_AUTH_URL}/device`,
+          verification_uri_complete: `${DEMO_AUTH_URL}/device?user_code=${code}`,
+          expires_at_ms: this.now() + 600_000,
+        };
+        return { ...this.login };
+      }
+      case "brain_login_status": {
+        const l = this.loginFor(op.login_id);
+        if (l.status === "pending") {
+          this.polls += 1;
+          if (this.polls >= DEMO_APPROVE_AFTER_POLLS) {
+            this.signedIn = true;
+            this.registered = this.enabled;
+            this.finishLogin(l, "completed");
+            l.seat_tier = "pro";
+            l.tamma_ai_enabled = true;
+            l.device_registered = this.registered;
+          }
+        }
+        return { ...l };
+      }
+      case "brain_login_cancel": {
+        const l = this.loginFor(op.login_id);
+        const live = l.status === "pending";
+        if (live) this.finishLogin(l, "cancelled");
+        return { ...l, cancelled: live };
+      }
+      case "brain_logout": {
+        const was = this.signedIn;
+        if (this.login?.status === "pending") this.finishLogin(this.login, "cancelled");
+        this.signedIn = false;
+        this.registered = false;
+        return { ...this.status(), signed_out: was, revoked: was };
       }
     }
   }

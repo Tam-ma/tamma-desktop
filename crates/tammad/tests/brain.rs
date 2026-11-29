@@ -417,3 +417,174 @@ async fn hello_advertises_brain_feature() {
     drop(c);
     d.shutdown().await;
 }
+
+/// Wave 16B: one-click browser sign-in over IPC. `brain.login.start` → pending (user code and
+/// link only) → the user approves at the mock identity portal → the background poller stores
+/// the seat, adopts the portal's Brain origin and registers the device with DPoP →
+/// `brain.login.status` = completed → a run succeeds, refreshing the seat silently before
+/// expiry and after a `401` → `brain.logout` revokes the refresh value and removes the
+/// session. No device code, seat value or refresh value ever reaches a response, the event
+/// store or any file left on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
+    use tamma_brain_client::mock::SeatLedger;
+    use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
+    use tamma_brain_client::protocol::SeatTier;
+
+    let ledger = SeatLedger::default();
+    let mock = MockBrain::start_with_ledger(ledger.clone(), MARKER)
+        .await
+        .unwrap();
+    let auth = MockAuthServer::start(
+        ledger,
+        MockAuthOptions {
+            seat_tier: SeatTier::Team,
+            seat_lifetime_ms: 30_000,
+            brain_url: Some(mock.url()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let home = Home::new();
+    let mut cfg = home.config();
+    cfg.brain.url_override = None;
+    cfg.brain.auth_url_override = Some(auth.url());
+    cfg.brain.login_poll_unit = Duration::from_millis(10);
+    cfg.brain.retry = RetryPolicy {
+        attempts: 2,
+        base: Duration::from_millis(5),
+        max: Duration::from_millis(20),
+    };
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+    let mut responses = Vec::new();
+
+    let st = c.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(st["auth_url"], auth.url());
+    assert_eq!(st["tamma_ai_entitled"], false);
+    assert!(st["active_login"].is_null());
+    let e = c.call("brain.login.status", json!({})).await.unwrap_err();
+    assert_eq!(code_of(&e), "BRAIN.NOT_FOUND");
+
+    // Closed shapes: nothing but a label / login id is accepted.
+    for (method, params) in [
+        (
+            "brain.login.start",
+            json!({"label": "x", "device_code": "y"}),
+        ),
+        (
+            "brain.login.status",
+            json!({"login_id": "x", "seat_jwt": "y"}),
+        ),
+        ("brain.login.cancel", json!({"refresh_token": "y"})),
+        ("brain.logout", json!({"refresh_token": "y"})),
+    ] {
+        assert!(c.call(method, params).await.is_err(), "{method}");
+    }
+    let e = c
+        .call("brain.login.start", json!({"label": "  "}))
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&e), "BRAIN.INVALID_INPUT");
+
+    c.call("brain.configure", json!({"tamma_ai_enabled": true}))
+        .await
+        .unwrap();
+    let login = c
+        .call("brain.login.start", json!({"label": "CI laptop"}))
+        .await
+        .unwrap();
+    assert_eq!(login["status"], "pending");
+    assert_eq!(
+        login["user_code"],
+        auth.latest_user_code().unwrap().as_str()
+    );
+    let st = c.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(st["active_login"]["status"], "pending");
+    assert_eq!(
+        mock.request_count(),
+        0,
+        "nothing reaches the Brain while pending"
+    );
+    responses.push(login.clone());
+    responses.push(st);
+
+    assert!(auth.approve_latest());
+    let login_id = login["login_id"].clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let done = loop {
+        let v = c
+            .call("brain.login.status", json!({"login_id": login_id}))
+            .await
+            .unwrap();
+        if v["status"] != "pending" {
+            break v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sign-in never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["seat_tier"], "team");
+    assert_eq!(done["device_registered"], true);
+    assert_eq!(mock.count("/v1/devices/register"), 1);
+    let st = c.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(st["brain_url"], mock.url(), "portal's Brain origin adopted");
+    assert_eq!(st["signed_in"], true);
+    assert_eq!(st["tamma_ai_entitled"], true);
+    assert_eq!(st["seat_tier"], "team");
+    responses.push(done);
+    responses.push(st);
+
+    // Silent refresh before expiry, then after the Brain rejects an expired seat.
+    auth.set_seat_lifetime_ms(3_600_000);
+    let run = c.call("brain.run.start", start_params(true)).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(auth.count("/api/v1/token/refresh"), 1);
+    let current = auth.minted_seats().last().cloned().unwrap();
+    mock.ledger().revoke(&current);
+    let run = c.call("brain.run.start", start_params(true)).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(auth.count("/api/v1/token/refresh"), 2);
+    assert!(!auth.reuse_detected());
+    responses.push(run);
+
+    let out = c.call("brain.logout", json!({})).await.unwrap();
+    assert_eq!(out["revoked"], true);
+    assert_eq!(out["signed_in"], false);
+    assert_eq!(out["device_registered"], false);
+    assert_eq!(auth.revoked_count(), 1);
+    responses.push(out);
+
+    let mut secrets = auth.device_codes();
+    secrets.extend(auth.minted_seats());
+    secrets.extend(auth.minted_refresh());
+    assert!(secrets.len() >= 7);
+    let events = all_events(&mut c).await;
+    for s in &secrets {
+        assert!(!events.contains(s.as_str()), "secret in the event store");
+        for r in &responses {
+            assert!(
+                !r.to_string().contains(s.as_str()),
+                "secret in a response: {r}"
+            );
+        }
+    }
+    for r in &responses {
+        for banned in ["device_code", "seat_jwt", "refresh_token"] {
+            assert!(!r.to_string().contains(banned), "{banned} in {r}");
+        }
+    }
+    drop(c);
+    d.shutdown().await;
+    // After sign-out no secret remains anywhere under TAMMA_HOME (SQLite, WAL, logs, files).
+    for s in &secrets {
+        assert_eq!(
+            files_containing(home.root.path(), s.as_bytes()),
+            Vec::<String>::new()
+        );
+    }
+}

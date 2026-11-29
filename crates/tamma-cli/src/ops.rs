@@ -1229,10 +1229,107 @@ fn run_exit(status: &str) -> Exit {
     }
 }
 
+/// Browser sign-in (`brain.login.*`): prints the link and code on stderr and waits for the
+/// daemon's background poller. Nothing secret ever reaches this process.
+async fn ai_browser_login(
+    s: &mut Session,
+    no_wait: bool,
+    status_only: bool,
+    label: Option<&str>,
+    timeout_secs: u64,
+) -> Result<Outcome, CliError> {
+    let mut login = if status_only {
+        s.client.call("brain.login.status", json!({})).await?
+    } else {
+        let mut p = json!({});
+        if let Some(l) = label {
+            p["label"] = json!(l);
+        }
+        s.client.call("brain.login.start", p).await?
+    };
+    let login_id = login["login_id"].as_str().unwrap_or_default().to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut shown = false;
+    loop {
+        if !shown && login["status"] == "pending" {
+            shown = true;
+            let link = login["verification_uri_complete"]
+                .as_str()
+                .or_else(|| login["verification_uri"].as_str())
+                .map(format::clean)
+                .unwrap_or_default();
+            let user_code = login["user_code"]
+                .as_str()
+                .map(format::clean)
+                .unwrap_or_default();
+            eprintln!("To sign in to Tamma Desktop, open this link in your browser:\n\n    {link}\n\nand confirm the code:  {user_code}\n");
+            if !no_wait && !status_only {
+                eprintln!("Waiting for approval… (check later with `tamma ai login --status`)");
+            }
+        }
+        let pending = login["status"] == "pending";
+        if !pending || no_wait || status_only || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        login = s
+            .client
+            .call("brain.login.status", json!({"login_id": login_id}))
+            .await?;
+    }
+    let login = format::redacted_leaves(&login);
+    let st = login["status"].as_str().unwrap_or_default().to_owned();
+    let exit = match st.as_str() {
+        "completed" => Exit::Ok,
+        "pending" if no_wait || status_only => Exit::Ok,
+        "pending" => Exit::Unavailable,
+        _ => Exit::Auth,
+    };
+    let human = match st.as_str() {
+        "completed" => {
+            let mut h = format!(
+                "signed in to Tamma Desktop · plan {}",
+                cell(&login, &["seat_tier"])
+            );
+            if login["device_registered"] == true {
+                h.push_str(" · device registered");
+            } else if login["tamma_ai_enabled"] != true {
+                h.push_str(" · this plan does not include Tamma AI");
+            } else {
+                h.push_str(" · run `tamma ai enable` to use Tamma AI");
+            }
+            h
+        }
+        "pending" => format!(
+            "sign-in {} · waiting for approval",
+            cell(&login, &["login_id"])
+        ),
+        other => {
+            let mut h = format!("sign-in {other}");
+            let detail = cell(&login, &["detail"]);
+            if detail != "-" {
+                let _ = write!(h, " · {detail}");
+            }
+            h
+        }
+    };
+    Ok(Outcome::with_exit("ai.login", login, human, exit))
+}
+
 pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
-    // Read local input before touching the daemon so a bad invocation fails fast.
+    // Read local input before touching the daemon so a bad invocation fails fast. Without
+    // `--token-stdin` the seat value comes from `TAMMA_SEAT_JWT` when set (CI); otherwise
+    // `login` runs the browser sign-in.
     let seat = match action {
-        AiAction::Login { token_stdin } => Some(read_seat_value(*token_stdin)?),
+        AiAction::Login {
+            token_stdin: true, ..
+        } => Some(read_seat_value(true)?),
+        AiAction::Login {
+            status: false,
+            no_wait: false,
+            label: None,
+            ..
+        } if std::env::var_os(SEAT_ENV).is_some() => Some(read_seat_value(false)?),
         _ => None,
     };
     let mut s = ctx.session().await?;
@@ -1256,6 +1353,15 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 human,
             ))
         }
+        AiAction::Login {
+            no_wait,
+            status,
+            label,
+            timeout,
+            ..
+        } if seat.is_none() => {
+            ai_browser_login(&mut s, *no_wait, *status, label.as_deref(), *timeout).await
+        }
         AiAction::Login { .. } => {
             let Some(seat) = seat else {
                 return Err(CliError::internal("seat value missing"));
@@ -1274,8 +1380,12 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
             Ok(Outcome::ok("ai.login", v, human))
         }
         AiAction::Logout => {
-            let v = s.client.call("brain.auth.clear_session", json!({})).await?;
-            Ok(Outcome::ok("ai.logout", v, "signed out of Tamma AI".into()))
+            let v = s.client.call("brain.logout", json!({})).await?;
+            let mut human = String::from("signed out of Tamma Desktop");
+            if v["revoked"] == true {
+                human.push_str(" · sign-in revoked");
+            }
+            Ok(Outcome::ok("ai.logout", v, human))
         }
         AiAction::Device { action } => match action {
             AiDeviceAction::Register { label } => {

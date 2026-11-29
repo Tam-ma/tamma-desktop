@@ -3,7 +3,8 @@
 //! * `TAMMA_HOME/brain/device.json` — public metadata (`device_id`, public key, created_at).
 //! * `TAMMA_HOME/brain/device.key` — the raw 32-byte private seed, `0600` on Unix, read into
 //!   `Zeroizing<[u8; 32]>` and held only inside the `SigningKey` (which zeroizes on drop).
-//! * `TAMMA_HOME/brain/session.dat` — the seat bearer bound to its Brain origin, `0600` on Unix, held as
+//! * `TAMMA_HOME/brain/session.dat` — the seat sign-in (seat value, optional rotating refresh
+//!   value, expiry) bound to its Brain and identity-portal origins, `0600` on Unix, held as
 //!   `Zeroizing<String>`. It never enters SQLite, the event store, IPC responses or logs.
 //!
 //! DPoP proofs are byte-compatible with `tamma-brain-core::auth`:
@@ -238,17 +239,138 @@ impl DeviceIdentity {
     }
 }
 
-/// The stored seat bearer, **bound to the Brain origin it was issued for**: the file holds
-/// `<origin>\n<bearer>` and [`SessionStore::load`] yields nothing for any other origin, so
-/// re-pointing the Brain URL (config or `TAMMA_BRAIN_URL`) can never send an existing seat
-/// value to a new host.
-#[derive(Debug)]
+/// One stored seat sign-in: the EdDSA seat value plus (for browser sign-in) its rotating
+/// refresh value, expiry and display-only entitlement hints. Secret fields are
+/// `Zeroizing` and never shown by `Debug`.
+pub struct SeatSession {
+    /// Brain origin the seat value may be presented to.
+    pub brain_origin: String,
+    /// Identity portal origin the refresh value may be presented to (`None` for a seat stored
+    /// with `tamma ai login --token-stdin`, which cannot be refreshed).
+    pub auth_origin: Option<String>,
+    pub seat_jwt: Zeroizing<String>,
+    pub refresh_token: Option<Zeroizing<String>>,
+    pub expires_at_ms: Option<u64>,
+    pub seat_tier: Option<crate::protocol::SeatTier>,
+    pub tamma_ai_enabled: Option<bool>,
+}
+
+impl std::fmt::Debug for SeatSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeatSession")
+            .field("brain_origin", &self.brain_origin)
+            .field("auth_origin", &self.auth_origin)
+            .field("refreshable", &self.refresh_token.is_some())
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("seat_tier", &self.seat_tier)
+            .field("tamma_ai_enabled", &self.tamma_ai_enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Refresh this long before the seat value expires.
+pub const REFRESH_SKEW_MS: u64 = 60_000;
+
+impl SeatSession {
+    /// A seat value without refresh material (`brain.auth.set_session`).
+    pub fn manual(brain_origin: &str, seat_jwt: &str) -> Self {
+        SeatSession {
+            brain_origin: brain_origin.to_owned(),
+            auth_origin: None,
+            seat_jwt: Zeroizing::new(seat_jwt.trim().to_owned()),
+            refresh_token: None,
+            expires_at_ms: None,
+            seat_tier: None,
+            tamma_ai_enabled: None,
+        }
+    }
+
+    /// Whether the seat value expires within [`REFRESH_SKEW_MS`].
+    pub fn needs_refresh(&self, now_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|e| now_ms.saturating_add(REFRESH_SKEW_MS) >= e)
+    }
+
+    /// Whether the seat value is already past its expiry.
+    pub fn expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms.is_some_and(|e| now_ms >= e)
+    }
+}
+
+#[derive(Serialize)]
+struct SessionDiskOut<'a> {
+    v: u8,
+    brain_origin: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_origin: Option<&'a str>,
+    seat_jwt: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seat_tier: Option<crate::protocol::SeatTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tamma_ai_enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SessionDiskIn {
+    brain_origin: String,
+    #[serde(default)]
+    auth_origin: Option<String>,
+    seat_jwt: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
+    #[serde(default)]
+    seat_tier: Option<String>,
+    #[serde(default)]
+    tamma_ai_enabled: Option<bool>,
+}
+
+/// The stored seat sign-in, **bound to the Brain origin it was issued for and (for browser
+/// sign-in) to the identity portal origin that issued it**: [`SessionStore::load_session`]
+/// yields nothing for any other origin, so re-pointing the Brain URL (config or
+/// `TAMMA_BRAIN_URL`) or the portal (`TAMMA_AUTH_URL`) can never send an existing seat or
+/// refresh value to a new host.
+///
+/// On disk (`0600`, atomic replace) it is a small JSON document (`"v": 2`). Files written by
+/// earlier builds (`<origin>\n<bearer>`) still load as a non-refreshable session.
+#[derive(Debug, Clone)]
 pub struct SessionStore {
     path: PathBuf,
 }
 
 /// Longest origin accepted in the session binding.
 const MAX_ORIGIN_CHARS: usize = 2048;
+
+fn check_secret(value: &str, what: &str) -> BrainResult<()> {
+    if value.is_empty() || value.len() > MAX_BEARER_CHARS {
+        return Err(BrainClientError::Invalid(format!(
+            "{what} must be 1-{MAX_BEARER_CHARS} characters"
+        )));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(BrainClientError::Invalid(format!(
+            "{what} must not contain whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn check_origin(origin: &str) -> BrainResult<()> {
+    if origin.is_empty()
+        || origin.len() > MAX_ORIGIN_CHARS
+        || origin.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(BrainClientError::InvalidUrl(
+            "origin is not valid for a session".into(),
+        ));
+    }
+    Ok(())
+}
 
 impl SessionStore {
     pub fn new(dir: &Path) -> Self {
@@ -257,71 +379,117 @@ impl SessionStore {
         }
     }
 
-    /// Whether a session exists for `origin`.
+    /// Whether a session exists for the Brain `origin`.
     pub fn is_signed_in(&self, origin: &str) -> bool {
         matches!(self.load(origin), Ok(Some(_)))
     }
 
-    /// Persists a bearer for `origin` (`0600`, atomic replace).
+    /// Persists a bare seat value for `origin` (`0600`, atomic replace).
     pub fn save(&self, origin: &str, bearer: &str) -> BrainResult<()> {
-        let trimmed = bearer.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_BEARER_CHARS {
-            return Err(BrainClientError::Invalid(format!(
-                "seat sign-in value must be 1-{MAX_BEARER_CHARS} characters"
-            )));
+        self.save_session(&SeatSession::manual(origin, bearer))
+    }
+
+    /// Persists a full session (`0600`, atomic replace).
+    pub fn save_session(&self, s: &SeatSession) -> BrainResult<()> {
+        check_secret(s.seat_jwt.trim(), "seat sign-in value")?;
+        if let Some(r) = &s.refresh_token {
+            check_secret(r, "refresh value")?;
         }
-        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(BrainClientError::Invalid(
-                "seat sign-in value must not contain whitespace".into(),
-            ));
-        }
-        if origin.is_empty()
-            || origin.len() > MAX_ORIGIN_CHARS
-            || origin.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(BrainClientError::InvalidUrl(
-                "brain origin is not valid for a session".into(),
-            ));
+        check_origin(&s.brain_origin)?;
+        if let Some(a) = &s.auth_origin {
+            check_origin(a)?;
         }
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let mut body = Zeroizing::new(Vec::with_capacity(origin.len() + 1 + trimmed.len()));
-        body.extend_from_slice(origin.as_bytes());
-        body.push(b'\n');
-        body.extend_from_slice(trimmed.as_bytes());
+        let out = SessionDiskOut {
+            v: 2,
+            brain_origin: &s.brain_origin,
+            auth_origin: s.auth_origin.as_deref(),
+            seat_jwt: s.seat_jwt.trim(),
+            refresh_token: s.refresh_token.as_ref().map(|r| r.as_str()),
+            expires_at_ms: s.expires_at_ms,
+            seat_tier: s.seat_tier,
+            tamma_ai_enabled: s.tamma_ai_enabled,
+        };
+        let body = Zeroizing::new(
+            serde_json::to_vec(&out).map_err(|e| BrainClientError::Local(e.to_string()))?,
+        );
         write_private(&self.path, &body)
     }
 
-    /// The stored bearer for `origin`, if any. A session bound to another origin (or in a
-    /// legacy unbound format) is treated as signed out.
-    pub fn load(&self, origin: &str) -> BrainResult<Option<Zeroizing<String>>> {
-        match fs::read(&self.path) {
-            Ok(bytes) => {
-                let bytes = Zeroizing::new(bytes);
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| BrainClientError::Local("session file is not UTF-8".into()))?;
-                let Some((bound, rest)) = text.split_once('\n') else {
-                    return Ok(None);
-                };
-                let rest = rest.trim();
-                if bound != origin || rest.is_empty() {
-                    return Ok(None);
-                }
-                Ok(Some(Zeroizing::new(rest.to_owned())))
+    /// The stored session regardless of its binding (`None` when absent or unreadable as a
+    /// session).
+    pub fn load_any(&self) -> BrainResult<Option<SeatSession>> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => Zeroizing::new(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| BrainClientError::Local("session file is not UTF-8".into()))?;
+        if text.trim_start().starts_with('{') {
+            let Ok(d) = serde_json::from_str::<SessionDiskIn>(text) else {
+                return Ok(None);
+            };
+            let seat = Zeroizing::new(d.seat_jwt);
+            let refresh = d.refresh_token.map(Zeroizing::new);
+            if seat.trim().is_empty() {
+                return Ok(None);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            return Ok(Some(SeatSession {
+                brain_origin: d.brain_origin,
+                auth_origin: d.auth_origin,
+                seat_jwt: seat,
+                refresh_token: refresh.filter(|r| !r.is_empty()),
+                expires_at_ms: d.expires_at_ms,
+                seat_tier: d
+                    .seat_tier
+                    .as_deref()
+                    .and_then(crate::protocol::SeatTier::parse),
+                tamma_ai_enabled: d.tamma_ai_enabled,
+            }));
         }
+        // Legacy `<origin>\n<bearer>` (Wave 14C).
+        let Some((bound, rest)) = text.split_once('\n') else {
+            return Ok(None);
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SeatSession::manual(bound, rest)))
     }
 
-    /// Removes the stored bearer (overwriting it first). Returns whether one existed.
+    /// The stored session if it is bound to `brain_origin` and — when it carries an identity
+    /// portal binding and `auth_origin` is given — to `auth_origin` too.
+    pub fn load_session(
+        &self,
+        brain_origin: &str,
+        auth_origin: Option<&str>,
+    ) -> BrainResult<Option<SeatSession>> {
+        Ok(self.load_any()?.filter(|s| {
+            s.brain_origin == brain_origin
+                && match (&s.auth_origin, auth_origin) {
+                    (Some(bound), Some(current)) => bound == current,
+                    _ => true,
+                }
+        }))
+    }
+
+    /// The stored seat value for `origin`, if any. A session bound to another origin is
+    /// treated as signed out.
+    pub fn load(&self, origin: &str) -> BrainResult<Option<Zeroizing<String>>> {
+        Ok(self.load_session(origin, None)?.map(|s| s.seat_jwt))
+    }
+
+    /// Removes the stored session (overwriting it first). Returns whether one existed.
     pub fn clear(&self) -> BrainResult<bool> {
         match fs::metadata(&self.path) {
             Ok(meta) => {
                 let len = usize::try_from(meta.len())
                     .unwrap_or(0)
-                    .min(MAX_BEARER_CHARS + MAX_ORIGIN_CHARS + 1);
+                    .min(2 * (MAX_BEARER_CHARS + MAX_ORIGIN_CHARS) + 1024);
                 let _ = write_private(&self.path, &vec![0u8; len]);
                 fs::remove_file(&self.path)?;
                 Ok(true)
@@ -478,6 +646,53 @@ mod tests {
         assert!(store.clear().unwrap_or(false));
         assert!(!store.is_signed_in(origin));
         assert!(!store.clear().unwrap_or(true));
+    }
+
+    #[test]
+    fn legacy_session_files_still_load_and_v2_binds_both_origins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let origin = "https://brain.example.test";
+        write_private(
+            &dir.path().join(SESSION_FILE),
+            b"https://brain.example.test\na.b.c\n",
+        )
+        .unwrap();
+        let legacy = store
+            .load_session(origin, Some("https://auth.example.test"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.seat_jwt.as_str(), "a.b.c");
+        assert!(legacy.refresh_token.is_none() && legacy.auth_origin.is_none());
+
+        let fixture_r = ["r", "1"].concat();
+        let s = SeatSession {
+            brain_origin: origin.into(),
+            auth_origin: Some("https://auth.example.test".into()),
+            seat_jwt: Zeroizing::new("x.y.z".into()),
+            refresh_token: Some(Zeroizing::new(fixture_r.clone())),
+            expires_at_ms: Some(10),
+            seat_tier: Some(crate::protocol::SeatTier::Team),
+            tamma_ai_enabled: Some(true),
+        };
+        store.save_session(&s).unwrap();
+        let back = store
+            .load_session(origin, Some("https://auth.example.test"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            back.refresh_token.as_deref().map(String::as_str),
+            Some(fixture_r.as_str())
+        );
+        assert_eq!(back.seat_tier, Some(crate::protocol::SeatTier::Team));
+        assert!(back.needs_refresh(0) && back.expired(10) && !back.expired(9));
+        // Another portal never sees it.
+        assert!(store
+            .load_session(origin, Some("https://evil.example.test"))
+            .unwrap()
+            .is_none());
+        let shown = format!("{back:?}");
+        assert!(!shown.contains("x.y.z") && !shown.contains(&fixture_r));
     }
 
     #[test]

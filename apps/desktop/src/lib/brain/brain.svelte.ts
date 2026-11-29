@@ -1,12 +1,18 @@
 /**
  * Wave 14C Tamma AI state shared by the Preferences panel and the status-bar mode pill.
- * Only typed `brain_*` daemon ops are sent; none carries a credential (sign-in happens with
- * `tamma ai login --token-stdin`, inside tammad).
+ * Only typed `brain_*` daemon ops are sent; none carries a credential.
+ *
+ * Wave 16B sign-in: `signIn()` asks tammad to start the browser device flow, exposes the
+ * user code + verification link, and polls `brain_login_status` until the sign-in finishes.
+ * The device code, seat value and refresh value stay inside tammad.
  */
 import type { DaemonOp } from "../ipc/daemon-ops";
 import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
-import { guidanceFor, normalizeBrainRun, normalizeBrainStatus, type BrainGuidance, type BrainRun, type BrainStatus } from "./tamma-ai";
+import { guidanceFor, normalizeBrainLogin, normalizeBrainRun, normalizeBrainStatus, type BrainGuidance, type BrainLogin, type BrainRun, type BrainStatus } from "./tamma-ai";
+
+/** Label sent with a sign-in started from the Desktop. */
+const DESKTOP_LABEL = "Tamma Desktop";
 
 export interface BrainFailure {
   code: string;
@@ -19,6 +25,11 @@ class TammaAiStore {
   failure = $state<BrainFailure | null>(null);
   busy = $state(false);
   lastRun = $state<BrainRun | null>(null);
+  /** The current (or last finished) browser sign-in. */
+  login = $state<BrainLogin | null>(null);
+  /** Interval between sign-in status polls (tests shorten it). */
+  pollMs = 1500;
+  private timer: ReturnType<typeof setTimeout> | null = null;
 
   private async call(op: DaemonOp): Promise<unknown> {
     return daemon.request("daemon_call", { op });
@@ -47,7 +58,13 @@ class TammaAiStore {
 
   async refresh(): Promise<void> {
     try {
-      this.status = normalizeBrainStatus(await this.call({ op: "brain_status" }));
+      const st = normalizeBrainStatus(await this.call({ op: "brain_status" }));
+      this.status = st;
+      // Re-attach to a sign-in started earlier (e.g. the panel was closed meanwhile).
+      if (st.activeLogin?.status === "pending" && this.timer === null) {
+        this.login = st.activeLogin;
+        this.schedulePoll();
+      }
     } catch (e) {
       // A daemon without `brain.*` simply hides the Tamma AI surfaces.
       this.status = null;
@@ -83,11 +100,77 @@ class TammaAiStore {
     }
   }
 
+  private stopPolling(): void {
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private schedulePoll(): void {
+    this.stopPolling();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.pollLogin();
+    }, this.pollMs);
+  }
+
+  /** One `brain_login_status` poll; keeps polling while pending. */
+  async pollLogin(): Promise<void> {
+    const current = this.login;
+    if (!current) return;
+    try {
+      const next = normalizeBrainLogin(await this.call({ op: "brain_login_status", login_id: current.loginId }));
+      if (this.login?.loginId !== current.loginId) return;
+      this.login = next;
+      if (next?.status === "pending") {
+        this.schedulePoll();
+      } else {
+        await this.refresh();
+      }
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  /** Starts the browser sign-in (one at a time; a pending one is reused by tammad). */
+  async signIn(): Promise<void> {
+    this.busy = true;
+    this.failure = null;
+    try {
+      this.login = normalizeBrainLogin(await this.call({ op: "brain_login_start", label: DESKTOP_LABEL }));
+      if (this.login?.status === "pending") this.schedulePoll();
+    } catch (e) {
+      this.fail(e);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  async cancelSignIn(): Promise<void> {
+    const current = this.login;
+    this.stopPolling();
+    if (!current) return;
+    try {
+      this.login = normalizeBrainLogin(await this.call({ op: "brain_login_cancel", login_id: current.loginId }));
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  /** Signs out: tammad revokes the refresh value at the identity portal and clears the session. */
+  async signOut(): Promise<void> {
+    this.stopPolling();
+    await this.act({ op: "brain_logout" });
+    this.login = null;
+  }
+
   reset(): void {
+    this.stopPolling();
     this.status = null;
     this.failure = null;
     this.busy = false;
     this.lastRun = null;
+    this.login = null;
+    this.pollMs = 1500;
   }
 }
 

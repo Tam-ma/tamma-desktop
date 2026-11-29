@@ -5,14 +5,19 @@
 //! | `brain.status` | Mode (`free_basic_local` / `paid_tamma_ai`), URL, device id + thumbprint, sign-in |
 //! | `brain.configure` | `{ tamma_ai_enabled?, brain_url? }` (https, or loopback http for dev) |
 //! | `brain.auth.set_session` / `clear_session` | Store / remove the seat bearer (`0600` file; never echoed) |
+//! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal) |
+//! | `brain.login.status` / `cancel` | `{ login_id? }` — pending / completed / denied / expired / failed / cancelled |
+//! | `brain.logout` | Revoke the refresh value at the portal (best effort) and remove the session |
 //! | `brain.device.register` / `revoke` | Device-bound DPoP key enrolment and revocation |
 //! | `brain.run.start` | Server-side `workflow_id` + issue context only (no custom workflows) |
 //! | `brain.run.status` / `list` / `cancel` | Opaque run metadata (never directive content) |
 //!
-//! Free mode (Tamma AI OFF, the default) never reaches the network: every networked method
-//! fails locally with `ENTITLEMENT.TAMMA_AI_REQUIRED`. The seat bearer is accepted only by
-//! `brain.auth.set_session`, is never returned, and none of these methods write events, so it
-//! can never reach the event store or logs.
+//! Free mode (Tamma AI OFF, the default) never reaches the Brain: every Brain method fails
+//! locally with `ENTITLEMENT.TAMMA_AI_REQUIRED`. Only the explicit, user-initiated sign-in /
+//! sign-out talks to the Tamma Desktop identity portal. The seat value, refresh value and
+//! device code are never returned (sign-in responses carry the user code and verification
+//! link only), and none of these methods write events, so they can never reach the event
+//! store or logs.
 
 use std::sync::Arc;
 
@@ -74,6 +79,13 @@ pub(crate) async fn dispatch(
         "brain.auth.clear_session" => {
             params::<Empty>(raw)?;
             brain.clear_session()
+        }
+        "brain.login.start" => brain.login_start(params(raw)?).await,
+        "brain.login.status" => brain.login_status(params(raw)?),
+        "brain.login.cancel" => brain.login_cancel(params(raw)?),
+        "brain.logout" => {
+            params::<Empty>(raw)?;
+            brain.logout().await
         }
         "brain.device.register" => brain.register_device(params(raw)?).await,
         "brain.device.revoke" => brain.revoke_device(params(raw)?).await,

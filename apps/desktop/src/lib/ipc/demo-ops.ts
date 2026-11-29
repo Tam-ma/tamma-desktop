@@ -302,6 +302,10 @@ export class DemoOps {
       case "brain_run_status":
       case "brain_run_list":
       case "brain_run_cancel":
+      case "brain_login_start":
+      case "brain_login_status":
+      case "brain_login_cancel":
+      case "brain_logout":
         return this.brain.handle(op);
       case "computer_use_lease_acquire":
       case "computer_use_mode_set":

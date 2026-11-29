@@ -11,7 +11,7 @@ pub enum BrainClientError {
     /// Tamma AI is OFF locally: refused before any network I/O.
     #[error("Tamma AI is off: remote workflows need Tamma AI (Free mode runs the Basic Local Orchestrator)")]
     TammaAiDisabled,
-    #[error("not signed in to Tamma AI: run `tamma ai login --token-stdin`")]
+    #[error("not signed in to Tamma Desktop: use Sign in (Preferences → Tamma AI) or run `tamma ai login`")]
     NotSignedIn,
     #[error("this device is not registered with Tamma AI: run `tamma ai device register`")]
     DeviceNotRegistered,
