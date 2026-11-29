@@ -955,6 +955,12 @@ impl ClaudeDriver {
                     }
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
                     args.push("--strict-mcp-config".into());
+                    // Workspace/local settings could carry `permissions.allow` rules or a
+                    // permissive `defaultMode` that auto-approve tools past the session gate:
+                    // load only the isolated per-instance profile (`CLAUDE_CONFIG_DIR`, owned by
+                    // Tamma) and force the prompting permission mode.
+                    args.push("--setting-sources=user".into());
+                    args.push("--permission-mode=default".into());
                 }
                 let mcp_file = if servers.is_empty() {
                     None

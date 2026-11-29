@@ -122,8 +122,8 @@ whether a driver can run a given restricted turn.
 
 | Driver | Allowlist | Turn budget | Mechanism |
 |---|---|---|---|
-| Claude `stream-json` | yes | yes | `--tools` / `--allowedTools` / `--max-turns` / `--strict-mcp-config`, plus a session gate that denies any approval for a tool outside the allowlist |
-| Claude Agent SDK bridge | yes | yes | `start.allowedTools` / `start.maxTurns` → SDK `tools` / `allowedTools` / `maxTurns` plus a `canUseTool` gate; an older bridge rejects the unknown fields (fail closed) |
+| Claude `stream-json` | yes | yes | `--tools` / `--allowedTools` / `--max-turns` / `--strict-mcp-config` / `--setting-sources=user` / `--permission-mode=default`, plus a session gate that denies any approval for a tool outside the allowlist |
+| Claude Agent SDK bridge | yes | yes | `start.allowedTools` / `start.maxTurns` → SDK `tools` / `allowedTools` / `maxTurns` / `settingSources: []` / `strictMcpConfig` / `permissionMode: "default"` plus a `canUseTool` gate; an older bridge rejects the unknown fields (fail closed) |
 | Direct HTTP (Anthropic, OpenAI, OpenRouter, Ollama, LM Studio) | empty only | yes | one completion, never a `tools` payload; a non-empty allowlist fails `Unsupported` before any request |
 | Codex, ACP, OpenCode, Pi, Cursor, Gemini, legacy single-shot | no | no | `Unsupported` before anything is spawned or sent |
 | Scripted | yes (configurable) | yes (configurable) | `ScriptedAccount::set_enforces_restrictions(false)` simulates a non-enforcing driver |

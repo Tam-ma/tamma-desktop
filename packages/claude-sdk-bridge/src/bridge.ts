@@ -63,7 +63,15 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
     ...(start.claudeBinary === null ? {} : { pathToClaudeCodeExecutable: start.claudeBinary }),
     ...(start.allowedTools === null
       ? {}
-      : { tools: [...start.allowedTools], allowedTools: [...start.allowedTools] }),
+      : {
+          tools: [...start.allowedTools],
+          allowedTools: [...start.allowedTools],
+          // No user/project/local settings (their allow rules or permissive modes could
+          // approve tools past `canUseTool`), no foreign MCP servers, prompting mode.
+          settingSources: [],
+          strictMcpConfig: true,
+          permissionMode: "default" as const,
+        }),
     ...(start.maxTurns === null ? {} : { maxTurns: start.maxTurns }),
   };
 }

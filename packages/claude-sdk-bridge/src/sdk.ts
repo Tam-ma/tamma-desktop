@@ -58,6 +58,12 @@ export interface SdkOptions {
   readonly allowedTools?: string[];
   /** Hard bound on agentic turns. */
   readonly maxTurns?: number;
+  /** Filesystem settings sources to load (`[]` = none). */
+  readonly settingSources?: string[];
+  /** Ignore MCP servers not passed in `mcpServers`. */
+  readonly strictMcpConfig?: boolean;
+  /** Permission mode (`default` prompts through `canUseTool`). */
+  readonly permissionMode?: "default";
   readonly canUseTool: CanUseTool;
   readonly abortController: AbortController;
 }

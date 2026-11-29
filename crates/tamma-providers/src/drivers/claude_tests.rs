@@ -836,6 +836,8 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
         .expect("--allowedTools");
     assert_eq!(args[allowed + 1], "Read,Grep");
     assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(args.iter().any(|a| a == "--setting-sources=user"));
+    assert!(args.iter().any(|a| a == "--permission-mode=default"));
     assert!(args.iter().any(|a| a.starts_with("--mcp-config=")));
     // Still answered over stdio, so anything outside the allowlist reaches the session gate.
     assert!(args.iter().any(|a| a == "--permission-prompt-tool=stdio"));
@@ -853,10 +855,10 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
     let free = ClaudeDriver::new()
         .prepare(&ctx, &restricted(None, None))
         .unwrap();
-    assert!(!free
-        .args
-        .iter()
-        .any(|a| a.starts_with("--max-turns") || a == "--tools" || a == "--allowedTools"));
+    assert!(!free.args.iter().any(|a| a.starts_with("--max-turns")
+        || a.starts_with("--setting-sources")
+        || a == "--tools"
+        || a == "--allowedTools"));
 
     // Malformed restrictions never reach argv.
     for bad in [

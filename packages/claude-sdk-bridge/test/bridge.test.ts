@@ -235,7 +235,14 @@ describe("runBridge", () => {
       { behavior: "deny", message: "the tool is not in this turn's allowlist" },
       { behavior: "allow", updatedInput: { file: "a" } },
     ]);
-    expect(calls[0]?.options).toMatchObject({ tools: ["Read"], allowedTools: ["Read"], maxTurns: 3 });
+    expect(calls[0]?.options).toMatchObject({
+      tools: ["Read"],
+      allowedTools: ["Read"],
+      maxTurns: 3,
+      settingSources: [],
+      strictMcpConfig: true,
+      permissionMode: "default",
+    });
     s.lines.close();
 
     // An empty allowlist means no tools at all; unrestricted starts set none of the options.
@@ -255,6 +262,7 @@ describe("runBridge", () => {
     expect(await u.done).toBe(0);
     expect(free.calls[0]?.options).not.toHaveProperty("tools");
     expect(free.calls[0]?.options).not.toHaveProperty("maxTurns");
+    expect(free.calls[0]?.options).not.toHaveProperty("settingSources");
     u.lines.close();
   });
 
