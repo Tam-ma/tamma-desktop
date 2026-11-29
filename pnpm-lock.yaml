@@ -174,6 +174,9 @@ importers:
       '@tamma/document-contracts':
         specifier: workspace:*
         version: link:../../packages/document-contracts
+      '@tamma/lawh-viewer':
+        specifier: workspace:*
+        version: link:../../packages/lawh-viewer
       '@tanstack/svelte-virtual':
         specifier: ^3.13.54
         version: 3.13.54(svelte@5.59.2)

@@ -9,6 +9,7 @@ export type ShortcutAction =
   | "toggleZen" // ⌘\   — Zen Focus (hide left + right + bottom)
   | "openPalette" // ⌘K   — Command palette
   | "openUsage" // ⌘U   — Usage & Limits
+  | "openDial" // ⌘L   — Autonomy Dial popover (status bar)
   | "cycleRegion" // F6
   | "cycleRegionBack"; // ⇧F6
 
@@ -38,6 +39,7 @@ export function resolveShortcut(e: KeyLike, isMac: boolean): ShortcutAction | nu
   if (key === "\\" || e.code === "Backslash") return "toggleZen";
   if (key === "k" || e.code === "KeyK") return "openPalette";
   if (key === "u" || e.code === "KeyU") return "openUsage";
+  if (key === "l" || e.code === "KeyL") return "openDial";
   return null;
 }
 
@@ -48,6 +50,7 @@ export const SHORTCUT_LABELS: Record<ShortcutAction, string> = {
   toggleZen: "⌘\\",
   openPalette: "⌘K",
   openUsage: "⌘U",
+  openDial: "⌘L",
   cycleRegion: "F6",
   cycleRegionBack: "⇧F6",
 };
@@ -87,6 +90,7 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   "toggleDock",
   "toggleZen",
   "openUsage",
+  "openDial",
   "cycleRegion",
   "cycleRegionBack",
 ];
@@ -98,6 +102,7 @@ export const SHORTCUT_TITLES: Record<ShortcutAction, string> = {
   toggleDock: "Toggle bottom dock",
   toggleZen: "Zen focus",
   openUsage: "Usage & Limits",
+  openDial: "Autonomy Dial",
   cycleRegion: "Next landmark region",
   cycleRegionBack: "Previous landmark region",
 };
@@ -109,6 +114,7 @@ export const DEFAULT_BINDINGS: Readonly<Record<ShortcutAction, string>> = {
   toggleDock: "Mod+J",
   toggleZen: "Mod+\\",
   openUsage: "Mod+U",
+  openDial: "Mod+L",
   cycleRegion: "F6",
   cycleRegionBack: "Shift+F6",
 };

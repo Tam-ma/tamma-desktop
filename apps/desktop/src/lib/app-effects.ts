@@ -7,6 +7,8 @@ import type { DaemonStore } from "./stores/daemon.svelte";
 import type { Effect } from "./stores/reducer";
 import type { UiStore } from "./stores/ui.svelte";
 import { applyWorkflowRoute, openInTerminal } from "./shell/actions";
+import { announcer } from "./a11y/announcer.svelte";
+import { affectedWorkflows } from "./policy/dial";
 
 export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): void {
   switch (effect.type) {
@@ -15,14 +17,25 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       return;
     case "notice":
       ui.notice = { level: effect.level, message: effect.message };
+      if (effect.level === "error") announcer.announce("error", { message: effect.message });
       return;
+    case "announce":
+      announcer.announce(effect.family, effect.params);
+      return;
+    case "policy": {
+      const running = affectedWorkflows(daemon.state.projects);
+      announcer.announce("policy", { old: effect.change.old ?? "—", new: effect.change.new, surface: effect.change.surface });
+      // Mid-run toast only when a workflow is running: it re-reads policy at its next gate.
+      ui.policyToast = running.length ? { change: effect.change, workflows: running } : null;
+      return;
+    }
     case "menu":
       switch (effect.action) {
         case "command_palette":
           ui.openPalette();
           return;
         case "settings":
-          ui.view = "config";
+          ui.view = "preferences";
           return;
         case "inbox":
           ui.view = "inbox";

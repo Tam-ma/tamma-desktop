@@ -65,11 +65,13 @@ describe("projection reducer", () => {
       { kind: "preview.started", preview: { url: "http://localhost:5173", port: 5173, status: "ready" } },
       { kind: "simulator.booted", simulator: { name: "iPhone 17", platform: "ios", status: "booted" } },
     ]);
-    expect(effects).toEqual([
+    expect(effects.filter((e) => e.type === "attention")).toEqual([
       { type: "attention", tab: "lawh" },
       { type: "attention", tab: "browser" },
       { type: "attention", tab: "simulator" },
     ]);
+    // D6-6: a new pending decision is also announced to screen readers.
+    expect(effects.filter((e) => e.type === "announce")).toEqual([{ type: "announce", family: "decision", params: { title: "t", state: "pending" } }]);
   });
 
   it("routes shell events to effects without touching daemon state", () => {

@@ -6,6 +6,9 @@
   import { isHandoffId } from "../../shell/handoff";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
+  import { VERBOSITIES, announcer } from "../../a11y/announcer.svelte";
+  import { i18n, LOCALES } from "../../i18n/i18n.svelte";
+  import { reversible } from "../../reversible/actions.svelte";
 
   const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent);
   const key = (a: ShortcutAction): string => ui.shortcutLabel(a, isMac);
@@ -41,6 +44,14 @@
       { id: "tasks", group: "Views", label: "Tasks board", run: () => ui.openView("tasks") },
       { id: "inbox", group: "Views", label: "Reading Room inbox", run: () => ui.openView("inbox") },
       { id: "orc", group: "Views", label: "Back to orc thread", run: () => ui.closeView() },
+      { id: "welcome", group: "Views", label: i18n.t("palette.welcome"), run: () => ui.openView("welcome") },
+      { id: "connectors", group: "Views", label: i18n.t("palette.connectors"), run: () => ui.openView("connectors") },
+      { id: "lineage", group: "Views", label: i18n.t("palette.lineage"), run: () => ui.openView("lineage") },
+      { id: "preferences", group: "Settings", label: i18n.t("palette.preferences"), run: () => ui.openView("preferences") },
+      { id: "dial", group: "Settings", label: i18n.t("palette.dial"), hint: key("openDial"), run: () => (ui.dialOpen = true) },
+      { id: "history", group: "Settings", label: i18n.t("palette.history"), run: () => (reversible.historyOpen = true) },
+      ...LOCALES.map((l) => ({ id: `lang-${l}`, group: "Settings", label: i18n.t("palette.language", { lang: i18n.t(`prefs.lang.${l}`) }), hint: i18n.locale === l ? "current" : undefined, run: () => i18n.setLocale(l) })),
+      ...VERBOSITIES.map((v) => ({ id: `verbosity-${v}`, group: "Settings", label: i18n.t("palette.verbosity", { level: i18n.t(`prefs.verbosity.${v}`) }), hint: announcer.verbosity === v ? "current" : undefined, run: () => announcer.setVerbosity(v) })),
       { id: "stop", group: "App", label: "Stop Tamma daemon…", run: () => (ui.stopDaemonOpen = true) },
       { id: "quit", group: "App", label: "Quit TammaDesktop UI (daemon keeps running)", run: () => void daemon.request("quit_ui", {}).catch((e: unknown) => (ui.notice = { level: "error", message: e instanceof Error ? e.message : String(e) })) },
     ];

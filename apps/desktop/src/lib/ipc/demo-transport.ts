@@ -244,12 +244,16 @@ export class DemoTransport implements Transport {
     return this.receipt();
   }
 
-  private setAutonomy({ value }: CommandArgs<"set_autonomy">): Receipt {
+  private setAutonomy({ value, surface }: CommandArgs<"set_autonomy">): Receipt {
     if (!Number.isInteger(value) || value < AUTONOMY_MIN || value > AUTONOMY_MAX) {
       return this.receipt("denied", `autonomy must be an integer within ${AUTONOMY_MIN}-${AUTONOMY_MAX}`);
     }
+    const old = this.state.autonomy;
     this.state.autonomy = value;
-    this.emit({ kind: "autonomy", value });
+    // Same audited family as tammad's `POLICY.AUTONOMY.CHANGED` (surface-tagged).
+    const change = { id: this.id("pol"), at: this.opts.now(), old, new: value, surface: surface ?? "desktop", actor: "you" };
+    (this.state.policyHistory ??= []).push(change);
+    this.emit({ kind: "policy.changed", change });
     return this.receipt();
   }
 

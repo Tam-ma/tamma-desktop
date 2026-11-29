@@ -14,13 +14,21 @@
   import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
   import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
   import StopDaemonDialog from "./lib/components/shell/StopDaemonDialog.svelte";
+  import LiveRegion from "./lib/components/a11y/LiveRegion.svelte";
+  import ActionHistoryDrawer from "./lib/components/status/ActionHistoryDrawer.svelte";
+  import StatusBar from "./lib/components/status/StatusBar.svelte";
+  import UndoChip from "./lib/components/status/UndoChip.svelte";
+  import { i18n } from "./lib/i18n/i18n.svelte";
+  import { loadProgress } from "./lib/welcome/discovery";
   import { selectTransport } from "./lib/ipc/select";
   import type { Transport } from "./lib/ipc/transport";
   import { isMacPlatform } from "./lib/keybindings";
   import { daemon } from "./lib/stores/daemon.svelte";
   import { LOCKED_SIZES, ui } from "./lib/stores/ui.svelte";
 
-  let { transport = undefined }: { transport?: Transport } = $props();
+  // `firstRun` is passed only by the real entry point (main.ts): the welcome
+  // flow opens until it has been finished or skipped once (D6-1 AC1).
+  let { transport = undefined, firstRun = false }: { transport?: Transport; firstRun?: boolean } = $props();
 
   let innerWidth = $state(1440);
   let innerHeight = $state(900);
@@ -34,6 +42,16 @@
 
   onMount(() => {
     const offEffects = wireEffects(daemon, ui);
+    i18n.apply();
+    if (firstRun) {
+      let storage: Storage | null = null;
+      try {
+        storage = typeof localStorage === "undefined" ? null : localStorage;
+      } catch {
+        storage = null;
+      }
+      if (!loadProgress(storage).finished) ui.openView("welcome");
+    }
     void daemon.start(transport ?? selectTransport());
     return () => {
       offEffects();
@@ -73,9 +91,11 @@
     </PaneGroup>
   </div>
 
+  <StatusBar />
+
   {#if ui.notice}
     <div
-      class="fixed right-4 bottom-4 z-50 flex max-w-sm items-start gap-2 rounded-lg border px-3 py-2.5 text-xs shadow-xl {ui.notice.level === 'error' ? 'border-danger/50 bg-surface text-danger' : 'border-border bg-surface'}"
+      class="fixed end-4 bottom-10 z-50 flex max-w-sm items-start gap-2 rounded-lg border px-3 py-2.5 text-xs shadow-xl {ui.notice.level === 'error' ? 'border-danger/50 bg-surface text-danger' : 'border-border bg-surface'}"
       role={ui.notice.level === "error" ? "alert" : "status"}
     >
       <span class="flex-1">{ui.notice.message}</span>
@@ -84,6 +104,9 @@
   {/if}
 </div>
 
+<LiveRegion />
+<UndoChip />
+<ActionHistoryDrawer />
 <CommandPalette />
 <StopDaemonDialog />
 <NewWorkflowConfirm />

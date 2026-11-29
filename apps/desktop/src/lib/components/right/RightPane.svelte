@@ -11,6 +11,8 @@
   import type { RightTab } from "../../stores/reducer";
   import { PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
+  import LawhFrame from "../lawh/LawhFrame.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
   import CheckpointsPanel from "./CheckpointsPanel.svelte";
   import PrPanel from "./PrPanel.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
@@ -207,12 +209,16 @@
     <!-- Lawh ---------------------------------------------------------------->
     <Tabs.Content value="lawh" class="min-h-0 flex-1 overflow-y-auto p-3">
       <div class="flex flex-col gap-3">
+        {#if projectDecisions[0]}
+          {@const top = projectDecisions[0]}
+          <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
+        {/if}
         {#each projectDecisions as d (d.id)}
           <DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} />
         {:else}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="vote" size={26} class="text-faint" />
-            No Lawh decisions yet. orc publishes them here when a human must decide.
+            {i18n.t("right.lawhEmpty")}
           </div>
         {/each}
         {#if daemon.state.decisions.length}
@@ -245,7 +251,7 @@
           <Icon name={DEVICES.find((d) => d.id === device)?.icon ?? "monitor"} size={30} class="text-faint" />
           {#if browserUrl}
             <p class="max-w-full truncate font-mono text-fg" title={browserUrl}>{browserUrl}</p>
-            <p data-testid="browser-unavailable">Embedded preview is unavailable in this window: the app CSP forbids framing (frame-src none), so pages never run with access to tammad. Use Open Externally; this pane keeps your URL and device across restarts.</p>
+            <p data-testid="browser-unavailable">{i18n.t("right.browserUnavailable")}</p>
             {#if !openable(browserUrl)}<p class="text-warn">Only https URLs (or http on localhost) can be previewed.</p>{/if}
           {:else}
             <p>Enter a URL or start a dev server — orc will point the preview here automatically.</p>

@@ -8,6 +8,7 @@
   import type { TaskItem, TaskPriority, TaskStatus } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
 
   const COLUMNS: { id: TaskStatus; label: string }[] = [
@@ -77,6 +78,7 @@
       <button type="button" class="h-7 rounded-md px-3 text-xs font-medium {scope === 'project' ? 'bg-raised' : 'text-muted hover:text-fg'}" aria-pressed={scope === "project"} onclick={() => (scope = "project")}>{daemon.activeProject?.name ?? "This project"}</button>
     </div>
     <span class="text-xs text-muted">{tasks.length} issue{tasks.length === 1 ? "" : "s"} · synced from Linear</span>
+    <button type="button" class="btn btn-sm ms-auto" onclick={() => ui.openView("connectors")} data-testid="open-connectors"><Icon name="branch" size={13} />{i18n.t("palette.connectors")}</button>
   </div>
 
   {#if milestones.length}

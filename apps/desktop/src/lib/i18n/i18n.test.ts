@@ -1,0 +1,60 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { ANNOUNCE_FAMILIES, VERBOSITIES } from "../a11y/announcer.svelte";
+import { lawhLang } from "../lawh/frame";
+import { ar } from "./catalog.ar";
+import { en, type MessageKey } from "./catalog.en";
+import { CATALOGS, directionOf, format, I18nStore, i18n, LOCALE_STORAGE_KEY, LOCALES, placeholders } from "./i18n.svelte";
+
+const keys = Object.keys(en) as MessageKey[];
+
+describe("EN / AR catalog parity (D6-6)", () => {
+  afterEach(() => i18n.setLocale("en"));
+
+  it("both catalogs define exactly the same keys", () => {
+    expect(Object.keys(ar).sort()).toEqual(keys.slice().sort());
+    for (const l of LOCALES) expect(Object.keys(CATALOGS[l]).length).toBe(keys.length);
+  });
+
+  it("every key carries the same placeholders in every locale", () => {
+    const drift = keys.filter((k) => placeholders(en[k]).sort().join(",") !== placeholders(ar[k]).sort().join(","));
+    expect(drift).toEqual([]);
+  });
+
+  it("only quiet announcement templates may be empty, and never for decisions, escalations or errors", () => {
+    const empty = keys.filter((k) => en[k] === "" || ar[k] === "");
+    expect(empty.every((k) => k.startsWith("announce.") && k.endsWith(".quiet"))).toBe(true);
+    for (const f of ["decision", "escalation", "error"] as const) {
+      expect(en[`announce.${f}.quiet`]).not.toBe("");
+      expect(ar[`announce.${f}.quiet`]).not.toBe("");
+    }
+  });
+
+  it("has a template for every announce family × verbosity", () => {
+    for (const f of ANNOUNCE_FAMILIES) for (const v of VERBOSITIES) expect(keys).toContain(`announce.${f}.${v}`);
+  });
+
+  it("Arabic strings are actually translated (not English copies), product names aside", () => {
+    const copied = keys.filter((k) => en[k] !== "" && en[k] === ar[k] && /[a-z]{4,}/.test(format(en[k], Object.fromEntries(placeholders(en[k]).map((p) => [p, ""])))) && !/^connectors\.kind\.|^prefs\.lang\./.test(k));
+    expect(copied).toEqual([]);
+  });
+
+  it("interpolates linearly and leaves unknown placeholders visible", () => {
+    expect(format("Autonomy dial {value}", { value: 82 })).toBe("Autonomy dial 82");
+    expect(format("{a} and {missing}", { a: "x" })).toBe("x and {missing}");
+    expect(format("{".repeat(10_000))).toHaveLength(10_000);
+  });
+
+  it("switches direction and lang on <html> live and persists the choice", () => {
+    const store = new I18nStore(localStorage);
+    store.setLocale("ar");
+    expect(document.documentElement.dir).toBe("rtl");
+    expect(document.documentElement.lang).toBe("ar");
+    expect(store.t("decision.lock")).toBe(ar["decision.lock"]);
+    expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("ar");
+    expect(lawhLang(store.locale)).toBe("ar");
+    store.setLocale("en");
+    expect(document.documentElement.dir).toBe("ltr");
+    expect(document.documentElement.lang).toBe("en");
+    expect(directionOf("ar")).toBe("rtl");
+  });
+});

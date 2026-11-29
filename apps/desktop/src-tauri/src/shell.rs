@@ -247,7 +247,18 @@ mod tests {
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("script-src 'self'"));
         assert!(csp.contains("object-src 'none'"));
-        assert!(csp.contains("frame-src 'none'"));
+        // Only sandboxed Lawh content frames (https, exact content origin, `allow-scripts`
+        // only, enforced by `@tamma/lawh-viewer`) may be embedded: never http, data:, blob:,
+        // a wildcard or the app's own origin.
+        let frame = csp
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("frame-src"))
+            .expect("frame-src directive");
+        assert_eq!(frame, "frame-src https:");
+        for dev in [csp, conf["app"]["security"]["devCsp"].as_str().unwrap()] {
+            assert!(!dev.contains("frame-src 'self'") && !dev.contains("frame-src *"));
+        }
         assert!(!csp.contains("unsafe-eval"));
         assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
         assert_eq!(conf["app"]["withGlobalTauri"], false);

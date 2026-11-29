@@ -34,6 +34,7 @@ export type DaemonOp =
   | { op: "quota_probe"; instance_id: string }
   | { op: "quota_redeem"; instance_id: string; credit_id: string; window_id?: string }
   | { op: "budget_status"; scope?: string }
+  | { op: "handoff_plan"; workflow_id: string; target_instance_id: string }
   | { op: "routing_simulate"; role?: string; task_type?: string; phase?: string; estimated_input_tokens?: number }
   // D9-4
   | { op: "thread_list"; project_id?: string; limit?: number }
@@ -47,7 +48,30 @@ export type DaemonOp =
   | { op: "config_provenance"; path: string; repo_path?: string }
   | { op: "import_legacy"; archive_path: string; dry_run?: boolean }
   | { op: "import_status"; import_id?: string }
-  | { op: "import_reauth_complete"; requirement_id: string };
+  | { op: "import_reauth_complete"; requirement_id: string }
+  // D6-3 document lineage
+  | { op: "document_list"; issue_id?: string; workflow_id?: string; document_type?: string; limit?: number }
+  | { op: "document_lineage"; document_id?: string; issue_id?: string }
+  // D8-6 connectors, branch stacks and document publishing
+  | { op: "connector_account_list"; kind?: string }
+  | { op: "connector_account_status"; account_id: string; probe?: boolean }
+  | { op: "connector_sync_run"; resource: string; account_id?: string }
+  | { op: "stack_list"; repo_path?: string }
+  | { op: "stack_merge"; stack_id: string; confirmed?: boolean }
+  | { op: "linear_doc_publish"; linear_project_id: string; document_id: string; account_id?: string; title?: string; confirmed?: boolean }
+  | { op: "linear_doc_reconcile"; publication_id: string }
+  | { op: "lawh_publish_document"; document: PublishedDocumentWire; project?: string };
+
+/** `tamma_lawh::publishers::TypedDocument` (the host validates every field again). */
+export interface PublishedDocumentWire {
+  document_id: string;
+  document_type: string;
+  schema_version?: number;
+  revision?: number;
+  digest: string;
+  title?: string;
+  body: Record<string, unknown>;
+}
 
 export type DaemonOpName = DaemonOp["op"];
 

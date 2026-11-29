@@ -269,6 +269,17 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
     subThreads,
     quota: { provider: "Claude", account: "Max", sessionPct: 62, weeklyPct: 41, level: "ok" },
     autonomy: 75,
+    // D4 action-catalog read model: the level from which each class is permitted
+    // (null = always-escalate floor that no dial setting unlocks).
+    actionCatalog: [
+      { actionClass: "review.accept", label: "Reviews auto-accepted", at: 75 },
+      { actionClass: "deps.bump", label: "Dependency bumps", at: 85 },
+      { actionClass: "pr.merge", label: "Merges to main", at: 95 },
+      { actionClass: "git.force_push", label: "Force-push", at: null },
+      { actionClass: "deploy.prod", label: "Production deploys", at: null },
+      { actionClass: "secret.read", label: "Secret reads", at: null },
+    ],
+    policyHistory: [{ id: "pol-seed", at: t(600), old: 70, new: 75, surface: "welcome", actor: "you" }],
     decisions: [
       {
         id: "lawh-14",
@@ -276,6 +287,9 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
         title: "Approve CSP: allow 'unsafe-inline' for style-src only?",
         summary: "Svelte/paneforge set inline style attributes; scripts stay strict 'self'.",
         url: "https://lawh.example.invalid/d/lawh-14",
+        contentUrl: "https://content.lawh.example.invalid/v/tamma/desktop/lawh-14/3/index.html",
+        quorum: 3,
+        context: "dial 75: security policy changes require human acceptance (role: maintainer)",
         status: "pending",
         at: t(12),
         severity: "normal",
@@ -293,6 +307,9 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
         title: "Pick fix path for flaky retry",
         summary: "Option A rewrites the retry loop; option B adds jitter. Force-push needs approval.",
         url: "https://lawh.example.invalid/d/lawh-15",
+        contentUrl: "https://content.lawh.example.invalid/v/tamma/saas/lawh-15/1/index.html",
+        quorum: 2,
+        context: "always-escalate: force-push is approved by a human at every dial level",
         status: "pending",
         at: t(19),
         severity: "always_escalate",
@@ -309,6 +326,9 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
         title: "Adopt bits-ui + paneforge for the shell",
         summary: "Headless, accessible primitives; Tailwind v4 tokens.",
         url: "https://lawh.example.invalid/d/lawh-12",
+        contentUrl: "https://content.lawh.example.invalid/v/tamma/desktop/lawh-12/2/index.html",
+        quorum: 3,
+        decidedBy: { who: "Maintainer", surface: "mobile", at: t(290) },
         status: "decided",
         at: t(300),
         severity: "normal",

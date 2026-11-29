@@ -23,7 +23,7 @@ import type {
   UsageMeter,
 } from "../ipc/types";
 import { checkpointFromEvent } from "../inspect/pr";
-import { MAX_CHECKPOINTS, MAX_USAGE_RECORDS, type DaemonState, type Effect } from "./reducer";
+import { MAX_CHECKPOINTS, MAX_USAGE_RECORDS, recordPolicyChange, type DaemonState, type Effect } from "./reducer";
 
 /** Event types the desktop projects (documented contract for tammad producers). */
 export const PROJECTED_TYPES = [
@@ -333,7 +333,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     }
     case "POLICY.AUTONOMY.CHANGED": {
       const v = num(p, "value");
-      if (v !== null && Number.isInteger(v) && v >= 70 && v <= 100) state.autonomy = v;
+      if (v === null || !Number.isInteger(v) || v < 70 || v > 100) return;
+      recordPolicyChange(
+        state,
+        { id: ev.event_id, at: at(ev), old: state.autonomy, new: v, surface: str(p, "surface") ?? "desktop", actor: str(p, "actor") ?? "you" },
+        effects,
+      );
       return;
     }
     case "PROVIDER.QUOTA.UPDATED": {
@@ -571,6 +576,8 @@ export function resetLiveProjection(state: DaemonState): void {
   state.usage = [];
   state.checkpoints = [];
   state.context = null;
+  state.policyHistory = [];
+  state.actionCatalog = [];
   state.preview = null;
   state.simulator = null;
   state.config = structuredClone(DEFAULT_CONFIG);
