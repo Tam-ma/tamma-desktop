@@ -39,6 +39,24 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
+/// Discards input up to and including the next newline without buffering it, so an
+/// oversized frame cannot grow memory past the per-line cap. Returns `false` on EOF or error.
+fn skip_line(reader: &mut impl BufRead) -> bool {
+    loop {
+        let (done, used) = match reader.fill_buf() {
+            Ok([]) | Err(_) => return false,
+            Ok(buf) => match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => (true, i + 1),
+                None => (false, buf.len()),
+            },
+        };
+        reader.consume(used);
+        if done {
+            return true;
+        }
+    }
+}
+
 /// The daemon side of the bridge. `Err` carries a client-safe message.
 pub trait ControlPlane {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
@@ -464,8 +482,7 @@ impl<C: ControlPlane> McpServer<C> {
                 return Ok(());
             }
             let response = if buf.len() as u64 >= MAX_REQUEST_LINE && buf.last() != Some(&b'\n') {
-                let mut rest = Vec::new();
-                input.read_until(b'\n', &mut rest)?;
+                skip_line(&mut input);
                 Some(rpc_error(Value::Null, INVALID_REQUEST, "message too large"))
             } else {
                 self.handle_line(&String::from_utf8_lossy(&buf))

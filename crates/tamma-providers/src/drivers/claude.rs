@@ -157,6 +157,24 @@ impl PeerProcess for ChildProcess {
     }
 }
 
+/// Discards input up to and including the next newline without buffering it, so an
+/// oversized frame cannot grow memory past the per-line cap. Returns `false` on EOF or error.
+fn skip_line(reader: &mut impl BufRead) -> bool {
+    loop {
+        let (done, used) = match reader.fill_buf() {
+            Ok([]) | Err(_) => return false,
+            Ok(buf) => match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => (true, i + 1),
+                None => (false, buf.len()),
+            },
+        };
+        reader.consume(used);
+        if done {
+            return true;
+        }
+    }
+}
+
 /// Splits a reader into frames on a background thread. Oversized lines are dropped.
 fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
@@ -172,9 +190,8 @@ fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
                 Ok(_) => {}
             }
             if buf.len() >= MAX_LINE && buf.last() != Some(&b'\n') {
-                // Skip the remainder of an oversized frame.
-                let mut sink = Vec::new();
-                if reader.read_until(b'\n', &mut sink).is_err() {
+                // Skip the remainder of an oversized frame without buffering it.
+                if !skip_line(&mut reader) {
                     break;
                 }
                 continue;

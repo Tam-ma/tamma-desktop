@@ -792,3 +792,16 @@ cat > /dev/null
         .count();
     assert_eq!(n, 1);
 }
+
+#[test]
+fn oversized_frames_are_skipped_without_buffering() {
+    let mut data = vec![b'x'; 100_000];
+    data.extend_from_slice(b"\n{\"ok\":1}\n");
+    let mut r = BufReader::with_capacity(64, &data[..]);
+    assert!(skip_line(&mut r));
+    let mut rest = String::new();
+    r.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "{\"ok\":1}\n");
+    let mut eof = BufReader::new(&b"no newline"[..]);
+    assert!(!skip_line(&mut eof));
+}

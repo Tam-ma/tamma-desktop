@@ -230,3 +230,19 @@ mod live {
         daemon.join().unwrap();
     }
 }
+
+#[test]
+fn oversized_request_is_rejected_and_the_stream_continues() {
+    let mut input = vec![b'x'; 1024 * 1024 + 10];
+    input.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+    let mut server = McpServer::new(FakePlane::default(), ToolPolicy::read_only());
+    let mut out = Vec::new();
+    server.serve(&input[..], &mut out).unwrap();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["error"]["code"], -32600);
+    assert_eq!(lines[1]["result"], json!({}));
+}
