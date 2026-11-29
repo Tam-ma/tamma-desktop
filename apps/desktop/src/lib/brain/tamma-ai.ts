@@ -3,9 +3,29 @@
  * every reader is defensive. Nothing here ever holds a seat credential or Brain directive
  * content — tammad never returns either.
  */
-import { arr, b, n, obj, s, sOrNull } from "../ipc/daemon-ops";
+import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
 
 export type BrainMode = "free_basic_local" | "paid_tamma_ai";
+
+/** Wave 16B browser sign-in lifecycle. */
+export type BrainLoginState = "pending" | "completed" | "denied" | "expired" | "failed" | "cancelled";
+
+/** The non-secret sign-in view tammad returns (never a device code or token). */
+export interface BrainLogin {
+  loginId: string;
+  status: BrainLoginState;
+  userCode: string | null;
+  /** Only an `https://` (or loopback `http://`) link survives normalization. */
+  verificationUri: string | null;
+  verificationUriComplete: string | null;
+  expiresAtMs: number | null;
+  detail: string | null;
+  seatTier: SeatTier | null;
+  tammaAiEnabled: boolean;
+  deviceRegistered: boolean;
+}
+
+export type SeatTier = "free" | "pro" | "team" | "enterprise";
 
 export interface BrainStatus {
   mode: BrainMode;
@@ -15,7 +35,12 @@ export interface BrainStatus {
   thumbprint: string;
   registered: boolean;
   signedIn: boolean;
-  seatTier: string;
+  seatTier: SeatTier;
+  /** Whether the signed-in seat includes Tamma AI. */
+  entitled: boolean;
+  /** Identity portal origin (safe link or empty). */
+  authUrl: string;
+  activeLogin: BrainLogin | null;
   activeRuns: number;
 }
 
@@ -33,12 +58,63 @@ export interface BrainRun {
 /** Guidance shown for structured Brain failures (i18n key suffixes). */
 export type BrainGuidance = "entitlement" | "retired" | "cell" | "signin" | "device" | "url" | null;
 
-const SEAT_TIERS = new Set(["free", "pro", "team", "enterprise"]);
+const SEAT_TIERS = new Set<string>(["free", "pro", "team", "enterprise"]);
+const LOGIN_STATES = new Set<string>(["pending", "completed", "denied", "expired", "failed", "cancelled"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+function tierOf(v: unknown): SeatTier | null {
+  return typeof v === "string" && SEAT_TIERS.has(v) ? (v as SeatTier) : null;
+}
+
+/**
+ * Returns `raw` only if it is an `https://` URL (or plain `http://` on a loopback host) without
+ * embedded credentials — anything else (`javascript:`, `data:`, remote `http:`…) is dropped.
+ */
+export function safeLink(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 2048) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.protocol === "https:") return url.href;
+  if (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname)) return url.href;
+  return null;
+}
+
+/** `{auth_url}/account` for the Upgrade / Manage plan link, or null when the origin is unsafe. */
+export function accountUrl(authUrl: string): string | null {
+  const base = safeLink(authUrl);
+  if (!base) return null;
+  return `${new URL(base).origin}/account`;
+}
+
+export function normalizeBrainLogin(v: unknown): BrainLogin | null {
+  const o = obj(v);
+  const loginId = s(o["login_id"]);
+  const status = s(o["status"]);
+  if (!loginId || !LOGIN_STATES.has(status)) return null;
+  const code = sOrNull(o["user_code"]);
+  return {
+    loginId,
+    status: status as BrainLoginState,
+    userCode: code && code.length <= 32 ? code : null,
+    verificationUri: safeLink(o["verification_uri"]),
+    verificationUriComplete: safeLink(o["verification_uri_complete"]),
+    expiresAtMs: nOrNull(o["expires_at_ms"]),
+    detail: sOrNull(o["detail"]),
+    seatTier: tierOf(o["seat_tier"]),
+    tammaAiEnabled: b(o["tamma_ai_enabled"]),
+    deviceRegistered: b(o["device_registered"]),
+  };
+}
 
 export function normalizeBrainStatus(v: unknown): BrainStatus {
   const o = obj(v);
   const enabled = b(o["tamma_ai_enabled"]);
-  const tier = s(o["seat_tier"], "free");
+  const signedIn = b(o["signed_in"]);
   return {
     mode: enabled ? "paid_tamma_ai" : "free_basic_local",
     enabled,
@@ -46,8 +122,11 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
     deviceId: s(o["device_id"]),
     thumbprint: s(o["key_thumbprint"]),
     registered: b(o["device_registered"]),
-    signedIn: b(o["signed_in"]),
-    seatTier: SEAT_TIERS.has(tier) ? tier : "free",
+    signedIn,
+    seatTier: tierOf(o["seat_tier"]) ?? "free",
+    entitled: signedIn && b(o["tamma_ai_entitled"]),
+    authUrl: safeLink(o["auth_url"]) ? s(o["auth_url"]) : "",
+    activeLogin: normalizeBrainLogin(o["active_login"]),
     activeRuns: Math.max(0, n(o["active_runs"])),
   };
 }

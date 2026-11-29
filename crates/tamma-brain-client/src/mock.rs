@@ -37,6 +37,37 @@ use crate::protocol::{
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_SKEW_MS: u64 = 60_000;
 
+/// The seat values the mock Brain currently accepts. Shared with
+/// [`crate::mock_auth::MockAuthServer`] so freshly minted (or rotated) seats are honoured and
+/// expired ones are rejected with `401`.
+#[derive(Debug, Clone, Default)]
+pub struct SeatLedger(Arc<Mutex<HashSet<String>>>);
+
+impl SeatLedger {
+    pub fn with(seat: &str) -> Self {
+        let l = SeatLedger::default();
+        l.allow(seat);
+        l
+    }
+
+    pub fn allow(&self, seat: &str) {
+        if let Ok(mut g) = self.0.lock() {
+            g.insert(seat.to_owned());
+        }
+    }
+
+    /// Stops accepting `seat` (simulates server-side expiry).
+    pub fn revoke(&self, seat: &str) {
+        if let Ok(mut g) = self.0.lock() {
+            g.remove(seat);
+        }
+    }
+
+    pub fn accepts(&self, seat: &str) -> bool {
+        self.0.lock().map(|g| g.contains(seat)).unwrap_or(false)
+    }
+}
+
 /// One request the mock received (method + path only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
@@ -75,11 +106,12 @@ pub struct MockBrain {
     addr: SocketAddr,
     state: Arc<Mutex<State>>,
     stop: CancellationToken,
+    ledger: SeatLedger,
 }
 
 #[derive(Clone)]
 struct Ctx {
-    expected_auth: Arc<String>,
+    ledger: SeatLedger,
     marker: Arc<String>,
     state: Arc<Mutex<State>>,
 }
@@ -88,12 +120,17 @@ impl MockBrain {
     /// Starts on `127.0.0.1:0`. `expected_seat` is the only accepted seat value; `marker`
     /// is embedded in every `compiled_brief` (disk-forensics sentinel).
     pub async fn start(expected_seat: &str, marker: &str) -> std::io::Result<Self> {
+        Self::start_with_ledger(SeatLedger::with(expected_seat), marker).await
+    }
+
+    /// Starts with a shared seat ledger (see [`SeatLedger`]).
+    pub async fn start_with_ledger(ledger: SeatLedger, marker: &str) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(State::default()));
         let stop = CancellationToken::new();
         let ctx = Ctx {
-            expected_auth: Arc::new(["Bearer ", expected_seat].concat()),
+            ledger: ledger.clone(),
             marker: Arc::new(marker.to_owned()),
             state: state.clone(),
         };
@@ -111,12 +148,22 @@ impl MockBrain {
                 }
             }
         });
-        Ok(MockBrain { addr, state, stop })
+        Ok(MockBrain {
+            addr,
+            state,
+            stop,
+            ledger,
+        })
     }
 
     /// `http://127.0.0.1:<port>`.
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// The seat values this mock accepts.
+    pub fn ledger(&self) -> &SeatLedger {
+        &self.ledger
     }
 
     /// Every request received so far.
@@ -173,14 +220,15 @@ impl Drop for MockBrain {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+pub(crate) struct Request {
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
 }
 
-async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
+/// Reads one bounded HTTP/1.1 request (16 KiB of headers, `MAX_BODY_BYTES` of body).
+pub(crate) async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -276,10 +324,10 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         .get("authorization")
         .cloned()
         .unwrap_or_default();
-    if auth != *ctx.expected_auth {
-        return err(401, ErrorCode::Unauthorized, "invalid bearer");
-    }
-    let bearer = auth.trim_start_matches("Bearer ").to_owned();
+    let bearer = match auth.strip_prefix("Bearer ") {
+        Some(b) if ctx.ledger.accepts(b) => b.to_owned(),
+        _ => return err(401, ErrorCode::Unauthorized, "invalid bearer"),
+    };
     let body: Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
         Err(_) => return err(400, ErrorCode::BadRequest, "malformed json"),

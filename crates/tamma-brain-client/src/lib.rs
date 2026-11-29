@@ -11,30 +11,39 @@
 //! Modules:
 //! * [`protocol`] — exact v1 wire DTOs.
 //! * [`device`] — Ed25519 device identity, DPoP proofs and the `0600` seat session file.
+//! * [`auth_flow`] — one-click browser sign-in (RFC 8628 device flow) and silent seat refresh.
 //! * [`client`] — pooled HTTP/2 client with TLS enforcement and typed errors.
 //! * [`store`] — `brain.sqlite` holding opaque run metadata only.
 //! * [`driver`] — the volatile-directive run loop and the `ExactCallExecutor` port.
 //! * [`service`] — the daemon-facing facade.
 
+pub mod auth_flow;
 pub mod client;
 pub mod device;
 pub mod driver;
 pub mod error;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock_auth;
 pub mod protocol;
 pub mod service;
 pub mod store;
 
+pub use auth_flow::{
+    validate_auth_url, validate_verification_uri, DeviceAuthClient, LoginStatus, LoginView,
+    SeatAuth, AUTH_URL_ENV, DEFAULT_AUTH_URL,
+};
 pub use client::{validate_brain_url, HttpSettings, RemoteWorkflowBrain};
-pub use device::{DeviceIdentity, SessionStore};
+pub use device::{DeviceIdentity, SeatSession, SessionStore};
 pub use driver::{
     build_receipt, Artifact, CallOutcome, CallStatus, ExactCallExecutor, RemoteRunDriver,
     RetryPolicy, RunOutcome, StepContext,
 };
 pub use error::{BrainClientError, BrainResult, ENTITLEMENT_REQUIRED};
 pub use service::{
-    BrainConfig, BrainService, ConfigureParams, RegisterParams, RevokeParams, RunIdParams,
-    RunListParams, RunStartParams, SetSessionParams, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
+    BrainConfig, BrainService, ConfigureParams, LoginIdParams, LoginStartParams, RegisterParams,
+    RevokeParams, RunIdParams, RunListParams, RunStartParams, SetSessionParams, BRAIN_URL_ENV,
+    MODE_FREE, MODE_PAID,
 };
 pub use store::{BrainSettings, BrainStore, RunRecord, DEFAULT_BRAIN_URL};

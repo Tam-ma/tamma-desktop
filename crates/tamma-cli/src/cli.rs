@@ -502,15 +502,29 @@ pub enum AiAction {
     Enable,
     /// Turn Tamma AI off: back to the Basic Local Orchestrator, zero cloud calls.
     Disable,
-    /// Store the seat sign-in value. It is read from stdin (`--token-stdin`) or the
-    /// `TAMMA_SEAT_JWT` environment variable — never from an argument, so it cannot leak
-    /// through the process list or shell history.
+    /// Sign in to Tamma Desktop. By default this starts the browser sign-in: open the printed
+    /// link, confirm the code, and the daemon receives the seat itself (nothing secret ever
+    /// passes through this terminal). For headless / CI use, `--token-stdin` (or the
+    /// `TAMMA_SEAT_JWT` environment variable) stores a seat value directly — never from an
+    /// argument, so it cannot leak through the process list or shell history.
     Login {
-        /// Read the seat sign-in value from stdin.
-        #[arg(long)]
+        /// Read the seat sign-in value from stdin (headless / CI).
+        #[arg(long, conflicts_with_all = ["no_wait", "status", "label"])]
         token_stdin: bool,
+        /// Start the browser sign-in and return right away (check with `--status`).
+        #[arg(long, conflicts_with = "status")]
+        no_wait: bool,
+        /// Only report the latest browser sign-in; never starts one.
+        #[arg(long)]
+        status: bool,
+        /// Device label shown on the approval page.
+        #[arg(long)]
+        label: Option<String>,
+        /// Give up waiting after this many seconds (the sign-in keeps running in the daemon).
+        #[arg(long, default_value_t = 900, value_name = "SECS")]
+        timeout: u64,
     },
-    /// Remove the stored seat sign-in value.
+    /// Sign out: revoke the refresh value at the identity portal and remove the session.
     Logout,
     /// This device's Tamma AI key.
     Device {
@@ -876,6 +890,9 @@ mod tests {
             vec!["ai", "enable"],
             vec!["ai", "disable"],
             vec!["ai", "login", "--token-stdin"],
+            vec!["ai", "login"],
+            vec!["ai", "login", "--no-wait", "--label", "laptop"],
+            vec!["ai", "login", "--status"],
             vec!["ai", "logout"],
             vec!["ai", "device", "register", "--label", "laptop"],
             vec!["ai", "device", "revoke", "--device-id", "dev-1"],
@@ -905,6 +922,8 @@ mod tests {
         // The seat value is never accepted as an argument (process-list / history leak).
         assert!(parse(&["ai", "login", "a.b.c"]).is_err());
         assert!(parse(&["ai", "login", "--token", "x"]).is_err());
+        assert!(parse(&["ai", "login", "--token-stdin", "--no-wait"]).is_err());
+        assert!(parse(&["ai", "login", "--no-wait", "--status"]).is_err());
         // No custom workflow definitions: only a server-side id plus issue fields.
         assert!(parse(&[
             "ai",

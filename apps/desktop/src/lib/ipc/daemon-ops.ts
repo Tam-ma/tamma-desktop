@@ -82,9 +82,8 @@ export type DaemonOp =
   | { op: "computer_use_reconcile"; action_id: string; human_confirmed?: boolean }
   | { op: "device_session_resume"; thread_id: string; session_id: string; human_confirmed?: boolean }
   | { op: "browser_profile_delete"; profile_id: string; human_confirmed?: boolean }
-  // Wave 14C Tamma AI. There is deliberately no sign-in op: the seat credential never
-  // crosses the WebView (`tamma ai login --token-stdin` stores it inside tammad), and runs
-  // take a server-side `workflow_id` plus issue fields only — never a workflow definition.
+  // Wave 14C Tamma AI. The seat credential never crosses the WebView, and runs take a
+  // server-side `workflow_id` plus issue fields only — never a workflow definition.
   | { op: "brain_status" }
   | { op: "brain_configure"; tamma_ai_enabled?: boolean }
   | { op: "brain_device_register"; label?: string }
@@ -92,7 +91,14 @@ export type DaemonOp =
   | { op: "brain_run_start"; workflow_id: string; title: string; summary?: string; labels?: string[]; language?: string }
   | { op: "brain_run_status"; run_id: string }
   | { op: "brain_run_list"; limit?: number }
-  | { op: "brain_run_cancel"; run_id: string };
+  | { op: "brain_run_cancel"; run_id: string }
+  // Wave 16B one-click browser sign-in (RFC 8628 device flow run inside tammad). Only a label
+  // or login id goes out; replies carry the user code and verification link, never a device
+  // code, seat value or refresh value.
+  | { op: "brain_login_start"; label?: string }
+  | { op: "brain_login_status"; login_id?: string }
+  | { op: "brain_login_cancel"; login_id?: string }
+  | { op: "brain_logout" };
 
 export type ApprovalDecisionWire = "allow_once" | "allow_session" | "deny";
 

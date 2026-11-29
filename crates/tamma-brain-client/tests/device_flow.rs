@@ -1,0 +1,368 @@
+//! Wave 16B loopback suite: one-click browser sign-in (RFC 8628 device flow) against the mock
+//! Tamma Desktop identity portal, automatic device registration on the mock Brain, silent
+//! seat refresh (before expiry and after a `401`), sign-out revocation, and strict
+//! non-disclosure of the device code, seat value and refresh value.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tamma_brain_client::auth_flow::auth_paths;
+use tamma_brain_client::mock::{MockBrain, SeatLedger};
+use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
+use tamma_brain_client::protocol::ExactCall;
+use tamma_brain_client::{
+    BrainClientError, BrainConfig, BrainService, CallOutcome, ConfigureParams, ExactCallExecutor,
+    LoginIdParams, LoginStartParams, RetryPolicy, RunStartParams, StepContext,
+};
+
+const MARKER: &str = "SENTINEL-16b-device-flow";
+
+#[derive(Debug, Default)]
+struct Pass;
+
+impl ExactCallExecutor for Pass {
+    fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        match call {
+            ExactCall::VerifyGate { .. } => CallOutcome {
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                ..Default::default()
+            },
+            _ => CallOutcome::default(),
+        }
+    }
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    brain: MockBrain,
+    auth: MockAuthServer,
+    svc: BrainService,
+}
+
+async fn rig(opts: MockAuthOptions, paid: bool) -> Rig {
+    let ledger = SeatLedger::default();
+    let brain = MockBrain::start_with_ledger(ledger.clone(), MARKER)
+        .await
+        .unwrap();
+    let auth = MockAuthServer::start(ledger, opts).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = BrainConfig::new(dir.path().join("brain"));
+    cfg.auth_url_override = Some(auth.url());
+    cfg.login_poll_unit = Duration::from_millis(10);
+    cfg.retry = RetryPolicy {
+        attempts: 2,
+        base: Duration::from_millis(5),
+        max: Duration::from_millis(20),
+    };
+    let svc = BrainService::open(cfg, Arc::new(Pass)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(paid),
+        brain_url: Some(brain.url()),
+    })
+    .unwrap();
+    Rig {
+        dir,
+        brain,
+        auth,
+        svc,
+    }
+}
+
+fn start(label: Option<&str>) -> LoginStartParams {
+    LoginStartParams {
+        label: label.map(str::to_owned),
+    }
+}
+
+fn id(v: &Value) -> LoginIdParams {
+    LoginIdParams {
+        login_id: v["login_id"].as_str().map(str::to_owned),
+    }
+}
+
+async fn wait_for(svc: &BrainService, login: &Value, want: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = svc.login_status(id(login)).unwrap();
+        if v["status"] == want {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sign-in never reached {want}: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn run_params() -> RunStartParams {
+    serde_json::from_value(json!({
+        "workflow_id": "feature.v1",
+        "issue": {"title": "Fix retry loop", "summary": "Backoff never resets"},
+        "wait": true,
+    }))
+    .unwrap()
+}
+
+/// Every secret the portal handed out (device codes, seat values, refresh values).
+fn secrets(auth: &MockAuthServer) -> Vec<String> {
+    let mut all = auth.device_codes();
+    all.extend(auth.minted_seats());
+    all.extend(auth.minted_refresh());
+    assert!(!all.is_empty());
+    all
+}
+
+fn assert_no_secrets(auth: &MockAuthServer, v: &Value) {
+    let text = v.to_string();
+    for s in secrets(auth) {
+        assert!(!text.contains(&s), "a sign-in secret leaked into {text}");
+    }
+    for banned in ["device_code", "seat_jwt", "refresh_token"] {
+        assert!(!text.contains(banned), "{banned} field in {text}");
+    }
+}
+
+fn file_contains(path: &std::path::Path, needle: &str) -> bool {
+    std::fs::read(path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+}
+
+async fn signed_in(r: &Rig) -> Value {
+    let login = r.svc.login_start(start(Some("CI laptop"))).await.unwrap();
+    assert!(r.auth.approve_latest());
+    wait_for(&r.svc, &login, "completed").await
+}
+
+#[tokio::test]
+async fn device_flow_signs_in_registers_the_device_and_runs() {
+    let r = rig(MockAuthOptions::default(), true).await;
+    let login = r.svc.login_start(start(Some("CI laptop"))).await.unwrap();
+    assert_eq!(login["status"], "pending");
+    assert!(login["login_id"].as_str().unwrap().starts_with("login-"));
+    let code = r.auth.latest_user_code().unwrap();
+    assert_eq!(login["user_code"], code.as_str());
+    assert_eq!(
+        login["verification_uri"],
+        format!("{}/device", r.auth.url())
+    );
+    assert_eq!(
+        login["verification_uri_complete"],
+        format!("{}/device?user_code={code}", r.auth.url())
+    );
+    assert!(login["expires_at_ms"].as_u64().unwrap() > 0);
+    assert_eq!(r.auth.labels(), vec![Some("CI laptop".to_owned())]);
+
+    // One flow at a time: starting again returns the pending one.
+    let again = r.svc.login_start(start(None)).await.unwrap();
+    assert_eq!(again["login_id"], login["login_id"]);
+    assert_eq!(r.auth.count(auth_paths::DEVICE_START), 1);
+
+    let st = r.svc.status().unwrap();
+    assert_eq!(st["active_login"]["status"], "pending");
+    assert_eq!(st["auth_url"], r.auth.url());
+    assert_eq!(st["auth_url_source"], "env");
+    assert_eq!(st["signed_in"], false);
+
+    // The poller honours slow_down, then the user approves in the browser.
+    r.auth.slow_down_latest();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(r.svc.login_status(id(&login)).unwrap()["status"], "pending");
+    assert!(r.auth.approve_latest());
+    let done = wait_for(&r.svc, &login, "completed").await;
+    assert_eq!(done["seat_tier"], "pro");
+    assert_eq!(done["tamma_ai_enabled"], true);
+    assert_eq!(done["device_registered"], true, "{done}");
+    assert!(done.get("user_code").is_none());
+    assert_eq!(r.brain.count("/v1/devices/register"), 1);
+
+    let st = r.svc.status().unwrap();
+    assert_eq!(st["signed_in"], true);
+    assert_eq!(st["device_registered"], true);
+    assert_eq!(st["tamma_ai_entitled"], true);
+    assert_eq!(st["seat_tier"], "pro");
+    assert_eq!(st["seat_refreshable"], true);
+    assert_eq!(st["active_login"]["status"], "completed");
+
+    let run = r.svc.run_start(run_params()).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(r.brain.fan_in_verified());
+    // No refresh was needed for a fresh, long-lived seat.
+    assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 0);
+
+    // Nothing secret in any response, in SQLite or anywhere on disk but session.dat.
+    for v in [&login, &again, &done, &st, &run] {
+        assert_no_secrets(&r.auth, v);
+    }
+    let brain_dir = r.dir.path().join("brain");
+    for entry in std::fs::read_dir(&brain_dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == "session.dat") {
+            continue;
+        }
+        for s in secrets(&r.auth) {
+            assert!(
+                !file_contains(&path, &s),
+                "secret on disk in {}",
+                path.display()
+            );
+        }
+    }
+    let session = brain_dir.join("session.dat");
+    for dc in r.auth.device_codes() {
+        assert!(!file_contains(&session, &dc), "device code persisted");
+    }
+    assert!(file_contains(&session, &r.auth.minted_refresh()[0]));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&session).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn sign_in_while_free_contacts_only_the_portal() {
+    let r = rig(MockAuthOptions::default(), false).await;
+    let done = signed_in(&r).await;
+    assert_eq!(done["device_registered"], false);
+    assert_eq!(done["tamma_ai_enabled"], true);
+    let st = r.svc.status().unwrap();
+    assert_eq!(st["mode"], "free_basic_local");
+    assert_eq!(st["signed_in"], true);
+    assert_eq!(st["tamma_ai_entitled"], true);
+    let e = r.svc.run_start(run_params()).await.unwrap_err();
+    assert_eq!(e, BrainClientError::TammaAiDisabled);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        r.brain.request_count(),
+        0,
+        "Free mode must not reach the Brain"
+    );
+}
+
+#[tokio::test]
+async fn denied_expired_and_cancelled_sign_ins() {
+    let r = rig(MockAuthOptions::default(), true).await;
+
+    let a = r.svc.login_start(start(None)).await.unwrap();
+    assert!(r.auth.deny_latest());
+    let v = wait_for(&r.svc, &a, "denied").await;
+    assert!(v.get("verification_uri").is_none());
+
+    let b = r.svc.login_start(start(None)).await.unwrap();
+    assert_ne!(a["login_id"], b["login_id"]);
+    assert!(r.auth.expire_latest());
+    wait_for(&r.svc, &b, "expired").await;
+    // The finished sign-in is no longer addressable once a newer one exists.
+    let e = r.svc.login_status(id(&a)).unwrap_err();
+    assert_eq!(e.stable_code(), "BRAIN.NOT_FOUND");
+
+    let c = r.svc.login_start(start(None)).await.unwrap();
+    let v = r.svc.login_cancel(id(&c)).unwrap();
+    assert_eq!(v["status"], "cancelled");
+    assert_eq!(v["cancelled"], true);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let polls = r.auth.count(auth_paths::DEVICE_POLL);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        r.auth.count(auth_paths::DEVICE_POLL),
+        polls,
+        "poller stopped"
+    );
+    assert_eq!(r.svc.login_cancel(id(&c)).unwrap()["cancelled"], false);
+
+    for v in [&a, &b, &c] {
+        assert_no_secrets(&r.auth, v);
+    }
+    let st = r.svc.status().unwrap();
+    assert_eq!(st["signed_in"], false);
+    assert_eq!(r.brain.request_count(), 0);
+}
+
+#[tokio::test]
+async fn untrusted_verification_links_are_rejected() {
+    for bad in [
+        "http://portal.example/device",
+        "https://portal.example/device?device_code=x",
+        "https://portal.example/device?access_token=x",
+        "javascript:alert(1)",
+    ] {
+        let r = rig(
+            MockAuthOptions {
+                verification_uri_override: Some(bad.to_owned()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        let e = r.svc.login_start(start(None)).await.unwrap_err();
+        assert_eq!(e.stable_code(), "BRAIN.INVALID_URL", "{bad}");
+        assert!(r.svc.status().unwrap()["active_login"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn seats_refresh_silently_before_expiry_and_after_a_401() {
+    // The first seat expires within the refresh window.
+    let r = rig(
+        MockAuthOptions {
+            seat_lifetime_ms: 30_000,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    signed_in(&r).await;
+    r.auth.set_seat_lifetime_ms(3_600_000);
+
+    // Before expiry: refreshed once, rotated value persisted, run succeeds.
+    let run = r.svc.run_start(run_params()).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 1);
+    let session = r.dir.path().join("brain/session.dat");
+    let rots = r.auth.minted_refresh();
+    assert!(file_contains(&session, rots.last().unwrap()));
+    assert!(!file_contains(&session, &rots[0]), "rotated value replaced");
+
+    // After a 401 (seat expired server-side): refreshed once and retried.
+    let current = r.auth.minted_seats().last().cloned().unwrap();
+    r.brain.ledger().revoke(&current);
+    let run = r.svc.run_start(run_params()).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 2);
+    assert!(
+        r.brain.seen().iter().any(|s| s.status == 401),
+        "the Brain rejected the expired seat once"
+    );
+    assert!(
+        !r.auth.reuse_detected(),
+        "a refresh value was never presented twice"
+    );
+    assert_eq!(r.svc.status().unwrap()["seat_tier"], "pro");
+    assert_no_secrets(&r.auth, &r.svc.status().unwrap());
+}
+
+#[tokio::test]
+async fn logout_revokes_the_refresh_value_and_clears_the_session() {
+    let r = rig(MockAuthOptions::default(), true).await;
+    signed_in(&r).await;
+    let v = r.svc.logout().await.unwrap();
+    assert_eq!(v["revoked"], true);
+    assert_eq!(v["signed_out"], true);
+    assert_eq!(v["signed_in"], false);
+    assert_eq!(v["device_registered"], false);
+    assert_eq!(v["seat_tier"], "free");
+    assert_eq!(r.auth.revoked_count(), 1);
+    assert!(!r.dir.path().join("brain/session.dat").exists());
+    assert_no_secrets(&r.auth, &v);
+    let e = r.svc.run_start(run_params()).await.unwrap_err();
+    assert_eq!(e.stable_code(), "BRAIN.NOT_SIGNED_IN");
+
+    let v = r.svc.logout().await.unwrap();
+    assert_eq!(v["revoked"], false);
+    assert_eq!(v["signed_out"], false);
+    assert_eq!(r.auth.count(auth_paths::TOKEN_REVOKE), 1);
+}

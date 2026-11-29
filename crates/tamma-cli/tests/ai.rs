@@ -1,6 +1,8 @@
 //! `tamma ai …` against a real daemon and a loopback mock Brain: Free mode refuses remote
-//! runs locally (exit 4, zero Brain requests), `login --token-stdin` never needs the value on
-//! the command line, and a paid run with sub-workflows completes end to end.
+//! runs locally (exit 4, zero Brain requests), `login` runs the browser sign-in (Wave 16B)
+//! against a mock identity portal without any secret reaching the terminal, `login
+//! --token-stdin` never needs the value on the command line, and a paid run with
+//! sub-workflows completes end to end.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -13,6 +15,7 @@ use std::time::Duration;
 use common::*;
 use serde_json::{json, Value};
 use tamma_brain_client::mock::MockBrain;
+use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
 use tamma_brain_client::RetryPolicy;
 
 const MARKER: &str = "SENTINEL-cli-91d0-BRIEF";
@@ -55,9 +58,14 @@ async fn login_stdin(home: &std::path::Path, material: &str) -> std::process::Ou
 async fn tamma_ai_free_and_paid_flows() {
     let fixture = "h.e30.s";
     let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let auth = MockAuthServer::start(mock.ledger().clone(), MockAuthOptions::default())
+        .await
+        .unwrap();
     let home = Home::new();
     let mut cfg = tammad::DaemonConfig::new(home.root.clone());
     cfg.brain.url_override = None;
+    cfg.brain.auth_url_override = Some(auth.url());
+    cfg.brain.login_poll_unit = Duration::from_millis(10);
     cfg.brain.retry = RetryPolicy {
         attempts: 2,
         base: Duration::from_millis(5),
@@ -80,12 +88,65 @@ async fn tamma_ai_free_and_paid_flows() {
         .await
         .unwrap();
 
-    // `login` without stdin / env is a usage error; the value is never an argument.
-    let out = tamma_cmd(p, &["ai", "login", "--json"])
+    // ── browser sign-in: `--no-wait` prints the link + code on stderr, `--status` follows ──
+    let out = tamma_cmd(p, &["ai", "login", "--no-wait", "--label", "ci", "--json"])
         .env_remove("TAMMA_SEAT_JWT")
         .output()
         .unwrap();
-    assert_eq!(code(&out), 2);
+    let v = ok(&out);
+    assert_eq!(v["command"], "ai.login");
+    assert_eq!(v["status"], "pending");
+    let user_code = auth.latest_user_code().unwrap();
+    assert_eq!(v["user_code"], user_code.as_str());
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains(&user_code), "{stderr}");
+    assert!(stderr.contains(&auth.url()), "{stderr}");
+    let v = ok(&tamma_async(p, &["ai", "login", "--status", "--json"]).await);
+    assert_eq!(v["status"], "pending");
+    assert!(auth.approve_latest());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let done = loop {
+        let v = ok(&tamma_async(p, &["ai", "login", "--status", "--json"]).await);
+        if v["status"] != "pending" {
+            break v;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["device_registered"], false, "Tamma AI is still off");
+    let human = tamma_async(p, &["ai", "login", "--status"]).await;
+    assert!(String::from_utf8_lossy(&human.stdout).contains("signed in to Tamma Desktop"));
+    let v = ok(&tamma_async(p, &["ai", "logout", "--json"]).await);
+    assert_eq!(v["revoked"], true);
+    assert_eq!(v["signed_in"], false);
+
+    // ── blocking `login` waits for the approval in the browser ──────────────────────────
+    let home_path = p.to_path_buf();
+    let waiter = tokio::task::spawn_blocking(move || {
+        tamma_cmd(&home_path, &["ai", "login", "--json"])
+            .env_remove("TAMMA_SEAT_JWT")
+            .output()
+            .unwrap()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while auth.device_codes().len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "login never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(auth.approve_latest());
+    let out = waiter.await.unwrap();
+    let v = ok(&out);
+    assert_eq!(v["status"], "completed");
+    let mut secrets = auth.device_codes();
+    secrets.extend(auth.minted_seats());
+    secrets.extend(auth.minted_refresh());
+    for sec in &secrets {
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(sec.as_str()));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(sec.as_str()));
+    }
+    ok(&tamma_async(p, &["ai", "logout", "--json"]).await);
+
     let v = ok(&login_stdin(p, fixture).await);
     assert_eq!(v["command"], "ai.login");
     assert_eq!(v["signed_in"], true);

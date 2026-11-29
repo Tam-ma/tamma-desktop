@@ -404,8 +404,8 @@ pub enum DaemonOp {
         human_confirmed: bool,
     },
     // -- Wave 14C Tamma AI (remote workflow Brain) -------------------------------
-    // Deliberately no session / sign-in op: the seat credential never crosses the WebView.
-    // Sign-in happens through `tamma ai login --token-stdin` (or another host flow).
+    // Deliberately no session op: the seat credential never crosses the WebView. Sign-in is
+    // the browser device flow below (or `tamma ai login`), run entirely inside tammad.
     // Nor can the WebView re-point the Brain origin (that would aim the daemon's stored seat
     // value at a host of the page's choosing): the URL is set via the CLI or TAMMA_BRAIN_URL.
     BrainStatus {},
@@ -442,6 +442,22 @@ pub enum DaemonOp {
     BrainRunCancel {
         run_id: String,
     },
+    // -- Wave 16B one-click browser sign-in --------------------------------------
+    // Only an optional label / login id crosses the WebView. tammad holds the device code,
+    // seat value and refresh value; responses carry the user code and verification link only.
+    BrainLoginStart {
+        #[serde(default)]
+        label: Option<String>,
+    },
+    BrainLoginStatus {
+        #[serde(default)]
+        login_id: Option<String>,
+    },
+    BrainLoginCancel {
+        #[serde(default)]
+        login_id: Option<String>,
+    },
+    BrainLogout {},
 }
 
 /// Human / environment signals the Desktop observes (`tamma_computer_use::HumanSignal`).
@@ -567,6 +583,36 @@ fn id(field: &str, v: &str) -> Result<String, CommandError> {
 
 fn opt_id(field: &str, v: &Option<String>) -> Result<Option<String>, CommandError> {
     v.as_deref().map(|s| id(field, s)).transpose()
+}
+
+fn device_label(label: &Option<String>) -> Result<Option<String>, CommandError> {
+    match label.as_deref().map(str::trim) {
+        Some(l) if l.is_empty() || l.chars().count() > 64 || l.chars().any(char::is_control) => {
+            Err(bad("label must be 1-64 printable characters"))
+        }
+        other => Ok(other.map(str::to_owned)),
+    }
+}
+
+/// Response keys that must never reach the WebView from a `brain.*` method. tammad never
+/// sends them; the host strips them anyway (defence in depth).
+const BRAIN_SECRET_KEYS: [&str; 3] = ["device_code", "seat_jwt", "refresh_token"];
+
+fn scrub_brain_secrets(method: &str, mut v: Value) -> Value {
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.retain(|k, _| !BRAIN_SECRET_KEYS.contains(&k.as_str()));
+                m.values_mut().for_each(walk);
+            }
+            Value::Array(a) => a.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    if method.starts_with("brain.") {
+        walk(&mut v);
+    }
+    v
 }
 
 fn text(field: &str, v: &str, max: usize) -> Result<String, CommandError> {
@@ -1320,15 +1366,22 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "brain.configure"
         }
         DaemonOp::BrainDeviceRegister { label } => {
-            if let Some(l) = label {
-                let l = l.trim();
-                if l.is_empty() || l.chars().count() > 64 || l.chars().any(char::is_control) {
-                    return Err(bad("label must be 1-64 printable characters"));
-                }
-                m.insert("label".into(), json!(l));
-            }
+            put(&mut m, "label", device_label(label)?);
             "brain.device.register"
         }
+        DaemonOp::BrainLoginStart { label } => {
+            put(&mut m, "label", device_label(label)?);
+            "brain.login.start"
+        }
+        DaemonOp::BrainLoginStatus { login_id } => {
+            put(&mut m, "login_id", opt_id("login_id", login_id)?);
+            "brain.login.status"
+        }
+        DaemonOp::BrainLoginCancel { login_id } => {
+            put(&mut m, "login_id", opt_id("login_id", login_id)?);
+            "brain.login.cancel"
+        }
+        DaemonOp::BrainLogout {} => "brain.logout",
         DaemonOp::BrainDeviceRevoke { device_id } => {
             put(&mut m, "device_id", opt_id("device_id", device_id)?);
             "brain.device.revoke"
@@ -1462,7 +1515,11 @@ pub async fn daemon_call(link: Link<'_>, op: DaemonOp) -> Result<Value, CommandE
         code: "DAEMON.NOT_CONNECTED".into(),
         message: "tammad is not connected".into(),
     })?;
-    client.call(method, params).await.map_err(client_error)
+    client
+        .call(method, params)
+        .await
+        .map(|v| scrub_brain_secrets(method, v))
+        .map_err(client_error)
 }
 
 #[cfg(test)]
@@ -1714,7 +1771,8 @@ mod tests {
                 assert!(params.get("definition").is_none());
             }
         }
-        // No sign-in op exists, and credentials / custom workflows are refused by shape.
+        // No credential-carrying op exists, and credentials / custom workflows are refused by
+        // shape.
         assert!(op(json!({"op": "brain_auth_set_session", "seat_jwt": "x"})).is_err());
         assert!(op(json!({"op": "brain_configure", "seat_jwt": "x"})).is_err());
         assert!(op(
@@ -1735,6 +1793,70 @@ mod tests {
         let empty_title =
             op(json!({"op": "brain_run_start", "workflow_id": "w", "title": "  "})).unwrap();
         assert!(plan(&empty_title).is_err());
+    }
+
+    #[test]
+    fn brain_sign_in_ops_are_closed_and_carry_no_credentials() {
+        let cases = [
+            (json!({"op": "brain_login_start"}), "brain.login.start"),
+            (
+                json!({"op": "brain_login_start", "label": " Laptop "}),
+                "brain.login.start",
+            ),
+            (json!({"op": "brain_login_status"}), "brain.login.status"),
+            (
+                json!({"op": "brain_login_status", "login_id": "login-1"}),
+                "brain.login.status",
+            ),
+            (
+                json!({"op": "brain_login_cancel", "login_id": "login-1"}),
+                "brain.login.cancel",
+            ),
+            (json!({"op": "brain_logout"}), "brain.logout"),
+        ];
+        for (raw, method) in cases {
+            let parsed = op(raw.clone()).unwrap();
+            assert_eq!(consent_of(&parsed), Consent::NotRequired);
+            let (m, params) = plan(&parsed).unwrap();
+            assert_eq!(m, method, "{raw}");
+            let keys: Vec<&String> = params.as_object().unwrap().keys().collect();
+            assert!(
+                keys.iter().all(|k| *k == "label" || *k == "login_id"),
+                "{keys:?}"
+            );
+            if raw.get("label").is_some() {
+                assert_eq!(params["label"], json!("Laptop"));
+            }
+        }
+        for raw in [
+            json!({"op": "brain_login_start", "device_code": "x"}),
+            json!({"op": "brain_login_start", "auth_url": "https://elsewhere.example"}),
+            json!({"op": "brain_login_status", "seat_jwt": "x"}),
+            json!({"op": "brain_login_cancel", "refresh_token": "x"}),
+            json!({"op": "brain_logout", "refresh_token": "x"}),
+        ] {
+            assert!(op(raw.clone()).is_err(), "{raw}");
+        }
+        let blank = op(json!({"op": "brain_login_start", "label": "  "})).unwrap();
+        assert!(plan(&blank).is_err());
+        let bad_id = op(json!({"op": "brain_login_status", "login_id": "a\u{7}"})).unwrap();
+        assert!(plan(&bad_id).is_err());
+    }
+
+    #[test]
+    fn brain_responses_are_scrubbed_of_secret_keys() {
+        let v = json!({
+            "status": "completed",
+            "device_code": "dc",
+            "nested": {"seat_jwt": "s", "keep": 1, "list": [{"refresh_token": "r", "ok": true}]},
+        });
+        let out = scrub_brain_secrets("brain.login.status", v.clone());
+        assert_eq!(
+            out,
+            json!({"status": "completed", "nested": {"keep": 1, "list": [{"ok": true}]}})
+        );
+        // Other methods are untouched.
+        assert_eq!(scrub_brain_secrets("pty.list", v.clone()), v);
     }
 
     #[test]

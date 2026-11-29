@@ -1,0 +1,836 @@
+//! One-click browser sign-in for Tamma Desktop: the RFC 8628 device authorization flow
+//! against the Tamma Desktop identity portal, and silent rotation of the seat value.
+//!
+//! * [`DeviceAuthClient`] speaks the portal's four endpoints (`/api/v1/device/start`,
+//!   `/api/v1/device/poll`, `/api/v1/token/refresh`, `/api/v1/token/revoke`) over the shared
+//!   pooled rustls client: no redirects, bounded responses, `cache-control: no-store`.
+//! * The `device_code`, seat value and refresh value live only in `Zeroizing` buffers inside
+//!   this process and in the `0600` session file. Nothing here returns them: the sign-in view
+//!   ([`LoginView`]) carries the user code and verification link only.
+//! * [`SeatAuth`] is the managed bearer used for every Brain request: it refreshes the seat
+//!   value shortly before expiry (and once after a `401`), persisting the rotated refresh
+//!   value atomically. Refreshes are serialized so a single-use refresh value is never
+//!   presented twice.
+//!
+//! Mode invariant: starting a sign-in is an explicit user action against the identity portal;
+//! it never contacts `tamma-brain` unless Tamma AI is ON (for the automatic device
+//! registration that follows an approval).
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reqwest::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::client::{
+    api_error, is_loopback, read_bounded, transport_reason, validate_brain_url, RemoteWorkflowBrain,
+};
+use crate::device::{now_ms, DeviceIdentity, SeatSession, SessionStore, MAX_BEARER_CHARS};
+use crate::error::{BrainClientError, BrainResult};
+use crate::protocol::SeatTier;
+use crate::store::BrainStore;
+
+/// Default Tamma Desktop identity portal origin.
+pub const DEFAULT_AUTH_URL: &str = "https://desktop.tamma.dev";
+/// Environment variable overriding the identity portal origin.
+pub const AUTH_URL_ENV: &str = "TAMMA_AUTH_URL";
+
+/// Identity portal routes (Wave 16A wire contract).
+pub mod auth_paths {
+    pub const DEVICE_START: &str = "/api/v1/device/start";
+    pub const DEVICE_POLL: &str = "/api/v1/device/poll";
+    pub const TOKEN_REFRESH: &str = "/api/v1/token/refresh";
+    pub const TOKEN_REVOKE: &str = "/api/v1/token/revoke";
+}
+
+/// Largest response body accepted from the identity portal.
+const MAX_AUTH_RESPONSE_BYTES: usize = 64 * 1024;
+/// Longest accepted sign-in lifetime (`expires_in`, seconds).
+const MAX_LOGIN_SECS: u64 = 3600;
+/// Longest accepted poll interval (seconds).
+const MAX_INTERVAL_SECS: u64 = 60;
+/// Consecutive transient poll failures tolerated before the sign-in fails.
+const MAX_POLL_FAILURES: u32 = 10;
+/// Query keys that must never appear in a verification link.
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "device_code",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "jwt",
+    "session",
+    "credential",
+    "api_key",
+    "apikey",
+    "assertion",
+    "verifier",
+];
+
+// ── wire DTOs ───────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Serialize)]
+struct DeviceStartRequest<'a> {
+    device_id: &'a str,
+    key_thumbprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+}
+
+/// `POST /api/v1/device/start` response. `device_code` is wiped on drop and never shown.
+#[derive(Deserialize)]
+pub struct DeviceStartResponse {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+impl std::fmt::Debug for DeviceStartResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceStartResponse")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DeviceStartResponse {
+    fn drop(&mut self) {
+        self.device_code.zeroize();
+    }
+}
+
+#[derive(Serialize)]
+struct PollRequest<'a> {
+    device_code: &'a str,
+    device_id: &'a str,
+    key_thumbprint: &'a str,
+}
+
+/// `POST /api/v1/device/poll` response.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PollResponse {
+    Pending,
+    SlowDown {
+        #[serde(default)]
+        interval: Option<u64>,
+    },
+    Denied,
+    Expired,
+    Approved(ApprovedSeat),
+}
+
+/// The approved sign-in. Secret fields are wiped on drop and never shown.
+#[derive(Deserialize)]
+pub struct ApprovedSeat {
+    pub seat_jwt: String,
+    pub refresh_token: String,
+    pub expires_at_ms: u64,
+    pub seat_tier: SeatTier,
+    pub tamma_ai_enabled: bool,
+    #[serde(default)]
+    pub brain_url: Option<String>,
+}
+
+impl std::fmt::Debug for ApprovedSeat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovedSeat")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("seat_tier", &self.seat_tier)
+            .field("tamma_ai_enabled", &self.tamma_ai_enabled)
+            .field("brain_url", &self.brain_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ApprovedSeat {
+    fn drop(&mut self) {
+        self.seat_jwt.zeroize();
+        self.refresh_token.zeroize();
+    }
+}
+
+#[derive(Serialize)]
+struct RefreshRequest<'a> {
+    refresh_token: &'a str,
+    device_id: &'a str,
+    key_thumbprint: &'a str,
+}
+
+/// `POST /api/v1/token/refresh` response. Secret fields are wiped on drop and never shown.
+#[derive(Deserialize)]
+pub struct RefreshedSeat {
+    pub seat_jwt: String,
+    pub refresh_token: String,
+    pub expires_at_ms: u64,
+    pub seat_tier: SeatTier,
+    pub tamma_ai_enabled: bool,
+}
+
+impl std::fmt::Debug for RefreshedSeat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshedSeat")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("seat_tier", &self.seat_tier)
+            .field("tamma_ai_enabled", &self.tamma_ai_enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RefreshedSeat {
+    fn drop(&mut self) {
+        self.seat_jwt.zeroize();
+        self.refresh_token.zeroize();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeResponse {
+    revoked: bool,
+}
+
+// ── validation ──────────────────────────────────────────────────────────────────────────────
+
+/// Validates and normalizes an identity portal origin (same rules as the Brain URL: `https://`,
+/// or plain `http://` for loopback only; no path, query, fragment or credentials).
+pub fn validate_auth_url(raw: &str, allow_insecure_http: bool) -> BrainResult<String> {
+    validate_brain_url(raw, allow_insecure_http)
+}
+
+/// Validates a verification link from the portal: `https://` (or loopback `http://`), no
+/// credentials or fragment, no sensitive query keys, and never carrying the `device_code`.
+pub fn validate_verification_uri(
+    raw: &str,
+    allow_insecure_http: bool,
+    device_code: &str,
+) -> BrainResult<String> {
+    let bad = |why: &str| BrainClientError::InvalidUrl(format!("verification link {why}"));
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err(bad("must be 1-2048 characters"));
+    }
+    if !device_code.is_empty() && raw.contains(device_code) {
+        return Err(bad("must not carry the device code"));
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| bad("is not a URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(bad("must not embed credentials"));
+    }
+    if url.fragment().is_some() {
+        return Err(bad("must not carry a fragment"));
+    }
+    let host = url.host_str().ok_or_else(|| bad("must name a host"))?;
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback(host) || allow_insecure_http => {}
+        _ => return Err(bad("must use https://")),
+    }
+    for (k, _) in url.query_pairs() {
+        let k = k.to_ascii_lowercase();
+        if SENSITIVE_QUERY_KEYS.iter().any(|s| k.contains(s)) {
+            return Err(bad("must not carry sensitive query parameters"));
+        }
+    }
+    Ok(url.to_string())
+}
+
+fn valid_user_code(c: &str) -> bool {
+    !c.is_empty()
+        && c.len() <= 32
+        && c.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b' '))
+}
+
+fn valid_opaque(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= MAX_BEARER_CHARS
+        && !v.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+// ── portal client ───────────────────────────────────────────────────────────────────────────
+
+/// Client for the Tamma Desktop identity portal (pooled rustls client, no redirects).
+#[derive(Clone)]
+pub struct DeviceAuthClient {
+    http: reqwest::Client,
+    base_url: String,
+}
+
+impl std::fmt::Debug for DeviceAuthClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceAuthClient")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeviceAuthClient {
+    /// `base_url` must already be validated with [`validate_auth_url`].
+    pub fn new(http: reqwest::Client, base_url: String) -> Self {
+        DeviceAuthClient { http, base_url }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// `POST /api/v1/device/start` for this installation's device key.
+    pub async fn start(
+        &self,
+        device: &DeviceIdentity,
+        label: Option<&str>,
+    ) -> BrainResult<DeviceStartResponse> {
+        let thumb = device.thumbprint();
+        let req = DeviceStartRequest {
+            device_id: device.device_id(),
+            key_thumbprint: &thumb,
+            label,
+        };
+        self.post(auth_paths::DEVICE_START, &req).await
+    }
+
+    /// `POST /api/v1/device/poll`.
+    pub async fn poll(
+        &self,
+        device_code: &str,
+        device: &DeviceIdentity,
+    ) -> BrainResult<PollResponse> {
+        let thumb = device.thumbprint();
+        let req = PollRequest {
+            device_code,
+            device_id: device.device_id(),
+            key_thumbprint: &thumb,
+        };
+        self.post(auth_paths::DEVICE_POLL, &req).await
+    }
+
+    /// `POST /api/v1/token/refresh` (the presented refresh value is single-use).
+    pub async fn refresh(
+        &self,
+        current: &str,
+        device: &DeviceIdentity,
+    ) -> BrainResult<RefreshedSeat> {
+        let thumb = device.thumbprint();
+        let req = RefreshRequest {
+            refresh_token: current,
+            device_id: device.device_id(),
+            key_thumbprint: &thumb,
+        };
+        self.post(auth_paths::TOKEN_REFRESH, &req).await
+    }
+
+    /// `POST /api/v1/token/revoke`.
+    pub async fn revoke(&self, current: &str, device: &DeviceIdentity) -> BrainResult<bool> {
+        let thumb = device.thumbprint();
+        let req = RefreshRequest {
+            refresh_token: current,
+            device_id: device.device_id(),
+            key_thumbprint: &thumb,
+        };
+        let r: RevokeResponse = self.post(auth_paths::TOKEN_REVOKE, &req).await?;
+        Ok(r.revoked)
+    }
+
+    async fn post<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        body: &Req,
+    ) -> BrainResult<Resp> {
+        let payload = Zeroizing::new(
+            serde_json::to_vec(body).map_err(|e| BrainClientError::Invalid(e.to_string()))?,
+        );
+        let resp = self
+            .http
+            .post(format!("{}{}", self.base_url, path))
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
+            .body(payload.to_vec())
+            .send()
+            .await
+            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        let status = resp.status();
+        let bytes = Zeroizing::new(read_bounded(resp, MAX_AUTH_RESPONSE_BYTES).await?);
+        if status.is_success() {
+            // Never echo the decoder's message: it can quote response content.
+            return serde_json::from_slice(&bytes)
+                .map_err(|_| BrainClientError::Protocol(format!("{path}: unexpected response")));
+        }
+        Err(api_error(status.as_u16(), &bytes))
+    }
+}
+
+// ── managed seat (silent refresh) ───────────────────────────────────────────────────────────
+
+/// The stored seat session used as a Brain bearer, refreshed silently.
+pub struct SeatAuth {
+    session: SessionStore,
+    brain_origin: String,
+    auth: Option<DeviceAuthClient>,
+    device: Arc<DeviceIdentity>,
+    store: Arc<BrainStore>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl std::fmt::Debug for SeatAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeatAuth")
+            .field("brain_origin", &self.brain_origin)
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SeatAuth {
+    pub(crate) fn new(
+        session: SessionStore,
+        brain_origin: String,
+        auth: Option<DeviceAuthClient>,
+        device: Arc<DeviceIdentity>,
+        store: Arc<BrainStore>,
+        refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
+        SeatAuth {
+            session,
+            brain_origin,
+            auth,
+            device,
+            store,
+            refresh_lock,
+        }
+    }
+
+    fn load(&self) -> BrainResult<SeatSession> {
+        self.session
+            .load_session(
+                &self.brain_origin,
+                self.auth.as_ref().map(DeviceAuthClient::base_url),
+            )?
+            .ok_or(BrainClientError::NotSignedIn)
+    }
+
+    fn can_refresh(&self, s: &SeatSession) -> bool {
+        s.refresh_token.is_some()
+            && matches!((&self.auth, &s.auth_origin), (Some(a), Some(bound)) if a.base_url() == bound)
+    }
+
+    /// The current seat value, refreshed first when it expires within a minute. A failed
+    /// refresh falls back to the current value while it is still valid.
+    pub async fn bearer(&self) -> BrainResult<Zeroizing<String>> {
+        let s = self.load()?;
+        if !s.needs_refresh(now_ms()) || !self.can_refresh(&s) {
+            return Ok(s.seat_jwt);
+        }
+        let _guard = self.refresh_lock.lock().await;
+        // Another request may have rotated it while we waited.
+        let s = self.load()?;
+        if !s.needs_refresh(now_ms()) || !self.can_refresh(&s) {
+            return Ok(s.seat_jwt);
+        }
+        match self.refresh(&s).await {
+            Ok(fresh) => Ok(fresh),
+            Err(e) if s.expired(now_ms()) => Err(e),
+            Err(e) => {
+                tracing::debug!(code = %e.stable_code(), "seat refresh failed; using current value");
+                Ok(s.seat_jwt)
+            }
+        }
+    }
+
+    /// After the Brain rejected `rejected` with `401`: the newer stored value if another
+    /// request already rotated it, otherwise a refreshed one (`None` when not refreshable).
+    pub async fn after_unauthorized(
+        &self,
+        rejected: &str,
+    ) -> BrainResult<Option<Zeroizing<String>>> {
+        let _guard = self.refresh_lock.lock().await;
+        let s = self.load()?;
+        if s.seat_jwt.as_str() != rejected {
+            return Ok(Some(s.seat_jwt));
+        }
+        if !self.can_refresh(&s) {
+            return Ok(None);
+        }
+        self.refresh(&s).await.map(Some)
+    }
+
+    /// Rotates the session (caller holds `refresh_lock`).
+    async fn refresh(&self, s: &SeatSession) -> BrainResult<Zeroizing<String>> {
+        let (Some(auth), Some(current)) = (&self.auth, &s.refresh_token) else {
+            return Err(BrainClientError::NotSignedIn);
+        };
+        let mut r = auth.refresh(current, &self.device).await?;
+        let seat = Zeroizing::new(std::mem::take(&mut r.seat_jwt));
+        let next_refresh = Zeroizing::new(std::mem::take(&mut r.refresh_token));
+        if !valid_opaque(&seat) || !valid_opaque(&next_refresh) {
+            return Err(BrainClientError::Protocol(
+                "token/refresh: malformed sign-in values".into(),
+            ));
+        }
+        let next = SeatSession {
+            brain_origin: s.brain_origin.clone(),
+            auth_origin: s.auth_origin.clone(),
+            seat_jwt: seat,
+            refresh_token: Some(next_refresh),
+            expires_at_ms: Some(r.expires_at_ms),
+            seat_tier: Some(r.seat_tier),
+            tamma_ai_enabled: Some(r.tamma_ai_enabled),
+        };
+        self.session.save_session(&next)?;
+        self.store.set_seat_tier(r.seat_tier)?;
+        tracing::info!(seat_tier = r.seat_tier.as_str(), "tamma ai seat refreshed");
+        Ok(next.seat_jwt.clone())
+    }
+}
+
+// ── browser sign-in state ───────────────────────────────────────────────────────────────────
+
+/// Sign-in lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginStatus {
+    Pending,
+    Completed,
+    Denied,
+    Expired,
+    Failed,
+    Cancelled,
+}
+
+/// The non-secret view of a sign-in, as returned over IPC. There is deliberately no field
+/// for the `device_code`, seat value or refresh value.
+#[derive(Debug, Clone, Serialize)]
+pub struct LoginView {
+    pub login_id: String,
+    pub status: LoginStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat_tier: Option<SeatTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tamma_ai_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_registered: Option<bool>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LoginEntry {
+    pub view: LoginView,
+    pub cancel: CancellationToken,
+}
+
+/// The single active (or most recent) sign-in.
+pub(crate) type LoginSlot = Arc<Mutex<Option<LoginEntry>>>;
+
+/// Result of a completed sign-in.
+#[derive(Debug)]
+struct Completed {
+    seat_tier: SeatTier,
+    tamma_ai_enabled: bool,
+    device_registered: bool,
+    detail: Option<String>,
+}
+
+#[derive(Debug)]
+enum Outcome {
+    Completed(Completed),
+    Denied,
+    Expired,
+    Cancelled,
+    Failed(String),
+}
+
+/// Everything the background poller needs (owned, so it can outlive the IPC call).
+pub(crate) struct LoginFlow {
+    pub auth: DeviceAuthClient,
+    pub http: reqwest::Client,
+    pub device: Arc<DeviceIdentity>,
+    pub store: Arc<BrainStore>,
+    pub session: SessionStore,
+    pub refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    pub brain_origin: String,
+    /// Whether an approved `brain_url` may replace the configured Brain origin (only when the
+    /// origin is not pinned by `TAMMA_BRAIN_URL`).
+    pub adopt_brain_url: bool,
+    pub allow_insecure_http: bool,
+    pub label: Option<String>,
+    pub poll_unit: Duration,
+    pub slot: LoginSlot,
+    pub login_id: String,
+    pub cancel: CancellationToken,
+    /// Cancels live remote runs (used when the Brain origin changes).
+    pub cancel_runs: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for LoginFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginFlow")
+            .field("login_id", &self.login_id)
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Validates the start response and returns `(device_code, view)`.
+pub(crate) fn accept_start(
+    mut started: DeviceStartResponse,
+    allow_insecure_http: bool,
+    login_id: String,
+) -> BrainResult<(Zeroizing<String>, LoginView, u64, u64)> {
+    let device_code = Zeroizing::new(std::mem::take(&mut started.device_code));
+    if !valid_opaque(&device_code) {
+        return Err(BrainClientError::Protocol(
+            "device/start: malformed device code".into(),
+        ));
+    }
+    let user_code = started.user_code.trim().to_owned();
+    if !valid_user_code(&user_code) {
+        return Err(BrainClientError::Protocol(
+            "device/start: malformed user code".into(),
+        ));
+    }
+    let uri =
+        validate_verification_uri(&started.verification_uri, allow_insecure_http, &device_code)?;
+    let complete = validate_verification_uri(
+        &started.verification_uri_complete,
+        allow_insecure_http,
+        &device_code,
+    )?;
+    let expires_in = started.expires_in.clamp(1, MAX_LOGIN_SECS);
+    let expires_at_ms = now_ms().saturating_add(expires_in * 1000);
+    let interval = started.interval.clamp(1, MAX_INTERVAL_SECS);
+    let view = LoginView {
+        login_id,
+        status: LoginStatus::Pending,
+        user_code: Some(user_code),
+        verification_uri: Some(uri),
+        verification_uri_complete: Some(complete),
+        expires_at_ms: Some(expires_at_ms),
+        detail: None,
+        seat_tier: None,
+        tamma_ai_enabled: None,
+        device_registered: None,
+    };
+    Ok((device_code, view, interval, expires_at_ms))
+}
+
+impl LoginFlow {
+    /// Polls until approved / denied / expired / cancelled, then records the outcome.
+    pub(crate) async fn run(self, device_code: Zeroizing<String>, interval: u64, deadline_ms: u64) {
+        let outcome = self.poll_loop(&device_code, interval, deadline_ms).await;
+        drop(device_code);
+        self.finish(outcome);
+    }
+
+    async fn poll_loop(&self, device_code: &str, interval: u64, deadline_ms: u64) -> Outcome {
+        let mut interval = interval.clamp(1, MAX_INTERVAL_SECS);
+        let mut failures = 0u32;
+        loop {
+            let secs = u32::try_from(interval).unwrap_or(60);
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                _ = tokio::time::sleep(self.poll_unit.saturating_mul(secs)) => {}
+            }
+            if now_ms() >= deadline_ms {
+                return Outcome::Expired;
+            }
+            let polled = tokio::select! {
+                _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                r = self.auth.poll(device_code, &self.device) => r,
+            };
+            match polled {
+                Ok(PollResponse::Pending) => failures = 0,
+                Ok(PollResponse::SlowDown { interval: asked }) => {
+                    failures = 0;
+                    interval = asked.unwrap_or(0).max(interval + 5).min(MAX_INTERVAL_SECS);
+                }
+                Ok(PollResponse::Denied) => return Outcome::Denied,
+                Ok(PollResponse::Expired) => return Outcome::Expired,
+                Ok(PollResponse::Approved(seat)) => {
+                    return match self.complete(seat).await {
+                        Ok(done) => Outcome::Completed(done),
+                        Err(e) => Outcome::Failed(e.stable_code()),
+                    }
+                }
+                Err(e)
+                    if e.is_transient()
+                        || matches!(e.http_status(), Some(429) | Some(500..=599)) =>
+                {
+                    failures += 1;
+                    if failures >= MAX_POLL_FAILURES {
+                        return Outcome::Failed(e.stable_code());
+                    }
+                }
+                Err(e) => return Outcome::Failed(e.stable_code()),
+            }
+        }
+    }
+
+    /// Stores the approved seat (origin-bound, `0600`) and, when Tamma AI is ON and the seat
+    /// includes it, registers this device with the Brain.
+    async fn complete(&self, mut seat: ApprovedSeat) -> BrainResult<Completed> {
+        let seat_value = Zeroizing::new(std::mem::take(&mut seat.seat_jwt));
+        let refresh_value = Zeroizing::new(std::mem::take(&mut seat.refresh_token));
+        if !valid_opaque(&seat_value) || !valid_opaque(&refresh_value) {
+            return Err(BrainClientError::Protocol(
+                "device/poll: malformed sign-in values".into(),
+            ));
+        }
+        let mut brain_origin = self.brain_origin.clone();
+        if let Some(raw) = seat.brain_url.as_deref() {
+            match validate_brain_url(raw, self.allow_insecure_http) {
+                Ok(n) if n != brain_origin && self.adopt_brain_url => {
+                    (self.cancel_runs)();
+                    self.store.set_url(&n)?;
+                    brain_origin = n;
+                }
+                Ok(_) => {}
+                Err(_) => tracing::warn!("ignoring an invalid brain_url from the identity portal"),
+            }
+        }
+        {
+            let _guard = self.refresh_lock.lock().await;
+            self.session.save_session(&SeatSession {
+                brain_origin: brain_origin.clone(),
+                auth_origin: Some(self.auth.base_url().to_owned()),
+                seat_jwt: seat_value.clone(),
+                refresh_token: Some(refresh_value),
+                expires_at_ms: Some(seat.expires_at_ms),
+                seat_tier: Some(seat.seat_tier),
+                tamma_ai_enabled: Some(seat.tamma_ai_enabled),
+            })?;
+        }
+        self.store.set_seat_tier(seat.seat_tier)?;
+        // A new seat may belong to another account: registration must be re-proven.
+        self.store.set_device_registered(false)?;
+        tracing::info!(
+            login_id = %self.login_id,
+            seat_tier = seat.seat_tier.as_str(),
+            "tamma desktop sign-in approved"
+        );
+        let mut done = Completed {
+            seat_tier: seat.seat_tier,
+            tamma_ai_enabled: seat.tamma_ai_enabled,
+            device_registered: false,
+            detail: None,
+        };
+        // Mode invariant: the Brain is contacted only while Tamma AI is ON.
+        if seat.tamma_ai_enabled && self.store.settings()?.tamma_ai_enabled {
+            let brain = RemoteWorkflowBrain::new(
+                self.http.clone(),
+                brain_origin,
+                self.device.clone(),
+                Some(seat_value),
+            );
+            match brain.register_device(self.label.clone(), None).await {
+                Ok(r)
+                    if r.device_id == self.device.device_id()
+                        && r.key_thumbprint == self.device.thumbprint() =>
+                {
+                    self.store.set_device_registered(true)?;
+                    done.device_registered = true;
+                }
+                Ok(_) => done.detail = Some("BRAIN.PROTOCOL".into()),
+                Err(e) => done.detail = Some(e.stable_code()),
+            }
+        }
+        Ok(done)
+    }
+
+    fn finish(&self, outcome: Outcome) {
+        let Ok(mut slot) = self.slot.lock() else {
+            return;
+        };
+        let Some(entry) = slot.as_mut().filter(|e| e.view.login_id == self.login_id) else {
+            return;
+        };
+        let v = &mut entry.view;
+        let status = match outcome {
+            Outcome::Completed(done) => {
+                v.seat_tier = Some(done.seat_tier);
+                v.tamma_ai_enabled = Some(done.tamma_ai_enabled);
+                v.device_registered = Some(done.device_registered);
+                v.detail = done.detail;
+                LoginStatus::Completed
+            }
+            Outcome::Denied => LoginStatus::Denied,
+            Outcome::Expired => LoginStatus::Expired,
+            Outcome::Cancelled => LoginStatus::Cancelled,
+            Outcome::Failed(code) => {
+                v.detail = Some(code);
+                LoginStatus::Failed
+            }
+        };
+        v.status = status;
+        // The code and link are useful only while the sign-in is pending.
+        v.user_code = None;
+        v.verification_uri = None;
+        v.verification_uri_complete = None;
+        tracing::info!(login_id = %self.login_id, status = ?status, "tamma desktop sign-in finished");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_links_must_be_tls_and_free_of_secrets() {
+        let dc = "dc-123456";
+        assert!(validate_verification_uri("https://desktop.tamma.dev/device", false, dc).is_ok());
+        assert!(validate_verification_uri(
+            "https://desktop.tamma.dev/device?user_code=ABCD-EFGH",
+            false,
+            dc
+        )
+        .is_ok());
+        assert!(validate_verification_uri("http://127.0.0.1:9/device", false, dc).is_ok());
+        assert!(validate_verification_uri("http://desktop.example/device", false, dc).is_err());
+        assert!(validate_verification_uri("javascript:alert(1)", false, dc).is_err());
+        assert!(validate_verification_uri("https://u:p@desktop.tamma.dev/", false, dc).is_err());
+        assert!(validate_verification_uri("https://desktop.tamma.dev/#x", false, dc).is_err());
+        for key in [
+            "device_code",
+            "access_token",
+            "Session",
+            "id_jwt",
+            "client_secret",
+        ] {
+            let url = format!("https://desktop.tamma.dev/device?{key}=v");
+            assert!(validate_verification_uri(&url, false, dc).is_err(), "{key}");
+        }
+        assert!(
+            validate_verification_uri("https://desktop.tamma.dev/d/dc-123456", false, dc).is_err()
+        );
+    }
+
+    #[test]
+    fn secret_bearing_dtos_never_debug_their_values() {
+        let seat: ApprovedSeat = serde_json::from_str(
+            r#"{"seat_jwt":"S3AT","refresh_token":"R0T","expires_at_ms":1,"seat_tier":"pro","tamma_ai_enabled":true}"#,
+        )
+        .unwrap();
+        let shown = format!("{seat:?}");
+        assert!(!shown.contains("S3AT") && !shown.contains("R0T"));
+        let p: PollResponse =
+            serde_json::from_str(r#"{"status":"slow_down","interval":9}"#).unwrap();
+        assert!(matches!(p, PollResponse::SlowDown { interval: Some(9) }));
+        assert!(serde_json::from_str::<PollResponse>(r#"{"status":"weird"}"#).is_err());
+    }
+}

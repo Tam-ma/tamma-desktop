@@ -1,12 +1,16 @@
 <!--
   Tamma AI (Wave 14C): the Free / Tamma AI mode switch, Brain connection, device identity and
   revocation, with inline guidance for ENTITLEMENT.TAMMA_AI_REQUIRED and
-  WORKFLOW.VERSION_RETIRED. No credential is ever entered here: sign-in happens with
-  `tamma ai login --token-stdin`, inside tammad.
+  WORKFLOW.VERSION_RETIRED.
+
+  Wave 16B account: one-click browser sign-in. "Sign in" asks tammad to start the device flow;
+  the panel shows the verification link (https / loopback only) and the user code, polls until
+  approved, then shows the plan, Upgrade / Manage plan and Sign out. No credential is ever
+  entered or received here — the seat and refresh values stay inside tammad.
 -->
 <script lang="ts">
   import { tammaAi } from "../../brain/brain.svelte";
-  import { shortThumb } from "../../brain/tamma-ai";
+  import { accountUrl, shortThumb } from "../../brain/tamma-ai";
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
 
@@ -16,6 +20,9 @@
 
   const st = $derived(tammaAi.status);
   const paid = $derived(st?.enabled ?? false);
+  const login = $derived(tammaAi.login);
+  const verifyLink = $derived(login?.verificationUriComplete ?? login?.verificationUri ?? null);
+  const manageLink = $derived(st ? accountUrl(st.authUrl) : null);
 </script>
 
 <section class="card flex flex-col gap-3 p-4" aria-labelledby="prefs-tamma-ai" data-testid="tamma-ai-panel">
@@ -46,9 +53,41 @@
       <dd data-testid="tamma-ai-registered">{st.registered ? i18n.t("tammaAi.yes") : i18n.t("tammaAi.no")}</dd>
     </dl>
 
-    {#if paid && !st.signedIn}
-      <p class="text-xs text-muted">{i18n.t("tammaAi.signInHint")} <code class="font-mono" dir="ltr">tamma ai login --token-stdin</code></p>
-    {/if}
+    <div class="flex flex-col gap-2 rounded-md border border-border p-3" data-testid="tamma-ai-account" aria-labelledby="prefs-tamma-ai-account">
+      <h3 id="prefs-tamma-ai-account" class="text-xs font-semibold">{i18n.t("tammaAi.account")}</h3>
+      {#if st.signedIn}
+        <p class="text-xs" data-testid="tamma-ai-signed-in" data-tier={st.seatTier}>{i18n.t("tammaAi.signedIn", { tier: i18n.t(`tammaAi.tier.${st.seatTier}`) })}</p>
+        {#if !st.entitled}
+          <p class="text-xs text-warn" data-testid="tamma-ai-not-entitled">{i18n.t("tammaAi.notEntitled")}</p>
+        {/if}
+        <div class="flex flex-wrap gap-2">
+          {#if manageLink}
+            <a class="btn btn-sm" href={manageLink} target="_blank" rel="noopener noreferrer" data-testid="tamma-ai-manage-plan"><Icon name="external" size={13} />{i18n.t("tammaAi.managePlan")}</a>
+          {/if}
+          <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
+        </div>
+      {:else if login?.status === "pending"}
+        <p class="text-xs font-medium" data-testid="tamma-ai-sign-in-pending">{i18n.t("tammaAi.signIn.pending")}</p>
+        {#if verifyLink}
+          <a class="btn btn-sm btn-primary self-start" href={verifyLink} target="_blank" rel="noopener noreferrer" data-testid="tamma-ai-verify-link"><Icon name="external" size={13} />{i18n.t("tammaAi.signIn.open")}</a>
+        {/if}
+        {#if login.userCode}
+          <p class="text-xs text-muted">{i18n.t("tammaAi.signIn.code")}</p>
+          <output class="self-start rounded-md bg-surface-2 px-3 py-1.5 font-mono text-2xl font-semibold tracking-widest" dir="ltr" data-testid="tamma-ai-user-code">{login.userCode}</output>
+        {/if}
+        <p class="text-xs text-muted" aria-live="polite">{i18n.t("tammaAi.signIn.waiting")}</p>
+        <button type="button" class="btn btn-sm self-start" onclick={() => tammaAi.cancelSignIn()} data-testid="tamma-ai-sign-in-cancel"><Icon name="x" size={13} />{i18n.t("tammaAi.signIn.cancel")}</button>
+      {:else}
+        <p class="text-xs text-muted">{i18n.t("tammaAi.signIn.body")}</p>
+        {#if login && login.status !== "completed"}
+          <p class="text-xs text-warn" role="status" data-testid="tamma-ai-sign-in-result" data-status={login.status}>
+            {login.status === "failed" ? i18n.t("tammaAi.signIn.failed", { code: login.detail ?? "BRAIN.LOCAL_STATE" }) : i18n.t(`tammaAi.signIn.${login.status}`)}
+          </p>
+        {/if}
+        <button type="button" class="btn btn-sm btn-primary self-start" disabled={tammaAi.busy} onclick={() => tammaAi.signIn()} data-testid="tamma-ai-sign-in"><Icon name="key" size={13} />{i18n.t("tammaAi.signIn")}</button>
+        <p class="text-xs text-faint">{i18n.t("tammaAi.signIn.cliHint")} <code class="font-mono" dir="ltr">tamma ai login</code></p>
+      {/if}
+    </div>
 
     <div class="flex flex-wrap gap-2">
       {#if paid && st.signedIn && !st.registered}
