@@ -81,7 +81,7 @@ describe("Wave 14C Tamma AI panel", () => {
     await userEvent.click(screen.getByRole("button", { name: "Revoke device" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("No"));
 
-    const allowed = new Set(["op", "tamma_ai_enabled", "brain_url", "label", "device_id"]);
+    const allowed = new Set(["op", "tamma_ai_enabled", "label", "device_id"]);
     const sent = opsSent(spy);
     expect(sent.map((o) => o["op"])).toEqual(expect.arrayContaining(["brain_status", "brain_configure", "brain_device_register", "brain_device_revoke"]));
     for (const op of sent) for (const k of Object.keys(op)) expect(allowed.has(k), `${String(op["op"])}.${k}`).toBe(true);

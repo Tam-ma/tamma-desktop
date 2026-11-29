@@ -233,7 +233,15 @@ impl ExactCallExecutor for DaemonExecutor {
             return CallOutcome::failed("cancelled");
         }
         match call {
-            ExactCall::ProviderTurn { role, .. } => self.provider_turn(ctx, *role),
+            ExactCall::ProviderTurn {
+                role,
+                allowed_tools,
+                max_turns,
+                ..
+            } => match turn_restriction_gap(allowed_tools, *max_turns) {
+                Some(reason) => CallOutcome::blocked(reason),
+                None => self.provider_turn(ctx, *role),
+            },
             ExactCall::VerifyGate {
                 required_checks, ..
             } => self.verify_gate(ctx, required_checks),
@@ -322,9 +330,53 @@ fn run_bounded(cwd: &Path, argv: &[String], ctx: &StepContext<'_>) -> Option<boo
     }
 }
 
+/// Whether the local provider runtime can honour a ProviderTurn's tool allowlist and turn
+/// budget. The hub does not yet plumb either into the harness drivers (which run their own
+/// tools), so it stays `false` and every remote provider turn fails closed rather than
+/// running with broader authority than the Brain granted.
+const HUB_ENFORCES_TURN_RESTRICTIONS: bool = false;
+
+/// The reason a ProviderTurn cannot run as specified, if any. `allowed_tools` (empty = no
+/// tools) and `max_turns` are restrictions, never hints: when they cannot be enforced the
+/// call is blocked.
+fn turn_restriction_gap(allowed_tools: &[String], max_turns: u16) -> Option<&'static str> {
+    if max_turns == 0 {
+        return Some("provider_turn.invalid_turn_budget");
+    }
+    if allowed_tools.len() > 64 || allowed_tools.iter().any(|t| t.is_empty() || t.len() > 128) {
+        return Some("provider_turn.invalid_tool_allowlist");
+    }
+    if !HUB_ENFORCES_TURN_RESTRICTIONS {
+        return Some("provider_turn.restrictions_unenforced");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_turn_restrictions_fail_closed() {
+        let read = vec!["read".to_owned()];
+        assert_eq!(
+            turn_restriction_gap(&read, 0),
+            Some("provider_turn.invalid_turn_budget")
+        );
+        assert_eq!(
+            turn_restriction_gap(&[String::new()], 2),
+            Some("provider_turn.invalid_tool_allowlist")
+        );
+        // Until the hub can enforce allowlists / turn budgets, nothing runs unrestricted.
+        assert_eq!(
+            turn_restriction_gap(&read, 4),
+            Some("provider_turn.restrictions_unenforced")
+        );
+        assert_eq!(
+            turn_restriction_gap(&[], 1),
+            Some("provider_turn.restrictions_unenforced")
+        );
+    }
 
     #[test]
     fn check_table_is_fixed_and_fails_closed() {

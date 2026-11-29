@@ -60,10 +60,6 @@ class TammaAiStore {
     await this.act({ op: "brain_configure", tamma_ai_enabled: on });
   }
 
-  async setUrl(url: string): Promise<void> {
-    await this.act({ op: "brain_configure", brain_url: url });
-  }
-
   async register(): Promise<void> {
     await this.act({ op: "brain_device_register", label: "Tamma Desktop" });
   }

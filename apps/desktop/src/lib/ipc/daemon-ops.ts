@@ -86,7 +86,7 @@ export type DaemonOp =
   // crosses the WebView (`tamma ai login --token-stdin` stores it inside tammad), and runs
   // take a server-side `workflow_id` plus issue fields only — never a workflow definition.
   | { op: "brain_status" }
-  | { op: "brain_configure"; tamma_ai_enabled?: boolean; brain_url?: string }
+  | { op: "brain_configure"; tamma_ai_enabled?: boolean }
   | { op: "brain_device_register"; label?: string }
   | { op: "brain_device_revoke"; device_id?: string }
   | { op: "brain_run_start"; workflow_id: string; title: string; summary?: string; labels?: string[]; language?: string }

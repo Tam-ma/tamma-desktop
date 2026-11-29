@@ -249,6 +249,13 @@ impl BrainService {
         }
     }
 
+    /// Whether a session exists for the effective Brain origin.
+    fn signed_in(&self) -> bool {
+        self.brain_url()
+            .map(|(url, _)| self.session.is_signed_in(&url))
+            .unwrap_or(false)
+    }
+
     fn active_count(&self) -> usize {
         self.active.lock().map(|a| a.len()).unwrap_or(0)
     }
@@ -284,7 +291,7 @@ impl BrainService {
             "device_id": self.device.device_id(),
             "key_thumbprint": self.device.thumbprint(),
             "device_registered": s.device_registered,
-            "signed_in": self.session.is_signed_in(),
+            "signed_in": self.session.is_signed_in(&url),
             "seat_tier": s.seat_tier,
             "active_runs": self.active_count(),
             "updated_at": s.updated_at,
@@ -292,10 +299,18 @@ impl BrainService {
     }
 
     /// `brain.configure`. Turning Tamma AI off cancels live remote runs.
+    /// Changing the Brain origin signs out: the stored seat value and device registration
+    /// belong to the previous origin and are never offered to a new one.
     pub fn configure(&self, p: ConfigureParams) -> BrainResult<Value> {
         if let Some(url) = &p.brain_url {
             let normalized = validate_brain_url(url, self.cfg.http.allow_insecure_http)?;
-            self.store.set_url(&normalized)?;
+            if normalized != self.store.settings()?.brain_url {
+                self.cancel_all();
+                self.session.clear()?;
+                self.store.set_device_registered(false)?;
+                self.store.set_seat_tier(SeatTier::Free)?;
+                self.store.set_url(&normalized)?;
+            }
         }
         if let Some(enabled) = p.tamma_ai_enabled {
             self.store.set_enabled(enabled)?;
@@ -316,7 +331,10 @@ impl BrainService {
 
     fn client(&self) -> BrainResult<RemoteWorkflowBrain> {
         let (url, _) = self.brain_url()?;
-        let bearer = self.session.load()?.ok_or(BrainClientError::NotSignedIn)?;
+        let bearer = self
+            .session
+            .load(&url)?
+            .ok_or(BrainClientError::NotSignedIn)?;
         Ok(RemoteWorkflowBrain::new(
             self.http.clone(),
             url,
@@ -327,7 +345,8 @@ impl BrainService {
 
     /// `brain.auth.set_session`. Stores the bearer `0600`; returns status only.
     pub async fn set_session(&self, p: SetSessionParams) -> BrainResult<Value> {
-        self.session.save(&p.seat_jwt)?;
+        let (origin, _) = self.brain_url()?;
+        self.session.save(&origin, &p.seat_jwt)?;
         let tier = p
             .seat_tier
             .or_else(|| unverified_seat_tier(&p.seat_jwt))
@@ -418,7 +437,7 @@ impl BrainService {
     /// request is built (zero network I/O).
     pub async fn run_start(&self, p: RunStartParams) -> BrainResult<Value> {
         self.require_enabled()?;
-        if !self.session.is_signed_in() {
+        if !self.signed_in() {
             return Err(BrainClientError::NotSignedIn);
         }
         if !self.store.settings()?.device_registered {

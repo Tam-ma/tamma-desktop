@@ -406,12 +406,12 @@ pub enum DaemonOp {
     // -- Wave 14C Tamma AI (remote workflow Brain) -------------------------------
     // Deliberately no session / sign-in op: the seat credential never crosses the WebView.
     // Sign-in happens through `tamma ai login --token-stdin` (or another host flow).
+    // Nor can the WebView re-point the Brain origin (that would aim the daemon's stored seat
+    // value at a host of the page's choosing): the URL is set via the CLI or TAMMA_BRAIN_URL.
     BrainStatus {},
     BrainConfigure {
         #[serde(default)]
         tamma_ai_enabled: Option<bool>,
-        #[serde(default)]
-        brain_url: Option<String>,
     },
     BrainDeviceRegister {
         #[serde(default)]
@@ -1315,18 +1315,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "browser.profile.delete"
         }
         DaemonOp::BrainStatus {} => "brain.status",
-        DaemonOp::BrainConfigure {
-            tamma_ai_enabled,
-            brain_url,
-        } => {
+        DaemonOp::BrainConfigure { tamma_ai_enabled } => {
             put(&mut m, "tamma_ai_enabled", *tamma_ai_enabled);
-            if let Some(u) = brain_url {
-                let u = text("brain_url", u.trim(), 2048)?;
-                if !(u.starts_with("https://") || u.starts_with("http://")) {
-                    return Err(bad("brain_url must be an https:// origin"));
-                }
-                m.insert("brain_url".into(), json!(u));
-            }
             "brain.configure"
         }
         DaemonOp::BrainDeviceRegister { label } => {
@@ -1735,8 +1725,10 @@ mod tests {
             json!({"op": "brain_run_start", "workflow_id": "w", "title": "t", "steps": []})
         )
         .is_err());
-        let bad_url = op(json!({"op": "brain_configure", "brain_url": "ftp://x"})).unwrap();
-        assert!(plan(&bad_url).is_err());
+        // The WebView cannot re-point the Brain origin.
+        assert!(
+            op(json!({"op": "brain_configure", "brain_url": "https://elsewhere.example"})).is_err()
+        );
         let bad_wf =
             op(json!({"op": "brain_run_start", "workflow_id": "a b", "title": "t"})).unwrap();
         assert!(plan(&bad_wf).is_err());

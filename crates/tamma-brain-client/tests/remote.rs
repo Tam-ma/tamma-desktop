@@ -478,3 +478,56 @@ fn urls_are_validated_on_configure() {
         assert!(!shown.contains(banned), "{banned}");
     }
 }
+
+#[tokio::test]
+async fn repointing_the_brain_url_signs_out_and_never_forwards_the_session() {
+    let fixture = "h.e30.s";
+    let trusted = MockBrain::start(fixture, MARKER).await.unwrap();
+    // A second origin that would accept the same seat value if it were ever offered.
+    let other = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &trusted, fixture, Arc::new(Recorder::default())).await;
+    assert_eq!(svc.status().unwrap()["signed_in"], true);
+
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: None,
+        brain_url: Some(other.url()),
+    })
+    .unwrap();
+    let st = svc.status().unwrap();
+    assert_eq!(st["signed_in"], false);
+    assert_eq!(st["device_registered"], false);
+    let err = svc
+        .run_start(start_params("feature.v1", false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.stable_code(), "BRAIN.NOT_SIGNED_IN");
+    assert!(svc
+        .register_device(RegisterParams::default())
+        .await
+        .is_err());
+    assert_eq!(
+        other.request_count(),
+        0,
+        "no request reached the new origin"
+    );
+
+    // Re-pointing back does not resurrect the old session either.
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: None,
+        brain_url: Some(trusted.url()),
+    })
+    .unwrap();
+    assert_eq!(svc.status().unwrap()["signed_in"], false);
+    trusted.stop();
+    other.stop();
+}
+
+#[test]
+fn a_session_bound_to_one_origin_is_invisible_to_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tamma_brain_client::SessionStore::new(dir.path());
+    store.save("https://brain.example.test", "a.b.c").unwrap();
+    assert!(store.load("https://brain.example.test").unwrap().is_some());
+    assert!(store.load("http://127.0.0.1:9").unwrap().is_none());
+}

@@ -3,7 +3,7 @@
 //! * `TAMMA_HOME/brain/device.json` — public metadata (`device_id`, public key, created_at).
 //! * `TAMMA_HOME/brain/device.key` — the raw 32-byte private seed, `0600` on Unix, read into
 //!   `Zeroizing<[u8; 32]>` and held only inside the `SigningKey` (which zeroizes on drop).
-//! * `TAMMA_HOME/brain/session.dat` — the seat bearer, `0600` on Unix, held as
+//! * `TAMMA_HOME/brain/session.dat` — the seat bearer bound to its Brain origin, `0600` on Unix, held as
 //!   `Zeroizing<String>`. It never enters SQLite, the event store, IPC responses or logs.
 //!
 //! DPoP proofs are byte-compatible with `tamma-brain-core::auth`:
@@ -238,11 +238,17 @@ impl DeviceIdentity {
     }
 }
 
-/// The stored seat bearer.
+/// The stored seat bearer, **bound to the Brain origin it was issued for**: the file holds
+/// `<origin>\n<bearer>` and [`SessionStore::load`] yields nothing for any other origin, so
+/// re-pointing the Brain URL (config or `TAMMA_BRAIN_URL`) can never send an existing seat
+/// value to a new host.
 #[derive(Debug)]
 pub struct SessionStore {
     path: PathBuf,
 }
+
+/// Longest origin accepted in the session binding.
+const MAX_ORIGIN_CHARS: usize = 2048;
 
 impl SessionStore {
     pub fn new(dir: &Path) -> Self {
@@ -251,12 +257,13 @@ impl SessionStore {
         }
     }
 
-    pub fn is_signed_in(&self) -> bool {
-        self.path.is_file()
+    /// Whether a session exists for `origin`.
+    pub fn is_signed_in(&self, origin: &str) -> bool {
+        matches!(self.load(origin), Ok(Some(_)))
     }
 
-    /// Persists a bearer (`0600`, atomic replace).
-    pub fn save(&self, bearer: &str) -> BrainResult<()> {
+    /// Persists a bearer for `origin` (`0600`, atomic replace).
+    pub fn save(&self, origin: &str, bearer: &str) -> BrainResult<()> {
         let trimmed = bearer.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_BEARER_CHARS {
             return Err(BrainClientError::Invalid(format!(
@@ -268,24 +275,40 @@ impl SessionStore {
                 "seat sign-in value must not contain whitespace".into(),
             ));
         }
+        if origin.is_empty()
+            || origin.len() > MAX_ORIGIN_CHARS
+            || origin.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(BrainClientError::InvalidUrl(
+                "brain origin is not valid for a session".into(),
+            ));
+        }
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        write_private(&self.path, trimmed.as_bytes())
+        let mut body = Zeroizing::new(Vec::with_capacity(origin.len() + 1 + trimmed.len()));
+        body.extend_from_slice(origin.as_bytes());
+        body.push(b'\n');
+        body.extend_from_slice(trimmed.as_bytes());
+        write_private(&self.path, &body)
     }
 
-    /// The stored bearer, if any.
-    pub fn load(&self) -> BrainResult<Option<Zeroizing<String>>> {
+    /// The stored bearer for `origin`, if any. A session bound to another origin (or in a
+    /// legacy unbound format) is treated as signed out.
+    pub fn load(&self, origin: &str) -> BrainResult<Option<Zeroizing<String>>> {
         match fs::read(&self.path) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| BrainClientError::Local("session file is not UTF-8".into()))?;
-                let text = text.trim();
-                if text.is_empty() {
+                let Some((bound, rest)) = text.split_once('\n') else {
+                    return Ok(None);
+                };
+                let rest = rest.trim();
+                if bound != origin || rest.is_empty() {
                     return Ok(None);
                 }
-                Ok(Some(Zeroizing::new(text.to_owned())))
+                Ok(Some(Zeroizing::new(rest.to_owned())))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -298,7 +321,7 @@ impl SessionStore {
             Ok(meta) => {
                 let len = usize::try_from(meta.len())
                     .unwrap_or(0)
-                    .min(MAX_BEARER_CHARS);
+                    .min(MAX_BEARER_CHARS + MAX_ORIGIN_CHARS + 1);
                 let _ = write_private(&self.path, &vec![0u8; len]);
                 fs::remove_file(&self.path)?;
                 Ok(true)
@@ -438,14 +461,22 @@ mod tests {
     fn sessions_are_private_and_clearable() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path());
-        assert!(!store.is_signed_in());
-        assert!(store.save("has space").is_err());
-        assert!(store.save("a.b.c").is_ok());
-        assert!(store.is_signed_in());
-        let loaded = store.load().unwrap().unwrap();
+        let origin = "https://brain.example.test";
+        assert!(!store.is_signed_in(origin));
+        assert!(store.save(origin, "has space").is_err());
+        assert!(store.save("bad origin", "a.b.c").is_err());
+        assert!(store.save(origin, "a.b.c").is_ok());
+        assert!(store.is_signed_in(origin));
+        let loaded = store.load(origin).unwrap().unwrap();
         assert_eq!(loaded.as_str(), "a.b.c");
+        // Bound to its origin: another host never sees it.
+        assert!(store
+            .load("https://attacker.example.test")
+            .unwrap()
+            .is_none());
+        assert!(!store.is_signed_in("https://attacker.example.test"));
         assert!(store.clear().unwrap_or(false));
-        assert!(!store.is_signed_in());
+        assert!(!store.is_signed_in(origin));
         assert!(!store.clear().unwrap_or(true));
     }
 

@@ -32,7 +32,7 @@ const KNOWN_WORKFLOWS = new Set(["feature.v1", "bugfix.v1", "review.v1"]);
 
 export class DemoBrain {
   private enabled = false;
-  private url = "https://brain.tamma.dev";
+  private readonly url = "https://brain.tamma.dev";
   private registered = false;
   private readonly signedIn = true;
   private runs: DemoRun[] = [];
@@ -98,12 +98,6 @@ export class DemoBrain {
       case "brain_status":
         return this.status();
       case "brain_configure":
-        if (op.brain_url !== undefined) {
-          const u = op.brain_url.trim();
-          const loopback = u.startsWith("http://127.0.0.1") || u.startsWith("http://localhost") || u.startsWith("http://[::1]");
-          if (!u.startsWith("https://") && !loopback) throw new TransportError("BRAIN.INVALID_URL", "invalid Brain URL: must use https://");
-          this.url = u.replace(/\/$/, "");
-        }
         if (op.tamma_ai_enabled !== undefined) this.enabled = op.tamma_ai_enabled;
         return this.status();
       case "brain_device_register":
