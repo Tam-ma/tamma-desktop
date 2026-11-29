@@ -1,0 +1,101 @@
+/**
+ * The slice of `@anthropic-ai/claude-agent-sdk` this bridge uses, typed
+ * structurally so the package typechecks and tests without the SDK installed
+ * (it is an optional peer dependency).
+ */
+
+/** An SDK message (`system`, `assistant`, `user`, `stream_event`, `result`, …). */
+export interface SdkMessage {
+  readonly type: string;
+  readonly [key: string]: unknown;
+}
+
+/** A streaming-input user message. */
+export interface SdkUserMessage {
+  readonly type: "user";
+  readonly message: {
+    readonly role: "user";
+    readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>;
+  };
+  readonly parent_tool_use_id: null;
+  readonly session_id: string;
+}
+
+export type PermissionResult =
+  | {
+      readonly behavior: "allow";
+      readonly updatedInput: Record<string, unknown>;
+      readonly updatedPermissions?: unknown;
+    }
+  | { readonly behavior: "deny"; readonly message: string; readonly interrupt?: boolean };
+
+export interface CanUseToolContext {
+  readonly signal: AbortSignal;
+  readonly suggestions?: unknown;
+  readonly toolUseID?: string;
+}
+
+export type CanUseTool = (
+  toolName: string,
+  input: Record<string, unknown>,
+  context: CanUseToolContext,
+) => Promise<PermissionResult>;
+
+export interface SdkOptions {
+  readonly model: string;
+  readonly resume?: string;
+  readonly forkSession?: boolean;
+  readonly mcpServers?: Record<
+    string,
+    { type: "stdio"; command: string; args: string[]; env: Record<string, string> }
+  >;
+  readonly cwd?: string;
+  readonly pathToClaudeCodeExecutable?: string;
+  readonly includePartialMessages: boolean;
+  readonly canUseTool: CanUseTool;
+  readonly abortController: AbortController;
+}
+
+export interface SdkQuery extends AsyncIterable<SdkMessage> {
+  interrupt?(): Promise<void>;
+}
+
+export interface SdkModule {
+  query(args: { prompt: AsyncIterable<SdkUserMessage>; options: SdkOptions }): SdkQuery;
+}
+
+export const SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
+
+/** Narrows an imported module to the surface the bridge needs. */
+export function asSdkModule(mod: unknown): SdkModule {
+  const candidate = mod as { query?: unknown; default?: { query?: unknown } } | null;
+  if (candidate && typeof candidate.query === "function") return candidate as SdkModule;
+  if (candidate?.default && typeof candidate.default.query === "function") {
+    return candidate.default as SdkModule;
+  }
+  throw new Error(`${SDK_PACKAGE} does not export query()`);
+}
+
+/**
+ * Loads the official SDK at runtime. The specifier is a variable so the
+ * compiler never needs the SDK's types or presence.
+ */
+export async function loadInstalledSdk(): Promise<{ sdk: SdkModule; version: string | null }> {
+  const specifier: string = SDK_PACKAGE;
+  let mod: unknown;
+  try {
+    mod = await import(specifier);
+  } catch {
+    throw new Error(`${SDK_PACKAGE} is not installed; add it to use the agent_sdk transport`);
+  }
+  let version: string | null = null;
+  try {
+    const pkg = (await import(`${specifier}/package.json`, { with: { type: "json" } })) as {
+      default?: { version?: unknown };
+    };
+    version = typeof pkg.default?.version === "string" ? pkg.default.version : null;
+  } catch {
+    version = null;
+  }
+  return { sdk: asSdkModule(mod), version };
+}

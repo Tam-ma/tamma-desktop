@@ -15,4 +15,7 @@ pub mod logging;
 pub mod telemetry;
 
 pub use client::{Client, ClientError};
-pub use daemon::{start, DaemonConfig, RunningDaemon, StartError};
+pub use daemon::{
+    resolve_consent_executable, start, DaemonConfig, RunningDaemon, StartError,
+    CONSENT_EXECUTABLE_ENV,
+};

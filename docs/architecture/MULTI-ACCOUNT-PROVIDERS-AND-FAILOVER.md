@@ -3,7 +3,7 @@
 **Status:** Proposed implementation design  
 **Owner:** Epic D3
 
-A workflow keeps one canonical conversation and workspace lineage in the daemon. Each provider instance owns its authentication, model catalog, native sessions, usage observations, and launch state. Ordered provider chains route by instance and preserve each eligible native conversation when switching back. [System design](./SYSTEM-DESIGN.md) · [Epic D3](../stories/epic-D3/README.md) · [Local event sourcing](./EVENT-SOURCING-AND-WORKFLOWS.md)
+A workflow keeps one canonical conversation and workspace lineage in the daemon. Each provider instance owns its authentication, model catalog, native sessions, usage observations, and launch state. Ordered provider chains route by instance and preserve each eligible native conversation when switching back. [System design](./SYSTEM-DESIGN.md) · [Epic D3](../stories/epic-D3/README.md) · [Local event sourcing](./EVENT-SOURCING-AND-WORKFLOWS.md) · [Streaming runtime, `tamma-mcp` & Claude dual transport](./STREAMING-PROVIDER-RUNTIME-AND-MCP.md)
 
 ## 0. ToS-Safe Official Harness & Subscription Compliance (T3 Code Pattern)
 

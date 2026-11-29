@@ -1,0 +1,335 @@
+/**
+ * Bridge protocol tests against a mocked Agent SDK module: CI never needs the
+ * real SDK, live Anthropic credentials or network.
+ */
+import { describe, expect, it, vi } from "vitest";
+import {
+  AsyncQueue,
+  type OutboundFrame,
+  PROTOCOL_VERSION,
+  type SdkMessage,
+  type SdkModule,
+  type SdkOptions,
+  type SdkUserMessage,
+  asSdkModule,
+  encodeOutbound,
+  parseInbound,
+  runBridge,
+} from "../src/index.js";
+
+interface QueryArgs {
+  prompt: AsyncIterable<SdkUserMessage>;
+  options: SdkOptions;
+}
+
+type Script = (args: QueryArgs, prompts: AsyncIterator<SdkUserMessage>) => AsyncGenerator<SdkMessage>;
+
+function mockSdk(script: Script) {
+  const calls: QueryArgs[] = [];
+  const interrupt = vi.fn(async () => {});
+  const sdk: SdkModule = {
+    query(args) {
+      calls.push(args);
+      const gen = script(args, args.prompt[Symbol.asyncIterator]());
+      return { [Symbol.asyncIterator]: () => gen, interrupt };
+    },
+  };
+  return { sdk, calls, interrupt };
+}
+
+function startFrame(extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    type: "start",
+    protocol: PROTOCOL_VERSION,
+    prompt: "hello",
+    model: "claude-opus-5-5",
+    resume: null,
+    forkSession: false,
+    mcpServers: {},
+    cwd: null,
+    claudeBinary: null,
+    includePartialMessages: true,
+    ...extra,
+  });
+}
+
+function session(sdk: SdkModule, opts: { approvalTimeoutMs?: number; interruptGraceMs?: number } = {}) {
+  const lines = new AsyncQueue<string>();
+  const out: OutboundFrame[] = [];
+  const done = runBridge(
+    { lines, write: (f) => out.push(f) },
+    { loadSdk: async () => ({ sdk, version: "0.0.0-test" }), ...opts },
+  );
+  const waitFor = async <T extends OutboundFrame["type"]>(type: T): Promise<Extract<OutboundFrame, { type: T }>> => {
+    for (let i = 0; i < 400; i += 1) {
+      const hit = out.find((f) => f.type === type);
+      if (hit) return hit as Extract<OutboundFrame, { type: T }>;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`no ${type} frame; got ${JSON.stringify(out)}`);
+  };
+  return { lines, out, done, waitFor };
+}
+
+function textOf(m: SdkUserMessage): string {
+  return m.message.content[0]?.text ?? "";
+}
+
+const result = (text: string): SdkMessage => ({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: text,
+  session_id: "sdk-1",
+  usage: { input_tokens: 3, output_tokens: 2 },
+});
+
+describe("protocol", () => {
+  it("parses strict inbound frames", () => {
+    const start = parseInbound(
+      startFrame({
+        resume: "s-1",
+        forkSession: true,
+        mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: {} } },
+      }),
+    );
+    expect(start).toMatchObject({ type: "start", resume: "s-1", forkSession: true });
+    expect(parseInbound('{"type":"user","text":"more"}')).toEqual({ type: "user", text: "more" });
+    expect(parseInbound('{"type":"interrupt"}')).toEqual({ type: "interrupt" });
+    expect(
+      parseInbound('{"type":"approval","requestId":"a1","behavior":"allow","scope":"session","updatedPermissions":[]}'),
+    ).toEqual({ type: "approval", requestId: "a1", behavior: "allow", scope: "session", updatedPermissions: [] });
+  });
+
+  it("rejects anything off-protocol", () => {
+    for (const bad of [
+      "not json",
+      "[]",
+      '{"type":"shell"}',
+      '{"type":"user","text":1}',
+      '{"type":"user","text":"x","extra":true}',
+      '{"type":"approval","requestId":"a1","behavior":"maybe"}',
+      startFrame({ protocol: 2 }),
+      startFrame({ forkSession: true }),
+      startFrame({ mcpServers: { x: { command: "" } } }),
+      startFrame({ mcpServers: { x: { command: "c", env: { A: 1 } } } }),
+      startFrame({ dangerouslySkipPermissions: true }),
+    ]) {
+      expect(() => parseInbound(bad), bad).toThrow();
+    }
+  });
+
+  it("encodes one frame per line and narrows SDK modules", () => {
+    expect(encodeOutbound({ type: "done" })).toBe('{"type":"done"}\n');
+    const query = () => ({ [Symbol.asyncIterator]: async function* () {} });
+    expect(asSdkModule({ query }).query).toBe(query);
+    expect(asSdkModule({ default: { query } }).query).toBe(query);
+    expect(() => asSdkModule({})).toThrow();
+  });
+});
+
+describe("runBridge", () => {
+  it("streams SDK messages and maps start onto SDK options", async () => {
+    const { sdk, calls } = mockSdk(async function* (_args, prompts) {
+      const first = await prompts.next();
+      expect(textOf(first.value as SdkUserMessage)).toBe("hello");
+      yield { type: "system", subtype: "init", session_id: "sdk-1" };
+      yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "hi" } } };
+      yield result("hi");
+      // The prompt stream ends after the result.
+      expect((await prompts.next()).done).toBe(true);
+    });
+    const s = session(sdk);
+    s.lines.push(
+      startFrame({
+        resume: "s-0",
+        forkSession: true,
+        cwd: "/work/repo",
+        claudeBinary: "/opt/claude/bin/claude",
+        mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" } } },
+      }),
+    );
+    expect(await s.done).toBe(0);
+    expect(s.out[0]).toEqual({ type: "ready", protocol: 1, sdkVersion: "0.0.0-test" });
+    expect(s.out.filter((f) => f.type === "sdk_message").map((f) => (f as { message: SdkMessage }).message.type)).toEqual([
+      "system",
+      "stream_event",
+      "result",
+    ]);
+    expect(s.out.at(-1)).toEqual({ type: "done" });
+    const options = calls[0]?.options;
+    expect(options).toMatchObject({
+      model: "claude-opus-5-5",
+      resume: "s-0",
+      forkSession: true,
+      cwd: "/work/repo",
+      pathToClaudeCodeExecutable: "/opt/claude/bin/claude",
+      includePartialMessages: true,
+      mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" } } },
+    });
+    expect(options?.abortController).toBeInstanceOf(AbortController);
+    s.lines.close();
+  });
+
+  it("routes canUseTool through approval frames (allow, session, deny)", async () => {
+    const decisions: unknown[] = [];
+    const { sdk } = mockSdk(async function* (args) {
+      const signal = new AbortController().signal;
+      decisions.push(await args.options.canUseTool("Bash", { command: "ls" }, { signal, toolUseID: "tu1" }));
+      decisions.push(
+        await args.options.canUseTool("Edit", { file: "a" }, { signal, suggestions: [{ type: "addRules" }] }),
+      );
+      decisions.push(await args.options.canUseTool("Write", { file: "b" }, { signal }));
+      yield result("ok");
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame());
+    const first = await s.waitFor("approval_request");
+    expect(first).toEqual({
+      type: "approval_request",
+      requestId: "a1",
+      toolName: "Bash",
+      input: { command: "ls" },
+      toolUseId: "tu1",
+      suggestions: null,
+    });
+    s.lines.push('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once"}');
+    await vi.waitFor(() => expect(s.out.filter((f) => f.type === "approval_request")).toHaveLength(2));
+    s.lines.push(
+      '{"type":"approval","requestId":"a2","behavior":"allow","scope":"session","updatedPermissions":[{"type":"addRules"}]}',
+    );
+    await vi.waitFor(() => expect(s.out.filter((f) => f.type === "approval_request")).toHaveLength(3));
+    s.lines.push('{"type":"approval","requestId":"a3","behavior":"deny","message":"writes need review"}');
+    expect(await s.done).toBe(0);
+    expect(decisions).toEqual([
+      { behavior: "allow", updatedInput: { command: "ls" } },
+      { behavior: "allow", updatedInput: { file: "a" }, updatedPermissions: [{ type: "addRules" }] },
+      { behavior: "deny", message: "writes need review" },
+    ]);
+    s.lines.close();
+  });
+
+  it("fails closed when an approval times out", async () => {
+    let decision: unknown;
+    const { sdk } = mockSdk(async function* (args) {
+      decision = await args.options.canUseTool("Bash", {}, { signal: new AbortController().signal });
+      yield result("ok");
+    });
+    const s = session(sdk, { approvalTimeoutMs: 20 });
+    s.lines.push(startFrame());
+    expect(await s.done).toBe(0);
+    expect(decision).toEqual({ behavior: "deny", message: "approval timed out" });
+    s.lines.close();
+  });
+
+  it("feeds steering text into the prompt stream until the result", async () => {
+    const seen: string[] = [];
+    const { sdk } = mockSdk(async function* (_args, prompts) {
+      seen.push(textOf((await prompts.next()).value as SdkUserMessage));
+      yield { type: "system", subtype: "init", session_id: "sdk-1" };
+      seen.push(textOf((await prompts.next()).value as SdkUserMessage));
+      yield result("both done");
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame({ prompt: "build it" }));
+    await s.waitFor("sdk_message");
+    s.lines.push('{"type":"user","text":"also add tests"}');
+    expect(await s.done).toBe(0);
+    expect(seen).toEqual(["build it", "also add tests"]);
+    s.lines.close();
+  });
+
+  it("interrupts cooperatively and denies outstanding approvals", async () => {
+    let decision: unknown;
+    let release: () => void = () => {};
+    const { sdk, interrupt } = mockSdk(async function* (args) {
+      yield { type: "system", subtype: "init", session_id: "sdk-1" };
+      const pendingDecision = args.options.canUseTool("Bash", {}, { signal: new AbortController().signal });
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      decision = await pendingDecision;
+      yield { type: "result", subtype: "error_during_execution", is_error: true, result: "" };
+    });
+    interrupt.mockImplementation(async () => release());
+    const s = session(sdk);
+    s.lines.push(startFrame());
+    await s.waitFor("approval_request");
+    s.lines.push('{"type":"interrupt"}');
+    expect(await s.done).toBe(0);
+    expect(interrupt).toHaveBeenCalledOnce();
+    expect(decision).toEqual({ behavior: "deny", message: "the turn was cancelled" });
+    s.lines.close();
+  });
+
+  it("aborts when the driver closes input before the result", async () => {
+    let aborted = false;
+    const { sdk } = mockSdk(async function* (args) {
+      yield { type: "system", subtype: "init", session_id: "sdk-1" };
+      await new Promise<void>((r) => {
+        args.options.abortController.signal.addEventListener("abort", () => {
+          aborted = true;
+          r();
+        });
+      });
+      throw new Error("aborted by user");
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame());
+    await s.waitFor("sdk_message");
+    s.lines.close();
+    expect(await s.done).toBe(0);
+    expect(aborted).toBe(true);
+    expect(s.out.some((f) => f.type === "error")).toBe(false);
+  });
+
+  it("reports SDK failures, bad starts and a missing SDK as error frames", async () => {
+    const failing = mockSdk(async function* () {
+      yield { type: "system", subtype: "init", session_id: "sdk-1" };
+      throw new Error("Claude Code process exited with code 1: please run /login");
+    });
+    const s1 = session(failing.sdk);
+    s1.lines.push(startFrame());
+    expect(await s1.done).toBe(1);
+    expect(await s1.waitFor("error")).toEqual({
+      type: "error",
+      message: "Claude Code process exited with code 1: please run /login",
+    });
+    expect(s1.out.at(-1)).toEqual({ type: "done" });
+    s1.lines.close();
+
+    const s2 = session(mockSdk(async function* () {}).sdk);
+    s2.lines.push('{"type":"user","text":"no start"}');
+    expect(await s2.done).toBe(1);
+    expect((await s2.waitFor("error")).message).toContain("start");
+
+    const lines = new AsyncQueue<string>();
+    const out: OutboundFrame[] = [];
+    const code = await runBridge(
+      { lines, write: (f) => out.push(f) },
+      {
+        loadSdk: async () => {
+          throw new Error("@anthropic-ai/claude-agent-sdk is not installed");
+        },
+      },
+    );
+    expect(code).toBe(1);
+    expect(out).toEqual([
+      { type: "error", message: "@anthropic-ai/claude-agent-sdk is not installed" },
+      { type: "done" },
+    ]);
+  });
+
+  it("treats a protocol violation mid-session as fatal", async () => {
+    const { sdk } = mockSdk(async function* (args) {
+      yield { type: "system", subtype: "init", session_id: "sdk-1" };
+      await new Promise<void>((r) => args.options.abortController.signal.addEventListener("abort", () => r()));
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame());
+    await s.waitFor("sdk_message");
+    s.lines.push(startFrame());
+    expect(await s.done).toBe(1);
+    expect((await s.waitFor("error")).message).toContain("only be sent once");
+  });
+});

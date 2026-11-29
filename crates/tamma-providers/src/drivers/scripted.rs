@@ -245,6 +245,7 @@ impl ProviderDriver for ScriptedDriver {
                 output_tokens: 16,
                 cached_input_tokens: 0,
                 reasoning_tokens: 0,
+                cache_write_input_tokens: 0,
             },
             reported_cost_micros: s.reported_cost_micros,
             headers: s.headers.clone(),

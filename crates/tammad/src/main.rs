@@ -1,52 +1,82 @@
 //! `tammad` binary.
 //!
 //! ```text
-//! tammad [run] [--home DIR] [--log-stderr]   start (or attach to) the daemon
+//! tammad [run] [--home DIR] [--log-stderr] [--consent-executable PATH]
+//!                                            start (or attach to) the daemon
 //! tammad status [--home DIR]                 print daemon.status as JSON
 //! tammad stop [--home DIR]                   request a graceful shutdown
 //! ```
 //!
+//! `--consent-executable` (or `$TAMMA_CONSENT_EXECUTABLE`) names the Desktop app binary whose
+//! peers may grant human consent for native methods; without it consent-gated calls are refused.
+//!
 //! `--home` overrides `$TAMMA_HOME` (default `~/.tamma`). When another instance already owns the
 //! state root, `run` verifies it is attachable, prints its metadata and exits successfully.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use serde_json::json;
 use tamma_core::StateRoot;
-use tammad::{lock, logging, Client, DaemonConfig, StartError};
+use tammad::{lock, logging, Client, DaemonConfig, StartError, CONSENT_EXECUTABLE_ENV};
 
 const EXIT_USAGE: u8 = 64;
 const EXIT_UNAVAILABLE: u8 = 69;
 const EXIT_SOFTWARE: u8 = 70;
 
+#[derive(Debug, PartialEq)]
 struct Args {
     command: String,
     home: Option<PathBuf>,
     log_stderr: bool,
+    consent_executable: Option<PathBuf>,
+    version: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(
+        std::env::args_os().skip(1),
+        std::env::var_os(CONSENT_EXECUTABLE_ENV),
+    )
+}
+
+/// Parses argv (without the program name). `consent_env` is `$TAMMA_CONSENT_EXECUTABLE`; the
+/// `--consent-executable` flag wins over it.
+fn parse_args_from(
+    argv: impl IntoIterator<Item = OsString>,
+    consent_env: Option<OsString>,
+) -> Result<Args, String> {
     let mut args = Args {
         command: "run".into(),
         home: None,
         log_stderr: false,
+        consent_executable: None,
+        version: false,
     };
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
+    let mut flag_consent = None;
+    let mut it = argv.into_iter();
+    while let Some(raw) = it.next() {
+        let arg = raw.to_string_lossy().into_owned();
         match arg.as_str() {
             "run" | "status" | "stop" => args.command = arg,
             "--home" => args.home = Some(it.next().ok_or("--home needs a directory")?.into()),
+            "--consent-executable" => {
+                flag_consent = Some(PathBuf::from(
+                    it.next().ok_or("--consent-executable needs a path")?,
+                ));
+            }
+            a if a.starts_with("--consent-executable=") => {
+                flag_consent = Some(PathBuf::from(&a["--consent-executable=".len()..]));
+            }
             "--log-stderr" => args.log_stderr = true,
             "-h" | "--help" => return Err(String::new()),
-            "-V" | "--version" => {
-                println!("tammad {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
+            "-V" | "--version" => args.version = true,
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
+    args.consent_executable = tammad::resolve_consent_executable(flag_consent, consent_env);
     Ok(args)
 }
 
@@ -61,10 +91,16 @@ fn main() -> ExitCode {
             if !msg.is_empty() {
                 eprintln!("error: {msg}");
             }
-            eprintln!("usage: tammad [run|status|stop] [--home DIR] [--log-stderr]");
+            eprintln!(
+                "usage: tammad [run|status|stop] [--home DIR] [--log-stderr] [--consent-executable PATH]"
+            );
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    if args.version {
+        println!("tammad {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let root = match StateRoot::resolve_from(
         args.home
             .clone()
@@ -94,7 +130,9 @@ fn main() -> ExitCode {
             if let Err(e) = logging::init(&root, args.log_stderr) {
                 eprintln!("warning: logging disabled: {e}");
             }
-            runtime.block_on(run(root))
+            let config =
+                DaemonConfig::new(root).with_native_consent_executable(args.consent_executable);
+            runtime.block_on(run(config))
         }
     }
 }
@@ -173,8 +211,9 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run(root: StateRoot) -> ExitCode {
-    let daemon = match tammad::start(DaemonConfig::new(root.clone())).await {
+async fn run(config: DaemonConfig) -> ExitCode {
+    let root = config.state_root.clone();
+    let daemon = match tammad::start(config).await {
         Ok(d) => d,
         Err(StartError::AlreadyRunning { .. }) => return attach_existing(&root).await,
         Err(e) => {
@@ -196,4 +235,71 @@ async fn run(root: StateRoot) -> ExitCode {
     }
     daemon.wait().await;
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn consent_executable_flag_env_and_precedence() {
+        let a = parse_args_from(argv(&["run"]), None).unwrap();
+        assert_eq!(a.consent_executable, None);
+
+        let a = parse_args_from(
+            argv(&[
+                "--consent-executable",
+                "/Applications/Tamma.app/Contents/MacOS/Tamma",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            a.consent_executable,
+            Some(PathBuf::from(
+                "/Applications/Tamma.app/Contents/MacOS/Tamma"
+            ))
+        );
+
+        let a = parse_args_from(argv(&["--consent-executable=/opt/tamma/desktop"]), None).unwrap();
+        assert_eq!(
+            a.consent_executable,
+            Some(PathBuf::from("/opt/tamma/desktop"))
+        );
+
+        let env = Some(OsString::from("/from/env/desktop"));
+        let a = parse_args_from(argv(&["run", "--log-stderr"]), env.clone()).unwrap();
+        assert_eq!(
+            a.consent_executable,
+            Some(PathBuf::from("/from/env/desktop"))
+        );
+        assert!(a.log_stderr);
+
+        let a = parse_args_from(argv(&["--consent-executable", "/flag/wins"]), env).unwrap();
+        assert_eq!(a.consent_executable, Some(PathBuf::from("/flag/wins")));
+
+        let a = parse_args_from(argv(&[]), Some(OsString::new())).unwrap();
+        assert_eq!(a.consent_executable, None, "empty env is unset");
+
+        assert!(parse_args_from(argv(&["--consent-executable"]), None).is_err());
+        assert!(parse_args_from(argv(&["--bogus"]), None).is_err());
+        assert!(parse_args_from(argv(&["-V"]), None).unwrap().version);
+    }
+
+    #[test]
+    fn consent_executable_reaches_daemon_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let a =
+            parse_args_from(argv(&["--consent-executable", "/opt/tamma/desktop"]), None).unwrap();
+        let config = DaemonConfig::new(root).with_native_consent_executable(a.consent_executable);
+        assert_eq!(
+            config.native_consent_executable,
+            Some(PathBuf::from("/opt/tamma/desktop"))
+        );
+    }
 }

@@ -8,7 +8,10 @@
 //!   back to ambient credentials (D3-1).
 //! * [`lease`] — single-owner attempt fencing and immutable binary version leases (D3-1, D3-4).
 //! * [`driver`] / [`drivers`] — the `ProviderDriver` contract, normalized error taxonomy,
-//!   official-harness adapters and the deterministic scripted shim (D3-2).
+//!   streaming turn events, approvals, steering and cancellation, official-harness adapters
+//!   (including the dual-transport Claude Code adapter) and the deterministic scripted shim
+//!   (D3-2, Wave 13A).
+//! * [`mcp_config`] — isolated per-session MCP config files (e.g. injecting `tamma mcp`).
 //! * [`usage`] / [`credits`] — 3-tier usage windows, freshness, probe scheduling and idempotent
 //!   reset-credit redemption (D3-3).
 //! * [`chains`] — ordered chains, compatible model tiers, switching policies and explainable
@@ -30,6 +33,7 @@ pub mod hub;
 pub mod ids;
 pub mod launch_env;
 pub mod lease;
+pub mod mcp_config;
 mod persist;
 pub mod profiles;
 pub mod registry;

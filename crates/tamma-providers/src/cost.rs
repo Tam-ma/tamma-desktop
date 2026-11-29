@@ -46,12 +46,15 @@ impl Price {
             let num = i128::from(tokens).checked_mul(i128::from(rate))?;
             Some((num + 999_999).div_euclid(1_000_000))
         };
-        let total = part(u.input_tokens, self.input_per_mtok)?
-            .checked_add(part(
-                u.output_tokens.saturating_add(u.reasoning_tokens),
-                self.output_per_mtok,
-            )?)?
-            .checked_add(part(u.cached_input_tokens, self.cached_input_per_mtok)?)?;
+        let total = part(
+            u.input_tokens.saturating_add(u.cache_write_input_tokens),
+            self.input_per_mtok,
+        )?
+        .checked_add(part(
+            u.output_tokens.saturating_add(u.reasoning_tokens),
+            self.output_per_mtok,
+        )?)?
+        .checked_add(part(u.cached_input_tokens, self.cached_input_per_mtok)?)?;
         Micros::try_from(total).ok()
     }
 }
@@ -229,6 +232,7 @@ impl CostLedger {
             output_tokens: max_output_tokens?,
             cached_input_tokens: 0,
             reasoning_tokens: 0,
+            cache_write_input_tokens: 0,
         })
     }
 
@@ -570,6 +574,7 @@ mod tests {
             output_tokens: 1_000,
             cached_input_tokens: 1_000,
             reasoning_tokens: 0,
+            cache_write_input_tokens: 0,
         };
         assert_eq!(p.cost(&u), Some(3_000 + 15_000 + 300));
         // Rounds up fractional micros.

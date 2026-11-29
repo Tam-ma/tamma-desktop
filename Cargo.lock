@@ -1849,6 +1849,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tamma-core",
+ "tamma-mcp",
  "tamma-saqr",
  "tamma-store",
  "tammad",
@@ -1939,6 +1940,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "unicode-normalization",
+]
+
+[[package]]
+name = "tamma-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tamma-core",
+ "tamma-providers",
+ "tammad",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

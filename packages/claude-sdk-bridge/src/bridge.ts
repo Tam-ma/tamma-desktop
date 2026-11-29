@@ -1,0 +1,248 @@
+import {
+  type ApprovalFrame,
+  type OutboundFrame,
+  type StartFrame,
+  PROTOCOL_VERSION,
+  ProtocolError,
+  parseInbound,
+} from "./protocol.js";
+import { AsyncQueue } from "./queue.js";
+import type { CanUseTool, PermissionResult, SdkModule, SdkOptions, SdkQuery, SdkUserMessage } from "./sdk.js";
+
+/** Default bound on how long a tool approval may wait before it is denied. */
+export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
+/** Grace between a cooperative interrupt and a hard abort. */
+export const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
+const ERROR_BUDGET = 2_048;
+
+export interface BridgeIo {
+  /** Inbound lines from the Rust driver (stdin), without trailing newlines. */
+  readonly lines: AsyncIterable<string>;
+  /** Writes one outbound frame (stdout). */
+  write(frame: OutboundFrame): void;
+}
+
+export interface BridgeOptions {
+  readonly loadSdk: () => Promise<{ sdk: SdkModule; version: string | null }>;
+  readonly approvalTimeoutMs?: number;
+  readonly interruptGraceMs?: number;
+}
+
+/** Client-safe, bounded error text. */
+export function errorText(e: unknown): string {
+  const raw = e instanceof Error ? e.message : String(e);
+  return raw.length > ERROR_BUDGET ? `${raw.slice(0, ERROR_BUDGET)}…` : raw;
+}
+
+function userMessage(text: string): SdkUserMessage {
+  return {
+    type: "user",
+    message: { role: "user", content: [{ type: "text", text }] },
+    parent_tool_use_id: null,
+    session_id: "",
+  };
+}
+
+/** Maps a validated `start` frame onto Agent SDK options. */
+export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortController: AbortController): SdkOptions {
+  const mcpServers = Object.fromEntries(
+    Object.entries(start.mcpServers).map(([name, s]) => [
+      name,
+      { type: "stdio" as const, command: s.command, args: [...s.args], env: { ...s.env } },
+    ]),
+  );
+  return {
+    model: start.model,
+    includePartialMessages: start.includePartialMessages,
+    canUseTool,
+    abortController,
+    ...(start.resume === null ? {} : { resume: start.resume }),
+    ...(start.forkSession ? { forkSession: true } : {}),
+    ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+    ...(start.cwd === null ? {} : { cwd: start.cwd }),
+    ...(start.claudeBinary === null ? {} : { pathToClaudeCodeExecutable: start.claudeBinary }),
+  };
+}
+
+interface Pending {
+  readonly input: Record<string, unknown>;
+  readonly resolve: (r: PermissionResult) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Runs one bridge session to completion. Resolves with the process exit code
+ * (0 after a clean `done`, 1 after a fatal error).
+ */
+export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<number> {
+  const approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+  const interruptGraceMs = options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
+  const lines = io.lines[Symbol.asyncIterator]();
+  let failed = false;
+  const fail = (message: string): void => {
+    if (!failed) io.write({ type: "error", message });
+    failed = true;
+  };
+
+  let loaded: { sdk: SdkModule; version: string | null };
+  try {
+    loaded = await options.loadSdk();
+  } catch (e) {
+    fail(errorText(e));
+    io.write({ type: "done" });
+    return 1;
+  }
+  io.write({ type: "ready", protocol: PROTOCOL_VERSION, sdkVersion: loaded.version });
+
+  let start: StartFrame;
+  try {
+    const first = await lines.next();
+    if (first.done) throw new ProtocolError("input ended before `start`");
+    const frame = parseInbound(first.value);
+    if (frame.type !== "start") throw new ProtocolError("the first frame must be `start`");
+    start = frame;
+  } catch (e) {
+    fail(errorText(e));
+    io.write({ type: "done" });
+    return 1;
+  }
+
+  const prompt = new AsyncQueue<SdkUserMessage>();
+  prompt.push(userMessage(start.prompt));
+  const abortController = new AbortController();
+  const pending = new Map<string, Pending>();
+  let nextRequest = 0;
+  let resultSeen = false;
+  let interrupted = false;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const settle = (requestId: string, result: PermissionResult): void => {
+    const p = pending.get(requestId);
+    if (!p) return;
+    pending.delete(requestId);
+    clearTimeout(p.timer);
+    p.resolve(result);
+  };
+  const denyAll = (message: string): void => {
+    for (const id of [...pending.keys()]) settle(id, { behavior: "deny", message });
+  };
+
+  const canUseTool: CanUseTool = (toolName, input, context) =>
+    new Promise<PermissionResult>((resolve) => {
+      nextRequest += 1;
+      const requestId = `a${nextRequest}`;
+      const timer = setTimeout(
+        () => settle(requestId, { behavior: "deny", message: "approval timed out" }),
+        approvalTimeoutMs,
+      );
+      pending.set(requestId, { input, resolve, timer });
+      context.signal.addEventListener(
+        "abort",
+        () => settle(requestId, { behavior: "deny", message: "the turn was cancelled" }),
+        { once: true },
+      );
+      io.write({
+        type: "approval_request",
+        requestId,
+        toolName,
+        input,
+        toolUseId: context.toolUseID ?? null,
+        suggestions: context.suggestions ?? null,
+      });
+    });
+
+  let query: SdkQuery;
+  try {
+    query = loaded.sdk.query({ prompt, options: sdkOptions(start, canUseTool, abortController) });
+  } catch (e) {
+    fail(errorText(e));
+    io.write({ type: "done" });
+    return 1;
+  }
+
+  const interrupt = async (): Promise<void> => {
+    if (interrupted) return;
+    interrupted = true;
+    denyAll("the turn was cancelled");
+    graceTimer = setTimeout(() => abortController.abort(), interruptGraceMs);
+    if (typeof query.interrupt === "function") {
+      try {
+        await query.interrupt();
+      } catch {
+        abortController.abort();
+      }
+    } else {
+      abortController.abort();
+    }
+  };
+
+  const applyApproval = (frame: ApprovalFrame): void => {
+    const p = pending.get(frame.requestId);
+    if (!p) return;
+    if (frame.behavior === "allow") {
+      settle(frame.requestId, {
+        behavior: "allow",
+        updatedInput: p.input,
+        ...(frame.scope === "session" && frame.updatedPermissions !== undefined
+          ? { updatedPermissions: frame.updatedPermissions }
+          : {}),
+      });
+    } else {
+      settle(frame.requestId, { behavior: "deny", message: frame.message ?? "denied by Tamma" });
+    }
+  };
+
+  // Inbound pump: steering, approvals and interrupts while the SDK streams.
+  const pump = (async () => {
+    try {
+      for (;;) {
+        const next = await lines.next();
+        if (next.done) break;
+        if (next.value.trim().length === 0) continue;
+        const frame = parseInbound(next.value);
+        switch (frame.type) {
+          case "user":
+            if (!resultSeen && !interrupted) prompt.push(userMessage(frame.text));
+            break;
+          case "approval":
+            applyApproval(frame);
+            break;
+          case "interrupt":
+            await interrupt();
+            break;
+          case "start":
+            throw new ProtocolError("`start` may only be sent once");
+        }
+      }
+      // The driver closed our input: finish if the turn is done, otherwise stop it.
+      if (!resultSeen) abortController.abort();
+    } catch (e) {
+      fail(errorText(e));
+      abortController.abort();
+    } finally {
+      prompt.close();
+      denyAll("the Tamma session ended");
+    }
+  })();
+
+  try {
+    for await (const message of query) {
+      io.write({ type: "sdk_message", message });
+      if (message.type === "result") {
+        resultSeen = true;
+        // Mirror the Rust stream-json transport: no further input after the result.
+        prompt.close();
+      }
+    }
+  } catch (e) {
+    if (!interrupted && !abortController.signal.aborted) fail(errorText(e));
+  } finally {
+    if (graceTimer !== undefined) clearTimeout(graceTimer);
+    denyAll("the Tamma session ended");
+    prompt.close();
+  }
+  io.write({ type: "done" });
+  // Do not wait on the pump: stdin may stay open until the driver reads `done`.
+  void pump;
+  return failed ? 1 : 0;
+}

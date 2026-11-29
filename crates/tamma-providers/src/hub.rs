@@ -1254,6 +1254,7 @@ impl ProviderHub {
             instance: inst.clone(),
             profile_root: profile.root,
             cwd: None,
+            mcp_servers: Vec::new(),
         })
     }
 
@@ -2128,6 +2129,8 @@ impl ProviderHub {
                     native_thread_id: handoff.target_native_thread_id.clone(),
                     handoff: (handoff.strategy != HandoffStrategy::None).then_some(handoff),
                     max_output_tokens: spec.max_output_tokens,
+                    mcp_servers: Vec::new(),
+                    fork_session: false,
                 };
                 self.save(inner)?;
                 self.emit(events);

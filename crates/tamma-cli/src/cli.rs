@@ -92,6 +92,17 @@ pub enum Command {
     Attach(AttachArgs),
     /// Open TammaDesktop on a workflow (or the inbox).
     Desktop(DesktopArgs),
+    /// Serve Tamma's read-only control-plane tools over MCP stdio (for harnesses like Claude
+    /// Code; attaches to a running tammad, never starts one).
+    Mcp(McpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Comma-separated tool allowlist, or `all` (default: $TAMMA_MCP_TOOLS, then every
+    /// read-only tool).
+    #[arg(long, value_name = "LIST")]
+    pub tools: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -581,6 +592,28 @@ mod tests {
     #[test]
     fn definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn mcp_subcommand_parses_tool_allowlist() {
+        let cli = parse(&[
+            "--home",
+            "/srv/t",
+            "--no-bootstrap",
+            "mcp",
+            "--tools",
+            "all",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Mcp(McpArgs { tools: Some(ref t) })) if t == "all"
+        ));
+        assert!(!cli.is_interactive());
+        assert!(matches!(
+            parse(&["mcp"]).unwrap().command,
+            Some(Command::Mcp(McpArgs { tools: None }))
+        ));
     }
 
     #[test]

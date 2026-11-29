@@ -1,0 +1,227 @@
+/**
+ * Tamma ⇄ `@tamma/claude-sdk-bridge` NDJSON protocol, version 1.
+ *
+ * One JSON object per line in each direction. The Rust Claude driver
+ * (`crates/tamma-providers/src/drivers/claude.rs`, `BridgeWire`) is the only
+ * peer; both sides reject anything they do not understand.
+ *
+ * Inbound (driver → bridge):
+ *   - `start`      exactly once, first: prompt, model, resume/fork, MCP servers
+ *   - `user`       mid-turn steering text
+ *   - `approval`   answer to an `approval_request`
+ *   - `interrupt`  cancel the running turn
+ *
+ * Outbound (bridge → driver):
+ *   - `ready`             protocol + SDK version handshake
+ *   - `sdk_message`       a raw Agent SDK message (same shape as `claude --output-format stream-json`)
+ *   - `approval_request`  the SDK's `canUseTool` callback, awaiting an `approval`
+ *   - `error`             a fatal bridge/SDK failure (client-safe text)
+ *   - `done`              the session ended
+ */
+
+export const PROTOCOL_VERSION = 1;
+
+/** Upper bound on any single inbound line. */
+export const MAX_LINE_BYTES = 4 * 1024 * 1024;
+
+export interface McpStdioServer {
+  readonly type: "stdio";
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+}
+
+export interface StartFrame {
+  readonly type: "start";
+  readonly protocol: number;
+  readonly prompt: string;
+  readonly model: string;
+  readonly resume: string | null;
+  readonly forkSession: boolean;
+  readonly mcpServers: Readonly<Record<string, McpStdioServer>>;
+  readonly cwd: string | null;
+  readonly claudeBinary: string | null;
+  readonly includePartialMessages: boolean;
+}
+
+export interface UserFrame {
+  readonly type: "user";
+  readonly text: string;
+}
+
+export interface ApprovalFrame {
+  readonly type: "approval";
+  readonly requestId: string;
+  readonly behavior: "allow" | "deny";
+  readonly scope?: "once" | "session";
+  readonly message?: string;
+  readonly updatedPermissions?: unknown;
+}
+
+export interface InterruptFrame {
+  readonly type: "interrupt";
+}
+
+export type InboundFrame = StartFrame | UserFrame | ApprovalFrame | InterruptFrame;
+
+export type OutboundFrame =
+  | { readonly type: "ready"; readonly protocol: number; readonly sdkVersion: string | null }
+  | { readonly type: "sdk_message"; readonly message: unknown }
+  | {
+      readonly type: "approval_request";
+      readonly requestId: string;
+      readonly toolName: string;
+      readonly input: unknown;
+      readonly toolUseId: string | null;
+      readonly suggestions: unknown;
+    }
+  | { readonly type: "error"; readonly message: string }
+  | { readonly type: "done" };
+
+/** Raised for any frame that does not match the protocol exactly. */
+export class ProtocolError extends Error {
+  override readonly name = "ProtocolError";
+}
+
+type Json = Record<string, unknown>;
+
+function isObject(v: unknown): v is Json {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function str(o: Json, key: string, opts: { optional?: boolean; nullable?: boolean } = {}): string | null | undefined {
+  const v = o[key];
+  if (v === undefined) {
+    if (opts.optional) return undefined;
+    throw new ProtocolError(`missing field \`${key}\``);
+  }
+  if (v === null && opts.nullable) return null;
+  if (typeof v !== "string") throw new ProtocolError(`field \`${key}\` must be a string`);
+  return v;
+}
+
+function onlyKeys(o: Json, allowed: readonly string[]): void {
+  for (const k of Object.keys(o)) {
+    if (!allowed.includes(k)) throw new ProtocolError(`unknown field \`${k}\``);
+  }
+}
+
+function parseMcpServers(v: unknown): Record<string, McpStdioServer> {
+  if (v === undefined || v === null) return {};
+  if (!isObject(v)) throw new ProtocolError("`mcpServers` must be an object");
+  const out: Record<string, McpStdioServer> = {};
+  for (const [name, raw] of Object.entries(v)) {
+    if (!isObject(raw)) throw new ProtocolError(`MCP server \`${name}\` must be an object`);
+    const command = raw["command"];
+    const args = raw["args"] ?? [];
+    const env = raw["env"] ?? {};
+    if (typeof command !== "string" || command.length === 0) {
+      throw new ProtocolError(`MCP server \`${name}\` needs a command`);
+    }
+    if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
+      throw new ProtocolError(`MCP server \`${name}\` args must be strings`);
+    }
+    if (!isObject(env) || !Object.values(env).every((e) => typeof e === "string")) {
+      throw new ProtocolError(`MCP server \`${name}\` env must map strings to strings`);
+    }
+    out[name] = {
+      type: "stdio",
+      command,
+      args: args as string[],
+      env: env as Record<string, string>,
+    };
+  }
+  return out;
+}
+
+function parseStart(o: Json): StartFrame {
+  onlyKeys(o, [
+    "type",
+    "protocol",
+    "prompt",
+    "model",
+    "resume",
+    "forkSession",
+    "mcpServers",
+    "cwd",
+    "claudeBinary",
+    "includePartialMessages",
+  ]);
+  const protocol = o["protocol"];
+  if (protocol !== PROTOCOL_VERSION) {
+    throw new ProtocolError(`unsupported protocol version ${String(protocol)}`);
+  }
+  const forkSession = o["forkSession"] ?? false;
+  const partial = o["includePartialMessages"] ?? true;
+  if (typeof forkSession !== "boolean" || typeof partial !== "boolean") {
+    throw new ProtocolError("`forkSession` and `includePartialMessages` must be booleans");
+  }
+  const resume = str(o, "resume", { optional: true, nullable: true }) ?? null;
+  if (forkSession && resume === null) {
+    throw new ProtocolError("`forkSession` requires `resume`");
+  }
+  return {
+    type: "start",
+    protocol,
+    prompt: str(o, "prompt") as string,
+    model: str(o, "model") as string,
+    resume,
+    forkSession,
+    mcpServers: parseMcpServers(o["mcpServers"]),
+    cwd: str(o, "cwd", { optional: true, nullable: true }) ?? null,
+    claudeBinary: str(o, "claudeBinary", { optional: true, nullable: true }) ?? null,
+    includePartialMessages: partial,
+  };
+}
+
+function parseApproval(o: Json): ApprovalFrame {
+  onlyKeys(o, ["type", "requestId", "behavior", "scope", "message", "updatedPermissions"]);
+  const behavior = o["behavior"];
+  if (behavior !== "allow" && behavior !== "deny") {
+    throw new ProtocolError("`behavior` must be `allow` or `deny`");
+  }
+  const scope = o["scope"];
+  if (scope !== undefined && scope !== "once" && scope !== "session") {
+    throw new ProtocolError("`scope` must be `once` or `session`");
+  }
+  const message = str(o, "message", { optional: true });
+  return {
+    type: "approval",
+    requestId: str(o, "requestId") as string,
+    behavior,
+    ...(scope === undefined ? {} : { scope }),
+    ...(message === undefined || message === null ? {} : { message }),
+    ...(o["updatedPermissions"] === undefined ? {} : { updatedPermissions: o["updatedPermissions"] }),
+  };
+}
+
+/** Parses and strictly validates one inbound line. */
+export function parseInbound(line: string): InboundFrame {
+  if (line.length > MAX_LINE_BYTES) throw new ProtocolError("frame too large");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch {
+    throw new ProtocolError("frame is not valid JSON");
+  }
+  if (!isObject(raw)) throw new ProtocolError("frame must be a JSON object");
+  switch (raw["type"]) {
+    case "start":
+      return parseStart(raw);
+    case "user":
+      onlyKeys(raw, ["type", "text"]);
+      return { type: "user", text: str(raw, "text") as string };
+    case "approval":
+      return parseApproval(raw);
+    case "interrupt":
+      onlyKeys(raw, ["type"]);
+      return { type: "interrupt" };
+    default:
+      throw new ProtocolError(`unknown frame type \`${String(raw["type"])}\``);
+  }
+}
+
+/** Serializes one outbound frame as a single line. */
+export function encodeOutbound(frame: OutboundFrame): string {
+  return `${JSON.stringify(frame)}\n`;
+}
