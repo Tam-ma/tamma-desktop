@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "customConditions": ["react-native"],
+    "jsx": "react-jsx",
+    "types": ["node"],
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "paths": {
+      "@tamma/document-contracts": ["../../packages/document-contracts/src/index.ts"],
+      "@tamma/relay/*": ["../relay/src/*.ts"]
+    }
+  },
+  "include": ["index.ts", "App.tsx", "src", "test", "vitest.config.mts"]
+}

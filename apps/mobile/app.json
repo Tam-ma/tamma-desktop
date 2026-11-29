@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "Tamma",
+    "slug": "tamma-mobile",
+    "scheme": "tamma",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "bundleIdentifier": "dev.tamma.mobile",
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSSupportsLiveActivities": true,
+        "NSMicrophoneUsageDescription": "Hold to talk records a voice note that is transcribed on this device into an orc prompt you review before sending.",
+        "NSSpeechRecognitionUsageDescription": "Voice notes are transcribed on this device. Cloud dictation stays off unless you opt in under Settings.",
+        "UIBackgroundModes": ["remote-notification"]
+      }
+    },
+    "android": {
+      "package": "dev.tamma.mobile",
+      "permissions": ["CAMERA", "RECORD_AUDIO", "POST_NOTIFICATIONS"]
+    },
+    "plugins": [
+      ["expo-camera", { "cameraPermission": "The camera scans the pairing QR code shown by your workstation." }],
+      "expo-notifications",
+      "expo-secure-store",
+      "expo-sqlite"
+    ]
+  }
+}
