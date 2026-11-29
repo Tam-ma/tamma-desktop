@@ -1,0 +1,297 @@
+//! The provider port: capability inventory, explicit-target admission and routed turns.
+//!
+//! Every thread is its own D3 route (`workflow_id = thread_id`), so the hub's role chains,
+//! admission, quota cooldowns, failover, `ContextHandoff` and native-session coverage apply to
+//! each thread and sub-thread independently. [`HubProviders`] binds the daemon's
+//! [`tamma_providers::ProviderHub`]; [`NoProviders`] is the fail-closed default.
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tamma_core::ErrorCode;
+
+use crate::error::{codes, Result, ThreadsError};
+
+/// One routed turn.
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    /// The thread id (the hub route key).
+    pub route: String,
+    pub role: String,
+    pub project_id: String,
+    pub task: String,
+    pub input: String,
+}
+
+/// The settled outcome of a turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnResult {
+    /// `completed`, `suspended` or `failed`.
+    pub status: String,
+    pub output: String,
+    pub instance_id: Option<String>,
+    pub model: Option<String>,
+    /// The `ContextHandoff` injected into this attempt (D3-5), when any.
+    pub handoff: Option<Value>,
+    /// Per-candidate attempts (more than one means the hub failed over mid-turn).
+    pub attempts: Vec<Value>,
+    pub output_tokens: u64,
+    /// Suspension / failure explanation (no credentials).
+    pub reason: Option<Value>,
+}
+
+/// Provider access used by the thread runtime.
+pub trait ProviderPort: Send + Sync + std::fmt::Debug {
+    /// Every configured account — including disabled, cooling and exhausted ones — with live
+    /// usage. Never carries credentials, environment values or native session ids.
+    fn inventory(&self) -> Result<Vec<Value>>;
+    /// Pins `route` to an explicit `(instance, model)` through hub admission. A denial is an
+    /// error; it never silently reroutes.
+    fn pin(
+        &self,
+        route: &str,
+        role: &str,
+        project_id: &str,
+        instance: &str,
+        model: Option<&str>,
+    ) -> Result<Value>;
+    /// Runs one fenced turn on the route's current (or chain-selected) account.
+    fn turn(&self, req: &TurnRequest) -> Result<TurnResult>;
+}
+
+/// Fail-closed default: no providers are configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoProviders;
+
+fn unavailable() -> ThreadsError {
+    ThreadsError::coded(
+        ErrorCode::Internal,
+        codes::PROVIDERS,
+        "no provider hub is available: agent turns cannot launch",
+    )
+}
+
+impl ProviderPort for NoProviders {
+    fn inventory(&self) -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn pin(&self, _: &str, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<Value> {
+        Err(unavailable())
+    }
+
+    fn turn(&self, _: &TurnRequest) -> Result<TurnResult> {
+        Err(unavailable())
+    }
+}
+
+/// Binds the D3 provider hub.
+#[derive(Debug, Clone)]
+pub struct HubProviders {
+    hub: Arc<tamma_providers::ProviderHub>,
+}
+
+impl HubProviders {
+    pub fn new(hub: Arc<tamma_providers::ProviderHub>) -> Self {
+        HubProviders { hub }
+    }
+}
+
+/// Fields of a hub account view that are safe to expose to `orc` and clients.
+const SAFE_ACCOUNT_FIELDS: &[&str] = &[
+    "instance_id",
+    "driver",
+    "provider",
+    "vendor",
+    "family",
+    "display_name",
+    "account",
+    "plan",
+    "billing",
+    "accent_color",
+    "enabled",
+    "state",
+    "models",
+    "status",
+    "config_generation",
+    "credential_generation",
+];
+
+impl ProviderPort for HubProviders {
+    fn inventory(&self) -> Result<Vec<Value>> {
+        let accounts = self.hub.list(false);
+        let usage = self.hub.quota_snapshot(None)?;
+        let mut out = Vec::new();
+        for a in accounts["accounts"].as_array().cloned().unwrap_or_default() {
+            let mut v = serde_json::Map::new();
+            for f in SAFE_ACCOUNT_FIELDS {
+                if let Some(x) = a.get(*f) {
+                    if !x.is_null() {
+                        v.insert((*f).to_owned(), x.clone());
+                    }
+                }
+            }
+            let id = a["instance_id"].as_str().unwrap_or_default();
+            if let Some(u) = usage["accounts"]
+                .as_array()
+                .and_then(|l| l.iter().find(|u| u["instance_id"].as_str() == Some(id)))
+            {
+                v.insert("usage".into(), usage_view(u));
+            }
+            out.push(Value::Object(v));
+        }
+        Ok(out)
+    }
+
+    fn pin(
+        &self,
+        route: &str,
+        role: &str,
+        project_id: &str,
+        instance: &str,
+        model: Option<&str>,
+    ) -> Result<Value> {
+        let spec: tamma_providers::hub::RouteSpec = serde_json::from_value(json!({
+            "workflow_id": route,
+            "project_id": project_id,
+            "role": role,
+            "task": format!("pin {role}"),
+            "target_instance_id": instance,
+            "target_model": model,
+        }))
+        .map_err(|e| ThreadsError::invalid(format!("route spec: {e}")))?;
+        let v = self.hub.select(spec).map_err(|e| {
+            let mut err = ThreadsError::conflict(
+                codes::ADMISSION_DENIED,
+                format!(
+                    "explicit target `{instance}` was not admitted: {}",
+                    e.message
+                ),
+            );
+            if let Some(d) = e.data {
+                err = err.with_detail(json!({"admission": d}));
+            }
+            err
+        })?;
+        Ok(v)
+    }
+
+    fn turn(&self, req: &TurnRequest) -> Result<TurnResult> {
+        let spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+            "workflow_id": req.route,
+            "input": req.input,
+            "project_id": req.project_id,
+            "role": req.role,
+            "task": tamma_core::redact::sanitize(&req.task, 120),
+            "max_output_tokens": 8192,
+        }))
+        .map_err(|e| ThreadsError::invalid(format!("turn spec: {e}")))?;
+        let v = self.hub.run_turn(spec)?;
+        let status = v["status"].as_str().unwrap_or("failed").to_owned();
+        let reason = (status != "completed").then(|| {
+            json!({
+                "status": status,
+                "reason": v["suspension"]["reason"].clone(),
+                "detail": v["suspension"]["detail"].clone(),
+                "next_eligible_at_ms": v["suspension"]["next_eligible_at_ms"].clone(),
+            })
+        });
+        Ok(TurnResult {
+            output: v["output"].as_str().unwrap_or_default().to_owned(),
+            instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
+            model: v["selected"]["model"].as_str().map(str::to_owned),
+            handoff: v.get("handoff").filter(|h| !h.is_null()).map(handoff_view),
+            attempts: v["attempts"].as_array().cloned().unwrap_or_default(),
+            output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
+            status,
+            reason,
+        })
+    }
+}
+
+/// The inspectable part of a `ContextHandoff`: strategy, coverage and a bounded summary. The
+/// native session handle stays private to the hub.
+fn handoff_view(h: &Value) -> Value {
+    json!({
+        "handoff_id": h["handoff_id"],
+        "target_instance_id": h["target_instance_id"],
+        "strategy": h["strategy"],
+        "covered_runs": h["covered_runs"],
+        "through_ordinal": h["through_ordinal"],
+        "generator": h["generator"],
+        "summary": h["summary"].as_str().map(|s| tamma_core::redact::sanitize(s, 4096)),
+        "resumes_native_session": h["target_native_thread_id"].is_string(),
+    })
+}
+
+/// Remaining session / weekly percentages with freshness (verified observations only).
+fn usage_view(u: &Value) -> Value {
+    let mut session = Value::Null;
+    let mut weekly = Value::Null;
+    for w in u["windows"].as_array().cloned().unwrap_or_default() {
+        let used = w["used_percent"].as_f64();
+        let view = json!({
+            "remaining_pct": used.map(|p| (100.0 - p).clamp(0.0, 100.0)),
+            "resets_at_ms": w["resets_at_ms"],
+            "badge": w["badge"],
+            "model_scope": w["model_scope"],
+        });
+        match w["kind"].as_str() {
+            Some("session") if session.is_null() => session = view,
+            Some("weekly") if weekly.is_null() => weekly = view,
+            _ => {}
+        }
+    }
+    json!({
+        "status": u["status"],
+        "session": session,
+        "weekly": weekly,
+        "checked_at_ms": u["checked_at_ms"],
+        "stale": u["stale"],
+        "unavailable": u["unavailable"],
+        "circuit_open_until_ms": u["circuit_open_until_ms"],
+    })
+}
+
+/// Canonical model family (independence unit for review panels). Aliases and several accounts
+/// of the same vendor collapse to one family.
+pub fn model_family(model: &str, vendor: Option<&str>) -> String {
+    let m = model.to_ascii_lowercase();
+    let m = m.rsplit('/').next().unwrap_or(&m);
+    let table: &[(&[&str], &str)] = &[
+        (&["claude", "opus", "sonnet", "haiku", "fable"], "anthropic"),
+        (&["gpt", "o1", "o3", "o4", "codex", "sol"], "openai"),
+        (&["gemini", "gemma"], "google"),
+        (&["kimi", "moonshot"], "moonshot"),
+        (&["glm", "zhipu"], "zhipu"),
+        (&["deepseek"], "deepseek"),
+        (&["qwen"], "alibaba"),
+        (&["llama"], "meta"),
+        (&["mistral", "codestral", "devstral"], "mistral"),
+        (&["grok"], "xai"),
+    ];
+    for (prefixes, family) in table {
+        if prefixes.iter().any(|p| m.starts_with(p)) {
+            return (*family).to_owned();
+        }
+    }
+    vendor.unwrap_or("unknown").to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_family;
+
+    #[test]
+    fn families_collapse_aliases_and_accounts() {
+        assert_eq!(
+            model_family("claude-opus-5-5", Some("anthropic")),
+            "anthropic"
+        );
+        assert_eq!(model_family("anthropic/claude-sonnet", None), "anthropic");
+        assert_eq!(model_family("gpt-6.2-astra", Some("openai")), "openai");
+        assert_eq!(model_family("glm-5.3", Some("glm")), "zhipu");
+        assert_eq!(model_family("kimi-k3.1-pro", None), "moonshot");
+        assert_eq!(model_family("mystery", Some("Local")), "local");
+    }
+}

@@ -1,0 +1,454 @@
+//! The [`Threads`] service object the daemon owns.
+//!
+//! Every JSON method runs synchronously on a daemon blocking thread. Domain rows, receipts and
+//! their DCB events commit together in one `BEGIN IMMEDIATE` transaction and are then drained
+//! to the event store. Side effects (provider turns, worktree checkouts and removals, config
+//! file writes) always happen **after** the transaction recording the intent commits.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use tamma_core::ErrorCode;
+
+use crate::error::{codes, Result, ThreadsError};
+use crate::events::{self, EventSink};
+use crate::import::TrustedKey;
+use crate::providers::{NoProviders, ProviderPort};
+
+/// The Action Catalog port (the daemon wires the D4 autonomy policy in). Returns
+/// `automated`, `human` or `denied`.
+pub trait Governance: Send + Sync + std::fmt::Debug {
+    fn decide(&self, action_key: &str) -> &'static str;
+}
+
+/// Default: only the catalog's own governance floors apply.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CatalogGovernance;
+
+impl Governance for CatalogGovernance {
+    fn decide(&self, _action_key: &str) -> &'static str {
+        "automated"
+    }
+}
+
+/// Test-only crash injection points.
+pub const FAULT_POINTS: &[&str] = &[
+    // Commit a child notice but "crash" before the parent wake is processed.
+    "wake.before_process",
+    // Commit an attempt intent but "crash" before the provider turn runs.
+    "drive.before_turn",
+];
+
+/// Armed fault points (each hit consumes one arm).
+#[derive(Debug, Default)]
+pub struct Faults {
+    armed: Mutex<HashMap<String, u32>>,
+}
+
+impl Faults {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn arm(&self, point: &str, times: u32) {
+        self.armed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(point.to_owned(), times);
+    }
+
+    pub(crate) fn hit(&self, point: &str) -> bool {
+        let mut map = self.armed.lock().unwrap_or_else(|p| p.into_inner());
+        match map.get_mut(point) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Starts a background drive of one thread (the daemon wires a blocking-pool spawner).
+pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Thread runtime settings.
+#[derive(Clone)]
+pub struct ThreadsConfig {
+    /// `TAMMA_HOME/threads` (holds `threads.sqlite` and scratch workspaces).
+    pub root: PathBuf,
+    /// The global config layer root (`~/.tamma`, i.e. `TAMMA_HOME`).
+    pub global_dir: Option<PathBuf>,
+    pub providers: Arc<dyn ProviderPort>,
+    /// Git worktree service for `worktree` isolation; `None` disables it.
+    pub workspace: Option<Arc<tamma_git::Workspace>>,
+    pub governance: Arc<dyn Governance>,
+    /// Kick queued work onto a background drive automatically (`false` = explicit
+    /// `thread.drive`, used for deterministic step-through and tests).
+    pub auto_drive: bool,
+    /// Trusted exporter keys for `tamma-local-export-v1` archives.
+    pub trusted_import_keys: Vec<TrustedKey>,
+    pub faults: Arc<Faults>,
+}
+
+impl std::fmt::Debug for ThreadsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadsConfig")
+            .field("root", &self.root)
+            .field("auto_drive", &self.auto_drive)
+            .field("trusted_import_keys", &self.trusted_import_keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ThreadsConfig {
+    pub fn new(root: PathBuf) -> Self {
+        ThreadsConfig {
+            root,
+            global_dir: None,
+            providers: Arc::new(NoProviders),
+            workspace: None,
+            governance: Arc::new(CatalogGovernance),
+            auto_drive: true,
+            trusted_import_keys: Vec::new(),
+            faults: Faults::new(),
+        }
+    }
+
+    /// `TAMMA_HOME/threads`, with `TAMMA_HOME` as the global config layer and trusted import
+    /// keys read from `TAMMA_HOME/import-trust.toml` when present.
+    pub fn for_state_root(root: &tamma_core::StateRoot) -> Self {
+        let mut cfg = Self::new(root.path().join("threads"));
+        cfg.global_dir = Some(root.path().to_path_buf());
+        cfg.trusted_import_keys =
+            crate::import::load_trust_file(&root.path().join("import-trust.toml"));
+        cfg
+    }
+}
+
+/// Methods served by the thread runtime.
+pub const METHODS: &[&str] = &[
+    "import.legacy_v1",
+    "import.status",
+    "import.reauth.complete",
+    "thread.create",
+    "thread.list",
+    "thread.get",
+    "thread.tree",
+    "thread.delegate",
+    "thread.panel",
+    "thread.steer",
+    "thread.queue",
+    "thread.send",
+    "thread.interrupt",
+    "thread.respond",
+    "thread.cancel",
+    "thread.merge_back",
+    "thread.capabilities",
+    "thread.switch_provider",
+    "thread.drive",
+    "config.resolve",
+    "config.layers",
+    "config.validate",
+    "config.set_local",
+    "config.reset_section",
+    "config.provenance",
+    "config.mounts",
+];
+
+/// The thread runtime.
+pub struct Threads {
+    pub(crate) cfg: ThreadsConfig,
+    conn: Mutex<Connection>,
+    sink: EventSink,
+    flush_lock: Mutex<()>,
+    pub(crate) driving: Mutex<HashSet<String>>,
+    kicker: Mutex<Option<Kicker>>,
+    /// Serializes config file writes (local.toml) per daemon.
+    pub(crate) config_lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for Threads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Threads")
+            .field("root", &self.cfg.root)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn parse<T: DeserializeOwned>(raw: Value) -> Result<T> {
+    let raw = if raw.is_null() { json!({}) } else { raw };
+    serde_json::from_value(raw).map_err(|e| ThreadsError::invalid(format!("invalid params: {e}")))
+}
+
+/// Canonical request digest for receipts.
+pub(crate) fn digest(v: &Value) -> String {
+    tamma_workflows::canonical::content_digest(v)
+}
+
+/// A short, non-reversible label for a local path (events never carry paths).
+pub(crate) fn path_label(p: &Path) -> String {
+    crate::config::sha256_hex(p.to_string_lossy().as_bytes())[..12].to_owned()
+}
+
+/// Canonicalizes a caller-supplied directory.
+pub(crate) fn canonical_dir(raw: &str, what: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(raw);
+    if !p.is_absolute() {
+        return Err(ThreadsError::invalid(format!(
+            "{what} must be an absolute path"
+        )));
+    }
+    let c = std::fs::canonicalize(&p)
+        .map_err(|_| ThreadsError::invalid(format!("{what} does not exist")))?;
+    if !c.is_dir() {
+        return Err(ThreadsError::invalid(format!("{what} is not a directory")));
+    }
+    Ok(c)
+}
+
+impl Threads {
+    pub fn open(cfg: ThreadsConfig, sink: EventSink) -> Result<Self> {
+        std::fs::create_dir_all(&cfg.root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cfg.root, std::fs::Permissions::from_mode(0o700));
+        }
+        let conn = crate::db::open(&cfg.root.join("threads.sqlite"))?;
+        Ok(Threads {
+            cfg,
+            conn: Mutex::new(conn),
+            sink,
+            flush_lock: Mutex::new(()),
+            driving: Mutex::new(HashSet::new()),
+            kicker: Mutex::new(None),
+            config_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn handles(method: &str) -> bool {
+        METHODS.contains(&method)
+    }
+
+    /// Wires the background drive spawner.
+    pub fn set_kicker(&self, kicker: Kicker) {
+        *self.kicker.lock().unwrap_or_else(|p| p.into_inner()) = Some(kicker);
+    }
+
+    pub fn config(&self) -> &ThreadsConfig {
+        &self.cfg
+    }
+
+    /// Dispatches one JSON-RPC method.
+    pub fn call(&self, method: &str, principal: &str, raw: Value) -> Result<Value> {
+        match method {
+            "import.legacy_v1" => self.import_legacy_v1(raw),
+            "import.status" => self.import_status(raw),
+            "import.reauth.complete" => self.import_reauth_complete(raw),
+            "thread.create" => self.thread_create(raw, principal),
+            "thread.list" => self.thread_list(raw),
+            "thread.get" => self.thread_get(raw),
+            "thread.tree" => self.thread_tree(raw),
+            "thread.delegate" => self.thread_delegate(raw, principal),
+            "thread.panel" => self.thread_panel(raw, principal),
+            "thread.steer" => self.thread_steer(raw),
+            "thread.queue" => self.thread_queue(raw),
+            "thread.send" => self.thread_send(raw),
+            "thread.interrupt" => self.thread_interrupt(raw),
+            "thread.respond" => self.thread_respond(raw, principal),
+            "thread.cancel" => self.thread_cancel(raw, principal),
+            "thread.merge_back" => self.thread_merge_back(raw),
+            "thread.capabilities" => self.thread_capabilities(raw),
+            "thread.switch_provider" => self.thread_switch_provider(raw),
+            "thread.drive" => self.thread_drive(raw),
+            "config.resolve" => self.config_resolve(raw),
+            "config.layers" => self.config_layers(raw),
+            "config.validate" => self.config_validate(raw),
+            "config.set_local" => self.config_set_local(raw),
+            "config.reset_section" => self.config_reset_section(raw),
+            "config.provenance" => self.config_provenance(raw),
+            "config.mounts" => self.config_mounts(raw),
+            other => Err(ThreadsError::new(
+                ErrorCode::MethodNotFound,
+                format!("unknown method `{other}`"),
+            )),
+        }
+    }
+
+    /// Restart recovery: in-flight attempts are sealed `interrupted` and their messages
+    /// re-queued (generation-fenced), pending worktree checkouts are reconciled, undelivered
+    /// child notices are woken again and committed events are redelivered. Unresolved
+    /// approvals are left exactly as they were.
+    pub fn recover(&self) -> Result<Value> {
+        let now = tamma_core::now_rfc3339();
+        let (interrupted, requeue) = self.tx(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT attempt_id, thread_id, message_id FROM thread_attempts WHERE state = 'running'",
+            )?;
+            let rows: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            let mut threads = Vec::new();
+            for (attempt, thread, message) in &rows {
+                tx.execute(
+                    "UPDATE thread_attempts SET state = 'interrupted', finished_at = ?2 WHERE attempt_id = ?1",
+                    params![attempt, now],
+                )?;
+                tx.execute(
+                    "UPDATE thread_messages SET state = 'queued', attempt_id = NULL WHERE message_id = ?1 AND state = 'active'",
+                    [message],
+                )?;
+                tx.execute(
+                    "UPDATE threads SET generation = generation + 1, updated_at = ?2 WHERE thread_id = ?1",
+                    params![thread, now],
+                )?;
+                events::ev(
+                    "THREAD.ATTEMPT.INTERRUPTED",
+                    json!({"threadId": thread, "attemptId": attempt, "reason": "daemon_restart"}),
+                )
+                .tag("threadId", thread)
+                .emit(tx)?;
+                threads.push(thread.clone());
+            }
+            Ok((rows.len(), threads))
+        })?;
+        let checkouts = self.reconcile_pending_checkouts()?;
+        let woken = self.process_wakes()?;
+        self.flush();
+        if self.cfg.auto_drive {
+            for t in requeue {
+                self.kick(&t);
+            }
+        }
+        Ok(json!({
+            "interrupted_attempts": interrupted,
+            "reconciled_checkouts": checkouts,
+            "woken_parents": woken,
+        }))
+    }
+
+    /// Drains committed events to the sink in commit order.
+    pub fn flush(&self) {
+        let _guard = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let batch = match self.read(|c| events::pending(c, 128)) {
+                Ok(b) => b,
+                Err(_) => return,
+            };
+            if batch.is_empty() {
+                return;
+            }
+            for (id, e) in batch {
+                if let Err(err) = (self.sink)(&e) {
+                    tracing::warn!(error = %err, "thread event delivery deferred");
+                    return;
+                }
+                if self.read(|c| events::mark_delivered(c, id)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Undelivered outbox rows (diagnostics / tests).
+    pub fn outbox_pending(&self) -> Result<usize> {
+        self.read(|c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_outbox WHERE delivered_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
+    }
+
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        f(&conn)
+    }
+
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction, then drains the event outbox.
+    pub(crate) fn tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let out = {
+            let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            out
+        };
+        self.flush();
+        Ok(out)
+    }
+
+    /// Kicks a background drive when auto-drive is on and a spawner is wired.
+    pub(crate) fn kick(&self, thread_id: &str) {
+        if !self.cfg.auto_drive {
+            return;
+        }
+        let k = self
+            .kicker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(k) = k {
+            k(thread_id.to_owned());
+        }
+    }
+
+    pub(crate) fn faults(&self) -> &Faults {
+        &self.cfg.faults
+    }
+}
+
+/// Looks up a stored receipt for `(scope, command_id)`. Same digest → the stored response;
+/// a different digest → ID reuse.
+pub(crate) fn receipt_lookup(
+    conn: &Connection,
+    scope: &str,
+    command_id: &str,
+    params: &Value,
+) -> Result<(String, Option<Value>)> {
+    let d = digest(params);
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT digest, response FROM receipts WHERE scope = ?1 AND command_id = ?2",
+            params![scope, command_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((stored, _)) if stored != d => Err(ThreadsError::conflict(
+            codes::COMMAND_REUSE,
+            "command_id was reused with a different request",
+        )),
+        Some((_, response)) => Ok((d, Some(serde_json::from_str(&response)?))),
+        None => Ok((d, None)),
+    }
+}
+
+pub(crate) fn receipt_store(
+    conn: &Connection,
+    scope: &str,
+    command_id: &str,
+    digest: &str,
+    response: &Value,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            scope,
+            command_id,
+            digest,
+            serde_json::to_string(response)?,
+            tamma_core::now_rfc3339()
+        ],
+    )?;
+    Ok(())
+}

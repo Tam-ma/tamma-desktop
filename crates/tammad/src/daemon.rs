@@ -59,6 +59,10 @@ pub struct DaemonConfig {
     /// defaults to an offline stub; effects are governed by the D4 Action Catalog whenever the
     /// workflow runtime is open.
     pub connectors: tamma_connectors::ConnectorsConfig,
+    /// Thread runtime settings (default `TAMMA_HOME/threads`, global catalog layer
+    /// `TAMMA_HOME`, trusted import keys from `TAMMA_HOME/import-trust.toml`). The daemon
+    /// binds its provider hub, Git workspace and D4 governance when they are open.
+    pub threads: tamma_threads::ThreadsConfig,
 }
 
 impl DaemonConfig {
@@ -76,6 +80,7 @@ impl DaemonConfig {
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
             connectors: tamma_connectors::ConnectorsConfig::for_state_root(&state_root),
+            threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             state_root,
         }
     }
@@ -191,6 +196,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         &store,
         &config,
         server_state.workspace.clone(),
+        server_state.workflows.clone(),
+    )
+    .await;
+    server_state.threads = open_threads(
+        &store,
+        &config,
+        server_state.workspace.clone(),
+        server_state.providers.clone(),
         server_state.workflows.clone(),
     )
     .await;
@@ -383,6 +396,60 @@ async fn open_connectors(
     }
 }
 
+/// Opens the thread runtime and runs its restart recovery: in-flight attempts are sealed and
+/// re-queued, pending checkouts reconciled, undelivered child notices wake their parents and
+/// committed events are redelivered. A corrupt thread database disables the D9 methods
+/// instead of failing daemon startup.
+async fn open_threads(
+    store: &Store,
+    config: &DaemonConfig,
+    workspace: Option<Arc<tamma_git::Workspace>>,
+    providers: Option<Arc<tamma_providers::ProviderHub>>,
+    workflows: Option<Arc<tamma_workflows::Workflows>>,
+) -> Option<Arc<tamma_threads::Threads>> {
+    let mut cfg = config.threads.clone();
+    if cfg.workspace.is_none() {
+        cfg.workspace = workspace;
+    }
+    if let Some(hub) = providers {
+        cfg.providers = Arc::new(tamma_threads::HubProviders::new(hub));
+    }
+    if let Some(wf) = &workflows {
+        cfg.governance = Arc::new(crate::ipc::ThreadGovernance(Arc::downgrade(wf)));
+    }
+    let sink = tamma_threads::store_sink(store.clone());
+    let handle = tokio::runtime::Handle::current();
+    let opened = tokio::task::spawn_blocking(move || {
+        let svc = Arc::new(tamma_threads::Threads::open(cfg, sink)?);
+        svc.set_kicker(crate::ipc::thread_kicker(&svc, handle));
+        let report = svc.recover()?;
+        Ok::<_, tamma_threads::ThreadsError>((svc, report))
+    })
+    .await;
+    match opened {
+        Ok(Ok((svc, report))) => {
+            tracing::info!(
+                interrupted = report["interrupted_attempts"].as_u64().unwrap_or(0),
+                woken = report["woken_parents"].as_u64().unwrap_or(0),
+                checkouts = report["reconciled_checkouts"].as_u64().unwrap_or(0),
+                "thread runtime recovered"
+            );
+            Some(svc)
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "threads disabled"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "thread startup task failed");
+            None
+        }
+    }
+}
+
 /// Restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
 /// redelivery, resuming interrupted workflows) and the schedule ticker, both off the request
 /// path.
@@ -486,6 +553,9 @@ async fn serve(
     }
     if let Some(c) = state.connectors.clone() {
         let _ = tokio::task::spawn_blocking(move || c.flush()).await;
+    }
+    if let Some(t) = state.threads.clone() {
+        let _ = tokio::task::spawn_blocking(move || t.flush()).await;
     }
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;

@@ -1,0 +1,2069 @@
+//! D9-1: the durable thread / sub-thread tree.
+//!
+//! * Every tree transition commits **before** its side effect (provider turn, worktree
+//!   checkout or removal) and is generation-fenced: a stale attempt's result is discarded.
+//! * Children signal parents through durable `child_notices` written atomically with the child
+//!   transition, plus a uniquely keyed `wake_effects` row. Wakes are drained after commit, on
+//!   startup ([`Threads::recover`]) and never by polling; a crash between commit and delivery
+//!   re-delivers exactly once (consumed notices are recorded).
+//! * Message modes: `queue` is a durable FIFO; `steer` lands on the running turn (or the next
+//!   boundary for adapters without a live steer channel) and is silently mirrored into the
+//!   parent's context — zero parent turns and tokens; `restart` / `interrupt` seals the active
+//!   attempt and fences its callbacks; `auto` reports the mode it chose.
+//! * Cancellation fences the whole subtree in one transaction, then settles checkouts:
+//!   dirty or foreign content is preserved and every cleanup outcome stays inspectable.
+
+use std::path::PathBuf;
+
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use crate::config::{self, Resolved};
+use crate::error::{codes, Result, ThreadsError};
+use crate::events::ev;
+use crate::providers::{model_family, TurnRequest, TurnResult};
+use crate::service::{canonical_dir, parse, receipt_lookup, receipt_store, Threads};
+
+/// Every work state.
+pub const WORK_STATES: &[&str] = &[
+    "idle",
+    "working",
+    "waiting_for_children",
+    "waiting_for_approval",
+    "waiting_for_ci",
+    "completed",
+    "failed",
+    "cancelled",
+];
+
+pub fn is_terminal(state: &str) -> bool {
+    matches!(state, "completed" | "failed" | "cancelled")
+}
+
+/// The desktop `SubThreadStatus` for a work state.
+pub fn desktop_status(state: &str) -> &'static str {
+    match state {
+        "idle" | "working" => "running",
+        "waiting_for_children" | "waiting_for_approval" | "waiting_for_ci" => "waiting",
+        "failed" => "error",
+        _ => "done",
+    }
+}
+
+/// Bounded text for summaries and events.
+pub(crate) fn clip(s: &str, n: usize) -> String {
+    tamma_core::redact::sanitize(s, n)
+}
+
+pub(crate) fn now() -> String {
+    tamma_core::now_rfc3339()
+}
+
+/// One persisted thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadRow {
+    pub thread_id: String,
+    pub parent_thread_id: Option<String>,
+    pub root_thread_id: String,
+    pub root_workflow_id: Option<String>,
+    pub project_id: String,
+    pub kind: String,
+    pub role_id: String,
+    pub title: String,
+    pub task: String,
+    pub provider_instance_id: Option<String>,
+    pub model_id: Option<String>,
+    pub target_instance_id: Option<String>,
+    pub options: Value,
+    pub workspace_mode: String,
+    pub workspace_state: String,
+    pub repo_path: Option<String>,
+    pub base_ref: Option<String>,
+    pub worktree_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub work_state: String,
+    pub autonomy_level: u8,
+    pub depth: u32,
+    pub generation: i64,
+    pub cancel_fenced: bool,
+    pub requires_approval: bool,
+    pub one_shot: bool,
+    pub panel_id: Option<String>,
+    pub family: Option<String>,
+    pub fork_of: Option<String>,
+    pub fork_point: Option<i64>,
+    pub turns: i64,
+    pub tokens: i64,
+    pub summary: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub(crate) const THREAD_COLS: &str = "thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind, role_id, title, task, provider_instance_id, model_id, target_instance_id, options, workspace_mode, workspace_state, repo_path, base_ref, worktree_id, worktree_path, branch, work_state, autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot, panel_id, family, fork_of, fork_point, turns, tokens, summary, last_error, created_at, updated_at";
+
+impl ThreadRow {
+    fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        let options: String = r.get(12)?;
+        Ok(ThreadRow {
+            thread_id: r.get(0)?,
+            parent_thread_id: r.get(1)?,
+            root_thread_id: r.get(2)?,
+            root_workflow_id: r.get(3)?,
+            project_id: r.get(4)?,
+            kind: r.get(5)?,
+            role_id: r.get(6)?,
+            title: r.get(7)?,
+            task: r.get(8)?,
+            provider_instance_id: r.get(9)?,
+            model_id: r.get(10)?,
+            target_instance_id: r.get(11)?,
+            options: serde_json::from_str(&options).unwrap_or_else(|_| json!({})),
+            workspace_mode: r.get(13)?,
+            workspace_state: r.get(14)?,
+            repo_path: r.get(15)?,
+            base_ref: r.get(16)?,
+            worktree_id: r.get(17)?,
+            worktree_path: r.get(18)?,
+            branch: r.get(19)?,
+            work_state: r.get(20)?,
+            autonomy_level: u8::try_from(r.get::<_, i64>(21)?).unwrap_or(70),
+            depth: u32::try_from(r.get::<_, i64>(22)?).unwrap_or(0),
+            generation: r.get(23)?,
+            cancel_fenced: r.get::<_, i64>(24)? != 0,
+            requires_approval: r.get::<_, i64>(25)? != 0,
+            one_shot: r.get::<_, i64>(26)? != 0,
+            panel_id: r.get(27)?,
+            family: r.get(28)?,
+            fork_of: r.get(29)?,
+            fork_point: r.get(30)?,
+            turns: r.get(31)?,
+            tokens: r.get(32)?,
+            summary: r.get(33)?,
+            last_error: r.get(34)?,
+            created_at: r.get(35)?,
+            updated_at: r.get(36)?,
+        })
+    }
+
+    /// The RPC view (local clients only; never an event payload).
+    pub fn view(&self) -> Value {
+        json!({
+            "thread_id": self.thread_id,
+            "parent_thread_id": self.parent_thread_id,
+            "root_thread_id": self.root_thread_id,
+            "root_workflow_id": self.root_workflow_id,
+            "project_id": self.project_id,
+            "kind": self.kind,
+            "role_id": self.role_id,
+            "title": self.title,
+            "task": self.task,
+            "provider_instance_id": self.provider_instance_id,
+            "model_id": self.model_id,
+            "target_instance_id": self.target_instance_id,
+            "options": self.options,
+            "workspace_mode": self.workspace_mode,
+            "workspace_state": self.workspace_state,
+            "repo_path": self.repo_path,
+            "base_ref": self.base_ref,
+            "worktree_id": self.worktree_id,
+            "worktree_path": self.worktree_path,
+            "branch": self.branch,
+            "work_state": self.work_state,
+            "status": desktop_status(&self.work_state),
+            "autonomy_level": self.autonomy_level,
+            "depth": self.depth,
+            "generation": self.generation,
+            "cancel_fenced": self.cancel_fenced,
+            "requires_approval": self.requires_approval,
+            "panel_id": self.panel_id,
+            "family": self.family,
+            "fork_of": self.fork_of,
+            "fork_point": self.fork_point,
+            "turns": self.turns,
+            "tokens": self.tokens,
+            "summary": self.summary,
+            "last_error": self.last_error,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        })
+    }
+
+    pub fn is_child(&self) -> bool {
+        self.parent_thread_id.is_some()
+    }
+}
+
+pub(crate) fn load_thread(conn: &Connection, id: &str) -> Result<ThreadRow> {
+    conn.query_row(
+        &format!("SELECT {THREAD_COLS} FROM threads WHERE thread_id = ?1"),
+        [id],
+        ThreadRow::from_row,
+    )
+    .optional()?
+    .ok_or_else(|| ThreadsError::not_found(format!("thread `{}` does not exist", clip(id, 64))))
+}
+
+fn children(conn: &Connection, parent: &str) -> Result<Vec<ThreadRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {THREAD_COLS} FROM threads WHERE parent_thread_id = ?1 ORDER BY created_at, thread_id"
+    ))?;
+    let rows = stmt
+        .query_map([parent], ThreadRow::from_row)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The subtree rooted at `id` (inclusive), parents before children.
+pub(crate) fn subtree(conn: &Connection, id: &str) -> Result<Vec<ThreadRow>> {
+    let mut out = vec![load_thread(conn, id)?];
+    let mut i = 0;
+    while i < out.len() {
+        let kids = children(conn, &out[i].thread_id)?;
+        out.extend(kids);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Emits `THREAD.STATE.CHANGED` (+ the desktop `SUBTHREAD.STATUS.CHANGED` for children).
+pub(crate) fn set_state(tx: &Transaction<'_>, row: &mut ThreadRow, to: &str) -> Result<()> {
+    if row.work_state == to {
+        return Ok(());
+    }
+    let from = std::mem::replace(&mut row.work_state, to.to_owned());
+    row.updated_at = now();
+    tx.execute(
+        "UPDATE threads SET work_state = ?2, updated_at = ?3 WHERE thread_id = ?1",
+        params![row.thread_id, to, row.updated_at],
+    )?;
+    ev(
+        "THREAD.STATE.CHANGED",
+        json!({
+            "threadId": row.thread_id,
+            "parentThreadId": row.parent_thread_id,
+            "from": from,
+            "to": to,
+            "generation": row.generation,
+        }),
+    )
+    .tag("threadId", &row.thread_id)
+    .tag_opt("parentThreadId", row.parent_thread_id.as_deref())
+    .tag("projectId", &row.project_id)
+    .tag_opt("workflowId", row.root_workflow_id.as_deref())
+    .emit(tx)?;
+    if row.is_child() {
+        ev(
+            "SUBTHREAD.STATUS.CHANGED",
+            json!({
+                "subThreadId": row.thread_id,
+                "projectId": row.project_id,
+                "agent": row.role_id,
+                "title": row.title,
+                "status": desktop_status(to),
+                "workState": to,
+            }),
+        )
+        .tag("threadId", &row.thread_id)
+        .tag("projectId", &row.project_id)
+        .emit(tx)?;
+    }
+    Ok(())
+}
+
+/// Writes a durable child → parent notice and its uniquely keyed wake effect in the caller's
+/// transaction (the parent wait boundary and the notice commit together).
+pub(crate) fn notify_parent(
+    tx: &Transaction<'_>,
+    child: &ThreadRow,
+    kind: &str,
+    payload: Value,
+) -> Result<()> {
+    let Some(parent) = &child.parent_thread_id else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT INTO child_notices (parent_thread_id, child_thread_id, kind, payload, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            parent,
+            child.thread_id,
+            kind,
+            serde_json::to_string(&payload)?,
+            now()
+        ],
+    )?;
+    let notice_id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT OR IGNORE INTO wake_effects (effect_key, parent_thread_id, high_water, state, created_at)
+         VALUES (?1, ?2, ?3, 'pending', ?4)",
+        params![format!("wake:{parent}:{notice_id}"), parent, notice_id, now()],
+    )?;
+    ev(
+        "THREAD.CHILD.SIGNALLED",
+        json!({
+            "parentThreadId": parent,
+            "childThreadId": child.thread_id,
+            "noticeId": notice_id,
+            "kind": kind,
+        }),
+    )
+    .tag("threadId", parent)
+    .tag("childThreadId", &child.thread_id)
+    .tag("projectId", &child.project_id)
+    .emit(tx)?;
+    Ok(())
+}
+
+fn active_children(conn: &Connection, parent: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM threads WHERE parent_thread_id = ?1
+           AND work_state NOT IN ('completed', 'failed', 'cancelled')",
+        [parent],
+        |r| r.get(0),
+    )?)
+}
+
+fn queued_count(conn: &Connection, thread: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ?1 AND state = 'queued'",
+        [thread],
+        |r| r.get(0),
+    )?)
+}
+
+fn next_ordinal(conn: &Connection, thread: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM thread_messages WHERE thread_id = ?1",
+        [thread],
+        |r| r.get(0),
+    )?)
+}
+
+/// Appends a message; returns `(message_id, ordinal)`.
+pub(crate) fn enqueue(
+    tx: &Transaction<'_>,
+    row: &ThreadRow,
+    mode: &str,
+    body: &str,
+    state: &str,
+) -> Result<(String, i64)> {
+    let id = Uuid::now_v7().to_string();
+    let ordinal = next_ordinal(tx, &row.thread_id)?;
+    tx.execute(
+        "INSERT INTO thread_messages (message_id, thread_id, ordinal, mode, body, state, generation, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![id, row.thread_id, ordinal, mode, body, state, row.generation, now()],
+    )?;
+    Ok((id, ordinal))
+}
+
+/// What a thread does once its queue is empty: a one-shot child completes (or opens its
+/// approval gate); everything else idles.
+pub(crate) fn settle_drained(tx: &Transaction<'_>, row: &mut ThreadRow) -> Result<()> {
+    if is_terminal(&row.work_state) || row.work_state == "waiting_for_approval" {
+        return Ok(());
+    }
+    if active_children(tx, &row.thread_id)? > 0 {
+        return set_state(tx, row, "waiting_for_children");
+    }
+    if queued_count(tx, &row.thread_id)? > 0 {
+        return set_state(tx, row, "working");
+    }
+    if !(row.one_shot && row.turns > 0) {
+        return set_state(tx, row, "idle");
+    }
+    if row.requires_approval {
+        let approved: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM thread_approvals WHERE thread_id = ?1 AND state = 'approved'",
+            [&row.thread_id],
+            |r| r.get(0),
+        )?;
+        if approved == 0 {
+            let pending: Option<String> = tx
+                .query_row(
+                    "SELECT approval_id FROM thread_approvals WHERE thread_id = ?1 AND state = 'pending'",
+                    [&row.thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let approval_id = match pending {
+                Some(a) => a,
+                None => {
+                    let a = Uuid::now_v7().to_string();
+                    tx.execute(
+                        "INSERT INTO thread_approvals (approval_id, thread_id, question, state, created_at)
+                         VALUES (?1, ?2, ?3, 'pending', ?4)",
+                        params![a, row.thread_id, format!("Approve the {} output?", row.role_id), now()],
+                    )?;
+                    a
+                }
+            };
+            set_state(tx, row, "waiting_for_approval")?;
+            return notify_parent(
+                tx,
+                row,
+                "approval",
+                json!({"approval_id": approval_id, "summary": row.summary}),
+            );
+        }
+    }
+    complete(tx, row)
+}
+
+fn complete(tx: &Transaction<'_>, row: &mut ThreadRow) -> Result<()> {
+    set_state(tx, row, "completed")?;
+    let documents: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM thread_outputs WHERE thread_id = ?1 AND kind = 'document'",
+        [&row.thread_id],
+        |r| r.get(0),
+    )?;
+    notify_parent(
+        tx,
+        row,
+        "completed",
+        json!({"summary": row.summary, "documents": documents}),
+    )?;
+    if let Some(panel) = row.panel_id.clone() {
+        crate::delegation::panel_member_settled(tx, &panel, row)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn fail(tx: &Transaction<'_>, row: &mut ThreadRow, error: &str) -> Result<()> {
+    row.last_error = Some(clip(error, 500));
+    tx.execute(
+        "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
+        params![row.thread_id, row.last_error],
+    )?;
+    tx.execute(
+        "UPDATE thread_messages SET state = 'failed' WHERE thread_id = ?1 AND state IN ('queued', 'active')",
+        [&row.thread_id],
+    )?;
+    set_state(tx, row, "failed")?;
+    notify_parent(tx, row, "failed", json!({"error": row.last_error}))?;
+    if let Some(panel) = row.panel_id.clone() {
+        crate::delegation::panel_member_settled(tx, &panel, row)?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ params
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateParams {
+    title: String,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    repo_path: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    workflow: Option<String>,
+    #[serde(default)]
+    autonomy: Option<u8>,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdParams {
+    thread_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListParams {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    root_thread_id: Option<String>,
+    #[serde(default)]
+    work_state: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageParams {
+    thread_id: String,
+    text: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    mentions_orc: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InterruptParams {
+    thread_id: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RespondParams {
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    approval_id: Option<String>,
+    decision: String,
+    #[serde(default)]
+    response: Option<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelParams {
+    thread_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeParams {
+    thread_id: String,
+}
+
+const MAX_TEXT: usize = 32 * 1024;
+
+fn bounded_text(s: &str) -> Result<String> {
+    let t = s.trim();
+    if t.is_empty() || t.len() > MAX_TEXT {
+        return Err(ThreadsError::invalid(format!(
+            "text must be 1-{MAX_TEXT} bytes"
+        )));
+    }
+    Ok(t.to_owned())
+}
+
+fn valid_project_id(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) {
+        return Err(ThreadsError::invalid(
+            "project_id must be 1-128 printable characters",
+        ));
+    }
+    Ok(())
+}
+
+impl Threads {
+    /// Resolves the live catalog for a repository (or the global catalog).
+    pub(crate) fn resolve_for(&self, repo: Option<&str>) -> Result<Resolved> {
+        let repo_root = repo.map(PathBuf::from);
+        let key = crate::catalog::project_key(repo_root.as_deref());
+        let runtime = self.read(|c| crate::catalog::runtime_overrides(c, &key))?;
+        let resolved = config::resolve(&config::Inputs {
+            global_dir: self.cfg.global_dir.clone(),
+            repo_root,
+            local_candidate: None,
+            runtime,
+        });
+        // Fail closed: a layer that tries to weaken a governance floor blocks admission until
+        // it is fixed (the merged floors stay intact either way).
+        let floors: Vec<Value> = resolved
+            .errors()
+            .iter()
+            .filter(|d| d.code == codes::CONFIG_FLOOR || d.code == codes::CONFIG_SECRET)
+            .map(|d| json!({"code": d.code, "path": d.path, "layer": d.layer}))
+            .collect();
+        if !floors.is_empty() {
+            return Err(ThreadsError::conflict(
+                codes::CONFIG_FLOOR,
+                "the effective config violates a governance floor; fix it before launching work",
+            )
+            .with_detail(json!({"diagnostics": floors})));
+        }
+        Ok(resolved)
+    }
+
+    // -------------------------------------------------------------- create / read
+
+    pub(crate) fn thread_create(&self, raw: Value, _principal: &str) -> Result<Value> {
+        let normalized = raw.clone();
+        let p: CreateParams = parse(raw)?;
+        let title = bounded_text(&p.title)?;
+        let project = p.project_id.clone().unwrap_or_else(|| "default".into());
+        valid_project_id(&project)?;
+        let kind = p.kind.clone().unwrap_or_else(|| "interactive".into());
+        if !matches!(kind.as_str(), "interactive" | "scheduled" | "workflow") {
+            return Err(ThreadsError::invalid(
+                "kind must be interactive, scheduled or workflow",
+            ));
+        }
+        let repo = match &p.repo_path {
+            Some(r) => Some(
+                canonical_dir(r, "repo_path")?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            None => None,
+        };
+        let resolved = self.resolve_for(repo.as_deref())?;
+        let role_raw = p.role.clone().unwrap_or_else(|| "orchestrator".into());
+        let role = resolved.role_id(&role_raw).ok_or_else(|| {
+            ThreadsError::invalid(format!(
+                "role `{}` is not defined in the catalog",
+                clip(&role_raw, 64)
+            ))
+        })?;
+        let autonomy = p.autonomy.unwrap_or_else(|| resolved.autonomy());
+        if autonomy < resolved.min_autonomy() || autonomy > 100 {
+            return Err(ThreadsError::invalid_coded(
+                codes::AUTONOMY_FLOOR,
+                format!("autonomy must be {}-100", resolved.min_autonomy()),
+            ));
+        }
+        let pinned = match &p.workflow {
+            Some(def_id) => Some(crate::catalog::compile_for_pin(&resolved, def_id)?),
+            None => None,
+        };
+        let id = Uuid::now_v7().to_string();
+        let run_id = pinned.as_ref().map(|_| Uuid::now_v7().to_string());
+        let task = p.task.clone().unwrap_or_else(|| title.clone());
+        let ws_mode = if repo.is_some() { "shared" } else { "scratch" };
+        let out = self.tx(|tx| {
+            let receipt = match &p.command_id {
+                Some(cid) => Some((cid.clone(), receipt_lookup(tx, "thread.create", cid, &normalized)?)),
+                None => None,
+            };
+            if let Some((_, (_, Some(prev)))) = &receipt {
+                return Ok(prev.clone());
+            }
+            let ts = now();
+            tx.execute(
+                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, '{{}}', ?8, 'ready', ?9, NULL, NULL, NULL, NULL, 'idle', ?10, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?11, ?11)"),
+                params![id, run_id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts],
+            )?;
+            ev(
+                "THREAD.CREATE.COMMITTED",
+                json!({
+                    "threadId": id,
+                    "rootThreadId": id,
+                    "projectId": project,
+                    "kind": kind,
+                    "role": role,
+                    "title": title,
+                    "workspaceMode": ws_mode,
+                    "autonomy": autonomy,
+                    "depth": 0,
+                    "workflowId": run_id,
+                }),
+            )
+            .tag("threadId", &id)
+            .tag("projectId", &project)
+            .tag_opt("workflowId", run_id.as_deref())
+            .emit(tx)?;
+            if let (Some(run), Some(def)) = (&run_id, &pinned) {
+                crate::catalog::pin_workflow(tx, run, def, &resolved.digest)?;
+                ev(
+                    "WORKFLOW.DEFINITION.PINNED",
+                    json!({
+                        "workflow_id": run,
+                        "definitionId": def["id"],
+                        "version": def["version"],
+                        "digest": tamma_workflows::canonical::content_digest(def),
+                        "catalogDigest": resolved.digest,
+                        "rootThreadId": id,
+                        "project_id": project,
+                    }),
+                )
+                .tag("workflowId", run)
+                .tag("threadId", &id)
+                .emit(tx)?;
+            }
+            let row = load_thread(tx, &id)?;
+            let response = row.view();
+            if let Some((cid, (d, None))) = &receipt {
+                receipt_store(tx, "thread.create", cid, d, &response)?;
+            }
+            Ok(response)
+        })?;
+        Ok(out)
+    }
+
+    pub(crate) fn thread_list(&self, raw: Value) -> Result<Value> {
+        let p: ListParams = parse(raw)?;
+        let limit = i64::from(p.limit.unwrap_or(200).clamp(1, 1000));
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {THREAD_COLS} FROM threads
+                 WHERE (?1 IS NULL OR project_id = ?1)
+                   AND (?2 IS NULL OR root_thread_id = ?2)
+                   AND (?3 IS NULL OR work_state = ?3)
+                 ORDER BY created_at, thread_id LIMIT ?4"
+            ))?;
+            let rows = stmt
+                .query_map(
+                    params![p.project_id, p.root_thread_id, p.work_state, limit],
+                    ThreadRow::from_row,
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(json!({"threads": rows.iter().map(ThreadRow::view).collect::<Vec<_>>()}))
+        })
+    }
+
+    pub(crate) fn thread_get(&self, raw: Value) -> Result<Value> {
+        let p: IdParams = parse(raw)?;
+        self.read(|c| thread_detail(c, &p.thread_id))
+    }
+
+    pub(crate) fn thread_tree(&self, raw: Value) -> Result<Value> {
+        let p: IdParams = parse(raw)?;
+        self.read(|c| {
+            let start = load_thread(c, &p.thread_id)?;
+            fn node(c: &Connection, row: &ThreadRow) -> Result<Value> {
+                let kids = children(c, &row.thread_id)?;
+                let mut v = json!({
+                    "thread_id": row.thread_id,
+                    "role_id": row.role_id,
+                    "title": row.title,
+                    "work_state": row.work_state,
+                    "status": desktop_status(&row.work_state),
+                    "provider_instance_id": row.provider_instance_id,
+                    "model_id": row.model_id,
+                    "workspace_mode": row.workspace_mode,
+                    "branch": row.branch,
+                    "panel_id": row.panel_id,
+                    "depth": row.depth,
+                });
+                let nodes = kids
+                    .iter()
+                    .map(|k| node(c, k))
+                    .collect::<Result<Vec<_>>>()?;
+                v["children"] = json!(nodes);
+                Ok(v)
+            }
+            let root = if start.root_thread_id == start.thread_id {
+                start
+            } else {
+                load_thread(c, &start.root_thread_id)?
+            };
+            let count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM threads WHERE root_thread_id = ?1",
+                [&root.thread_id],
+                |r| r.get(0),
+            )?;
+            Ok(json!({"root": node(c, &root)?, "threads": count}))
+        })
+    }
+
+    // -------------------------------------------------------------- message modes
+
+    pub(crate) fn thread_queue(&self, raw: Value) -> Result<Value> {
+        let p: MessageParams = parse(raw)?;
+        self.queue_message(&p.thread_id, &bounded_text(&p.text)?, "queue")
+    }
+
+    fn queue_message(&self, thread_id: &str, text: &str, mode_reported: &str) -> Result<Value> {
+        let out = self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            guard_live(&row)?;
+            let (message_id, ordinal) = enqueue(tx, &row, "queue", text, "queued")?;
+            let ahead = queued_count(tx, &row.thread_id)? - 1;
+            ev(
+                "THREAD.MESSAGE.QUEUED",
+                json!({"threadId": row.thread_id, "messageId": message_id, "ordinal": ordinal, "mode": "queue", "ahead": ahead}),
+            )
+            .tag("threadId", &row.thread_id)
+            .tag("projectId", &row.project_id)
+            .emit(tx)?;
+            if row.work_state == "idle" {
+                set_state(tx, &mut row, "working")?;
+            }
+            Ok(json!({
+                "thread_id": row.thread_id,
+                "mode": mode_reported,
+                "outcome": "queued",
+                "message_id": message_id,
+                "ordinal": ordinal,
+                "ahead": ahead,
+                "work_state": row.work_state,
+            }))
+        })?;
+        self.kick(thread_id);
+        Ok(out)
+    }
+
+    pub(crate) fn thread_steer(&self, raw: Value) -> Result<Value> {
+        let p: MessageParams = parse(raw)?;
+        let text = bounded_text(&p.text)?;
+        self.steer(
+            &p.thread_id,
+            &text,
+            p.mentions_orc.unwrap_or(false),
+            "steer",
+        )
+    }
+
+    /// Steers a running thread and silently mirrors the intervention into the parent's
+    /// context (zero parent turns and tokens).
+    fn steer(
+        &self,
+        thread_id: &str,
+        text: &str,
+        mentions_orc: bool,
+        mode_reported: &str,
+    ) -> Result<Value> {
+        let running = self
+            .driving
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(thread_id);
+        self.tx(|tx| {
+            let row = load_thread(tx, thread_id)?;
+            guard_live(&row)?;
+            if row.work_state != "working" {
+                return Err(ThreadsError::conflict(
+                    codes::STEER_UNSUPPORTED,
+                    format!(
+                        "steer acts on a running turn; the thread is `{}` (use queue to start new work)",
+                        row.work_state
+                    ),
+                ));
+            }
+            let delivery = if running { "mid_turn" } else { "next_boundary" };
+            let (steer_id, ordinal) = enqueue(tx, &row, "steer", text, "pending")?;
+            ev(
+                "THREAD.STEER.APPLIED",
+                json!({"threadId": row.thread_id, "steerId": steer_id, "ordinal": ordinal, "delivery": delivery}),
+            )
+            .tag("threadId", &row.thread_id)
+            .emit(tx)?;
+            let mut mirrored = false;
+            if let Some(parent) = &row.parent_thread_id {
+                tx.execute(
+                    "INSERT INTO thread_context (thread_id, kind, source_thread_id, payload, created_at)
+                     VALUES (?1, 'steer_mirror', ?2, ?3, ?4)",
+                    params![
+                        parent,
+                        row.thread_id,
+                        serde_json::to_string(&json!({"steer_id": steer_id, "text": text, "mentions_orc": mentions_orc}))?,
+                        now()
+                    ],
+                )?;
+                mirrored = true;
+                ev(
+                    "SUBTHREAD.STEER.SUBMITTED",
+                    json!({
+                        "subThreadId": row.thread_id,
+                        "projectId": row.project_id,
+                        "text": text,
+                        "mentionsOrc": mentions_orc,
+                        "orcTokens": 0,
+                        "steerEventId": steer_id,
+                    }),
+                )
+                .tag("threadId", &row.thread_id)
+                .tag("projectId", &row.project_id)
+                .emit(tx)?;
+                ev(
+                    "THREAD.INTERVENTION.MIRRORED",
+                    json!({
+                        "threadId": row.thread_id,
+                        "parentThreadId": parent,
+                        "steerId": steer_id,
+                        "silent": !mentions_orc,
+                        "orcTurns": 0,
+                        "orcTokens": 0,
+                    }),
+                )
+                .tag("threadId", parent)
+                .tag("childThreadId", &row.thread_id)
+                .emit(tx)?;
+            }
+            Ok(json!({
+                "thread_id": row.thread_id,
+                "mode": mode_reported,
+                "outcome": "steered",
+                "delivery": delivery,
+                "steer_id": steer_id,
+                "mirrored_to_parent": mirrored,
+                "parent_turns": 0,
+                "parent_tokens": 0,
+            }))
+        })
+    }
+
+    pub(crate) fn thread_send(&self, raw: Value) -> Result<Value> {
+        let p: MessageParams = parse(raw)?;
+        let text = bounded_text(&p.text)?;
+        let mode = p.mode.as_deref().unwrap_or("auto");
+        match mode {
+            "queue" => self.queue_message(&p.thread_id, &text, "queue"),
+            "steer" => self.steer(
+                &p.thread_id,
+                &text,
+                p.mentions_orc.unwrap_or(false),
+                "steer",
+            ),
+            "restart" => self.interrupt(&p.thread_id, Some(text), "restart"),
+            "auto" => {
+                let state = self.read(|c| load_thread(c, &p.thread_id))?.work_state;
+                let mut out = if state == "working" {
+                    self.steer(
+                        &p.thread_id,
+                        &text,
+                        p.mentions_orc.unwrap_or(false),
+                        "steer",
+                    )?
+                } else {
+                    self.queue_message(&p.thread_id, &text, "queue")?
+                };
+                out["requested_mode"] = json!("auto");
+                Ok(out)
+            }
+            _ => Err(ThreadsError::invalid(
+                "mode must be auto, queue, steer or restart",
+            )),
+        }
+    }
+
+    pub(crate) fn thread_interrupt(&self, raw: Value) -> Result<Value> {
+        let p: InterruptParams = parse(raw)?;
+        let text = match &p.text {
+            Some(t) => Some(bounded_text(t)?),
+            None => None,
+        };
+        self.interrupt(&p.thread_id, text, "interrupt")
+    }
+
+    /// Seals the active attempt (`superseded`), bumps the generation so a late result is
+    /// fenced, and resumes from the head of the queue with the revised instruction.
+    fn interrupt(
+        &self,
+        thread_id: &str,
+        text: Option<String>,
+        mode_reported: &str,
+    ) -> Result<Value> {
+        let out = self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            guard_live(&row)?;
+            row.generation += 1;
+            tx.execute(
+                "UPDATE threads SET generation = ?2, updated_at = ?3 WHERE thread_id = ?1",
+                params![row.thread_id, row.generation, now()],
+            )?;
+            let superseded: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT attempt_id, message_id FROM thread_attempts WHERE thread_id = ?1 AND state = 'running'",
+                )?;
+                let rows = stmt
+                    .query_map([&row.thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (attempt, message) in &superseded {
+                tx.execute(
+                    "UPDATE thread_attempts SET state = 'superseded', finished_at = ?2 WHERE attempt_id = ?1",
+                    params![attempt, now()],
+                )?;
+                let state = if text.is_some() { "superseded" } else { "queued" };
+                tx.execute(
+                    "UPDATE thread_messages SET state = ?2, attempt_id = NULL WHERE message_id = ?1",
+                    params![message, state],
+                )?;
+            }
+            let mut message_id = None;
+            if let Some(t) = &text {
+                let (id, _) = enqueue(tx, &row, "restart", t, "queued")?;
+                tx.execute(
+                    "UPDATE thread_messages SET generation = ?2 WHERE message_id = ?1",
+                    params![id, row.generation],
+                )?;
+                message_id = Some(id);
+            }
+            ev(
+                "THREAD.ATTEMPT.SUPERSEDED",
+                json!({
+                    "threadId": row.thread_id,
+                    "generation": row.generation,
+                    "supersededAttempts": superseded.len(),
+                    "revised": text.is_some(),
+                }),
+            )
+            .tag("threadId", &row.thread_id)
+            .emit(tx)?;
+            if queued_count(tx, &row.thread_id)? > 0 && row.work_state == "idle" {
+                set_state(tx, &mut row, "working")?;
+            }
+            Ok(json!({
+                "thread_id": row.thread_id,
+                "mode": mode_reported,
+                "outcome": "restarted",
+                "generation": row.generation,
+                "superseded_attempts": superseded.len(),
+                "message_id": message_id,
+            }))
+        })?;
+        self.kick(thread_id);
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------- approvals
+
+    pub(crate) fn thread_respond(&self, raw: Value, _principal: &str) -> Result<Value> {
+        let normalized = raw.clone();
+        let p: RespondParams = parse(raw)?;
+        if !matches!(p.decision.as_str(), "approve" | "reject") {
+            return Err(ThreadsError::invalid("decision must be approve or reject"));
+        }
+        let mut kick = None;
+        let out = self.tx(|tx| {
+            let receipt = match &p.command_id {
+                Some(cid) => Some((cid.clone(), receipt_lookup(tx, "thread.respond", cid, &normalized)?)),
+                None => None,
+            };
+            if let Some((_, (_, Some(prev)))) = &receipt {
+                return Ok(prev.clone());
+            }
+            let approval: Option<(String, String, String)> = match (&p.approval_id, &p.thread_id) {
+                (Some(a), _) => tx
+                    .query_row(
+                        "SELECT approval_id, thread_id, state FROM thread_approvals WHERE approval_id = ?1",
+                        [a],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?,
+                (None, Some(t)) => tx
+                    .query_row(
+                        "SELECT approval_id, thread_id, state FROM thread_approvals WHERE thread_id = ?1
+                         ORDER BY created_at DESC LIMIT 1",
+                        [t],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?,
+                (None, None) => return Err(ThreadsError::invalid("approval_id or thread_id is required")),
+            };
+            let Some((approval_id, thread_id, state)) = approval else {
+                return Err(ThreadsError::not_found("no approval matches"));
+            };
+            if state != "pending" {
+                return Err(ThreadsError::conflict(
+                    codes::APPROVAL_STATE,
+                    format!("approval is already `{state}` (first response wins)"),
+                ));
+            }
+            let mut row = load_thread(tx, &thread_id)?;
+            let resolved = if p.decision == "approve" { "approved" } else { "rejected" };
+            tx.execute(
+                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4 WHERE approval_id = ?1",
+                params![approval_id, resolved, p.response.as_deref().map(|r| clip(r, 2000)), now()],
+            )?;
+            ev(
+                "THREAD.APPROVAL.RESOLVED",
+                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved}),
+            )
+            .tag("threadId", &thread_id)
+            .tag("projectId", &row.project_id)
+            .emit(tx)?;
+            match (resolved, &p.response) {
+                ("approved", _) => {
+                    row.work_state = "working".into();
+                    tx.execute(
+                        "UPDATE threads SET work_state = 'working' WHERE thread_id = ?1",
+                        [&thread_id],
+                    )?;
+                    complete(tx, &mut row)?;
+                }
+                (_, Some(feedback)) => {
+                    let text = bounded_text(feedback)?;
+                    enqueue(tx, &row, "queue", &format!("Revision requested: {text}"), "queued")?;
+                    set_state(tx, &mut row, "working")?;
+                    kick = Some(thread_id.clone());
+                }
+                _ => fail(tx, &mut row, "rejected by reviewer")?,
+            }
+            let response = json!({"approval_id": approval_id, "thread_id": thread_id, "decision": resolved, "work_state": row.work_state});
+            if let Some((cid, (d, None))) = &receipt {
+                receipt_store(tx, "thread.respond", cid, d, &response)?;
+            }
+            Ok(response)
+        })?;
+        self.process_wakes()?;
+        if let Some(t) = kick {
+            self.kick(&t);
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------- wakes
+
+    /// Delivers every pending parent wake (coalesced per parent). Returns how many parents
+    /// were woken.
+    pub fn process_wakes(&self) -> Result<usize> {
+        if self.faults().hit("wake.before_process") {
+            return Ok(0);
+        }
+        let parents: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT parent_thread_id FROM wake_effects WHERE state = 'pending' ORDER BY parent_thread_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })?;
+        let mut woken = 0;
+        let mut kicks = Vec::new();
+        for parent in parents {
+            let kick = self.tx(|tx| {
+                let high: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(high_water), 0) FROM wake_effects WHERE parent_thread_id = ?1 AND state = 'pending'",
+                    [&parent],
+                    |r| r.get(0),
+                )?;
+                let notices: Vec<(i64, String, String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT notice_id, child_thread_id, kind, payload FROM child_notices
+                         WHERE parent_thread_id = ?1 AND consumed_at IS NULL AND notice_id <= ?2 ORDER BY notice_id",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![parent, high], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows
+                };
+                let ts = now();
+                tx.execute(
+                    "UPDATE child_notices SET consumed_at = ?3 WHERE parent_thread_id = ?1 AND consumed_at IS NULL AND notice_id <= ?2",
+                    params![parent, high, ts],
+                )?;
+                tx.execute(
+                    "UPDATE wake_effects SET state = 'settled', settled_at = ?3 WHERE parent_thread_id = ?1 AND state = 'pending' AND high_water <= ?2",
+                    params![parent, high, ts],
+                )?;
+                let Ok(mut row) = load_thread(tx, &parent) else {
+                    return Ok(None);
+                };
+                for (notice_id, child, kind, payload) in &notices {
+                    tx.execute(
+                        "INSERT INTO thread_context (thread_id, kind, source_thread_id, payload, created_at)
+                         VALUES (?1, 'child_notice', ?2, ?3, ?4)",
+                        params![parent, child, json!({"notice_id": notice_id, "kind": kind, "payload": serde_json::from_str::<Value>(payload).unwrap_or(Value::Null)}).to_string(), ts],
+                    )?;
+                }
+                let remaining = active_children(tx, &parent)?;
+                ev(
+                    "THREAD.PARENT.WOKEN",
+                    json!({
+                        "threadId": parent,
+                        "highWater": high,
+                        "notices": notices.iter().map(|(id, child, kind, _)| json!({"noticeId": id, "childThreadId": child, "kind": kind})).collect::<Vec<_>>(),
+                        "remainingChildren": remaining,
+                    }),
+                )
+                .tag("threadId", &parent)
+                .tag("projectId", &row.project_id)
+                .emit(tx)?;
+                let mut kick = None;
+                if row.work_state == "waiting_for_children" && remaining == 0 {
+                    settle_drained(tx, &mut row)?;
+                    if row.work_state == "working" {
+                        kick = Some(parent.clone());
+                    }
+                }
+                Ok(Some(kick))
+            })?;
+            if let Some(k) = kick {
+                woken += 1;
+                if let Some(t) = k {
+                    kicks.push(t);
+                }
+            }
+        }
+        for t in kicks {
+            self.kick(&t);
+        }
+        Ok(woken)
+    }
+
+    // -------------------------------------------------------------- drive
+
+    pub(crate) fn thread_drive(&self, raw: Value) -> Result<Value> {
+        let p: IdParams = parse(raw)?;
+        self.drive(&p.thread_id)?;
+        self.read(|c| thread_detail(c, &p.thread_id))
+    }
+
+    /// Runs the thread's queued turns until the queue drains, it blocks or it is fenced.
+    /// Concurrent drives of one thread coalesce (the second returns immediately).
+    pub fn drive(&self, thread_id: &str) -> Result<()> {
+        {
+            let mut d = self.driving.lock().unwrap_or_else(|p| p.into_inner());
+            if !d.insert(thread_id.to_owned()) {
+                return Ok(());
+            }
+        }
+        let out = self.drive_inner(thread_id);
+        self.driving
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(thread_id);
+        let _ = self.process_wakes();
+        out
+    }
+
+    fn drive_inner(&self, thread_id: &str) -> Result<()> {
+        for _ in 0..256 {
+            let Some(intent) = self.begin_attempt(thread_id)? else {
+                return Ok(());
+            };
+            if self.faults().hit("drive.before_turn") {
+                return Ok(());
+            }
+            let result = self.cfg.providers.turn(&intent.request);
+            let stop = self.finish_attempt(&intent, result)?;
+            self.process_wakes()?;
+            if stop {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits an attempt intent (or settles a drained queue). `None` = nothing to run.
+    fn begin_attempt(&self, thread_id: &str) -> Result<Option<AttemptIntent>> {
+        let resolved = {
+            let repo = self.read(|c| load_thread(c, thread_id))?.repo_path;
+            self.resolve_for(repo.as_deref())?
+        };
+        self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            if is_terminal(&row.work_state) || row.cancel_fenced || row.workspace_state == "pending" {
+                return Ok(None);
+            }
+            if matches!(row.work_state.as_str(), "waiting_for_approval" | "waiting_for_children") {
+                return Ok(None);
+            }
+            let head: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT message_id, mode, body FROM thread_messages WHERE thread_id = ?1 AND state = 'queued'
+                     ORDER BY CASE mode WHEN 'restart' THEN 0 ELSE 1 END, ordinal LIMIT 1",
+                    [&row.thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((message_id, mode, body)) = head else {
+                settle_drained(tx, &mut row)?;
+                return Ok(None);
+            };
+            let max_turns = resolved.role(&row.role_id).and_then(|r| r["max_turns"].as_i64()).unwrap_or(80);
+            if row.turns >= max_turns {
+                fail(tx, &mut row, &format!("role turn budget of {max_turns} exhausted"))?;
+                return Ok(None);
+            }
+            let steers: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT message_id, body FROM thread_messages WHERE thread_id = ?1 AND mode = 'steer' AND state = 'pending' ORDER BY ordinal",
+                )?;
+                let rows = stmt
+                    .query_map([&row.thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            let context = self.context_since_last_turn(tx, &row)?;
+            let input = compose_input(&resolved, &row, &mode, &body, &steers, &context);
+            let attempt_id = Uuid::now_v7().to_string();
+            let ordinal: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM thread_attempts WHERE thread_id = ?1",
+                [&row.thread_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO thread_attempts (attempt_id, thread_id, ordinal, generation, message_id, state, provider_instance_id, model_id, started_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8)",
+                params![attempt_id, row.thread_id, ordinal, row.generation, message_id, row.provider_instance_id, row.model_id, now()],
+            )?;
+            tx.execute(
+                "UPDATE thread_messages SET state = 'active', attempt_id = ?2 WHERE message_id = ?1",
+                params![message_id, attempt_id],
+            )?;
+            for (sid, _) in &steers {
+                tx.execute(
+                    "UPDATE thread_messages SET state = 'applied', attempt_id = ?2 WHERE message_id = ?1",
+                    params![sid, attempt_id],
+                )?;
+            }
+            set_state(tx, &mut row, "working")?;
+            ev(
+                "THREAD.ATTEMPT.STARTED",
+                json!({
+                    "threadId": row.thread_id,
+                    "attemptId": attempt_id,
+                    "ordinal": ordinal,
+                    "generation": row.generation,
+                    "steers": steers.len(),
+                    "launch": "local",
+                }),
+            )
+            .tag("threadId", &row.thread_id)
+            .tag("projectId", &row.project_id)
+            .emit(tx)?;
+            let routing_role = resolved
+                .role(&row.role_id)
+                .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| row.role_id.clone());
+            Ok(Some(AttemptIntent {
+                attempt_id,
+                ordinal,
+                generation: row.generation,
+                thread_id: row.thread_id.clone(),
+                steer_ids: steers.into_iter().map(|(id, _)| id).collect(),
+                request: TurnRequest {
+                    route: row.thread_id.clone(),
+                    role: routing_role,
+                    project_id: row.project_id.clone(),
+                    task: row.task.clone(),
+                    input,
+                },
+            }))
+        })
+    }
+
+    /// Context entries (merged-back outputs, steer mirrors, child notices) added since this
+    /// thread's last completed turn — what the parent `orc` sees on its next turn.
+    fn context_since_last_turn(&self, conn: &Connection, row: &ThreadRow) -> Result<Vec<Value>> {
+        let since: String = conn
+            .query_row(
+                "SELECT COALESCE(MAX(finished_at), '') FROM thread_attempts WHERE thread_id = ?1 AND state = 'completed'",
+                [&row.thread_id],
+                |r| r.get(0),
+            )?;
+        let mut stmt = conn.prepare(
+            "SELECT kind, source_thread_id, payload FROM thread_context WHERE thread_id = ?1 AND created_at > ?2 ORDER BY entry_id LIMIT 64",
+        )?;
+        let rows = stmt
+            .query_map(params![row.thread_id, since], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(kind, src, payload)| json!({"kind": kind, "source_thread_id": src, "payload": serde_json::from_str::<Value>(&payload).unwrap_or(Value::Null)}))
+            .collect())
+    }
+
+    /// Settles an attempt. Returns `true` when the drive loop should stop.
+    fn finish_attempt(&self, intent: &AttemptIntent, result: Result<TurnResult>) -> Result<bool> {
+        self.tx(|tx| {
+            let mut row = load_thread(tx, &intent.thread_id)?;
+            let attempt_state: String = tx.query_row(
+                "SELECT state FROM thread_attempts WHERE attempt_id = ?1",
+                [&intent.attempt_id],
+                |r| r.get(0),
+            )?;
+            // Generation fence: a cancelled / restarted attempt's result is discarded.
+            if row.generation != intent.generation || row.cancel_fenced || attempt_state != "running" {
+                tx.execute(
+                    "UPDATE thread_attempts SET state = CASE WHEN state = 'running' THEN 'superseded' ELSE state END, finished_at = COALESCE(finished_at, ?2) WHERE attempt_id = ?1",
+                    params![intent.attempt_id, now()],
+                )?;
+                ev(
+                    "THREAD.ATTEMPT.FENCED",
+                    json!({"threadId": row.thread_id, "attemptId": intent.attempt_id, "generation": intent.generation, "current": row.generation}),
+                )
+                .tag("threadId", &row.thread_id)
+                .emit(tx)?;
+                return Ok(row.cancel_fenced || is_terminal(&row.work_state));
+            }
+            match result {
+                Err(e) => {
+                    tx.execute(
+                        "UPDATE thread_attempts SET state = 'failed', output = ?2, finished_at = ?3 WHERE attempt_id = ?1",
+                        params![intent.attempt_id, clip(&e.message, 500), now()],
+                    )?;
+                    fail(tx, &mut row, &e.message)?;
+                    Ok(true)
+                }
+                Ok(r) if r.status != "completed" => {
+                    tx.execute(
+                        "UPDATE thread_attempts SET state = 'suspended', output = ?2, finished_at = ?3 WHERE attempt_id = ?1",
+                        params![intent.attempt_id, r.reason.as_ref().map(Value::to_string), now()],
+                    )?;
+                    tx.execute(
+                        "UPDATE thread_messages SET state = 'queued', attempt_id = NULL WHERE attempt_id = ?1 AND state = 'active'",
+                        [&intent.attempt_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE thread_messages SET state = 'pending', attempt_id = NULL WHERE attempt_id = ?1 AND state = 'applied'",
+                        [&intent.attempt_id],
+                    )?;
+                    let reason = r.reason.clone().unwrap_or_else(|| json!({"status": r.status}));
+                    row.last_error = Some(clip(&format!("suspended: {}", reason["reason"].as_str().unwrap_or("unavailable")), 300));
+                    tx.execute(
+                        "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
+                        params![row.thread_id, row.last_error],
+                    )?;
+                    set_state(tx, &mut row, "idle")?;
+                    ev(
+                        "THREAD.ATTEMPT.SUSPENDED",
+                        json!({"threadId": row.thread_id, "attemptId": intent.attempt_id, "reason": reason["reason"], "nextEligibleAtMs": reason["next_eligible_at_ms"]}),
+                    )
+                    .tag("threadId", &row.thread_id)
+                    .emit(tx)?;
+                    notify_parent(tx, &row, "suspended", json!({"reason": reason["reason"], "detail": reason["detail"]}))?;
+                    Ok(true)
+                }
+                Ok(r) => {
+                    self.record_completed_turn(tx, &mut row, intent, &r)?;
+                    Ok(false)
+                }
+            }
+        })
+    }
+
+    fn record_completed_turn(
+        &self,
+        tx: &Transaction<'_>,
+        row: &mut ThreadRow,
+        intent: &AttemptIntent,
+        r: &TurnResult,
+    ) -> Result<()> {
+        let output = clip(&r.output, 64 * 1024);
+        let summary = clip(&r.output, 2000);
+        let previous = row.provider_instance_id.clone();
+        tx.execute(
+            "UPDATE thread_attempts SET state = 'completed', provider_instance_id = ?2, model_id = ?3, output = ?4, handoff = ?5, switched_from = ?6, tokens = ?7, finished_at = ?8 WHERE attempt_id = ?1",
+            params![
+                intent.attempt_id,
+                r.instance_id,
+                r.model,
+                output,
+                r.handoff.as_ref().map(Value::to_string),
+                previous.as_ref().filter(|p| r.instance_id.as_ref() != Some(*p)),
+                i64::try_from(r.output_tokens).unwrap_or(0),
+                now()
+            ],
+        )?;
+        tx.execute(
+            "UPDATE thread_messages SET state = 'done' WHERE attempt_id = ?1 AND state = 'active'",
+            [&intent.attempt_id],
+        )?;
+        row.turns += 1;
+        row.tokens += i64::try_from(r.output_tokens).unwrap_or(0);
+        row.summary = Some(summary.clone());
+        if r.instance_id.is_some() {
+            row.provider_instance_id = r.instance_id.clone();
+            row.model_id = r.model.clone();
+        }
+        tx.execute(
+            "UPDATE threads SET turns = ?2, tokens = ?3, summary = ?4, provider_instance_id = ?5, model_id = ?6, last_error = NULL, updated_at = ?7 WHERE thread_id = ?1",
+            params![row.thread_id, row.turns, row.tokens, row.summary, row.provider_instance_id, row.model_id, now()],
+        )?;
+        record_outputs(tx, row, &intent.attempt_id, &r.output)?;
+        ev(
+            "THREAD.TURN.COMPLETED",
+            json!({
+                "threadId": row.thread_id,
+                "attemptId": intent.attempt_id,
+                "ordinal": intent.ordinal,
+                "providerInstanceId": r.instance_id,
+                "model": r.model,
+                "outputTokens": r.output_tokens,
+                "failoverAttempts": r.attempts.len(),
+                "launch": "local",
+            }),
+        )
+        .tag("threadId", &row.thread_id)
+        .tag("projectId", &row.project_id)
+        .tag_opt("providerInstanceId", r.instance_id.as_deref())
+        .emit(tx)?;
+        if let (Some(from), Some(to)) = (&previous, &r.instance_id) {
+            if from != to {
+                let reason = if r.attempts.len() > 1 {
+                    "failover"
+                } else if row.target_instance_id.as_deref() == Some(to.as_str()) {
+                    "switch_back"
+                } else {
+                    "routing"
+                };
+                self.provider_switched(
+                    tx,
+                    row,
+                    from,
+                    to,
+                    r.model.as_deref(),
+                    reason,
+                    r.handoff.as_ref(),
+                )?;
+            }
+        }
+        if row.is_child() {
+            ev(
+                "SUBTHREAD.OUTPUT.APPENDED",
+                json!({"subThreadId": row.thread_id, "projectId": row.project_id, "text": clip(&summary, 500), "who": "agent"}),
+            )
+            .tag("threadId", &row.thread_id)
+            .emit(tx)?;
+            for steer in &intent.steer_ids {
+                ev(
+                    "SUBTHREAD.STEER.REPLIED",
+                    json!({"subThreadId": row.thread_id, "projectId": row.project_id, "text": clip(&summary, 500), "steerEventId": steer}),
+                )
+                .tag("threadId", &row.thread_id)
+                .emit(tx)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a provider switch on a thread (`THREAD.PROVIDER.SWITCHED` + a parent notice).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn provider_switched(
+        &self,
+        tx: &Transaction<'_>,
+        row: &ThreadRow,
+        from: &str,
+        to: &str,
+        model: Option<&str>,
+        reason: &str,
+        handoff: Option<&Value>,
+    ) -> Result<()> {
+        let family = model.map(|m| model_family(m, None));
+        ev(
+            "THREAD.PROVIDER.SWITCHED",
+            json!({
+                "threadId": row.thread_id,
+                "parentThreadId": row.parent_thread_id,
+                "from": from,
+                "to": to,
+                "model": model,
+                "reason": reason,
+                "handoffStrategy": handoff.and_then(|h| h["strategy"].as_str()),
+                "coveredRuns": handoff.and_then(|h| h["covered_runs"].as_array()).map(Vec::len),
+            }),
+        )
+        .tag("threadId", &row.thread_id)
+        .tag("providerInstanceId", to)
+        .tag("projectId", &row.project_id)
+        .emit(tx)?;
+        notify_parent(
+            tx,
+            row,
+            "provider_switched",
+            json!({"from": from, "to": to, "reason": reason}),
+        )?;
+        if let (Some(panel), Some(fam)) = (&row.panel_id, family) {
+            crate::delegation::panel_member_family_changed(tx, panel, row, &fam)?;
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- cancel
+
+    pub(crate) fn thread_cancel(&self, raw: Value, _principal: &str) -> Result<Value> {
+        let p: CancelParams = parse(raw)?;
+        let cancel_id = Uuid::now_v7().to_string();
+        let reason = p
+            .reason
+            .as_deref()
+            .map(|r| clip(r, 300))
+            .unwrap_or_else(|| "cancelled".into());
+        // 1. One transaction fences the whole subtree before any cleanup runs.
+        let fenced = self.tx(|tx| {
+            let rows = subtree(tx, &p.thread_id)?;
+            if rows.iter().all(|r| is_terminal(&r.work_state)) {
+                return Ok(Vec::new());
+            }
+            let ts = now();
+            let mut fenced = Vec::new();
+            for mut r in rows {
+                let was_terminal = is_terminal(&r.work_state);
+                tx.execute(
+                    "UPDATE threads SET cancel_fenced = 1, generation = generation + 1, updated_at = ?2 WHERE thread_id = ?1",
+                    params![r.thread_id, ts],
+                )?;
+                r.generation += 1;
+                r.cancel_fenced = true;
+                tx.execute(
+                    "UPDATE thread_messages SET state = 'cancelled' WHERE thread_id = ?1 AND state IN ('queued', 'active', 'pending')",
+                    [&r.thread_id],
+                )?;
+                tx.execute(
+                    "UPDATE thread_attempts SET state = 'superseded', finished_at = ?2 WHERE thread_id = ?1 AND state = 'running'",
+                    params![r.thread_id, ts],
+                )?;
+                tx.execute(
+                    "UPDATE thread_approvals SET state = 'revoked', resolved_at = ?2 WHERE thread_id = ?1 AND state = 'pending'",
+                    params![r.thread_id, ts],
+                )?;
+                tx.execute(
+                    "UPDATE wake_effects SET state = 'settled', settled_at = ?2 WHERE parent_thread_id = ?1 AND state = 'pending'",
+                    params![r.thread_id, ts],
+                )?;
+                if !was_terminal {
+                    set_state(tx, &mut r, "cancelled")?;
+                }
+                fenced.push(r);
+            }
+            if let Some(root) = fenced.first() {
+                ev(
+                    "THREAD.CANCEL.REQUESTED",
+                    json!({
+                        "threadId": root.thread_id,
+                        "cancelId": cancel_id,
+                        "reason": reason,
+                        "subtree": fenced.iter().map(|r| r.thread_id.clone()).collect::<Vec<_>>(),
+                    }),
+                )
+                .tag("threadId", &root.thread_id)
+                .tag("projectId", &root.project_id)
+                .emit(tx)?;
+                notify_parent(tx, root, "cancelled", json!({"cancel_id": cancel_id, "reason": reason}))?;
+                if let Some(panel) = root.panel_id.clone() {
+                    crate::delegation::panel_member_settled(tx, &panel, root)?;
+                }
+            }
+            Ok(fenced)
+        })?;
+        // 2. Settle checkouts after the fence: dirty or foreign content is preserved.
+        let mut outcomes = Vec::new();
+        for r in &fenced {
+            let (outcome, detail) = self.cleanup_workspace(r);
+            outcomes.push((r.thread_id.clone(), r.project_id.clone(), outcome, detail));
+        }
+        let response = self.tx(|tx| {
+            for (thread, _, outcome, detail) in &outcomes {
+                tx.execute(
+                    "INSERT OR REPLACE INTO cleanup_outcomes (thread_id, cancel_id, outcome, detail, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![thread, cancel_id, outcome, detail.to_string(), now()],
+                )?;
+                tx.execute(
+                    "UPDATE threads SET workspace_state = CASE ?2 WHEN 'removed' THEN 'removed' WHEN 'preserved_dirty' THEN 'preserved' ELSE workspace_state END WHERE thread_id = ?1",
+                    params![thread, outcome],
+                )?;
+            }
+            let list: Vec<Value> = outcomes
+                .iter()
+                .map(|(t, _, o, d)| json!({"thread_id": t, "outcome": o, "detail": d}))
+                .collect();
+            if let Some((root, project, _, _)) = outcomes.first() {
+                ev(
+                    "THREAD.CANCEL.SETTLED",
+                    json!({
+                        "threadId": root,
+                        "cancelId": cancel_id,
+                        "outcomes": outcomes.iter().map(|(t, _, o, _)| json!({"threadId": t, "outcome": o})).collect::<Vec<_>>(),
+                    }),
+                )
+                .tag("threadId", root)
+                .tag("projectId", project)
+                .emit(tx)?;
+            }
+            Ok(json!({"cancel_id": cancel_id, "cancelled": fenced.len(), "outcomes": list}))
+        })?;
+        self.process_wakes()?;
+        Ok(response)
+    }
+
+    /// Removes a clean managed worktree; preserves dirty and foreign content.
+    fn cleanup_workspace(&self, r: &ThreadRow) -> (&'static str, Value) {
+        match r.workspace_mode.as_str() {
+            "worktree" => {
+                let (Some(ws), Some(wt_id)) = (&self.cfg.workspace, &r.worktree_id) else {
+                    return ("none", json!({"reason": "no checkout was created"}));
+                };
+                let Ok(rec) = ws.get(wt_id) else {
+                    return (
+                        "none",
+                        json!({"reason": "checkout is no longer registered"}),
+                    );
+                };
+                match ws.is_dirty(&rec.worktree_path) {
+                    Ok(true) => (
+                        "preserved_dirty",
+                        json!({"branch": rec.branch, "reason": "uncommitted edits are preserved"}),
+                    ),
+                    Ok(false) => match ws.remove(wt_id, &tamma_git::RemoveOptions::default()) {
+                        Ok(o) => ("removed", json!({"branch_retained": o.branch_retained})),
+                        Err(e) => (
+                            "preserved_foreign",
+                            json!({"reason": clip(&e.to_string(), 200)}),
+                        ),
+                    },
+                    Err(_) => (
+                        "preserved_foreign",
+                        json!({"reason": "checkout state could not be verified"}),
+                    ),
+                }
+            }
+            "scratch" if r.is_child() => {
+                let dir = self.cfg.root.join("scratch").join(&r.thread_id);
+                match std::fs::remove_dir(&dir) {
+                    Ok(()) => ("removed", json!({})),
+                    Err(_) if !dir.exists() => ("none", json!({})),
+                    Err(_) => (
+                        "preserved_dirty",
+                        json!({"reason": "scratch directory is not empty"}),
+                    ),
+                }
+            }
+            _ => ("shared_untouched", json!({})),
+        }
+    }
+
+    // -------------------------------------------------------------- merge_back
+
+    pub(crate) fn thread_merge_back(&self, raw: Value) -> Result<Value> {
+        let p: MergeParams = parse(raw)?;
+        let child = self.read(|c| load_thread(c, &p.thread_id))?;
+        let Some(parent) = child.parent_thread_id.clone() else {
+            return Err(ThreadsError::invalid("merge_back needs a child thread"));
+        };
+        if child.work_state != "completed" {
+            return Err(ThreadsError::conflict(
+                codes::NOT_MERGEABLE,
+                format!(
+                    "only completed threads merge back (thread is `{}`)",
+                    child.work_state
+                ),
+            ));
+        }
+        let diff = self.turn_diff(&child);
+        self.tx(|tx| {
+            let parent_row = load_thread(tx, &parent)?;
+            guard_live(&parent_row).map_err(|_| {
+                ThreadsError::conflict(codes::TERMINAL, "the parent thread no longer accepts merged context")
+            })?;
+            let point: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(ordinal), 0) FROM thread_attempts WHERE thread_id = ?1 AND state = 'completed'",
+                [&child.thread_id],
+                |r| r.get(0),
+            )?;
+            let receipt_key = format!("merge_back:{}:{point}", child.thread_id);
+            if let Some(prev) = tx
+                .query_row(
+                    "SELECT payload FROM thread_transfers WHERE receipt_key = ?1",
+                    [&receipt_key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let mut v: Value = serde_json::from_str(&prev)?;
+                v["replayed"] = json!(true);
+                return Ok(v);
+            }
+            let documents = documents_of(tx, &child.thread_id)?;
+            let transfer_id = Uuid::now_v7().to_string();
+            let payload = json!({
+                "transfer_id": transfer_id,
+                "kind": "merge_back",
+                "source_thread_id": child.thread_id,
+                "target_thread_id": parent,
+                "source_point": point,
+                "summary": child.summary,
+                "documents": documents,
+                "diff": diff,
+                "replayed": false,
+            });
+            tx.execute(
+                "INSERT INTO thread_transfers (transfer_id, kind, receipt_key, source_thread_id, target_thread_id, source_point, payload, created_at)
+                 VALUES (?1, 'merge_back', ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![transfer_id, receipt_key, child.thread_id, parent, point, payload.to_string(), now()],
+            )?;
+            tx.execute(
+                "INSERT INTO thread_context (thread_id, kind, source_thread_id, payload, created_at) VALUES (?1, 'merge_back', ?2, ?3, ?4)",
+                params![parent, child.thread_id, payload.to_string(), now()],
+            )?;
+            ev(
+                "THREAD.TRANSFER.COMMITTED",
+                json!({
+                    "transferId": transfer_id,
+                    "kind": "merge_back",
+                    "sourceThreadId": child.thread_id,
+                    "targetThreadId": parent,
+                    "sourcePoint": point,
+                    "documents": documents.len(),
+                    "filesChanged": diff["files_changed"],
+                }),
+            )
+            .tag("threadId", &parent)
+            .tag("childThreadId", &child.thread_id)
+            .tag("projectId", &child.project_id)
+            .emit(tx)?;
+            Ok(payload)
+        })
+    }
+
+    /// The child's turn diff (read-only Git inspection; never applies changes).
+    fn turn_diff(&self, child: &ThreadRow) -> Value {
+        let (Some(ws), Some(wt_id)) = (&self.cfg.workspace, &child.worktree_id) else {
+            return json!({"files_changed": 0, "files": [], "workspace_mode": child.workspace_mode});
+        };
+        let Ok(rec) = ws.get(wt_id) else {
+            return json!({"files_changed": 0, "files": [], "workspace_mode": child.workspace_mode});
+        };
+        let git = ws.git();
+        let mut files: Vec<String> = Vec::new();
+        if let Ok(out) = git
+            .cmd(&rec.worktree_path)
+            .args(["diff", "--name-only", &rec.resolved_base_oid, "--"])
+            .run_allow_fail()
+        {
+            files.extend(out.text().lines().map(str::to_owned));
+        }
+        if let Ok(out) = git
+            .cmd(&rec.worktree_path)
+            .args(["status", "--porcelain=v1", "--untracked-files=all"])
+            .run_allow_fail()
+        {
+            for line in out.text().lines() {
+                if let Some(f) = line.get(3..) {
+                    if !files.iter().any(|x| x == f) {
+                        files.push(f.to_owned());
+                    }
+                }
+            }
+        }
+        files.sort();
+        files.truncate(500);
+        json!({
+            "workspace_mode": child.workspace_mode,
+            "base_oid": rec.resolved_base_oid,
+            "branch": rec.branch,
+            "files_changed": files.len(),
+            "files": files,
+        })
+    }
+}
+
+/// An admitted attempt waiting for its provider turn.
+#[derive(Debug, Clone)]
+struct AttemptIntent {
+    attempt_id: String,
+    ordinal: i64,
+    generation: i64,
+    thread_id: String,
+    steer_ids: Vec<String>,
+    request: TurnRequest,
+}
+
+pub(crate) fn guard_live(row: &ThreadRow) -> Result<()> {
+    if row.cancel_fenced {
+        return Err(ThreadsError::conflict(
+            codes::FENCED,
+            "the thread's subtree was cancelled",
+        ));
+    }
+    if is_terminal(&row.work_state) {
+        return Err(ThreadsError::conflict(
+            codes::TERMINAL,
+            format!("thread is `{}`; fork it to continue", row.work_state),
+        ));
+    }
+    Ok(())
+}
+
+/// Renders the turn input from the catalog's brief template.
+fn compose_input(
+    r: &Resolved,
+    row: &ThreadRow,
+    mode: &str,
+    body: &str,
+    steers: &[(String, String)],
+    context: &[Value],
+) -> String {
+    let mut ctx = String::new();
+    for c in context {
+        let line = match c["kind"].as_str() {
+            Some("merge_back") => format!(
+                "merged from {}: {}",
+                c["source_thread_id"].as_str().unwrap_or(""),
+                c["payload"]["summary"].as_str().unwrap_or("")
+            ),
+            Some("steer_mirror") => format!(
+                "user steered {}: {}",
+                c["source_thread_id"].as_str().unwrap_or(""),
+                c["payload"]["text"].as_str().unwrap_or("")
+            ),
+            Some("child_notice") => format!(
+                "child {} {}",
+                c["source_thread_id"].as_str().unwrap_or(""),
+                c["payload"]["kind"].as_str().unwrap_or("")
+            ),
+            _ => String::new(),
+        };
+        if !line.is_empty() {
+            ctx.push_str(&clip(&line, 600));
+            ctx.push('\n');
+        }
+    }
+    let mut input = if mode == "brief" {
+        let mut vars = Map::new();
+        vars.insert("role".into(), json!(row.role_id));
+        vars.insert("task".into(), json!(body));
+        vars.insert(
+            "context".into(),
+            json!(if ctx.is_empty() {
+                "(fresh scoped context)".to_owned()
+            } else {
+                ctx.clone()
+            }),
+        );
+        r.value["prompts"]["tasks/brief"]["body"]
+            .as_str()
+            .and_then(|t| config::render(t, &vars).ok())
+            .unwrap_or_else(|| body.to_owned())
+    } else if ctx.is_empty() {
+        body.to_owned()
+    } else {
+        format!("{body}\n\nContext:\n{ctx}")
+    };
+    for (_, s) in steers {
+        input.push_str("\n\n[steer] ");
+        input.push_str(s);
+    }
+    input
+}
+
+/// Typed outputs: a summary always, plus any `documents` / review verdict the agent returned
+/// as a JSON object.
+fn record_outputs(
+    tx: &Transaction<'_>,
+    row: &ThreadRow,
+    attempt: &str,
+    output: &str,
+) -> Result<()> {
+    let ts = now();
+    tx.execute(
+        "INSERT INTO thread_outputs (thread_id, attempt_id, kind, payload, created_at) VALUES (?1, ?2, 'summary', ?3, ?4)",
+        params![row.thread_id, attempt, json!({"text": clip(output, 2000)}).to_string(), ts],
+    )?;
+    let Some(obj) = tamma_workflows::ports::extract_json_object(output) else {
+        return Ok(());
+    };
+    if let Some(docs) = obj["documents"].as_array() {
+        for d in docs.iter().take(32) {
+            let Some(ty) = d["type"]
+                .as_str()
+                .filter(|t| tamma_workflows::documents::DocumentTypeKey::parse(t).is_ok())
+            else {
+                continue;
+            };
+            let body = d.get("body").cloned().unwrap_or(Value::Null);
+            tx.execute(
+                "INSERT INTO thread_outputs (thread_id, attempt_id, kind, payload, created_at) VALUES (?1, ?2, 'document', ?3, ?4)",
+                params![
+                    row.thread_id,
+                    attempt,
+                    json!({
+                        "type": ty,
+                        "title": d["title"].as_str().map(|t| clip(t, 200)),
+                        "document_id": d["document_id"].as_str().map(|t| clip(t, 128)),
+                        "digest": tamma_workflows::canonical::content_digest(&body),
+                        "body": body,
+                    })
+                    .to_string(),
+                    ts
+                ],
+            )?;
+        }
+    }
+    if let Some(verdict) = obj["verdict"].as_str() {
+        tx.execute(
+            "INSERT INTO thread_outputs (thread_id, attempt_id, kind, payload, created_at) VALUES (?1, ?2, 'review', ?3, ?4)",
+            params![
+                row.thread_id,
+                attempt,
+                json!({"verdict": clip(verdict, 40), "findings": obj.get("findings").cloned().unwrap_or(json!([]))}).to_string(),
+                ts
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Typed document references produced by a thread.
+pub(crate) fn documents_of(conn: &Connection, thread: &str) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT output_id, payload FROM thread_outputs WHERE thread_id = ?1 AND kind = 'document' ORDER BY output_id",
+    )?;
+    let rows = stmt
+        .query_map([thread], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, p)| {
+            let v: Value = serde_json::from_str(&p).unwrap_or(Value::Null);
+            json!({
+                "ref": v["document_id"].as_str().map(str::to_owned).unwrap_or_else(|| format!("thread:{thread}/output/{id}")),
+                "type": v["type"],
+                "title": v["title"],
+                "digest": v["digest"],
+            })
+        })
+        .collect())
+}
+
+/// Full inspection view of one thread.
+pub(crate) fn thread_detail(c: &Connection, id: &str) -> Result<Value> {
+    let row = load_thread(c, id)?;
+    let q = |sql: &str| -> Result<Vec<Value>> {
+        let mut stmt = c.prepare(sql)?;
+        let cols = stmt.column_count();
+        let names: Vec<String> = (0..cols)
+            .map(|i| stmt.column_name(i).map(str::to_owned).unwrap_or_default())
+            .collect();
+        let rows = stmt
+            .query_map([id], |r| {
+                let mut m = Map::new();
+                for (i, n) in names.iter().enumerate() {
+                    let v: rusqlite::types::Value = r.get(i)?;
+                    let j = match v {
+                        rusqlite::types::Value::Null => Value::Null,
+                        rusqlite::types::Value::Integer(n) => json!(n),
+                        rusqlite::types::Value::Real(f) => json!(f),
+                        rusqlite::types::Value::Text(s) => {
+                            if matches!(n.as_str(), "payload" | "handoff" | "detail") {
+                                serde_json::from_str(&s).unwrap_or(Value::String(s))
+                            } else {
+                                Value::String(s)
+                            }
+                        }
+                        rusqlite::types::Value::Blob(_) => Value::Null,
+                    };
+                    m.insert(n.clone(), j);
+                }
+                Ok(Value::Object(m))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    };
+    let kids = children(c, id)?;
+    Ok(json!({
+        "thread": row.view(),
+        "children": kids.iter().map(|k| json!({"thread_id": k.thread_id, "role_id": k.role_id, "work_state": k.work_state})).collect::<Vec<_>>(),
+        "messages": q("SELECT message_id, ordinal, mode, state, generation, attempt_id, created_at FROM thread_messages WHERE thread_id = ?1 ORDER BY ordinal")?,
+        "attempts": q("SELECT attempt_id, ordinal, generation, state, provider_instance_id, model_id, switched_from, handoff, tokens, started_at, finished_at FROM thread_attempts WHERE thread_id = ?1 ORDER BY ordinal")?,
+        "notices": q("SELECT notice_id, child_thread_id, kind, payload, created_at, consumed_at FROM child_notices WHERE parent_thread_id = ?1 ORDER BY notice_id")?,
+        "context": q("SELECT entry_id, kind, source_thread_id, payload, created_at FROM thread_context WHERE thread_id = ?1 ORDER BY entry_id")?,
+        "outputs": q("SELECT output_id, attempt_id, kind, payload, created_at FROM thread_outputs WHERE thread_id = ?1 ORDER BY output_id")?,
+        "approvals": q("SELECT approval_id, question, state, created_at, resolved_at FROM thread_approvals WHERE thread_id = ?1 ORDER BY created_at")?,
+        "cleanup": q("SELECT cancel_id, outcome, detail, created_at FROM cleanup_outcomes WHERE thread_id = ?1")?,
+        "pinned_workflow": match &row.root_workflow_id {
+            Some(run) => crate::catalog::pinned(c, run)?,
+            None => Value::Null,
+        },
+    }))
+}

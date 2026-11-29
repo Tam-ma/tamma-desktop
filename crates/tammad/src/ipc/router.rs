@@ -47,7 +47,15 @@ const MAX_SUBSCRIPTIONS: usize = 16;
 const MAX_ATTACHMENTS: usize = 16;
 
 /// Features added by this daemon on top of the core protocol set.
-const EXTRA_FEATURES: &[&str] = &["worktree", "pty", "providers", "workflows", "connectors"];
+const EXTRA_FEATURES: &[&str] = &[
+    "worktree",
+    "pty",
+    "providers",
+    "workflows",
+    "connectors",
+    "threads",
+    "config",
+];
 
 /// Daemon-wide state shared by every connection.
 #[derive(Debug)]
@@ -72,6 +80,9 @@ pub struct ServerState {
     /// Forge / tracker connectors, branch stacks and publication (Epic D8); `None` if its
     /// state failed to open.
     pub connectors: Option<Arc<tamma_connectors::Connectors>>,
+    /// The durable thread tree, local delegation, the layered catalog and the legacy importer
+    /// (Epic D9 + D1-3); `None` if its state failed to open.
+    pub threads: Option<Arc<tamma_threads::Threads>>,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -98,6 +109,7 @@ impl ServerState {
             providers: None,
             workflows: None,
             connectors: None,
+            threads: None,
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
@@ -427,7 +439,8 @@ impl Conn {
                 || m.starts_with("pty.")
                 || m.starts_with("provider.")
                 || super::workflows::handles(m)
-                || super::connectors::handles(m) =>
+                || super::connectors::handles(m)
+                || super::threads::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -770,6 +783,9 @@ async fn dispatch(
     }
     if super::connectors::handles(method) {
         return super::connectors::dispatch(state, peer, method, raw).await;
+    }
+    if super::threads::handles(method) {
+        return super::threads::dispatch(state, peer, method, raw).await;
     }
     match method {
         "daemon.status" => {

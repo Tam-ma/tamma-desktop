@@ -1,0 +1,1134 @@
+//! D9-2: local delegation — worktree children, multi-model-family review panels, explicit
+//! provider targets and live provider switches.
+//!
+//! * **Local only (ADR-D7).** Every child turn launches through this daemon's provider hub;
+//!   a request (or workflow stage) asking for a CI runner fails with
+//!   `DELEGATION.CI_DISPATCH_FORBIDDEN` and nothing is created.
+//! * **Admission before creation.** Depth, scope, role concurrency, autonomy ceiling, live
+//!   governance (catalog floors combined with the D4 Action Catalog — the most restrictive
+//!   decision wins) and explicit-target hub admission all run before the child row commits.
+//! * **Panels.** Members are pinned to distinct model families drawn from the D3 accounts the
+//!   hub admits for the reviewer chain. A failover that collapses two members onto one family
+//!   makes the panel undecidable and escalates to a human instead of reporting consensus.
+
+use std::collections::BTreeSet;
+
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use crate::config::{self, Resolved};
+use crate::error::{codes, Result, ThreadsError};
+use crate::events::ev;
+use crate::providers::model_family;
+use crate::service::{parse, receipt_lookup, receipt_store, Threads};
+use crate::tree::{
+    clip, desktop_status, enqueue, fail, guard_live, is_terminal, load_thread, notify_parent, now,
+    set_state, ThreadRow, THREAD_COLS,
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegateParams {
+    parent_thread_id: String,
+    role: String,
+    task: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    isolation: Option<String>,
+    #[serde(default)]
+    base_ref: Option<String>,
+    #[serde(default)]
+    target_instance_id: Option<String>,
+    #[serde(default)]
+    target_model: Option<String>,
+    #[serde(default)]
+    autonomy: Option<u8>,
+    #[serde(default)]
+    requires_approval: Option<bool>,
+    #[serde(default)]
+    one_shot: Option<bool>,
+    /// `async` (default: kick a background drive) or `wait` (drive inline, return settled).
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    fork_from: Option<String>,
+    #[serde(default)]
+    confirmed: Option<bool>,
+    #[serde(default)]
+    runner: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    repo_path: Option<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanelParams {
+    parent_thread_id: String,
+    subject: String,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    members: Option<u8>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    confirmed: Option<bool>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilitiesParams {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    repo_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchParams {
+    thread_id: String,
+    instance_id: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// A child to create (shared by delegate and panel).
+struct ChildSpec {
+    id: String,
+    role: String,
+    title: String,
+    task: String,
+    workspace_mode: String,
+    autonomy: u8,
+    requires_approval: bool,
+    one_shot: bool,
+    target_instance_id: Option<String>,
+    provider_instance_id: Option<String>,
+    model_id: Option<String>,
+    panel_id: Option<String>,
+    family: Option<String>,
+    fork_of: Option<String>,
+    fork_point: Option<i64>,
+    base_ref: Option<String>,
+    brief: String,
+}
+
+fn options_of(spec: &ChildSpec) -> Value {
+    let mut o = Map::new();
+    if let Some(b) = &spec.base_ref {
+        o.insert("base_ref".into(), json!(b));
+    }
+    o.insert("launch".into(), json!("local"));
+    Value::Object(o)
+}
+
+/// Inserts a child row + its brief, moves the parent into `waiting_for_children` and emits
+/// the admission / creation / desktop spawn events — all inside the caller's transaction.
+fn insert_child(
+    tx: &Transaction<'_>,
+    parent: &mut ThreadRow,
+    spec: &ChildSpec,
+    admission: &Value,
+) -> Result<ThreadRow> {
+    let ts = now();
+    let ws_state = if spec.workspace_mode == "worktree" {
+        "pending"
+    } else {
+        "ready"
+    };
+    tx.execute(
+        &format!(
+            "INSERT INTO threads ({THREAD_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, 'delegated', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL, NULL, 'working', ?17, ?18, 1, 0, ?19, ?20, ?21, ?22, ?23, ?24, 0, 0, NULL, NULL, ?25, ?25)"
+        ),
+        params![
+            spec.id,
+            parent.thread_id,
+            parent.root_thread_id,
+            parent.root_workflow_id,
+            parent.project_id,
+            spec.role,
+            spec.title,
+            spec.task,
+            spec.provider_instance_id,
+            spec.model_id,
+            spec.target_instance_id,
+            options_of(spec).to_string(),
+            spec.workspace_mode,
+            ws_state,
+            parent.repo_path,
+            spec.base_ref,
+            i64::from(spec.autonomy),
+            i64::from(parent.depth + 1),
+            i64::from(spec.requires_approval),
+            i64::from(spec.one_shot),
+            spec.panel_id,
+            spec.family,
+            spec.fork_of,
+            spec.fork_point,
+            ts
+        ],
+    )?;
+    let child = load_thread(tx, &spec.id)?;
+    enqueue(tx, &child, "brief", &spec.brief, "queued")?;
+    ev(
+        "THREAD.DELEGATION.ADMITTED",
+        json!({
+            "threadId": child.thread_id,
+            "parentThreadId": parent.thread_id,
+            "role": child.role_id,
+            "launch": "local",
+            "ciDispatch": false,
+            "admission": admission,
+        }),
+    )
+    .tag("threadId", &child.thread_id)
+    .tag("parentThreadId", &parent.thread_id)
+    .tag("projectId", &child.project_id)
+    .emit(tx)?;
+    ev(
+        "THREAD.CREATE.COMMITTED",
+        json!({
+            "threadId": child.thread_id,
+            "parentThreadId": parent.thread_id,
+            "rootThreadId": child.root_thread_id,
+            "projectId": child.project_id,
+            "kind": child.kind,
+            "role": child.role_id,
+            "title": child.title,
+            "workspaceMode": child.workspace_mode,
+            "autonomy": child.autonomy_level,
+            "depth": child.depth,
+            "panelId": child.panel_id,
+            "family": child.family,
+            "forkOf": child.fork_of,
+            "workflowId": child.root_workflow_id,
+        }),
+    )
+    .tag("threadId", &child.thread_id)
+    .tag("parentThreadId", &parent.thread_id)
+    .tag("projectId", &child.project_id)
+    .tag_opt("workflowId", child.root_workflow_id.as_deref())
+    .emit(tx)?;
+    ev(
+        "SUBTHREAD.SPAWN.RECORDED",
+        json!({
+            "subThreadId": child.thread_id,
+            "projectId": child.project_id,
+            "agent": child.role_id,
+            "title": child.title,
+            "status": desktop_status(&child.work_state),
+            "parentThreadId": parent.thread_id,
+        }),
+    )
+    .tag("threadId", &child.thread_id)
+    .tag("projectId", &child.project_id)
+    .emit(tx)?;
+    if !is_terminal(&parent.work_state) && parent.work_state != "waiting_for_approval" {
+        set_state(tx, parent, "waiting_for_children")?;
+    }
+    Ok(child)
+}
+
+impl Threads {
+    /// Live governance for `keys`: catalog floors combined with the D4 Action Catalog (effect
+    /// keys only). Returns `(decision, escalated_keys)`.
+    fn governance_for(&self, resolved: &Resolved, keys: &[String]) -> (&'static str, Vec<String>) {
+        let (mut decision, mut hits) = resolved.governance_decision(keys);
+        for k in keys.iter().filter(|k| k.starts_with("effect:")) {
+            let d = self.cfg.governance.decide(k);
+            let rank = |x: &str| match x {
+                "denied" => 2,
+                "human" => 1,
+                _ => 0,
+            };
+            if rank(d) > 0 && !hits.contains(k) {
+                hits.push(k.clone());
+            }
+            if rank(d) > rank(decision) {
+                decision = d;
+            }
+        }
+        (decision, hits)
+    }
+
+    fn admit_governance(
+        &self,
+        resolved: &Resolved,
+        keys: &[String],
+        confirmed: bool,
+    ) -> Result<Value> {
+        let (decision, hits) = self.governance_for(resolved, keys);
+        match decision {
+            "denied" => Err(ThreadsError::conflict(
+                codes::GOV_DENIED,
+                "governance denies this delegation",
+            )
+            .with_detail(json!({"action_keys": hits}))),
+            "human" if !confirmed => Err(ThreadsError::conflict(
+                codes::GOV_CONFIRM,
+                "this delegation needs human confirmation (resend with confirmed: true)",
+            )
+            .with_detail(json!({"action_keys": hits}))),
+            _ => Ok(
+                json!({"decision": decision, "confirmed": decision == "human", "action_keys": keys}),
+            ),
+        }
+    }
+
+    /// Shared child admission: parent liveness, depth, role, concurrency and autonomy.
+    fn admit_child(
+        &self,
+        resolved: &Resolved,
+        parent: &ThreadRow,
+        role_raw: &str,
+        autonomy: Option<u8>,
+    ) -> Result<(String, u8)> {
+        guard_live(parent)?;
+        let depth = parent.depth + 1;
+        if depth > resolved.max_depth() {
+            return Err(ThreadsError::conflict(
+                codes::DEPTH,
+                format!(
+                    "delegation depth {depth} exceeds the configured maximum of {}",
+                    resolved.max_depth()
+                ),
+            ));
+        }
+        let role = resolved.role_id(role_raw).ok_or_else(|| {
+            ThreadsError::invalid(format!(
+                "role `{}` is not defined in the catalog",
+                clip(role_raw, 64)
+            ))
+        })?;
+        let max = resolved
+            .role(&role)
+            .and_then(|r| r["max_concurrent_instances"].as_i64())
+            .unwrap_or(3);
+        let active: i64 = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM threads WHERE root_thread_id = ?1 AND role_id = ?2
+                   AND work_state NOT IN ('completed', 'failed', 'cancelled')",
+                params![parent.root_thread_id, role],
+                |r| r.get(0),
+            )?)
+        })?;
+        if active >= max {
+            return Err(ThreadsError::conflict(
+                codes::CONCURRENCY,
+                format!("role `{role}` already has {active} active instances (limit {max})"),
+            ));
+        }
+        let autonomy = autonomy.unwrap_or(parent.autonomy_level);
+        if autonomy < resolved.min_autonomy() || autonomy > parent.autonomy_level {
+            return Err(ThreadsError::invalid_coded(
+                codes::AUTONOMY_FLOOR,
+                format!(
+                    "child autonomy must be {}-{} (the governance floor up to the parent's level)",
+                    resolved.min_autonomy(),
+                    parent.autonomy_level
+                ),
+            ));
+        }
+        Ok((role, autonomy))
+    }
+
+    // -------------------------------------------------------------- delegate
+
+    pub(crate) fn thread_delegate(&self, raw: Value, _principal: &str) -> Result<Value> {
+        let normalized = raw.clone();
+        let p: DelegateParams = parse(raw)?;
+        if p.runner
+            .as_deref()
+            .is_some_and(|r| !r.eq_ignore_ascii_case("local"))
+        {
+            return Err(ThreadsError::conflict(
+                codes::CI_DISPATCH,
+                "agent turns launch locally through tammad (ADR-D7); CI runners only validate pushed PRs",
+            ));
+        }
+        if let Some(cid) = &p.command_id {
+            if let (_, Some(prev)) =
+                self.read(|c| receipt_lookup(c, "thread.delegate", cid, &normalized))?
+            {
+                return Ok(prev);
+            }
+        }
+        let task = p.task.trim().to_owned();
+        if task.is_empty() || task.len() > 32 * 1024 {
+            return Err(ThreadsError::invalid("task must be 1-32768 bytes"));
+        }
+        let parent = self.read(|c| load_thread(c, &p.parent_thread_id))?;
+        if p.project_id
+            .as_ref()
+            .is_some_and(|x| *x != parent.project_id)
+        {
+            return Err(ThreadsError::conflict(
+                codes::SCOPE,
+                "a child stays in its parent's project",
+            ));
+        }
+        if let Some(r) = &p.repo_path {
+            let c = crate::service::canonical_dir(r, "repo_path")?;
+            if parent.repo_path.as_deref() != Some(c.to_string_lossy().as_ref()) {
+                return Err(ThreadsError::conflict(
+                    codes::SCOPE,
+                    "a child stays in its parent's repository",
+                ));
+            }
+        }
+        let resolved = self.resolve_for(parent.repo_path.as_deref())?;
+        let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
+        let role_def = resolved.role(&role).cloned().unwrap_or_else(|| json!({}));
+        let isolation = p
+            .isolation
+            .clone()
+            .or_else(|| {
+                role_def["default_workspace_mode"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "shared".into());
+        if !matches!(isolation.as_str(), "worktree" | "shared" | "scratch") {
+            return Err(ThreadsError::invalid(
+                "isolation must be worktree, shared or scratch",
+            ));
+        }
+        // A parent without a repository cannot share or check one out.
+        let isolation = if parent.repo_path.is_none() && isolation != "scratch" {
+            if p.isolation.is_some() {
+                return Err(ThreadsError::conflict(
+                    codes::WORKSPACE,
+                    "the parent thread has no repository",
+                ));
+            }
+            "scratch".to_owned()
+        } else {
+            isolation
+        };
+        if isolation == "worktree" && self.cfg.workspace.is_none() {
+            return Err(ThreadsError::conflict(
+                codes::WORKSPACE,
+                "worktree isolation is not available",
+            ));
+        }
+        let mut keys = vec![
+            "effect:model.turn.run".to_owned(),
+            format!("agent-action:delegate.{role}"),
+        ];
+        if isolation == "worktree" {
+            keys.push("effect:worktree.create".into());
+        }
+        let mut admission =
+            self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
+        let id = Uuid::now_v7().to_string();
+        let routing_role = role_def["routing_role"]
+            .as_str()
+            .unwrap_or(&role)
+            .to_owned();
+        let mut provider = None;
+        let mut model = None;
+        if let Some(target) = &p.target_instance_id {
+            let pinned = self.cfg.providers.pin(
+                &id,
+                &routing_role,
+                &parent.project_id,
+                target,
+                p.target_model.as_deref(),
+            )?;
+            provider = pinned["selected"]["instance_id"]
+                .as_str()
+                .map(str::to_owned)
+                .or(Some(target.clone()));
+            model = pinned["selected"]["model"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| p.target_model.clone());
+            admission["provider"] =
+                json!({"instance_id": provider, "model": model, "explicit": true});
+        }
+        let fork = match &p.fork_from {
+            Some(src) => Some(self.fork_point(&parent, src)?),
+            None => None,
+        };
+        let title = p
+            .title
+            .as_deref()
+            .map(|t| clip(t, 200))
+            .unwrap_or_else(|| clip(&format!("{role}: {task}"), 120));
+        let spec = ChildSpec {
+            id: id.clone(),
+            role: role.clone(),
+            title,
+            task: task.clone(),
+            workspace_mode: isolation.clone(),
+            autonomy,
+            requires_approval: p.requires_approval.unwrap_or(false),
+            one_shot: p.one_shot.unwrap_or(true),
+            target_instance_id: p.target_instance_id.clone(),
+            provider_instance_id: provider,
+            model_id: model,
+            panel_id: None,
+            family: None,
+            fork_of: fork.as_ref().map(|f| f.0.clone()),
+            fork_point: fork.as_ref().map(|f| f.1),
+            base_ref: p
+                .base_ref
+                .clone()
+                .or_else(|| (isolation == "worktree").then(|| "HEAD".to_owned())),
+            brief: task,
+        };
+        let child = self.tx(|tx| {
+            let mut parent = load_thread(tx, &p.parent_thread_id)?;
+            guard_live(&parent)?;
+            let child = insert_child(tx, &mut parent, &spec, &admission)?;
+            if let Some((src, point, payload)) = &fork {
+                record_fork(tx, &child, src, *point, payload)?;
+            }
+            if let Some(cid) = &p.command_id {
+                let (d, prev) = receipt_lookup(tx, "thread.delegate", cid, &normalized)?;
+                if prev.is_none() {
+                    receipt_store(
+                        tx,
+                        "thread.delegate",
+                        cid,
+                        &d,
+                        &json!({"thread": child.view(), "replayed": true}),
+                    )?;
+                }
+            }
+            Ok(child)
+        })?;
+        // Side effects only after the tree transition committed.
+        if child.workspace_mode == "worktree" {
+            self.checkout(&child.thread_id);
+        }
+        if p.mode.as_deref() == Some("wait") {
+            self.drive(&child.thread_id)?;
+        } else {
+            self.kick(&child.thread_id);
+        }
+        let view = self.read(|c| load_thread(c, &child.thread_id))?.view();
+        Ok(json!({"thread": view, "admission": admission, "launch": "local"}))
+    }
+
+    /// The pinned fork point of `src` (same tree only) plus the context that seeds the fork.
+    fn fork_point(&self, parent: &ThreadRow, src: &str) -> Result<(String, i64, Value)> {
+        self.read(|c| {
+            let source = load_thread(c, src)?;
+            if source.root_thread_id != parent.root_thread_id {
+                return Err(ThreadsError::conflict(codes::SCOPE, "a fork stays inside its thread tree"));
+            }
+            let point: i64 = c.query_row(
+                "SELECT COALESCE(MAX(ordinal), 0) FROM thread_attempts WHERE thread_id = ?1 AND state = 'completed'",
+                [src],
+                |r| r.get(0),
+            )?;
+            let docs = crate::tree::documents_of(c, src)?;
+            Ok((
+                source.thread_id.clone(),
+                point,
+                json!({"summary": source.summary, "documents": docs, "role": source.role_id}),
+            ))
+        })
+    }
+
+    /// Creates (or re-attempts) a child's managed worktree after its row committed.
+    pub(crate) fn checkout(&self, thread_id: &str) {
+        let Some(ws) = self.cfg.workspace.clone() else {
+            return;
+        };
+        let Ok(row) = self.read(|c| load_thread(c, thread_id)) else {
+            return;
+        };
+        if row.workspace_state != "pending" || row.cancel_fenced {
+            return;
+        }
+        let Some(repo) = row.repo_path.clone() else {
+            return;
+        };
+        // An earlier attempt may have created it before a crash: adopt the registered record.
+        let existing = ws
+            .list(Some(std::path::Path::new(&repo)))
+            .ok()
+            .and_then(|l| l.into_iter().find(|w| w.workflow_id == row.thread_id));
+        let result = match existing {
+            Some(rec) => Ok(rec),
+            None => ws.create(&tamma_git::CreateRequest {
+                repo_path: repo.into(),
+                workflow_id: row.thread_id.clone(),
+                base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
+                mode: tamma_git::CheckoutMode::Branch,
+            }),
+        };
+        let _ = self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            match &result {
+                Ok(rec) => {
+                    let path = rec.worktree_path.to_string_lossy().into_owned();
+                    tx.execute(
+                        "UPDATE threads SET workspace_state = 'ready', worktree_id = ?2, worktree_path = ?3, branch = ?4, updated_at = ?5 WHERE thread_id = ?1",
+                        params![row.thread_id, rec.worktree_id, path, rec.branch, now()],
+                    )?;
+                    ev(
+                        "THREAD.WORKSPACE.READY",
+                        json!({
+                            "threadId": row.thread_id,
+                            "workspaceMode": "worktree",
+                            "worktreeId": rec.worktree_id,
+                            "branch": rec.branch,
+                            "baseOid": rec.resolved_base_oid,
+                            "pathLabel": crate::service::path_label(&rec.worktree_path),
+                        }),
+                    )
+                    .tag("threadId", &row.thread_id)
+                    .tag("projectId", &row.project_id)
+                    .emit(tx)?;
+                }
+                Err(e) => {
+                    tx.execute(
+                        "UPDATE threads SET workspace_state = 'failed' WHERE thread_id = ?1",
+                        [&row.thread_id],
+                    )?;
+                    fail(tx, &mut row, &format!("worktree checkout failed: {e}"))?;
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Restart: retries checkouts whose intent committed but whose side effect never settled.
+    pub(crate) fn reconcile_pending_checkouts(&self) -> Result<usize> {
+        let pending: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT thread_id FROM threads WHERE workspace_mode = 'worktree' AND workspace_state = 'pending'
+                   AND cancel_fenced = 0 ORDER BY created_at",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })?;
+        for t in &pending {
+            self.checkout(t);
+        }
+        Ok(pending.len())
+    }
+
+    // -------------------------------------------------------------- panel
+
+    pub(crate) fn thread_panel(&self, raw: Value, _principal: &str) -> Result<Value> {
+        let normalized = raw.clone();
+        let p: PanelParams = parse(raw)?;
+        if let Some(cid) = &p.command_id {
+            if let (_, Some(prev)) =
+                self.read(|c| receipt_lookup(c, "thread.panel", cid, &normalized))?
+            {
+                return Ok(prev);
+            }
+        }
+        let subject = p.subject.trim().to_owned();
+        if subject.is_empty() || subject.len() > 4096 {
+            return Err(ThreadsError::invalid("subject must be 1-4096 bytes"));
+        }
+        let parent = self.read(|c| load_thread(c, &p.parent_thread_id))?;
+        let resolved = self.resolve_for(parent.repo_path.as_deref())?;
+        let gov = &resolved.value["governance"]["panel"];
+        let min = gov["min_members"].as_u64().unwrap_or(2);
+        let max = gov["max_members"].as_u64().unwrap_or(3);
+        let distinct = gov["require_distinct_families"] != json!(false);
+        let want = u64::from(p.members.unwrap_or(u8::try_from(min).unwrap_or(2)));
+        if want < min || want > max {
+            return Err(ThreadsError::invalid(format!(
+                "a review panel has {min}-{max} members"
+            )));
+        }
+        let (role, autonomy) = self.admit_child(
+            &resolved,
+            &parent,
+            p.role.as_deref().unwrap_or("reviewer"),
+            None,
+        )?;
+        let keys = vec![
+            "effect:model.turn.run".to_owned(),
+            format!("agent-action:delegate.{role}"),
+        ];
+        let admission = self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
+        let routing_role = resolved
+            .role(&role)
+            .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| role.clone());
+
+        // Pick distinct families from admitted accounts (the hub enforces chain membership,
+        // eligibility and quota on every pin).
+        let inventory = self.cfg.providers.inventory()?;
+        let mut members: Vec<(String, String, String, String)> = Vec::new(); // (thread, family, instance, model)
+        let mut families = BTreeSet::new();
+        let mut rejected = Vec::new();
+        for acct in &inventory {
+            if u64::try_from(members.len()).unwrap_or(u64::MAX) >= want {
+                break;
+            }
+            if acct["enabled"] == json!(false)
+                || matches!(acct["status"].as_str(), Some("exhausted" | "cooldown"))
+            {
+                continue;
+            }
+            let Some(instance) = acct["instance_id"].as_str() else {
+                continue;
+            };
+            let vendor = acct["vendor"].as_str();
+            let models: Vec<&str> = acct["models"]
+                .as_array()
+                .map(|m| m.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            for m in models {
+                let fam = model_family(m, vendor);
+                if distinct && families.contains(&fam) {
+                    continue;
+                }
+                let thread = Uuid::now_v7().to_string();
+                match self.cfg.providers.pin(
+                    &thread,
+                    &routing_role,
+                    &parent.project_id,
+                    instance,
+                    Some(m),
+                ) {
+                    Ok(v) => {
+                        let model = v["selected"]["model"].as_str().unwrap_or(m).to_owned();
+                        families.insert(fam.clone());
+                        members.push((thread, fam, instance.to_owned(), model));
+                        break;
+                    }
+                    Err(e) => rejected.push(
+                        json!({"instance_id": instance, "model": m, "code": e.stable_code()}),
+                    ),
+                }
+            }
+        }
+        if u64::try_from(members.len()).unwrap_or(0) < want {
+            return Err(ThreadsError::conflict(
+                codes::PANEL_INDEPENDENCE,
+                format!(
+                    "only {} independent model families are admissible for `{role}`; the panel needs {want}",
+                    members.len()
+                ),
+            )
+            .with_detail(json!({"families": families, "rejected": rejected})));
+        }
+        let revision = p
+            .revision
+            .as_deref()
+            .map(|r| clip(r, 120))
+            .unwrap_or_else(|| "current".into());
+        let rubric_tpl = resolved.value["prompts"]["review/rubric"]["body"]
+            .as_str()
+            .unwrap_or("Review {{subject}}");
+        let brief = config::render(
+            rubric_tpl,
+            &Map::from_iter([
+                ("subject".to_owned(), json!(subject)),
+                ("revision".to_owned(), json!(revision)),
+            ]),
+        )
+        .unwrap_or_else(|_| format!("Review {subject}"));
+        let panel_id = Uuid::now_v7().to_string();
+        let subject_digest = config::sha256_hex(subject.as_bytes());
+        let rubric_digest = config::sha256_hex(rubric_tpl.as_bytes());
+        let policy = json!({"members": want, "require_distinct_families": distinct, "role": role, "revision": revision});
+        let out = self.tx(|tx| {
+            let mut parent = load_thread(tx, &p.parent_thread_id)?;
+            guard_live(&parent)?;
+            tx.execute(
+                "INSERT INTO panels (panel_id, parent_thread_id, subject, subject_digest, rubric_digest, policy, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7)",
+                params![panel_id, parent.thread_id, clip(&subject, 4096), subject_digest, rubric_digest, policy.to_string(), now()],
+            )?;
+            let mut views = Vec::new();
+            for (thread, fam, instance, model) in &members {
+                let spec = ChildSpec {
+                    id: thread.clone(),
+                    role: role.clone(),
+                    title: clip(&format!("review ({fam}): {subject}"), 120),
+                    task: clip(&subject, 4096),
+                    workspace_mode: if parent.repo_path.is_some() { "shared".into() } else { "scratch".into() },
+                    autonomy,
+                    requires_approval: false,
+                    one_shot: true,
+                    target_instance_id: Some(instance.clone()),
+                    provider_instance_id: Some(instance.clone()),
+                    model_id: Some(model.clone()),
+                    panel_id: Some(panel_id.clone()),
+                    family: Some(fam.clone()),
+                    fork_of: None,
+                    fork_point: None,
+                    base_ref: None,
+                    brief: brief.clone(),
+                };
+                let child = insert_child(tx, &mut parent, &spec, &admission)?;
+                tx.execute(
+                    "INSERT INTO panel_members (panel_id, thread_id, family, provider_instance_id, model_id, state) VALUES (?1, ?2, ?3, ?4, ?5, 'running')",
+                    params![panel_id, child.thread_id, fam, instance, model],
+                )?;
+                views.push(json!({"thread_id": child.thread_id, "family": fam, "provider_instance_id": instance, "model_id": model}));
+            }
+            ev(
+                "PANEL.REVIEW.CREATED",
+                json!({
+                    "panelId": panel_id,
+                    "parentThreadId": parent.thread_id,
+                    "subjectDigest": subject_digest,
+                    "rubricDigest": rubric_digest,
+                    "members": members.iter().map(|(t, f, i, m)| json!({"threadId": t, "family": f, "providerInstanceId": i, "model": m})).collect::<Vec<_>>(),
+                    "launch": "local",
+                }),
+            )
+            .tag("panelId", &panel_id)
+            .tag("threadId", &parent.thread_id)
+            .tag("projectId", &parent.project_id)
+            .emit(tx)?;
+            let response = json!({"panel_id": panel_id, "members": views, "families": families, "admission": admission, "launch": "local"});
+            if let Some(cid) = &p.command_id {
+                let (d, prev) = receipt_lookup(tx, "thread.panel", cid, &normalized)?;
+                if prev.is_none() {
+                    receipt_store(tx, "thread.panel", cid, &d, &response)?;
+                }
+            }
+            Ok(response)
+        })?;
+        for (thread, ..) in &members {
+            if p.mode.as_deref() == Some("wait") {
+                self.drive(thread)?;
+            } else {
+                self.kick(thread);
+            }
+        }
+        let mut out = out;
+        out["panel"] = self.read(|c| panel_view(c, &panel_id))?;
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------- capabilities / switch
+
+    pub(crate) fn thread_capabilities(&self, raw: Value) -> Result<Value> {
+        let p: CapabilitiesParams = parse(raw)?;
+        let repo = match &p.repo_path {
+            Some(r) => Some(
+                crate::service::canonical_dir(r, "repo_path")?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            None => None,
+        };
+        let resolved = self.resolve_for(repo.as_deref())?;
+        let accounts = self.cfg.providers.inventory()?;
+        let families: BTreeSet<String> = accounts
+            .iter()
+            .flat_map(|a| {
+                let vendor = a["vendor"].as_str().map(str::to_owned);
+                a["models"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(move |m| m.as_str().map(|m| model_family(m, vendor.as_deref())))
+            })
+            .collect();
+        let roles: Vec<Value> = resolved.value["roles"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter(|(id, _)| {
+                        p.role
+                            .as_deref()
+                            .is_none_or(|r| resolved.role_id(r).as_deref() == Some(id.as_str()))
+                    })
+                    .map(|(id, r)| {
+                        json!({
+                            "id": id,
+                            "display_name": r["display_name"],
+                            "provider_chain": r["provider_chain"],
+                            "routing_role": r["routing_role"],
+                            "default_workspace_mode": r["default_workspace_mode"],
+                            "max_concurrent_instances": r["max_concurrent_instances"],
+                            "produces_documents": r["produces_documents"],
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(json!({
+            "launch": "local",
+            "ci_agent_dispatch": false,
+            "accounts": accounts,
+            "families": families,
+            "roles": roles,
+            "max_depth": resolved.max_depth(),
+            "panel": resolved.value["governance"]["panel"],
+            "message_modes": ["auto", "queue", "steer", "restart"],
+            "workspace_modes": ["worktree", "shared", "scratch"],
+        }))
+    }
+
+    pub(crate) fn thread_switch_provider(&self, raw: Value) -> Result<Value> {
+        let p: SwitchParams = parse(raw)?;
+        let row = self.read(|c| load_thread(c, &p.thread_id))?;
+        guard_live(&row)?;
+        let resolved = self.resolve_for(row.repo_path.as_deref())?;
+        let routing_role = resolved
+            .role(&row.role_id)
+            .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| row.role_id.clone());
+        let pinned = self.cfg.providers.pin(
+            &row.thread_id,
+            &routing_role,
+            &row.project_id,
+            &p.instance_id,
+            p.model.as_deref(),
+        )?;
+        let instance = pinned["selected"]["instance_id"]
+            .as_str()
+            .unwrap_or(&p.instance_id)
+            .to_owned();
+        let model = pinned["selected"]["model"]
+            .as_str()
+            .map(str::to_owned)
+            .or(p.model.clone());
+        self.tx(|tx| {
+            let mut row = load_thread(tx, &p.thread_id)?;
+            guard_live(&row)?;
+            let previous = row.provider_instance_id.clone();
+            row.target_instance_id = Some(instance.clone());
+            row.provider_instance_id = Some(instance.clone());
+            row.model_id = model.clone();
+            tx.execute(
+                "UPDATE threads SET target_instance_id = ?2, provider_instance_id = ?2, model_id = ?3, updated_at = ?4 WHERE thread_id = ?1",
+                params![row.thread_id, instance, model, now()],
+            )?;
+            if previous.as_deref() != Some(instance.as_str()) {
+                self.provider_switched(tx, &row, previous.as_deref().unwrap_or("unassigned"), &instance, model.as_deref(), "manual", None)?;
+            }
+            Ok(json!({"thread_id": row.thread_id, "provider_instance_id": instance, "model_id": model, "previous": previous}))
+        })
+    }
+}
+
+fn record_fork(
+    tx: &Transaction<'_>,
+    child: &ThreadRow,
+    src: &str,
+    point: i64,
+    payload: &Value,
+) -> Result<()> {
+    let transfer_id = Uuid::now_v7().to_string();
+    let body = json!({
+        "transfer_id": transfer_id,
+        "kind": "fork",
+        "source_thread_id": src,
+        "target_thread_id": child.thread_id,
+        "source_point": point,
+        "seed": payload,
+    });
+    tx.execute(
+        "INSERT INTO thread_transfers (transfer_id, kind, receipt_key, source_thread_id, target_thread_id, source_point, payload, created_at)
+         VALUES (?1, 'fork', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![transfer_id, format!("fork:{src}:{}", child.thread_id), src, child.thread_id, point, body.to_string(), now()],
+    )?;
+    tx.execute(
+        "INSERT INTO thread_context (thread_id, kind, source_thread_id, payload, created_at) VALUES (?1, 'merge_back', ?2, ?3, ?4)",
+        params![child.thread_id, src, json!({"summary": payload["summary"], "documents": payload["documents"], "fork_point": point}).to_string(), now()],
+    )?;
+    ev(
+        "THREAD.TRANSFER.COMMITTED",
+        json!({"transferId": transfer_id, "kind": "fork", "sourceThreadId": src, "targetThreadId": child.thread_id, "sourcePoint": point}),
+    )
+    .tag("threadId", &child.thread_id)
+    .tag("projectId", &child.project_id)
+    .emit(tx)?;
+    Ok(())
+}
+
+/// The panel's current state + members.
+pub(crate) fn panel_view(c: &rusqlite::Connection, panel_id: &str) -> Result<Value> {
+    let head: Option<(String, String, String, Option<String>)> = c
+        .query_row(
+            "SELECT parent_thread_id, state, policy, result FROM panels WHERE panel_id = ?1",
+            [panel_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((parent, state, policy, result)) = head else {
+        return Err(ThreadsError::not_found("panel does not exist"));
+    };
+    let mut stmt = c.prepare(
+        "SELECT thread_id, family, provider_instance_id, model_id, state, verdict FROM panel_members WHERE panel_id = ?1 ORDER BY thread_id",
+    )?;
+    let members = stmt
+        .query_map([panel_id], |r| {
+            Ok(json!({
+                "thread_id": r.get::<_, String>(0)?,
+                "family": r.get::<_, String>(1)?,
+                "provider_instance_id": r.get::<_, String>(2)?,
+                "model_id": r.get::<_, String>(3)?,
+                "state": r.get::<_, String>(4)?,
+                "verdict": r.get::<_, Option<String>>(5)?,
+            }))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(json!({
+        "panel_id": panel_id,
+        "parent_thread_id": parent,
+        "state": state,
+        "policy": serde_json::from_str::<Value>(&policy).unwrap_or(Value::Null),
+        "result": result.and_then(|r| serde_json::from_str::<Value>(&r).ok()),
+        "members": members,
+    }))
+}
+
+/// A member moved to another account mid-review: record it, and if its family now collides
+/// with another member's the panel can no longer claim independent consensus.
+pub(crate) fn panel_member_family_changed(
+    tx: &Transaction<'_>,
+    panel_id: &str,
+    row: &ThreadRow,
+    family: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE panel_members SET family = ?3, provider_instance_id = COALESCE(?4, provider_instance_id), model_id = COALESCE(?5, model_id) WHERE panel_id = ?1 AND thread_id = ?2",
+        params![panel_id, row.thread_id, family, row.provider_instance_id, row.model_id],
+    )?;
+    let collisions: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM panel_members WHERE panel_id = ?1 AND thread_id != ?2 AND family = ?3",
+        params![panel_id, row.thread_id, family],
+        |r| r.get(0),
+    )?;
+    let state: String = tx.query_row(
+        "SELECT state FROM panels WHERE panel_id = ?1",
+        [panel_id],
+        |r| r.get(0),
+    )?;
+    if collisions > 0 && state == "running" {
+        tx.execute(
+            "UPDATE panels SET state = 'undecidable' WHERE panel_id = ?1",
+            [panel_id],
+        )?;
+        ev(
+            "PANEL.INDEPENDENCE.LOST",
+            json!({"panelId": panel_id, "threadId": row.thread_id, "family": family, "escalation": "human"}),
+        )
+        .tag("panelId", panel_id)
+        .tag("threadId", &row.thread_id)
+        .emit(tx)?;
+        notify_parent(
+            tx,
+            row,
+            "panel_escalated",
+            json!({"panel_id": panel_id, "reason": "family_collision", "family": family}),
+        )?;
+    }
+    Ok(())
+}
+
+/// A member settled; once every member has, aggregate the verdicts (never claiming consensus
+/// across collapsed families or missing members).
+pub(crate) fn panel_member_settled(
+    tx: &Transaction<'_>,
+    panel_id: &str,
+    row: &ThreadRow,
+) -> Result<()> {
+    let verdict: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM thread_outputs WHERE thread_id = ?1 AND kind = 'review' ORDER BY output_id DESC LIMIT 1",
+            [&row.thread_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+        .and_then(|v| v["verdict"].as_str().map(str::to_owned));
+    let review: Option<String> = row.summary.clone();
+    tx.execute(
+        "UPDATE panel_members SET state = ?3, verdict = ?4, review = ?5 WHERE panel_id = ?1 AND thread_id = ?2",
+        params![panel_id, row.thread_id, row.work_state, verdict, review],
+    )?;
+    let (state, parent): (String, String) = tx.query_row(
+        "SELECT state, parent_thread_id FROM panels WHERE panel_id = ?1",
+        [panel_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if matches!(
+        state.as_str(),
+        "approved" | "changes_requested" | "escalated"
+    ) {
+        return Ok(());
+    }
+    let members: Vec<(String, String, String, Option<String>)> = {
+        let mut stmt = tx.prepare("SELECT thread_id, family, state, verdict FROM panel_members WHERE panel_id = ?1 ORDER BY thread_id")?;
+        let rows = stmt
+            .query_map([panel_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    if members.iter().any(|(_, _, s, _)| !is_terminal(s)) {
+        return Ok(());
+    }
+    let families: BTreeSet<&str> = members.iter().map(|(_, f, _, _)| f.as_str()).collect();
+    let all_done = members.iter().all(|(_, _, s, _)| s == "completed");
+    let verdicts: Vec<&str> = members
+        .iter()
+        .filter_map(|(_, _, _, v)| v.as_deref())
+        .collect();
+    let (outcome, final_state) = if state == "undecidable" || families.len() < members.len() {
+        ("undecidable", "escalated")
+    } else if !all_done || verdicts.len() < members.len() {
+        ("incomplete", "escalated")
+    } else if verdicts.iter().all(|v| *v == "approve") {
+        ("approved", "approved")
+    } else if verdicts.iter().all(|v| *v != "approve") {
+        ("changes_requested", "changes_requested")
+    } else {
+        ("split", "escalated")
+    };
+    let result = json!({
+        "outcome": outcome,
+        "independent_families": families.len(),
+        "members": members.iter().map(|(t, f, s, v)| json!({"thread_id": t, "family": f, "state": s, "verdict": v})).collect::<Vec<_>>(),
+        "escalation": (final_state == "escalated").then_some("human"),
+    });
+    tx.execute(
+        "UPDATE panels SET state = ?2, result = ?3, settled_at = ?4 WHERE panel_id = ?1",
+        params![panel_id, final_state, result.to_string(), now()],
+    )?;
+    ev(
+        "PANEL.REVIEW.SETTLED",
+        json!({
+            "panelId": panel_id,
+            "parentThreadId": parent,
+            "outcome": outcome,
+            "independentFamilies": families.len(),
+            "verdicts": members.iter().map(|(_, f, _, v)| json!({"family": f, "verdict": v})).collect::<Vec<_>>(),
+            "escalated": final_state == "escalated",
+        }),
+    )
+    .tag("panelId", panel_id)
+    .tag("threadId", &parent)
+    .emit(tx)?;
+    tx.execute(
+        "INSERT INTO thread_context (thread_id, kind, source_thread_id, payload, created_at) VALUES (?1, 'panel_result', NULL, ?2, ?3)",
+        params![parent, json!({"panel_id": panel_id, "result": result}).to_string(), now()],
+    )?;
+    Ok(())
+}
