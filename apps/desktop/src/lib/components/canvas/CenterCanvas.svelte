@@ -12,7 +12,7 @@
   const dockPct = $derived(Math.min(60, Math.max(15, (LOCKED_SIZES.dockPx / Math.max(heightPx, 1)) * 100)));
 </script>
 
-<section class="flex h-full min-h-0 min-w-0 flex-col bg-bg" aria-label="Main orc thread canvas" data-focus-region tabindex="-1" data-testid="center-canvas">
+<section class="flex h-full min-h-0 min-w-0 flex-col bg-bg" aria-label="Main orc thread canvas" data-focus-region="main" tabindex="-1" data-testid="center-canvas">
   <TopBar />
   <div class="min-h-0 flex-1">
     {#if ui.dockMode === "maximized" && ui.showDock}

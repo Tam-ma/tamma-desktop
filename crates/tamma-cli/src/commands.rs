@@ -50,7 +50,7 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    async fn session(&self) -> Result<Session, CliError> {
+    pub async fn session(&self) -> Result<Session, CliError> {
         session::connect(&self.root, self.bootstrap).await
     }
 }
@@ -169,7 +169,8 @@ pub async fn daemon_status(ctx: &Ctx) -> Result<Outcome, CliError> {
         }
     };
     let status = s.client.call("daemon.status", json!({})).await?;
-    let human = format!(
+    let compat = session::Compatibility::check(&s.info);
+    let mut human = format!(
         "tammad {} ● running (pid {}, protocol {}, up {}, {} connection(s), head {})",
         status["version"].as_str().unwrap_or("?"),
         status["pid"],
@@ -178,9 +179,15 @@ pub async fn daemon_status(ctx: &Ctx) -> Result<Outcome, CliError> {
         status["connections"],
         status["head"].as_str().unwrap_or("0"),
     );
+    if let Some(advice) = compat.advice() {
+        let _ = write!(human, "\nwarning: {advice}");
+    }
+    let mut daemon = daemon_json(&status, &s);
+    daemon["features"] = json!(crate::ops::features(&s));
+    daemon["state_root"] = json!(ctx.root.path());
     Ok(Outcome::ok(
         "daemon.status",
-        json!({"daemon": daemon_json(&status, &s)}),
+        json!({"daemon": daemon, "compatibility": compat}),
         human,
     ))
 }
@@ -216,13 +223,16 @@ pub async fn daemon_start(ctx: &Ctx) -> Result<Outcome, CliError> {
         Ok(s) => (s, "already_running"),
         Err(e) if e.is_protocol_mismatch() => return Err(e),
         Err(_) => {
-            session::spawn_daemon(&ctx.root)?;
-            (
-                session::wait_for_daemon(&ctx.root, session::BOOTSTRAP_TIMEOUT).await?,
-                "started",
-            )
+            let s = session::bootstrap(&ctx.root).await?;
+            let state = if s.bootstrapped {
+                "started"
+            } else {
+                "already_running"
+            };
+            (s, state)
         }
     };
+    let compat = session::Compatibility::check(&s.info);
     let human = format!(
         "tammad {} (pid {}, {})",
         state.replace('_', " "),
@@ -237,9 +247,22 @@ pub async fn daemon_start(ctx: &Ctx) -> Result<Outcome, CliError> {
             "version": s.info.version,
             "endpoint": s.info.endpoint,
             "store_id": s.info.store_id,
+            "compatibility": compat,
         }),
         human,
     ))
+}
+
+/// `daemon restart`: graceful stop (if running) then a fresh single-launcher start.
+pub async fn daemon_restart(ctx: &Ctx) -> Result<Outcome, CliError> {
+    let stopped = daemon_stop(ctx).await?;
+    let previous_pid = stopped.json["pid"].clone();
+    let mut started = daemon_start(ctx).await?;
+    started.json["command"] = json!("daemon.restart");
+    started.json["previous_pid"] = previous_pid;
+    started.json["status"] = json!("restarted");
+    started.human = format!("{} · {}", stopped.human, started.human);
+    Ok(started)
 }
 
 pub async fn daemon_stop(ctx: &Ctx) -> Result<Outcome, CliError> {
@@ -278,6 +301,16 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
         let (id, decision, feedback) = match action {
             InboxAction::Approve { id } => (id, Decision::Approve, None),
             InboxAction::Reject { id, feedback } => (id, Decision::Reject, feedback.as_deref()),
+            InboxAction::Respond {
+                id,
+                option,
+                feedback,
+                revision,
+            } => {
+                drop(s);
+                return crate::ops::inbox_respond(ctx, id, *option, feedback.as_deref(), *revision)
+                    .await;
+            }
         };
         let item = m
             .inbox(&StateFilter::All)
@@ -303,8 +336,30 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
     }
 
     let filter = StateFilter::parse(&args.state);
-    let items = m.inbox(&filter);
-    let pending = m.pending_decisions().len();
+    let mut items = m.inbox(&filter);
+    // Live Task View rows are authoritative for tasks; projection rows fill in the rest.
+    for t in crate::ops::task_rows(&mut s, filter.task_state()).await? {
+        let status = model::task_status(&t);
+        let Some(id) = t["task_id"].as_str() else {
+            continue;
+        };
+        if !filter.matches(&status) {
+            continue;
+        }
+        items.retain(|i| i.id != id);
+        items.push(model::InboxItem {
+            id: id.to_owned(),
+            kind: "task",
+            pill: model::pill_for_status(&status),
+            state: status,
+            title: model::text(&t, &["title", "summary", "action_key"]).unwrap_or_default(),
+            workflow_id: model::text(&t, &["workflow_id"]),
+            created_seq: tamma_core::Seq::ZERO,
+            last_seq: tamma_core::Seq::ZERO,
+            updated_at: model::text(&t, &["updated_at", "created_at"]).unwrap_or_default(),
+        });
+    }
+    let pending = items.iter().filter(|i| i.pill == "pending").count();
     let mut human = String::new();
     if items.is_empty() {
         human.push_str("inbox is empty");
@@ -315,7 +370,7 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
                 vec![
                     i.id.clone(),
                     i.kind.to_owned(),
-                    i.state.clone(),
+                    i.pill.to_owned(),
                     i.workflow_id.clone().unwrap_or_else(|| "-".into()),
                     format::short_time(&i.updated_at),
                     i.title.clone(),
@@ -323,7 +378,7 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
             })
             .collect();
         human = format::table(
-            &["ID", "KIND", "STATE", "WORKFLOW", "UPDATED", "TITLE"],
+            &["ID", "KIND", "PILL", "WORKFLOW", "UPDATED", "TITLE"],
             &rows,
         );
     }
@@ -331,6 +386,7 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
         "inbox",
         json!({
             "state": args.state,
+            "pills": model::INBOX_PILLS,
             "count": items.len(),
             "pending": pending,
             "head": m.head,
@@ -357,12 +413,41 @@ pub async fn dial(ctx: &Ctx, args: &DialArgs) -> Result<Outcome, CliError> {
         ));
     }
     let dial = model::read_dial(&mut s.client, dt).await?;
-    let human = format!("dial {} ({scope}, source: {})", dial.value, dial.source);
+    let mut human = format!("dial {} ({scope}, source: {})", dial.value, dial.source);
+    let floors = governance_floors(&mut s).await;
+    if let Some(f) = floors.as_array().filter(|f| !f.is_empty()) {
+        let _ = write!(
+            human,
+            "\nalways-escalate floors (never lowered by the dial, even at 100): {}",
+            f.iter()
+                .map(|x| crate::ops::cell(x, &["actionKey", "action_key"]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     Ok(Outcome::ok(
         "dial",
-        json!({"autonomy": dial, "updated": false}),
+        json!({"autonomy": dial, "updated": false, "floors": floors}),
         human,
     ))
+}
+
+/// Always-escalate / AlwaysHuman floors from the governance policy (`null` when the daemon
+/// does not serve governance: unknown, never invented).
+async fn governance_floors(s: &mut Session) -> Value {
+    if !crate::ops::features(s).iter().any(|f| f == "workflows") {
+        return Value::Null;
+    }
+    match s.client.call("governance.dial.get", json!({})).await {
+        Ok(v) => {
+            let p = &v["policy"];
+            p.get("alwaysEscalate")
+                .or_else(|| p.get("always_escalate"))
+                .cloned()
+                .unwrap_or_else(|| json!([]))
+        }
+        Err(_) => Value::Null,
+    }
 }
 
 // ── accounts / threads ──────────────────────────────────────────────────────────────────────

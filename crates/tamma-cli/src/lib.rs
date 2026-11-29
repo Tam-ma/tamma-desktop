@@ -7,6 +7,9 @@
 //! * [`session`] — daemon discovery, attach and auto-bootstrap.
 //! * [`model`] — client-side projection model, dial and decision commands.
 //! * [`commands`] — non-interactive commands producing human + `--json` output.
+//! * [`ops`] — headless scripting (D1-2) and control-plane families (D1-4).
+//! * [`stream`] — `logs` / `daemon logs`, optionally following.
+//! * [`handoff`] — bidirectional CLI ↔ Desktop live handoff (D1-5).
 //! * [`tui`] — interactive ratatui TUI and the headless service client.
 //! * [`exit`] — exit codes and structured errors.
 
@@ -15,8 +18,11 @@ pub mod commands;
 pub mod desktop;
 pub mod exit;
 pub mod format;
+pub mod handoff;
 pub mod model;
+pub mod ops;
 pub mod session;
+pub mod stream;
 pub mod tui;
 
 use std::time::Duration;
@@ -25,7 +31,7 @@ use serde_json::json;
 use tamma_core::StateRoot;
 use tammad::{DaemonConfig, StartError};
 
-use crate::cli::{Cli, Command, DaemonAction, StartMode};
+use crate::cli::{Cli, Command, DaemonAction, HandoffTarget, StartMode, ThreadsAction};
 use crate::commands::{Ctx, Outcome};
 use crate::exit::CliError;
 
@@ -52,6 +58,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
         return daemon_run(root, *log_stderr).map(|()| None);
     }
     let ctx = Ctx { root, bootstrap };
+    let json_mode = cli.json;
     let rt = runtime()?;
     rt.block_on(async move {
         let outcome = match cli.command {
@@ -71,15 +78,51 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::Daemon { action }) => match action {
                 DaemonAction::Start => commands::daemon_start(&ctx).await,
                 DaemonAction::Stop => commands::daemon_stop(&ctx).await,
+                DaemonAction::Restart => commands::daemon_restart(&ctx).await,
                 DaemonAction::Status => commands::daemon_status(&ctx).await,
                 DaemonAction::Ping => commands::daemon_ping(&ctx).await,
+                DaemonAction::Logs { lines, follow } => {
+                    return stream::daemon_logs(&ctx, lines, follow).await;
+                }
                 DaemonAction::Run { .. } => unreachable_run(),
             },
             Some(Command::Inbox(args)) => commands::inbox(&ctx, &args).await,
             Some(Command::Dial(args)) => commands::dial(&ctx, &args).await,
             Some(Command::Accounts(args)) => commands::accounts(&ctx, &args).await,
-            Some(Command::Threads) => commands::threads(&ctx).await,
+            Some(Command::Quotas(args)) => ops::quotas(&ctx, &args).await,
+            Some(Command::Cost(args)) => ops::cost(&ctx, &args).await,
+            Some(Command::Threads(args)) => match args.action {
+                None | Some(ThreadsAction::List) => commands::threads(&ctx).await,
+                Some(action) => ops::threads_action(&ctx, &action).await,
+            },
             Some(Command::Replay(args)) => commands::replay(&ctx, &args).await,
+            Some(Command::Run(args)) => ops::run(&ctx, &args).await,
+            Some(Command::Stop(args)) => ops::stop(&ctx, &args, json_mode).await,
+            Some(Command::Logs(args)) => return stream::logs(&ctx, &args, json_mode).await,
+            Some(Command::Config { action }) => ops::config(&ctx, &action).await,
+            Some(Command::Import(args)) => ops::import(&ctx, &args).await,
+            Some(Command::Pair(args)) => ops::pair(&ctx, &args).await,
+            Some(Command::Devices { action }) => ops::devices(&ctx, &action).await,
+            Some(Command::Lawh { action }) => ops::lawh(&ctx, &action).await,
+            Some(Command::Handoff {
+                target:
+                    HandoffTarget::Desktop {
+                        workflow_id,
+                        tab,
+                        cursor,
+                        no_launch,
+                    },
+            }) => handoff::to_desktop(&ctx, &workflow_id, tab, cursor, no_launch).await,
+            Some(Command::Attach(args)) => {
+                return handoff::attach(
+                    &ctx,
+                    &args.workflow_id,
+                    args.cursor,
+                    args.pty.as_deref(),
+                    args.no_tui,
+                )
+                .await;
+            }
             Some(Command::Desktop(args)) => commands::desktop(&args),
         }?;
         Ok(Some(outcome))

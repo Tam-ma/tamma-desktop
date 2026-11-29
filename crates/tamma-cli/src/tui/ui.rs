@@ -93,6 +93,17 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(ms) = app.uptime_ms {
         parts.push(format!("up {}", format::uptime(ms)));
     }
+    if !app.stages.is_empty() {
+        let done = app.stages.iter().filter(|(_, s)| s == "done").count();
+        let current = app
+            .stages
+            .iter()
+            .find(|(_, s)| s != "done")
+            .map_or("complete".to_owned(), |(id, s)| {
+                format!("{} {}", format::clean(id), format::clean(s))
+            });
+        parts.push(format!("stage {done}/{} {current}", app.stages.len()));
+    }
     if let Conn::Reconnecting { reason, .. } = &app.conn {
         parts.push(format::clip(reason, 48));
     }

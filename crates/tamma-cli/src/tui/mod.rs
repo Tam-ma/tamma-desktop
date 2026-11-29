@@ -71,6 +71,16 @@ pub async fn run_interactive(
     bootstrap: bool,
     attach: Option<String>,
 ) -> Result<(), CliError> {
+    run_attached(root, bootstrap, attach, None).await
+}
+
+/// [`run_interactive`] resuming the visible stream after a handoff `cursor`.
+pub async fn run_attached(
+    root: StateRoot,
+    bootstrap: bool,
+    attach: Option<String>,
+    cursor: Option<tamma_core::Seq>,
+) -> Result<(), CliError> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(CliError::usage(
             "the interactive TUI needs a terminal; use `tamma status`, `tamma inbox --json` or \
@@ -91,7 +101,13 @@ pub async fn run_interactive(
 
     let mut terminal = ratatui::try_init()?;
     let _guard = RestoreGuard;
+    if let Some(wf) = &attach {
+        let _ = cmd_tx.try_send(net::NetCommand::Stages(wf.clone()));
+    }
     let mut app = App::new(attach);
+    if let Some(c) = cursor {
+        app.stream_floor = c;
+    }
     let mut keys = EventStream::new();
     let mut terminate = std::pin::pin!(terminate_signal());
 

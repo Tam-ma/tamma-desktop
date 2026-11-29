@@ -66,6 +66,14 @@ pub enum Slash {
     Reject(String),
     Desktop,
     Inbox,
+    /// Steer the attached workflow's thread.
+    Steer(String),
+    /// Switch the attached workflow (the workflow selector).
+    Attach(String),
+    /// List known workflows in the flash line.
+    Workflows,
+    /// Cancel the attached workflow; `true` once confirmed with `/stop yes`.
+    Stop(bool),
     Help,
     Quit,
 }
@@ -94,14 +102,23 @@ pub fn parse_slash(line: &str) -> Result<Slash, String> {
         "reject" => Ok(Slash::Reject(rest.to_owned())),
         "desktop" => Ok(Slash::Desktop),
         "inbox" => Ok(Slash::Inbox),
+        "steer" if rest.is_empty() => Err("/steer needs text: /steer <guidance>".into()),
+        "steer" => Ok(Slash::Steer(rest.to_owned())),
+        "attach" | "wf" if rest.is_empty() => Ok(Slash::Workflows),
+        "attach" | "wf" => Ok(Slash::Attach(rest.to_owned())),
+        "workflows" => Ok(Slash::Workflows),
+        "stop" if rest.is_empty() => Ok(Slash::Stop(false)),
+        "stop" if rest == "yes" => Ok(Slash::Stop(true)),
+        "stop" => Err("/stop takes no argument; confirm with /stop yes".into()),
         "help" | "?" => Ok(Slash::Help),
         "quit" | "exit" | "q" => Ok(Slash::Quit),
         other => Err(format!("unknown command `/{other}` (try /help)")),
     }
 }
 
-pub const HELP: &str = "/status  /dial <70-100>  /approve [id]  /reject <why>  /desktop  /inbox  \
-                        /quit  · Tab: focus inbox · ↑↓ select · a approve · r reject · Ctrl-C quit";
+pub const HELP: &str = "/status  /dial <70-100>  /approve [id]  /reject <why>  /steer <text>  \
+                        /attach <wf>  /stop  /desktop  /inbox  /quit  · Tab: focus inbox · ↑↓ \
+                        select · a approve · r reject · q / Ctrl-C detach (daemon keeps running)";
 
 /// Whole TUI state.
 #[derive(Debug, Clone)]
@@ -121,6 +138,13 @@ pub struct App {
     pub dial: Option<Dial>,
     pub flash: Option<Flash>,
     pub attach: Option<String>,
+    /// Stage progress of the attached workflow: `(stage_id, state)`.
+    pub stages: Vec<(String, String)>,
+    /// `/stop` was requested and awaits `/stop yes`.
+    pub stop_pending: bool,
+    /// Handoff cursor: events at or below it were already rendered by the source surface and
+    /// are folded into the model without being shown again.
+    pub stream_floor: Seq,
     pub should_quit: bool,
     pub show_help: bool,
 }
@@ -141,6 +165,9 @@ impl App {
             dial: None,
             flash: None,
             attach,
+            stages: Vec::new(),
+            stop_pending: false,
+            stream_floor: Seq::ZERO,
             should_quit: false,
             show_help: false,
         }
@@ -184,8 +211,8 @@ impl App {
 
     fn push_events(&mut self, events: &[StoredEvent]) {
         for e in events {
-            if self.stream.back().is_some_and(|l| l.seq >= e.seq) {
-                continue; // already shown (tail overlap / resumed cursor)
+            if e.seq <= self.stream_floor || self.stream.back().is_some_and(|l| l.seq >= e.seq) {
+                continue; // already shown (tail overlap / resumed cursor / handoff cursor)
             }
             self.stream.push_back(StreamLine::from_event(e));
             if self.stream.len() > STREAM_CAP {
@@ -233,6 +260,14 @@ impl App {
                 }
             }
             NetEvent::Dial(d) => self.dial = Some(d),
+            NetEvent::Stages {
+                workflow_id,
+                stages,
+            } => {
+                if self.attach.as_deref() == Some(workflow_id.as_str()) {
+                    self.stages = stages;
+                }
+            }
             NetEvent::Notice { ok, text } => {
                 if ok {
                     self.info(text)
@@ -374,10 +409,60 @@ impl App {
             Slash::Dial(Some(v)) => Some(NetCommand::SetDial(v)),
             Slash::Approve(id) => self.decide(id, Decision::Approve, None),
             Slash::Reject(feedback) => self.decide(None, Decision::Reject, Some(feedback)),
-            Slash::Desktop => {
-                Some(NetCommand::OpenDesktop(self.attach.clone().or_else(|| {
-                    self.selected_decision().and_then(|d| d.workflow_id)
-                })))
+            Slash::Desktop => Some(NetCommand::OpenDesktop {
+                workflow: self
+                    .attach
+                    .clone()
+                    .or_else(|| self.selected_decision().and_then(|d| d.workflow_id)),
+                // Hand off exactly what this surface has rendered: Desktop resumes after it.
+                cursor: self.model.head,
+            }),
+            Slash::Steer(text) => match self.attach.clone() {
+                Some(thread_id) => Some(NetCommand::Steer { thread_id, text }),
+                None => {
+                    self.error("attach a workflow first: /attach <workflow-id>");
+                    None
+                }
+            },
+            Slash::Attach(id) => {
+                self.attach = Some(id.clone());
+                self.stages.clear();
+                self.stop_pending = false;
+                self.info(format!("attached to {}", format::clean(&id)));
+                Some(NetCommand::Stages(id))
+            }
+            Slash::Workflows => {
+                let ids: Vec<String> = self
+                    .model
+                    .threads()
+                    .iter()
+                    .take(8)
+                    .map(|r| format!("{} [{}]", format::clean(&r.id), format::clean(&r.status)))
+                    .collect();
+                if ids.is_empty() {
+                    self.info("no workflows yet");
+                } else {
+                    self.info(format!("workflows: {} · /attach <id>", ids.join("  ")));
+                }
+                None
+            }
+            Slash::Stop(confirmed) => {
+                let Some(wf) = self.attach.clone() else {
+                    self.error("attach a workflow first: /attach <workflow-id>");
+                    return None;
+                };
+                if confirmed && self.stop_pending {
+                    self.stop_pending = false;
+                    Some(NetCommand::StopWorkflow(wf))
+                } else {
+                    self.stop_pending = true;
+                    self.error(format!(
+                        "cancel workflow {}? type /stop yes to confirm (detaching with q never \
+                         stops it)",
+                        format::clean(&wf)
+                    ));
+                    None
+                }
             }
             Slash::Inbox => {
                 self.focus = Focus::Inbox;
@@ -583,9 +668,73 @@ mod tests {
     #[test]
     fn desktop_targets_attached_workflow() {
         let mut app = App::new(Some("wf-7".into()));
+        app.model.head = Seq::new(41).unwrap();
         assert_eq!(
             app.submit("/desktop"),
-            Some(NetCommand::OpenDesktop(Some("wf-7".into())))
+            Some(NetCommand::OpenDesktop {
+                workflow: Some("wf-7".into()),
+                cursor: Seq::new(41).unwrap(),
+            })
         );
+    }
+
+    #[test]
+    fn steer_attach_and_confirmed_stop() {
+        let mut app = App::new(None);
+        assert!(app.submit("/steer focus on tests").is_none());
+        assert!(app.flash.as_ref().is_some_and(|f| f.error));
+        assert_eq!(
+            app.submit("/attach wf-3"),
+            Some(NetCommand::Stages("wf-3".into()))
+        );
+        assert_eq!(app.attach.as_deref(), Some("wf-3"));
+        assert_eq!(
+            app.submit("/steer focus on tests"),
+            Some(NetCommand::Steer {
+                thread_id: "wf-3".into(),
+                text: "focus on tests".into()
+            })
+        );
+        // `/stop yes` without a prior `/stop` never cancels.
+        assert!(app.submit("/stop yes").is_none());
+        assert!(app.submit("/stop").is_none());
+        assert!(app.stop_pending);
+        assert_eq!(
+            app.submit("/stop yes"),
+            Some(NetCommand::StopWorkflow("wf-3".into()))
+        );
+        assert!(parse_slash("/stop now").is_err());
+        assert_eq!(parse_slash("/attach"), Ok(Slash::Workflows));
+    }
+
+    #[test]
+    fn handoff_cursor_folds_but_does_not_reshow_events() {
+        let mut app = App::new(Some("wf-1".into()));
+        app.stream_floor = Seq::new(2).unwrap();
+        let events: Vec<StoredEvent> = (1..=4)
+            .map(|i| approval_event(i, &format!("ap-{i}"), "wf-1"))
+            .collect();
+        app.on_net(NetEvent::Events {
+            events,
+            high_water: Seq::new(4).unwrap(),
+        });
+        assert_eq!(app.model.pending_decisions().len(), 4);
+        let shown: Vec<u64> = app.stream.iter().map(|l| l.seq.get()).collect();
+        assert_eq!(shown, vec![3, 4]);
+    }
+
+    #[test]
+    fn stages_only_apply_to_the_attached_workflow() {
+        let mut app = App::new(Some("wf-1".into()));
+        app.on_net(NetEvent::Stages {
+            workflow_id: "wf-2".into(),
+            stages: vec![("plan".into(), "done".into())],
+        });
+        assert!(app.stages.is_empty());
+        app.on_net(NetEvent::Stages {
+            workflow_id: "wf-1".into(),
+            stages: vec![("plan".into(), "done".into())],
+        });
+        assert_eq!(app.stages.len(), 1);
     }
 }

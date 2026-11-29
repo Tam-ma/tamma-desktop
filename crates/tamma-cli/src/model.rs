@@ -224,12 +224,63 @@ pub fn is_resolved(status: &str) -> bool {
         || status.ends_with("_failed")
 }
 
+/// The ten canonical inbox state pills shared with Desktop's Workflow Inbox.
+pub const INBOX_PILLS: [&str; 10] = [
+    "pending",
+    "accepted",
+    "revision_requested",
+    "rejected",
+    "escalated",
+    "resolved",
+    "cancelled",
+    "expired",
+    "failed",
+    "all",
+];
+
+/// Canonical pill of one projected / Task View status (never `all`).
+pub fn pill_for_status(status: &str) -> &'static str {
+    match status {
+        "approved" | "accepted" | "accept" => "accepted",
+        "revised" | "revision_requested" | "request_revision" => "revision_requested",
+        "rejected" | "reject" => "rejected",
+        "escalated" | "escalate" => "escalated",
+        "expired" => "expired",
+        "cancelled" | "canceled" => "cancelled",
+        "failed" => "failed",
+        s if s.ends_with("_cancelled") => "cancelled",
+        s if s.ends_with("_failed") => "failed",
+        s if is_resolved(s) => "resolved",
+        _ => "pending",
+    }
+}
+
+/// Status of a live `task.inbox` row: pending/cancelled as-is, resolved by its response.
+pub fn task_status(task: &Value) -> String {
+    let state = task["state"].as_str().unwrap_or("pending");
+    if state != "resolved" {
+        return state.to_owned();
+    }
+    let response = task["response"]["response"]
+        .as_str()
+        .or_else(|| task["response"].as_str());
+    match response {
+        Some("accept") => "accepted".into(),
+        Some("request_revision") => "revision_requested".into(),
+        Some("reject") => "rejected".into(),
+        Some("escalate") => "escalated".into(),
+        _ => "resolved".into(),
+    }
+}
+
 /// `--state` pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateFilter {
     /// Unresolved items (default).
     Pending,
     All,
+    /// One of the canonical [`INBOX_PILLS`] other than `pending` / `all`.
+    Pill(&'static str),
     /// Exact projected status.
     Exact(String),
 }
@@ -239,7 +290,10 @@ impl StateFilter {
         match raw {
             "pending" | "open" => StateFilter::Pending,
             "all" => StateFilter::All,
-            other => StateFilter::Exact(other.to_owned()),
+            other => match INBOX_PILLS.iter().find(|p| **p == other) {
+                Some(p) => StateFilter::Pill(p),
+                None => StateFilter::Exact(other.to_owned()),
+            },
         }
     }
 
@@ -247,7 +301,17 @@ impl StateFilter {
         match self {
             StateFilter::Pending => !is_resolved(status),
             StateFilter::All => true,
+            StateFilter::Pill(p) => pill_for_status(status) == *p,
             StateFilter::Exact(s) => s == status,
+        }
+    }
+
+    /// Value for `task.inbox.state` that is a superset of this filter.
+    pub fn task_state(&self) -> &'static str {
+        match self {
+            StateFilter::Pending => "pending",
+            StateFilter::Pill("cancelled") => "cancelled",
+            _ => "all",
         }
     }
 }
@@ -258,6 +322,8 @@ pub struct InboxItem {
     pub id: String,
     pub kind: &'static str,
     pub state: String,
+    /// Canonical state pill (see [`INBOX_PILLS`]).
+    pub pill: &'static str,
     pub title: String,
     #[serde(rename = "workflowId", skip_serializing_if = "Option::is_none")]
     pub workflow_id: Option<String>,
@@ -271,6 +337,7 @@ impl InboxItem {
         InboxItem {
             id: row.id.clone(),
             kind,
+            pill: pill_for_status(&row.status),
             state: row.status.clone(),
             title: text(
                 &row.state,
@@ -599,6 +666,39 @@ mod tests {
         assert!(StateFilter::parse("all").matches("approved"));
         assert!(StateFilter::parse("approved").matches("approved"));
         assert!(!StateFilter::parse("approved").matches("rejected"));
+    }
+
+    #[test]
+    fn ten_canonical_pills() {
+        assert_eq!(INBOX_PILLS.len(), 10);
+        let cases = [
+            ("approved", "accepted"),
+            ("revised", "revision_requested"),
+            ("rejected", "rejected"),
+            ("escalated", "escalated"),
+            ("respond_completed", "resolved"),
+            ("request_cancelled", "cancelled"),
+            ("expired", "expired"),
+            ("run_failed", "failed"),
+            ("request_pending", "pending"),
+        ];
+        for (status, pill) in cases {
+            assert_eq!(pill_for_status(status), pill, "{status}");
+            assert!(StateFilter::parse(pill).matches(status), "{status}");
+        }
+        assert_eq!(
+            StateFilter::parse("accepted"),
+            StateFilter::Pill("accepted")
+        );
+        assert!(StateFilter::parse("accepted").matches("approved"));
+        assert!(!StateFilter::parse("accepted").matches("rejected"));
+        assert_eq!(
+            task_status(
+                &json!({"state": "resolved", "response": {"response": "request_revision"}})
+            ),
+            "revision_requested"
+        );
+        assert_eq!(task_status(&json!({"state": "pending"})), "pending");
     }
 
     #[test]
