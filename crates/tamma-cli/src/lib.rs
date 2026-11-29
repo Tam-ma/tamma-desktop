@@ -110,6 +110,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::Pair(args)) => ops::pair(&ctx, &args).await,
             Some(Command::Devices { action }) => ops::devices(&ctx, &action).await,
             Some(Command::Lawh { action }) => ops::lawh(&ctx, &action).await,
+            Some(Command::Ai { action }) => ops::ai(&ctx, &action).await,
             Some(Command::Handoff {
                 target:
                     HandoffTarget::Desktop {

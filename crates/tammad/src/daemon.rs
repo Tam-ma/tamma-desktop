@@ -77,6 +77,9 @@ pub struct DaemonConfig {
     pub native_consent_executable: Option<PathBuf>,
     /// D2-6 self-healing thresholds and watchdog period.
     pub health: crate::telemetry::HealthConfig,
+    /// Tamma AI remote workflow Brain client (default `TAMMA_HOME/brain`, honouring
+    /// `TAMMA_BRAIN_URL`). Free mode (the default) never opens a network connection.
+    pub brain: tamma_brain_client::BrainConfig,
     /// Inject the `tamma mcp` control-plane bridge into every provider turn when
     /// `providers.default_mcp_servers` is empty and the `tamma` CLI can be located (Wave 13D).
     pub inject_tamma_mcp: bool,
@@ -161,6 +164,7 @@ impl DaemonConfig {
             native_consent_executable: None,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
+            brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
             state_root,
         }
     }
@@ -312,6 +316,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             }
         }
     }
+    server_state.brain = open_brain(&config, &server_state).await;
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     server_state.workspace_roots = config
         .workspace_roots
@@ -649,6 +654,36 @@ fn start_workflow_background(
     });
 }
 
+/// Opens the Tamma AI Brain client (local state only — no network I/O) and binds the
+/// production step executor. A corrupt Brain state disables `brain.*` instead of failing
+/// daemon startup; Free mode and every local feature are unaffected either way.
+async fn open_brain(
+    config: &DaemonConfig,
+    state: &ServerState,
+) -> Option<Arc<tamma_brain_client::BrainService>> {
+    let exec = Arc::new(crate::brain_exec::DaemonExecutor::new(
+        state.providers.clone(),
+        config
+            .workspace_roots
+            .iter()
+            .find_map(|p| std::fs::canonicalize(p).ok()),
+    ));
+    let cfg = config.brain.clone();
+    match tokio::task::spawn_blocking(move || tamma_brain_client::BrainService::open(cfg, exec))
+        .await
+    {
+        Ok(Ok(svc)) => Some(Arc::new(svc)),
+        Ok(Err(e)) => {
+            tracing::warn!(code = %e.stable_code(), "tamma ai brain client disabled");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "brain startup task failed");
+            None
+        }
+    }
+}
+
 /// Opens the native runtime with a synchronous DCB audit sink, then reconciles GUI effects
 /// that were admitted before a crash but never got an outcome.
 async fn open_native(
@@ -767,6 +802,10 @@ async fn serve(
         .is_err()
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
+    }
+    // Remote Brain runs stop at their next await point and record `cancelled`.
+    if let Some(b) = state.brain.clone() {
+        b.shutdown(config.drain_timeout).await;
     }
     // Stop owned terminals (and record their exits) before the store closes.
     let pty = state.pty.clone();

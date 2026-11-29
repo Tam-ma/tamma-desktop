@@ -20,6 +20,7 @@ tamma-threads.workspace = true
 tamma-lawh.workspace = true
 tamma-saqr.workspace = true
 tamma-computer-use.workspace = true
+tamma-brain-client.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -30,8 +31,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+tamma-brain-client = { workspace = true, features = ["mock"] }
 ed25519-dalek.workspace = true
 tempfile.workspace = true
 

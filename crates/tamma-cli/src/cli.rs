@@ -92,6 +92,12 @@ pub enum Command {
     Attach(AttachArgs),
     /// Open TammaDesktop on a workflow (or the inbox).
     Desktop(DesktopArgs),
+    /// Tamma AI (paid): mode switch, sign-in, device key and remote Brain workflow runs.
+    /// Free mode (the default) keeps everything local and never contacts the Brain.
+    Ai {
+        #[command(subcommand)]
+        action: AiAction,
+    },
     /// Serve Tamma's read-only control-plane tools over MCP stdio (for harnesses like Claude
     /// Code; attaches to a running tammad, never starts one).
     Mcp(McpArgs),
@@ -489,6 +495,85 @@ pub enum DevicesAction {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum AiAction {
+    /// Mode (Free / Tamma AI), Brain URL, device id + thumbprint and sign-in state.
+    Status,
+    /// Turn Tamma AI on (remote multi-stage workflows via the cloud Brain).
+    Enable,
+    /// Turn Tamma AI off: back to the Basic Local Orchestrator, zero cloud calls.
+    Disable,
+    /// Store the seat sign-in value. It is read from stdin (`--token-stdin`) or the
+    /// `TAMMA_SEAT_JWT` environment variable — never from an argument, so it cannot leak
+    /// through the process list or shell history.
+    Login {
+        /// Read the seat sign-in value from stdin.
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Remove the stored seat sign-in value.
+    Logout,
+    /// This device's Tamma AI key.
+    Device {
+        #[command(subcommand)]
+        action: AiDeviceAction,
+    },
+    /// Remote Brain workflow runs (server-side playbooks only).
+    Run {
+        #[command(subcommand)]
+        action: AiRunAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AiDeviceAction {
+    /// Register this device's key with Tamma AI.
+    Register {
+        /// Human-readable device label.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Revoke a device (default: this one).
+    Revoke {
+        /// Device id to revoke (may start with `-`).
+        #[arg(long, allow_hyphen_values = true)]
+        device_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AiRunAction {
+    /// Start a server-side playbook for an issue.
+    Start {
+        /// Server-side workflow (playbook) id, e.g. `feature.v1`.
+        workflow_id: String,
+        /// Issue title.
+        #[arg(long)]
+        title: String,
+        /// Issue summary.
+        #[arg(long)]
+        summary: Option<String>,
+        /// Issue label (repeatable).
+        #[arg(long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+        /// Primary repository language (e.g. `rust`).
+        #[arg(long)]
+        language: Option<String>,
+        /// Wait for the run (and its sub-workflows) to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// One run's opaque status and its child sub-workflows.
+    Status { run_id: String },
+    /// Recent remote runs.
+    List {
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+    },
+    /// Cancel a live run.
+    Cancel { run_id: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum LawhAction {
     /// Published pages.
     Pages {
@@ -787,11 +872,51 @@ mod tests {
             vec!["lawh", "comments", "pg-1"],
             vec!["handoff", "desktop", "wf-1", "--tab", "diff", "--no-launch"],
             vec!["attach", "wf-1", "--cursor", "42", "--pty", "term-1"],
+            vec!["ai", "status"],
+            vec!["ai", "enable"],
+            vec!["ai", "disable"],
+            vec!["ai", "login", "--token-stdin"],
+            vec!["ai", "logout"],
+            vec!["ai", "device", "register", "--label", "laptop"],
+            vec!["ai", "device", "revoke", "--device-id", "dev-1"],
+            vec![
+                "ai",
+                "run",
+                "start",
+                "feature.v1",
+                "--title",
+                "Fix",
+                "--label",
+                "bug",
+                "--label",
+                "p1",
+                "--language",
+                "rust",
+                "--wait",
+            ],
+            vec!["ai", "run", "status", "run-1"],
+            vec!["ai", "run", "list", "--limit", "5"],
+            vec!["ai", "run", "cancel", "run-1"],
         ];
         for args in ok {
             assert!(parse(&args).is_ok(), "{args:?}");
         }
         assert!(parse(&["inbox", "respond", "t-1", "--option", "maybe"]).is_err());
+        // The seat value is never accepted as an argument (process-list / history leak).
+        assert!(parse(&["ai", "login", "a.b.c"]).is_err());
+        assert!(parse(&["ai", "login", "--token", "x"]).is_err());
+        // No custom workflow definitions: only a server-side id plus issue fields.
+        assert!(parse(&[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "t",
+            "--definition",
+            "f.yaml"
+        ])
+        .is_err());
         assert!(parse(&["handoff", "desktop", "wf-1", "--tab", "bogus"]).is_err());
         assert!(parse(&["attach", "wf-1", "--cursor", "-1"]).is_err());
         assert!(parse(&["attach", "wf-1"]).unwrap().is_interactive());

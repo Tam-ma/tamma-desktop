@@ -1,0 +1,461 @@
+//! Local Ed25519 device identity, DPoP proofs and the seat session file.
+//!
+//! * `TAMMA_HOME/brain/device.json` — public metadata (`device_id`, public key, created_at).
+//! * `TAMMA_HOME/brain/device.key` — the raw 32-byte private seed, `0600` on Unix, read into
+//!   `Zeroizing<[u8; 32]>` and held only inside the `SigningKey` (which zeroizes on drop).
+//! * `TAMMA_HOME/brain/session.dat` — the seat bearer, `0600` on Unix, held as
+//!   `Zeroizing<String>`. It never enters SQLite, the event store, IPC responses or logs.
+//!
+//! DPoP proofs are byte-compatible with `tamma-brain-core::auth`:
+//! `b64url(json(DpopClaims)) "." b64url(ed25519_sign(payload_b64))`, where the signature
+//! covers the base64url payload string and `ath = b64url(sha256(bearer))`.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::error::{BrainClientError, BrainResult};
+
+const DEVICE_FILE: &str = "device.json";
+const DEVICE_SEED_FILE: &str = "device.key";
+const SESSION_FILE: &str = "session.dat";
+/// Upper bound accepted for a stored bearer (the server caps credentials at 4096 chars).
+pub const MAX_BEARER_CHARS: usize = 4096;
+
+pub fn b64e(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn b64d(s: &str) -> Option<Vec<u8>> {
+    URL_SAFE_NO_PAD.decode(s.as_bytes()).ok()
+}
+
+pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().into()
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let d = sha256(&[bytes]);
+    let mut s = String::with_capacity(64);
+    for b in d {
+        s.push(char::from(HEX[usize::from(b >> 4)]));
+        s.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    s
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// `b64url(sha256(raw Ed25519 public key))` (`cnf.jkt` / `RegisterDeviceResponse`).
+pub fn key_thumbprint(verifying: &VerifyingKey) -> String {
+    b64e(&sha256(&[verifying.as_bytes()]))
+}
+
+/// `b64url(sha256(bearer))`.
+pub fn access_hash(bearer: &str) -> String {
+    b64e(&sha256(&[bearer.as_bytes()]))
+}
+
+fn random_bytes<const N: usize>() -> BrainResult<[u8; N]> {
+    let mut out = [0u8; N];
+    getrandom::getrandom(&mut out)
+        .map_err(|e| BrainClientError::Local(format!("os randomness unavailable: {e}")))?;
+    Ok(out)
+}
+
+/// A fresh 32-hex-character proof id.
+pub fn new_jti() -> BrainResult<String> {
+    let raw: [u8; 16] = random_bytes()?;
+    let mut s = String::with_capacity(32);
+    for b in raw {
+        s.push(char::from(HEX[usize::from(b >> 4)]));
+        s.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    Ok(s)
+}
+
+/// DPoP proof payload (`tamma-brain-core::auth::DpopClaims`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DpopClaims {
+    pub htm: String,
+    pub htu: String,
+    pub iat_ms: u64,
+    pub jti: String,
+    pub device_id: String,
+    pub ath: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize: Option<AuthorizeClaim>,
+}
+
+/// What an authorizer proof approves: one device id with one key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthorizeClaim {
+    pub device_id: String,
+    pub jkt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeviceRecord {
+    device_id: String,
+    public_key: String,
+    created_at: String,
+}
+
+/// This installation's device key.
+pub struct DeviceIdentity {
+    device_id: String,
+    signing: SigningKey,
+    created_at: String,
+}
+
+impl std::fmt::Debug for DeviceIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceIdentity")
+            .field("device_id", &self.device_id)
+            .field("thumbprint", &self.thumbprint())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeviceIdentity {
+    /// Loads the device identity from `dir`, creating a fresh Ed25519 key on first use.
+    pub fn load_or_create(dir: &Path) -> BrainResult<Self> {
+        fs::create_dir_all(dir)?;
+        let meta = dir.join(DEVICE_FILE);
+        let seed_path = dir.join(DEVICE_SEED_FILE);
+        if meta.is_file() && seed_path.is_file() {
+            let record: DeviceRecord = serde_json::from_slice(&fs::read(&meta)?)
+                .map_err(|e| BrainClientError::Local(format!("device.json: {e}")))?;
+            let raw = Zeroizing::new(fs::read(&seed_path)?);
+            let mut seed = Zeroizing::new([0u8; 32]);
+            if raw.len() != 32 {
+                return Err(BrainClientError::Local(
+                    "device private material has the wrong length".into(),
+                ));
+            }
+            seed.copy_from_slice(&raw);
+            let signing = SigningKey::from_bytes(&seed);
+            if b64e(signing.verifying_key().as_bytes()) != record.public_key {
+                return Err(BrainClientError::Local(
+                    "device.json does not match the stored device private material".into(),
+                ));
+            }
+            restrict(&seed_path);
+            return Ok(DeviceIdentity {
+                device_id: record.device_id,
+                signing,
+                created_at: record.created_at,
+            });
+        }
+        let seed = Zeroizing::new(random_bytes::<32>()?);
+        let signing = SigningKey::from_bytes(&seed);
+        let device_id = format!("dev-{}", uuid::Uuid::new_v4().simple());
+        let created_at = now_rfc3339();
+        write_private(&seed_path, seed.as_slice())?;
+        let record = DeviceRecord {
+            device_id: device_id.clone(),
+            public_key: b64e(signing.verifying_key().as_bytes()),
+            created_at: created_at.clone(),
+        };
+        let body = serde_json::to_vec_pretty(&record)
+            .map_err(|e| BrainClientError::Local(e.to_string()))?;
+        write_private(&meta, &body)?;
+        Ok(DeviceIdentity {
+            device_id,
+            signing,
+            created_at,
+        })
+    }
+
+    /// An ephemeral in-memory identity (tests and tooling).
+    pub fn ephemeral() -> BrainResult<Self> {
+        let seed = Zeroizing::new(random_bytes::<32>()?);
+        Ok(DeviceIdentity {
+            device_id: format!("dev-{}", uuid::Uuid::new_v4().simple()),
+            signing: SigningKey::from_bytes(&seed),
+            created_at: now_rfc3339(),
+        })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn created_at(&self) -> &str {
+        &self.created_at
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.signing.verifying_key()
+    }
+
+    /// Raw public key, base64url without padding.
+    pub fn public_key_b64(&self) -> String {
+        b64e(self.signing.verifying_key().as_bytes())
+    }
+
+    pub fn thumbprint(&self) -> String {
+        key_thumbprint(&self.signing.verifying_key())
+    }
+
+    /// Builds a DPoP proof for one request.
+    pub fn sign_dpop(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: &str,
+        now_ms: u64,
+        authorize: Option<AuthorizeClaim>,
+    ) -> BrainResult<String> {
+        let claims = DpopClaims {
+            htm: method.to_ascii_uppercase(),
+            htu: path.to_owned(),
+            iat_ms: now_ms,
+            jti: new_jti()?,
+            device_id: self.device_id.clone(),
+            ath: access_hash(bearer),
+            authorize,
+        };
+        Ok(self.sign_claims(&claims))
+    }
+
+    /// Signs explicit claims (`payload_b64 "." sig_b64`).
+    pub fn sign_claims(&self, claims: &DpopClaims) -> String {
+        let payload = b64e(&serde_json::to_vec(claims).unwrap_or_default());
+        let sig = self.signing.sign(payload.as_bytes());
+        format!("{payload}.{}", b64e(&sig.to_bytes()))
+    }
+}
+
+/// The stored seat bearer.
+#[derive(Debug)]
+pub struct SessionStore {
+    path: PathBuf,
+}
+
+impl SessionStore {
+    pub fn new(dir: &Path) -> Self {
+        SessionStore {
+            path: dir.join(SESSION_FILE),
+        }
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.path.is_file()
+    }
+
+    /// Persists a bearer (`0600`, atomic replace).
+    pub fn save(&self, bearer: &str) -> BrainResult<()> {
+        let trimmed = bearer.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_BEARER_CHARS {
+            return Err(BrainClientError::Invalid(format!(
+                "seat sign-in value must be 1-{MAX_BEARER_CHARS} characters"
+            )));
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(BrainClientError::Invalid(
+                "seat sign-in value must not contain whitespace".into(),
+            ));
+        }
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        write_private(&self.path, trimmed.as_bytes())
+    }
+
+    /// The stored bearer, if any.
+    pub fn load(&self) -> BrainResult<Option<Zeroizing<String>>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| BrainClientError::Local("session file is not UTF-8".into()))?;
+                let text = text.trim();
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(Zeroizing::new(text.to_owned())))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Removes the stored bearer (overwriting it first). Returns whether one existed.
+    pub fn clear(&self) -> BrainResult<bool> {
+        match fs::metadata(&self.path) {
+            Ok(meta) => {
+                let len = usize::try_from(meta.len())
+                    .unwrap_or(0)
+                    .min(MAX_BEARER_CHARS);
+                let _ = write_private(&self.path, &vec![0u8; len]);
+                fs::remove_file(&self.path)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Reads the **unverified** `seat_tier` claim from a compact JWT, for display only (the Brain
+/// verifies the real entitlement on every request).
+pub fn unverified_seat_tier(bearer: &str) -> Option<crate::protocol::SeatTier> {
+    let payload = bearer.split('.').nth(1)?;
+    if payload.len() > MAX_BEARER_CHARS {
+        return None;
+    }
+    let bytes = Zeroizing::new(b64d(payload)?);
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    crate::protocol::SeatTier::parse(v.get("seat_tier")?.as_str()?)
+}
+
+pub(crate) fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+pub fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+/// Writes `bytes` to `path` atomically with owner-only permissions on Unix.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> BrainResult<()> {
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+    {
+        let mut f = open_private(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    restrict(path);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_private(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::Signature;
+
+    #[test]
+    fn identity_persists_and_reloads_the_same_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        let b = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        assert_eq!(a.device_id(), b.device_id());
+        assert_eq!(a.thumbprint(), b.thumbprint());
+        assert!(a.device_id().starts_with("dev-"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(dir.path().join(DEVICE_SEED_FILE))
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            assert_eq!(mode, 0o600);
+        }
+        let shown = format!("{a:?}");
+        assert!(shown.contains(a.device_id()));
+    }
+
+    #[test]
+    fn dpop_proofs_follow_the_brain_format() {
+        let device = DeviceIdentity::ephemeral().unwrap();
+        let fixture = "header.payload.sig";
+        let proof = device
+            .sign_dpop("post", "/v1/workflows/start", fixture, 1_000, None)
+            .unwrap_or_default();
+        let (payload_b64, sig_b64) = proof.split_once('.').unwrap_or_default();
+        let claims: DpopClaims =
+            serde_json::from_slice(&b64d(payload_b64).unwrap_or_default()).unwrap();
+        assert_eq!(claims.htm, "POST");
+        assert_eq!(claims.htu, "/v1/workflows/start");
+        assert_eq!(claims.iat_ms, 1_000);
+        assert!((16..=128).contains(&claims.jti.len()));
+        assert_eq!(claims.device_id, device.device_id());
+        assert_eq!(claims.ath, access_hash(fixture));
+        assert!(claims.authorize.is_none());
+        let raw: [u8; 64] = b64d(sig_b64)
+            .unwrap_or_default()
+            .try_into()
+            .unwrap_or([0u8; 64]);
+        assert!(device
+            .verifying_key()
+            .verify_strict(payload_b64.as_bytes(), &Signature::from_bytes(&raw))
+            .is_ok());
+        // Each proof is single-use: fresh jti every time.
+        let again = device
+            .sign_dpop("POST", "/v1/workflows/start", fixture, 1_000, None)
+            .unwrap_or_default();
+        assert_ne!(proof, again);
+    }
+
+    #[test]
+    fn sessions_are_private_and_clearable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        assert!(!store.is_signed_in());
+        assert!(store.save("has space").is_err());
+        assert!(store.save("a.b.c").is_ok());
+        assert!(store.is_signed_in());
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.as_str(), "a.b.c");
+        assert!(store.clear().unwrap_or(false));
+        assert!(!store.is_signed_in());
+        assert!(!store.clear().unwrap_or(true));
+    }
+
+    #[test]
+    fn seat_tier_is_read_for_display_only() {
+        let payload = b64e(br#"{"seat_tier":"pro","sub":"s"}"#);
+        assert_eq!(
+            unverified_seat_tier(&format!("h.{payload}.s")),
+            Some(crate::protocol::SeatTier::Pro)
+        );
+        assert_eq!(unverified_seat_tier("opaque"), None);
+    }
+}

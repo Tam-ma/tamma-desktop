@@ -9,6 +9,7 @@ import { encodeB64 } from "./daemon-ops";
 import { TransportError } from "./transport";
 import type { DaemonSnapshot, DiffLine } from "./types";
 import { DemoConnectors } from "./demo-connectors";
+import { DemoBrain } from "./demo-brain";
 import { DemoProviders } from "./demo-providers";
 
 const HOUR = 3_600_000;
@@ -50,6 +51,7 @@ export class DemoOps {
   private generation = 4;
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
+  private readonly brain: DemoBrain;
 
   constructor(
     private readonly state: () => DaemonSnapshot,
@@ -62,6 +64,7 @@ export class DemoOps {
     this.terminals[0]!.output = "tamma-desktop on feat/d5-1 \n$ ";
     this.connectors = new DemoConnectors(now);
     this.providers = new DemoProviders(now);
+    this.brain = new DemoBrain(now);
   }
 
   private makeTerminal(program: string, cwd: string, worktreeId: string | null, holder: number | null): DemoTerminal {
@@ -291,6 +294,15 @@ export class DemoOps {
       case "linear_doc_reconcile":
       case "lawh_publish_document":
         return this.connectors.handle(op);
+      case "brain_status":
+      case "brain_configure":
+      case "brain_device_register":
+      case "brain_device_revoke":
+      case "brain_run_start":
+      case "brain_run_status":
+      case "brain_run_list":
+      case "brain_run_cancel":
+        return this.brain.handle(op);
       case "computer_use_lease_acquire":
       case "computer_use_mode_set":
       case "computer_use_human_input":

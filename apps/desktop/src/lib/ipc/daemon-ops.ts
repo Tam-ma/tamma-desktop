@@ -81,7 +81,18 @@ export type DaemonOp =
   | { op: "computer_use_human_input"; signal: HumanSignalWire; human_confirmed?: boolean }
   | { op: "computer_use_reconcile"; action_id: string; human_confirmed?: boolean }
   | { op: "device_session_resume"; thread_id: string; session_id: string; human_confirmed?: boolean }
-  | { op: "browser_profile_delete"; profile_id: string; human_confirmed?: boolean };
+  | { op: "browser_profile_delete"; profile_id: string; human_confirmed?: boolean }
+  // Wave 14C Tamma AI. There is deliberately no sign-in op: the seat credential never
+  // crosses the WebView (`tamma ai login --token-stdin` stores it inside tammad), and runs
+  // take a server-side `workflow_id` plus issue fields only — never a workflow definition.
+  | { op: "brain_status" }
+  | { op: "brain_configure"; tamma_ai_enabled?: boolean; brain_url?: string }
+  | { op: "brain_device_register"; label?: string }
+  | { op: "brain_device_revoke"; device_id?: string }
+  | { op: "brain_run_start"; workflow_id: string; title: string; summary?: string; labels?: string[]; language?: string }
+  | { op: "brain_run_status"; run_id: string }
+  | { op: "brain_run_list"; limit?: number }
+  | { op: "brain_run_cancel"; run_id: string };
 
 export type ApprovalDecisionWire = "allow_once" | "allow_session" | "deny";
 

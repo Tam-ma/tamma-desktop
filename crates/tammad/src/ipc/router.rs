@@ -59,6 +59,7 @@ const EXTRA_FEATURES: &[&str] = &[
     "saqr",
     "computer_use",
     "telemetry",
+    "brain",
 ];
 
 /// Daemon-wide state shared by every connection.
@@ -102,6 +103,8 @@ pub struct ServerState {
     pub native_consent: super::ConsentProof,
     /// Canonical path of the consent-surface executable; `None` disables human consent.
     pub native_consent_executable: Option<std::path::PathBuf>,
+    /// Tamma AI remote workflow Brain client (Wave 14C); `None` if its state failed to open.
+    pub brain: Option<Arc<tamma_brain_client::BrainService>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     next_subscription: AtomicU64,
@@ -139,6 +142,7 @@ impl ServerState {
             native: None,
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
+            brain: None,
             turns,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
@@ -488,7 +492,8 @@ impl Conn {
                 || super::lawh::handles(m)
                 || super::saqr::handles(m)
                 || super::native::handles(m)
-                || super::health::handles(m) =>
+                || super::health::handles(m)
+                || super::brain::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -849,6 +854,9 @@ async fn dispatch(
     }
     if super::saqr::handles(method) {
         return super::saqr::dispatch(state, method, raw).await;
+    }
+    if super::brain::handles(method) {
+        return super::brain::dispatch(state, method, raw).await;
     }
     match method {
         "daemon.status" => {

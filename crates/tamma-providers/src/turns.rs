@@ -95,6 +95,7 @@ impl TurnStartSpec {
             estimated_input_tokens: self.estimated_input_tokens,
             max_output_tokens: self.max_output_tokens,
             checkpoint_id: self.checkpoint_id.clone(),
+            ephemeral: false,
         }
     }
 

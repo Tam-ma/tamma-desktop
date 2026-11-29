@@ -28,8 +28,10 @@ ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+tamma-brain-client = { workspace = true, features = ["mock"] }
 tamma-providers.workspace = true
 tamma-saqr.workspace = true
 tempfile.workspace = true

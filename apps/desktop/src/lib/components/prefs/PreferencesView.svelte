@@ -2,13 +2,14 @@
   Preferences (D6-6): language (English LTR / Arabic RTL — syncs
   `<html lang dir>` and Lawh frames' `data-lawh-lang`), screen-reader
   verbosity (quiet / standard / verbose) with a live preview of each level on
-  a scripted event set (AC13), and theme.
+  a scripted event set (AC13), theme, and the Tamma AI mode (Wave 14C).
 -->
 <script lang="ts">
   import { ANNOUNCE_FAMILIES, announcer, VERBOSITIES, type AnnounceFamily, type Verbosity } from "../../a11y/announcer.svelte";
   import { i18n, LOCALES, type Locale } from "../../i18n/i18n.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import TammaAiPanel from "./TammaAiPanel.svelte";
 
   const SAMPLE: Record<AnnounceFamily, Record<string, string | number>> = {
     workflow: { name: "tamma-desktop", status: "running" },
@@ -35,6 +36,8 @@
 </script>
 
 <div class="mx-auto flex max-w-3xl flex-col gap-5 p-5" data-testid="preferences">
+  <TammaAiPanel />
+
   <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-lang">
     <h2 id="prefs-lang" class="flex items-center gap-2 text-sm font-semibold"><Icon name="languages" size={15} class="text-accent" />{i18n.t("prefs.language")}</h2>
     <p class="text-xs text-muted">{i18n.t("prefs.languageBody")}</p>

@@ -10,6 +10,7 @@
   import { reversible } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { tammaAi } from "../../brain/brain.svelte";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
 
@@ -66,6 +67,13 @@
     }
   }
 
+  // Tamma AI mode pill: refreshed whenever the engine connection (re)opens.
+  $effect(() => {
+    if (daemon.connection.phase === "connected") void tammaAi.refresh();
+    else tammaAi.reset();
+  });
+  const aiPaid = $derived(tammaAi.status?.enabled ?? false);
+
   function toggleLocale(): void {
     i18n.setLocale(i18n.locale === "en" ? "ar" : "en");
   }
@@ -85,6 +93,19 @@
 
   <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
   <AutonomyDial />
+
+  {#if tammaAi.status}
+    <button
+      type="button"
+      class="flex h-6 items-center gap-1 rounded-md px-2 transition-colors hover:bg-surface-2 {aiPaid ? 'text-accent' : 'text-muted'}"
+      data-testid="tamma-ai-pill"
+      data-mode={tammaAi.status.mode}
+      aria-label={i18n.t("tammaAi.pill.label", { mode: aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free") })}
+      onclick={() => ui.openView("preferences")}
+    >
+      <Icon name="sparkles" size={13} />{aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free")}
+    </button>
+  {/if}
 
   <button
     type="button"

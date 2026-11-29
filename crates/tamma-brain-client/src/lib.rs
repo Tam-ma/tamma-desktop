@@ -1,0 +1,40 @@
+//! `tamma-brain-client` — the Desktop side of **Tamma AI** (paid mode).
+//!
+//! Two operating modes:
+//! * **Free (`Tamma AI: OFF`, default)** — Basic Local Orchestrator only. Nothing in this crate
+//!   opens a network connection; `brain.run.start` fails locally with
+//!   `ENTITLEMENT.TAMMA_AI_REQUIRED`.
+//! * **Paid (`Tamma AI: ON`)** — [`driver::RemoteRunDriver`] drives server-side playbooks one
+//!   compiled step at a time against `tamma-brain`, executing governed `ExactCall`s locally
+//!   and recursing into child sub-workflows.
+//!
+//! Modules:
+//! * [`protocol`] — exact v1 wire DTOs.
+//! * [`device`] — Ed25519 device identity, DPoP proofs and the `0600` seat session file.
+//! * [`client`] — pooled HTTP/2 client with TLS enforcement and typed errors.
+//! * [`store`] — `brain.sqlite` holding opaque run metadata only.
+//! * [`driver`] — the volatile-directive run loop and the `ExactCallExecutor` port.
+//! * [`service`] — the daemon-facing facade.
+
+pub mod client;
+pub mod device;
+pub mod driver;
+pub mod error;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;
+pub mod protocol;
+pub mod service;
+pub mod store;
+
+pub use client::{validate_brain_url, HttpSettings, RemoteWorkflowBrain};
+pub use device::{DeviceIdentity, SessionStore};
+pub use driver::{
+    build_receipt, Artifact, CallOutcome, CallStatus, ExactCallExecutor, RemoteRunDriver,
+    RetryPolicy, RunOutcome, StepContext,
+};
+pub use error::{BrainClientError, BrainResult, ENTITLEMENT_REQUIRED};
+pub use service::{
+    BrainConfig, BrainService, ConfigureParams, RegisterParams, RevokeParams, RunIdParams,
+    RunListParams, RunStartParams, SetSessionParams, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
+};
+pub use store::{BrainSettings, BrainStore, RunRecord, DEFAULT_BRAIN_URL};

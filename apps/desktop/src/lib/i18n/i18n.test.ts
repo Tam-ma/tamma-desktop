@@ -6,6 +6,8 @@ import { en, type MessageKey } from "./catalog.en";
 import { CATALOGS, directionOf, format, I18nStore, i18n, LOCALE_STORAGE_KEY, LOCALES, placeholders } from "./i18n.svelte";
 
 const keys = Object.keys(en) as MessageKey[];
+/** Keys whose whole value is the product name "Tamma AI" (kept in Latin script in Arabic). */
+const PRODUCT_NAME_KEYS = new Set<string>(["tammaAi.title", "tammaAi.paid", "tammaAi.pill.paid"]);
 
 describe("EN / AR catalog parity (D6-6)", () => {
   afterEach(() => i18n.setLocale("en"));
@@ -34,7 +36,7 @@ describe("EN / AR catalog parity (D6-6)", () => {
   });
 
   it("Arabic strings are actually translated (not English copies), product names aside", () => {
-    const copied = keys.filter((k) => en[k] !== "" && en[k] === ar[k] && /[a-z]{4,}/.test(format(en[k], Object.fromEntries(placeholders(en[k]).map((p) => [p, ""])))) && !/^connectors\.kind\.|^prefs\.lang\./.test(k));
+    const copied = keys.filter((k) => en[k] !== "" && en[k] === ar[k] && /[a-z]{4,}/.test(format(en[k], Object.fromEntries(placeholders(en[k]).map((p) => [p, ""])))) && !/^connectors\.kind\.|^prefs\.lang\./.test(k) && !PRODUCT_NAME_KEYS.has(k));
     expect(copied).toEqual([]);
   });
 
