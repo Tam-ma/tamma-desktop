@@ -98,10 +98,69 @@ impl RuntimeConfig {
     }
 }
 
-/// Per-call context from the host.
+/// Per-call context attested by the host, never by request params.
 #[derive(Debug, Clone, Default)]
 pub struct CallContext {
+    /// Authenticated caller. Thread ids are bound to it, so one principal can never address
+    /// another principal's sessions, grants or leases.
     pub principal: String,
+    /// The host attests that this call comes from the human consent surface. Without it,
+    /// params claiming human approval (`approved_by_human`, `by_human`, a `desktop` entry
+    /// point) and policy changes are refused.
+    pub human_present: bool,
+}
+
+impl CallContext {
+    /// A call attested by the human consent surface.
+    pub fn human(principal: impl Into<String>) -> Self {
+        CallContext {
+            principal: principal.into(),
+            human_present: true,
+        }
+    }
+
+    /// An agent / tool call: never carries human consent.
+    pub fn agent(principal: impl Into<String>) -> Self {
+        CallContext {
+            principal: principal.into(),
+            human_present: false,
+        }
+    }
+}
+
+/// Methods that change policy and therefore always need the consent surface.
+const CONSENT_METHODS: &[&str] = &["computer_use.mode.set"];
+
+/// Whether params assert a human decision.
+fn claims_human(params: &Value) -> bool {
+    params.get("approved_by_human").and_then(Value::as_bool) == Some(true)
+        || params.get("by_human").and_then(Value::as_bool) == Some(true)
+        || params.get("entry_point").and_then(Value::as_str) == Some("desktop")
+}
+
+/// Rewrites `thread_id` into the principal-scoped form used by every broker.
+fn bind_thread(params: &Value, ctx: &CallContext) -> Result<Value> {
+    let mut params = if params.is_null() {
+        json!({})
+    } else {
+        params.clone()
+    };
+    if ctx.principal.is_empty() {
+        return Ok(params);
+    }
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(t) = obj.get("thread_id") {
+            let t = t
+                .as_str()
+                .ok_or_else(|| CuError::invalid("thread_id must be a string"))?;
+            if t.contains("::") {
+                return Err(CuError::invalid("thread_id must not contain `::`"));
+            }
+            let bound = format!("{}::{t}", ctx.principal);
+            obj.insert("thread_id".to_owned(), Value::String(bound));
+        }
+    }
+    Ok(params)
 }
 
 /// Active leases / sessions for telemetry.
@@ -185,6 +244,7 @@ impl NativeRuntime {
                 config.backends.runner.clone(),
                 config.backends.mcp.clone(),
                 auditor.clone(),
+                config.state_root.join("xcode-logs"),
             ),
             auditor,
             replay,
@@ -260,7 +320,15 @@ impl NativeRuntime {
     }
 
     /// The JSON method surface.
-    pub fn dispatch(&self, method: &str, params: &Value, _ctx: &CallContext) -> Result<Value> {
+    pub fn dispatch(&self, method: &str, params: &Value, ctx: &CallContext) -> Result<Value> {
+        if !ctx.human_present && (claims_human(params) || CONSENT_METHODS.contains(&method)) {
+            return Err(CuError::forbidden(
+                crate::error::codes::CONSENT_REQUIRED,
+                "human approval must come from the consent surface, not from request params",
+            ));
+        }
+        let bound = bind_thread(params, ctx)?;
+        let params = &bound;
         if let Some(m) = method.strip_prefix("browser.") {
             return self.browser_method(m, params);
         }
@@ -772,4 +840,40 @@ fn default_swipe() -> u32 {
 
 fn hotkey() -> String {
     "hotkey".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::error::codes;
+
+    #[test]
+    fn threads_are_bound_to_the_principal_and_consent_is_host_attested() {
+        let alice = CallContext::human("local-uid:1");
+        let bound = bind_thread(&json!({"thread_id": "t"}), &alice).unwrap();
+        assert_eq!(bound["thread_id"], "local-uid:1::t");
+        assert!(bind_thread(&json!({"thread_id": "x::t"}), &alice).is_err());
+        assert!(claims_human(&json!({"approved_by_human": true})));
+        assert!(claims_human(&json!({"entry_point": "desktop"})));
+        assert!(!claims_human(&json!({"by_human": false})));
+
+        let dir = std::env::temp_dir().join(format!("cu-rt-{}", uuid::Uuid::new_v4().simple()));
+        let rt =
+            NativeRuntime::open(RuntimeConfig::new(dir.clone()), crate::memory_sink().0).unwrap();
+        let agent = CallContext::agent("agent");
+        let e = rt
+            .dispatch(
+                "computer_use.lease.resume",
+                &json!({"thread_id": "t", "lease_id": "l", "by_human": true}),
+                &agent,
+            )
+            .unwrap_err();
+        assert_eq!(e.code, codes::CONSENT_REQUIRED);
+        let e = rt
+            .dispatch("browser.external.grant", &json!({"thread_id": "t", "backend": "cdp_chromium", "tab_id": "T", "origin": "https://a.test", "approved_by_human": true}), &agent)
+            .unwrap_err();
+        assert_eq!(e.code, codes::CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

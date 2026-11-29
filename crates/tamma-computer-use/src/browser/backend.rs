@@ -341,22 +341,82 @@ impl BrowserBackend for UnattachedBackend {
 }
 
 /// `scheme://host[:port]` of a URL, or `null` for opaque / unparsable URLs.
+/// Strict origin of an http(s) URL, or `"null"`.
+///
+/// Anything a WHATWG parser could read differently from this function yields `"null"` (which
+/// never matches a grant): backslashes, whitespace or control characters, userinfo, percent
+/// encoding or non-ASCII in the host, empty or malformed hosts and invalid ports. Hosts are
+/// lowercased and default ports dropped, matching WHATWG serialization.
 pub fn origin_of(url: &str) -> String {
+    const NULL: &str = "null";
+    if url
+        .chars()
+        .any(|c| c == '\\' || c.is_whitespace() || c.is_control() || !c.is_ascii())
+    {
+        return NULL.to_owned();
+    }
     let Some(i) = url.find("://") else {
-        return "null".to_owned();
+        return NULL.to_owned();
     };
     let scheme = url[..i].to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https") {
-        return "null".to_owned();
-    }
+    let default_port = match scheme.as_str() {
+        "http" => "80",
+        "https" => "443",
+        _ => return NULL.to_owned(),
+    };
     let rest = &url[i + 3..];
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    if host.is_empty() {
-        return "null".to_owned();
+    if authority.contains('@') {
+        return NULL.to_owned();
     }
-    format!("{scheme}://{}", host.to_ascii_lowercase())
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let Some(close) = v6.find(']') else {
+            return NULL.to_owned();
+        };
+        let (h, tail) = (&v6[..close], &v6[close + 1..]);
+        if h.is_empty()
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return NULL.to_owned();
+        }
+        let port = match tail.strip_prefix(':') {
+            Some(p) => Some(p),
+            None if tail.is_empty() => None,
+            None => return NULL.to_owned(),
+        };
+        (format!("[{}]", h.to_ascii_lowercase()), port)
+    } else {
+        let (h, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if h.is_empty()
+            || h.starts_with('.')
+            || h.contains("..")
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return NULL.to_owned();
+        }
+        (h.to_ascii_lowercase(), port)
+    };
+    match port {
+        None | Some("") => format!("{scheme}://{host}"),
+        Some(p) => {
+            if p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return NULL.to_owned();
+            }
+            match p.parse::<u16>() {
+                Ok(n) if n.to_string() == default_port => format!("{scheme}://{host}"),
+                Ok(n) => format!("{scheme}://{host}:{n}"),
+                Err(_) => NULL.to_owned(),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -369,7 +429,24 @@ mod tests {
             origin_of("https://App.test:8443/a?b"),
             "https://app.test:8443"
         );
-        assert_eq!(origin_of("https://u:p@x.test/"), "https://x.test");
+        assert_eq!(
+            origin_of("https://u:p@x.test/"),
+            "null",
+            "userinfo is refused"
+        );
+        for tricky in [
+            "https://app.test\\@evil.test/",
+            "https://evil.test%2f@app.test/",
+            "https://app%2etest/",
+            "https://app.test:99999/",
+            "https:// app.test/",
+            "https://аpp.test/",
+            "https://[::1/",
+        ] {
+            assert_eq!(origin_of(tricky), "null", "{tricky}");
+        }
+        assert_eq!(origin_of("https://app.test:443/x"), "https://app.test");
+        assert_eq!(origin_of("http://[::1]:9222/json"), "http://[::1]:9222");
         assert_eq!(origin_of("data:text/html,hi"), "null");
         assert_eq!(origin_of("file:///etc"), "null");
     }

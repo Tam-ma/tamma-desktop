@@ -66,6 +66,7 @@ pub mod codes {
     pub const REPLAY_NEVER_INJECTS: &str = "REPLAY_NEVER_INJECTS";
     pub const UNCERTAIN_EFFECT: &str = "UNCERTAIN_EFFECT";
     pub const HUMAN_ESCALATION: &str = "HUMAN_ESCALATION";
+    pub const CONSENT_REQUIRED: &str = "CONSENT_REQUIRED";
     pub const AUDIT_FAILED: &str = "AUDIT_FAILED";
     pub const COMMAND_FAILED: &str = "COMMAND_FAILED";
     pub const INTERNAL: &str = "INTERNAL";

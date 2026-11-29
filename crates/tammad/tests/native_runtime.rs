@@ -517,10 +517,9 @@ async fn scenario_4_xcode_build_diagnostics_and_signing_escalation() {
     b.runner = Arc::new(runner.clone());
     b.devices = Vec::new();
     cfg.native.backends = b;
-    let build_log = home.dir.path().join("build.log");
     let daemon = start(cfg).await;
     let mut c = client(&daemon).await;
-    let target = json!({"project": "App/App.xcodeproj", "scheme": "App", "destination": {"kind": "simulator", "name": "iPhone 16"}, "build_log": build_log});
+    let target = json!({"project": "App/App.xcodeproj", "scheme": "App", "destination": {"kind": "simulator", "name": "iPhone 16"}, "build_log": "app-build"});
 
     let plan = call(
         &mut c,
@@ -537,7 +536,9 @@ async fn scenario_4_xcode_build_diagnostics_and_signing_escalation() {
     .await;
     assert_eq!(res["report"]["status"], "failed");
     assert_eq!(res["report"]["diagnostics"][0]["line"], 7);
-    assert!(std::fs::read_to_string(&build_log)
+    let log_path = res["build_log_path"].as_str().unwrap().to_owned();
+    assert!(log_path.contains("xcode-logs"));
+    assert!(std::fs::read_to_string(&log_path)
         .unwrap()
         .contains("BUILD FAILED"));
     let calls = runner.calls().len();

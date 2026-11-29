@@ -149,9 +149,17 @@ pub(crate) async fn dispatch(
         .clone()
         .ok_or_else(|| RpcError::new(ErrorCode::Internal, "the native runtime is not available"))?;
     let params = raw.unwrap_or(Value::Null);
-    let ctx = CallContext {
-        principal: peer.principal.as_str().to_owned(),
-    };
+    // Only local OS-account peers on the 0600 socket reach the consent surface; anything else
+    // (for example a remote Saqr device principal) is refused before the runtime is touched.
+    let principal = peer.principal.as_str();
+    if !principal.starts_with("local-uid:") {
+        return Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            "native runtime methods are local-only",
+        )
+        .with_data(json!({"code": "REMOTE_FORBIDDEN"})));
+    }
+    let ctx = CallContext::human(principal);
     let store = state.store.clone();
     let method = method.to_owned();
     let joined = tokio::task::spawn_blocking(move || {

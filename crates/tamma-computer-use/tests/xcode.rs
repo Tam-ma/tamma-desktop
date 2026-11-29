@@ -41,9 +41,8 @@ fn typed_build_diagnostics_and_signing_escalation() {
     cfg.backends = b;
     cfg.clock = Arc::new(ManualClock::new(0));
     let rt = NativeRuntime::open(cfg, sink).unwrap();
-    let ctx = CallContext::default();
-    let build_log = dir.path().join("build.log");
-    let target = json!({"project": "App/App.xcodeproj", "scheme": "App", "destination": {"kind": "simulator", "name": "iPhone 16"}, "build_log": build_log});
+    let ctx = CallContext::human("");
+    let target = json!({"project": "App/App.xcodeproj", "scheme": "App", "destination": {"kind": "simulator", "name": "iPhone 16"}, "build_log": "app-build"});
 
     let res = rt
         .dispatch(
@@ -56,7 +55,33 @@ fn typed_build_diagnostics_and_signing_escalation() {
     assert_eq!(res["report"]["errors"], 1);
     assert_eq!(res["report"]["diagnostics"][0]["line"], 7);
     assert_eq!(res["binding"]["scheme"], "App");
-    assert!(std::fs::read_to_string(&build_log)
+    let log_path = std::path::PathBuf::from(res["build_log_path"].as_str().unwrap());
+    assert!(
+        log_path.starts_with(dir.path().join("xcode-logs")),
+        "logs stay in the daemon-owned directory"
+    );
+    let escape = json!({"project": "App/App.xcodeproj", "scheme": "App", "destination": {"kind": "simulator", "name": "iPhone 16"}, "build_log": "/etc/evil"});
+    let e = rt
+        .dispatch(
+            "xcode.run",
+            &json!({"thread_id": "t", "target": escape, "command": "build"}),
+            &ctx,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, codes::PATH_ESCAPE);
+    // Human approval asserted in params is refused without the consent surface.
+    let agent = CallContext::agent("agent-1");
+    let e = rt.dispatch("computer_use.lease.acquire", &json!({"thread_id": "t", "window_id": 1, "allowed_actions": ["press"], "approved_by_human": true}), &agent).unwrap_err();
+    assert_eq!(e.code, codes::CONSENT_REQUIRED);
+    let e = rt
+        .dispatch(
+            "computer_use.mode.set",
+            &json!({"mode": "scoped_leases"}),
+            &agent,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, codes::CONSENT_REQUIRED);
+    assert!(std::fs::read_to_string(&log_path)
         .unwrap()
         .contains("BUILD FAILED"));
     let calls_before = runner.calls().len();

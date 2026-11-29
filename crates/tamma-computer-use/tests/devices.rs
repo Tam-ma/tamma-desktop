@@ -27,7 +27,7 @@ fn rt_with(
 }
 
 fn call(rt: &NativeRuntime, m: &str, p: Value) -> Result<Value, CuError> {
-    rt.dispatch(m, &p, &CallContext::default())
+    rt.dispatch(m, &p, &CallContext::human(""))
 }
 
 #[test]

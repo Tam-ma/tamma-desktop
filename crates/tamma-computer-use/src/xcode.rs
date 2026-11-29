@@ -37,6 +37,44 @@ pub const SIGNING_SETTINGS: &[&str] = &[
     "EXPANDED_CODE_SIGN_IDENTITY",
 ];
 
+/// Name fragments that mark a build setting as signing-related even when it is not listed in
+/// [`SIGNING_SETTINGS`] (new Xcode releases add keys; matching is deliberately broad).
+const SIGNING_FRAGMENTS: &[&str] = &["SIGN", "PROVISION", "ENTITLEMENT", "KEYCHAIN", "TEAM"];
+
+/// Benign build settings an agent may override. Anything else that is not signing-related
+/// (tool paths such as `CC` / `LD` / `SWIFT_EXEC`, linker or script flags, output locations)
+/// is refused outright.
+pub const ALLOWED_SETTINGS: &[&str] = &[
+    "ONLY_ACTIVE_ARCH",
+    "ARCHS",
+    "EXCLUDED_ARCHS",
+    "SDKROOT",
+    "SWIFT_VERSION",
+    "SWIFT_ACTIVE_COMPILATION_CONDITIONS",
+    "SWIFT_OPTIMIZATION_LEVEL",
+    "SWIFT_TREAT_WARNINGS_AS_ERRORS",
+    "SWIFT_STRICT_CONCURRENCY",
+    "GCC_OPTIMIZATION_LEVEL",
+    "GCC_PREPROCESSOR_DEFINITIONS",
+    "GCC_TREAT_WARNINGS_AS_ERRORS",
+    "ENABLE_TESTABILITY",
+    "DEBUG_INFORMATION_FORMAT",
+    "COMPILER_INDEX_STORE_ENABLE",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "XROS_DEPLOYMENT_TARGET",
+    "TARGETED_DEVICE_FAMILY",
+    "CLANG_ENABLE_CODE_COVERAGE",
+    "ENABLE_USER_SCRIPT_SANDBOXING",
+];
+
+/// Whether a build setting touches code signing, provisioning, entitlements or keychains.
+pub fn is_signing_setting(name: &str) -> bool {
+    SIGNING_SETTINGS.contains(&name) || SIGNING_FRAGMENTS.iter().any(|f| name.contains(f))
+}
+
 /// `xcodebuild` flags that may mutate signing assets.
 pub const SIGNING_FLAGS: &[&str] = &[
     "-allowProvisioningUpdates",
@@ -76,8 +114,10 @@ pub struct XcodeTarget {
     pub project: Option<PathBuf>,
     pub scheme: String,
     pub destination: Destination,
+    /// Optional build-log label (`[A-Za-z0-9_-]{1,64}`). Logs are always written inside the
+    /// daemon-owned log directory; callers never choose a path.
     #[serde(default)]
-    pub build_log: Option<PathBuf>,
+    pub build_log: Option<String>,
 }
 
 /// A typed command.
@@ -179,6 +219,49 @@ fn safe_path(p: &Path, what: &str, ext: Option<&str>) -> Result<String> {
     Ok(s)
 }
 
+fn log_label(label: &str) -> Result<String> {
+    if label.is_empty()
+        || label.len() > 64
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CuError::forbidden(
+            codes::PATH_ESCAPE,
+            "build_log is a label ([A-Za-z0-9_-]{1,64}), not a path",
+        ));
+    }
+    Ok(label.to_owned())
+}
+
+/// Writes a build log inside `root` (created `0700`) as a new `0600` file. `create_new`
+/// never follows or reuses an existing entry, so a planted symlink cannot redirect it.
+fn write_log(root: &Path, name: &str, text: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::symlink_metadata(root)?.file_type().is_symlink() {
+            return Err(CuError::forbidden(
+                codes::PATH_ESCAPE,
+                "the log directory is a symlink",
+            ));
+        }
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let path = root.join(name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path)?;
+    std::io::Write::write_all(&mut f, text.as_bytes())?;
+    Ok(path)
+}
+
 fn udid(u: &str) -> Result<()> {
     if u == "booted"
         || (!u.is_empty() && u.len() <= 64 && u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
@@ -199,11 +282,7 @@ pub fn plan(
     settings: &[(String, String)],
     flags: &[String],
 ) -> Result<CommandPlan> {
-    let mut signing: Vec<String> = settings
-        .iter()
-        .filter(|(k, _)| SIGNING_SETTINGS.contains(&k.as_str()))
-        .map(|(k, _)| k.clone())
-        .collect();
+    let mut signing: Vec<String> = Vec::new();
     for f in flags {
         if SIGNING_FLAGS.contains(&f.as_str()) {
             signing.push(f.clone());
@@ -223,6 +302,14 @@ pub fn plan(
         }
         if v.chars().any(char::is_control) {
             return Err(CuError::invalid("build setting values must be printable"));
+        }
+        if is_signing_setting(k) {
+            signing.push(k.clone());
+        } else if !ALLOWED_SETTINGS.contains(&k.as_str()) {
+            return Err(CuError::forbidden(
+                codes::POLICY_REFUSED,
+                format!("build setting `{k}` is not on the override allowlist"),
+            ));
         }
     }
     let empty_binding = Binding {
@@ -275,11 +362,7 @@ pub fn plan(
             }
             args.extend(flags.iter().cloned());
             args.extend(settings.iter().map(|(k, v)| format!("{k}={v}")));
-            let log = t
-                .build_log
-                .as_ref()
-                .map(|p| safe_path(p, "build_log", None))
-                .transpose()?;
+            let log = t.build_log.as_deref().map(log_label).transpose()?;
             (
                 Invocation::new("xcodebuild", args),
                 Binding {
@@ -695,6 +778,7 @@ pub struct XcodeService {
     runner: Arc<dyn CommandRunner>,
     probe: Arc<dyn McpProbe>,
     auditor: Auditor,
+    log_root: PathBuf,
 }
 
 impl std::fmt::Debug for XcodeService {
@@ -707,11 +791,18 @@ impl std::fmt::Debug for XcodeService {
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
 impl XcodeService {
-    pub fn new(runner: Arc<dyn CommandRunner>, probe: Arc<dyn McpProbe>, auditor: Auditor) -> Self {
+    /// `log_root` is the daemon-owned directory that receives every build log.
+    pub fn new(
+        runner: Arc<dyn CommandRunner>,
+        probe: Arc<dyn McpProbe>,
+        auditor: Auditor,
+        log_root: PathBuf,
+    ) -> Self {
         XcodeService {
             runner,
             probe,
             auditor,
+            log_root,
         }
     }
 
@@ -777,9 +868,14 @@ impl XcodeService {
         };
         let mut text = out.combined_text();
         text.truncate(MAX_OUTPUT);
-        if let Some(log) = &plan.binding.build_log {
-            std::fs::write(log, text.as_bytes())?;
-        }
+        let log_path = match &plan.binding.build_log {
+            Some(label) => Some(write_log(
+                &self.log_root,
+                &format!("{label}-{action_id}.log"),
+                &text,
+            )?),
+            None => None,
+        };
         let report = parse_diagnostics(&text);
         for esc in &report.escalations {
             self.auditor.record(
@@ -807,6 +903,7 @@ impl XcodeService {
             "action_id": action_id,
             "invocation": plan.invocation,
             "binding": plan.binding,
+            "build_log_path": log_path,
             "exit": status,
             "report": report,
             "needs_human": !report.escalations.is_empty(),
@@ -869,12 +966,35 @@ mod tests {
             &XcodeCommand::Build {
                 configuration: None,
             },
-            &[("DEVELOPMENT_TEAM".into(), "ABCDE12345".into())],
+            &[
+                ("DEVELOPMENT_TEAM".into(), "ABCDE12345".into()),
+                ("FUTURE_SIGNING_KNOB".into(), "x".into()),
+                ("ONLY_ACTIVE_ARCH".into(), "YES".into()),
+            ],
             &["-allowProvisioningUpdates".into()],
         )
         .unwrap();
         assert!(
-            matches!(p.escalation, Some(Escalation::Signing { ref settings }) if settings.len() == 2)
+            matches!(p.escalation, Some(Escalation::Signing { ref settings }) if settings.len() == 3)
+        );
+        // Tool-path and other unlisted overrides are refused, not passed through.
+        for name in ["CC", "LD", "SWIFT_EXEC", "OTHER_LDFLAGS", "BUILD_DIR"] {
+            let e = plan(
+                Some(&target()),
+                &XcodeCommand::Clean,
+                &[(name.into(), "/tmp/x".into())],
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(e.code, codes::POLICY_REFUSED);
+        }
+        let mut t = target();
+        t.build_log = Some("../../etc/x".into());
+        assert_eq!(
+            plan(Some(&t), &XcodeCommand::Clean, &[], &[])
+                .unwrap_err()
+                .code,
+            codes::PATH_ESCAPE
         );
     }
 

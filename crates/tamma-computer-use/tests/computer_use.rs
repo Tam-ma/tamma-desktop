@@ -121,7 +121,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
     fn call(&self, m: &str, p: Value) -> Result<Value, CuError> {
-        self.rt.dispatch(m, &p, &CallContext::default())
+        self.rt.dispatch(m, &p, &CallContext::human(""))
     }
     fn types(&self) -> Vec<String> {
         self.log

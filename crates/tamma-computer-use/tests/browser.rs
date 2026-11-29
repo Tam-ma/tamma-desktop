@@ -28,7 +28,7 @@ fn call(
     m: &str,
     p: serde_json::Value,
 ) -> Result<serde_json::Value, tamma_computer_use::CuError> {
-    rt.dispatch(m, &p, &CallContext::default())
+    rt.dispatch(m, &p, &CallContext::human(""))
 }
 
 #[test]
