@@ -1,0 +1,1613 @@
+//! Direct HTTP streaming API adapters (Wave 13C).
+//!
+//! | Driver | Default endpoint | Wire |
+//! |---|---|---|
+//! | `anthropicApi` | `https://api.anthropic.com/v1/messages` | Messages API SSE (`anthropic-version: 2023-06-01`, `x-api-key`) |
+//! | `openaiApi` | `https://api.openai.com/v1/responses` (or `/v1/chat/completions` with `config.api_mode = "chat_completions"`) | Responses / Chat Completions SSE (`Authorization: Bearer`) |
+//! | `openrouter` | `https://openrouter.ai/api/v1/chat/completions` | OpenAI-compatible SSE with `usage.cost`; optional `HTTP-Referer` / `X-Title` from `config.referer` / `config.title` |
+//! | `ollama` | `http://127.0.0.1:11434/api/chat` | NDJSON |
+//! | `lmstudio` | `http://127.0.0.1:1234/v1/chat/completions` | OpenAI-compatible SSE |
+//!
+//! Security rules:
+//!
+//! * The credential is read only from the instance launch environment (`ctx.env`, populated from
+//!   the instance's explicit `Vault` / `AmbientEnv` binding) — never from the daemon's process
+//!   environment. It travels in a header marked sensitive and is scrubbed from every error text.
+//! * Requests never follow redirects (auth headers cannot be replayed to another origin) and
+//!   never use an ambient `HTTP(S)_PROXY`.
+//! * `config.base_url` must be a plain `http://` / `https://` URL without control characters or
+//!   embedded user info. Local engines default to loopback; health never probes the network
+//!   unless the endpoint is loopback **and** `config.health_probe = true`.
+//!
+//! The driver contract is blocking, so each call runs its own single-threaded Tokio runtime on a
+//! scoped worker thread (safe to call from inside or outside an existing runtime).
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::{json, Value};
+
+use crate::driver::{
+    Capabilities, CollectingSink, DriverContext, ErrorKind, HealthReport, HealthStatus, Protocol,
+    ProviderDriver, ProviderError, TokenUsage, TurnControl, TurnEvent, TurnEventSink,
+    TurnExecutionContext, TurnOutcome, TurnRequest,
+};
+use crate::drivers::harness::classify_text;
+use crate::ids::DriverKind;
+use crate::usage::WindowKind;
+
+/// Largest single SSE event / NDJSON line accepted from an endpoint.
+const MAX_FRAME: usize = 8 * 1024 * 1024;
+/// Error bodies kept for classification.
+const ERROR_BODY_BUDGET: usize = 64 * 1024;
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const DEFAULT_MAX_TOKENS: u64 = 4096;
+
+/// The five HTTP API flavours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpApi {
+    Anthropic,
+    OpenAi,
+    OpenRouter,
+    Ollama,
+    LmStudio,
+}
+
+impl HttpApi {
+    pub fn from_driver(kind: &DriverKind) -> Option<Self> {
+        Some(match kind {
+            DriverKind::AnthropicApi => HttpApi::Anthropic,
+            DriverKind::OpenAiApi => HttpApi::OpenAi,
+            DriverKind::OpenRouter => HttpApi::OpenRouter,
+            DriverKind::Ollama => HttpApi::Ollama,
+            DriverKind::LmStudio => HttpApi::LmStudio,
+            _ => return None,
+        })
+    }
+
+    pub fn driver_kind(self) -> DriverKind {
+        match self {
+            HttpApi::Anthropic => DriverKind::AnthropicApi,
+            HttpApi::OpenAi => DriverKind::OpenAiApi,
+            HttpApi::OpenRouter => DriverKind::OpenRouter,
+            HttpApi::Ollama => DriverKind::Ollama,
+            HttpApi::LmStudio => DriverKind::LmStudio,
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            HttpApi::Anthropic => "https://api.anthropic.com",
+            HttpApi::OpenAi => "https://api.openai.com",
+            HttpApi::OpenRouter => "https://openrouter.ai/api",
+            HttpApi::Ollama => "http://127.0.0.1:11434",
+            HttpApi::LmStudio => "http://127.0.0.1:1234",
+        }
+    }
+
+    /// Local inference engines run without a credential.
+    pub fn is_local(self) -> bool {
+        matches!(self, HttpApi::Ollama | HttpApi::LmStudio)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            HttpApi::Anthropic => "Anthropic API",
+            HttpApi::OpenAi => "OpenAI API",
+            HttpApi::OpenRouter => "OpenRouter",
+            HttpApi::Ollama => "Ollama",
+            HttpApi::LmStudio => "LM Studio",
+        }
+    }
+}
+
+/// Which OpenAI endpoint an `openaiApi` instance streams from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiMode {
+    Responses,
+    ChatCompletions,
+}
+
+impl OpenAiMode {
+    /// Reads `config.api_mode` (absent → `responses`).
+    pub fn from_config(config: &Value) -> Result<Self, ProviderError> {
+        match config.get("api_mode").and_then(Value::as_str) {
+            None | Some("responses") => Ok(OpenAiMode::Responses),
+            Some("chat_completions") => Ok(OpenAiMode::ChatCompletions),
+            Some(_) => Err(ProviderError::unsupported(
+                "config.api_mode must be `responses` or `chat_completions`",
+            )),
+        }
+    }
+}
+
+/// Timing bounds for HTTP turns.
+#[derive(Debug, Clone, Copy)]
+pub struct HttpLimits {
+    pub connect_timeout: Duration,
+    /// Whole-turn bound (request + stream).
+    pub turn_timeout: Duration,
+    /// Longest silence tolerated between stream chunks.
+    pub idle_timeout: Duration,
+    /// Bound for explicit health / discovery requests.
+    pub probe_timeout: Duration,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        HttpLimits {
+            connect_timeout: Duration::from_secs(15),
+            turn_timeout: Duration::from_secs(30 * 60),
+            idle_timeout: Duration::from_secs(5 * 60),
+            probe_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Validates an endpoint base URL: `http(s)://`, no control characters, whitespace or user info.
+/// Returns it without a trailing `/`.
+pub fn validate_base_url(raw: &str) -> Result<String, ProviderError> {
+    let bad = || {
+        ProviderError::unsupported(
+            "config.base_url must be a plain http:// or https:// URL without credentials",
+        )
+    };
+    if raw.len() > 2048 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(bad());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| bad())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none_or(str::is_empty)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(bad());
+    }
+    Ok(raw.trim_end_matches('/').to_owned())
+}
+
+/// Whether `base` targets the local machine.
+pub fn is_loopback_url(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Wire dialects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Anthropic,
+    Responses,
+    Chat,
+    Ollama,
+}
+
+/// A fully prepared request.
+struct Plan {
+    url: String,
+    headers: HeaderMap,
+    /// The credential value, kept only to scrub it from diagnostics.
+    auth_value: Option<String>,
+    body: Value,
+    dialect: Dialect,
+}
+
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plan")
+            .field("url", &self.url)
+            .field("dialect", &self.dialect)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Direct HTTP API driver for one [`HttpApi`] flavour.
+#[derive(Debug, Clone)]
+pub struct HttpApiDriver {
+    api: HttpApi,
+    limits: HttpLimits,
+}
+
+impl HttpApiDriver {
+    pub fn new(api: HttpApi) -> Self {
+        HttpApiDriver {
+            api,
+            limits: HttpLimits::default(),
+        }
+    }
+
+    /// The adapter for `kind`, when it is an HTTP driver.
+    pub fn for_driver(kind: &DriverKind) -> Option<Self> {
+        HttpApi::from_driver(kind).map(Self::new)
+    }
+
+    pub fn with_limits(mut self, limits: HttpLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn api(&self) -> HttpApi {
+        self.api
+    }
+
+    /// The validated endpoint base for an instance.
+    pub fn base_url(&self, ctx: &DriverContext) -> Result<String, ProviderError> {
+        match ctx.instance.config.get("base_url") {
+            None | Some(Value::Null) => Ok(self.api.default_base_url().to_owned()),
+            Some(Value::String(s)) => validate_base_url(s),
+            Some(_) => Err(ProviderError::unsupported(
+                "config.base_url must be a string",
+            )),
+        }
+    }
+
+    /// The bound credential from the instance launch environment (never the process env).
+    fn credential(&self, ctx: &DriverContext) -> Option<String> {
+        let var = self.api.driver_kind().api_key_env_var()?;
+        ctx.env
+            .get(var)
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned)
+    }
+
+    fn auth_headers(&self, headers: &mut HeaderMap, auth_value: &str) -> Result<(), ProviderError> {
+        let invalid = || {
+            ProviderError::new(
+                ErrorKind::AuthExpired,
+                "the bound API credential is not a valid header value",
+            )
+        };
+        let (name, value) = match self.api {
+            HttpApi::Anthropic => (HeaderName::from_static("x-api-key"), auth_value.to_owned()),
+            _ => (
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {auth_value}"),
+            ),
+        };
+        let mut v = HeaderValue::from_str(&value).map_err(|_| invalid())?;
+        v.set_sensitive(true);
+        headers.insert(name, v);
+        Ok(())
+    }
+
+    fn prompt(req: &TurnRequest) -> String {
+        req.handoff
+            .as_ref()
+            .map_or_else(|| req.input.clone(), |h| h.framed_prompt(&req.input))
+    }
+
+    fn plan(&self, ctx: &DriverContext, req: &TurnRequest) -> Result<Plan, ProviderError> {
+        validate_model(&req.model)?;
+        let base = self.base_url(ctx)?;
+        let auth_value = self.credential(ctx);
+        if auth_value.is_none() && !self.api.is_local() {
+            return Err(ProviderError::new(
+                ErrorKind::AuthExpired,
+                format!(
+                    "no API credential is bound to this {} instance",
+                    self.api.label()
+                ),
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static("text/event-stream, application/x-ndjson"),
+        );
+        if let Some(v) = &auth_value {
+            self.auth_headers(&mut headers, v)?;
+        }
+        let prompt = Self::prompt(req);
+        let config = &ctx.instance.config;
+        let max_tokens = req
+            .max_output_tokens
+            .or_else(|| config.get("max_tokens").and_then(Value::as_u64));
+        let chat_body = |extra: Option<(&str, Value)>| {
+            let mut b = json!({
+                "model": req.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            if let Some(n) = max_tokens {
+                b["max_tokens"] = json!(n);
+            }
+            if let Some((k, v)) = extra {
+                b[k] = v;
+            }
+            b
+        };
+        let (path, body, dialect) = match self.api {
+            HttpApi::Anthropic => {
+                headers.insert(
+                    HeaderName::from_static("anthropic-version"),
+                    HeaderValue::from_static(ANTHROPIC_VERSION),
+                );
+                let body = json!({
+                    "model": req.model,
+                    "max_tokens": max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+                    "stream": true,
+                    "messages": [{"role": "user", "content": prompt}],
+                });
+                ("/v1/messages", body, Dialect::Anthropic)
+            }
+            HttpApi::OpenAi => match OpenAiMode::from_config(config)? {
+                OpenAiMode::Responses => {
+                    let mut body = json!({
+                        "model": req.model,
+                        "input": prompt,
+                        "stream": true,
+                        "store": false,
+                    });
+                    if let Some(n) = max_tokens {
+                        body["max_output_tokens"] = json!(n);
+                    }
+                    ("/v1/responses", body, Dialect::Responses)
+                }
+                OpenAiMode::ChatCompletions => {
+                    ("/v1/chat/completions", chat_body(None), Dialect::Chat)
+                }
+            },
+            HttpApi::OpenRouter => {
+                for (field, header) in [("referer", "http-referer"), ("title", "x-title")] {
+                    if let Some(v) = config.get(field).and_then(Value::as_str) {
+                        let value = HeaderValue::from_str(v).map_err(|_| {
+                            ProviderError::unsupported(format!(
+                                "config.{field} is not a valid header value"
+                            ))
+                        })?;
+                        headers.insert(HeaderName::from_static(header), value);
+                    }
+                }
+                (
+                    "/v1/chat/completions",
+                    chat_body(Some(("usage", json!({"include": true})))),
+                    Dialect::Chat,
+                )
+            }
+            HttpApi::LmStudio => ("/v1/chat/completions", chat_body(None), Dialect::Chat),
+            HttpApi::Ollama => {
+                let mut body = json!({
+                    "model": req.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": true,
+                });
+                if let Some(n) = max_tokens {
+                    body["options"] = json!({"num_predict": n});
+                }
+                ("/api/chat", body, Dialect::Ollama)
+            }
+        };
+        Ok(Plan {
+            url: format!("{base}{path}"),
+            headers,
+            auth_value,
+            body,
+            dialect,
+        })
+    }
+
+    /// Explicit, user-requested model discovery (`/api/tags` for Ollama, `/v1/models` otherwise).
+    /// Never called implicitly.
+    pub fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        let base = self.base_url(ctx)?;
+        let auth_value = self.credential(ctx);
+        if auth_value.is_none() && !self.api.is_local() {
+            return Err(ProviderError::new(
+                ErrorKind::AuthExpired,
+                "no API credential is bound to this instance",
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        if let Some(v) = &auth_value {
+            self.auth_headers(&mut headers, v)?;
+        }
+        if self.api == HttpApi::Anthropic {
+            headers.insert(
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static(ANTHROPIC_VERSION),
+            );
+        }
+        let (url, list_key, id_key) = if self.api == HttpApi::Ollama {
+            (format!("{base}/api/tags"), "models", "name")
+        } else {
+            (format!("{base}/v1/models"), "data", "id")
+        };
+        let body = self.get_json(&url, headers, auth_value.as_deref())?;
+        Ok(body
+            .get(list_key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|m| m.get(id_key).and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn get_json(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        auth_value: Option<&str>,
+    ) -> Result<Value, ProviderError> {
+        let limits = self.limits;
+        let url = url.to_owned();
+        let scrub = auth_value.map(str::to_owned);
+        run_isolated(move || async move {
+            let client = client(limits)?;
+            let fut = async {
+                let resp = client
+                    .get(&url)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .map_err(transport_error)?;
+                let status = resp.status().as_u16();
+                let telemetry = telemetry_headers(resp.headers());
+                let text = resp.text().await.map_err(transport_error)?;
+                if !(200..300).contains(&status) {
+                    return Err(classify_http(status, &telemetry, &text));
+                }
+                serde_json::from_str::<Value>(&text).map_err(|_| {
+                    ProviderError::new(ErrorKind::Unknown, "the endpoint returned invalid JSON")
+                })
+            };
+            tokio::time::timeout(limits.probe_timeout, fut)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ProviderError::new(
+                        ErrorKind::Unavailable,
+                        "the endpoint did not answer in time",
+                    ))
+                })
+        })
+        .map_err(|e| scrub_error(e, scrub.as_deref()))
+    }
+}
+
+/// Rejects empty, oversized or control-character model ids before any request.
+fn validate_model(model: &str) -> Result<(), ProviderError> {
+    if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        return Err(ProviderError::unsupported("model is not a valid model id"));
+    }
+    Ok(())
+}
+
+fn client(limits: HttpLimits) -> Result<reqwest::Client, ProviderError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(limits.connect_timeout)
+        .build()
+        .map_err(|_| ProviderError::new(ErrorKind::Unavailable, "cannot build the HTTP client"))
+}
+
+/// Runs `make()`'s future on a private current-thread runtime in a scoped worker thread.
+fn run_isolated<F, Fut, T>(make: F) -> Result<T, ProviderError>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T, ProviderError>>,
+    T: Send,
+{
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| {
+                    ProviderError::new(ErrorKind::Unavailable, "cannot start the HTTP runtime")
+                })?;
+            rt.block_on(make())
+        })
+        .join()
+        .unwrap_or_else(|_| {
+            Err(ProviderError::new(ErrorKind::Unknown, "the HTTP worker panicked").uncertain())
+        })
+    })
+}
+
+fn transport_error(e: reqwest::Error) -> ProviderError {
+    let what = if e.is_timeout() {
+        "the endpoint timed out"
+    } else if e.is_connect() {
+        "could not connect to the endpoint"
+    } else if e.is_body() || e.is_decode() {
+        "the response stream broke"
+    } else {
+        "the HTTP request failed"
+    };
+    ProviderError::new(ErrorKind::Unavailable, what)
+}
+
+/// Replaces any occurrence of the credential in an error message.
+fn scrub_error(mut e: ProviderError, auth_value: Option<&str>) -> ProviderError {
+    if let Some(v) = auth_value.filter(|v| v.len() >= 4) {
+        if e.message.contains(v) {
+            e.message = e.message.replace(v, tamma_core::redact::REDACTED);
+        }
+    }
+    e
+}
+
+async fn wait_cancelled(control: &TurnControl) {
+    while !control.is_cancelled() {
+        tokio::time::sleep(CANCEL_POLL).await;
+    }
+}
+
+fn cancelled_error(uncertain: bool) -> ProviderError {
+    let e = ProviderError::new(ErrorKind::Cancelled, "turn cancelled by the operator");
+    if uncertain {
+        e.uncertain()
+    } else {
+        e
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Header telemetry (Tier 2).
+// ---------------------------------------------------------------------------------------------
+
+fn is_telemetry_header(name: &str) -> bool {
+    name.starts_with("anthropic-ratelimit-")
+        || name.starts_with("x-ratelimit-")
+        || matches!(
+            name,
+            "retry-after" | "retry-after-ms" | "request-id" | "x-request-id"
+        )
+}
+
+/// Rate-limit / retry headers worth keeping (lower-cased names, sanitized values).
+fn telemetry_headers(map: &HeaderMap) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = map
+        .iter()
+        .filter(|(name, _)| is_telemetry_header(name.as_str()))
+        .filter_map(|(name, value)| {
+            value.to_str().ok().map(|v| {
+                (
+                    name.as_str().to_owned(),
+                    tamma_core::redact::sanitize(v, 256),
+                )
+            })
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Parses Go-style durations (`1s`, `6m0s`, `20ms`, `1h2m3.5s`) into milliseconds.
+fn parse_go_duration_ms(s: &str) -> Option<i64> {
+    let mut total = 0.0_f64;
+    let mut rest = s.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_len == 0 {
+            return None;
+        }
+        let n: f64 = rest[..num_len].parse().ok()?;
+        rest = &rest[num_len..];
+        let (mult, unit_len) = if rest.starts_with("ms") {
+            (1.0, 2)
+        } else if rest.starts_with('s') {
+            (1000.0, 1)
+        } else if rest.starts_with('m') {
+            (60_000.0, 1)
+        } else if rest.starts_with('h') {
+            (3_600_000.0, 1)
+        } else {
+            return None;
+        };
+        total += n * mult;
+        rest = &rest[unit_len..];
+    }
+    total.is_finite().then_some(total.round() as i64)
+}
+
+/// A reset value: epoch ms/s, relative seconds, a Go duration or an RFC 3339 instant.
+fn parse_reset_ms(raw: &str, now: i64) -> Option<i64> {
+    let raw = raw.trim();
+    if let Ok(n) = raw.parse::<i64>() {
+        return Some(if n > 100_000_000_000 {
+            n
+        } else if n > 1_000_000_000 {
+            n.saturating_mul(1000)
+        } else {
+            now.saturating_add(n.saturating_mul(1000))
+        });
+    }
+    if let Ok(t) = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+    {
+        return i64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok();
+    }
+    parse_go_duration_ms(raw).map(|d| now.saturating_add(d))
+}
+
+/// `Retry-After` / `retry-after-ms` → milliseconds.
+fn retry_after_ms(headers: &[(String, String)]) -> Option<i64> {
+    if let Some(ms) = header(headers, "retry-after-ms").and_then(|v| v.trim().parse::<f64>().ok()) {
+        return Some(ms.max(0.0).round() as i64);
+    }
+    header(headers, "retry-after")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|s| (s.max(0.0) * 1000.0).round() as i64)
+}
+
+/// Derives `RateLimitObserved` events from Tier-2 headers.
+fn rate_limit_events(api: HttpApi, headers: &[(String, String)], status: u16) -> Vec<TurnEvent> {
+    let now = now_ms();
+    let families: Vec<(String, String, String, String)> = match api {
+        HttpApi::Anthropic => ["requests", "tokens", "input-tokens", "output-tokens"]
+            .iter()
+            .map(|f| {
+                (
+                    (*f).to_owned(),
+                    format!("anthropic-ratelimit-{f}-limit"),
+                    format!("anthropic-ratelimit-{f}-remaining"),
+                    format!("anthropic-ratelimit-{f}-reset"),
+                )
+            })
+            .collect(),
+        _ => {
+            let mut v: Vec<(String, String, String, String)> = ["requests", "tokens"]
+                .iter()
+                .map(|f| {
+                    (
+                        (*f).to_owned(),
+                        format!("x-ratelimit-limit-{f}"),
+                        format!("x-ratelimit-remaining-{f}"),
+                        format!("x-ratelimit-reset-{f}"),
+                    )
+                })
+                .collect();
+            v.push((
+                "requests".to_owned(),
+                "x-ratelimit-limit".to_owned(),
+                "x-ratelimit-remaining".to_owned(),
+                "x-ratelimit-reset".to_owned(),
+            ));
+            v
+        }
+    };
+    let mut out = Vec::new();
+    for (window, limit_h, remaining_h, reset_h) in families {
+        let limit = header(headers, &limit_h).and_then(|v| v.trim().parse::<f64>().ok());
+        let remaining = header(headers, &remaining_h).and_then(|v| v.trim().parse::<f64>().ok());
+        let reset = header(headers, &reset_h).and_then(|v| parse_reset_ms(v, now));
+        if limit.is_none() && remaining.is_none() && reset.is_none() {
+            continue;
+        }
+        let utilization = match (limit, remaining) {
+            (Some(l), Some(r)) if l > 0.0 => Some((1.0 - r / l).clamp(0.0, 1.0)),
+            _ => None,
+        };
+        let status = if status == 429 {
+            "rejected"
+        } else if utilization.is_some_and(|u| u >= 0.9) {
+            "allowed_warning"
+        } else {
+            "allowed"
+        };
+        out.push(TurnEvent::RateLimitObserved {
+            status: status.to_owned(),
+            window_id: Some(window),
+            resets_at_ms: reset,
+            utilization,
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Error normalization.
+// ---------------------------------------------------------------------------------------------
+
+fn error_message(body: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let from_json = parsed.as_ref().and_then(|v| {
+        v.pointer("/error/message")
+            .or_else(|| v.get("error").filter(|e| e.is_string()))
+            .or_else(|| v.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let code = parsed.as_ref().and_then(|v| {
+        v.pointer("/error/type")
+            .or_else(|| v.pointer("/error/code"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let msg = from_json.unwrap_or_else(|| body.chars().take(512).collect());
+    match code {
+        Some(c) if !msg.contains(&c) => format!("{c}: {msg}"),
+        _ => msg,
+    }
+}
+
+fn mentions_context_overflow(lc: &str) -> bool {
+    [
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "maximum context",
+        "prompt is too long",
+        "too many tokens",
+        "request_too_large",
+        "exceeds the context",
+    ]
+    .iter()
+    .any(|m| lc.contains(m))
+}
+
+fn mentions_quota(lc: &str) -> bool {
+    [
+        "insufficient_quota",
+        "quota",
+        "billing",
+        "credit balance",
+        "out of credits",
+        "insufficient credits",
+        "exceeded your current",
+    ]
+    .iter()
+    .any(|m| lc.contains(m))
+}
+
+fn quota_error(msg: &str) -> ProviderError {
+    let mut e = ProviderError::new(ErrorKind::QuotaExhausted, msg);
+    e.window_kind = Some(WindowKind::Other);
+    e
+}
+
+/// Normalizes a non-2xx HTTP response. Only this boundary looks at status and body text.
+pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> ProviderError {
+    let detail = error_message(body);
+    let lc = format!("{detail} {body}").to_ascii_lowercase();
+    let msg = format!("HTTP {status}: {detail}");
+    let mut e = match status {
+        401 | 403 => ProviderError::new(ErrorKind::AuthExpired, &msg),
+        402 => quota_error(&msg),
+        429 if mentions_quota(&lc) => quota_error(&msg),
+        429 => ProviderError::new(ErrorKind::RateLimited, &msg),
+        413 => ProviderError::new(ErrorKind::ContextOverflow, &msg),
+        400 | 422 if mentions_context_overflow(&lc) => {
+            ProviderError::new(ErrorKind::ContextOverflow, &msg)
+        }
+        408 | 500..=599 => ProviderError::new(ErrorKind::Unavailable, &msg),
+        _ => ProviderError::new(ErrorKind::Unknown, &msg),
+    };
+    if matches!(e.kind, ErrorKind::RateLimited | ErrorKind::QuotaExhausted) || status == 529 {
+        e.retry_after_ms = retry_after_ms(headers);
+    }
+    e
+}
+
+/// Normalizes an error reported inside an otherwise successful stream.
+fn classify_stream_error(code: &str, message: &str) -> ProviderError {
+    let c = code.to_ascii_lowercase();
+    let lc = format!("{c} {}", message.to_ascii_lowercase());
+    let text = if code.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{code}: {message}")
+    };
+    let e = if c.contains("authentication") || c.contains("permission") || c.contains("api_key") {
+        ProviderError::new(ErrorKind::AuthExpired, &text)
+    } else if mentions_context_overflow(&lc) {
+        ProviderError::new(ErrorKind::ContextOverflow, &text)
+    } else if c.contains("insufficient_quota") || c.contains("billing") {
+        quota_error(&text)
+    } else if c.contains("rate_limit") {
+        ProviderError::new(ErrorKind::RateLimited, &text)
+    } else if c.contains("overloaded") || c.contains("server_error") || c == "api_error" {
+        ProviderError::new(ErrorKind::Unavailable, &text)
+    } else {
+        classify_text(&text)
+    };
+    e.uncertain()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stream framing.
+// ---------------------------------------------------------------------------------------------
+
+/// One server-sent event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SseEvent {
+    event: Option<String>,
+    data: String,
+}
+
+/// Incremental line splitter shared by the SSE and NDJSON framers.
+#[derive(Debug, Default)]
+struct Lines {
+    buf: Vec<u8>,
+}
+
+impl Lines {
+    /// Appends bytes and returns every complete line (without `\r\n` / `\n`).
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, ProviderError> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            out.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        if self.buf.len() > MAX_FRAME {
+            return Err(ProviderError::new(
+                ErrorKind::Unknown,
+                "the endpoint sent an oversized stream frame",
+            )
+            .uncertain());
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let rest = std::mem::take(&mut self.buf);
+        Some(String::from_utf8_lossy(&rest).trim_end().to_owned())
+    }
+}
+
+#[derive(Debug, Default)]
+struct SseParser {
+    lines: Lines,
+    event: Option<String>,
+    data: Vec<String>,
+    data_len: usize,
+}
+
+impl SseParser {
+    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) -> Result<(), ProviderError> {
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                out.push(SseEvent {
+                    event: self.event.take(),
+                    data: self.data.join("\n"),
+                });
+            }
+            self.event = None;
+            self.data.clear();
+            self.data_len = 0;
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => self.event = Some(value.to_owned()),
+            "data" => {
+                self.data_len += value.len();
+                if self.data_len > MAX_FRAME {
+                    return Err(ProviderError::new(
+                        ErrorKind::Unknown,
+                        "the endpoint sent an oversized SSE event",
+                    )
+                    .uncertain());
+                }
+                self.data.push(value.to_owned());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
+        let mut out = Vec::new();
+        for line in self.lines.push(bytes)? {
+            self.line(&line, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
+        let mut out = Vec::new();
+        if let Some(rest) = self.lines.finish() {
+            self.line(&rest, &mut out)?;
+        }
+        self.line("", &mut out)?;
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dialect decoders.
+// ---------------------------------------------------------------------------------------------
+
+fn u64_at(v: &Value, ptr: &str) -> Option<u64> {
+    v.pointer(ptr).and_then(Value::as_u64)
+}
+
+fn str_at<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
+    v.pointer(ptr).and_then(Value::as_str)
+}
+
+fn usd_to_micros(v: Option<&Value>) -> Option<i64> {
+    v.and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0)
+        .map(|c| (c * 1_000_000.0).round() as i64)
+}
+
+/// Turn accumulator.
+#[derive(Debug, Default)]
+struct Acc {
+    text: String,
+    usage: TokenUsage,
+    usage_id: Option<String>,
+    cost: Option<i64>,
+    done: bool,
+}
+
+impl Acc {
+    fn text(&mut self, sink: &dyn TurnEventSink, t: &str) {
+        if t.is_empty() {
+            return;
+        }
+        self.text.push_str(t);
+        sink.on_event(TurnEvent::TextDelta { text: t.to_owned() });
+    }
+
+    fn thinking(sink: &dyn TurnEventSink, t: &str) {
+        if !t.is_empty() {
+            sink.on_event(TurnEvent::ThinkingDelta { text: t.to_owned() });
+        }
+    }
+
+    fn id(&mut self, id: Option<&str>) {
+        if self.usage_id.is_none() {
+            self.usage_id = id.filter(|s| !s.is_empty()).map(str::to_owned);
+        }
+    }
+
+    /// Anthropic usage objects: every field is disjoint; later frames carry cumulative values.
+    fn anthropic_usage(&mut self, u: &Value) {
+        let set = |slot: &mut u64, key: &str| {
+            if let Some(n) = u.get(key).and_then(Value::as_u64) {
+                *slot = (*slot).max(n);
+            }
+        };
+        set(&mut self.usage.input_tokens, "input_tokens");
+        set(&mut self.usage.output_tokens, "output_tokens");
+        set(
+            &mut self.usage.cached_input_tokens,
+            "cache_read_input_tokens",
+        );
+        set(
+            &mut self.usage.cache_write_input_tokens,
+            "cache_creation_input_tokens",
+        );
+    }
+
+    /// OpenAI-style usage, normalized to disjoint buckets: cached prompt tokens are split out of
+    /// `input_tokens` and reasoning tokens out of `output_tokens` (each is billed once).
+    fn openai_usage(&mut self, input: u64, cached: u64, output: u64, reasoning: u64) {
+        self.usage = TokenUsage {
+            input_tokens: input.saturating_sub(cached),
+            output_tokens: output.saturating_sub(reasoning),
+            cached_input_tokens: cached,
+            reasoning_tokens: reasoning,
+            cache_write_input_tokens: 0,
+        };
+    }
+}
+
+fn decode_anthropic(
+    acc: &mut Acc,
+    v: &Value,
+    sink: &dyn TurnEventSink,
+) -> Result<(), ProviderError> {
+    match str_at(v, "/type").unwrap_or_default() {
+        "message_start" => {
+            acc.id(str_at(v, "/message/id"));
+            if let Some(u) = v.pointer("/message/usage") {
+                acc.anthropic_usage(u);
+            }
+        }
+        "content_block_delta" => match str_at(v, "/delta/type") {
+            Some("text_delta") => acc.text(sink, str_at(v, "/delta/text").unwrap_or_default()),
+            Some("thinking_delta") => {
+                Acc::thinking(sink, str_at(v, "/delta/thinking").unwrap_or_default());
+            }
+            _ => {}
+        },
+        "message_delta" => {
+            if let Some(u) = v.get("usage") {
+                acc.anthropic_usage(u);
+            }
+        }
+        "message_stop" => acc.done = true,
+        "error" => {
+            return Err(classify_stream_error(
+                str_at(v, "/error/type").unwrap_or_default(),
+                str_at(v, "/error/message").unwrap_or("the stream reported an error"),
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn responses_usage(acc: &mut Acc, response: &Value) {
+    if let Some(u) = response.get("usage").filter(|u| u.is_object()) {
+        acc.openai_usage(
+            u64_at(u, "/input_tokens").unwrap_or(0),
+            u64_at(u, "/input_tokens_details/cached_tokens").unwrap_or(0),
+            u64_at(u, "/output_tokens").unwrap_or(0),
+            u64_at(u, "/output_tokens_details/reasoning_tokens").unwrap_or(0),
+        );
+    }
+}
+
+/// Final `output_text` from a completed response (used when no deltas streamed).
+fn responses_output_text(response: &Value) -> String {
+    response
+        .get("output")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| str_at(i, "/type") == Some("message"))
+                .flat_map(|i| {
+                    i.get("content")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .filter(|c| str_at(c, "/type") == Some("output_text"))
+                .filter_map(|c| c.get("text").and_then(Value::as_str).map(str::to_owned))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+fn decode_responses(
+    acc: &mut Acc,
+    v: &Value,
+    sink: &dyn TurnEventSink,
+) -> Result<(), ProviderError> {
+    match str_at(v, "/type").unwrap_or_default() {
+        "response.created" | "response.in_progress" => acc.id(str_at(v, "/response/id")),
+        "response.output_text.delta" => acc.text(sink, str_at(v, "/delta").unwrap_or_default()),
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            Acc::thinking(sink, str_at(v, "/delta").unwrap_or_default());
+        }
+        "response.completed" | "response.incomplete" => {
+            let response = v.get("response").unwrap_or(&Value::Null);
+            acc.id(str_at(response, "/id"));
+            responses_usage(acc, response);
+            if acc.text.is_empty() {
+                let text = responses_output_text(response);
+                acc.text(sink, &text);
+            }
+            acc.done = true;
+        }
+        "response.failed" => {
+            let err = v.pointer("/response/error").unwrap_or(&Value::Null);
+            return Err(classify_stream_error(
+                str_at(err, "/code").unwrap_or_default(),
+                str_at(err, "/message").unwrap_or("the response failed"),
+            ));
+        }
+        "error" => {
+            let err = v.get("error").filter(|e| e.is_object()).unwrap_or(v);
+            return Err(classify_stream_error(
+                str_at(err, "/code")
+                    .or_else(|| str_at(err, "/type"))
+                    .unwrap_or_default(),
+                str_at(err, "/message").unwrap_or("the stream reported an error"),
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn decode_chat(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(), ProviderError> {
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let code = err
+            .get("code")
+            .map(|c| match c {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .or_else(|| str_at(err, "/type").map(str::to_owned))
+            .unwrap_or_default();
+        return Err(classify_stream_error(
+            &code,
+            str_at(err, "/message")
+                .or_else(|| err.as_str())
+                .unwrap_or("the stream reported an error"),
+        ));
+    }
+    acc.id(str_at(v, "/id"));
+    if let Some(choice) = v.pointer("/choices/0") {
+        let delta = choice.get("delta").unwrap_or(&Value::Null);
+        let reasoning = str_at(delta, "/reasoning").or_else(|| str_at(delta, "/reasoning_content"));
+        if let Some(r) = reasoning {
+            Acc::thinking(sink, r);
+        }
+        if let Some(t) = str_at(delta, "/content") {
+            acc.text(sink, t);
+        }
+        if choice.get("finish_reason").is_some_and(|f| !f.is_null()) {
+            acc.done = true;
+        }
+    }
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        acc.openai_usage(
+            u64_at(u, "/prompt_tokens").unwrap_or(0),
+            u64_at(u, "/prompt_tokens_details/cached_tokens").unwrap_or(0),
+            u64_at(u, "/completion_tokens").unwrap_or(0),
+            u64_at(u, "/completion_tokens_details/reasoning_tokens").unwrap_or(0),
+        );
+        if let Some(c) = usd_to_micros(u.get("cost")) {
+            acc.cost = Some(c);
+        }
+    }
+    Ok(())
+}
+
+fn decode_ollama(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(), ProviderError> {
+    if let Some(err) = v.get("error").and_then(Value::as_str) {
+        return Err(classify_stream_error("", err));
+    }
+    if let Some(t) = str_at(v, "/message/thinking") {
+        Acc::thinking(sink, t);
+    }
+    if let Some(t) = str_at(v, "/message/content") {
+        acc.text(sink, t);
+    }
+    if v.get("done").and_then(Value::as_bool) == Some(true) {
+        acc.usage = TokenUsage {
+            input_tokens: u64_at(v, "/prompt_eval_count").unwrap_or(0),
+            output_tokens: u64_at(v, "/eval_count").unwrap_or(0),
+            ..TokenUsage::default()
+        };
+        acc.done = true;
+    }
+    Ok(())
+}
+
+/// Feeds one decoded payload to the dialect decoder. `[DONE]` ends a chat stream.
+fn feed(
+    dialect: Dialect,
+    acc: &mut Acc,
+    payload: &str,
+    sink: &dyn TurnEventSink,
+) -> Result<(), ProviderError> {
+    let payload = payload.trim();
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if payload == "[DONE]" {
+        acc.done = true;
+        return Ok(());
+    }
+    let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        return Ok(());
+    };
+    match dialect {
+        Dialect::Anthropic => decode_anthropic(acc, &v, sink),
+        Dialect::Responses => decode_responses(acc, &v, sink),
+        Dialect::Chat => decode_chat(acc, &v, sink),
+        Dialect::Ollama => decode_ollama(acc, &v, sink),
+    }
+}
+
+/// Splits raw stream bytes into payloads for the dialect.
+#[derive(Debug)]
+enum Framer {
+    Sse(SseParser),
+    Ndjson(Lines),
+}
+
+impl Framer {
+    fn for_dialect(d: Dialect) -> Self {
+        if d == Dialect::Ollama {
+            Framer::Ndjson(Lines::default())
+        } else {
+            Framer::Sse(SseParser::default())
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, ProviderError> {
+        match self {
+            Framer::Sse(p) => Ok(p.push(bytes)?.into_iter().map(|e| e.data).collect()),
+            Framer::Ndjson(l) => l.push(bytes),
+        }
+    }
+
+    fn finish(&mut self) -> Result<Vec<String>, ProviderError> {
+        match self {
+            Framer::Sse(p) => Ok(p.finish()?.into_iter().map(|e| e.data).collect()),
+            Framer::Ndjson(l) => Ok(l.finish().into_iter().collect()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The turn.
+// ---------------------------------------------------------------------------------------------
+
+async fn read_error_body(resp: reqwest::Response, control: &TurnControl) -> String {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    loop {
+        let next = tokio::select! {
+            n = stream.next() => n,
+            () = wait_cancelled(control) => None,
+            () = tokio::time::sleep(Duration::from_secs(10)) => None,
+        };
+        match next {
+            Some(Ok(chunk)) => {
+                buf.extend_from_slice(&chunk);
+                if buf.len() >= ERROR_BODY_BUDGET {
+                    buf.truncate(ERROR_BODY_BUDGET);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn stream_turn(
+    api: HttpApi,
+    plan: Plan,
+    sink: &dyn TurnEventSink,
+    control: &TurnControl,
+    limits: HttpLimits,
+) -> Result<TurnOutcome, ProviderError> {
+    let deadline = tokio::time::Instant::now() + limits.turn_timeout;
+    let client = client(limits)?;
+    let send = client
+        .post(&plan.url)
+        .headers(plan.headers)
+        .json(&plan.body)
+        .send();
+    let resp = tokio::select! {
+        r = send => r.map_err(transport_error)?,
+        () = wait_cancelled(control) => return Err(cancelled_error(true)),
+        () = tokio::time::sleep_until(deadline) => {
+            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+        }
+    };
+    let status = resp.status().as_u16();
+    let headers = telemetry_headers(resp.headers());
+    for e in rate_limit_events(api, &headers, status) {
+        sink.on_event(e);
+    }
+    if !(200..300).contains(&status) {
+        let body = read_error_body(resp, control).await;
+        if control.is_cancelled() {
+            return Err(cancelled_error(false));
+        }
+        return Err(classify_http(status, &headers, &body));
+    }
+    let mut framer = Framer::for_dialect(plan.dialect);
+    let mut acc = Acc::default();
+    let mut stream = resp.bytes_stream();
+    loop {
+        let next = tokio::select! {
+            n = tokio::time::timeout(limits.idle_timeout, stream.next()) => n,
+            () = wait_cancelled(control) => return Err(cancelled_error(true)),
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+            }
+        };
+        let payloads = match next {
+            Err(_) => {
+                return Err(ProviderError::new(
+                    ErrorKind::Unavailable,
+                    "the endpoint stopped streaming",
+                )
+                .uncertain());
+            }
+            Ok(None) => {
+                let rest = framer.finish()?;
+                for p in rest {
+                    feed(plan.dialect, &mut acc, &p, sink)?;
+                }
+                break;
+            }
+            Ok(Some(Err(e))) => return Err(transport_error(e).uncertain()),
+            Ok(Some(Ok(chunk))) => framer.push(&chunk)?,
+        };
+        for p in payloads {
+            feed(plan.dialect, &mut acc, &p, sink)?;
+        }
+    }
+    if !acc.done {
+        return Err(ProviderError::new(
+            ErrorKind::Unavailable,
+            "the stream ended before the response completed",
+        )
+        .uncertain());
+    }
+    sink.on_event(TurnEvent::UsageUpdated(acc.usage));
+    Ok(TurnOutcome {
+        output: acc.text,
+        native_thread_id: None,
+        usage: acc.usage,
+        reported_cost_micros: acc.cost,
+        headers,
+        usage_id: acc.usage_id,
+    })
+}
+
+impl ProviderDriver for HttpApiDriver {
+    fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
+        let mut c = Capabilities::none(Protocol::Http);
+        c.structured_turns = true;
+        c.streaming = true;
+        c.handoff_injection = true;
+        c.model_discovery = true;
+        c.cancellation = true;
+        c.native_resume = false;
+        match self.base_url(ctx) {
+            Ok(base) => c.notes.push(format!("endpoint: {base}")),
+            Err(e) => {
+                c.structured_turns = false;
+                c.streaming = false;
+                c.notes.push(e.message);
+            }
+        }
+        if self.api == HttpApi::OpenAi {
+            match OpenAiMode::from_config(&ctx.instance.config) {
+                Ok(OpenAiMode::Responses) => c.notes.push("api mode: responses".into()),
+                Ok(OpenAiMode::ChatCompletions) => {
+                    c.notes.push("api mode: chat_completions".into());
+                }
+                Err(e) => {
+                    c.structured_turns = false;
+                    c.notes.push(e.message);
+                }
+            }
+        }
+        c.notes
+            .push("stateless HTTP: context continuity uses portable handoff".into());
+        c
+    }
+
+    fn health(&self, ctx: &DriverContext) -> HealthReport {
+        let base = match self.base_url(ctx) {
+            Ok(b) => b,
+            Err(e) => {
+                return HealthReport {
+                    status: HealthStatus::Degraded,
+                    version: None,
+                    detail: e.message,
+                }
+            }
+        };
+        if !self.api.is_local() {
+            return if self.credential(ctx).is_none() {
+                HealthReport {
+                    status: HealthStatus::Degraded,
+                    version: None,
+                    detail: "no API credential is bound to this instance".into(),
+                }
+            } else {
+                HealthReport {
+                    status: HealthStatus::Unknown,
+                    version: None,
+                    detail: "credential bound; no implicit network probe".into(),
+                }
+            };
+        }
+        let opted_in = ctx
+            .instance
+            .config
+            .get("health_probe")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !(opted_in && is_loopback_url(&base)) {
+            return HealthReport {
+                status: HealthStatus::Unknown,
+                version: None,
+                detail: "no implicit network probe (set config.health_probe on a loopback endpoint to enable)".into(),
+            };
+        }
+        match self.discover_models(ctx) {
+            Ok(models) => HealthReport {
+                status: HealthStatus::Healthy,
+                version: None,
+                detail: format!("{} answered with {} models", self.api.label(), models.len()),
+            },
+            Err(e) => HealthReport {
+                status: HealthStatus::Unavailable,
+                version: None,
+                detail: e.message,
+            },
+        }
+    }
+
+    fn run_turn(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let exec = TurnExecutionContext::new(std::sync::Arc::new(CollectingSink::new()));
+        self.run_turn_streaming(ctx, req, &exec)
+    }
+
+    fn run_turn_streaming(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let result = if exec.cancel.is_cancelled() {
+            Err(ProviderError::new(
+                ErrorKind::Cancelled,
+                "turn cancelled before dispatch",
+            ))
+        } else if req.fork_session {
+            Err(ProviderError::unsupported(
+                "HTTP APIs have no native sessions to fork",
+            ))
+        } else {
+            match self.plan(ctx, req) {
+                Err(e) => Err(e),
+                Ok(plan) => {
+                    let scrub = plan.auth_value.clone();
+                    let sink = exec.sink.clone();
+                    let control = exec.cancel.clone();
+                    let limits = self.limits;
+                    let api = self.api;
+                    run_isolated(move || async move {
+                        stream_turn(api, plan, sink.as_ref(), &control, limits).await
+                    })
+                    .map_err(|e| scrub_error(e, scrub.as_deref()))
+                }
+            }
+        };
+        match &result {
+            Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
+            Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_url_validation() {
+        assert_eq!(
+            validate_base_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert!(validate_base_url("https://proxy.example/api").is_ok());
+        for bad in [
+            "ftp://x",
+            "file:///etc/passwd",
+            "http://user:pw@host",
+            "http://host/\nx",
+            "http://host /x",
+            "http://host/?q=1",
+            "not a url",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "{bad}");
+        }
+        assert!(is_loopback_url("http://127.0.0.1:11434"));
+        assert!(is_loopback_url("http://localhost:1234"));
+        assert!(is_loopback_url("http://[::1]:1234"));
+        assert!(!is_loopback_url("http://10.0.0.5:11434"));
+    }
+
+    #[test]
+    fn sse_framing_handles_crlf_comments_and_split_chunks() {
+        let mut p = SseParser::default();
+        let mut events = p.push(b": ping\r\nevent: a\r\ndata: {\"x\"").unwrap();
+        assert!(events.is_empty());
+        events.extend(p.push(b":1}\r\n\r\ndata: one\ndata: two\n\n").unwrap());
+        events.extend(p.finish().unwrap());
+        assert_eq!(
+            events,
+            vec![
+                SseEvent {
+                    event: Some("a".into()),
+                    data: "{\"x\":1}".into()
+                },
+                SseEvent {
+                    event: None,
+                    data: "one\ntwo".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn durations_and_resets() {
+        assert_eq!(parse_go_duration_ms("6m0s"), Some(360_000));
+        assert_eq!(parse_go_duration_ms("20ms"), Some(20));
+        assert_eq!(parse_go_duration_ms("1.5s"), Some(1500));
+        assert_eq!(parse_go_duration_ms("x"), None);
+        assert_eq!(parse_reset_ms("1700000000000", 0), Some(1_700_000_000_000));
+        assert_eq!(parse_reset_ms("1700000000", 0), Some(1_700_000_000_000));
+        assert_eq!(parse_reset_ms("30", 1000), Some(31_000));
+        assert_eq!(
+            parse_reset_ms("2023-11-14T22:13:20Z", 0),
+            Some(1_700_000_000_000)
+        );
+    }
+
+    #[test]
+    fn http_status_classification() {
+        let h = vec![("retry-after".to_owned(), "7".to_owned())];
+        assert_eq!(classify_http(401, &[], "{}").kind, ErrorKind::AuthExpired);
+        assert_eq!(classify_http(403, &[], "{}").kind, ErrorKind::AuthExpired);
+        let rl = classify_http(
+            429,
+            &h,
+            r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+        );
+        assert_eq!(
+            (rl.kind, rl.retry_after_ms),
+            (ErrorKind::RateLimited, Some(7000))
+        );
+        let q = classify_http(
+            429,
+            &h,
+            r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+        );
+        assert_eq!(q.kind, ErrorKind::QuotaExhausted);
+        assert_eq!(
+            classify_http(
+                400,
+                &[],
+                r#"{"error":{"message":"prompt is too long: 300000 tokens"}}"#
+            )
+            .kind,
+            ErrorKind::ContextOverflow
+        );
+        assert_eq!(classify_http(400, &[], "bad").kind, ErrorKind::Unknown);
+        assert_eq!(classify_http(503, &[], "").kind, ErrorKind::Unavailable);
+        assert_eq!(classify_http(529, &[], "").kind, ErrorKind::Unavailable);
+    }
+}

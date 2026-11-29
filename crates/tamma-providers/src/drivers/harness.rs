@@ -4,12 +4,15 @@
 //! user's own signed-in CLI inside the instance's isolated profile and reads its documented
 //! structured output. It never extracts OAuth tokens, spoofs headers or proxies subscriptions.
 //!
-//! | Driver | Binary | Turn protocol in this build |
+//! | Driver | Binary / endpoint | Turn adapter (routed by [`OfficialDriverFactory`]) |
 //! |---|---|---|
-//! | `claudeAgent` | `claude` | streaming dual-transport adapter in [`super::claude`] (`stream-json` or the Agent SDK bridge); this module keeps the single-shot `-p --output-format json` parser as its fallback |
-//! | `codex` | `codex` | `exec --json` JSONL events (portable handoff in the prompt) |
-//! | `antigravity`, `gemini`, `opencode`, `cursor`, `pi`, `acpRegistry:*` | vendor binary | quiet version health; structured turns gated behind their adapters (reported `unsupported` before any effect) |
-//! | API / OpenRouter / Ollama / LM Studio | — | no implicit network probes; turns gated behind the HTTP adapter |
+//! | `claudeAgent` | `claude` | streaming dual transport in [`super::claude`] (`stream-json` or the Agent SDK bridge); this module keeps the single-shot `-p --output-format json` parser as its fallback |
+//! | `codex` | `codex` | persistent `app-server` JSON-RPC in [`super::codex`] (native resume / fork / rollback, approvals, steering, rate limits), falling back to `exec --json` JSONL (parsed here) when the CLI has no app-server or `config.transport = "exec"` |
+//! | `antigravity` | `antigravity-acp` | ACP stdio in [`super::acp`] with isolated profile env (file-backed credentials, no ambient Google credentials); no native rollback or fork |
+//! | `acpRegistry:*` | absolute `config.binary` (required) | ACP stdio in [`super::acp`] |
+//! | `opencode`, `pi`, `cursor`, `gemini` | vendor binary | peer adapters in [`super::extra_harnesses`] (OpenCode JSON / serve bridge, Pi RPC, Cursor and Gemini stream-json) |
+//! | `anthropicApi`, `openaiApi`, `openrouter`, `ollama`, `lmstudio` | HTTP endpoint | streaming HTTP adapters in [`super::http_api`]; no implicit network probes |
+//! | unknown drivers | — | [`HarnessDriver`]: quiet health only; turns reported `unsupported` before any effect |
 //!
 //! Health is a bounded `--version` probe in the isolated env: it creates no session, starts no
 //! browser and never spends.
@@ -580,6 +583,33 @@ impl DriverFactory for OfficialDriverFactory {
             ref kind @ (DriverKind::Antigravity | DriverKind::AcpRegistry(_)) => {
                 Arc::new(super::acp::AcpDriver::new(kind.clone()))
             }
+            DriverKind::AnthropicApi => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::Anthropic,
+            )),
+            DriverKind::OpenAiApi => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::OpenAi,
+            )),
+            DriverKind::OpenRouter => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::OpenRouter,
+            )),
+            DriverKind::Ollama => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::Ollama,
+            )),
+            DriverKind::LmStudio => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::LmStudio,
+            )),
+            DriverKind::OpenCode => Arc::new(super::extra_harnesses::ExtraHarnessDriver::new(
+                super::extra_harnesses::ExtraHarness::OpenCode,
+            )),
+            DriverKind::Pi => Arc::new(super::extra_harnesses::ExtraHarnessDriver::new(
+                super::extra_harnesses::ExtraHarness::Pi,
+            )),
+            DriverKind::Cursor => Arc::new(super::extra_harnesses::ExtraHarnessDriver::new(
+                super::extra_harnesses::ExtraHarness::Cursor,
+            )),
+            DriverKind::Gemini => Arc::new(super::extra_harnesses::ExtraHarnessDriver::new(
+                super::extra_harnesses::ExtraHarness::Gemini,
+            )),
             ref other => Arc::new(HarnessDriver::new(HarnessSpec::for_driver(other))),
         }
     }
