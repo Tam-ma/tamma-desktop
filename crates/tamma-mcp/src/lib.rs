@@ -1,0 +1,657 @@
+//! `tamma-mcp` — Tamma's control-plane MCP server (Wave 13A).
+//!
+//! A pure-Rust [Model Context Protocol] stdio server (JSON-RPC 2.0, one message per line) that
+//! official harnesses such as Claude Code launch as `tamma mcp`. Each tool call is bridged to
+//! the local `tammad` daemon over its authenticated IPC socket (resolved from `TAMMA_HOME`), so
+//! the harness sees the same governed state the TUI and Desktop do.
+//!
+//! Guarantees:
+//!
+//! * **Read-only by default.** Every tool in this build is a read; the [`ToolPolicy`] decides
+//!   which of them are exposed (`TAMMA_MCP_TOOLS` / `--tools` allowlist). Disabled tools are not
+//!   listed and cannot be called.
+//! * **No secret leakage.** Daemon results pass through [`scrub`]: credential-shaped keys are
+//!   replaced and string values are run through the shared redactor before they leave Tamma.
+//! * **Never bootstraps.** The server attaches to a running daemon only; it never spawns one.
+//!
+//! [Model Context Protocol]: https://modelcontextprotocol.io
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+use tamma_providers::driver::McpServerSpec;
+
+/// MCP protocol revisions this server understands (newest first).
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Server name advertised in `initialize` and used as the injected MCP server name.
+pub const SERVER_NAME: &str = "tamma";
+/// Allowlist environment variable (comma-separated tool names, or `all`).
+pub const TOOLS_ENV: &str = "TAMMA_MCP_TOOLS";
+
+const MAX_REQUEST_LINE: u64 = 1024 * 1024;
+const MAX_RESULT_BYTES: usize = 256 * 1024;
+
+// JSON-RPC error codes.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+/// The daemon side of the bridge. `Err` carries a client-safe message.
+pub trait ControlPlane {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgType {
+    Str,
+    Int,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Arg {
+    name: &'static str,
+    ty: ArgType,
+    required: bool,
+    description: &'static str,
+}
+
+const fn s(name: &'static str, description: &'static str) -> Arg {
+    Arg {
+        name,
+        ty: ArgType::Str,
+        required: false,
+        description,
+    }
+}
+
+const fn req(name: &'static str, description: &'static str) -> Arg {
+    Arg {
+        name,
+        ty: ArgType::Str,
+        required: true,
+        description,
+    }
+}
+
+const LIMIT: Arg = Arg {
+    name: "limit",
+    ty: ArgType::Int,
+    required: false,
+    description: "Maximum rows to return.",
+};
+
+/// One governed tool: a read-only daemon method behind an argument allowlist.
+#[derive(Debug)]
+pub struct ToolDef {
+    pub name: &'static str,
+    pub description: &'static str,
+    args: &'static [Arg],
+    /// Which daemon method serves a call (some tools pick by argument presence).
+    route: fn(&Map<String, Value>) -> &'static str,
+}
+
+/// Every tool this build knows. All are read-only.
+pub static TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "tamma_workflow_status",
+        description: "Status of one Tamma workflow (stages, pending decisions) when `workflow_id` is given; otherwise the most recent workflows, optionally filtered by `status`.",
+        args: &[
+            s("workflow_id", "Workflow id to inspect."),
+            s("status", "Filter the list by workflow status."),
+            LIMIT,
+        ],
+        route: |a| {
+            if a.contains_key("workflow_id") {
+                "workflow.status"
+            } else {
+                "workflow.list"
+            }
+        },
+    },
+    ToolDef {
+        name: "tamma_thread_list",
+        description: "List durable Tamma agent threads, optionally scoped to a project, a root thread or a work state.",
+        args: &[
+            s("project_id", "Only threads of this project."),
+            s("root_thread_id", "Only threads under this root."),
+            s("work_state", "Only threads in this work state."),
+            LIMIT,
+        ],
+        route: |_| "thread.list",
+    },
+    ToolDef {
+        name: "tamma_thread_read",
+        description: "Read one Tamma thread: its state, attempts and recent context.",
+        args: &[req("thread_id", "Thread id to read.")],
+        route: |_| "thread.get",
+    },
+    ToolDef {
+        name: "tamma_document_list",
+        description: "List Tamma workflow documents (specs, plans, reviews) by workflow, issue, type or state.",
+        args: &[
+            s("workflow_id", "Only documents of this workflow."),
+            s("issue_id", "Only documents for this issue."),
+            s("document_type", "Only documents of this type."),
+            s("state", "Only documents in this state."),
+            LIMIT,
+        ],
+        route: |_| "document.list",
+    },
+    ToolDef {
+        name: "tamma_provider_status",
+        description: "Provider account health and quota state: one account when `instance_id` is given, otherwise every account. Never includes credentials.",
+        args: &[s("instance_id", "Provider instance id.")],
+        route: |a| {
+            if a.contains_key("instance_id") {
+                "provider.account.status"
+            } else {
+                "provider.account.list"
+            }
+        },
+    },
+    ToolDef {
+        name: "tamma_connector_list",
+        description: "List connected forge / tracker accounts (GitHub, Linear, …) and their sync state. Never includes credentials.",
+        args: &[s("kind", "Only connectors of this kind.")],
+        route: |_| "connector.account.list",
+    },
+];
+
+fn tool(name: &str) -> Option<&'static ToolDef> {
+    TOOLS.iter().find(|t| t.name == name)
+}
+
+impl ToolDef {
+    fn input_schema(&self) -> Value {
+        let mut props = Map::new();
+        let mut required = Vec::new();
+        for a in self.args {
+            let ty = match a.ty {
+                ArgType::Str => json!({"type": "string", "description": a.description}),
+                ArgType::Int => {
+                    json!({"type": "integer", "minimum": 1, "maximum": 1000, "description": a.description})
+                }
+            };
+            props.insert(a.name.into(), ty);
+            if a.required {
+                required.push(json!(a.name));
+            }
+        }
+        json!({
+            "type": "object",
+            "properties": props,
+            "required": required,
+            "additionalProperties": false,
+        })
+    }
+
+    fn descriptor(&self) -> Value {
+        json!({
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": self.input_schema(),
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
+        })
+    }
+
+    /// Validates arguments against the allowlist and returns `(method, params)`.
+    fn plan(&self, args: &Value) -> Result<(&'static str, Value), String> {
+        let empty = Map::new();
+        let given = match args {
+            Value::Null => &empty,
+            Value::Object(m) => m,
+            _ => return Err("arguments must be an object".into()),
+        };
+        let mut params = Map::new();
+        for (k, v) in given {
+            let Some(a) = self.args.iter().find(|a| a.name == k) else {
+                return Err(format!("unknown argument `{k}`"));
+            };
+            let ok = match a.ty {
+                ArgType::Str => v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256),
+                ArgType::Int => v.as_u64().is_some_and(|n| (1..=1000).contains(&n)),
+            };
+            if !ok {
+                return Err(format!("argument `{k}` has an invalid value"));
+            }
+            params.insert(k.clone(), v.clone());
+        }
+        if let Some(a) = self
+            .args
+            .iter()
+            .find(|a| a.required && !params.contains_key(a.name))
+        {
+            return Err(format!("missing required argument `{}`", a.name));
+        }
+        let method = (self.route)(&params);
+        if method == "workflow.status" {
+            params.retain(|k, _| k == "workflow_id");
+        }
+        Ok((method, Value::Object(params)))
+    }
+}
+
+/// Which tools are exposed. Read-only tools only, in this build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPolicy {
+    enabled: BTreeSet<&'static str>,
+}
+
+impl Default for ToolPolicy {
+    fn default() -> Self {
+        Self::read_only()
+    }
+}
+
+impl ToolPolicy {
+    /// Every read-only tool.
+    pub fn read_only() -> Self {
+        ToolPolicy {
+            enabled: TOOLS.iter().map(|t| t.name).collect(),
+        }
+    }
+
+    /// Parses a comma-separated allowlist (`all` = every read-only tool). Unknown names fail.
+    pub fn from_allowlist(list: &str) -> Result<Self, String> {
+        let list = list.trim();
+        if list.eq_ignore_ascii_case("all") {
+            return Ok(Self::read_only());
+        }
+        let mut enabled = BTreeSet::new();
+        for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            let t = tool(name).ok_or_else(|| format!("unknown tool `{name}`"))?;
+            enabled.insert(t.name);
+        }
+        Ok(ToolPolicy { enabled })
+    }
+
+    /// `TAMMA_MCP_TOOLS` when set, else every read-only tool.
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(TOOLS_ENV) {
+            Ok(v) => Self::from_allowlist(&v),
+            Err(_) => Ok(Self::read_only()),
+        }
+    }
+
+    pub fn allows(&self, name: &str) -> bool {
+        self.enabled.contains(name)
+    }
+
+    pub fn tools(&self) -> impl Iterator<Item = &'static ToolDef> + '_ {
+        TOOLS.iter().filter(|t| self.allows(t.name))
+    }
+}
+
+/// Key fragments that mark a credential-shaped field.
+const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "credential",
+    "api_key",
+    "apikey",
+    "private_key",
+    "authorization",
+    "cookie",
+    "session_key",
+];
+
+fn sensitive_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase().replace('-', "_");
+    SENSITIVE_KEY_FRAGMENTS.iter().any(|f| k.contains(f))
+}
+
+/// Removes credential-shaped fields and redacts secret-looking string values.
+pub fn scrub(v: Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| {
+                    let v = if sensitive_key(&k) && !v.is_null() && !v.is_boolean() {
+                        json!(tamma_core::redact::REDACTED)
+                    } else {
+                        scrub(v)
+                    };
+                    (k, v)
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.into_iter().map(scrub).collect()),
+        Value::String(s) => Value::String(tamma_core::redact::redact(&s)),
+        other => other,
+    }
+}
+
+/// The MCP server state machine (transport-independent).
+#[derive(Debug)]
+pub struct McpServer<C> {
+    plane: C,
+    policy: ToolPolicy,
+    initialized: bool,
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn rpc_result(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn tool_text(text: String, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+impl<C: ControlPlane> McpServer<C> {
+    pub fn new(plane: C, policy: ToolPolicy) -> Self {
+        McpServer {
+            plane,
+            policy,
+            initialized: false,
+        }
+    }
+
+    pub fn initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Consumes the server, returning its control plane.
+    pub fn into_plane(self) -> C {
+        self.plane
+    }
+
+    /// Handles one raw line; returns the response line, if any.
+    pub fn handle_line(&mut self, line: &str) -> Option<Value> {
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(v) => self.handle(v),
+            Err(_) => Some(rpc_error(Value::Null, PARSE_ERROR, "parse error")),
+        }
+    }
+
+    /// Handles one decoded JSON-RPC message; notifications produce no response.
+    pub fn handle(&mut self, msg: Value) -> Option<Value> {
+        let Value::Object(m) = msg else {
+            return Some(rpc_error(
+                Value::Null,
+                INVALID_REQUEST,
+                "batches and non-object messages are not supported",
+            ));
+        };
+        let id = m.get("id").cloned();
+        let Some(method) = m.get("method").and_then(Value::as_str) else {
+            // A response from the client (we never send requests) or garbage.
+            return id.map(|id| rpc_error(id, INVALID_REQUEST, "missing method"));
+        };
+        let params = m.get("params").cloned().unwrap_or(Value::Null);
+        let Some(id) = id else {
+            if method == "notifications/initialized" {
+                self.initialized = true;
+            }
+            return None;
+        };
+        Some(match method {
+            "initialize" => {
+                let requested = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let version = SUPPORTED_PROTOCOL_VERSIONS
+                    .iter()
+                    .find(|v| **v == requested)
+                    .unwrap_or(&SUPPORTED_PROTOCOL_VERSIONS[0]);
+                rpc_result(
+                    id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": {"tools": {"listChanged": false}},
+                        "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
+                        "instructions": "Read-only access to the local Tamma control plane: workflows, agent threads, documents, provider accounts and connectors. Results never include credentials.",
+                    }),
+                )
+            }
+            "ping" => rpc_result(id, json!({})),
+            "tools/list" => {
+                let tools: Vec<Value> = self.policy.tools().map(ToolDef::descriptor).collect();
+                rpc_result(id, json!({ "tools": tools }))
+            }
+            "tools/call" => self.call_tool(id, &params),
+            _ => rpc_error(id, METHOD_NOT_FOUND, "method not found"),
+        })
+    }
+
+    fn call_tool(&mut self, id: Value, params: &Value) -> Value {
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(def) = tool(name).filter(|t| self.policy.allows(t.name)) else {
+            return rpc_error(id, INVALID_PARAMS, "unknown or disabled tool");
+        };
+        let (method, args) = match def.plan(params.get("arguments").unwrap_or(&Value::Null)) {
+            Ok(p) => p,
+            Err(e) => return rpc_result(id, tool_text(e, true)),
+        };
+        match self.plane.call(method, args) {
+            Ok(v) => {
+                let clean = scrub(v);
+                let mut text = serde_json::to_string_pretty(&clean).unwrap_or_default();
+                if text.len() > MAX_RESULT_BYTES {
+                    let cut = tamma_core::redact::truncate_to_budget(&text, MAX_RESULT_BYTES)
+                        .into_owned();
+                    text =
+                        format!("{cut}\n… (truncated; narrow the query with `limit` or filters)");
+                }
+                rpc_result(id, tool_text(text, false))
+            }
+            Err(e) => rpc_result(id, tool_text(tamma_core::redact::sanitize(&e, 2048), true)),
+        }
+    }
+
+    /// Serves line-delimited JSON-RPC until `input` ends.
+    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+        let mut input = input;
+        loop {
+            let mut buf = Vec::new();
+            let n = (&mut input)
+                .take(MAX_REQUEST_LINE)
+                .read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            let response = if buf.len() as u64 >= MAX_REQUEST_LINE && buf.last() != Some(&b'\n') {
+                let mut rest = Vec::new();
+                input.read_until(b'\n', &mut rest)?;
+                Some(rpc_error(Value::Null, INVALID_REQUEST, "message too large"))
+            } else {
+                self.handle_line(&String::from_utf8_lossy(&buf))
+            };
+            if let Some(r) = response {
+                writeln!(output, "{r}")?;
+                output.flush()?;
+            }
+        }
+    }
+}
+
+/// Bridges tool calls to the running daemon for a state root. Attaches lazily and reconnects
+/// once on a dropped connection; never starts the daemon.
+#[derive(Debug)]
+pub struct DaemonControlPlane {
+    root: tamma_core::StateRoot,
+    runtime: tokio::runtime::Runtime,
+    client: Option<tammad::Client>,
+}
+
+impl DaemonControlPlane {
+    pub fn new(root: tamma_core::StateRoot) -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(DaemonControlPlane {
+            root,
+            runtime,
+            client: None,
+        })
+    }
+
+    /// Takes the live connection, attaching first when needed.
+    fn take_client(&mut self) -> Result<tammad::Client, String> {
+        if let Some(c) = self.client.take() {
+            return Ok(c);
+        }
+        let info = tammad::lock::read_pid_info(&self.root)
+            .ok_or_else(|| "tammad is not running for this Tamma home".to_owned())?;
+        // `Runtime::block_on` (not `Handle::block_on`): only it drives a current-thread
+        // runtime's IO driver.
+        self.runtime
+            .block_on(tammad::Client::connect_and_hello(
+                &info.endpoint,
+                "tamma-mcp",
+            ))
+            .map_err(|e| format!("cannot reach tammad: {e}"))
+    }
+}
+
+impl ControlPlane for DaemonControlPlane {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        for attempt in 0..2 {
+            let mut client = self.take_client()?;
+            let result = self.runtime.block_on(client.call(method, params.clone()));
+            match result {
+                Ok(v) => {
+                    self.client = Some(client);
+                    return Ok(v);
+                }
+                Err(e) if e.rpc().is_some() => {
+                    self.client = Some(client);
+                    return Err(e.to_string());
+                }
+                Err(e) if attempt == 1 => return Err(format!("tammad connection failed: {e}")),
+                // Dropped connection: reconnect once.
+                Err(_) => {}
+            }
+        }
+        Err("tammad connection failed".into())
+    }
+}
+
+/// Runs the server on this process's stdio against the daemon of `root`.
+pub fn serve_stdio(root: tamma_core::StateRoot, policy: ToolPolicy) -> std::io::Result<()> {
+    let plane = DaemonControlPlane::new(root)?;
+    let mut server = McpServer::new(plane, policy);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    server.serve(stdin.lock(), stdout.lock())
+}
+
+/// The [`McpServerSpec`] that injects `tamma mcp` for `home` into a harness session.
+///
+/// `tamma_exe` should be the absolute path of the installed `tamma` binary so the harness's
+/// isolated `PATH` does not matter.
+pub fn tamma_mcp_spec(tamma_exe: &Path, home: &Path, policy: Option<&str>) -> McpServerSpec {
+    let mut spec = McpServerSpec::new(SERVER_NAME, tamma_exe.to_string_lossy())
+        .arg("--home")
+        .arg(home.to_string_lossy())
+        .arg("--no-bootstrap")
+        .arg("mcp");
+    if let Some(p) = policy {
+        spec = spec.arg("--tools").arg(p);
+    }
+    spec
+}
+
+/// The `tamma` executable next to the running binary, when it exists.
+pub fn sibling_tamma_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = if cfg!(windows) { "tamma.exe" } else { "tamma" };
+    let candidate = exe.with_file_name(name);
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_removes_credential_fields_and_secret_values() {
+        let field = ["access", "token"].join("_");
+        let mut raw = json!({
+            "instance_id": "claude-work",
+            "nested": [{"Client-Secret": "x", "has_credential": true, "note": "fine"}],
+        });
+        raw[&field] = json!("abc");
+        let v = scrub(raw);
+        assert_eq!(v["instance_id"], "claude-work");
+        assert_eq!(v[&field], tamma_core::redact::REDACTED);
+        assert_eq!(
+            v["nested"][0]["Client-Secret"],
+            tamma_core::redact::REDACTED
+        );
+        assert_eq!(v["nested"][0]["has_credential"], true, "booleans are kept");
+        assert_eq!(v["nested"][0]["note"], "fine");
+    }
+
+    #[test]
+    fn policy_allowlist() {
+        let p = ToolPolicy::from_allowlist("tamma_thread_list, tamma_thread_read").unwrap();
+        assert!(p.allows("tamma_thread_list"));
+        assert!(!p.allows("tamma_provider_status"));
+        assert_eq!(p.tools().count(), 2);
+        assert!(ToolPolicy::from_allowlist("tamma_shell_exec").is_err());
+        assert_eq!(
+            ToolPolicy::from_allowlist("all").unwrap(),
+            ToolPolicy::read_only()
+        );
+        assert_eq!(ToolPolicy::from_allowlist("").unwrap().tools().count(), 0);
+    }
+
+    #[test]
+    fn tool_plans_route_and_validate() {
+        let wf = tool("tamma_workflow_status").unwrap();
+        assert_eq!(
+            wf.plan(&json!({"workflow_id": "w1", "limit": 5})).unwrap(),
+            ("workflow.status", json!({"workflow_id": "w1"}))
+        );
+        assert_eq!(
+            wf.plan(&json!({"status": "running"})).unwrap(),
+            ("workflow.list", json!({"status": "running"}))
+        );
+        assert!(wf.plan(&json!({"include_secrets": true})).is_err());
+        assert!(wf.plan(&json!({"limit": 0})).is_err());
+        assert!(wf.plan(&json!("x")).is_err());
+        let read = tool("tamma_thread_read").unwrap();
+        assert!(read.plan(&Value::Null).is_err());
+        let prov = tool("tamma_provider_status").unwrap();
+        assert_eq!(prov.plan(&Value::Null).unwrap().0, "provider.account.list");
+        assert_eq!(
+            prov.plan(&json!({"instance_id": "c"})).unwrap().0,
+            "provider.account.status"
+        );
+    }
+
+    #[test]
+    fn spec_for_injection() {
+        let spec = tamma_mcp_spec(
+            Path::new("/opt/tamma/bin/tamma"),
+            Path::new("/srv/tamma-home"),
+            Some("tamma_thread_list"),
+        );
+        assert_eq!(spec.name, "tamma");
+        assert_eq!(
+            spec.args,
+            vec![
+                "--home",
+                "/srv/tamma-home",
+                "--no-bootstrap",
+                "mcp",
+                "--tools",
+                "tamma_thread_list"
+            ]
+        );
+    }
+}

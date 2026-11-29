@@ -79,7 +79,28 @@ pub struct DaemonConfig {
     pub health: crate::telemetry::HealthConfig,
 }
 
+/// Environment variable naming the consent-surface executable (see
+/// [`DaemonConfig::native_consent_executable`]); the `--consent-executable` flag wins over it.
+pub const CONSENT_EXECUTABLE_ENV: &str = "TAMMA_CONSENT_EXECUTABLE";
+
+/// Resolves the consent executable from an explicit flag value, then the environment value.
+/// Empty values are treated as unset.
+pub fn resolve_consent_executable(
+    flag: Option<PathBuf>,
+    env: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    flag.filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| env.filter(|v| !v.is_empty()).map(PathBuf::from))
+}
+
 impl DaemonConfig {
+    /// Sets the consent-surface executable (canonicalized at start; a missing path disables
+    /// human consent rather than failing startup).
+    pub fn with_native_consent_executable(mut self, path: Option<PathBuf>) -> Self {
+        self.native_consent_executable = path;
+        self
+    }
+
     pub fn new(state_root: StateRoot) -> Self {
         DaemonConfig {
             store: StoreConfig::default(),

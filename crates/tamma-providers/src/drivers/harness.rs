@@ -6,7 +6,7 @@
 //!
 //! | Driver | Binary | Turn protocol in this build |
 //! |---|---|---|
-//! | `claudeAgent` | `claude` | `-p --output-format json` result object, `--resume`, handoff quoted in the user turn |
+//! | `claudeAgent` | `claude` | streaming dual-transport adapter in [`super::claude`] (`stream-json` or the Agent SDK bridge); this module keeps the single-shot `-p --output-format json` parser as its fallback |
 //! | `codex` | `codex` | `exec --json` JSONL events (portable handoff in the prompt) |
 //! | `antigravity`, `gemini`, `opencode`, `cursor`, `pi`, `acpRegistry:*` | vendor binary | quiet version health; structured turns gated behind their adapters (reported `unsupported` before any effect) |
 //! | API / OpenRouter / Ollama / LM Studio | — | no implicit network probes; turns gated behind the HTTP adapter |
@@ -169,18 +169,30 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("credit balance")
     {
         ErrorKind::QuotaExhausted
-    } else if t.contains("rate limit") || t.contains("429") || t.contains("overloaded") {
+    } else if t.contains("rate limit")
+        || t.contains("rate_limit")
+        || t.contains("429")
+        || t.contains("529")
+        || t.contains("overloaded")
+        || t.contains("too many requests")
+    {
         ErrorKind::RateLimited
     } else if t.contains("login")
         || t.contains("log in")
         || t.contains("authenticat")
         || t.contains("unauthorized")
+        || t.contains("invalid api key")
+        || t.contains("token has expired")
+        || t.contains("token expired")
         || t.contains("401")
     {
         ErrorKind::AuthExpired
     } else if t.contains("prompt is too long")
         || t.contains("context length")
         || t.contains("context window")
+        || t.contains("context limit")
+        || t.contains("maximum context")
+        || t.contains("too many tokens")
     {
         ErrorKind::ContextOverflow
     } else {
@@ -221,9 +233,40 @@ pub fn parse_claude_result(stdout: &str) -> Result<TurnOutcome, ProviderError> {
     let v: Value = serde_json::from_str(line).map_err(|_| {
         ProviderError::new(ErrorKind::Unknown, "claude result was not valid JSON").uncertain()
     })?;
+    claude_result_from_value(&v)
+}
+
+/// Claude usage object (`result.usage`, also streamed in `message_delta`) → [`TokenUsage`].
+pub fn claude_usage(usage: &Value) -> TokenUsage {
+    TokenUsage {
+        input_tokens: u64_at(usage, "input_tokens"),
+        output_tokens: u64_at(usage, "output_tokens"),
+        cached_input_tokens: u64_at(usage, "cache_read_input_tokens"),
+        reasoning_tokens: 0,
+        cache_write_input_tokens: u64_at(usage, "cache_creation_input_tokens"),
+    }
+}
+
+/// Maps one Claude `result` object (single-shot JSON or the final `stream-json` frame).
+pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError> {
     let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
     if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
-        return Err(classify_text(text));
+        let detail = if text.is_empty() {
+            v.get("errors")
+                .and_then(Value::as_array)
+                .map(|errs| {
+                    errs.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.get("subtype").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "claude reported an error".to_owned())
+        } else {
+            text.to_owned()
+        };
+        return Err(classify_text(&detail));
     }
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
     let cost = v
@@ -237,12 +280,7 @@ pub fn parse_claude_result(stdout: &str) -> Result<TurnOutcome, ProviderError> {
             .get("session_id")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        usage: TokenUsage {
-            input_tokens: u64_at(&usage, "input_tokens"),
-            output_tokens: u64_at(&usage, "output_tokens"),
-            cached_input_tokens: u64_at(&usage, "cache_read_input_tokens"),
-            reasoning_tokens: 0,
-        },
+        usage: claude_usage(&usage),
         reported_cost_micros: cost,
         headers: Vec::new(),
         usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
@@ -282,6 +320,7 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
                     output_tokens: u64_at(&u, "output_tokens"),
                     cached_input_tokens: u64_at(&u, "cached_input_tokens"),
                     reasoning_tokens: u64_at(&u, "reasoning_output_tokens"),
+                    cache_write_input_tokens: 0,
                 };
             }
             Some("turn.failed") => {
@@ -375,7 +414,7 @@ impl HarnessDriver {
 }
 
 /// Accepts an identifier only if it is a plain token (`[A-Za-z0-9][A-Za-z0-9._:/@-]*`, ≤256).
-fn safe_token<'a>(what: &str, v: &'a str) -> Result<&'a str, ProviderError> {
+pub(crate) fn safe_token<'a>(what: &str, v: &'a str) -> Result<&'a str, ProviderError> {
     let mut chars = v.chars();
     let ok = v.len() <= 256
         && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
@@ -535,9 +574,10 @@ pub struct OfficialDriverFactory;
 
 impl DriverFactory for OfficialDriverFactory {
     fn driver(&self, instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
-        Arc::new(HarnessDriver::new(HarnessSpec::for_driver(
-            &instance.driver,
-        )))
+        match instance.driver {
+            DriverKind::ClaudeAgent => Arc::new(super::claude::ClaudeDriver::new()),
+            ref other => Arc::new(HarnessDriver::new(HarnessSpec::for_driver(other))),
+        }
     }
 }
 
@@ -610,6 +650,8 @@ mod tests {
             handoff: None,
             native_thread_id: thread.map(str::to_owned),
             max_output_tokens: None,
+            mcp_servers: Vec::new(),
+            fork_session: false,
         };
         for driver in [DriverKind::ClaudeAgent, DriverKind::Codex] {
             let h = HarnessDriver::new(HarnessSpec::for_driver(&driver));

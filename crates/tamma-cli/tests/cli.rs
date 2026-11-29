@@ -141,3 +141,49 @@ fn version_cold_start_is_fast() {
     eprintln!("tamma --version p50 = {p50:?} (debug build)");
     assert!(p50 < Duration::from_millis(250), "p50 {p50:?}");
 }
+
+#[test]
+fn mcp_stdio_serves_jsonrpc_without_a_daemon() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = Home::new();
+    let mut child = tamma_cmd(home.path(), &["mcp", "--tools", "tamma_thread_list"])
+        .env_remove("TAMMA_MCP_TOOLS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for msg in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tamma_thread_list","arguments":{}}}"#,
+        ] {
+            writeln!(stdin, "{msg}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("stdout carries JSON-RPC only"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "tamma");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        lines[2]["result"]["isError"], true,
+        "no daemon → tool error"
+    );
+    assert!(
+        !home.root.pid_path().exists(),
+        "mcp never bootstraps the daemon"
+    );
+
+    let bad = tamma(home.path(), &["mcp", "--tools", "tamma_shell"]);
+    assert_ne!(code(&bad), 0);
+}

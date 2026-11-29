@@ -7,6 +7,7 @@ members = [
     "crates/tamma-core",
     "crates/tamma-git",
     "crates/tamma-lawh",
+    "crates/tamma-mcp",
     "crates/tamma-providers",
     "crates/tamma-pty",
     "crates/tamma-saqr",
@@ -31,6 +32,7 @@ tamma-connectors = { path = "crates/tamma-connectors" }
 tamma-core = { path = "crates/tamma-core" }
 tamma-git = { path = "crates/tamma-git" }
 tamma-lawh = { path = "crates/tamma-lawh" }
+tamma-mcp = { path = "crates/tamma-mcp" }
 tamma-providers = { path = "crates/tamma-providers" }
 tamma-pty = { path = "crates/tamma-pty" }
 tamma-saqr = { path = "crates/tamma-saqr" }

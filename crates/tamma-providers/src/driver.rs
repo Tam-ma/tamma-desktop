@@ -6,9 +6,12 @@
 //! opaque. Quiet operations (`health`, `probe_usage`) never start a model session, invoke hooks,
 //! open a login browser or create a paid turn.
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -192,6 +195,44 @@ pub struct DriverContext {
     pub profile_root: PathBuf,
     /// Working directory for the harness (the workflow's worktree when known).
     pub cwd: Option<PathBuf>,
+    /// Instance-level MCP servers (e.g. `tamma mcp`) injected into every session through an
+    /// isolated, per-session config file — never through the user's global harness config.
+    pub mcp_servers: Vec<McpServerSpec>,
+}
+
+/// A stdio MCP server Tamma injects into a harness session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    /// Server name as the harness sees it (a plain token).
+    pub name: String,
+    /// Executable (absolute path, or a name resolved on the isolated `PATH`).
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra environment for the server process. Never carries credentials.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl McpServerSpec {
+    pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
+        McpServerSpec {
+            name: name.into(),
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
 }
 
 /// One turn dispatch.
@@ -210,6 +251,34 @@ pub struct TurnRequest {
     pub native_thread_id: Option<String>,
     #[serde(default)]
     pub max_output_tokens: Option<u64>,
+    /// Per-turn MCP servers (merged after [`DriverContext::mcp_servers`]; a later name wins).
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerSpec>,
+    /// Branch `native_thread_id` into a new native session instead of appending to it.
+    #[serde(default)]
+    pub fork_session: bool,
+}
+
+impl TurnRequest {
+    /// A plain turn with no handoff, resume, MCP servers or fork.
+    pub fn new(
+        workflow_id: impl Into<String>,
+        attempt_id: impl Into<String>,
+        model: impl Into<String>,
+        input: impl Into<String>,
+    ) -> Self {
+        TurnRequest {
+            workflow_id: workflow_id.into(),
+            attempt_id: attempt_id.into(),
+            model: model.into(),
+            input: input.into(),
+            handoff: None,
+            native_thread_id: None,
+            max_output_tokens: None,
+            mcp_servers: Vec::new(),
+            fork_session: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -220,6 +289,9 @@ pub struct TokenUsage {
     pub cached_input_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    /// Prompt-cache writes (Claude `cache_creation_input_tokens`), billed at the input rate.
+    #[serde(default)]
+    pub cache_write_input_tokens: u64,
 }
 
 impl TokenUsage {
@@ -228,6 +300,7 @@ impl TokenUsage {
             .saturating_add(self.output_tokens)
             .saturating_add(self.cached_input_tokens)
             .saturating_add(self.reasoning_tokens)
+            .saturating_add(self.cache_write_input_tokens)
     }
 }
 
@@ -275,11 +348,69 @@ pub trait ProviderDriver: Send + Sync + Debug {
         ))
     }
 
+    /// Runs one turn to completion. Streaming drivers implement this as
+    /// [`ProviderDriver::run_turn_streaming`] with a [`CollectingSink`], so both paths share one
+    /// implementation.
     fn run_turn(
         &self,
         ctx: &DriverContext,
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError>;
+
+    /// Runs one turn while streaming [`TurnEvent`]s, answering approvals through
+    /// `exec.approvals` (fail-closed when absent) and honouring cancellation and steering.
+    ///
+    /// The default adapts a legacy (non-streaming) driver: it checks cancellation, delegates to
+    /// [`ProviderDriver::run_turn`] and synthesizes the session / text / usage / terminal events
+    /// from the outcome. Mid-turn steering is not available on that path.
+    fn run_turn_streaming(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let result = if exec.cancel.is_cancelled() {
+            Err(ProviderError::new(
+                ErrorKind::Cancelled,
+                "turn cancelled before dispatch",
+            ))
+        } else if req.fork_session {
+            Err(ProviderError::unsupported(
+                "native session fork is not supported by this driver",
+            ))
+        } else {
+            self.run_turn(ctx, req)
+        };
+        match &result {
+            Ok(outcome) => replay_outcome(exec.sink.as_ref(), outcome),
+            Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
+        }
+        result
+    }
+
+    /// Runs `req` as a fork of `req.native_thread_id`; the outcome carries the new native id.
+    fn fork_session(
+        &self,
+        _ctx: &DriverContext,
+        _req: &TurnRequest,
+        _exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        Err(ProviderError::unsupported(
+            "native session fork is not supported by this driver",
+        ))
+    }
+
+    /// Rewinds a native session by `turns` user turns.
+    fn rollback_session(
+        &self,
+        _ctx: &DriverContext,
+        _native_thread_id: &str,
+        _turns: u32,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::unsupported(
+            "native session rollback is not supported by this driver",
+        ))
+    }
 
     /// Explicit, user-initiated reset-credit redemption.
     fn redeem_reset_credit(
@@ -297,4 +428,474 @@ pub trait ProviderDriver: Send + Sync + Debug {
 /// Resolves the driver implementation for an instance.
 pub trait DriverFactory: Send + Sync + Debug {
     fn driver(&self, instance: &ProviderInstance) -> Arc<dyn ProviderDriver>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaming & interactive session primitives (Wave 13A).
+// ---------------------------------------------------------------------------------------------
+
+/// A harness asks to run a tool. Answered by an [`ApprovalHandler`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    /// Correlation id on the harness wire (opaque).
+    pub request_id: String,
+    pub tool_name: String,
+    /// Tool input as the harness reported it (untrusted).
+    #[serde(default)]
+    pub input: serde_json::Value,
+    /// The harness's tool-use id, when known.
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
+    /// Harness-proposed permission updates for an "allow for this session" answer.
+    #[serde(default)]
+    pub suggestions: Option<serde_json::Value>,
+}
+
+/// The answer to an [`ApprovalRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    /// Allow, and auto-allow the same tool for the rest of this session.
+    AllowSession,
+    Deny {
+        reason: String,
+    },
+}
+
+impl ApprovalDecision {
+    pub fn deny(reason: impl Into<String>) -> Self {
+        ApprovalDecision::Deny {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn is_allow(&self) -> bool {
+        !matches!(self, ApprovalDecision::Deny { .. })
+    }
+}
+
+/// The harness asks the operator a structured question (e.g. Claude's `AskUserQuestion`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserQuestionRequest {
+    pub request_id: String,
+    /// Questions as the harness reported them (untrusted).
+    #[serde(default)]
+    pub questions: serde_json::Value,
+}
+
+/// One normalized streaming event of a turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnEvent {
+    SessionStarted {
+        native_thread_id: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    ToolCallStarted {
+        call_id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolCallCompleted {
+        call_id: String,
+        output: String,
+        is_error: bool,
+    },
+    ApprovalRequested(ApprovalRequest),
+    UserQuestionRequested(UserQuestionRequest),
+    RateLimitObserved {
+        /// Harness status (`allowed`, `allowed_warning`, `rejected`, …).
+        status: String,
+        #[serde(default)]
+        window_id: Option<String>,
+        #[serde(default)]
+        resets_at_ms: Option<i64>,
+        /// Fraction of the window consumed, when reported.
+        #[serde(default)]
+        utilization: Option<f64>,
+    },
+    UsageUpdated(TokenUsage),
+    TurnCompleted(TurnOutcome),
+    TurnFailed(ProviderError),
+}
+
+/// Receives [`TurnEvent`]s as they happen. Must not block for long: it runs on the turn loop.
+pub trait TurnEventSink: Send + Sync {
+    fn on_event(&self, event: TurnEvent);
+}
+
+/// Discards every event.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NullSink;
+
+impl TurnEventSink for NullSink {
+    fn on_event(&self, _event: TurnEvent) {}
+}
+
+/// Records every event (used by `run_turn` on streaming drivers and by tests).
+#[derive(Debug, Default)]
+pub struct CollectingSink {
+    events: Mutex<Vec<TurnEvent>>,
+}
+
+impl CollectingSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn events(&self) -> Vec<TurnEvent> {
+        self.events.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Concatenated text deltas.
+    pub fn text(&self) -> String {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                TurnEvent::TextDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl TurnEventSink for CollectingSink {
+    fn on_event(&self, event: TurnEvent) {
+        if let Ok(mut g) = self.events.lock() {
+            g.push(event);
+        }
+    }
+}
+
+/// Adapts a closure into a [`TurnEventSink`].
+pub struct FnSink<F>(pub F);
+
+impl<F> Debug for FnSink<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FnSink")
+    }
+}
+
+impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
+    fn on_event(&self, event: TurnEvent) {
+        (self.0)(event)
+    }
+}
+
+/// Decides tool approvals for a session.
+pub trait ApprovalHandler: Send + Sync {
+    fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision;
+}
+
+/// The fail-closed default: every tool request is denied.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DenyAllApprovals;
+
+impl ApprovalHandler for DenyAllApprovals {
+    fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::deny("no interactive approval handler is attached to this session")
+    }
+}
+
+/// Adapts a closure into an [`ApprovalHandler`].
+pub struct FnApprovals<F>(pub F);
+
+impl<F> Debug for FnApprovals<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FnApprovals")
+    }
+}
+
+impl<F: Fn(&ApprovalRequest) -> ApprovalDecision + Send + Sync> ApprovalHandler for FnApprovals<F> {
+    fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
+        (self.0)(req)
+    }
+}
+
+/// A cloneable abort handle shared between the caller and a running turn.
+#[derive(Debug, Clone, Default)]
+pub struct TurnControl {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl TurnControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation: drivers interrupt gracefully, then kill after a bounded grace.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Default bound on how long a turn waits for an approval decision before denying.
+pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Interactive plumbing for one streaming turn.
+pub struct TurnExecutionContext {
+    pub sink: Arc<dyn TurnEventSink>,
+    /// `None` fails closed: every approval request is denied.
+    pub approvals: Option<Arc<dyn ApprovalHandler>>,
+    pub cancel: TurnControl,
+    steer: Option<Mutex<mpsc::Receiver<String>>>,
+    pub approval_timeout: Duration,
+}
+
+impl Debug for TurnExecutionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnExecutionContext")
+            .field("approvals", &self.approvals.is_some())
+            .field("cancelled", &self.cancel.is_cancelled())
+            .field("steerable", &self.steer.is_some())
+            .field("approval_timeout", &self.approval_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for TurnExecutionContext {
+    fn default() -> Self {
+        Self::new(Arc::new(NullSink))
+    }
+}
+
+impl TurnExecutionContext {
+    pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
+        TurnExecutionContext {
+            sink,
+            approvals: None,
+            cancel: TurnControl::new(),
+            steer: None,
+            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+        }
+    }
+
+    pub fn with_approvals(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
+        self.approvals = Some(handler);
+        self
+    }
+
+    pub fn with_control(mut self, control: TurnControl) -> Self {
+        self.cancel = control;
+        self
+    }
+
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout;
+        self
+    }
+
+    /// Attaches a mid-turn steering channel and returns its sender.
+    pub fn steer_channel(&mut self) -> mpsc::Sender<String> {
+        let (tx, rx) = mpsc::channel();
+        self.steer = Some(Mutex::new(rx));
+        tx
+    }
+
+    /// Next pending steer message, if any (non-blocking).
+    pub fn try_steer(&self) -> Option<String> {
+        self.steer.as_ref()?.lock().ok()?.try_recv().ok()
+    }
+
+    /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
+    pub fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
+        let Some(handler) = self.approvals.clone() else {
+            return DenyAllApprovals.decide(req);
+        };
+        let (tx, rx) = mpsc::channel();
+        let owned = req.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(handler.decide(&owned));
+        });
+        rx.recv_timeout(self.approval_timeout)
+            .unwrap_or_else(|_| ApprovalDecision::deny("approval timed out"))
+    }
+}
+
+/// Emits the synthesized event sequence for a completed legacy turn.
+pub fn replay_outcome(sink: &dyn TurnEventSink, outcome: &TurnOutcome) {
+    if let Some(id) = &outcome.native_thread_id {
+        sink.on_event(TurnEvent::SessionStarted {
+            native_thread_id: id.clone(),
+        });
+    }
+    if !outcome.output.is_empty() {
+        sink.on_event(TurnEvent::TextDelta {
+            text: outcome.output.clone(),
+        });
+    }
+    sink.on_event(TurnEvent::UsageUpdated(outcome.usage));
+    sink.on_event(TurnEvent::TurnCompleted(outcome.clone()));
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    #[test]
+    fn fail_closed_without_handler_and_on_timeout() {
+        let req = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "Bash".into(),
+            input: serde_json::json!({"command": "ls"}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let exec = TurnExecutionContext::default();
+        assert!(!exec.decide(&req).is_allow());
+
+        let slow = TurnExecutionContext::default()
+            .with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+                std::thread::sleep(Duration::from_millis(500));
+                ApprovalDecision::AllowOnce
+            })))
+            .with_approval_timeout(Duration::from_millis(20));
+        assert_eq!(
+            slow.decide(&req),
+            ApprovalDecision::deny("approval timed out")
+        );
+
+        let yes = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
+            |_: &ApprovalRequest| ApprovalDecision::AllowSession,
+        )));
+        assert_eq!(yes.decide(&req), ApprovalDecision::AllowSession);
+    }
+
+    #[test]
+    fn steer_channel_and_control() {
+        let mut exec = TurnExecutionContext::default();
+        assert!(exec.try_steer().is_none());
+        let tx = exec.steer_channel();
+        tx.send("also add tests".into()).unwrap();
+        assert_eq!(exec.try_steer().as_deref(), Some("also add tests"));
+        let control = TurnControl::new();
+        let exec = exec.with_control(control.clone());
+        control.cancel();
+        assert!(exec.cancel.is_cancelled());
+    }
+
+    #[derive(Debug)]
+    struct Legacy;
+
+    impl ProviderDriver for Legacy {
+        fn capabilities(&self, _ctx: &DriverContext) -> Capabilities {
+            Capabilities::none(Protocol::Scripted)
+        }
+
+        fn health(&self, _ctx: &DriverContext) -> HealthReport {
+            HealthReport {
+                status: HealthStatus::Healthy,
+                version: None,
+                detail: String::new(),
+            }
+        }
+
+        fn run_turn(
+            &self,
+            _ctx: &DriverContext,
+            req: &TurnRequest,
+        ) -> Result<TurnOutcome, ProviderError> {
+            Ok(TurnOutcome {
+                output: format!("echo: {}", req.input),
+                native_thread_id: Some("n-1".into()),
+                usage: TokenUsage::default(),
+                reported_cost_micros: None,
+                headers: Vec::new(),
+                usage_id: None,
+            })
+        }
+    }
+
+    fn legacy_ctx() -> (tempfile::TempDir, DriverContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    instance_id: "legacy".into(),
+                    driver: "claude".into(),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = LaunchEnv::build(&inst, &profile, &[], None);
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: None,
+            mcp_servers: Vec::new(),
+        };
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn legacy_drivers_stream_through_the_default_adapter() {
+        let (_tmp, ctx) = legacy_ctx();
+        let sink = Arc::new(CollectingSink::new());
+        let exec = TurnExecutionContext::new(sink.clone());
+        let out = Legacy
+            .run_turn_streaming(&ctx, &TurnRequest::new("wf", "a", "m", "hi"), &exec)
+            .unwrap();
+        assert_eq!(out.output, "echo: hi");
+        let events = sink.events();
+        assert_eq!(
+            events[0],
+            TurnEvent::SessionStarted {
+                native_thread_id: "n-1".into()
+            }
+        );
+        assert_eq!(sink.text(), "echo: hi");
+        assert!(matches!(events.last(), Some(TurnEvent::TurnCompleted(_))));
+
+        let mut fork = TurnRequest::new("wf", "a", "m", "hi");
+        fork.fork_session = true;
+        assert_eq!(
+            Legacy
+                .run_turn_streaming(&ctx, &fork, &exec)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            Legacy.fork_session(&ctx, &fork, &exec).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+        let control = TurnControl::new();
+        control.cancel();
+        let exec = TurnExecutionContext::new(sink.clone()).with_control(control);
+        assert_eq!(
+            Legacy
+                .run_turn_streaming(&ctx, &TurnRequest::new("wf", "a", "m", "hi"), &exec)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        assert!(matches!(
+            sink.events().last(),
+            Some(TurnEvent::TurnFailed(_))
+        ));
+    }
+
+    #[test]
+    fn turn_event_wire_shape() {
+        let v = serde_json::to_value(TurnEvent::TextDelta { text: "hi".into() }).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "text_delta", "text": "hi"}));
+        let d = serde_json::to_value(ApprovalDecision::deny("no")).unwrap();
+        assert_eq!(d, serde_json::json!({"decision": "deny", "reason": "no"}));
+    }
 }

@@ -1,0 +1,794 @@
+//! Mock-peer tests for both Claude transports. The in-process peer runs on every OS; only the
+//! real-spawn smoke test is Unix-gated (it uses a `/bin/sh` mock `claude`).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use super::*;
+use crate::driver::{FnApprovals, FnSink, McpServerSpec, TurnControl};
+use crate::launch_env::LaunchEnv;
+use crate::profiles::ProfileLayout;
+use crate::registry::{InstanceSpec, Registry};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Writes complete JSON lines from the driver to the mock.
+struct LineWriter {
+    buf: Vec<u8>,
+    tx: mpsc::Sender<Value>,
+}
+
+impl Write for LineWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let v: Value = serde_json::from_slice(&line).expect("driver writes JSON lines");
+            let _ = self.tx.send(v);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct MockProcess {
+    handle: Option<std::thread::JoinHandle<()>>,
+    killed: Arc<AtomicBool>,
+}
+
+impl PeerProcess for MockProcess {
+    fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_for(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while let Some(h) = &self.handle {
+            if h.is_finished() {
+                if let Some(h) = self.handle.take() {
+                    h.join().expect("mock peer panicked");
+                }
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+/// The mock harness side of the conversation.
+struct MockPeer {
+    rx: mpsc::Receiver<Value>,
+    tx: mpsc::Sender<String>,
+}
+
+impl MockPeer {
+    fn recv(&self) -> Value {
+        self.rx.recv_timeout(WAIT).expect("driver frame")
+    }
+
+    fn emit(&self, v: Value) {
+        let _ = self.tx.send(format!("{v}\n"));
+    }
+
+    /// Waits until the driver closes stdin.
+    fn wait_eof(&self) {
+        while self.rx.recv_timeout(WAIT).is_ok() {}
+    }
+}
+
+fn mock(script: impl FnOnce(MockPeer) + Send + 'static) -> (Peer, Arc<AtomicBool>) {
+    let (to_mock, from_driver) = mpsc::channel();
+    let (to_driver, lines) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        script(MockPeer {
+            rx: from_driver,
+            tx: to_driver,
+        })
+    });
+    let killed = Arc::new(AtomicBool::new(false));
+    let peer = Peer::from_parts(
+        Box::new(LineWriter {
+            buf: Vec::new(),
+            tx: to_mock,
+        }),
+        lines,
+        Box::new(MockProcess {
+            handle: Some(handle),
+            killed: killed.clone(),
+        }),
+        None,
+    );
+    (peer, killed)
+}
+
+fn limits() -> SessionLimits {
+    SessionLimits {
+        turn_timeout: Duration::from_secs(30),
+        cancel_grace: Duration::from_millis(300),
+        exit_grace: Duration::from_secs(5),
+    }
+}
+
+fn collecting() -> (Arc<CollectingSink>, TurnExecutionContext) {
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone());
+    (sink, exec)
+}
+
+fn user_text(frame: &Value) -> &str {
+    frame
+        .pointer("/message/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn ok_result(text: &str) -> Value {
+    json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": text,
+        "session_id": "s-1", "uuid": "u-1", "total_cost_usd": 0.5,
+        "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 3,
+                  "cache_creation_input_tokens": 4},
+    })
+}
+
+fn can_use_tool(id: &str, tool: &str) -> Value {
+    json!({
+        "type": "control_request", "request_id": id,
+        "request": {"subtype": "can_use_tool", "tool_name": tool,
+                    "input": {"command": "ls"}, "tool_use_id": format!("tu-{id}"),
+                    "permission_suggestions": [{"type": "addRules"}]},
+    })
+}
+
+#[test]
+fn stream_json_streams_deltas_tools_rate_limits_and_usage() {
+    let (peer, _) = mock(|m| {
+        assert_eq!(user_text(&m.recv()), "hello");
+        m.emit(json!({"type": "system", "subtype": "init", "session_id": "s-1"}));
+        for t in ["Hel", "lo"] {
+            m.emit(
+                json!({"type": "stream_event", "session_id": "s-1", "event": {
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}}),
+            );
+        }
+        m.emit(
+            json!({"type": "stream_event", "event": {"type": "content_block_delta",
+            "delta": {"type": "thinking_delta", "thinking": "hmm"}}}),
+        );
+        m.emit(json!({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "Hello"},
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}));
+        m.emit(json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok"}]}]}}));
+        m.emit(json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed_warning", "rateLimitType": "five_hour", "resetsAt": 1_700_000_000,
+            "utilization": 0.9}}));
+        m.emit(json!("not an object"));
+        m.emit(ok_result("Hello"));
+        m.wait_eof();
+    });
+    let (sink, exec) = collecting();
+    let wire = StreamJsonWire;
+    let out = drive_session(peer, &wire, &[wire.user_frame("hello")], &exec, limits()).unwrap();
+    assert_eq!(out.output, "Hello");
+    assert_eq!(out.native_thread_id.as_deref(), Some("s-1"));
+    assert_eq!(out.reported_cost_micros, Some(500_000));
+    assert_eq!(out.usage.cache_write_input_tokens, 4);
+    assert_eq!(out.usage.cached_input_tokens, 3);
+    assert_eq!(out.usage_id.as_deref(), Some("u-1"));
+
+    let events = sink.events();
+    assert_eq!(
+        events[0],
+        TurnEvent::SessionStarted {
+            native_thread_id: "s-1".into()
+        }
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, TurnEvent::SessionStarted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(sink.text(), "Hello", "assistant text is not duplicated");
+    assert!(events.contains(&TurnEvent::ThinkingDelta { text: "hmm".into() }));
+    assert!(events.contains(&TurnEvent::ToolCallStarted {
+        call_id: "t1".into(),
+        name: "Bash".into(),
+        input: json!({"command": "ls"}),
+    }));
+    assert!(events.contains(&TurnEvent::ToolCallCompleted {
+        call_id: "t1".into(),
+        output: "ok".into(),
+        is_error: false,
+    }));
+    assert!(events.iter().any(|e| matches!(e,
+        TurnEvent::RateLimitObserved { window_id: Some(w), resets_at_ms: Some(ms), .. }
+            if w == "session" && *ms == 1_700_000_000_000)));
+    assert!(matches!(events.last(), Some(TurnEvent::TurnCompleted(_))));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, TurnEvent::UsageUpdated(u) if u.input_tokens == 10)));
+}
+
+#[test]
+fn stream_json_approvals_allow_session_and_deny() {
+    let (peer, _) = mock(|m| {
+        m.recv();
+        m.emit(can_use_tool("r1", "Bash"));
+        let a = m.recv();
+        assert_eq!(a["type"], "control_response");
+        assert_eq!(a["response"]["request_id"], "r1");
+        assert_eq!(a["response"]["response"]["behavior"], "allow");
+        assert_eq!(a["response"]["response"]["updatedInput"]["command"], "ls");
+        assert_eq!(
+            a["response"]["response"]["updatedPermissions"][0]["type"],
+            "addRules"
+        );
+        m.emit(can_use_tool("r2", "Bash"));
+        let b = m.recv();
+        assert_eq!(b["response"]["response"]["behavior"], "allow");
+        m.emit(can_use_tool("r3", "Write"));
+        let c = m.recv();
+        assert_eq!(c["response"]["response"]["behavior"], "deny");
+        assert_eq!(c["response"]["response"]["message"], "writes need review");
+        m.emit(ok_result("done"));
+        m.wait_eof();
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let (sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(move |r: &ApprovalRequest| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        if r.tool_name == "Bash" {
+            ApprovalDecision::AllowSession
+        } else {
+            ApprovalDecision::deny("writes need review")
+        }
+    })));
+    let wire = StreamJsonWire;
+    drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the second Bash request is covered by AllowSession"
+    );
+    let asked = sink
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e, TurnEvent::ApprovalRequested(_)))
+        .count();
+    assert_eq!(asked, 3);
+}
+
+#[test]
+fn stream_json_fails_closed_without_handler_and_answers_questions_and_unknown_controls() {
+    let (peer, _) = mock(|m| {
+        m.recv();
+        m.emit(can_use_tool("r1", "Bash"));
+        let a = m.recv();
+        assert_eq!(a["response"]["response"]["behavior"], "deny");
+        m.emit(
+            json!({"type": "control_request", "request_id": "q1", "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+            "input": {"questions": [{"question": "Which db?"}]}}}),
+        );
+        let q = m.recv();
+        assert_eq!(q["response"]["response"]["behavior"], "deny");
+        m.emit(json!({"type": "control_request", "request_id": "h1",
+            "request": {"subtype": "hook_callback"}}));
+        let h = m.recv();
+        assert_eq!(h["response"]["subtype"], "error");
+        assert_eq!(h["response"]["request_id"], "h1");
+        m.emit(ok_result("done"));
+        m.wait_eof();
+    });
+    let (sink, exec) = collecting();
+    let wire = StreamJsonWire;
+    drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap();
+    assert!(sink.events().iter().any(|e| matches!(e,
+        TurnEvent::UserQuestionRequested(q) if q.questions[0]["question"] == "Which db?")));
+}
+
+#[test]
+fn stream_json_cancel_sends_interrupt_then_reports_cancelled() {
+    let (peer, killed) = mock(|m| {
+        m.recv();
+        m.emit(
+            json!({"type": "stream_event", "event": {"type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": "working"}}}),
+        );
+        let f = m.recv();
+        assert_eq!(f["type"], "control_request");
+        assert_eq!(f["request"]["subtype"], "interrupt");
+        m.emit(
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "result": ""}),
+        );
+        m.wait_eof();
+    });
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            trigger.cancel();
+        }
+    })))
+    .with_control(control);
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(
+        !killed.load(Ordering::SeqCst),
+        "graceful interrupt, no kill"
+    );
+}
+
+#[test]
+fn stream_json_cancel_kills_an_unresponsive_peer_after_grace() {
+    let (peer, killed) = mock(|m| {
+        m.recv();
+        // Ignore everything (including the interrupt) until stdin closes.
+        m.wait_eof();
+    });
+    let control = TurnControl::new();
+    let exec = TurnExecutionContext::default().with_control(control.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        control.cancel();
+    });
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(killed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn cancelled_before_dispatch_never_spawns() {
+    let (_tmp, ctx) = context(json!({"binary": absolute_missing_binary()}));
+    let control = TurnControl::new();
+    control.cancel();
+    let (sink, exec) = collecting();
+    let exec = exec.with_control(control);
+    let e = ClaudeDriver::new()
+        .run_turn_streaming(&ctx, &TurnRequest::new("wf", "a", "m", "hi"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(matches!(
+        sink.events().last(),
+        Some(TurnEvent::TurnFailed(_))
+    ));
+}
+
+#[test]
+fn stream_json_steer_writes_follow_up_user_frames() {
+    let (peer, _) = mock(|m| {
+        assert_eq!(user_text(&m.recv()), "build it");
+        assert_eq!(user_text(&m.recv()), "also add tests");
+        m.emit(ok_result("built"));
+        m.emit(
+            json!({"type": "result", "subtype": "success", "is_error": false,
+            "result": "tests added", "session_id": "s-1", "total_cost_usd": 0.25,
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        );
+        m.wait_eof();
+    });
+    let (_, mut exec) = collecting();
+    let steer = exec.steer_channel();
+    steer.send("also add tests".into()).unwrap();
+    let wire = StreamJsonWire;
+    let out = drive_session(peer, &wire, &[wire.user_frame("build it")], &exec, limits()).unwrap();
+    assert_eq!(out.output, "built\n\ntests added");
+    assert_eq!(out.reported_cost_micros, Some(750_000));
+    assert_eq!(out.usage.input_tokens, 11);
+}
+
+fn error_result(text: &str, errors: Value) -> Value {
+    json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+        "result": text, "errors": errors})
+}
+
+fn run_with(lines: Vec<Value>, stderr: Option<&'static str>) -> Result<TurnOutcome, ProviderError> {
+    let (mut peer, _) = mock(move |m| {
+        m.recv();
+        for l in lines {
+            m.emit(l);
+        }
+    });
+    if let Some(text) = stderr {
+        peer.stderr = Some(std::thread::spawn(move || text.to_owned()));
+    }
+    let (_, exec) = collecting();
+    let wire = StreamJsonWire;
+    drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits())
+}
+
+#[test]
+fn stream_json_error_normalization() {
+    let quota = run_with(
+        vec![error_result(
+            "Claude AI weekly usage limit reached",
+            json!([]),
+        )],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(quota.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(quota.window_id.as_deref(), Some("weekly"));
+
+    let auth = run_with(
+        vec![error_result(
+            "",
+            json!(["Invalid API key · Please run /login"]),
+        )],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(auth.kind, ErrorKind::AuthExpired);
+
+    let overflow = run_with(vec![error_result("Prompt is too long", json!([]))], None).unwrap_err();
+    assert_eq!(overflow.kind, ErrorKind::ContextOverflow);
+
+    let limited = run_with(
+        vec![error_result("API Error: 429 rate_limit_error", json!([]))],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(limited.kind, ErrorKind::RateLimited);
+
+    let stderr_only = run_with(Vec::new(), Some("Error: overloaded, try again")).unwrap_err();
+    assert_eq!(stderr_only.kind, ErrorKind::RateLimited);
+
+    let silent = run_with(Vec::new(), None).unwrap_err();
+    assert!(silent.outcome_uncertain);
+}
+
+#[test]
+fn single_line_json_fallback_for_older_binaries() {
+    // `--output-format json` without a `type` field (mock / older binary).
+    let out = run_with(
+        vec![
+            json!({"is_error": false, "result": "legacy", "session_id": "s-9",
+            "usage": {"input_tokens": 2, "output_tokens": 1}}),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.output, "legacy");
+    assert_eq!(out.native_thread_id.as_deref(), Some("s-9"));
+}
+
+#[test]
+fn bridge_protocol_round_trip() {
+    let (peer, _) = mock(|m| {
+        let start = m.recv();
+        assert_eq!(start["type"], "start");
+        m.emit(json!({"type": "ready", "protocol": 1, "sdkVersion": "test"}));
+        m.emit(
+            json!({"type": "sdk_message", "message": {"type": "system", "subtype": "init",
+            "session_id": "sdk-1"}}),
+        );
+        m.emit(
+            json!({"type": "sdk_message", "message": {"type": "stream_event", "event": {
+            "type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}}}}),
+        );
+        m.emit(
+            json!({"type": "approval_request", "requestId": "a1", "toolName": "Bash",
+            "input": {"command": "pwd"}, "toolUseId": "tu1", "suggestions": null}),
+        );
+        let a = m.recv();
+        assert_eq!(
+            a,
+            json!({"type": "approval", "requestId": "a1", "behavior": "allow", "scope": "once"})
+        );
+        let steer = m.recv();
+        assert_eq!(steer, json!({"type": "user", "text": "and more"}));
+        m.emit(json!({"type": "sdk_message", "message": ok_result("hi")}));
+        m.emit(json!({"type": "done"}));
+        m.wait_eof();
+    });
+    let (sink, mut exec) = collecting();
+    let steer = exec.steer_channel();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(move |_: &ApprovalRequest| {
+        let _ = steer.send("and more".into());
+        ApprovalDecision::AllowOnce
+    })));
+    let start = json!({"type": "start", "protocol": 1, "prompt": "go"});
+    let out = drive_session(peer, &BridgeWire, &[start], &exec, limits()).unwrap();
+    assert_eq!(out.output, "hi");
+    assert_eq!(sink.text(), "hi");
+    assert!(sink.events().contains(&TurnEvent::SessionStarted {
+        native_thread_id: "sdk-1".into()
+    }));
+}
+
+#[test]
+fn bridge_interrupt_deny_and_errors() {
+    // Deny shape + interrupt frame.
+    let wire = BridgeWire;
+    let req = ApprovalRequest {
+        request_id: "a2".into(),
+        tool_name: "Write".into(),
+        input: Value::Null,
+        tool_use_id: None,
+        suggestions: Some(json!([{"type": "addRules"}])),
+    };
+    assert_eq!(
+        wire.approval_frame(&req, &ApprovalDecision::deny("no")),
+        json!({"type": "approval", "requestId": "a2", "behavior": "deny", "message": "no"})
+    );
+    assert_eq!(
+        wire.approval_frame(&req, &ApprovalDecision::AllowSession)["updatedPermissions"][0]["type"],
+        "addRules"
+    );
+    assert_eq!(wire.interrupt_frame(1), json!({"type": "interrupt"}));
+
+    let (peer, _) = mock(|m| {
+        m.recv();
+        m.emit(json!({"type": "error", "message": "Claude Code process exited: please log in"}));
+        m.wait_eof();
+    });
+    let (_, exec) = collecting();
+    let e = drive_session(
+        peer,
+        &BridgeWire,
+        &[json!({"type": "start"})],
+        &exec,
+        limits(),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::AuthExpired);
+
+    let (peer, _) = mock(|m| {
+        m.recv();
+        m.emit(json!({"type": "ready", "protocol": 99}));
+        m.wait_eof();
+    });
+    let (_, exec) = collecting();
+    let e = drive_session(
+        peer,
+        &BridgeWire,
+        &[json!({"type": "start"})],
+        &exec,
+        limits(),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+}
+
+// --- launch preparation ------------------------------------------------------------------------
+
+fn absolute_missing_binary() -> String {
+    std::env::temp_dir()
+        .join("tamma-no-such-claude-binary")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn context(config: Value) -> (tempfile::TempDir, DriverContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                instance_id: "claude-test".into(),
+                driver: "claude".into(),
+                config: Some(config),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+    let ambient = vec![("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())];
+    let env = LaunchEnv::build(&inst, &profile, &ambient, None);
+    let ctx = DriverContext {
+        instance: inst,
+        env,
+        profile_root: profile.root,
+        cwd: None,
+        mcp_servers: Vec::new(),
+    };
+    (tmp, ctx)
+}
+
+#[test]
+fn stream_json_argv_resume_fork_and_mcp_injection() {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let mut req = TurnRequest::new(
+        "wf",
+        "a",
+        "claude-opus-5-5",
+        "--dangerously-skip-permissions",
+    );
+    req.native_thread_id = Some("s-1".into());
+    req.fork_session = true;
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert_eq!(launch.program, "claude");
+    for flag in [
+        "-p",
+        "--input-format=stream-json",
+        "--output-format=stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool=stdio",
+        "--model=claude-opus-5-5",
+        "--resume=s-1",
+        "--fork-session",
+    ] {
+        assert!(
+            launch.args.iter().any(|a| a == flag),
+            "{flag} in {:?}",
+            launch.args
+        );
+    }
+    assert!(
+        !launch.args.iter().any(|a| a.contains("dangerously")),
+        "the prompt never reaches argv"
+    );
+    assert_eq!(
+        user_text(&launch.opening[0]),
+        "--dangerously-skip-permissions"
+    );
+    let mcp_arg = launch
+        .args
+        .iter()
+        .find_map(|a| a.strip_prefix("--mcp-config="))
+        .expect("mcp config flag")
+        .to_owned();
+    let mcp_path = PathBuf::from(&mcp_arg);
+    assert!(
+        mcp_path.starts_with(&ctx.profile_root),
+        "inside the private profile"
+    );
+    let doc: Value = serde_json::from_slice(&std::fs::read(&mcp_path).unwrap()).unwrap();
+    assert_eq!(doc["mcpServers"]["tamma"]["args"][0], "mcp");
+    drop(launch);
+    assert!(!mcp_path.exists(), "removed with the session");
+
+    let mut no_resume = TurnRequest::new("wf", "a", "m", "x");
+    no_resume.fork_session = true;
+    assert!(ClaudeDriver::new().prepare(&ctx, &no_resume).is_err());
+    assert!(ClaudeDriver::new()
+        .prepare(&ctx, &TurnRequest::new("wf", "a", "--yolo", "x"))
+        .is_err());
+    let mut bad_thread = TurnRequest::new("wf", "a", "m", "x");
+    bad_thread.native_thread_id = Some("--continue".into());
+    assert!(ClaudeDriver::new().prepare(&ctx, &bad_thread).is_err());
+}
+
+#[test]
+fn agent_sdk_launch_uses_node_bridge_and_start_frame() {
+    let bridge = std::env::temp_dir().join("bridge.mjs");
+    let (_tmp, mut ctx) = context(json!({
+        "transport": "agent_sdk",
+        "bridge_command": bridge.to_string_lossy(),
+        "binary": absolute_missing_binary(),
+    }));
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");
+    req.native_thread_id = Some("s-2".into());
+    req.fork_session = true;
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert_eq!(launch.program, "node");
+    assert_eq!(launch.args, vec![bridge.to_string_lossy().into_owned()]);
+    let start = &launch.opening[0];
+    assert_eq!(start["type"], "start");
+    assert_eq!(start["protocol"], BRIDGE_PROTOCOL_VERSION);
+    assert_eq!(start["prompt"], "hello");
+    assert_eq!(start["resume"], "s-2");
+    assert_eq!(start["forkSession"], true);
+    assert_eq!(start["mcpServers"]["tamma"]["command"], "tamma");
+    assert_eq!(start["claudeBinary"], absolute_missing_binary());
+    assert!(launch.mcp_file.is_none());
+
+    let (_tmp, ctx) = context(json!({"transport": "agent_sdk"}));
+    assert_eq!(
+        ClaudeDriver::new()
+            .prepare(&ctx, &TurnRequest::new("wf", "a", "m", "x"))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    let (_tmp, ctx) = context(json!({"transport": "carrier_pigeon"}));
+    assert!(ClaudeDriver::new()
+        .prepare(&ctx, &TurnRequest::new("wf", "a", "m", "x"))
+        .is_err());
+    assert!(!ClaudeDriver::new().capabilities(&ctx).structured_turns);
+}
+
+#[test]
+fn missing_binary_is_unavailable_and_legacy_drivers_get_streaming_for_free() {
+    let (_tmp, ctx) = context(json!({"binary": absolute_missing_binary()}));
+    let caps = ClaudeDriver::new().capabilities(&ctx);
+    assert!(caps.streaming && caps.native_fork && caps.cancellation);
+    let e = ClaudeDriver::new()
+        .run_turn(&ctx, &TurnRequest::new("wf", "a", "m", "hi"))
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unavailable);
+    // Rollback is not offered natively.
+    assert_eq!(
+        ClaudeDriver::new()
+            .rollback_session(&ctx, "s-1", 1)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+}
+
+/// Real spawn through the isolated launch env with a `/bin/sh` mock `claude`.
+#[cfg(unix)]
+#[test]
+fn real_spawn_smoke_with_isolated_env_and_mcp_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let scripts = tempfile::tempdir().unwrap();
+    let record = scripts.path().join("argv.txt");
+    let script = scripts.path().join("claude");
+    let body = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > '{rec}'
+printf 'CFG=%s\n' "$CLAUDE_CONFIG_DIR" >> '{rec}'
+for a in "$@"; do case "$a" in --mcp-config=*) cat "${{a#--mcp-config=}}" >> '{rec}';; esac; done
+IFS= read -r first
+printf '%s\n' "$first" >> '{rec}'
+echo '{{"type":"system","subtype":"init","session_id":"real-1"}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"pong"}}}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"real-1","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+cat > /dev/null
+"#,
+        rec = record.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (_tmp, mut ctx) = context(json!({"binary": script.to_string_lossy()}));
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "ping");
+    req.native_thread_id = Some("s-0".into());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if let Ok(mut g) = seen.lock() {
+            g.push(e);
+        }
+    })));
+    let out = ClaudeDriver::new()
+        .run_turn_streaming(&ctx, &req, &exec)
+        .unwrap();
+    assert_eq!(out.output, "pong");
+    assert_eq!(out.native_thread_id.as_deref(), Some("real-1"));
+    let rec = std::fs::read_to_string(&record).unwrap();
+    assert!(rec.contains("--resume=s-0"), "{rec}");
+    assert!(rec.contains("--permission-prompt-tool=stdio"));
+    assert!(
+        rec.contains("\"tamma\""),
+        "mcp config was readable during the session"
+    );
+    let cfg = ctx.env.get("CLAUDE_CONFIG_DIR").unwrap();
+    assert!(
+        rec.contains(&format!("CFG={cfg}")),
+        "isolated CLAUDE_CONFIG_DIR"
+    );
+    assert!(rec.contains("\"text\":\"ping\""), "prompt arrives on stdin");
+    let mcp_left = std::fs::read_dir(ctx.profile_root.join("run"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(mcp_left, 0, "per-session MCP config is cleaned up");
+    let n = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, TurnEvent::TextDelta { .. }))
+        .count();
+    assert_eq!(n, 1);
+}

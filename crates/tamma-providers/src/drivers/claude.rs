@@ -1,0 +1,1074 @@
+//! Claude Code dual-transport adapter (Wave 13A).
+//!
+//! Both transports launch the user's **own signed-in official `claude` binary** inside the
+//! instance's isolated launch environment (private `CLAUDE_CONFIG_DIR`, empty base environment,
+//! ambient provider tokens stripped). Neither extracts OAuth material, spoofs headers or talks
+//! to Anthropic directly, so both are equally within the vendor's terms of use.
+//!
+//! | `config.transport` | Peer | Wire |
+//! |---|---|---|
+//! | `stream_json` (default) | `claude -p --input-format stream-json --output-format stream-json …` | Claude's bidirectional JSONL (`user`, `stream_event`, `assistant`, `result`, `control_request` / `control_response`) |
+//! | `agent_sdk` | `node <config.bridge_command>` (`@tamma/claude-sdk-bridge`, wrapping `@anthropic-ai/claude-agent-sdk`, which in turn runs the same `claude` binary) | Tamma bridge NDJSON v1: `start` / `user` / `approval` / `interrupt` in, `ready` / `sdk_message` / `approval_request` / `error` / `done` out |
+//!
+//! Both feed one session loop: live text and thinking deltas, tool calls and results, rate-limit
+//! observations and the final `result` usage go to the [`TurnEventSink`]; tool permission
+//! requests are answered through the [`ApprovalHandler`] (fail-closed); queued steering text is
+//! written as follow-up user frames; cancellation sends an interrupt, waits a bounded grace and
+//! then kills the process.
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::driver::{
+    ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
+    HealthReport, Protocol, ProviderDriver, ProviderError, TurnEvent, TurnExecutionContext,
+    TurnOutcome, TurnRequest, UserQuestionRequest,
+};
+use crate::drivers::harness::{
+    classify_text, claude_result_from_value, claude_usage, safe_token, HarnessDriver, HarnessSpec,
+};
+use crate::ids::DriverKind;
+use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
+use crate::registry::ProviderInstance;
+
+/// Version of the Tamma ⇄ `@tamma/claude-sdk-bridge` NDJSON protocol.
+pub const BRIDGE_PROTOCOL_VERSION: u64 = 1;
+
+/// Longest single JSONL frame accepted from a peer.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+/// Tool output kept per `ToolCallCompleted` event.
+const TOOL_OUTPUT_BUDGET: usize = 64 * 1024;
+const STDERR_BUDGET: u64 = 64 * 1024;
+const POLL: Duration = Duration::from_millis(20);
+
+/// Which peer a Claude instance speaks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeTransport {
+    /// Pure-Rust bidirectional `claude` `stream-json` (no Node.js required).
+    StreamJson,
+    /// The optional `@tamma/claude-sdk-bridge` sidecar over the official Agent SDK.
+    AgentSdk,
+}
+
+impl ClaudeTransport {
+    /// Reads `config.transport` (absent → `stream_json`).
+    pub fn from_config(config: &Value) -> Result<Self, ProviderError> {
+        match config.get("transport").and_then(Value::as_str) {
+            None | Some("stream_json") => Ok(ClaudeTransport::StreamJson),
+            Some("agent_sdk") => Ok(ClaudeTransport::AgentSdk),
+            Some(_) => Err(ProviderError::unsupported(
+                "config.transport must be `stream_json` or `agent_sdk`",
+            )),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Peer abstraction: a line-oriented child (or an in-process mock in tests).
+// ---------------------------------------------------------------------------------------------
+
+/// Process control for a peer.
+pub(crate) trait PeerProcess: Send {
+    fn kill(&mut self);
+    /// Waits up to `timeout` for exit; `true` when the peer has exited.
+    fn wait_for(&mut self, timeout: Duration) -> bool;
+}
+
+/// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
+/// and a bounded stderr capture.
+pub(crate) struct Peer {
+    stdin: Option<Box<dyn Write + Send>>,
+    lines: mpsc::Receiver<String>,
+    process: Box<dyn PeerProcess>,
+    stderr: Option<std::thread::JoinHandle<String>>,
+}
+
+impl Peer {
+    pub(crate) fn from_parts(
+        stdin: Box<dyn Write + Send>,
+        lines: mpsc::Receiver<String>,
+        process: Box<dyn PeerProcess>,
+        stderr: Option<std::thread::JoinHandle<String>>,
+    ) -> Self {
+        Peer {
+            stdin: Some(stdin),
+            lines,
+            process,
+            stderr,
+        }
+    }
+
+    /// Writes one JSONL frame. A write failure closes stdin (the peer is gone).
+    fn send(&mut self, frame: &Value) -> bool {
+        let Some(w) = self.stdin.as_mut() else {
+            return false;
+        };
+        let mut line = frame.to_string();
+        line.push('\n');
+        let ok = w
+            .write_all(line.as_bytes())
+            .and_then(|()| w.flush())
+            .is_ok();
+        if !ok {
+            self.stdin = None;
+        }
+        ok
+    }
+
+    fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    fn stdin_open(&self) -> bool {
+        self.stdin.is_some()
+    }
+
+    fn take_stderr(&mut self) -> String {
+        self.stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+struct ChildProcess(Child);
+
+impl PeerProcess for ChildProcess {
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+
+    fn wait_for(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) | Err(_) => return true,
+                Ok(None) if Instant::now() >= deadline => return false,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+}
+
+/// Splits a reader into frames on a background thread. Oversized lines are dropped.
+fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(r);
+        loop {
+            let mut buf = Vec::new();
+            match (&mut reader)
+                .take(MAX_LINE as u64)
+                .read_until(b'\n', &mut buf)
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if buf.len() >= MAX_LINE && buf.last() != Some(&b'\n') {
+                // Skip the remainder of an oversized frame.
+                let mut sink = Vec::new();
+                if reader.read_until(b'\n', &mut sink).is_err() {
+                    break;
+                }
+                continue;
+            }
+            if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut r).take(STDERR_BUDGET).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut r, &mut std::io::sink());
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+/// Spawns `program` from an empty environment plus the instance's launch env.
+fn spawn_peer(program: &str, args: &[String], ctx: &DriverContext) -> Result<Peer, ProviderError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(ctx.env.vars())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
+    let mut child = cmd.spawn().map_err(|e| {
+        let msg = if e.kind() == std::io::ErrorKind::NotFound {
+            format!("`{program}` is not installed on the isolated PATH")
+        } else {
+            format!("could not start the Claude peer: {}", e.kind())
+        };
+        ProviderError::new(ErrorKind::Unavailable, msg)
+    })?;
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill();
+        return Err(ProviderError::new(
+            ErrorKind::Unavailable,
+            "the Claude peer has no stdio pipes",
+        ));
+    };
+    Ok(Peer::from_parts(
+        Box::new(stdin),
+        spawn_line_reader(stdout),
+        Box::new(ChildProcess(child)),
+        Some(spawn_stderr_reader(stderr)),
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wire codecs.
+// ---------------------------------------------------------------------------------------------
+
+/// A decoded inbound frame.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Inbound {
+    Event(TurnEvent),
+    Approval(ApprovalRequest),
+    /// A control request this adapter does not implement (answered with an error).
+    UnsupportedControl {
+        request_id: String,
+    },
+    /// The harness's final `result` object.
+    Result(Value),
+    /// A bare JSON result without a `type` (single-shot `--output-format json` fallback).
+    Legacy(Value),
+    Fatal(ProviderError),
+}
+
+/// Per-session decoder state.
+#[derive(Debug, Default)]
+pub(crate) struct StreamState {
+    session_id: Option<String>,
+    saw_partial: bool,
+    started_tools: HashSet<String>,
+    completed_tools: HashSet<String>,
+}
+
+impl StreamState {
+    fn note_session(&mut self, v: &Value, out: &mut Vec<Inbound>) {
+        if self.session_id.is_some() {
+            return;
+        }
+        if let Some(id) = v
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.session_id = Some(id.to_owned());
+            out.push(Inbound::Event(TurnEvent::SessionStarted {
+                native_thread_id: id.to_owned(),
+            }));
+        }
+    }
+}
+
+/// Encodes frames for, and decodes frames from, one peer flavour.
+pub(crate) trait Wire: Send + Sync {
+    fn user_frame(&self, text: &str) -> Value;
+    fn approval_frame(&self, req: &ApprovalRequest, decision: &ApprovalDecision) -> Value;
+    fn unsupported_control_frame(&self, request_id: &str) -> Option<Value>;
+    fn interrupt_frame(&self, seq: u64) -> Value;
+    fn decode(&self, frame: Value, st: &mut StreamState) -> Vec<Inbound>;
+}
+
+fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+/// Claude tool_result `content`: a string or an array of `{type: text, text}` blocks.
+fn tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn rate_limit_window(kind: &str) -> String {
+    match kind {
+        "five_hour" => "session".into(),
+        k if k.starts_with("seven_day") => "weekly".into(),
+        k => k.to_owned(),
+    }
+}
+
+/// Claude Code's native bidirectional `stream-json`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StreamJsonWire;
+
+impl Wire for StreamJsonWire {
+    fn user_frame(&self, text: &str) -> Value {
+        json!({
+            "type": "user",
+            "session_id": "",
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            "parent_tool_use_id": null,
+        })
+    }
+
+    fn approval_frame(&self, req: &ApprovalRequest, decision: &ApprovalDecision) -> Value {
+        let response = match decision {
+            ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": req.input}),
+            ApprovalDecision::AllowSession => {
+                let mut r = json!({"behavior": "allow", "updatedInput": req.input});
+                if let Some(s) = &req.suggestions {
+                    r["updatedPermissions"] = s.clone();
+                }
+                r
+            }
+            ApprovalDecision::Deny { reason } => json!({"behavior": "deny", "message": reason}),
+        };
+        json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": req.request_id, "response": response},
+        })
+    }
+
+    fn unsupported_control_frame(&self, request_id: &str) -> Option<Value> {
+        Some(json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "error",
+                "request_id": request_id,
+                "error": "not supported by this Tamma session",
+            },
+        }))
+    }
+
+    fn interrupt_frame(&self, seq: u64) -> Value {
+        json!({
+            "type": "control_request",
+            "request_id": format!("tamma-interrupt-{seq}"),
+            "request": {"subtype": "interrupt"},
+        })
+    }
+
+    fn decode(&self, v: Value, st: &mut StreamState) -> Vec<Inbound> {
+        let mut out = Vec::new();
+        let Some(kind) = str_at(&v, "type").map(str::to_owned) else {
+            if v.get("result").is_some() {
+                out.push(Inbound::Legacy(v));
+            }
+            return out;
+        };
+        match kind.as_str() {
+            "system" => st.note_session(&v, &mut out),
+            "stream_event" => {
+                st.note_session(&v, &mut out);
+                let ev = v.get("event").unwrap_or(&Value::Null);
+                if str_at(ev, "type") == Some("content_block_delta") {
+                    let delta = ev.get("delta").unwrap_or(&Value::Null);
+                    match str_at(delta, "type") {
+                        Some("text_delta") => {
+                            st.saw_partial = true;
+                            if let Some(t) = str_at(delta, "text") {
+                                out.push(Inbound::Event(TurnEvent::TextDelta { text: t.into() }));
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            st.saw_partial = true;
+                            if let Some(t) = str_at(delta, "thinking") {
+                                out.push(Inbound::Event(TurnEvent::ThinkingDelta {
+                                    text: t.into(),
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "assistant" => {
+                st.note_session(&v, &mut out);
+                let blocks = v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for b in blocks {
+                    match str_at(&b, "type") {
+                        Some("text") if !st.saw_partial => {
+                            if let Some(t) = str_at(&b, "text") {
+                                out.push(Inbound::Event(TurnEvent::TextDelta { text: t.into() }));
+                            }
+                        }
+                        Some("thinking") if !st.saw_partial => {
+                            if let Some(t) = str_at(&b, "thinking") {
+                                out.push(Inbound::Event(TurnEvent::ThinkingDelta {
+                                    text: t.into(),
+                                }));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let id = str_at(&b, "id").unwrap_or_default().to_owned();
+                            if st.started_tools.insert(id.clone()) {
+                                out.push(Inbound::Event(TurnEvent::ToolCallStarted {
+                                    call_id: id,
+                                    name: str_at(&b, "name").unwrap_or_default().into(),
+                                    input: b.get("input").cloned().unwrap_or(Value::Null),
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "user" => {
+                st.note_session(&v, &mut out);
+                let blocks = v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for b in blocks {
+                    if str_at(&b, "type") != Some("tool_result") {
+                        continue;
+                    }
+                    let id = str_at(&b, "tool_use_id").unwrap_or_default().to_owned();
+                    if st.completed_tools.insert(id.clone()) {
+                        let text = tool_result_text(b.get("content").unwrap_or(&Value::Null));
+                        out.push(Inbound::Event(TurnEvent::ToolCallCompleted {
+                            call_id: id,
+                            output: tamma_core::redact::sanitize(&text, TOOL_OUTPUT_BUDGET),
+                            is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                        }));
+                    }
+                }
+            }
+            "rate_limit_event" => {
+                let info = v.get("rate_limit_info").unwrap_or(&Value::Null);
+                out.push(Inbound::Event(TurnEvent::RateLimitObserved {
+                    status: str_at(info, "status").unwrap_or("unknown").into(),
+                    window_id: str_at(info, "rateLimitType").map(rate_limit_window),
+                    resets_at_ms: info
+                        .get("resetsAt")
+                        .and_then(Value::as_i64)
+                        .map(|s| s.saturating_mul(1000)),
+                    utilization: info.get("utilization").and_then(Value::as_f64),
+                }));
+            }
+            "result" => {
+                st.note_session(&v, &mut out);
+                out.push(Inbound::Result(v));
+            }
+            "control_request" => {
+                let request_id = str_at(&v, "request_id").unwrap_or_default().to_owned();
+                let req = v.get("request").unwrap_or(&Value::Null);
+                if str_at(req, "subtype") == Some("can_use_tool") {
+                    let approval = ApprovalRequest {
+                        request_id: request_id.clone(),
+                        tool_name: str_at(req, "tool_name").unwrap_or_default().into(),
+                        input: req.get("input").cloned().unwrap_or(Value::Null),
+                        tool_use_id: str_at(req, "tool_use_id").map(str::to_owned),
+                        suggestions: req.get("permission_suggestions").cloned(),
+                    };
+                    push_approval(approval, &mut out);
+                } else {
+                    out.push(Inbound::UnsupportedControl { request_id });
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+/// `AskUserQuestion` is surfaced as a question first; the answer still flows through approval.
+fn push_approval(approval: ApprovalRequest, out: &mut Vec<Inbound>) {
+    if approval.tool_name == "AskUserQuestion" {
+        out.push(Inbound::Event(TurnEvent::UserQuestionRequested(
+            UserQuestionRequest {
+                request_id: approval.request_id.clone(),
+                questions: approval
+                    .input
+                    .get("questions")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            },
+        )));
+    }
+    out.push(Inbound::Approval(approval));
+}
+
+/// The `@tamma/claude-sdk-bridge` NDJSON protocol (v1).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BridgeWire;
+
+impl Wire for BridgeWire {
+    fn user_frame(&self, text: &str) -> Value {
+        json!({"type": "user", "text": text})
+    }
+
+    fn approval_frame(&self, req: &ApprovalRequest, decision: &ApprovalDecision) -> Value {
+        let mut f = json!({"type": "approval", "requestId": req.request_id});
+        match decision {
+            ApprovalDecision::AllowOnce => {
+                f["behavior"] = json!("allow");
+                f["scope"] = json!("once");
+            }
+            ApprovalDecision::AllowSession => {
+                f["behavior"] = json!("allow");
+                f["scope"] = json!("session");
+                if let Some(s) = &req.suggestions {
+                    f["updatedPermissions"] = s.clone();
+                }
+            }
+            ApprovalDecision::Deny { reason } => {
+                f["behavior"] = json!("deny");
+                f["message"] = json!(reason);
+            }
+        }
+        f
+    }
+
+    fn unsupported_control_frame(&self, _request_id: &str) -> Option<Value> {
+        None
+    }
+
+    fn interrupt_frame(&self, _seq: u64) -> Value {
+        json!({"type": "interrupt"})
+    }
+
+    fn decode(&self, v: Value, st: &mut StreamState) -> Vec<Inbound> {
+        match str_at(&v, "type") {
+            Some("sdk_message") => match v.get("message") {
+                Some(m) if m.is_object() => StreamJsonWire.decode(m.clone(), st),
+                _ => Vec::new(),
+            },
+            Some("approval_request") => {
+                let approval = ApprovalRequest {
+                    request_id: str_at(&v, "requestId").unwrap_or_default().into(),
+                    tool_name: str_at(&v, "toolName").unwrap_or_default().into(),
+                    input: v.get("input").cloned().unwrap_or(Value::Null),
+                    tool_use_id: str_at(&v, "toolUseId").map(str::to_owned),
+                    suggestions: v.get("suggestions").cloned().filter(|s| !s.is_null()),
+                };
+                let mut out = Vec::new();
+                push_approval(approval, &mut out);
+                out
+            }
+            Some("error") => vec![Inbound::Fatal(classify_text(
+                str_at(&v, "message").unwrap_or("the Claude SDK bridge failed"),
+            ))],
+            Some("ready") => {
+                let proto = v.get("protocol").and_then(Value::as_u64);
+                if proto == Some(BRIDGE_PROTOCOL_VERSION) {
+                    Vec::new()
+                } else {
+                    vec![Inbound::Fatal(ProviderError::unsupported(
+                        "the Claude SDK bridge speaks an incompatible protocol version",
+                    ))]
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shared session loop.
+// ---------------------------------------------------------------------------------------------
+
+/// Session timing bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionLimits {
+    pub turn_timeout: Duration,
+    /// Grace between the interrupt request and a kill.
+    pub cancel_grace: Duration,
+    /// Grace for the peer to exit after stdout ends.
+    pub exit_grace: Duration,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        SessionLimits {
+            turn_timeout: Duration::from_secs(30 * 60),
+            cancel_grace: Duration::from_secs(5),
+            exit_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Folds a follow-up result (from a steer queued before the first result) into the outcome.
+fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
+    let output = match (prev.output.is_empty(), next.output.is_empty()) {
+        (_, true) => prev.output,
+        (true, false) => next.output,
+        (false, false) => format!("{}\n\n{}", prev.output, next.output),
+    };
+    let u = |a: u64, b: u64| a.saturating_add(b);
+    TurnOutcome {
+        output,
+        native_thread_id: next.native_thread_id.or(prev.native_thread_id),
+        usage: crate::driver::TokenUsage {
+            input_tokens: u(prev.usage.input_tokens, next.usage.input_tokens),
+            output_tokens: u(prev.usage.output_tokens, next.usage.output_tokens),
+            cached_input_tokens: u(
+                prev.usage.cached_input_tokens,
+                next.usage.cached_input_tokens,
+            ),
+            reasoning_tokens: u(prev.usage.reasoning_tokens, next.usage.reasoning_tokens),
+            cache_write_input_tokens: u(
+                prev.usage.cache_write_input_tokens,
+                next.usage.cache_write_input_tokens,
+            ),
+        },
+        reported_cost_micros: match (prev.reported_cost_micros, next.reported_cost_micros) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, b) => a.or(b),
+        },
+        headers: next.headers,
+        usage_id: next.usage_id.or(prev.usage_id),
+    }
+}
+
+/// Drives one turn over `peer`. `opening` frames are written first (the prompt or `start`).
+pub(crate) fn drive_session(
+    mut peer: Peer,
+    wire: &dyn Wire,
+    opening: &[Value],
+    exec: &TurnExecutionContext,
+    limits: SessionLimits,
+) -> Result<TurnOutcome, ProviderError> {
+    let result = drive_inner(&mut peer, wire, opening, exec, limits);
+    match &result {
+        Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
+        Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
+    }
+    result
+}
+
+fn drive_inner(
+    peer: &mut Peer,
+    wire: &dyn Wire,
+    opening: &[Value],
+    exec: &TurnExecutionContext,
+    limits: SessionLimits,
+) -> Result<TurnOutcome, ProviderError> {
+    let started = Instant::now();
+    for frame in opening {
+        if !peer.send(frame) {
+            peer.process.kill();
+            let stderr = peer.take_stderr();
+            let mut e = if stderr.trim().is_empty() {
+                ProviderError::new(ErrorKind::Unavailable, "the Claude peer exited at startup")
+            } else {
+                classify_text(&stderr)
+            };
+            if e.kind == ErrorKind::Unknown {
+                e.kind = ErrorKind::Unavailable;
+            }
+            return Err(e);
+        }
+    }
+    let mut st = StreamState::default();
+    let mut session_allowed: HashSet<String> = HashSet::new();
+    let mut outcome: Option<Result<TurnOutcome, ProviderError>> = None;
+    let mut legacy: Option<Value> = None;
+    let mut interrupted_at: Option<Instant> = None;
+    let mut interrupt_seq = 0_u64;
+
+    loop {
+        let now = Instant::now();
+        if exec.cancel.is_cancelled() && interrupted_at.is_none() {
+            interrupt_seq += 1;
+            peer.send(&wire.interrupt_frame(interrupt_seq));
+            interrupted_at = Some(now);
+        }
+        if let Some(at) = interrupted_at {
+            if now.duration_since(at) >= limits.cancel_grace {
+                peer.process.kill();
+                return Err(cancelled());
+            }
+        }
+        if now.duration_since(started) >= limits.turn_timeout {
+            peer.process.kill();
+            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+        }
+        if outcome.is_none() && interrupted_at.is_none() && peer.stdin_open() {
+            while let Some(text) = exec.try_steer() {
+                peer.send(&wire.user_frame(&text));
+            }
+        }
+        let line = match peer.lines.recv_timeout(POLL) {
+            Ok(l) => l,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        for inbound in wire.decode(frame, &mut st) {
+            match inbound {
+                Inbound::Event(e) => exec.sink.on_event(e),
+                Inbound::Approval(req) => {
+                    exec.sink
+                        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+                    let decision = if interrupted_at.is_some() {
+                        ApprovalDecision::deny("the turn is being cancelled")
+                    } else if session_allowed.contains(&req.tool_name) {
+                        ApprovalDecision::AllowOnce
+                    } else {
+                        exec.decide(&req)
+                    };
+                    if decision == ApprovalDecision::AllowSession {
+                        session_allowed.insert(req.tool_name.clone());
+                    }
+                    peer.send(&wire.approval_frame(&req, &decision));
+                }
+                Inbound::UnsupportedControl { request_id } => {
+                    if let Some(f) = wire.unsupported_control_frame(&request_id) {
+                        peer.send(&f);
+                    }
+                }
+                Inbound::Result(v) => {
+                    let parsed = claude_result_from_value(&v);
+                    if let Ok(o) = &parsed {
+                        exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+                    } else if let Some(usage) = v.get("usage") {
+                        exec.sink
+                            .on_event(TurnEvent::UsageUpdated(claude_usage(usage)));
+                    }
+                    outcome = Some(match (outcome.take(), parsed) {
+                        (Some(Ok(prev)), Ok(next)) => Ok(merge_outcome(prev, next)),
+                        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
+                        (None, Ok(next)) => Ok(next),
+                    });
+                    // Ending input lets the harness finish any queued input and exit.
+                    peer.close_stdin();
+                }
+                Inbound::Legacy(v) => legacy = Some(v),
+                Inbound::Fatal(e) => {
+                    outcome = Some(Err(e));
+                    peer.close_stdin();
+                }
+            }
+        }
+    }
+
+    peer.close_stdin();
+    if !peer.process.wait_for(limits.exit_grace) {
+        peer.process.kill();
+    }
+    let stderr = peer.take_stderr();
+    if interrupted_at.is_some() {
+        return Err(cancelled());
+    }
+    match (outcome, legacy) {
+        (Some(r), _) => r,
+        (None, Some(v)) => {
+            let r = claude_result_from_value(&v);
+            if let Ok(o) = &r {
+                exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+            }
+            r
+        }
+        (None, None) if !stderr.trim().is_empty() => {
+            let mut e = classify_text(&stderr);
+            e.outcome_uncertain = e.kind == ErrorKind::Unknown;
+            Err(e)
+        }
+        (None, None) => Err(ProviderError::new(
+            ErrorKind::Unknown,
+            "the Claude session ended without a result",
+        )
+        .uncertain()),
+    }
+}
+
+fn cancelled() -> ProviderError {
+    ProviderError::new(ErrorKind::Cancelled, "turn cancelled by the operator").uncertain()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The driver.
+// ---------------------------------------------------------------------------------------------
+
+/// Claude Code adapter with the pure-Rust `stream-json` transport and the optional Agent SDK
+/// sidecar.
+#[derive(Debug, Clone)]
+pub struct ClaudeDriver {
+    legacy: HarnessDriver,
+    limits: SessionLimits,
+}
+
+impl Default for ClaudeDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A prepared launch: program, argv, opening frames and the temporary MCP config to keep alive.
+#[derive(Debug)]
+pub(crate) struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub opening: Vec<Value>,
+    pub transport: ClaudeTransport,
+    pub mcp_file: Option<McpConfigFile>,
+}
+
+fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String> {
+    instance
+        .config
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|p| Path::new(p).is_absolute())
+        .map(str::to_owned)
+}
+
+impl ClaudeDriver {
+    pub fn new() -> Self {
+        ClaudeDriver {
+            legacy: HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent)),
+            limits: SessionLimits::default(),
+        }
+    }
+
+    pub fn with_limits(mut self, limits: SessionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn claude_program(instance: &ProviderInstance) -> String {
+        absolute_config_path(instance, "binary").unwrap_or_else(|| "claude".to_owned())
+    }
+
+    fn prompt(req: &TurnRequest) -> String {
+        req.handoff
+            .as_ref()
+            .map_or_else(|| req.input.clone(), |h| h.framed_prompt(&req.input))
+    }
+
+    /// Validates identifiers and builds the transport-specific launch. Untrusted text never
+    /// reaches an option parser: identifiers must be plain tokens and the prompt travels as a
+    /// JSON frame on stdin.
+    pub(crate) fn prepare(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+    ) -> Result<Launch, ProviderError> {
+        let transport = ClaudeTransport::from_config(&ctx.instance.config)?;
+        let model = safe_token("model", &req.model)?;
+        let resume = req
+            .native_thread_id
+            .as_deref()
+            .map(|t| safe_token("native thread id", t))
+            .transpose()?;
+        if req.fork_session && resume.is_none() {
+            return Err(ProviderError::unsupported(
+                "forking requires a native session to fork from",
+            ));
+        }
+        let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
+        validate_servers(&servers)?;
+        let prompt = Self::prompt(req);
+        match transport {
+            ClaudeTransport::StreamJson => {
+                let mut args: Vec<String> = vec![
+                    "-p".into(),
+                    "--input-format=stream-json".into(),
+                    "--output-format=stream-json".into(),
+                    "--verbose".into(),
+                    "--include-partial-messages".into(),
+                    "--permission-prompt-tool=stdio".into(),
+                    format!("--model={model}"),
+                ];
+                if let Some(id) = resume {
+                    args.push(format!("--resume={id}"));
+                    if req.fork_session {
+                        args.push("--fork-session".into());
+                    }
+                }
+                let mcp_file = if servers.is_empty() {
+                    None
+                } else {
+                    let f = McpConfigFile::write(&ctx.profile_root, &servers)?;
+                    args.push(format!("--mcp-config={}", f.path().to_string_lossy()));
+                    Some(f)
+                };
+                Ok(Launch {
+                    program: Self::claude_program(&ctx.instance),
+                    args,
+                    opening: vec![StreamJsonWire.user_frame(&prompt)],
+                    transport,
+                    mcp_file,
+                })
+            }
+            ClaudeTransport::AgentSdk => {
+                let bridge =
+                    absolute_config_path(&ctx.instance, "bridge_command").ok_or_else(|| {
+                        ProviderError::unsupported(
+                            "the agent_sdk transport needs an absolute `config.bridge_command`",
+                        )
+                    })?;
+                let is_script = [".js", ".mjs", ".cjs"]
+                    .iter()
+                    .any(|ext| bridge.to_ascii_lowercase().ends_with(ext));
+                let (program, args) = if is_script {
+                    let node = absolute_config_path(&ctx.instance, "node_binary")
+                        .unwrap_or_else(|| "node".to_owned());
+                    (node, vec![bridge])
+                } else {
+                    (bridge, Vec::new())
+                };
+                let claude_binary = absolute_config_path(&ctx.instance, "binary");
+                let start = json!({
+                    "type": "start",
+                    "protocol": BRIDGE_PROTOCOL_VERSION,
+                    "prompt": prompt,
+                    "model": model,
+                    "resume": resume,
+                    "forkSession": req.fork_session,
+                    "mcpServers": mcp_servers_json(&servers),
+                    "cwd": ctx.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "claudeBinary": claude_binary,
+                    "includePartialMessages": true,
+                });
+                Ok(Launch {
+                    program,
+                    args,
+                    opening: vec![start],
+                    transport,
+                    mcp_file: None,
+                })
+            }
+        }
+    }
+
+    fn wire(transport: ClaudeTransport) -> &'static dyn Wire {
+        match transport {
+            ClaudeTransport::StreamJson => &StreamJsonWire,
+            ClaudeTransport::AgentSdk => &BridgeWire,
+        }
+    }
+}
+
+impl ProviderDriver for ClaudeDriver {
+    fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
+        let mut c = Capabilities::none(Protocol::CliStructured);
+        c.structured_turns = true;
+        c.streaming = true;
+        c.native_resume = true;
+        c.native_fork = true;
+        c.handoff_injection = true;
+        c.cancellation = true;
+        match ClaudeTransport::from_config(&ctx.instance.config) {
+            Ok(ClaudeTransport::StreamJson) => c
+                .notes
+                .push("transport: claude stream-json (pure Rust)".into()),
+            Ok(ClaudeTransport::AgentSdk) => c
+                .notes
+                .push("transport: @tamma/claude-sdk-bridge (official Agent SDK)".into()),
+            Err(e) => {
+                c.structured_turns = false;
+                c.streaming = false;
+                c.notes.push(e.message);
+            }
+        }
+        c
+    }
+
+    fn health(&self, ctx: &DriverContext) -> HealthReport {
+        let mut report = self.legacy.health(ctx);
+        if ClaudeTransport::from_config(&ctx.instance.config).ok()
+            == Some(ClaudeTransport::AgentSdk)
+        {
+            match absolute_config_path(&ctx.instance, "bridge_command") {
+                Some(p) if PathBuf::from(&p).is_file() => {}
+                _ => {
+                    report.status = crate::driver::HealthStatus::Degraded;
+                    report.detail = format!(
+                        "{}; agent_sdk bridge_command is missing or not a file",
+                        report.detail
+                    );
+                }
+            }
+        }
+        report
+    }
+
+    fn run_turn(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        self.run_turn_streaming(ctx, req, &exec)
+    }
+
+    fn run_turn_streaming(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let fail = |e: ProviderError| {
+            exec.sink.on_event(TurnEvent::TurnFailed(e.clone()));
+            Err(e)
+        };
+        if exec.cancel.is_cancelled() {
+            return fail(ProviderError::new(
+                ErrorKind::Cancelled,
+                "turn cancelled before dispatch",
+            ));
+        }
+        let launch = match self.prepare(ctx, req) {
+            Ok(l) => l,
+            Err(e) => return fail(e),
+        };
+        let peer = match spawn_peer(&launch.program, &launch.args, ctx) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
+        let result = drive_session(
+            peer,
+            Self::wire(launch.transport),
+            &launch.opening,
+            exec,
+            self.limits,
+        );
+        // The per-session MCP config lives exactly as long as the session.
+        drop(launch.mcp_file);
+        result
+    }
+
+    fn fork_session(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let mut forked = req.clone();
+        forked.fork_session = true;
+        self.run_turn_streaming(ctx, &forked, exec)
+    }
+}
+
+#[cfg(test)]
+#[path = "claude_tests.rs"]
+mod tests;

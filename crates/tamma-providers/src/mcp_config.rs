@@ -1,0 +1,178 @@
+//! Per-session MCP config files (Wave 13A).
+//!
+//! Tamma injects its control-plane MCP server (`tamma mcp`) — and any other instance- or
+//! turn-scoped stdio servers — into a harness session by writing a temporary config file inside
+//! the instance's **private** profile (`<profile>/run/`), passing it with `--mcp-config`, and
+//! deleting it when the session ends. The user's global harness configuration is never read or
+//! modified.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+use crate::driver::{ErrorKind, McpServerSpec, ProviderError};
+
+/// Most servers a single session may receive.
+pub const MAX_MCP_SERVERS: usize = 16;
+
+/// Merges context-level and turn-level servers; a later spec with the same name wins.
+pub fn merge_servers(base: &[McpServerSpec], extra: &[McpServerSpec]) -> Vec<McpServerSpec> {
+    let mut by_name: BTreeMap<&str, &McpServerSpec> = BTreeMap::new();
+    for spec in base.iter().chain(extra) {
+        by_name.insert(spec.name.as_str(), spec);
+    }
+    by_name.into_values().cloned().collect()
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validates specs before anything is written or spawned.
+pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
+    if specs.len() > MAX_MCP_SERVERS {
+        return Err(ProviderError::unsupported(format!(
+            "at most {MAX_MCP_SERVERS} MCP servers per session"
+        )));
+    }
+    for s in specs {
+        if !valid_name(&s.name) {
+            return Err(ProviderError::unsupported(
+                "MCP server names must be 1-64 ASCII letters, digits, `_` or `-`",
+            ));
+        }
+        let bad = |v: &str| v.is_empty() || v.contains('\0') || v.len() > 4096;
+        if bad(&s.command) || s.args.iter().any(|a| a.contains('\0') || a.len() > 4096) {
+            return Err(ProviderError::unsupported(format!(
+                "MCP server `{}` has an invalid command line",
+                s.name
+            )));
+        }
+        for (k, v) in &s.env {
+            if crate::launch_env::is_forbidden_override(k) || k.is_empty() || bad(k) {
+                return Err(ProviderError::unsupported(format!(
+                    "MCP server `{}` may not set environment variable `{k}`",
+                    s.name
+                )));
+            }
+            if v.contains('\0') || v.len() > 4096 {
+                return Err(ProviderError::unsupported(format!(
+                    "MCP server `{}` has an invalid environment value",
+                    s.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `{"mcpServers": {...}}` document understood by Claude Code and the Agent SDK.
+pub fn mcp_servers_json(specs: &[McpServerSpec]) -> Value {
+    let mut servers = Map::new();
+    for s in specs {
+        servers.insert(
+            s.name.clone(),
+            json!({
+                "type": "stdio",
+                "command": s.command,
+                "args": s.args,
+                "env": s.env,
+            }),
+        );
+    }
+    Value::Object(servers)
+}
+
+/// A temporary MCP config file; removed on drop.
+#[derive(Debug)]
+pub struct McpConfigFile {
+    path: PathBuf,
+}
+
+impl McpConfigFile {
+    /// Writes `specs` to a fresh owner-only file under `<private_root>/run/`.
+    pub fn write(private_root: &Path, specs: &[McpServerSpec]) -> Result<Self, ProviderError> {
+        validate_servers(specs)?;
+        let dir = private_root.join("run");
+        let io = |e: std::io::Error| {
+            ProviderError::new(
+                ErrorKind::Unavailable,
+                format!("cannot write the session MCP config: {}", e.kind()),
+            )
+        };
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4().simple()));
+        let body = serde_json::to_vec_pretty(&json!({ "mcpServers": mcp_servers_json(specs) }))
+            .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.to_string()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).map_err(io)?;
+        let guard = McpConfigFile { path };
+        f.write_all(&body).map_err(io)?;
+        f.sync_all().map_err(io)?;
+        Ok(guard)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for McpConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_isolated_config_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = McpServerSpec::new("tamma", "tamma")
+            .arg("mcp")
+            .env("TAMMA_HOME", "/srv/tamma");
+        let path;
+        {
+            let f = McpConfigFile::write(dir.path(), std::slice::from_ref(&spec)).unwrap();
+            path = f.path().to_path_buf();
+            assert!(path.starts_with(dir.path().join("run")));
+            let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(v["mcpServers"]["tamma"]["command"], "tamma");
+            assert_eq!(v["mcpServers"]["tamma"]["args"][0], "mcp");
+            assert_eq!(v["mcpServers"]["tamma"]["type"], "stdio");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+        assert!(!path.exists(), "config is removed when the session ends");
+    }
+
+    #[test]
+    fn rejects_bad_names_and_credential_env() {
+        assert!(validate_servers(&[McpServerSpec::new("bad name", "x")]).is_err());
+        assert!(validate_servers(&[McpServerSpec::new("ok", "x").env("API_TOKEN", "v")]).is_err());
+        assert!(validate_servers(&[McpServerSpec::new("ok", "")]).is_err());
+        let a = McpServerSpec::new("t", "a");
+        let b = McpServerSpec::new("t", "b");
+        let merged = merge_servers(&[a], &[b]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].command, "b");
+    }
+}

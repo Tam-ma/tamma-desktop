@@ -51,6 +51,9 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
         return commands::desktop(args).map(Some);
     }
     let root = session::resolve_root(cli.home.clone())?;
+    if let Some(Command::Mcp(args)) = &cli.command {
+        return mcp_serve(root, args.tools.as_deref()).map(|()| None);
+    }
     if let Some(Command::Daemon {
         action: DaemonAction::Run { log_stderr },
     }) = &cli.command
@@ -124,6 +127,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 .await;
             }
             Some(Command::Desktop(args)) => commands::desktop(&args),
+            Some(Command::Mcp(_)) => unreachable_run(),
         }?;
         Ok(Some(outcome))
     })
@@ -131,8 +135,20 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
 
 fn unreachable_run() -> Result<Outcome, CliError> {
     Err(CliError::internal(
-        "`daemon run` is dispatched before the runtime starts",
+        "`daemon run` and `mcp` are dispatched before the runtime starts",
     ))
+}
+
+/// `tamma mcp`: the control-plane MCP stdio server. Stdout carries only JSON-RPC; it owns its
+/// blocking daemon bridge, so it runs outside the CLI's async runtime.
+fn mcp_serve(root: StateRoot, tools: Option<&str>) -> Result<(), CliError> {
+    let policy = match tools {
+        Some(list) => tamma_mcp::ToolPolicy::from_allowlist(list),
+        None => tamma_mcp::ToolPolicy::from_env(),
+    }
+    .map_err(CliError::usage)?;
+    tamma_mcp::serve_stdio(root, policy)
+        .map_err(|e| CliError::internal(format!("mcp stdio failed: {e}")))
 }
 
 /// `tamma daemon run`: the embedded tammad entry mode, in the foreground.
@@ -145,8 +161,12 @@ fn daemon_run(root: StateRoot, log_stderr: bool) -> Result<(), CliError> {
         .enable_all()
         .build()
         .map_err(|e| CliError::internal(format!("cannot start runtime: {e}")))?;
+    // Desktop's consent surface may be named through the environment (same as `tammad`).
+    let consent =
+        tammad::resolve_consent_executable(None, std::env::var_os(tammad::CONSENT_EXECUTABLE_ENV));
+    let config = DaemonConfig::new(root.clone()).with_native_consent_executable(consent);
     rt.block_on(async move {
-        let daemon = match tammad::start(DaemonConfig::new(root.clone())).await {
+        let daemon = match tammad::start(config).await {
             Ok(d) => d,
             Err(StartError::AlreadyRunning { .. }) => {
                 // Lost a concurrent cold-start race: confirm the winner answers, then exit.
