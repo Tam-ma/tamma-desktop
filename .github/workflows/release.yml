@@ -23,11 +23,11 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             ext: tar.gz
           - platform: macos-x64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             ext: tar.gz
           - platform: windows-x64
@@ -93,11 +93,11 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             bundles: dmg
           - platform: macos-x64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             bundles: dmg
           - platform: windows-x64
