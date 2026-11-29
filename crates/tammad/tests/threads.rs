@@ -90,6 +90,7 @@ impl Fx {
             factory: self.factory.clone(),
             clock: Arc::new(tamma_providers::clock::SystemClock),
             ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+            default_mcp_servers: Vec::new(),
         };
         config.schedule_tick = None;
         config.threads.auto_drive = false;
@@ -546,6 +547,7 @@ async fn auto_drive_runs_children_on_the_blocking_pool_and_wakes_the_parent() {
         factory: fx.factory.clone(),
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+        default_mcp_servers: Vec::new(),
     };
     config.schedule_tick = None;
     let daemon = tammad::start(config).await.unwrap();

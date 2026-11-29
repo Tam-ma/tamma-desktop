@@ -1306,6 +1306,42 @@ impl CodexDriver {
         }
     }
 
+    /// One quiet app-server request (no thread, no turn, no spend). `Unsupported` when the
+    /// instance uses `exec`, the CLI has no app-server, or the method is unknown — Tier 2/3
+    /// usage stays active in every such case.
+    fn quiet_rpc(
+        &self,
+        ctx: &DriverContext,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ProviderError> {
+        if CodexTransport::from_config(&ctx.instance.config)? == CodexTransport::Exec {
+            return Err(ProviderError::unsupported(
+                "quiet Codex probes need the app-server transport",
+            ));
+        }
+        let cancel = TurnControl::new();
+        let mut conn = match self.acquire(ctx, &cancel)? {
+            Acquire::Ready(c) => c,
+            Acquire::NoAppServer(_) => {
+                return Err(ProviderError::unsupported(
+                    "the installed codex has no app-server quiet probe",
+                ))
+            }
+        };
+        let result = match conn.call(method, params, self.limits.request_timeout, &cancel) {
+            Ok(v) => Ok(v),
+            Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => Err(
+                ProviderError::unsupported(format!("the installed codex has no `{method}`")),
+            ),
+            Err(e) => Err(call_error(method, e, &mut conn)),
+        };
+        if conn.alive() {
+            self.release(ctx, conn);
+        }
+        result
+    }
+
     fn release(&self, ctx: &DriverContext, conn: RpcConn) {
         let slot = pool_slot(&ctx.instance, &Self::app_server_launch(ctx));
         self.pool.put(slot, conn);
@@ -1859,6 +1895,8 @@ impl ProviderDriver for CodexDriver {
                 c.native_fork = true;
                 c.native_rollback = true;
                 c.cancellation = true;
+                c.usage_probe = true;
+                c.model_discovery = true;
                 c.notes.push(if t == CodexTransport::Auto {
                     "transport: persistent codex app-server (exec fallback when unavailable)".into()
                 } else {
@@ -1876,6 +1914,45 @@ impl ProviderDriver for CodexDriver {
 
     fn health(&self, ctx: &DriverContext) -> HealthReport {
         self.health.health(ctx)
+    }
+
+    /// Quiet Tier-1 probe: `account/rateLimits/read` on the app-server (no thread or turn).
+    fn probe_usage(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        let result = self.quiet_rpc(ctx, "account/rateLimits/read", Value::Null)?;
+        crate::probers::codex_rate_limits_snapshot(
+            &result,
+            crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+        )
+    }
+
+    /// Explicit catalog refresh: paged `model/list` on the app-server.
+    fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..8 {
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let page = self.quiet_rpc(ctx, "model/list", params)?;
+            for id in crate::probers::model_ids(&page) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty() && c.len() <= 512)
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn run_turn(

@@ -1,6 +1,7 @@
 <!--
-  Account details: plan, auth profile, environment, every window's reset time
-  and banked reset credits ("Use reset" redeems one through tammad).
+  Account details: plan, auth profile, environment, every window's reset time,
+  banked reset credits ("Use reset" redeems one through tammad) and the guided
+  Account Connection (setup check, official sign-in, model refresh).
 -->
 <script lang="ts">
   import { Dialog } from "bits-ui";
@@ -8,6 +9,7 @@
   import { providerLabel } from "../../usage/model";
   import { usage } from "../../stores/usage.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import ProviderSetup from "./ProviderSetup.svelte";
 
   let { account, now, onClose }: { account: LimitAccount | null; now: number; onClose: () => void } = $props();
   let busy = $state<string | null>(null);
@@ -71,6 +73,9 @@
             </ul>
           {/if}
           {#if error}<p class="mt-2 text-danger" role="alert">{error}</p>{/if}
+          <div class="mt-4">
+            {#key account.id}<ProviderSetup instanceId={account.id} />{/key}
+          </div>
         </div>
       {/if}
     </Dialog.Content>

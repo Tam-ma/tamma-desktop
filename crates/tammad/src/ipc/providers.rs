@@ -13,7 +13,13 @@
 //! | `provider.account.credential.set` / `signout` | Staged credential replacement and per-account sign-out |
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
 //! | `provider.routing.chain.set` / `simulate` / `select` | Ordered chains, tiers, policies, admission and manual switch (D3-4) |
-//! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission |
+//! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
+//! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
+//! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
+//! | `provider.account.models.refresh` | Explicit model catalog discovery, persisted to the instance |
+//! | `provider.turn.start` | Non-blocking streaming turn (`provider.turn.event` notifications to the starting connection) |
+//! | `provider.turn.events` | Cursor-paged (optionally long-polled) buffered turn events and pending approvals |
+//! | `provider.turn.steer` / `cancel` / `approval.respond` / `list` | Mid-turn steering, cancellation, fail-closed interactive approvals |
 //! | `provider.handoff.plan` | Context a switch would inject (D3-5) |
 //! | `provider.budget.status` / `set` | Ledger buckets, budgets and price book (D3-6) |
 
@@ -25,11 +31,15 @@ use tamma_core::ErrorCode;
 use tamma_providers::hub::{
     BudgetSetSpec, ChainSetSpec, CredentialSpec, RedeemSpec, RegisterSpec, RouteSpec, TurnSpec,
 };
+use tamma_providers::turns::{ApprovalChoice, BufferedEvent, TurnNotifier, TurnStartSpec};
 use tamma_providers::{EventSink, HubError, ProviderEvent, ProviderHub};
 use tamma_store::Store;
 
-use super::router::{params, ServerState};
+use super::router::{params, Outbox, ServerState};
 use super::rpc::RpcError;
+
+/// Notification pushed to the connection that started a streaming turn.
+pub(crate) const TURN_EVENT_NOTIFICATION: &str = "provider.turn.event";
 
 fn hub_error(e: HubError) -> RpcError {
     let err = RpcError::new(e.code, e.message);
@@ -92,12 +102,104 @@ struct BudgetStatusParams {
     scope: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginStatusParams {
+    #[serde(default)]
+    login_id: Option<String>,
+    #[serde(default)]
+    instance_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginIdParams {
+    login_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnIdParams {
+    turn_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SteerParams {
+    turn_id: String,
+    input: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalRespondParams {
+    turn_id: String,
+    request_id: String,
+    decision: ApprovalChoice,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventsParams {
+    turn_id: String,
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
 fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, HubError> {
     serde_json::to_value(v).map_err(|e| HubError::internal(e.to_string()))
 }
 
-fn call(hub: &ProviderHub, method: &str, raw: Option<Value>) -> Result<Value, RpcError> {
+fn call(
+    state: &ServerState,
+    hub: &Arc<ProviderHub>,
+    method: &str,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    let turns = &state.turns;
     let r = match method {
+        "provider.account.setup.check" => {
+            hub.setup_check(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        "provider.account.login.start" => {
+            hub.login_start(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        "provider.account.login.status" => {
+            let p: LoginStatusParams = params(raw)?;
+            hub.login_status(p.login_id.as_deref(), p.instance_id.as_deref())
+        }
+        "provider.account.login.cancel" => {
+            hub.login_cancel(&params::<LoginIdParams>(raw)?.login_id)
+        }
+        "provider.account.models.refresh" => {
+            hub.models_refresh(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        "provider.turn.start" => turns.start(hub.clone(), params::<TurnStartSpec>(raw)?, None),
+        "provider.turn.steer" => {
+            let p: SteerParams = params(raw)?;
+            turns.steer(&p.turn_id, &p.input)
+        }
+        "provider.turn.cancel" => turns.cancel(&params::<TurnIdParams>(raw)?.turn_id),
+        "provider.turn.approval.respond" => {
+            let p: ApprovalRespondParams = params(raw)?;
+            turns.respond(&p.turn_id, &p.request_id, p.decision, p.reason.as_deref())
+        }
+        "provider.turn.events" => {
+            let p: EventsParams = params(raw)?;
+            turns.events(
+                &p.turn_id,
+                p.after_seq,
+                p.limit.unwrap_or(256),
+                std::time::Duration::from_millis(p.wait_ms.unwrap_or(0)),
+            )
+        }
+        "provider.turn.list" => Ok(turns.list()),
         "provider.account.register" => hub.register(params::<RegisterSpec>(raw)?),
         "provider.account.list" => Ok(hub.list(params::<ListParams>(raw)?.include_removed)),
         "provider.account.remove" => {
@@ -138,19 +240,54 @@ fn call(hub: &ProviderHub, method: &str, raw: Option<Value>) -> Result<Value, Rp
     r.map_err(hub_error)
 }
 
+fn hub_of(state: &ServerState) -> Result<Arc<ProviderHub>, RpcError> {
+    state.providers.clone().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Internal,
+            "provider accounts are unavailable: provider state failed to open at daemon start",
+        )
+    })
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
-    let hub = state.providers.clone().ok_or_else(|| {
-        RpcError::new(
-            ErrorCode::Internal,
-            "provider accounts are unavailable: provider state failed to open at daemon start",
-        )
-    })?;
+    let hub = hub_of(state)?;
     let method = method.to_owned();
-    match tokio::task::spawn_blocking(move || call(&hub, &method, raw)).await {
+    let state = state.clone();
+    match tokio::task::spawn_blocking(move || call(&state, &hub, &method, raw)).await {
+        Ok(r) => r,
+        Err(_) => Err(RpcError::new(ErrorCode::Internal, "provider task failed")),
+    }
+}
+
+/// `provider.turn.start` from a connection: like [`dispatch`], plus live
+/// `provider.turn.event` notifications to that connection. A slow or closed connection only
+/// loses notifications (never blocks the turn); `provider.turn.events` still has everything.
+pub(crate) async fn start_turn(
+    state: &Arc<ServerState>,
+    out: Outbox,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    let hub = hub_of(state)?;
+    let spec: TurnStartSpec = params(raw)?;
+    let notify: TurnNotifier = Arc::new(move |turn_id: &str, e: &BufferedEvent| {
+        out.try_notify(
+            TURN_EVENT_NOTIFICATION,
+            serde_json::json!({"turn_id": turn_id, "seq": e.seq, "at_ms": e.at_ms, "event": e.event}),
+        );
+    });
+    let state = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        state
+            .turns
+            .start(hub, spec, Some(notify))
+            .map_err(hub_error)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "provider task failed")),
     }

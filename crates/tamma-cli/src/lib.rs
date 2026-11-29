@@ -91,7 +91,10 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             },
             Some(Command::Inbox(args)) => commands::inbox(&ctx, &args).await,
             Some(Command::Dial(args)) => commands::dial(&ctx, &args).await,
-            Some(Command::Accounts(args)) => commands::accounts(&ctx, &args).await,
+            Some(Command::Accounts(args)) => match &args.action {
+                None => commands::accounts(&ctx, &args).await,
+                Some(action) => ops::accounts_action(&ctx, action).await,
+            },
             Some(Command::Quotas(args)) => ops::quotas(&ctx, &args).await,
             Some(Command::Cost(args)) => ops::cost(&ctx, &args).await,
             Some(Command::Threads(args)) => match args.action {

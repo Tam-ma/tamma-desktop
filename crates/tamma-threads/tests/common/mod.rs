@@ -105,6 +105,7 @@ impl Fx {
                     factory: factory.clone(),
                     clock: Arc::new(SystemClock),
                     ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                    default_mcp_servers: Vec::new(),
                 },
                 Arc::new(|_| {}),
             )

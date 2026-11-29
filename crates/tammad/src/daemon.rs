@@ -77,6 +77,45 @@ pub struct DaemonConfig {
     pub native_consent_executable: Option<PathBuf>,
     /// D2-6 self-healing thresholds and watchdog period.
     pub health: crate::telemetry::HealthConfig,
+    /// Inject the `tamma mcp` control-plane bridge into every provider turn when
+    /// `providers.default_mcp_servers` is empty and the `tamma` CLI can be located (Wave 13D).
+    pub inject_tamma_mcp: bool,
+}
+
+/// Environment variable naming the `tamma` CLI used for the injected MCP bridge.
+pub const TAMMA_CLI_ENV: &str = "TAMMA_CLI_BIN";
+
+/// Locates the `tamma` CLI: an explicit (non-empty) path first, else a `tamma` executable
+/// next to `current_exe` (or `current_exe` itself when it is the CLI).
+pub fn resolve_tamma_cli(
+    explicit: Option<std::ffi::OsString>,
+    current_exe: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let exe = current_exe?;
+    let name = if cfg!(windows) { "tamma.exe" } else { "tamma" };
+    if exe.file_name().is_some_and(|n| n == name) {
+        return Some(exe);
+    }
+    let sibling = exe.parent()?.join(name);
+    sibling.is_file().then_some(sibling)
+}
+
+/// The `tamma mcp` stdio server bound to this state root, as injected into provider turns.
+///
+/// Same argv as `tamma_mcp::tamma_mcp_spec` (which depends on this crate, so it cannot be
+/// reused here): attach-only (`--no-bootstrap`), all read-only tools.
+pub fn tamma_mcp_spec(
+    cli: &std::path::Path,
+    root: &StateRoot,
+) -> tamma_providers::driver::McpServerSpec {
+    tamma_providers::driver::McpServerSpec::new("tamma", cli.to_string_lossy())
+        .arg("--home")
+        .arg(root.path().to_string_lossy())
+        .arg("--no-bootstrap")
+        .arg("mcp")
 }
 
 /// Environment variable naming the consent-surface executable (see
@@ -121,6 +160,7 @@ impl DaemonConfig {
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
             native_consent_executable: None,
             health: crate::telemetry::HealthConfig::default(),
+            inject_tamma_mcp: true,
             state_root,
         }
     }
@@ -224,7 +264,17 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     pty.set_event_sink(crate::ipc::terminal_event_sink(store.clone()));
     server_state.pty = pty;
     server_state.workspace = workspace;
-    server_state.providers = open_providers(&store, config.providers.clone()).await;
+    let mut provider_config = config.providers.clone();
+    if config.inject_tamma_mcp && provider_config.default_mcp_servers.is_empty() {
+        let cli = resolve_tamma_cli(
+            std::env::var_os(TAMMA_CLI_ENV),
+            std::env::current_exe().ok(),
+        );
+        if let Some(cli) = cli {
+            provider_config.default_mcp_servers = vec![tamma_mcp_spec(&cli, &config.state_root)];
+        }
+    }
+    server_state.providers = open_providers(&store, provider_config).await;
     server_state.workflows = open_workflows(
         &store,
         &config,
@@ -710,6 +760,8 @@ async fn serve(
 
     tracing::info!("draining connections");
     tracker.close();
+    // Live provider turns end now: pending approvals deny (fail closed), workers wind down.
+    state.turns.cancel_all();
     if tokio::time::timeout(config.drain_timeout, tracker.wait())
         .await
         .is_err()
@@ -741,4 +793,47 @@ async fn serve(
     listener.cleanup();
     lock.release();
     tracing::info!("tammad stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tamma_cli_resolution_prefers_explicit_then_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let explicit = dir.path().join("custom-tamma");
+        assert_eq!(
+            resolve_tamma_cli(Some(explicit.clone().into_os_string()), None),
+            Some(explicit)
+        );
+        // Empty explicit values are ignored; no sibling means no injection.
+        let exe = dir.path().join(if cfg!(windows) {
+            "tammad.exe"
+        } else {
+            "tammad"
+        });
+        assert_eq!(
+            resolve_tamma_cli(Some(std::ffi::OsString::new()), Some(exe.clone())),
+            None
+        );
+        let cli = dir
+            .path()
+            .join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
+        std::fs::write(&cli, b"").unwrap();
+        assert_eq!(resolve_tamma_cli(None, Some(exe)), Some(cli.clone()));
+        // The CLI itself hosting the daemon resolves to itself.
+        assert_eq!(
+            resolve_tamma_cli(None, Some(cli.clone())),
+            Some(cli.clone())
+        );
+
+        let root = StateRoot::open(dir.path()).unwrap();
+        let spec = tamma_mcp_spec(&cli, &root);
+        assert_eq!(spec.name, "tamma");
+        assert_eq!(spec.args.first().map(String::as_str), Some("--home"));
+        assert_eq!(spec.args.last().map(String::as_str), Some("mcp"));
+        assert!(spec.args.iter().any(|a| a == "--no-bootstrap"));
+        assert!(spec.env.is_empty());
+    }
 }

@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use tamma_core::CommandId;
 
 use crate::cli::{
-    ConfigAction, CostArgs, DevicesAction, ImportArgs, LawhAction, PairArgs, QuotasArgs,
-    RespondOption, RunArgs, StopArgs, ThreadsAction,
+    AccountsAction, ConfigAction, CostArgs, DevicesAction, ImportArgs, LawhAction, PairArgs,
+    QuotasArgs, RespondOption, RunArgs, StopArgs, ThreadsAction,
 };
 use crate::commands::{Ctx, Outcome};
 use crate::exit::{CliError, Exit};
@@ -528,6 +528,255 @@ pub async fn inbox_respond(
     ))
 }
 
+// ── accounts setup / login / models / probe (Wave 13D) ──────────────────────────────────────
+
+/// `tamma accounts <action>`.
+pub async fn accounts_action(ctx: &Ctx, action: &AccountsAction) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "providers", "`tamma accounts`")?;
+    match action {
+        AccountsAction::Setup { id } => account_setup(&mut s, id).await,
+        AccountsAction::Login {
+            id,
+            no_wait,
+            status,
+            timeout,
+        } => account_login(&mut s, id, *no_wait, *status, *timeout).await,
+        AccountsAction::Models { id, refresh } => account_models(&mut s, id, *refresh).await,
+        AccountsAction::Probe { id } => account_probe(&mut s, id).await,
+    }
+}
+
+async fn account_setup(s: &mut Session, id: &str) -> Result<Outcome, CliError> {
+    let v = format::redacted_leaves(
+        &s.client
+            .call("provider.account.setup.check", json!({"instance_id": id}))
+            .await?,
+    );
+    let ready = v["ready"] == true;
+    let mut human = format!(
+        "{} · {} · {}",
+        cell(&v, &["instance_id"]),
+        cell(&v, &["provider"]),
+        if ready { "ready" } else { "needs setup" }
+    );
+    if let Some(b) = v.get("binary").filter(|b| b.is_object()) {
+        let _ = write!(
+            human,
+            "\n  binary    {} {}",
+            cell(b, &["program"]),
+            cell(b, &["version", "detail"])
+        );
+    }
+    if let Some(e) = v.get("endpoint").filter(|e| e.is_object()) {
+        let _ = write!(human, "\n  endpoint  {}", cell(e, &["base_url", "detail"]));
+    }
+    let _ = write!(
+        human,
+        "\n  sign-in   {} ({})",
+        cell(&v["auth"], &["state"]),
+        cell(&v["auth"], &["detail"])
+    );
+    let steps = array(&v, "steps");
+    for st in &steps {
+        let done = st["done"] == true;
+        let _ = write!(
+            human,
+            "\n  [{}] {} — {}",
+            if done { "x" } else { " " },
+            cell(st, &["title"]),
+            cell(st, &["detail"])
+        );
+    }
+    Ok(Outcome::ok("accounts.setup", json!({"setup": v}), human))
+}
+
+fn login_line(login: &Value) -> String {
+    let mut line = format!(
+        "sign-in {} · {}",
+        cell(login, &["login_id"]),
+        cell(login, &["status"])
+    );
+    let detail = cell(login, &["detail"]);
+    if detail != "-" {
+        let _ = write!(line, " · {detail}");
+    }
+    line
+}
+
+async fn account_login(
+    s: &mut Session,
+    id: &str,
+    no_wait: bool,
+    status_only: bool,
+    timeout_secs: u64,
+) -> Result<Outcome, CliError> {
+    let mut login = if status_only {
+        s.client
+            .call("provider.account.login.status", json!({"instance_id": id}))
+            .await?["login"]
+            .clone()
+    } else {
+        s.client
+            .call("provider.account.login.start", json!({"instance_id": id}))
+            .await?["login"]
+            .clone()
+    };
+    let login_id = login["login_id"].as_str().unwrap_or_default().to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut shown = false;
+    loop {
+        // The device-flow page and code are meant for the operator; show them once, on stderr.
+        if !shown && (login.get("verification_uri").is_some() || login.get("user_code").is_some()) {
+            shown = true;
+            let mut msg = String::from("Finish signing in");
+            if let Some(uri) = login["verification_uri"].as_str() {
+                let _ = write!(msg, " at {}", format::clean(uri));
+            }
+            if let Some(user_code) = login["user_code"].as_str() {
+                let _ = write!(msg, " with code {}", format::clean(user_code));
+            }
+            eprintln!("{msg}");
+        }
+        let pending = login["status"] == "pending";
+        if !pending || no_wait || status_only || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        login = s
+            .client
+            .call(
+                "provider.account.login.status",
+                json!({"login_id": login_id}),
+            )
+            .await?["login"]
+            .clone();
+    }
+    let login = format::redacted_leaves(&login);
+    let exit = match login["status"].as_str() {
+        Some("completed") => Exit::Ok,
+        Some("pending") if no_wait || status_only => Exit::Ok,
+        Some("pending") => Exit::Unavailable,
+        Some(_) => Exit::Auth,
+        None => Exit::NotFound,
+    };
+    let human = if login.is_null() {
+        "no sign-in attempt recorded for this account".to_owned()
+    } else {
+        login_line(&login)
+    };
+    Ok(Outcome::with_exit(
+        "accounts.login",
+        json!({"login": login}),
+        human,
+        exit,
+    ))
+}
+
+async fn account_models(s: &mut Session, id: &str, refresh: bool) -> Result<Outcome, CliError> {
+    let (models, changed) = if refresh {
+        let v = s
+            .client
+            .call(
+                "provider.account.models.refresh",
+                json!({"instance_id": id}),
+            )
+            .await?;
+        (v["models"].clone(), v.get("changed").cloned())
+    } else {
+        let v = s
+            .client
+            .call("provider.account.status", json!({"instance_id": id}))
+            .await?;
+        (v["account"]["models"].clone(), None)
+    };
+    let list: Vec<String> = models
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(format::clean)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut human = if list.is_empty() {
+        "no models recorded (try `--refresh`)".to_owned()
+    } else {
+        list.join("\n")
+    };
+    if changed == Some(Value::Bool(true)) {
+        human.push_str("\n(catalog updated)");
+    }
+    Ok(Outcome::ok(
+        "accounts.models",
+        json!({"instance_id": id, "models": list, "refreshed": refresh, "changed": changed}),
+        human,
+    ))
+}
+
+/// Tier of a usage window by provenance: 1 live probe, 2 observed telemetry, 3 local plan.
+pub fn window_tier(w: &Value) -> u8 {
+    match w["provenance"].as_str() {
+        Some("passive_telemetry") => 2,
+        Some("local_plan_limit") => 3,
+        _ => 1,
+    }
+}
+
+async fn account_probe(s: &mut Session, id: &str) -> Result<Outcome, CliError> {
+    let v = format::redacted_leaves(
+        &s.client
+            .call("provider.quota.probe", json!({"instance_id": id}))
+            .await?,
+    );
+    let usage = &v["usage"];
+    let windows = array(usage, "windows");
+    let mut human = format!(
+        "{} · {}",
+        cell(usage, &["instance_id"]),
+        cell(usage, &["status"])
+    );
+    if usage["probe_supported"] == false {
+        human.push_str(" · no quiet quota endpoint (Tier 1 unsupported)");
+    }
+    for tier in 1..=3_u8 {
+        let rows: Vec<Vec<String>> = windows
+            .iter()
+            .filter(|w| window_tier(w) == tier)
+            .map(|w| {
+                let pct = w["used_percent"]
+                    .as_f64()
+                    .map_or_else(|| "-".to_owned(), |p| format!("{p:.0}%"));
+                vec![
+                    cell(w, &["label", "id"]),
+                    cell(w, &["kind"]),
+                    pct,
+                    cell(w, &["resets_at_ms"]),
+                ]
+            })
+            .collect();
+        let name = match tier {
+            1 => "Tier 1 · Live",
+            2 => "Tier 2 · Observed",
+            _ => "Tier 3 · Local Plan",
+        };
+        let _ = write!(human, "\n{name}");
+        if rows.is_empty() {
+            human.push_str("\n  (none)");
+        } else {
+            let _ = write!(
+                human,
+                "\n{}",
+                format::table(&["WINDOW", "KIND", "USED", "RESETS (ms)"], &rows)
+            );
+        }
+    }
+    if let Some(rt) = usage.get("runtime").filter(|r| r.is_object()) {
+        let _ = write!(human, "\nruntime {}", format::clean(&rt.to_string()));
+    }
+    Ok(Outcome::ok("accounts.probe", json!({"probe": v}), human))
+}
+
 // ── quotas / cost ───────────────────────────────────────────────────────────────────────────
 
 pub async fn quotas(ctx: &Ctx, args: &QuotasArgs) -> Result<Outcome, CliError> {
@@ -537,7 +786,7 @@ pub async fn quotas(ctx: &Ctx, args: &QuotasArgs) -> Result<Outcome, CliError> {
     if let Some(i) = &args.instance {
         p["instance_id"] = json!(i);
     }
-    let v = format::redacted(&s.client.call("provider.quota.snapshot", p).await?);
+    let v = format::redacted_leaves(&s.client.call("provider.quota.snapshot", p).await?);
     let mut rows = Vec::new();
     for acct in array(&v, "accounts")
         .into_iter()

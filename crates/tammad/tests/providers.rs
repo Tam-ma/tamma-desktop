@@ -44,6 +44,7 @@ async fn start(home: &Home, factory: &Arc<ScriptedFactory>) -> RunningDaemon {
         factory: factory.clone(),
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(canaries()),
+        default_mcp_servers: Vec::new(),
     };
     tammad::start(config).await.unwrap()
 }
@@ -114,6 +115,8 @@ fn weekly(pct: f64, at: i64) -> UsageSnapshot {
         ],
         reset_credits: vec![],
         zero_spend_cap: None,
+        source: tamma_providers::usage::Provenance::UpstreamProbe,
+        runtime: None,
     }
 }
 

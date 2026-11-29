@@ -63,14 +63,63 @@ A pure-Rust MCP stdio server: JSON-RPC 2.0, one message per line, with `initiali
 * **Read-only, capability-gated.** Every tool is a read (`readOnlyHint`). `--tools a,b` or `TAMMA_MCP_TOOLS` restricts the exposed set. Disabled tools are neither listed nor callable, and arguments are validated against a per-tool allowlist before anything reaches the daemon.
 * **No secret leakage.** Results are scrubbed: credential-shaped keys (`*token*`, `*secret*`, `*password*`, `*credential*`, `api_key`, …) are replaced, string values go through the shared redactor, and output is bounded.
 * **Injection helper.** `tamma_mcp::tamma_mcp_spec(tamma_exe, home, policy)` builds the `McpServerSpec` (`tamma --home <home> --no-bootstrap mcp [--tools …]`) to place on a `DriverContext` or `TurnRequest`.
+* **Daemon auto-injection (Wave 13D).** `HubConfig::default_mcp_servers` is copied onto every driver context. At start, `tammad` fills it with the same `tamma mcp` spec when the list is empty, `DaemonConfig::inject_tamma_mcp` is on (the default) and the CLI can be located: `TAMMA_CLI_BIN`, else a `tamma` executable next to the daemon binary. If no CLI is found, nothing is injected.
 
 ## 5. Daemon consent executable
 
 `tammad --consent-executable <PATH>` (or `TAMMA_CONSENT_EXECUTABLE`; the flag wins, empty values are ignored) sets `DaemonConfig::native_consent_executable`. Only peers running exactly that executable (the Desktop app) can grant human consent for native methods. `tamma daemon run` honours the environment variable too.
 
-## 6. Verification
+## 6. Quiet probes, guided setup and live turns (Wave 13D)
+
+### Tier-1 probes and model discovery (`crates/tamma-providers/src/probers.rs`)
+
+Each probe is a single read-only request, made only when someone explicitly runs `provider.quota.probe` or `provider.account.models.refresh`. Background checks never start a probe or a sign-in.
+
+| Driver | Probe (`probe_usage`) | Discovery (`discover_models`) |
+|---|---|---|
+| OpenRouter | `GET /v1/auth/key`: a `credits` window from `limit` / `limit_remaining` / `limit_reset`, the zero-spend cap and runtime spend | `GET /v1/models` |
+| Ollama | `GET /api/version` + `/api/ps`: runtime metadata (version, loaded models, VRAM). The snapshot is sparse, so Tier 1 is never cleared | `GET /api/tags` |
+| LM Studio | `GET /v1/models`: runtime metadata | `GET /v1/models` |
+| Anthropic / OpenAI APIs | `GET /v1/models`, with rate-limit headers rolled up as `source: "passive_telemetry"`. These are Tier-2 windows; Tier 1 stays unsupported and nothing is cleared | `GET /v1/models` |
+| Codex (app-server) | `account/rateLimits/read` (primary / secondary / individual windows, reset credits) | paged `model/list` |
+| ACP agents (Antigravity, …) | the quota method advertised in `agentCapabilities._meta`, if any | models advertised at `initialize` |
+| Claude Code | the official `claude auth status`. Signed-out maps to `AuthExpired`; otherwise the probe reports `Unsupported` | — |
+
+A transport without a quiet endpoint (Codex `exec`, missing app-server methods) returns `Unsupported`. This keeps Tier 2 and Tier 3 intact.
+
+### Setup and official sign-in (`crates/tamma-providers/src/setup.rs`)
+
+* **`provider.account.setup.check`** reports binary presence and version, the isolated profile, the endpoint, the sign-in state (via a bounded official status command), the login method and ordered setup steps.
+* **`provider.account.login.start`** runs the provider's own sign-in flow in the background, inside the account's isolated profile:
+  * CLI drivers run their official login command (`claude auth login`, `codex login`, …).
+  * ACP drivers run `authenticate`.
+  * HTTP drivers validate the already-bound credential against the endpoint.
+* **`provider.account.login.status`** reports the attempt as `pending`, `completed`, `failed` or `cancelled`. While pending it can carry the verification page (https or loopback only, with sensitive query strings dropped) and the one-time device code. Neither is persisted to the event store.
+* `AuthRequired` clears only on a verified completion, and only if the credential generation is unchanged.
+
+### Streaming turn RPCs (`crates/tamma-providers/src/turns.rs`, `crates/tammad/src/ipc/providers.rs`)
+
+`provider.turn.start` returns a `turn_id` immediately. An `ActiveTurnRegistry` then runs the turn on a worker thread through the streaming driver contract.
+
+* **Events.** Every driver event is buffered with a sequence number. The starting connection also receives `provider.turn.event` notifications on a best-effort basis (dropped when the connection is slow). Any client can page through events with `provider.turn.events` (`after_seq`, `limit`, optional `wait_ms` long-poll), which also returns pending approvals and the final result.
+* **Steering and cancellation.** `provider.turn.steer` queues steering text and `provider.turn.cancel` cancels the turn.
+* **Approvals.** `provider.turn.approval.respond` answers `allow_once`, `allow_session` or `deny`. An approval is answerable as soon as it is announced. It fails closed: when its bound passes (default 5 min), when the turn is cancelled or ends, or when the channel closes.
+* **Persistence.** Lifecycle events are recorded as the non-projected `PROVIDER_RUN.TURN.STREAMED` type. Tool inputs and outputs are stored as byte counts only, and text deltas stay ephemeral.
+* **Compatibility.** `provider.turn.run` is unchanged.
+
+### CLI and Desktop
+
+* **CLI.** `tamma accounts setup <id>`, `tamma accounts login <id> [--no-wait|--status]` (starts a sign-in, prints the device page and code on stderr, then polls), `tamma accounts models <id> [--refresh]` and `tamma accounts probe <id>` (windows grouped as Tier 1 Live / Tier 2 Observed / Tier 3 Local Plan).
+* **Desktop.** Typed `DaemonOp` variants (`provider_setup_check`, `provider_login_start`, `provider_login_status`, `provider_models_refresh`, `provider_quota_probe`, `provider_turn_start`, `provider_turn_steer`, `provider_turn_cancel`, `provider_approval_respond`, `provider_turn_events`) use `deny_unknown_fields` and carry only ids and operator text. No credential field exists, and the shared daemon link never long-polls. The account drawer hosts the guided Account Connection panel, and the Interactive Approval Card answers pending tool requests.
+
+## 7. Verification
 
 * Mock-peer tests for both wires (in-process, every OS): streaming deltas, tool calls, rate limits, usage, allow/session/deny approvals, fail-closed approvals, `AskUserQuestion`, unknown control requests, cooperative and forced cancellation, steering, resume/fork/MCP argv, quota/auth/context/rate-limit normalization, the single-line JSON fallback, and the bridge handshake/approval/interrupt/error frames.
 * A Unix-only real-spawn smoke test runs a `/bin/sh` mock `claude` through the isolated launch env. It checks argv, the private `CLAUDE_CONFIG_DIR`, prompt-on-stdin and MCP config cleanup.
 * `tamma-mcp`: JSON-RPC round trips against a fake control plane, a live in-process `tammad` round trip (Unix), and a real `tamma mcp` binary stdio test.
 * `@tamma/claude-sdk-bridge`: vitest suite against a mocked SDK module (no network or credentials).
+* Wave 13D:
+  * loopback HTTP probe and discovery tests for OpenRouter, Ollama, LM Studio, Anthropic and OpenAI (`crates/tamma-providers/tests/probers.rs`);
+  * daemon IPC journeys covering start → events → approval → respond → steer → completed, cancel, fail-closed approval timeout, setup check, sign-in start/status, model refresh and MCP injection (`crates/tammad/tests/provider_turns.rs`);
+  * the `tamma accounts` subcommands (`crates/tamma-cli/tests/accounts.rs`);
+  * Desktop op and component tests.

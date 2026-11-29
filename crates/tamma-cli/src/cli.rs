@@ -223,6 +223,44 @@ pub struct AccountsArgs {
     /// Include session/weekly/monthly usage windows.
     #[arg(long)]
     pub usage: bool,
+
+    #[command(subcommand)]
+    pub action: Option<AccountsAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AccountsAction {
+    /// Check binary, isolated profile, sign-in and endpoint, with the next setup steps.
+    Setup {
+        /// Provider instance id.
+        id: String,
+    },
+    /// Sign in with the provider's official login flow, in the account's isolated profile.
+    Login {
+        /// Provider instance id.
+        id: String,
+        /// Return right after starting (poll later with `tamma accounts login <id> --status`).
+        #[arg(long, conflicts_with = "status")]
+        no_wait: bool,
+        /// Only report the latest sign-in attempt; never starts one.
+        #[arg(long)]
+        status: bool,
+        /// Give up waiting after this many seconds (the sign-in keeps running in the daemon).
+        #[arg(long, default_value_t = 900, value_name = "SECS")]
+        timeout: u64,
+    },
+    /// Show the account's model catalog; `--refresh` asks the provider for it explicitly.
+    Models {
+        /// Provider instance id.
+        id: String,
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Run one quiet quota probe and print the Tier 1 / 2 / 3 windows.
+    Probe {
+        /// Provider instance id.
+        id: String,
+    },
 }
 
 #[derive(Debug, Args)]

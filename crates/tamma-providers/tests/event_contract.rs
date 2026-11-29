@@ -44,6 +44,8 @@ fn weekly(pct: f64, at: i64, credits: Vec<ResetCredit>) -> UsageSnapshot {
         }],
         reset_credits: credits,
         zero_spend_cap: None,
+        source: Provenance::UpstreamProbe,
+        runtime: None,
     }
 }
 
@@ -102,6 +104,7 @@ fn every_emitted_event_is_accepted_by_the_store() {
             factory: factory.clone(),
             clock: Arc::new(SystemClock),
             ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+            default_mcp_servers: Vec::new(),
         },
         sink,
     )

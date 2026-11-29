@@ -1,0 +1,210 @@
+/**
+ * Demo daemon for the Wave 13D provider setup / official sign-in / streaming turn ops. The
+ * responses use tammad's exact wire shapes (`provider.account.setup.check`,
+ * `provider.account.login.*`, `provider.account.models.refresh`, `provider.turn.*`), so the
+ * normalizers in `lib/usage/provider-setup` run identically against demo and live data. The
+ * demo never asks for, stores or returns a credential.
+ */
+import type { DaemonOp } from "./daemon-ops";
+import { TransportError } from "./transport";
+
+type ProviderOp = Extract<
+  DaemonOp,
+  {
+    op:
+      | "provider_setup_check"
+      | "provider_login_start"
+      | "provider_login_status"
+      | "provider_models_refresh"
+      | "provider_turn_start"
+      | "provider_turn_steer"
+      | "provider_turn_cancel"
+      | "provider_approval_respond"
+      | "provider_turn_events";
+  }
+>;
+
+interface DemoLogin {
+  login_id: string;
+  instance_id: string;
+  method: string;
+  status: "pending" | "completed" | "failed" | "cancelled";
+  verification_uri?: string;
+  user_code?: string;
+  detail: string;
+  verified: boolean;
+  started_at_ms: number;
+  polls: number;
+}
+
+interface DemoTurn {
+  turn_id: string;
+  workflow_id: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  events: { seq: number; at_ms: number; event: Record<string, unknown> }[];
+  pending: { request: Record<string, unknown>; requested_at_ms: number; expires_at_ms: number }[];
+  result: Record<string, unknown> | null;
+}
+
+export class DemoProviders {
+  private signedIn = new Set<string>(["claude-max"]);
+  private logins = new Map<string, DemoLogin>();
+  private turns = new Map<string, DemoTurn>();
+  private next = 1;
+
+  constructor(private readonly now: () => number) {}
+
+  handle(op: ProviderOp): unknown {
+    switch (op.op) {
+      case "provider_setup_check":
+        return this.setup(op.instance_id);
+      case "provider_login_start":
+        return this.loginStart(op.instance_id);
+      case "provider_login_status":
+        return this.loginStatus(op.login_id, op.instance_id);
+      case "provider_models_refresh":
+        return { instance_id: op.instance_id, models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"], changed: false, config_generation: 1 };
+      case "provider_turn_start":
+        return this.turnStart(op.workflow_id, op.input);
+      case "provider_turn_steer": {
+        const t = this.turn(op.turn_id);
+        if (t.status !== "running") throw new TransportError("DAEMON.CONFLICT", "the turn has finished");
+        this.push(t, { type: "steer_queued", bytes: op.input.length });
+        return { turn_id: t.turn_id, queued: true };
+      }
+      case "provider_turn_cancel": {
+        const t = this.turn(op.turn_id);
+        const running = t.status === "running";
+        if (running) this.finish(t, "cancelled");
+        return { turn_id: t.turn_id, cancelled: running };
+      }
+      case "provider_approval_respond": {
+        const t = this.turn(op.turn_id);
+        const i = t.pending.findIndex((p) => p.request["request_id"] === op.request_id);
+        if (i < 0) throw new TransportError("DAEMON.NOT_FOUND", "no pending approval with that request_id (it may have timed out)");
+        t.pending.splice(i, 1);
+        const decision = op.decision === "deny" ? { decision: "deny", reason: op.reason ?? "denied by the operator" } : { decision: op.decision };
+        this.push(t, { type: "approval_resolved", request_id: op.request_id, decision, cause: "operator" });
+        this.push(t, { type: "tool_call_completed", call_id: "demo-call", output: op.decision === "deny" ? "denied" : "ok", is_error: op.decision === "deny" });
+        this.push(t, { type: "text_delta", text: op.decision === "deny" ? " Skipped the tool." : " Ran the tool." });
+        this.finish(t, "completed");
+        return { turn_id: t.turn_id, request_id: op.request_id, decision };
+      }
+      case "provider_turn_events": {
+        const t = this.turn(op.turn_id);
+        const after = op.after_seq ?? 0;
+        const page = t.events.filter((e) => e.seq > after).slice(0, op.limit ?? 256);
+        const last = page.at(-1)?.seq ?? after;
+        return {
+          turn_id: t.turn_id,
+          workflow_id: t.workflow_id,
+          status: t.status,
+          events: page,
+          next_after_seq: last,
+          has_more: (t.events.at(-1)?.seq ?? 0) > last,
+          gap: false,
+          dropped: 0,
+          pending_approvals: t.pending,
+          result: t.result,
+        };
+      }
+    }
+  }
+
+  private setup(id: string): unknown {
+    const signedIn = this.signedIn.has(id);
+    const pending = [...this.logins.values()].find((l) => l.instance_id === id && l.status === "pending") ?? null;
+    return {
+      instance_id: id,
+      driver: "claudeAgent",
+      provider: "claude",
+      family: "subscription_cli",
+      binary: { program: "claude", installed: true, version: "2.1.0", detail: "found on the isolated PATH" },
+      profile: { exists: true, writable: true },
+      auth: { state: signedIn ? "authenticated" : "required", method: signedIn ? "claude.ai" : null, detail: signedIn ? "signed in" : "not signed in" },
+      login: "official_cli",
+      models: 3,
+      ready: signedIn,
+      steps: [
+        { id: "binary", title: "Install the official CLI", detail: "claude 2.1.0", done: true },
+        { id: "profile", title: "Isolated profile", detail: "private to this account", done: true },
+        { id: "sign_in", title: "Sign in", detail: signedIn ? "signed in" : "run the official sign-in in the account's private profile", done: signedIn },
+      ],
+      instance_state: signedIn ? "active" : "auth_required",
+      health: { status: "healthy", detail: "demo" },
+      pending_login: pending ? this.view(pending) : null,
+    };
+  }
+
+  private view(l: DemoLogin): Record<string, unknown> {
+    const { polls: _polls, ...rest } = l;
+    return rest;
+  }
+
+  private loginStart(id: string): unknown {
+    const existing = [...this.logins.values()].find((l) => l.instance_id === id && l.status === "pending");
+    if (existing) return { login: this.view(existing), started: false };
+    const l: DemoLogin = {
+      login_id: `login-${this.next++}`,
+      instance_id: id,
+      method: "official_cli",
+      status: "pending",
+      verification_uri: "https://example.com/device",
+      user_code: "DEMO-1234",
+      detail: "waiting for the browser sign-in",
+      verified: false,
+      started_at_ms: this.now(),
+      polls: 0,
+    };
+    this.logins.set(l.login_id, l);
+    return { login: this.view(l), started: true };
+  }
+
+  private loginStatus(loginId?: string, instanceId?: string): unknown {
+    const l = loginId ? this.logins.get(loginId) : [...this.logins.values()].reverse().find((x) => x.instance_id === instanceId);
+    if (!l) {
+      if (loginId) throw new TransportError("DAEMON.NOT_FOUND", "unknown sign-in");
+      return { login: null, instance_state: null };
+    }
+    if (l.status === "pending" && ++l.polls >= 2) {
+      l.status = "completed";
+      l.verified = true;
+      l.detail = "signed in";
+      this.signedIn.add(l.instance_id);
+    }
+    return { login: this.view(l), instance_state: this.signedIn.has(l.instance_id) ? "active" : "auth_required" };
+  }
+
+  private turn(id: string): DemoTurn {
+    const t = this.turns.get(id);
+    if (!t) throw new TransportError("DAEMON.NOT_FOUND", `unknown turn \`${id}\``);
+    return t;
+  }
+
+  private push(t: DemoTurn, event: Record<string, unknown>): void {
+    const seq = (t.events.at(-1)?.seq ?? 0) + 1;
+    t.events.push({ seq, at_ms: this.now(), event });
+  }
+
+  private finish(t: DemoTurn, status: DemoTurn["status"]): void {
+    t.pending = [];
+    t.status = status;
+    t.result = { status, workflow_id: t.workflow_id };
+    this.push(t, { type: "turn_finished", status, result: t.result });
+  }
+
+  private turnStart(workflowId: string, input: string): unknown {
+    if ([...this.turns.values()].some((t) => t.workflow_id === workflowId && t.status === "running")) {
+      throw new TransportError("DAEMON.CONFLICT", `workflow \`${workflowId}\` already has a live turn`);
+    }
+    const now = this.now();
+    const t: DemoTurn = { turn_id: `turn-${this.next++}`, workflow_id: workflowId, status: "running", events: [], pending: [], result: null };
+    this.turns.set(t.turn_id, t);
+    this.push(t, { type: "turn_started", turn_id: t.turn_id, workflow_id: workflowId, interactive: true, approval_timeout_ms: 300_000 });
+    this.push(t, { type: "text_delta", text: `Looking at: ${input.slice(0, 80)}.` });
+    const request = { request_id: `approval-${t.turn_id}`, tool_name: "Bash", input: { command: "pnpm test" }, tool_use_id: "demo-call" };
+    this.push(t, { type: "approval_requested", ...request });
+    t.pending.push({ request, requested_at_ms: now, expires_at_ms: now + 300_000 });
+    return { turn_id: t.turn_id, workflow_id: workflowId, status: "running", started_at_ms: now };
+  }
+}

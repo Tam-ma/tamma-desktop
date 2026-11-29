@@ -31,4 +31,6 @@ pub use extra_harnesses::{
 };
 pub use harness::{HarnessDriver, HarnessSpec, OfficialDriverFactory};
 pub use http_api::{HttpApi, HttpApiDriver, HttpLimits, OpenAiMode};
-pub use scripted::{Counters, RedeemMode, ScriptedAccount, ScriptedDriver, ScriptedFactory};
+pub use scripted::{
+    Counters, InteractiveTurn, RedeemMode, ScriptedAccount, ScriptedDriver, ScriptedFactory,
+};

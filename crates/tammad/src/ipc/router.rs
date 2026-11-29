@@ -102,6 +102,8 @@ pub struct ServerState {
     pub native_consent: super::ConsentProof,
     /// Canonical path of the consent-surface executable; `None` disables human consent.
     pub native_consent_executable: Option<std::path::PathBuf>,
+    /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
+    pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -113,6 +115,9 @@ impl ServerState {
         shutdown: CancellationToken,
         hello_timeout: Duration,
     ) -> Self {
+        let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
+            super::provider_event_sink(store.clone()),
+        ));
         ServerState {
             store,
             state_root,
@@ -134,6 +139,7 @@ impl ServerState {
             native: None,
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
+            turns,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),
@@ -205,6 +211,14 @@ impl Outbox {
             },
         };
         let _ = self.0.send(bytes).await;
+    }
+
+    /// Queues a notification without waiting; drops it when the connection is slow or closed.
+    pub(crate) fn try_notify(&self, method: &str, params: Value) -> bool {
+        match encode(&Notification::new(method, params)) {
+            Ok(bytes) => self.0.try_send(bytes).is_ok(),
+            Err(_) => false,
+        }
     }
 
     pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
@@ -493,8 +507,11 @@ impl Conn {
                 let peer = self.peer.clone();
                 let conn_id = self.conn_id;
                 tokio::spawn(async move {
-                    let result =
-                        dispatch(&state, &peer, conn_id, &request.method, request.params).await;
+                    let result = if request.method == "provider.turn.start" {
+                        super::providers::start_turn(&state, out.clone(), request.params).await
+                    } else {
+                        dispatch(&state, &peer, conn_id, &request.method, request.params).await
+                    };
                     out.respond(id, result).await;
                     drop(permit);
                 });
