@@ -805,3 +805,138 @@ fn oversized_frames_are_skipped_without_buffering() {
     let mut eof = BufReader::new(&b"no newline"[..]);
     assert!(!skip_line(&mut eof));
 }
+
+// --- turn restrictions (Wave 14D) ---------------------------------------------------------------
+
+fn restricted(tools: Option<&[&str]>, max_turns: Option<u16>) -> TurnRequest {
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "go");
+    req.allowed_tools = tools.map(|t| t.iter().map(|s| (*s).to_owned()).collect());
+    req.max_turns = max_turns;
+    req
+}
+
+#[test]
+fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let caps = ClaudeDriver::new().capabilities(&ctx);
+    assert!(caps.enforces_tool_allowlist && caps.enforces_max_turns);
+    assert!(caps.satisfies(Some(&["Read".to_owned()]), Some(3)));
+
+    let launch = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&["Read", "Grep"]), Some(3)))
+        .unwrap();
+    let args = &launch.args;
+    assert!(args.iter().any(|a| a == "--max-turns=3"), "{args:?}");
+    let tools = args.iter().position(|a| a == "--tools").expect("--tools");
+    assert_eq!(args[tools + 1], "Read,Grep");
+    let allowed = args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .expect("--allowedTools");
+    assert_eq!(args[allowed + 1], "Read,Grep");
+    assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(args.iter().any(|a| a == "--setting-sources=user"));
+    assert!(args.iter().any(|a| a == "--permission-mode=default"));
+    assert!(args.iter().any(|a| a.starts_with("--mcp-config=")));
+    // Still answered over stdio, so anything outside the allowlist reaches the session gate.
+    assert!(args.iter().any(|a| a == "--permission-prompt-tool=stdio"));
+
+    // `Some([])` = no tools at all: an explicit empty `--tools` value, nothing pre-approved.
+    let none = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&[]), Some(1)))
+        .unwrap();
+    let tools = none.args.iter().position(|a| a == "--tools").unwrap();
+    assert_eq!(none.args[tools + 1], "");
+    assert!(!none.args.iter().any(|a| a == "--allowedTools"));
+    assert!(none.args.iter().any(|a| a == "--max-turns=1"));
+
+    // Unrestricted turns are unchanged.
+    let free = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(None, None))
+        .unwrap();
+    assert!(!free.args.iter().any(|a| a.starts_with("--max-turns")
+        || a.starts_with("--setting-sources")
+        || a == "--tools"
+        || a == "--allowedTools"));
+
+    // Malformed restrictions never reach argv.
+    for bad in [
+        restricted(Some(&["Bash(rm -rf /)"]), Some(2)),
+        restricted(Some(&["--yolo x"]), None),
+        restricted(Some(&[""]), None),
+        restricted(None, Some(0)),
+    ] {
+        assert_eq!(
+            ClaudeDriver::new().prepare(&ctx, &bad).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+    }
+}
+
+#[test]
+fn agent_sdk_start_frame_carries_restrictions_only_when_restricted() {
+    let bridge = std::env::temp_dir().join("bridge.mjs");
+    let (_tmp, ctx) = context(json!({
+        "transport": "agent_sdk",
+        "bridge_command": bridge.to_string_lossy(),
+    }));
+    let launch = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&["Read"]), Some(3)))
+        .unwrap();
+    let start = &launch.opening[0];
+    assert_eq!(start["allowedTools"], json!(["Read"]));
+    assert_eq!(start["maxTurns"], 3);
+    let empty = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&[]), None))
+        .unwrap();
+    assert_eq!(empty.opening[0]["allowedTools"], json!([]));
+    assert!(empty.opening[0].get("maxTurns").is_none());
+    let free = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(None, None))
+        .unwrap();
+    assert!(free.opening[0].get("allowedTools").is_none());
+    assert!(free.opening[0].get("maxTurns").is_none());
+}
+
+#[test]
+fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
+    let (peer, _) = mock(|m| {
+        m.recv();
+        m.emit(can_use_tool("r1", "Bash"));
+        let a = m.recv();
+        assert_eq!(a["response"]["response"]["behavior"], "deny");
+        assert_eq!(
+            a["response"]["response"]["message"],
+            "the tool is not in this turn's allowlist"
+        );
+        m.emit(can_use_tool("r2", "Read"));
+        let b = m.recv();
+        assert_eq!(b["response"]["response"]["behavior"], "allow");
+        m.emit(ok_result("done"));
+        m.wait_eof();
+    });
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    let (_sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(move |_: &ApprovalRequest| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        ApprovalDecision::AllowOnce
+    })));
+    let wire = StreamJsonWire;
+    let allow = vec!["Read".to_owned()];
+    drive_session_restricted(
+        peer,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        Some(&allow),
+    )
+    .unwrap();
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "only the allowlisted tool reaches the operator"
+    );
+}

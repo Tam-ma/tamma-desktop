@@ -1703,3 +1703,117 @@ fn pi_session_grants_never_cover_free_text_dialogs() {
         .unwrap();
     assert_eq!(*seen.lock().unwrap(), vec!["u1", "u2", "b1"]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Turn restrictions (Wave 14D).
+// ---------------------------------------------------------------------------------------------
+
+fn restricted(model: &str, tools: Option<&[&str]>, max_turns: Option<u16>) -> TurnRequest {
+    let mut r = req(model, "summarize");
+    r.allowed_tools = tools.map(|t| t.iter().map(|s| (*s).to_owned()).collect());
+    r.max_turns = max_turns;
+    r
+}
+
+#[test]
+fn http_enforces_no_tools_and_one_turn_and_fails_closed_on_named_tools() {
+    let chunks = vec![
+        format!(
+            "{}\n",
+            json!({"model": "llama3", "message": {"role": "assistant", "content": "ok"}, "done": false})
+        ),
+        json!({"model": "llama3", "message": {"role": "assistant", "content": ""}, "done": true,
+               "prompt_eval_count": 3, "eval_count": 1})
+        .to_string(),
+    ];
+    let mut canned = Canned::sse(chunks);
+    canned.content_type = "application/x-ndjson";
+    let (base, rx) = serve(vec![canned]);
+    let (_t, ctx) = mk_ctx("ollama", json!({"base_url": base}), None);
+    let caps = http_driver(HttpApi::Ollama).capabilities(&ctx);
+    assert!(caps.enforces_tool_allowlist && caps.tool_allowlist_empty_only);
+    assert!(caps.enforces_max_turns);
+    assert!(caps.satisfies(Some(&[]), Some(1)));
+    assert!(!caps.satisfies(Some(&["read".to_owned()]), Some(3)));
+
+    // `Some([])` + `max_turns`: one completion, no tools payload.
+    let (_s, exec) = collecting();
+    let out = http_driver(HttpApi::Ollama)
+        .run_turn_streaming(&ctx, &restricted("llama3", Some(&[]), Some(1)), &exec)
+        .unwrap();
+    assert_eq!(out.output, "ok");
+    let rec = recorded(&rx);
+    assert!(rec.body.get("tools").is_none(), "no tools payload");
+
+    // A non-empty allowlist names harness tools HTTP cannot run: fail closed, no request.
+    for api in [
+        HttpApi::Anthropic,
+        HttpApi::OpenAi,
+        HttpApi::OpenRouter,
+        HttpApi::Ollama,
+        HttpApi::LmStudio,
+    ] {
+        let driver = match api {
+            HttpApi::Anthropic => "anthropicApi",
+            HttpApi::OpenAi => "openaiApi",
+            HttpApi::OpenRouter => "openrouter",
+            HttpApi::Ollama => "ollama",
+            HttpApi::LmStudio => "lmstudio",
+        };
+        let (_t, ctx) = mk_ctx(driver, json!({"base_url": base}), Some(CANARY));
+        let (sink, exec) = collecting();
+        let e = http_driver(api)
+            .run_turn_streaming(&ctx, &restricted("m", Some(&["read"]), Some(3)), &exec)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported, "{api:?}");
+        assert!(matches!(
+            sink.events().last(),
+            Some(TurnEvent::TurnFailed(_))
+        ));
+        let e = http_driver(api)
+            .run_turn_streaming(&ctx, &restricted("m", None, Some(0)), &exec)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported, "{api:?}: max_turns 0");
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "no HTTP request was made for a rejected restricted turn"
+    );
+}
+
+#[test]
+fn extra_harnesses_fail_closed_on_restricted_turns_before_connecting() {
+    for (h, driver) in [
+        (ExtraHarness::OpenCode, "opencode"),
+        (ExtraHarness::Pi, "pi"),
+        (ExtraHarness::Cursor, "cursor"),
+        (ExtraHarness::Gemini, "gemini"),
+    ] {
+        let (_t, ctx) = mk_ctx(driver, json!({}), None);
+        let connector = MockConnector::new(|_| panic!("a restricted turn must never connect"));
+        let d = harness(h, connector.clone());
+        let caps = d.capabilities(&ctx);
+        assert!(
+            !caps.enforces_tool_allowlist && !caps.enforces_max_turns,
+            "{h:?}"
+        );
+        for r in [
+            restricted("m", Some(&["read"]), Some(3)),
+            restricted("m", Some(&[]), None),
+            restricted("m", None, Some(1)),
+        ] {
+            let (sink, exec) = collecting();
+            let e = d.run_turn_streaming(&ctx, &r, &exec).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Unsupported, "{h:?}");
+            assert!(matches!(
+                sink.events().last(),
+                Some(TurnEvent::TurnFailed(_))
+            ));
+            assert_eq!(
+                d.run_turn(&ctx, &r).unwrap_err().kind,
+                ErrorKind::Unsupported
+            );
+        }
+        assert!(connector.launches.lock().unwrap().is_empty(), "{h:?}");
+    }
+}

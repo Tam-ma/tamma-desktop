@@ -287,7 +287,22 @@ impl HttpApiDriver {
             .map_or_else(|| req.input.clone(), |h| h.framed_prompt(&req.input))
     }
 
+    /// Turn restrictions on a direct API call. The request body never carries a `tools`
+    /// payload, so the call is exactly one model completion with no tool execution: an empty
+    /// allowlist and any `max_turns >= 1` are enforced by construction. A non-empty allowlist
+    /// names harness tools this transport can neither run nor restrict, so it fails closed.
+    fn check_restrictions(req: &TurnRequest) -> Result<(), ProviderError> {
+        crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
+        if req.allowed_tools.as_ref().is_some_and(|t| !t.is_empty()) {
+            return Err(ProviderError::unsupported(
+                "direct HTTP APIs run no harness tools; a non-empty tool allowlist cannot be honoured",
+            ));
+        }
+        Ok(())
+    }
+
     fn plan(&self, ctx: &DriverContext, req: &TurnRequest) -> Result<Plan, ProviderError> {
+        Self::check_restrictions(req)?;
         validate_model(&req.model)?;
         let base = self.base_url(ctx)?;
         let auth_value = self.credential(ctx);
@@ -1411,6 +1426,11 @@ impl ProviderDriver for HttpApiDriver {
         c.usage_probe = true;
         c.cancellation = true;
         c.native_resume = false;
+        // One completion, no tools payload: restrictions hold by construction, but only an
+        // empty allowlist can be honoured.
+        c.enforces_tool_allowlist = true;
+        c.tool_allowlist_empty_only = true;
+        c.enforces_max_turns = true;
         match self.base_url(ctx) {
             Ok(base) => c.notes.push(format!("endpoint: {base}")),
             Err(e) => {

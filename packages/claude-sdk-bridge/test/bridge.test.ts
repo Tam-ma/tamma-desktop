@@ -114,6 +114,12 @@ describe("protocol", () => {
       startFrame({ mcpServers: { x: { command: "" } } }),
       startFrame({ mcpServers: { x: { command: "c", env: { A: 1 } } } }),
       startFrame({ dangerouslySkipPermissions: true }),
+      startFrame({ allowedTools: "Read" }),
+      startFrame({ allowedTools: ["Bash(rm -rf /)"] }),
+      startFrame({ allowedTools: [""] }),
+      startFrame({ maxTurns: 0 }),
+      startFrame({ maxTurns: 1.5 }),
+      startFrame({ maxTurns: "3" }),
     ]) {
       expect(() => parseInbound(bad), bad).toThrow();
     }
@@ -207,6 +213,57 @@ describe("runBridge", () => {
       { behavior: "deny", message: "writes need review" },
     ]);
     s.lines.close();
+  });
+
+  it("enforces allowedTools / maxTurns on restricted turns", async () => {
+    const decisions: unknown[] = [];
+    const { sdk, calls } = mockSdk(async function* (args) {
+      const signal = new AbortController().signal;
+      decisions.push(await args.options.canUseTool("Bash", { command: "ls" }, { signal }));
+      decisions.push(await args.options.canUseTool("Read", { file: "a" }, { signal }));
+      yield result("ok");
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame({ allowedTools: ["Read"], maxTurns: 3 }));
+    // Only the allowlisted tool reaches the driver as an approval request.
+    const req = await s.waitFor("approval_request");
+    expect(req.toolName).toBe("Read");
+    s.lines.push('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once"}');
+    expect(await s.done).toBe(0);
+    expect(s.out.filter((f) => f.type === "approval_request")).toHaveLength(1);
+    expect(decisions).toEqual([
+      { behavior: "deny", message: "the tool is not in this turn's allowlist" },
+      { behavior: "allow", updatedInput: { file: "a" } },
+    ]);
+    expect(calls[0]?.options).toMatchObject({
+      tools: ["Read"],
+      allowedTools: ["Read"],
+      maxTurns: 3,
+      settingSources: [],
+      strictMcpConfig: true,
+      permissionMode: "default",
+    });
+    s.lines.close();
+
+    // An empty allowlist means no tools at all; unrestricted starts set none of the options.
+    const none = mockSdk(async function* () {
+      yield result("ok");
+    });
+    const t = session(none.sdk);
+    t.lines.push(startFrame({ allowedTools: [], maxTurns: 1 }));
+    expect(await t.done).toBe(0);
+    expect(none.calls[0]?.options).toMatchObject({ tools: [], allowedTools: [], maxTurns: 1 });
+    t.lines.close();
+    const free = mockSdk(async function* () {
+      yield result("ok");
+    });
+    const u = session(free.sdk);
+    u.lines.push(startFrame());
+    expect(await u.done).toBe(0);
+    expect(free.calls[0]?.options).not.toHaveProperty("tools");
+    expect(free.calls[0]?.options).not.toHaveProperty("maxTurns");
+    expect(free.calls[0]?.options).not.toHaveProperty("settingSources");
+    u.lines.close();
   });
 
   it("fails closed when an approval times out", async () => {

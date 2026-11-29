@@ -1,9 +1,11 @@
 //! The daemon's production [`ExactCallExecutor`] for Tamma AI remote steps.
 //!
 //! * `provider_turn` — one fenced turn through the [`ProviderHub`] (routing, failover, budget
-//!   admission). The turn is marked `ephemeral`, so the compiled brief and the model output
-//!   are kept out of the hub's persisted lineage; only a SHA-256 digest of the output goes
-//!   into the receipt. The hub's account list is also the `orc/decide` provider offer.
+//!   admission). The Brain's `allowed_tools` / `max_turns` travel as hard restrictions: the
+//!   hub routes only to accounts whose driver genuinely enforces them and otherwise fails
+//!   closed (`provider_turn.restrictions_unenforced`). The turn is marked `ephemeral`, so
+//!   the compiled brief and the model output are kept out of the hub's persisted lineage;
+//!   only a SHA-256 digest of the output goes into the receipt. The hub's account list is also the `orc/decide` provider offer.
 //! * `verify_gate` — a fixed table of check ids → argv (never a server-supplied command), run
 //!   in the first configured workspace root with a timeout; output is discarded.
 //! * `git_action` — read-only keys (`status`, `diff_stat`) run locally; every mutating key
@@ -21,7 +23,8 @@ use tamma_brain_client::protocol::{
     DocumentKind, ExactCall, ModelOffer, ModelTier, ProviderOffer, Role,
 };
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
-use tamma_providers::hub::TurnSpec;
+use tamma_providers::driver::{valid_tool_name, MAX_ALLOWED_TOOLS};
+use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
 use tamma_providers::ProviderHub;
 use zeroize::Zeroizing;
 
@@ -52,7 +55,13 @@ impl DaemonExecutor {
         }
     }
 
-    fn provider_turn(&self, ctx: &StepContext<'_>, role: Role) -> CallOutcome {
+    fn provider_turn(
+        &self,
+        ctx: &StepContext<'_>,
+        role: Role,
+        allowed_tools: &[String],
+        max_turns: u16,
+    ) -> CallOutcome {
         let Some(hub) = &self.hub else {
             return CallOutcome::blocked("provider_turn.no_provider_hub");
         };
@@ -82,6 +91,8 @@ impl DaemonExecutor {
             max_output_tokens: None,
             checkpoint_id: None,
             ephemeral: true,
+            allowed_tools: Some(allowed_tools.to_vec()),
+            max_turns: Some(max_turns),
         };
         drop(input);
         let result = hub.run_turn(spec);
@@ -112,7 +123,23 @@ impl DaemonExecutor {
                 Some("failed") => CallOutcome::failed("provider_turn.failed"),
                 _ => CallOutcome::blocked("provider_turn.no_route"),
             },
-            Err(e) => CallOutcome::failed(format!("provider_turn.{}", e.code.code())),
+            Err(e) => match e
+                .data
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+            {
+                Some(RESTRICTIONS_UNENFORCED) => CallOutcome::blocked(RESTRICTIONS_UNENFORCED),
+                Some(
+                    r @ ("provider_turn.invalid_turn_budget"
+                    | "provider_turn.invalid_tool_allowlist"),
+                ) => CallOutcome::blocked(r),
+                // No chain matches this role: nothing can serve the turn locally.
+                _ if e.code == tamma_core::ErrorCode::NotFound => {
+                    CallOutcome::blocked("provider_turn.no_route")
+                }
+                _ => CallOutcome::failed(format!("provider_turn.{}", e.code.code())),
+            },
         }
     }
 
@@ -240,7 +267,7 @@ impl ExactCallExecutor for DaemonExecutor {
                 ..
             } => match turn_restriction_gap(allowed_tools, *max_turns) {
                 Some(reason) => CallOutcome::blocked(reason),
-                None => self.provider_turn(ctx, *role),
+                None => self.provider_turn(ctx, *role, allowed_tools, *max_turns),
             },
             ExactCall::VerifyGate {
                 required_checks, ..
@@ -330,24 +357,16 @@ fn run_bounded(cwd: &Path, argv: &[String], ctx: &StepContext<'_>) -> Option<boo
     }
 }
 
-/// Whether the local provider runtime can honour a ProviderTurn's tool allowlist and turn
-/// budget. The hub does not yet plumb either into the harness drivers (which run their own
-/// tools), so it stays `false` and every remote provider turn fails closed rather than
-/// running with broader authority than the Brain granted.
-const HUB_ENFORCES_TURN_RESTRICTIONS: bool = false;
-
-/// The reason a ProviderTurn cannot run as specified, if any. `allowed_tools` (empty = no
-/// tools) and `max_turns` are restrictions, never hints: when they cannot be enforced the
-/// call is blocked.
+/// The reason a ProviderTurn is malformed, if any. `allowed_tools` (empty = no tools) and
+/// `max_turns` are restrictions, never hints: they are validated here and then enforced by
+/// the hub's routing (only enforcing drivers) — never dropped.
 fn turn_restriction_gap(allowed_tools: &[String], max_turns: u16) -> Option<&'static str> {
     if max_turns == 0 {
         return Some("provider_turn.invalid_turn_budget");
     }
-    if allowed_tools.len() > 64 || allowed_tools.iter().any(|t| t.is_empty() || t.len() > 128) {
+    if allowed_tools.len() > MAX_ALLOWED_TOOLS || !allowed_tools.iter().all(|t| valid_tool_name(t))
+    {
         return Some("provider_turn.invalid_tool_allowlist");
-    }
-    if !HUB_ENFORCES_TURN_RESTRICTIONS {
-        return Some("provider_turn.restrictions_unenforced");
     }
     None
 }
@@ -367,15 +386,17 @@ mod tests {
             turn_restriction_gap(&[String::new()], 2),
             Some("provider_turn.invalid_tool_allowlist")
         );
-        // Until the hub can enforce allowlists / turn budgets, nothing runs unrestricted.
         assert_eq!(
-            turn_restriction_gap(&read, 4),
-            Some("provider_turn.restrictions_unenforced")
+            turn_restriction_gap(&["Bash(rm -rf /)".to_owned()], 2),
+            Some("provider_turn.invalid_tool_allowlist")
         );
         assert_eq!(
-            turn_restriction_gap(&[], 1),
-            Some("provider_turn.restrictions_unenforced")
+            turn_restriction_gap(&vec!["read".to_owned(); 65], 2),
+            Some("provider_turn.invalid_tool_allowlist")
         );
+        // Well-formed restrictions pass on to the hub, which enforces them by routing.
+        assert_eq!(turn_restriction_gap(&read, 4), None);
+        assert_eq!(turn_restriction_gap(&[], 1), None);
     }
 
     #[test]

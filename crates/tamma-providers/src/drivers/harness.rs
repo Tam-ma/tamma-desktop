@@ -521,6 +521,8 @@ impl ProviderDriver for HarnessDriver {
         ctx: &DriverContext,
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
+        // The legacy single-shot path passes no tool or turn restrictions to the harness.
+        req.reject_restricted("the legacy single-shot harness driver")?;
         if self.spec.parser == TurnParser::None {
             return Err(ProviderError::unsupported(format!(
                 "structured turns for `{}` are not available in this build",
@@ -675,6 +677,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_single_shot_path_fails_closed_on_restricted_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    instance_id: "legacy".into(),
+                    driver: "claude".into(),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = crate::launch_env::LaunchEnv::build(&inst, &profile, &[], None);
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: None,
+            mcp_servers: Vec::new(),
+        };
+        let h = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
+        let caps = h.capabilities(&ctx);
+        assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
+        let mut req = TurnRequest::new("wf", "a", "m", "x");
+        req.max_turns = Some(2);
+        assert_eq!(
+            h.run_turn(&ctx, &req).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
     fn untrusted_turn_text_never_reaches_the_option_parser() {
         let req = |model: &str, thread: Option<&str>| TurnRequest {
             workflow_id: "wf".into(),
@@ -686,6 +724,8 @@ mod tests {
             max_output_tokens: None,
             mcp_servers: Vec::new(),
             fork_session: false,
+            allowed_tools: None,
+            max_turns: None,
         };
         for driver in [DriverKind::ClaudeAgent, DriverKind::Codex] {
             let h = HarnessDriver::new(HarnessSpec::for_driver(&driver));

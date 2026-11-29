@@ -1009,6 +1009,8 @@ impl ProviderDriver for AcpDriver {
         c.native_rollback = false;
         c.cancellation = true;
         c.notes
+            .push("ACP permission requests are agent-chosen: restricted turns fail closed".into());
+        c.notes
             .push("transport: persistent ACP stdio (JSON-RPC 2.0)".into());
         c.notes
             .push("conversation rollback is not supported by ACP agents".into());
@@ -1147,6 +1149,13 @@ impl ProviderDriver for AcpDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
+        // ACP agents decide on their own which tool calls need `session/request_permission`
+        // (reads and other "safe" tools commonly run without asking) and ACP has no agentic
+        // step budget, so a permission callback cannot genuinely enforce an allowlist or a
+        // turn budget: restricted turns fail closed before any process or session starts.
+        if let Err(e) = req.reject_restricted("the ACP driver") {
+            return finish_turn(exec, Err(e));
+        }
         if exec.cancel.is_cancelled() {
             return finish_turn(
                 exec,

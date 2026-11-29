@@ -12,6 +12,9 @@
 //! 3. each child's `next-step` → `complete`;
 //! 4. parent fan-in `next-step` carrying both `completion_proof`s → `complete`.
 //!
+//! `workflow_id = "provider_turn.v1"` gets one step carrying a single restricted
+//! `ProviderTurn { allowed_tools: ["read"], max_turns: 3 }` and then `complete`.
+//!
 //! Any other `workflow_id` gets one default-turn step (no `exact_calls`) and then `complete`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -485,6 +488,13 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 args_schema_ref: "schemas/workflow_status.json".into(),
             },
         ]
+    } else if workflow == "provider_turn.v1" {
+        vec![ExactCall::ProviderTurn {
+            role: Role::Planner,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: 3,
+        }]
     } else {
         Vec::new()
     };

@@ -76,6 +76,12 @@ pub struct TurnStartSpec {
     /// Bound on each pending approval (1 s – 1 h; default 5 min). Unanswered → deny.
     #[serde(default)]
     pub approval_timeout_ms: Option<u64>,
+    /// Tool allowlist (`[]` = no tools); see [`TurnSpec::allowed_tools`].
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    /// Hard model-turn budget; see [`TurnSpec::max_turns`].
+    #[serde(default)]
+    pub max_turns: Option<u16>,
 }
 
 fn yes() -> bool {
@@ -96,6 +102,8 @@ impl TurnStartSpec {
             max_output_tokens: self.max_output_tokens,
             checkpoint_id: self.checkpoint_id.clone(),
             ephemeral: false,
+            allowed_tools: self.allowed_tools.clone(),
+            max_turns: self.max_turns,
         }
     }
 

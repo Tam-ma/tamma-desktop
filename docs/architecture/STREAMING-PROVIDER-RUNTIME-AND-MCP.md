@@ -112,6 +112,30 @@ A transport without a quiet endpoint (Codex `exec`, missing app-server methods) 
 * **CLI.** `tamma accounts setup <id>`, `tamma accounts login <id> [--no-wait|--status]` (starts a sign-in, prints the device page and code on stderr, then polls), `tamma accounts models <id> [--refresh]` and `tamma accounts probe <id>` (windows grouped as Tier 1 Live / Tier 2 Observed / Tier 3 Local Plan).
 * **Desktop.** Typed `DaemonOp` variants (`provider_setup_check`, `provider_login_start`, `provider_login_status`, `provider_models_refresh`, `provider_quota_probe`, `provider_turn_start`, `provider_turn_steer`, `provider_turn_cancel`, `provider_approval_respond`, `provider_turn_events`) use `deny_unknown_fields` and carry only ids and operator text. No credential field exists, and the shared daemon link never long-polls. The account drawer hosts the guided Account Connection panel, and the Interactive Approval Card answers pending tool requests.
 
+## 6a. Turn restrictions: `allowed_tools` and `max_turns` (Wave 14D)
+
+`TurnSpec` / `TurnRequest` carry two optional **hard restrictions**: `allowed_tools`
+(`None` = unrestricted, `Some([])` = no tools, `Some(names)` = only those tools) and
+`max_turns` (`>= 1` model turns). `Capabilities` reports `enforces_tool_allowlist`,
+`tool_allowlist_empty_only` and `enforces_max_turns`; `Capabilities::satisfies` decides
+whether a driver can run a given restricted turn.
+
+| Driver | Allowlist | Turn budget | Mechanism |
+|---|---|---|---|
+| Claude `stream-json` | yes | yes | `--tools` / `--allowedTools` / `--max-turns` / `--strict-mcp-config` / `--setting-sources=user` / `--permission-mode=default`, plus a session gate that denies any approval for a tool outside the allowlist |
+| Claude Agent SDK bridge | yes | yes | `start.allowedTools` / `start.maxTurns` → SDK `tools` / `allowedTools` / `maxTurns` / `settingSources: []` / `strictMcpConfig` / `permissionMode: "default"` plus a `canUseTool` gate; an older bridge rejects the unknown fields (fail closed) |
+| Direct HTTP (Anthropic, OpenAI, OpenRouter, Ollama, LM Studio) | empty only | yes | one completion, never a `tools` payload; a non-empty allowlist fails `Unsupported` before any request |
+| Codex, ACP, OpenCode, Pi, Cursor, Gemini, legacy single-shot | no | no | `Unsupported` before anything is spawned or sent |
+| Scripted | yes (configurable) | yes (configurable) | `ScriptedAccount::set_enforces_restrictions(false)` simulates a non-enforcing driver |
+
+The hub validates restrictions (`provider_turn.invalid_turn_budget` /
+`provider_turn.invalid_tool_allowlist`), excludes non-enforcing accounts from routing and
+failover (`Exclusion::RestrictionsUnenforced`), re-checks capabilities before dispatch, and fails
+closed with `HubError.data.reason = "provider_turn.restrictions_unenforced"` when no account in
+the chain can enforce them. The daemon's Tamma AI executor (`crates/tammad/src/brain_exec.rs`)
+passes every `ExactCall::ProviderTurn`'s restrictions through and maps that error to a blocked
+call.
+
 ## 7. Verification
 
 * Mock-peer tests for both wires (in-process, every OS): streaming deltas, tool calls, rate limits, usage, allow/session/deny approvals, fail-closed approvals, `AskUserQuestion`, unknown control requests, cooperative and forced cancellation, steering, resume/fork/MCP argv, quota/auth/context/rate-limit normalization, the single-line JSON fallback, and the bridge handshake/approval/interrupt/error frames.
@@ -123,3 +147,7 @@ A transport without a quiet endpoint (Codex `exec`, missing app-server methods) 
   * daemon IPC journeys covering start → events → approval → respond → steer → completed, cancel, fail-closed approval timeout, setup check, sign-in start/status, model refresh and MCP injection (`crates/tammad/tests/provider_turns.rs`);
   * the `tamma accounts` subcommands (`crates/tamma-cli/tests/accounts.rs`);
   * Desktop op and component tests.
+* Wave 14D:
+  * per-driver restriction tests (argv / start frame / session gate for Claude; fail-closed before spawn or request for HTTP, Codex, ACP and the extra harnesses);
+  * hub routing that skips non-enforcing accounts and fails closed without one (`crates/tamma-providers/tests/turn_restrictions.rs`);
+  * a paid Tamma AI run executing a restricted `ProviderTurn` end to end with no compiled brief on disk (`crates/tammad/tests/brain.rs`).

@@ -1166,6 +1166,16 @@ impl ExtraHarness {
         }
     }
 
+    /// Human-readable harness name.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExtraHarness::OpenCode => "the OpenCode driver",
+            ExtraHarness::Pi => "the Pi driver",
+            ExtraHarness::Cursor => "the Cursor CLI driver",
+            ExtraHarness::Gemini => "the Gemini CLI driver",
+        }
+    }
+
     pub fn default_binary(self) -> &'static str {
         match self {
             ExtraHarness::OpenCode => "opencode",
@@ -1498,6 +1508,8 @@ impl ProviderDriver for ExtraHarnessDriver {
         c.handoff_injection = true;
         c.cancellation = true;
         c.native_resume = true;
+        c.notes
+            .push("no per-turn tool allowlist / turn budget: restricted turns fail closed".into());
         match self.harness {
             ExtraHarness::OpenCode => match opencode_transport(&ctx.instance.config) {
                 Ok(OpenCodeTransport::Run) => c.notes.push(
@@ -1554,6 +1566,10 @@ impl ProviderDriver for ExtraHarnessDriver {
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
         let result = (|| {
+            // None of OpenCode (`run` / `serve`), Pi RPC, Cursor CLI or Gemini CLI exposes a
+            // per-turn tool allowlist plus agentic step budget through the transports Tamma
+            // drives, so a restricted turn fails closed before anything is spawned.
+            req.reject_restricted(self.harness.label())?;
             if exec.cancel.is_cancelled() {
                 return Err(ProviderError::new(
                     ErrorKind::Cancelled,
