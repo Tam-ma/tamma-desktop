@@ -233,7 +233,9 @@ fn bad(message: impl Into<String>) -> CommandError {
 fn id(field: &str, v: &str) -> Result<String, CommandError> {
     let t = v.trim();
     if t.is_empty() || t.len() > MAX_ID || t.chars().any(char::is_control) {
-        return Err(bad(format!("{field} must be 1-{MAX_ID} printable characters")));
+        return Err(bad(format!(
+            "{field} must be 1-{MAX_ID} printable characters"
+        )));
     }
     Ok(t.to_owned())
 }
@@ -253,7 +255,9 @@ fn abs_path(field: &str, v: &str) -> Result<String, CommandError> {
     let p = text(field, v.trim(), MAX_PATH)?;
     let absolute = p.starts_with('/') || (p.len() > 2 && p.as_bytes()[1] == b':');
     if !absolute || p.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(bad(format!("{field} must be an absolute path without `..`")));
+        return Err(bad(format!(
+            "{field} must be an absolute path without `..`"
+        )));
     }
     Ok(p)
 }
@@ -268,7 +272,8 @@ fn repo(v: &str) -> Result<String, CommandError> {
         && t.split('/').all(|s| {
             !s.is_empty()
                 && s.len() <= 100
-                && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
         });
     if !ok {
         return Err(bad("repo must be `owner/name`"));
@@ -327,7 +332,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             checkpoint_id,
             expected_generation,
         } => {
-            m.insert("checkpoint_id".into(), json!(id("checkpoint_id", checkpoint_id)?));
+            m.insert(
+                "checkpoint_id".into(),
+                json!(id("checkpoint_id", checkpoint_id)?),
+            );
             m.insert("expected_generation".into(), json!(expected_generation));
             "worktree.restore"
         }
@@ -418,7 +426,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     json!({"epoch": id("epoch", &c.epoch)?, "offset": c.offset}),
                 );
             }
-            put(&mut m, "max_bytes", max_bytes.map(|b| b.clamp(1, 256 * 1024)));
+            put(
+                &mut m,
+                "max_bytes",
+                max_bytes.map(|b| b.clamp(1, 256 * 1024)),
+            );
             "pty.read"
         }
         DaemonOp::PtyWrite {
@@ -512,12 +524,22 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             task,
             target_instance_id,
         } => {
-            m.insert("parent_thread_id".into(), json!(id("parent_thread_id", parent_thread_id)?));
+            m.insert(
+                "parent_thread_id".into(),
+                json!(id("parent_thread_id", parent_thread_id)?),
+            );
             m.insert("role".into(), json!(id("role", role)?));
             m.insert("task".into(), json!(text("task", task.trim(), MAX_BODY)?));
-            m.insert("fork_from".into(), json!(id("parent_thread_id", parent_thread_id)?));
+            m.insert(
+                "fork_from".into(),
+                json!(id("parent_thread_id", parent_thread_id)?),
+            );
             m.insert("command_id".into(), json!(new_command_id()));
-            put(&mut m, "target_instance_id", opt_id("target_instance_id", target_instance_id)?);
+            put(
+                &mut m,
+                "target_instance_id",
+                opt_id("target_instance_id", target_instance_id)?,
+            );
             "thread.delegate"
         }
         DaemonOp::ThreadCancel { thread_id, reason } => {
@@ -525,7 +547,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(
                 &mut m,
                 "reason",
-                reason.as_deref().map(|r| text("reason", r, 1000)).transpose()?,
+                reason
+                    .as_deref()
+                    .map(|r| text("reason", r, 1000))
+                    .transpose()?,
             );
             "thread.cancel"
         }
@@ -545,7 +570,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "config.layers"
         }
         DaemonOp::ConfigValidate { content, repo_path } => {
-            m.insert("content".into(), json!(text("content", content, MAX_CONFIG)?));
+            m.insert(
+                "content".into(),
+                json!(text("content", content, MAX_CONFIG)?),
+            );
             m.insert("format".into(), json!("toml"));
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "config.validate"
@@ -554,7 +582,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             let p = path.trim();
             if p.is_empty()
                 || p.len() > 256
-                || !p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                || !p
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
             {
                 return Err(bad("path must be a dotted config key"));
             }
@@ -566,7 +596,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             archive_path,
             dry_run,
         } => {
-            m.insert("archive_path".into(), json!(abs_path("archive_path", archive_path)?));
+            m.insert(
+                "archive_path".into(),
+                json!(abs_path("archive_path", archive_path)?),
+            );
             m.insert("dry_run".into(), json!(dry_run));
             "import.legacy_v1"
         }
@@ -575,7 +608,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "import.status"
         }
         DaemonOp::ImportReauthComplete { requirement_id } => {
-            m.insert("requirement_id".into(), json!(id("requirement_id", requirement_id)?));
+            m.insert(
+                "requirement_id".into(),
+                json!(id("requirement_id", requirement_id)?),
+            );
             "import.reauth.complete"
         }
     };
@@ -613,23 +649,68 @@ mod tests {
         let cases = [
             (json!({"op": "pty_list"}), "pty.list"),
             (json!({"op": "worktree_list"}), "worktree.list"),
-            (json!({"op": "diff_page", "checkpoint_id": "cp-1"}), "worktree.diff"),
-            (json!({"op": "checkpoint_restore", "checkpoint_id": "cp-1", "expected_generation": 3}), "worktree.restore"),
-            (json!({"op": "pr_read", "repo": "acme/app", "number": 7}), "forge.pr.read"),
-            (json!({"op": "ci_checks", "repo": "acme/app", "number": 7}), "forge.ci.checks"),
-            (json!({"op": "stack_status", "stack_id": "s1"}), "stack.status"),
-            (json!({"op": "pty_lease_acquire", "terminal_id": "t1", "takeover": true}), "pty.lease.acquire"),
-            (json!({"op": "pty_lease_release", "terminal_id": "t1"}), "pty.lease.release"),
+            (
+                json!({"op": "diff_page", "checkpoint_id": "cp-1"}),
+                "worktree.diff",
+            ),
+            (
+                json!({"op": "checkpoint_restore", "checkpoint_id": "cp-1", "expected_generation": 3}),
+                "worktree.restore",
+            ),
+            (
+                json!({"op": "pr_read", "repo": "acme/app", "number": 7}),
+                "forge.pr.read",
+            ),
+            (
+                json!({"op": "ci_checks", "repo": "acme/app", "number": 7}),
+                "forge.ci.checks",
+            ),
+            (
+                json!({"op": "stack_status", "stack_id": "s1"}),
+                "stack.status",
+            ),
+            (
+                json!({"op": "pty_lease_acquire", "terminal_id": "t1", "takeover": true}),
+                "pty.lease.acquire",
+            ),
+            (
+                json!({"op": "pty_lease_release", "terminal_id": "t1"}),
+                "pty.lease.release",
+            ),
             (json!({"op": "quota_snapshot"}), "provider.quota.snapshot"),
             (json!({"op": "budget_status"}), "provider.budget.status"),
-            (json!({"op": "routing_simulate", "role": "coder"}), "provider.routing.simulate"),
-            (json!({"op": "thread_tree", "thread_id": "th-1"}), "thread.tree"),
-            (json!({"op": "thread_merge_back", "thread_id": "th-1"}), "thread.merge_back"),
-            (json!({"op": "config_resolve", "toml": true}), "config.resolve"),
-            (json!({"op": "config_validate", "content": "autonomy = 80"}), "config.validate"),
-            (json!({"op": "config_provenance", "path": "routing.default"}), "config.provenance"),
-            (json!({"op": "import_legacy", "archive_path": "/tmp/export.tar", "dry_run": true}), "import.legacy_v1"),
-            (json!({"op": "import_reauth_complete", "requirement_id": "rq-1"}), "import.reauth.complete"),
+            (
+                json!({"op": "routing_simulate", "role": "coder"}),
+                "provider.routing.simulate",
+            ),
+            (
+                json!({"op": "thread_tree", "thread_id": "th-1"}),
+                "thread.tree",
+            ),
+            (
+                json!({"op": "thread_merge_back", "thread_id": "th-1"}),
+                "thread.merge_back",
+            ),
+            (
+                json!({"op": "config_resolve", "toml": true}),
+                "config.resolve",
+            ),
+            (
+                json!({"op": "config_validate", "content": "autonomy = 80"}),
+                "config.validate",
+            ),
+            (
+                json!({"op": "config_provenance", "path": "routing.default"}),
+                "config.provenance",
+            ),
+            (
+                json!({"op": "import_legacy", "archive_path": "/tmp/export.tar", "dry_run": true}),
+                "import.legacy_v1",
+            ),
+            (
+                json!({"op": "import_reauth_complete", "requirement_id": "rq-1"}),
+                "import.reauth.complete",
+            ),
         ];
         for (raw, method) in cases {
             let parsed = op(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
@@ -654,9 +735,13 @@ mod tests {
         assert!(plan(&traversal).is_err());
         let bad_repo = op(json!({"op": "pr_read", "repo": "acme", "number": 1})).unwrap();
         assert!(plan(&bad_repo).is_err());
-        let bad_sha = op(json!({"op": "pr_review", "repo": "a/b", "number": 1, "commit_sha": "zz", "body": "x"})).unwrap();
+        let bad_sha = op(
+            json!({"op": "pr_review", "repo": "a/b", "number": 1, "commit_sha": "zz", "body": "x"}),
+        )
+        .unwrap();
         assert!(plan(&bad_sha).is_err());
-        let rows = op(json!({"op": "diff_page", "checkpoint_id": "c", "max_rows": 999999})).unwrap();
+        let rows =
+            op(json!({"op": "diff_page", "checkpoint_id": "c", "max_rows": 999999})).unwrap();
         assert_eq!(plan(&rows).unwrap().1["max_rows"], json!(2000));
     }
 
