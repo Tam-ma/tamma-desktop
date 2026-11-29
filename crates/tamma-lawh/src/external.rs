@@ -328,7 +328,8 @@ impl Lawh {
                     continue;
                 }
                 let project = load_project(tx, ctx.tid(), local)?.ok_or_else(LawhError::not_found)?;
-                if project_level(tx, ctx.tid(), &me, &project)?.is_none() {
+                // Same bar as `external_link`: only project managers may import remote content.
+                if project_level(tx, ctx.tid(), &me, &project)?.is_none_or(|l| l < Role::Manager) {
                     rejected += 1;
                     continue;
                 }

@@ -44,6 +44,39 @@ fn workspace_authority() {
         .kind,
         ErrorKind::Forbidden
     );
+    // Admins cannot touch the owner, peers or themselves; only the owner can.
+    h.member("alice", &a, "ann", "admin");
+    h.member("alice", &a, "abe", "admin");
+    for (account, role) in [
+        ("alice", "viewer"),
+        ("alice", "none"),
+        ("abe", "viewer"),
+        ("abe", "none"),
+        ("ann", "owner"),
+        ("ann", "viewer"),
+    ] {
+        let e = h.err(
+            "ann",
+            "lawh.member_set",
+            json!({"workspace": a, "account": account, "role": role}),
+        );
+        assert!(
+            matches!(e.kind, ErrorKind::Forbidden | ErrorKind::Invalid),
+            "{account}/{role}: {}",
+            e.code
+        );
+    }
+    assert_eq!(
+        h.err(
+            "alice",
+            "lawh.member_set",
+            json!({"workspace": a, "account": "alice", "role": "admin"})
+        )
+        .kind,
+        ErrorKind::Invalid
+    );
+    h.member("ann", &a, "dan", "manager");
+    h.member("alice", &a, "abe", "none");
     // Personal workspaces have one fixed owner.
     assert_eq!(
         h.err(

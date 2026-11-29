@@ -636,6 +636,16 @@ impl Lawh {
             if mine < Role::Admin {
                 return Err(LawhError::forbidden("workspace administration requires admin"));
             }
+            if account == ctx.tenant.owner_account && role.is_some_and(|r| r != "none") {
+                return Err(LawhError::invalid("the workspace owner's role is fixed"));
+            }
+            // Only the owner may change a member at or above the caller's own level (this also
+            // stops admins from editing peers or themselves).
+            if let Some(current) = tenant_role(tx, ctx.tid(), &account)? {
+                if mine != Role::Owner && current >= mine {
+                    return Err(LawhError::forbidden("cannot change a member at or above your own role"));
+                }
+            }
             match role {
                 Some("none") | None => {
                     if account == ctx.tenant.owner_account {

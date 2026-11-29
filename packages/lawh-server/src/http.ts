@@ -34,11 +34,36 @@ export function contentNotFound(): Response {
   return new Response("not found", { status: 404, headers: notFoundHeaders() });
 }
 
+/**
+ * Reads a JSON object body with a hard byte cap enforced while streaming: an oversized
+ * `Content-Length` is refused before reading, and a body without one is aborted as soon as
+ * the running total passes `maxBytes` (nothing beyond the cap is buffered or decoded).
+ */
 export async function readJson(request: Request, maxBytes: number): Promise<Record<string, unknown> | null> {
-  const text = await request.text();
-  if (text.length > maxBytes) return null;
+  const declared = request.headers.get("content-length");
+  if (declared !== null && (!/^\d{1,15}$/.test(declared) || Number(declared) > maxBytes)) return null;
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.byteLength;
+  }
   try {
-    const v: unknown = JSON.parse(text);
+    const v: unknown = JSON.parse(new TextDecoder().decode(bytes));
     return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
     return null;

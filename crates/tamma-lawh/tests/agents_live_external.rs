@@ -402,6 +402,16 @@ fn external_source_binding() {
         (r1["stored"].as_u64(), r1["rejected"].as_u64()),
         (Some(2), Some(1))
     );
+    // Ingest needs manager on the mapped project (parity with external_link).
+    let denied = h.call(
+        "vic",
+        "lawh.external_ingest",
+        json!({"workspace": ws, "link_id": l1["linkId"], "items": items}),
+    );
+    assert_eq!(
+        (denied["stored"].as_u64(), denied["rejected"].as_u64()),
+        (Some(0), Some(3))
+    );
     let r2 = h.call(
         "alice",
         "lawh.external_ingest",

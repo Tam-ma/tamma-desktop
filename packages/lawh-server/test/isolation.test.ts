@@ -228,6 +228,22 @@ describe("live objects", () => {
   });
 });
 
+describe("body caps", () => {
+  it("refuses oversized bodies by Content-Length and while streaming", async () => {
+    const { readJson } = await import("../src/http.js");
+    const big = JSON.stringify({ pad: "x".repeat(5000) });
+    expect(await readJson(new Request(APP, { method: "POST", body: big, headers: { "content-length": String(big.length) } }), 1024)).toBeNull();
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        c.enqueue(new TextEncoder().encode("x".repeat(512)));
+      },
+    });
+    const req = new Request(APP, { method: "POST", body: stream, duplex: "half" } as RequestInit);
+    expect(await readJson(req, 4096)).toBeNull();
+    expect(await readJson(new Request(APP, { method: "POST", body: '{"a":1}' }), 1024)).toEqual({ a: 1 });
+  });
+});
+
 describe("R2 path enforcement", () => {
   it("never leaves the tenant prefix", async () => {
     const bucket = new ScopedBucket(h.r2, "tn_a");
