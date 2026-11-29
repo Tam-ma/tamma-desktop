@@ -240,8 +240,24 @@ pub fn read_text_file_confined(
             format!("cannot read file: {}", e.kind()),
         )
     })?;
-    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+    let opened = file.metadata().map_err(|_| denied())?;
+    if !opened.is_file() {
         return Err(ProviderError::unsupported("not a regular file"));
+    }
+    // Narrow the check-then-open window: after opening, the path must still resolve inside the
+    // root, and (on Unix) to the very file we hold. A component swapped for a symlink between
+    // the first check and the open is caught here.
+    let again = joined.canonicalize().map_err(|_| denied())?;
+    if again != real || !again.starts_with(&root) {
+        return Err(denied());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::metadata(&again).map_err(|_| denied())?;
+        if (now.dev(), now.ino()) != (opened.dev(), opened.ino()) {
+            return Err(denied());
+        }
     }
     let mut buf = Vec::new();
     file.take(MAX_READ_BYTES)
