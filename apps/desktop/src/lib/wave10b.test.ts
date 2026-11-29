@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { DOCUMENT_TYPES } from "@tamma/document-contracts";
-import { CONNECTOR_KINDS, destinationCapability, flowReduce, healthOf, INITIAL_FLOW, normalizeAccounts, normalizeDocuments, normalizeMerge, normalizeStacks, renderPreview, stackResumable } from "./connectors/model";
+import { CONNECTOR_KINDS, containsSecrets, destinationCapability, flowReduce, healthOf, INITIAL_FLOW, normalizeAccounts, normalizeDocuments, normalizeMerge, normalizeStacks, renderPreview, stackResumable } from "./connectors/model";
 import { DemoConnectors } from "./ipc/demo-connectors";
 import { demoSnapshot } from "./ipc/demo-data";
 import { contentOrigin, DEMO_CONTENT_ORIGIN, lawhLang, lawhMode, mediaUrl, planFrame } from "./lawh/frame";
@@ -142,6 +142,13 @@ describe("connectors, stacks and publishing (D8-6)", () => {
     expect(destinationCapability("forge", accounts)).toEqual({ available: false, reasonKey: "connectors.publish.forgeUnavailable" });
     expect(destinationCapability("reading_room", accounts).available).toBe(true);
     expect(destinationCapability("linear", []).reasonKey).toBe("connectors.publish.noLinear");
+  });
+
+  it("fails closed: a document with credential-shaped content is never publishable", () => {
+    const docs = normalizeDocuments(demo.handle({ op: "document_list", issue_id: "TAM-32" }));
+    expect(containsSecrets(docs[0]!)).toBe(false);
+    expect(containsSecrets({ ...docs[0]!, title: `x ${fakeToken(["sk", "ant"])}` })).toBe(true);
+    expect(containsSecrets({ ...docs[0]!, body: { notes: [{ token: "abc" }] } })).toBe(true);
   });
 
   it("redacts the publication preview", () => {

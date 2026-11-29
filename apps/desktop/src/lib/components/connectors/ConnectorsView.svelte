@@ -10,6 +10,7 @@
 <script lang="ts">
   import { announcer } from "../../a11y/announcer.svelte";
   import {
+    containsSecrets,
     destinationCapability,
     flowReduce,
     healthOf,
@@ -147,6 +148,8 @@
   async function publish(): Promise<void> {
     const doc = selectedDoc;
     const dest = flow.destination;
+    // Fail closed: never send a document whose preview had to be redacted.
+    if (doc && containsSecrets(doc)) return;
     dispatch({ type: "publish" });
     if (flow.step !== "publishing" || !doc || !dest) return;
     try {
@@ -333,13 +336,14 @@
           {/each}
         </div>
         <p class="text-[11px] text-muted">{i18n.t("connectors.publish.redacted")}</p>
+        {#if selectedDoc && containsSecrets(selectedDoc)}<p class="text-[11px] text-warn" role="alert" data-testid="publish-blocked">{i18n.t("connectors.publish.blocked")}</p>{/if}
         <label class="flex items-start gap-2 text-xs">
           <input type="checkbox" class="mt-0.5" checked={flow.confirmed} onchange={(e) => dispatch({ type: "confirm", confirmed: e.currentTarget.checked })} data-testid="publish-confirm" />
           {i18n.t("connectors.publish.confirm", { destination: i18n.t(`connectors.dest.${flow.destination}`) })}
         </label>
         <div class="flex gap-2">
           <button type="button" class="btn btn-sm btn-ghost" onclick={() => dispatch({ type: "back" })}>{i18n.t("common.back")}</button>
-          <button type="button" class="btn btn-sm btn-primary" disabled={!flow.confirmed || flow.step === "publishing"} onclick={() => void publish()} data-testid="publish-go">
+          <button type="button" class="btn btn-sm btn-primary" disabled={!flow.confirmed || flow.step === "publishing" || (selectedDoc !== null && containsSecrets(selectedDoc))} onclick={() => void publish()} data-testid="publish-go">
             <Icon name="upload" size={13} />{flow.step === "publishing" ? i18n.t("connectors.publish.publishing") : i18n.t("connectors.publish.go")}
           </button>
         </div>

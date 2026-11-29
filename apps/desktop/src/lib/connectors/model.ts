@@ -284,6 +284,16 @@ export interface PreviewLine {
  */
 export const PREVIEW_RENDERER_VERSION = 1;
 
+/**
+ * Fail-closed publish guard: the preview is redacted, but the payload must
+ * carry the exact digested body (and tammad renders Linear content itself
+ * from the document id), so a document with credential-shaped content is
+ * refused for every destination rather than published unredacted.
+ */
+export function containsSecrets(doc: Pick<WorkDocument, "title" | "body">): boolean {
+  return redactSecrets(doc.title) !== doc.title || JSON.stringify(redactValue(doc.body)) !== JSON.stringify(doc.body);
+}
+
 export function renderPreview(doc: WorkDocument, dest: PublishDestination): PreviewLine[] {
   const body = redactValue(doc.body) as Record<string, unknown>;
   const lines: PreviewLine[] = [
