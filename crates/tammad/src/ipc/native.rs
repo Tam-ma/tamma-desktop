@@ -87,8 +87,10 @@ impl ConsentProof {
     }
 }
 
-/// Resolves a peer process's executable path with safe, platform-native collectors
-/// (`/proc/<pid>/exe` on Linux, `ps -o comm=` on macOS / BSD). `None` when unknown.
+/// Resolves a peer process's executable image from kernel-sourced data only:
+/// `/proc/<pid>/exe` on Linux and the kernel's text-segment vnode (`lsof -d txt`, which reads
+/// `proc_pidinfo`) on macOS / BSD. argv-derived names (`ps -o comm`) are spoofable and never
+/// used. `None` when unknown, which fails closed.
 pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -96,15 +98,19 @@ pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "comm=", "-p", &pid.to_string()])
+        let out = std::process::Command::new("lsof")
+            .args(["-n", "-P", "-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"])
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+        // The first text-segment entry is the main executable image.
+        let text = String::from_utf8_lossy(&out.stdout);
+        let path = text.lines().find_map(|l| l.strip_prefix('n'))?;
+        (path.starts_with('/')).then(|| std::path::PathBuf::from(path))
     }
     #[cfg(not(unix))]
     {
@@ -113,14 +119,45 @@ pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Whether the peer runs the configured consent-surface executable.
-fn is_consent_surface(state: &ServerState, peer: &Peer) -> bool {
-    let (Some(expected), Some(pid)) = (state.native_consent_executable.as_ref(), peer.pid) else {
+/// Linux: refuses peers that are being traced or that run with loader-injection variables.
+#[cfg(target_os = "linux")]
+fn peer_tampered(pid: u32) -> bool {
+    let traced = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("TracerPid:"))
+                .map(|v| v.trim() != "0")
+        })
+        .unwrap_or(true);
+    let injected = std::fs::read(format!("/proc/{pid}/environ"))
+        .map(|env| {
+            env.split(|b| *b == 0)
+                .any(|kv| kv.starts_with(b"LD_PRELOAD=") || kv.starts_with(b"LD_AUDIT="))
+        })
+        .unwrap_or(true);
+    traced || injected
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_tampered(_pid: u32) -> bool {
+    false
+}
+
+/// Verifies, once per connection, that the peer runs the configured consent-surface
+/// executable and (on Linux) is not traced or loader-injected. Fails closed.
+pub(crate) async fn verify_consent_surface(state: &ServerState, peer: &Peer) -> bool {
+    let (Some(expected), Some(pid)) = (state.native_consent_executable.clone(), peer.pid) else {
         return false;
     };
-    peer_executable(pid)
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .is_some_and(|actual| &actual == expected)
+    tokio::task::spawn_blocking(move || {
+        !peer_tampered(pid)
+            && peer_executable(pid)
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .is_some_and(|actual| actual == expected)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 pub(crate) fn handles(method: &str) -> bool {
@@ -268,7 +305,7 @@ pub(crate) async fn dispatch(
     // configured consent surface (checked from kernel-reported credentials), so a same-user
     // agent that reads the attestation file still cannot impersonate the Desktop.
     let attested = presented.is_some_and(|p| state.native_consent.verifies(&p));
-    let ctx = if attested && is_consent_surface(state, peer) {
+    let ctx = if attested && peer.consent_surface {
         CallContext::human(principal)
     } else {
         CallContext::agent(principal)

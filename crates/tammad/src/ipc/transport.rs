@@ -26,6 +26,9 @@ pub struct Peer {
     pub principal: PrincipalId,
     /// Peer process id from the transport credentials, when the platform reports it.
     pub pid: Option<u32>,
+    /// Set once when the connection starts: the peer was verified as the configured native
+    /// consent surface (see `ipc::native`). Never derived from anything the peer sends.
+    pub consent_surface: bool,
 }
 
 pub use imp::{connect, Listener};
@@ -98,6 +101,7 @@ mod imp {
                     Peer {
                         principal: PrincipalId::local_user(uid),
                         pid,
+                        consent_surface: false,
                     },
                 ));
             }
@@ -166,6 +170,7 @@ mod imp {
                     principal: PrincipalId::local_user(user),
                     // Named-pipe client PIDs need an unsafe Win32 call; consent stays unavailable.
                     pid: None,
+                    consent_surface: false,
                 },
             ))
         }

@@ -267,8 +267,11 @@ enum Flow {
 }
 
 /// Serves one accepted connection until EOF, protocol violation or daemon shutdown.
-pub async fn serve_connection(state: Arc<ServerState>, stream: BoxStream, peer: Peer) {
+pub async fn serve_connection(state: Arc<ServerState>, stream: BoxStream, mut peer: Peer) {
     state.connections.fetch_add(1, Ordering::SeqCst);
+    // Snapshot the consent-surface identity once, while the peer provably holds the
+    // connection, instead of re-resolving a possibly reused PID at call time.
+    peer.consent_surface = super::native::verify_consent_surface(&state, &peer).await;
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = FramedRead::new(read_half, FrameCodec::default());
     let mut writer = FramedWrite::new(write_half, FrameCodec::default());
