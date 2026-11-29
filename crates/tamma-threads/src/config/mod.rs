@@ -1,0 +1,1375 @@
+//! The 4-layer local Tamma config catalog (Story D9-3).
+//!
+//! Layers resolve lowest → highest:
+//! 1. **builtin** — compiled into `tammad` ([`builtin`]);
+//! 2. **global** — `~/.tamma/` (the daemon's `TAMMA_HOME`);
+//! 3. **repo** — `<repo>/.tamma/` plus `AGENTS.md` / `CLAUDE.md` convention adapters;
+//! 4. **local** — `<repo>/.tamma/local.toml`, then per-daemon runtime overrides (runtime
+//!    outranks `local.toml` within layer four).
+//!
+//! Merge rules: maps merge by key; lists replace atomically; assets (prompts, templates,
+//! workflows, conventions, skills) shadow by id. Governance floors compose monotonically —
+//! `always_escalate` / `denied_actions` / role `denied_tools` are unions, `min_autonomy` can only
+//! rise, and agent CI-runner dispatch can never be enabled (ADR-D7). Every resolved leaf carries
+//! the layer it came from ([`Resolved::provenance`]).
+
+pub mod builtin;
+pub mod workflow;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tamma_workflows::documents::DocumentTypeKey;
+
+pub use workflow::validate_workflow;
+
+/// Config sections in resolution order.
+pub const SECTIONS: &[&str] = &[
+    "config",
+    "providers",
+    "chains",
+    "governance",
+    "connectors",
+    "mcp",
+    "roles",
+    "prompts",
+    "documents",
+    "forge",
+    "workflows",
+    "conventions",
+    "skills",
+];
+
+/// Sections whose entries shadow by id instead of merging field by field.
+pub const ASSET_SECTIONS: &[&str] = &[
+    "prompts",
+    "documents",
+    "forge",
+    "workflows",
+    "conventions",
+    "skills",
+];
+
+/// Section → single-file name for the structured sections.
+const FILES: &[(&str, &str)] = &[
+    ("config", "config.toml"),
+    ("providers", "providers.toml"),
+    ("chains", "chains.toml"),
+    ("governance", "governance.toml"),
+    ("connectors", "connectors.toml"),
+    ("mcp", "mcp.toml"),
+];
+
+/// Bounded discovery.
+const MAX_FILES_PER_LAYER: usize = 512;
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+
+/// One configuration layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer {
+    Builtin,
+    Global,
+    Repo,
+    Local,
+}
+
+impl Layer {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Layer::Builtin => "builtin",
+            Layer::Global => "global",
+            Layer::Repo => "repo",
+            Layer::Local => "local",
+        }
+    }
+}
+
+/// A text asset (prompt, template, convention) with its content digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub body: String,
+    pub digest: String,
+}
+
+impl Asset {
+    pub fn new(body: String) -> Self {
+        let digest = sha256_hex(body.as_bytes());
+        Asset { body, digest }
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({"body": self.body, "digest": self.digest})
+    }
+}
+
+/// A validation finding. Never carries file contents beyond the offending key path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Diagnostic {
+    pub severity: &'static str,
+    pub code: &'static str,
+    pub path: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+impl Diagnostic {
+    pub fn error(code: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
+        Diagnostic {
+            severity: "error",
+            code,
+            path: path.into(),
+            message: message.into(),
+            layer: None,
+            file: None,
+            line: None,
+        }
+    }
+
+    pub fn warning(
+        code: &'static str,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Diagnostic {
+            severity: "warning",
+            ..Self::error(code, path, message)
+        }
+    }
+
+    fn in_layer(mut self, layer: Layer) -> Self {
+        self.layer = Some(layer.wire());
+        self
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == "error"
+    }
+}
+
+/// A source file contributing to a layer (relative to the layer root).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Source {
+    pub file: String,
+    pub digest: String,
+}
+
+/// One loaded layer.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayerDoc {
+    pub layer: Layer,
+    pub doc: Value,
+    pub sources: Vec<Source>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl LayerDoc {
+    fn empty(layer: Layer) -> Self {
+        LayerDoc {
+            layer,
+            doc: json!({}),
+            sources: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+/// What to resolve.
+#[derive(Debug, Clone, Default)]
+pub struct Inputs {
+    /// `~/.tamma` (the global layer root).
+    pub global_dir: Option<PathBuf>,
+    /// The repository root (its `.tamma/` is the repo layer; `local.toml` is layer four).
+    pub repo_root: Option<PathBuf>,
+    /// A candidate `local.toml` document replacing the on-disk file (validation before save).
+    pub local_candidate: Option<Value>,
+    /// Runtime overrides (dot path → value), applied after `local.toml`.
+    pub runtime: Vec<(String, Value)>,
+}
+
+/// The effective merged config.
+#[derive(Debug, Clone, Serialize)]
+pub struct Resolved {
+    pub value: Value,
+    /// Dot path → winning layer.
+    pub provenance: BTreeMap<String, &'static str>,
+    pub digest: String,
+    pub layers: Vec<LayerDoc>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Resolved {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(Diagnostic::is_error)
+    }
+
+    pub fn errors(&self) -> Vec<&Diagnostic> {
+        self.diagnostics.iter().filter(|d| d.is_error()).collect()
+    }
+
+    /// The canonical role id for `id` (direct or via a legacy alias).
+    pub fn role_id(&self, id: &str) -> Option<String> {
+        if self.value["roles"].get(id).is_some() {
+            return Some(id.to_owned());
+        }
+        self.value["config"]["aliases"]
+            .get(id)
+            .and_then(Value::as_str)
+            .filter(|to| self.value["roles"].get(*to).is_some())
+            .map(str::to_owned)
+    }
+
+    pub fn role(&self, id: &str) -> Option<&Value> {
+        let id = self.role_id(id)?;
+        self.value["roles"].get(&id)
+    }
+
+    pub fn max_depth(&self) -> u32 {
+        self.value["config"]["max_depth"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(4)
+    }
+
+    pub fn autonomy(&self) -> u8 {
+        self.value["config"]["autonomy"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(75)
+    }
+
+    pub fn min_autonomy(&self) -> u8 {
+        self.value["governance"]["min_autonomy"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(70)
+    }
+
+    /// Live governance for a set of action keys: `denied` beats `human` beats `automated`.
+    pub fn governance_decision(&self, keys: &[String]) -> (&'static str, Vec<String>) {
+        let list = |k: &str| -> Vec<String> {
+            self.value["governance"][k]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let denied = list("denied_actions");
+        let escalate = list("always_escalate");
+        let hit_denied: Vec<String> = keys
+            .iter()
+            .filter(|k| denied.contains(k))
+            .cloned()
+            .collect();
+        if !hit_denied.is_empty() {
+            return ("denied", hit_denied);
+        }
+        let hit: Vec<String> = keys
+            .iter()
+            .filter(|k| escalate.contains(k))
+            .cloned()
+            .collect();
+        if hit.is_empty() {
+            ("automated", Vec::new())
+        } else {
+            ("human", hit)
+        }
+    }
+
+    /// The desktop `StudioConfig` projection (`CONFIG.CHANGE.APPLIED.config`).
+    pub fn studio(&self) -> Value {
+        let mut s = self.value["config"]["studio"].clone();
+        if !s.is_object() {
+            s = builtin::studio_default();
+        }
+        if let Some(o) = s.as_object_mut() {
+            o.insert("autonomy".into(), json!(self.autonomy()));
+        }
+        s
+    }
+
+    /// The value at `path` plus its provenance (leaf or the nearest recorded ancestor /
+    /// descendants for subtrees).
+    pub fn provenance_of(&self, path: &str) -> Value {
+        let value = get_path(&self.value, path).cloned();
+        let mut leaves = Map::new();
+        for (p, layer) in &self.provenance {
+            if p == path || p.starts_with(&format!("{path}.")) {
+                leaves.insert(p.clone(), json!(layer));
+            }
+        }
+        if leaves.is_empty() {
+            let mut cur = path.to_owned();
+            while let Some((parent, _)) = cur.rsplit_once('.') {
+                if let Some(l) = self.provenance.get(parent) {
+                    leaves.insert(parent.to_owned(), json!(l));
+                    break;
+                }
+                cur = parent.to_owned();
+            }
+        }
+        let mut chain = Vec::new();
+        for l in &self.layers {
+            if let Some(v) = get_path(&l.doc, path) {
+                chain.push(json!({"layer": l.layer.wire(), "value": redact_assets(v)}));
+            }
+        }
+        json!({
+            "path": path,
+            "found": value.is_some(),
+            "value": value.as_ref().map(redact_assets),
+            "winning_layer": self.provenance.get(path).copied().or_else(|| leaves.values().next().and_then(Value::as_str).and_then(layer_static)),
+            "leaves": leaves,
+            "chain": chain,
+        })
+    }
+}
+
+fn layer_static(s: &str) -> Option<&'static str> {
+    [Layer::Builtin, Layer::Global, Layer::Repo, Layer::Local]
+        .into_iter()
+        .map(Layer::wire)
+        .find(|w| *w == s)
+}
+
+/// Replaces asset bodies by their digest (provenance views stay small).
+fn redact_assets(v: &Value) -> Value {
+    match v {
+        Value::Object(o) if o.contains_key("body") && o.contains_key("digest") => {
+            json!({"digest": o["digest"], "bytes": o["body"].as_str().map_or(0, str::len)})
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+// ------------------------------------------------------------------ loading
+
+fn file_digest(bytes: &[u8]) -> String {
+    sha256_hex(bytes)[..16].to_owned()
+}
+
+/// Reads one file under `root` (refusing symlinks, oversize files and escapes).
+fn read_bounded(root: &Path, path: &Path, diags: &mut Vec<Diagnostic>) -> Option<String> {
+    let rel = rel_display(root, path);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        diags.push(Diagnostic::warning(
+            "CONFIG.SYMLINK_IGNORED",
+            rel,
+            "symbolic links are not followed in config layers",
+        ));
+        return None;
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        diags.push(Diagnostic::error(
+            "CONFIG.FILE_TOO_LARGE",
+            rel,
+            format!("config files are limited to {MAX_FILE_BYTES} bytes"),
+        ));
+        return None;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(s) => Some(s),
+        Err(_) => {
+            diags.push(Diagnostic::error(
+                "CONFIG.UNREADABLE",
+                rel,
+                "file is not readable UTF-8",
+            ));
+            None
+        }
+    }
+}
+
+fn rel_display(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// 1-based line of a byte offset.
+pub fn line_of(content: &str, offset: usize) -> usize {
+    content
+        .get(..offset.min(content.len()))
+        .map_or(1, |s| s.matches('\n').count() + 1)
+}
+
+/// Parses TOML into JSON, reporting the line of a syntax error.
+// Parse failures are rare, cold-path diagnostics; boxing them buys nothing.
+#[allow(clippy::result_large_err)]
+pub fn parse_toml(content: &str, file: &str) -> Result<Value, Diagnostic> {
+    match toml::from_str::<toml::Table>(content) {
+        Ok(t) => serde_json::to_value(t).map_err(|e| {
+            Diagnostic::error(
+                "CONFIG.PARSE_ERROR",
+                file,
+                format!("unsupported TOML value: {e}"),
+            )
+        }),
+        Err(e) => {
+            let mut d = Diagnostic::error("CONFIG.PARSE_ERROR", file, e.message().to_owned());
+            d.file = Some(file.to_owned());
+            d.line = e.span().map(|s| line_of(content, s.start));
+            Err(d)
+        }
+    }
+}
+
+/// Serializes a JSON object as TOML (Config Studio power mode).
+pub fn to_toml(v: &Value) -> Result<String, String> {
+    toml::to_string_pretty(v).map_err(|e| e.to_string())
+}
+
+fn collect_files(dir: &Path, exts: &[&str], recursive: bool, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        if out.len() >= MAX_FILES_PER_LAYER {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() && recursive {
+            collect_files(&p, exts, true, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.contains(&e))
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn stem_key(base: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(base).unwrap_or(path);
+    let s = rel.with_extension("").to_string_lossy().replace('\\', "/");
+    s.trim_start_matches('/').to_owned()
+}
+
+/// Parses `---` YAML frontmatter (skills) into `(name, description)`.
+fn frontmatter(body: &str) -> Value {
+    let Some(rest) = body.strip_prefix("---") else {
+        return json!({});
+    };
+    let Some(end) = rest.find("\n---") else {
+        return json!({});
+    };
+    serde_yaml_ng::from_str::<Value>(&rest[..end])
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Loads one directory layer (`~/.tamma` or `<repo>/.tamma`).
+pub fn load_dir(layer: Layer, root: &Path) -> LayerDoc {
+    let mut out = LayerDoc::empty(layer);
+    if !root.is_dir() {
+        return out;
+    }
+    let mut doc = Map::new();
+    for (section, file) in FILES {
+        let path = root.join(file);
+        if let Some(content) = read_bounded(root, &path, &mut out.diagnostics) {
+            out.sources.push(Source {
+                file: (*file).to_owned(),
+                digest: file_digest(content.as_bytes()),
+            });
+            match parse_toml(&content, file) {
+                Ok(v) => {
+                    doc.insert((*section).to_owned(), v);
+                }
+                Err(d) => out.diagnostics.push(d.in_layer(layer)),
+            }
+        }
+    }
+
+    // agents/<role>.toml
+    let mut roles = Map::new();
+    let mut files = Vec::new();
+    collect_files(&root.join("agents"), &["toml"], false, &mut files);
+    for p in files {
+        let rel = rel_display(root, &p);
+        let Some(content) = read_bounded(root, &p, &mut out.diagnostics) else {
+            continue;
+        };
+        out.sources.push(Source {
+            file: rel.clone(),
+            digest: file_digest(content.as_bytes()),
+        });
+        let stem = stem_key(&root.join("agents"), &p);
+        match parse_toml(&content, &rel) {
+            Ok(mut v) => {
+                let id = v["id"].as_str().map(str::to_owned).unwrap_or(stem.clone());
+                if id != stem {
+                    out.diagnostics.push(
+                        Diagnostic::error(
+                            "CONFIG.ROLE_ID_MISMATCH",
+                            format!("roles.{stem}"),
+                            format!("role file `{rel}` declares id `{id}`"),
+                        )
+                        .in_layer(layer),
+                    );
+                }
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("id".into(), json!(stem));
+                }
+                roles.insert(stem, v);
+            }
+            Err(d) => out.diagnostics.push(d.in_layer(layer)),
+        }
+    }
+    if !roles.is_empty() {
+        doc.insert("roles".into(), Value::Object(roles));
+    }
+
+    // Text assets.
+    for (section, sub, recursive) in [
+        ("prompts", "templates/prompts", true),
+        ("documents", "templates/documents", false),
+        ("forge", "templates/forge", false),
+        ("conventions", "conventions", true),
+    ] {
+        let base = root.join(sub);
+        let mut files = Vec::new();
+        collect_files(&base, &["md", "hbs", "tera", "txt"], recursive, &mut files);
+        let mut map = Map::new();
+        for p in files {
+            let Some(content) = read_bounded(root, &p, &mut out.diagnostics) else {
+                continue;
+            };
+            out.sources.push(Source {
+                file: rel_display(root, &p),
+                digest: file_digest(content.as_bytes()),
+            });
+            map.insert(stem_key(&base, &p), Asset::new(content).to_value());
+        }
+        if !map.is_empty() {
+            doc.insert(section.into(), Value::Object(map));
+        }
+    }
+
+    // workflows/*.yaml
+    let base = root.join("workflows");
+    let mut files = Vec::new();
+    collect_files(&base, &["yaml", "yml"], false, &mut files);
+    let mut wfs = Map::new();
+    for p in files {
+        let rel = rel_display(root, &p);
+        let Some(content) = read_bounded(root, &p, &mut out.diagnostics) else {
+            continue;
+        };
+        out.sources.push(Source {
+            file: rel.clone(),
+            digest: file_digest(content.as_bytes()),
+        });
+        match serde_yaml_ng::from_str::<Value>(&content) {
+            Ok(v) if v.is_object() => {
+                let id = v["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| stem_key(&base, &p));
+                wfs.insert(id, v);
+            }
+            Ok(_) => out.diagnostics.push(
+                Diagnostic::error(
+                    "CONFIG.PARSE_ERROR",
+                    rel,
+                    "a workflow must be a YAML mapping",
+                )
+                .in_layer(layer),
+            ),
+            Err(e) => {
+                let mut d = Diagnostic::error("CONFIG.PARSE_ERROR", rel.clone(), e.to_string());
+                d.file = Some(rel);
+                d.line = e.location().map(|l| l.line());
+                out.diagnostics.push(d.in_layer(layer));
+            }
+        }
+    }
+    if !wfs.is_empty() {
+        doc.insert("workflows".into(), Value::Object(wfs));
+    }
+
+    // skills/<name>/SKILL.md — metadata only (bodies load on authorized use).
+    let mut skills = Map::new();
+    if let Ok(rd) = std::fs::read_dir(root.join("skills")) {
+        let mut dirs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        dirs.sort();
+        for d in dirs.into_iter().take(128) {
+            let p = d.join("SKILL.md");
+            let Some(content) = read_bounded(root, &p, &mut out.diagnostics) else {
+                continue;
+            };
+            let name = d
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let fm = frontmatter(&content);
+            skills.insert(
+                name.clone(),
+                json!({
+                    "name": fm["name"].as_str().unwrap_or(&name),
+                    "description": fm["description"].as_str().unwrap_or(""),
+                    "file": rel_display(root, &p),
+                    "digest": sha256_hex(content.as_bytes()),
+                    "bytes": content.len(),
+                }),
+            );
+        }
+    }
+    if !skills.is_empty() {
+        doc.insert("skills".into(), Value::Object(skills));
+    }
+    out.doc = Value::Object(doc);
+    out
+}
+
+/// `AGENTS.md` / `CLAUDE.md` convention adapters at the repository root.
+fn repo_adapters(repo_root: &Path, out: &mut LayerDoc) {
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let p = repo_root.join(name);
+        let Some(content) = read_bounded(repo_root, &p, &mut out.diagnostics) else {
+            continue;
+        };
+        out.sources.push(Source {
+            file: name.to_owned(),
+            digest: file_digest(content.as_bytes()),
+        });
+        let key = format!("adapter/{}", name.trim_end_matches(".md"));
+        if let Some(doc) = out.doc.as_object_mut() {
+            let conv = doc
+                .entry("conventions")
+                .or_insert_with(|| json!({}))
+                .as_object_mut();
+            if let Some(conv) = conv {
+                conv.insert(key, Asset::new(content).to_value());
+            }
+        }
+    }
+}
+
+/// Loads `<repo>/.tamma/local.toml` (layer four, gitignored).
+pub fn load_local(repo_root: &Path) -> LayerDoc {
+    let mut out = LayerDoc::empty(Layer::Local);
+    let path = local_path(repo_root);
+    if let Some(content) = read_bounded(repo_root, &path, &mut out.diagnostics) {
+        out.sources.push(Source {
+            file: ".tamma/local.toml".into(),
+            digest: file_digest(content.as_bytes()),
+        });
+        match parse_toml(&content, ".tamma/local.toml") {
+            Ok(v) => out.doc = v,
+            Err(d) => out.diagnostics.push(d.in_layer(Layer::Local)),
+        }
+    }
+    out
+}
+
+/// `<repo>/.tamma/local.toml`.
+pub fn local_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(".tamma").join("local.toml")
+}
+
+// ------------------------------------------------------------------ merge
+
+/// Keys whose lists compose as unions (governance floors).
+fn is_union_path(path: &str) -> bool {
+    matches!(
+        path,
+        "governance.always_escalate" | "governance.denied_actions"
+    ) || (path.starts_with("roles.") && path.ends_with(".denied_tools"))
+}
+
+fn merge(
+    dst: &mut Value,
+    src: &Value,
+    layer: Layer,
+    path: &str,
+    prov: &mut BTreeMap<String, &'static str>,
+) {
+    let is_asset_section = ASSET_SECTIONS.contains(&path);
+    match (dst, src) {
+        (Value::Object(d), Value::Object(s)) => {
+            for (k, v) in s {
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                if is_asset_section {
+                    d.insert(k.clone(), v.clone());
+                    prov.retain(|p, _| !(p == &child || p.starts_with(&format!("{child}."))));
+                    prov.insert(child, layer.wire());
+                    continue;
+                }
+                match d.get_mut(k) {
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        merge(existing, v, layer, &child, prov);
+                    }
+                    Some(Value::Array(existing)) if is_union_path(&child) => {
+                        if let Value::Array(items) = v {
+                            for item in items {
+                                if !existing.contains(item) {
+                                    existing.push(item.clone());
+                                }
+                            }
+                        }
+                        prov.insert(child, layer.wire());
+                    }
+                    _ => {
+                        let floor = match (child.as_str(), d.get(k), v) {
+                            ("governance.min_autonomy", Some(old), new) => Some(json!(old
+                                .as_u64()
+                                .unwrap_or(70)
+                                .max(new.as_u64().unwrap_or(0)))),
+                            ("governance.max_autonomy", Some(old), new) => Some(json!(old
+                                .as_u64()
+                                .unwrap_or(100)
+                                .min(new.as_u64().unwrap_or(100)))),
+                            _ => None,
+                        };
+                        prov.retain(|p, _| !p.starts_with(&format!("{child}.")));
+                        record_leaves(v, layer, &child, prov);
+                        d.insert(k.clone(), floor.unwrap_or_else(|| v.clone()));
+                    }
+                }
+            }
+        }
+        (d, s) => {
+            *d = s.clone();
+            prov.insert(path.to_owned(), layer.wire());
+        }
+    }
+}
+
+fn record_leaves(v: &Value, layer: Layer, path: &str, prov: &mut BTreeMap<String, &'static str>) {
+    match v {
+        Value::Object(o) if !o.is_empty() => {
+            for (k, c) in o {
+                record_leaves(c, layer, &format!("{path}.{k}"), prov);
+            }
+        }
+        _ => {
+            prov.insert(path.to_owned(), layer.wire());
+        }
+    }
+}
+
+/// Splits a dot path (`roles.implementer.max_turns`). Asset keys may contain `/`.
+pub fn split_path(path: &str) -> Vec<&str> {
+    path.split('.').filter(|s| !s.is_empty()).collect()
+}
+
+pub fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = v;
+    for seg in split_path(path) {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+/// Sets `path` in an object tree, creating intermediate tables.
+pub fn set_path(v: &mut Value, path: &str, value: Value) -> Result<(), String> {
+    let segs = split_path(path);
+    let Some((last, parents)) = segs.split_last() else {
+        return Err("empty config path".into());
+    };
+    if !v.is_object() {
+        *v = json!({});
+    }
+    let mut cur = v;
+    for seg in parents {
+        let obj = cur
+            .as_object_mut()
+            .ok_or_else(|| format!("`{seg}` is not a table"))?;
+        cur = obj.entry((*seg).to_owned()).or_insert_with(|| json!({}));
+        if !cur.is_object() {
+            return Err(format!("`{seg}` is not a table"));
+        }
+    }
+    cur.as_object_mut()
+        .ok_or_else(|| "parent is not a table".to_owned())?
+        .insert((*last).to_owned(), value);
+    Ok(())
+}
+
+/// Removes `path`; returns whether anything was removed. Empty parent tables are pruned.
+pub fn remove_path(v: &mut Value, path: &str) -> bool {
+    fn rec(v: &mut Value, segs: &[&str]) -> bool {
+        let Some((first, rest)) = segs.split_first() else {
+            return false;
+        };
+        let Some(obj) = v.as_object_mut() else {
+            return false;
+        };
+        if rest.is_empty() {
+            return obj.remove(*first).is_some();
+        }
+        let Some(child) = obj.get_mut(*first) else {
+            return false;
+        };
+        let removed = rec(child, rest);
+        if removed && child.as_object().is_some_and(Map::is_empty) {
+            obj.remove(*first);
+        }
+        removed
+    }
+    rec(v, &split_path(path))
+}
+
+/// Resolves all four layers.
+pub fn resolve(inputs: &Inputs) -> Resolved {
+    let mut layers = vec![LayerDoc {
+        layer: Layer::Builtin,
+        doc: builtin::document(),
+        sources: vec![Source {
+            file: "builtin".into(),
+            digest: env!("CARGO_PKG_VERSION").into(),
+        }],
+        diagnostics: Vec::new(),
+    }];
+    if let Some(g) = &inputs.global_dir {
+        layers.push(load_dir(Layer::Global, g));
+    }
+    if let Some(repo) = &inputs.repo_root {
+        let mut l = load_dir(Layer::Repo, &repo.join(".tamma"));
+        repo_adapters(repo, &mut l);
+        layers.push(l);
+        let mut local = match &inputs.local_candidate {
+            Some(doc) => LayerDoc {
+                layer: Layer::Local,
+                doc: doc.clone(),
+                sources: vec![Source {
+                    file: ".tamma/local.toml (candidate)".into(),
+                    digest: file_digest(serde_json::to_string(doc).unwrap_or_default().as_bytes()),
+                }],
+                diagnostics: Vec::new(),
+            },
+            None => load_local(repo),
+        };
+        for (path, value) in &inputs.runtime {
+            let _ = set_path(&mut local.doc, path, value.clone());
+        }
+        if !inputs.runtime.is_empty() {
+            local.sources.push(Source {
+                file: "runtime".into(),
+                digest: format!("{}", inputs.runtime.len()),
+            });
+        }
+        layers.push(local);
+    } else if !inputs.runtime.is_empty() {
+        let mut local = LayerDoc::empty(Layer::Local);
+        for (path, value) in &inputs.runtime {
+            let _ = set_path(&mut local.doc, path, value.clone());
+        }
+        local.sources.push(Source {
+            file: "runtime".into(),
+            digest: format!("{}", inputs.runtime.len()),
+        });
+        layers.push(local);
+    }
+
+    let mut value = json!({});
+    let mut prov = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for l in &layers {
+        diagnostics.extend(l.diagnostics.iter().cloned());
+        if l.layer != Layer::Builtin {
+            diagnostics.extend(layer_checks(l));
+        }
+        merge(&mut value, &l.doc, l.layer, "", &mut prov);
+    }
+    diagnostics.extend(validate(&value));
+    let digest = tamma_workflows::canonical::content_digest(&value);
+    Resolved {
+        value,
+        provenance: prov,
+        digest,
+        layers,
+        diagnostics,
+    }
+}
+
+// ------------------------------------------------------------------ validation
+
+/// Key names that would carry raw credentials (only `*_ref` references are allowed).
+fn is_secret_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    if k.ends_with("_ref") || k.ends_with("_refs") || k == "secret_requirements" {
+        return false;
+    }
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "private_key",
+        "client_secret",
+        "refresh_token",
+        "access_token",
+        "credential",
+        "credentials",
+    ]
+    .iter()
+    .any(|s| k == *s || k.ends_with(&format!("_{s}")))
+}
+
+fn secret_scan(v: &Value, path: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Object(o) => {
+            for (k, c) in o {
+                let p = format!("{path}.{k}");
+                if is_secret_key(k) && !c.is_object() && !c.is_null() {
+                    out.push(p);
+                } else {
+                    secret_scan(c, &p, out);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for (i, c) in a.iter().enumerate() {
+                secret_scan(c, &format!("{path}[{i}]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Per-layer checks: secrets, floor weakening and ADR-D7.
+fn layer_checks(l: &LayerDoc) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for section in [
+        "config",
+        "providers",
+        "chains",
+        "governance",
+        "connectors",
+        "mcp",
+        "roles",
+        "workflows",
+    ] {
+        if let Some(v) = l.doc.get(section) {
+            let mut hits = Vec::new();
+            secret_scan(v, section, &mut hits);
+            for p in hits {
+                out.push(
+                    Diagnostic::error(
+                        "CONFIG.SECRET_FORBIDDEN",
+                        p,
+                        "raw credentials are not allowed in config; store them in the OS vault and reference them with `*_ref`",
+                    )
+                    .in_layer(l.layer),
+                );
+            }
+        }
+    }
+    let g = &l.doc["governance"];
+    if g["allow_ci_agent_dispatch"] == json!(true) {
+        out.push(
+            Diagnostic::error(
+                "CONFIG.GOVERNANCE_FLOOR",
+                "governance.allow_ci_agent_dispatch",
+                "agent turns launch locally (ADR-D7); CI-runner dispatch cannot be enabled",
+            )
+            .in_layer(l.layer),
+        );
+    }
+    if let Some(m) = g["min_autonomy"].as_u64() {
+        if m < 70 {
+            out.push(
+                Diagnostic::error(
+                    "CONFIG.GOVERNANCE_FLOOR",
+                    "governance.min_autonomy",
+                    "the autonomy floor cannot be lowered below the platform minimum of 70",
+                )
+                .in_layer(l.layer),
+            );
+        }
+    }
+    if let Some(a) = l.doc["config"]["autonomy"].as_i64() {
+        if !(70..=100).contains(&a) {
+            out.push(
+                Diagnostic::error(
+                    "CONFIG.GOVERNANCE_FLOOR",
+                    "config.autonomy",
+                    "autonomy must be an integer from 70 to 100",
+                )
+                .in_layer(l.layer),
+            );
+        }
+    }
+    out
+}
+
+const WORKSPACE_MODES: &[&str] = &["shared", "worktree", "scratch"];
+
+fn strs(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// `{{ident}}` placeholders; `Err` on unbalanced or malformed braces.
+pub fn placeholders(template: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let end = after
+            .find("}}")
+            .ok_or_else(|| "unterminated `{{` placeholder".to_owned())?;
+        let name = after[..end].trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            return Err(format!("invalid placeholder `{{{{{name}}}}}`"));
+        }
+        if !out.iter().any(|n| n == name) {
+            out.push(name.to_owned());
+        }
+        rest = &after[end + 2..];
+    }
+    Ok(out)
+}
+
+/// Renders `{{ident}}` placeholders; every placeholder must be supplied.
+pub fn render(template: &str, vars: &Map<String, Value>) -> Result<String, String> {
+    let names = placeholders(template)?;
+    let missing: Vec<&String> = names.iter().filter(|n| !vars.contains_key(*n)).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing template variables: {}",
+            missing
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let mut out = template.to_owned();
+    for n in names {
+        let v = match &vars[&n] {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        out = out.replace(&format!("{{{{{n}}}}}", n = n), &v);
+        out = out.replace(&format!("{{{{ {n} }}}}"), &v);
+    }
+    Ok(out)
+}
+
+/// Validates the full merged candidate.
+pub fn validate(v: &Value) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let min = v["governance"]["min_autonomy"].as_u64().unwrap_or(70);
+    let max = v["governance"]["max_autonomy"].as_u64().unwrap_or(100);
+    match v["config"]["autonomy"].as_u64() {
+        Some(a) if (min..=max).contains(&a) => {}
+        _ => out.push(Diagnostic::error(
+            "CONFIG.GOVERNANCE_FLOOR",
+            "config.autonomy",
+            format!("autonomy must be an integer from {min} to {max}"),
+        )),
+    }
+    match v["config"]["max_depth"].as_u64() {
+        Some(1..=8) => {}
+        _ => out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "config.max_depth",
+            "max_depth must be an integer from 1 to 8",
+        )),
+    }
+
+    let prompts = v["prompts"].as_object();
+    let roles = v["roles"].as_object().cloned().unwrap_or_default();
+    for (id, r) in &roles {
+        let p = format!("roles.{id}");
+        if !r.is_object() {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_ROLE",
+                p,
+                "a role must be a table",
+            ));
+            continue;
+        }
+        for field in ["display_name", "description", "prompt_template"] {
+            if !r[field].as_str().is_some_and(|s| !s.is_empty()) {
+                out.push(Diagnostic::error(
+                    "CONFIG.INVALID_ROLE",
+                    format!("{p}.{field}"),
+                    format!("`{field}` is required"),
+                ));
+            }
+        }
+        if let Some(t) = r["prompt_template"].as_str() {
+            if prompts.is_none_or(|m| !m.contains_key(t)) {
+                out.push(Diagnostic::error(
+                    "CONFIG.UNRESOLVED_REFERENCE",
+                    format!("{p}.prompt_template"),
+                    format!("prompt template `{t}` does not exist in any layer"),
+                ));
+            }
+        }
+        match r["default_workspace_mode"].as_str() {
+            Some(m) if WORKSPACE_MODES.contains(&m) => {}
+            _ => out.push(Diagnostic::error(
+                "CONFIG.INVALID_ROLE",
+                format!("{p}.default_workspace_mode"),
+                "default_workspace_mode must be shared, worktree or scratch",
+            )),
+        }
+        let allowed = strs(&r["allowed_tools"]);
+        let denied = strs(&r["denied_tools"]);
+        if let Some(both) = allowed.iter().find(|t| denied.contains(t)) {
+            // Denials compose as a floor across layers, so an upper layer may deny a tool a
+            // lower layer allows: deny wins, and this is only worth a warning.
+            out.push(Diagnostic::warning(
+                "CONFIG.TOOL_DENIED_OVERRIDES_ALLOW",
+                format!("{p}.allowed_tools"),
+                format!("`{both}` is both allowed and denied (deny wins)"),
+            ));
+        }
+        for d in strs(&r["produces_documents"]) {
+            if DocumentTypeKey::parse(d).is_err() {
+                out.push(Diagnostic::error(
+                    "CONFIG.UNKNOWN_DOCUMENT_TYPE",
+                    format!("{p}.produces_documents"),
+                    format!("`{d}` is not one of the 17 canonical document types"),
+                ));
+            }
+        }
+        match r["max_turns"].as_u64() {
+            Some(1..=1000) => {}
+            _ => out.push(Diagnostic::error(
+                "CONFIG.INVALID_ROLE",
+                format!("{p}.max_turns"),
+                "max_turns must be 1-1000",
+            )),
+        }
+        match r["max_concurrent_instances"].as_u64() {
+            Some(1..=32) => {}
+            _ => out.push(Diagnostic::error(
+                "CONFIG.INVALID_ROLE",
+                format!("{p}.max_concurrent_instances"),
+                "max_concurrent_instances must be 1-32",
+            )),
+        }
+    }
+    if let Some(aliases) = v["config"]["aliases"].as_object() {
+        for (from, to) in aliases {
+            if !to.as_str().is_some_and(|t| roles.contains_key(t)) {
+                out.push(Diagnostic::error(
+                    "CONFIG.UNRESOLVED_REFERENCE",
+                    format!("config.aliases.{from}"),
+                    "alias target is not a defined role",
+                ));
+            }
+        }
+    }
+    for key in DocumentTypeKey::ALL {
+        if v["documents"].get(key.wire()).is_none() {
+            out.push(Diagnostic::error(
+                "CONFIG.MISSING_TEMPLATE",
+                format!("documents.{}", key.wire()),
+                "every canonical document type needs a template",
+            ));
+        }
+    }
+    for section in ["prompts", "documents", "forge"] {
+        if let Some(m) = v[section].as_object() {
+            for (k, a) in m {
+                if let Some(body) = a["body"].as_str() {
+                    if let Err(e) = placeholders(body) {
+                        out.push(Diagnostic::error(
+                            "CONFIG.TEMPLATE_SYNTAX",
+                            format!("{section}.{k}"),
+                            e,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(wfs) = v["workflows"].as_object() {
+        for (id, def) in wfs {
+            out.extend(validate_workflow(id, def, v));
+        }
+    }
+    out.extend(validate_studio(&v["config"]["studio"]));
+    out
+}
+
+/// The desktop Config Studio rules (apps/desktop `validateConfig`).
+fn validate_studio(s: &Value) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if s.is_null() {
+        return out;
+    }
+    let p = "config.studio";
+    if let Some(f) = s["switching"]["failoverAtPct"].as_i64() {
+        if !(50..=100).contains(&f) {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_VALUE",
+                format!("{p}.switching.failoverAtPct"),
+                "failover threshold must be an integer from 50 to 100",
+            ));
+        }
+    }
+    if let Some(a) = s["review"]["minApprovals"].as_i64() {
+        if !(0..=3).contains(&a) {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_VALUE",
+                format!("{p}.review.minApprovals"),
+                "min approvals must be 0-3",
+            ));
+        }
+    }
+    if let Some(tasks) = s["tasks"].as_object() {
+        for (kind, list) in tasks {
+            let items = strs(list);
+            if items.is_empty() {
+                out.push(Diagnostic::error(
+                    "CONFIG.INVALID_VALUE",
+                    format!("{p}.tasks.{kind}"),
+                    format!("{kind} needs at least one model"),
+                ));
+            }
+            for m in &items {
+                if !is_model_ref(m) {
+                    out.push(Diagnostic::error(
+                        "CONFIG.INVALID_VALUE",
+                        format!("{p}.tasks.{kind}"),
+                        format!("`{m}` is not a provider/model id"),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_model_ref(m: &str) -> bool {
+    let Some((p, model)) = m.split_once('/') else {
+        return false;
+    };
+    let ok = |s: &str, extra: &[u8]| {
+        !s.is_empty()
+            && s.bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && s.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'-'
+                    || b == b'_'
+                    || extra.contains(&b)
+            })
+    };
+    ok(p, &[]) && ok(model, b".")
+}
+
+/// Lightweight conventions / skills / MCP discovery view (AC4). Repository-defined MCP server
+/// commands require an explicitly trusted repository before they may run.
+pub fn context_mounts(r: &Resolved, repo_trusted: bool, role: Option<&str>) -> Value {
+    let role_id = role.and_then(|x| r.role_id(x));
+    let mounts: Vec<String> = role_id
+        .as_deref()
+        .and_then(|id| r.value["roles"][id]["mcp_mounts"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut servers = Vec::new();
+    let mut blocked = Vec::new();
+    if let Some(m) = r.value["mcp"]["servers"].as_object() {
+        for (name, s) in m {
+            let layer = r
+                .provenance
+                .get(&format!("mcp.servers.{name}.command"))
+                .or_else(|| r.provenance.get(&format!("mcp.servers.{name}")))
+                .copied()
+                .unwrap_or("builtin");
+            let from_repo = matches!(layer, "repo" | "local") && s.get("command").is_some();
+            let roles = strs(&s["roles"]);
+            let applies = role_id
+                .as_deref()
+                .is_none_or(|id| roles.is_empty() || roles.contains(&"*") || roles.contains(&id));
+            let status = if from_repo && !repo_trusted {
+                "blocked_untrusted_repo"
+            } else {
+                "available"
+            };
+            if !applies {
+                continue;
+            }
+            let required = s["required"] == json!(true) || mounts.iter().any(|m| m == name);
+            if required && status != "available" {
+                blocked.push(name.clone());
+            }
+            servers.push(
+                json!({"name": name, "layer": layer, "status": status, "required": required}),
+            );
+        }
+    }
+    for m in &mounts {
+        if r.value["mcp"]["servers"].get(m).is_none() {
+            blocked.push(m.clone());
+        }
+    }
+    let conventions: Vec<Value> = r.value["conventions"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, a)| json!({"id": k, "digest": a["digest"], "layer": r.provenance.get(&format!("conventions.{k}")).copied().unwrap_or("builtin")}))
+                .collect()
+        })
+        .unwrap_or_default();
+    let skills: Vec<Value> = r.value["skills"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, s)| json!({"id": k, "name": s["name"], "description": s["description"], "digest": s["digest"]}))
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "role": role_id,
+        "mcp_servers": servers,
+        "blocked_required_mounts": blocked,
+        "runnable": blocked.is_empty(),
+        "conventions": conventions,
+        "skills": skills,
+    })
+}

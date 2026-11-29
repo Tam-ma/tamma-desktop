@@ -8,6 +8,7 @@ members = [
     "crates/tamma-providers",
     "crates/tamma-pty",
     "crates/tamma-store",
+    "crates/tamma-threads",
     "crates/tamma-workflows",
     "crates/tammad",
 ]
@@ -27,6 +28,7 @@ tamma-git = { path = "crates/tamma-git" }
 tamma-providers = { path = "crates/tamma-providers" }
 tamma-pty = { path = "crates/tamma-pty" }
 tamma-store = { path = "crates/tamma-store" }
+tamma-threads = { path = "crates/tamma-threads" }
 tamma-workflows = { path = "crates/tamma-workflows" }
 tammad = { path = "crates/tammad" }
 
@@ -34,6 +36,8 @@ base64 = "0.22"
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hex = "0.4"
 nix = { version = "0.28", default-features = false, features = ["signal", "process"] }
@@ -43,10 +47,13 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+toml = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time", "fs"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 tracing = "0.1"

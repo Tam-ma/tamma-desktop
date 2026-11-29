@@ -1,0 +1,36 @@
+[package]
+name = "tamma-threads"
+description = "Thread/sub-thread orchestrator tree, multi-provider delegation and review panels, the 4-layer local Tamma config catalog, and the signed legacy tamma-local-export-v1 importer for TammaDesktop (Epic D9 + Story D1-3)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tamma-core.workspace = true
+tamma-git.workspace = true
+tamma-providers.workspace = true
+tamma-store.workspace = true
+tamma-workflows.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+hex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

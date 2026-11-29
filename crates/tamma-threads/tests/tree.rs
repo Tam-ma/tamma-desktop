@@ -1,0 +1,637 @@
+//! D9-1 / D9-2: the durable tree, local delegation, message modes, failover handoff,
+//! restart recovery, merge-back, cancellation and review panels — against the real D3 hub
+//! (scripted drivers), a real Git workspace and a real `tamma-store`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::{err_code, ok, Fx};
+use serde_json::{json, Value};
+use tamma_providers::driver::ProviderError;
+use tamma_providers::usage::WindowKind;
+
+fn outcome(text: &str) -> tamma_providers::driver::TurnOutcome {
+    serde_json::from_value(
+        json!({"output": text, "usage": {"input_tokens": 12, "output_tokens": 34}}),
+    )
+    .unwrap()
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn root(fx: &Fx, t: &tamma_threads::Threads, with_repo: bool) -> String {
+    let mut p = json!({"title": "Ship payments", "role": "orc", "project_id": "payments"});
+    if with_repo {
+        p["repo_path"] = json!(fx.repo_str());
+    }
+    let v = ok(t, "thread.create", p);
+    assert_eq!(v["role_id"], "orchestrator", "legacy alias `orc` resolves");
+    v["thread_id"].as_str().unwrap().to_owned()
+}
+
+fn get(t: &tamma_threads::Threads, id: &str) -> Value {
+    ok(t, "thread.get", json!({"thread_id": id}))
+}
+
+fn state(t: &tamma_threads::Threads, id: &str) -> String {
+    get(t, id)["thread"]["work_state"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, true);
+
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "developer", "task": "Implement the ledger", "isolation": "worktree"}),
+    );
+    assert_eq!(d["launch"], "local");
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(d["thread"]["role_id"], "implementer");
+    assert_eq!(d["thread"]["workspace_state"], "ready");
+    let wt = std::path::PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
+    assert!(wt.join("README.md").exists());
+    assert_eq!(state(&t, &parent), "waiting_for_children");
+
+    fx.factory.account("claude-work").next_turn(outcome(
+        r#"Done. {"documents": [{"type": "plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
+    ));
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "completed");
+    // The durable notice woke the parent; with no children left it settled back to idle.
+    assert_eq!(state(&t, &parent), "idle");
+    let pd = get(&t, &parent);
+    assert!(pd["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|n| n["consumed_at"].is_string()));
+    assert_eq!(
+        pd["thread"]["turns"], 0,
+        "a child completing costs the parent no turns"
+    );
+
+    std::fs::write(wt.join("ledger.rs"), "pub fn post() {}\n").unwrap();
+    let m = ok(&t, "thread.merge_back", json!({"thread_id": child}));
+    assert_eq!(m["replayed"], false);
+    assert_eq!(m["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(m["documents"][0]["type"], "plan");
+    assert!(m["diff"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "ledger.rs"));
+    let again = ok(&t, "thread.merge_back", json!({"thread_id": child}));
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["transfer_id"], m["transfer_id"]);
+    let ctx = get(&t, &parent)["context"].clone();
+    assert_eq!(
+        ctx.as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["kind"] == "merge_back")
+            .count(),
+        1
+    );
+
+    // A second worktree child with uncommitted edits: cancel fences it and preserves the edits.
+    let d2 = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "implementer", "task": "Refactor", "isolation": "worktree"}),
+    );
+    let child2 = d2["thread"]["thread_id"].as_str().unwrap().to_owned();
+    let wt2 = std::path::PathBuf::from(d2["thread"]["worktree_path"].as_str().unwrap());
+    std::fs::write(wt2.join("wip.txt"), "unsaved work\n").unwrap();
+    let c = ok(
+        &t,
+        "thread.cancel",
+        json!({"thread_id": child2, "reason": "superseded"}),
+    );
+    assert_eq!(c["outcomes"][0]["outcome"], "preserved_dirty");
+    assert!(
+        wt2.join("wip.txt").exists(),
+        "dirty edits survive cancellation"
+    );
+    assert_eq!(state(&t, &child2), "cancelled");
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.queue",
+            json!({"thread_id": child2, "text": "more"})
+        ),
+        "THREAD.CANCEL_FENCED"
+    );
+    // Driving a fenced thread never reaches a provider.
+    let before = fx.factory.account("claude-work").requests().len();
+    ok(&t, "thread.drive", json!({"thread_id": child2}));
+    assert_eq!(fx.factory.account("claude-work").requests().len(), before);
+    assert!(
+        fx.rejected().is_empty(),
+        "store rejected: {:?}",
+        fx.rejected()
+    );
+}
+
+#[test]
+fn steer_mirrors_silently_and_queue_is_durable_fifo() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "planner", "task": "Plan the migration"}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(d["thread"]["workspace_mode"], "scratch");
+
+    let s = ok(
+        &t,
+        "thread.steer",
+        json!({"thread_id": child, "text": "Prioritise the rollback path"}),
+    );
+    assert_eq!(s["delivery"], "next_boundary");
+    assert_eq!(s["mirrored_to_parent"], true);
+    assert_eq!(s["parent_turns"], 0);
+    assert_eq!(s["parent_tokens"], 0);
+    let q = ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Then estimate effort"}),
+    );
+    assert_eq!(q["ahead"], 1);
+    let auto = ok(
+        &t,
+        "thread.send",
+        json!({"thread_id": child, "text": "Keep it short", "mode": "auto"}),
+    );
+    assert_eq!(auto["mode"], "steer", "auto on a working thread steers");
+
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let reqs = fx.factory.account("claude-work").requests();
+    assert_eq!(reqs.len(), 2, "brief then the queued follow-up");
+    assert!(reqs[0].input.contains("Plan the migration"));
+    assert!(reqs[0]
+        .input
+        .contains("[steer] Prioritise the rollback path"));
+    assert!(reqs[0].input.contains("[steer] Keep it short"));
+    assert!(reqs[1].input.contains("Then estimate effort"));
+    assert_eq!(state(&t, &child), "completed");
+
+    // The parent saw the intervention in its context but spent nothing on it.
+    let pd = get(&t, &parent);
+    assert_eq!(pd["thread"]["turns"], 0);
+    assert_eq!(pd["thread"]["tokens"], 0);
+    let mirrors: Vec<&Value> = pd["context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "steer_mirror")
+        .collect();
+    assert_eq!(mirrors.len(), 2);
+    assert_eq!(fx.count("SUBTHREAD.STEER.SUBMITTED"), 2);
+    assert_eq!(fx.count("THREAD.INTERVENTION.MIRRORED"), 2);
+    assert_eq!(fx.count("SUBTHREAD.STEER.REPLIED"), 2);
+    {
+        let seen = fx.seen.lock().unwrap();
+        for e in seen
+            .events
+            .iter()
+            .filter(|e| e.event_type == "SUBTHREAD.STEER.SUBMITTED")
+        {
+            assert_eq!(e.payload["orcTokens"], 0);
+            assert_eq!(e.payload["mentionsOrc"], false);
+        }
+    }
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.steer",
+            json!({"thread_id": parent, "text": "x"})
+        ),
+        "THREAD.STEER_UNSUPPORTED",
+        "steer needs a running turn"
+    );
+    assert!(
+        fx.rejected().is_empty(),
+        "store rejected: {:?}",
+        fx.rejected()
+    );
+}
+
+#[test]
+fn quota_failover_switches_accounts_with_an_inspectable_handoff() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "implementer", "task": "Build the API", "one_shot": false}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(
+        get(&t, &child)["thread"]["provider_instance_id"],
+        "claude-work"
+    );
+    assert_eq!(state(&t, &child), "idle");
+
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(now_ms() + 86_400_000),
+        ));
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Add pagination"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let g = get(&t, &child);
+    let fallback = g["thread"]["provider_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        fallback, "claude-work",
+        "failed over to another chain account"
+    );
+    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["state"], "completed");
+    assert_eq!(last["switched_from"], "claude-work");
+    assert!(
+        last["handoff"]["strategy"].is_string(),
+        "handoff is inspectable"
+    );
+    assert!(
+        last["handoff"].get("target_native_thread_id").is_none(),
+        "native ids stay private"
+    );
+    assert_eq!(fx.count("THREAD.PROVIDER.SWITCHED"), 1);
+    let ctx = get(&t, &parent)["context"].clone();
+    assert!(ctx
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["payload"]["kind"] == "provider_switched"));
+
+    // Interrupt: seals nothing running here, bumps the generation and queues at the head.
+    let gen = g["thread"]["generation"].as_i64().unwrap();
+    let i = ok(
+        &t,
+        "thread.interrupt",
+        json!({"thread_id": child, "text": "Stop and write tests instead"}),
+    );
+    assert_eq!(i["generation"].as_i64().unwrap(), gen + 1);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let served = get(&t, &child)["thread"]["provider_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reqs = fx.factory.account(&served).requests();
+    assert!(
+        reqs.last().unwrap().input.contains("write tests instead"),
+        "the revised instruction runs next"
+    );
+
+    // Explicit manual switch through hub admission.
+    let target = if fallback == "codex-work" {
+        "claude-personal"
+    } else {
+        "codex-work"
+    };
+    let sw = ok(
+        &t,
+        "thread.switch_provider",
+        json!({"thread_id": child, "instance_id": target}),
+    );
+    assert_eq!(sw["provider_instance_id"], target);
+    assert_eq!(fx.count("THREAD.PROVIDER.SWITCHED"), 2);
+    assert!(
+        fx.rejected().is_empty(),
+        "store rejected: {:?}",
+        fx.rejected()
+    );
+}
+
+#[test]
+fn restart_redelivers_child_wakeups_and_keeps_pending_approvals() {
+    let fx = Fx::new();
+    let parent;
+    let approver;
+    let worker;
+    {
+        let t = fx.threads();
+        parent = root(&fx, &t, false);
+        approver = ok(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": parent, "role": "architect", "task": "Draft the ADR", "requires_approval": true}),
+        )["thread"]["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        worker = ok(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": parent, "role": "planner", "task": "Plan sprints"}),
+        )["thread"]["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // "Crash" after the child's notice commits but before the parent wake is processed…
+        fx.faults.arm("wake.before_process", 1000);
+        ok(&t, "thread.drive", json!({"thread_id": approver}));
+        assert_eq!(state(&t, &approver), "waiting_for_approval");
+        // …and after an attempt intent commits but before its provider turn runs.
+        fx.faults.arm("drive.before_turn", 1);
+        ok(&t, "thread.drive", json!({"thread_id": worker}));
+        assert_eq!(state(&t, &parent), "waiting_for_children");
+        assert!(get(&t, &parent)["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["consumed_at"].is_null()));
+    }
+    fx.faults.arm("wake.before_process", 0);
+
+    let t = fx.threads();
+    let r = t.recover().unwrap();
+    assert_eq!(r["interrupted_attempts"], 1);
+    assert_eq!(r["woken_parents"], 1);
+    // The approval survived the restart untouched; the parent saw the notice exactly once.
+    let a = get(&t, &approver);
+    assert_eq!(a["thread"]["work_state"], "waiting_for_approval");
+    assert_eq!(a["approvals"][0]["state"], "pending");
+    let pctx = get(&t, &parent)["context"].clone();
+    assert_eq!(
+        pctx.as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["payload"]["kind"] == "approval")
+            .count(),
+        1
+    );
+    assert_eq!(
+        t.recover().unwrap()["woken_parents"],
+        0,
+        "wakes are not redelivered twice"
+    );
+
+    // The interrupted attempt's message was re-queued; driving completes it.
+    ok(&t, "thread.drive", json!({"thread_id": worker}));
+    assert_eq!(state(&t, &worker), "completed");
+    assert_eq!(state(&t, &parent), "waiting_for_children");
+
+    ok(
+        &t,
+        "thread.respond",
+        json!({"thread_id": approver, "decision": "approve"}),
+    );
+    assert_eq!(state(&t, &approver), "completed");
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.respond",
+            json!({"thread_id": approver, "decision": "reject"})
+        ),
+        "THREAD.APPROVAL_NOT_PENDING"
+    );
+    assert_eq!(
+        state(&t, &parent),
+        "idle",
+        "all children settled → the parent resumes"
+    );
+    assert!(
+        fx.rejected().is_empty(),
+        "store rejected: {:?}",
+        fx.rejected()
+    );
+}
+
+#[test]
+fn review_panel_spans_distinct_families_and_escalates_when_independence_collapses() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let p = ok(
+        &t,
+        "thread.panel",
+        json!({"parent_thread_id": parent, "subject": "PR #12 ledger", "members": 3}),
+    );
+    let fams: Vec<&str> = p["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["family"].as_str().unwrap())
+        .collect();
+    assert_eq!(fams, ["anthropic", "openai", "google"]);
+    for acct in ["claude-work", "codex-work", "gemini-work"] {
+        fx.factory
+            .account(acct)
+            .next_turn(outcome(r#"{"verdict": "approve", "findings": []}"#));
+    }
+    for m in p["members"].as_array().unwrap() {
+        ok(&t, "thread.drive", json!({"thread_id": m["thread_id"]}));
+    }
+    let result = get(&t, &parent)["context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "panel_result")
+        .cloned()
+        .unwrap();
+    assert_eq!(result["payload"]["result"]["outcome"], "approved");
+    assert_eq!(result["payload"]["result"]["independent_families"], 3);
+
+    // Two members; the openai member fails over onto anthropic → no consensus claim.
+    let p2 = ok(
+        &t,
+        "thread.panel",
+        json!({"parent_thread_id": parent, "subject": "PR #13 auth"}),
+    );
+    assert_eq!(p2["members"].as_array().unwrap().len(), 2);
+    fx.factory
+        .account("codex-work")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(now_ms() + 86_400_000),
+        ));
+    for m in p2["members"].as_array().unwrap() {
+        ok(&t, "thread.drive", json!({"thread_id": m["thread_id"]}));
+    }
+    assert_eq!(fx.count("PANEL.INDEPENDENCE.LOST"), 1);
+    let results: Vec<Value> = get(&t, &parent)["context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "panel_result")
+        .cloned()
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1]["payload"]["result"]["outcome"], "undecidable");
+    assert_eq!(results[1]["payload"]["result"]["escalation"], "human");
+
+    // Asking for more independent families than exist fails before anything is created.
+    let before = get(&t, &parent)["children"].as_array().unwrap().len();
+    let mut cfg_err = t.call(
+        "thread.panel",
+        "test",
+        json!({"parent_thread_id": parent, "subject": "x", "members": 4}),
+    );
+    assert!(cfg_err.is_err());
+    cfg_err = t.call(
+        "config.set_local",
+        "test",
+        json!({"scope": "runtime", "path": "governance.panel.max_members", "value": 4}),
+    );
+    assert!(cfg_err.is_ok());
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.panel",
+            json!({"parent_thread_id": parent, "subject": "x", "members": 4})
+        ),
+        "PANEL.INDEPENDENCE_INSUFFICIENT"
+    );
+    assert_eq!(
+        get(&t, &parent)["children"].as_array().unwrap().len(),
+        before
+    );
+    assert!(
+        fx.rejected().is_empty(),
+        "store rejected: {:?}",
+        fx.rejected()
+    );
+}
+
+#[test]
+fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let del = |extra: Value| {
+        let mut p = json!({"parent_thread_id": parent, "role": "planner", "task": "t"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    assert_eq!(
+        err_code(&t, "thread.delegate", del(json!({"runner": "ci"}))),
+        "DELEGATION.CI_DISPATCH_FORBIDDEN"
+    );
+    assert_eq!(
+        err_code(&t, "thread.delegate", del(json!({"autonomy": 99}))),
+        "THREAD.AUTONOMY_FLOOR"
+    );
+    assert_eq!(
+        err_code(&t, "thread.delegate", del(json!({"project_id": "other"}))),
+        "THREAD.SCOPE_MISMATCH"
+    );
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.delegate",
+            del(json!({"role": "implementer", "target_instance_id": "gemini-work"}))
+        ),
+        "DELEGATION.ADMISSION_DENIED",
+        "an explicit target outside the role chain is refused, never rerouted"
+    );
+
+    // Live governance: floors are re-resolved at every admission.
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "path": "governance.always_escalate", "value": ["agent-action:delegate.tester"]}),
+    );
+    assert_eq!(
+        err_code(&t, "thread.delegate", del(json!({"role": "tester"}))),
+        "GOVERNANCE.CONFIRMATION_REQUIRED"
+    );
+    let confirmed = ok(
+        &t,
+        "thread.delegate",
+        del(json!({"role": "tester", "confirmed": true})),
+    );
+    assert_eq!(confirmed["admission"]["decision"], "human");
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.security"]}),
+    );
+    assert_eq!(
+        err_code(&t, "thread.delegate", del(json!({"role": "security"}))),
+        "GOVERNANCE.DENIED"
+    );
+
+    // Explicit, admitted target.
+    let pinned = ok(
+        &t,
+        "thread.delegate",
+        del(json!({"role": "implementer", "target_instance_id": "codex-work"})),
+    );
+    let id = pinned["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(pinned["thread"]["provider_instance_id"], "codex-work");
+    ok(&t, "thread.drive", json!({"thread_id": id}));
+    assert_eq!(fx.factory.account("codex-work").requests().len(), 1);
+
+    // Depth.
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "path": "config.max_depth", "value": 1}),
+    );
+    let child = ok(&t, "thread.delegate", del(json!({})))["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": child, "role": "planner", "task": "t"})
+        ),
+        "THREAD.DEPTH_EXCEEDED"
+    );
+
+    // Fork pins a source point inside the same tree.
+    let fork = ok(
+        &t,
+        "thread.delegate",
+        del(json!({"role": "implementer", "fork_from": id})),
+    );
+    assert_eq!(fork["thread"]["fork_of"], id);
+    assert_eq!(fork["thread"]["fork_point"], 1);
+
+    let caps = ok(&t, "thread.capabilities", json!({}));
+    assert_eq!(caps["launch"], "local");
+    assert_eq!(caps["ci_agent_dispatch"], false);
+    assert!(caps["families"].as_array().unwrap().len() >= 3);
+    let tree = ok(&t, "thread.tree", json!({"thread_id": child}));
+    assert_eq!(tree["root"]["thread_id"], parent);
+    assert!(
+        fx.rejected().is_empty(),
+        "store rejected: {:?}",
+        fx.rejected()
+    );
+}

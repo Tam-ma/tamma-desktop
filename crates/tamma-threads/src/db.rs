@@ -1,0 +1,328 @@
+//! The thread runtime's SQLite WAL file, owned by the daemon
+//! (`TAMMA_HOME/threads/threads.sqlite`).
+//!
+//! * **Tree (D9-1):** `threads`, `thread_messages` (durable FIFO + steer/restart records),
+//!   `thread_attempts` (generation-fenced provider attempts), `child_notices` (durable child →
+//!   parent signals), `wake_effects` (coalesced, uniquely keyed parent wakeups),
+//!   `thread_context` (silent steer mirrors and merged-back outputs), `thread_outputs`,
+//!   `thread_transfers` (fork / merge_back receipts), `thread_approvals`, `cleanup_outcomes`.
+//! * **Delegation (D9-2):** `panels` + `panel_members`.
+//! * **Catalog (D9-3):** `config_runtime` (layer-4 runtime overrides), `config_snapshots`
+//!   (activated generations per project) and `workflow_pins` (pinned definitions per run).
+//! * **Import (D1-3):** `import_runs`, `import_source_map`, `imported_entities`,
+//!   `imported_events` and `reauth_requirements` — secret *requirements* only, never values.
+//!
+//! Every mutation commits with its DCB events in one transaction (`event_outbox`).
+
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::error::Result;
+
+/// Bumped with each additive migration.
+pub const SCHEMA_VERSION: i64 = 1;
+
+const MIGRATION_1: &str = r"
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS receipts (
+    scope TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (scope, command_id)
+);
+
+CREATE TABLE IF NOT EXISTS event_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_key TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    tags TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS outbox_pending ON event_outbox(delivered_at, id);
+
+CREATE TABLE IF NOT EXISTS threads (
+    thread_id TEXT PRIMARY KEY,
+    parent_thread_id TEXT REFERENCES threads(thread_id),
+    root_thread_id TEXT NOT NULL,
+    root_workflow_id TEXT,
+    project_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    task TEXT NOT NULL,
+    provider_instance_id TEXT,
+    model_id TEXT,
+    target_instance_id TEXT,
+    options TEXT NOT NULL,
+    workspace_mode TEXT NOT NULL,
+    workspace_state TEXT NOT NULL,
+    repo_path TEXT,
+    base_ref TEXT,
+    worktree_id TEXT,
+    worktree_path TEXT,
+    branch TEXT,
+    work_state TEXT NOT NULL,
+    autonomy_level INTEGER NOT NULL,
+    depth INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    cancel_fenced INTEGER NOT NULL DEFAULT 0,
+    requires_approval INTEGER NOT NULL DEFAULT 0,
+    one_shot INTEGER NOT NULL DEFAULT 0,
+    panel_id TEXT,
+    family TEXT,
+    fork_of TEXT,
+    fork_point INTEGER,
+    turns INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    summary TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id);
+CREATE INDEX IF NOT EXISTS threads_root ON threads(root_thread_id);
+CREATE INDEX IF NOT EXISTS threads_workflow ON threads(root_workflow_id);
+CREATE INDEX IF NOT EXISTS threads_state ON threads(work_state);
+
+CREATE TABLE IF NOT EXISTS thread_messages (
+    message_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+    ordinal INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    body TEXT NOT NULL,
+    state TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    attempt_id TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS messages_queue ON thread_messages(thread_id, state, ordinal);
+
+CREATE TABLE IF NOT EXISTS thread_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+    ordinal INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    provider_instance_id TEXT,
+    model_id TEXT,
+    output TEXT,
+    handoff TEXT,
+    switched_from TEXT,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE (thread_id, ordinal)
+);
+
+CREATE TABLE IF NOT EXISTS child_notices (
+    notice_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_thread_id TEXT NOT NULL,
+    child_thread_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS notices_parent ON child_notices(parent_thread_id, consumed_at, notice_id);
+
+CREATE TABLE IF NOT EXISTS wake_effects (
+    effect_key TEXT PRIMARY KEY,
+    parent_thread_id TEXT NOT NULL,
+    high_water INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    settled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS wake_pending ON wake_effects(state, parent_thread_id);
+
+CREATE TABLE IF NOT EXISTS thread_context (
+    entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source_thread_id TEXT,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS context_thread ON thread_context(thread_id, entry_id);
+
+CREATE TABLE IF NOT EXISTS thread_outputs (
+    output_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    attempt_id TEXT,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outputs_thread ON thread_outputs(thread_id, output_id);
+
+CREATE TABLE IF NOT EXISTS thread_transfers (
+    transfer_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    receipt_key TEXT NOT NULL UNIQUE,
+    source_thread_id TEXT NOT NULL,
+    target_thread_id TEXT NOT NULL,
+    source_point INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS thread_approvals (
+    approval_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    state TEXT NOT NULL,
+    response TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS approvals_thread ON thread_approvals(thread_id, state);
+
+CREATE TABLE IF NOT EXISTS cleanup_outcomes (
+    thread_id TEXT NOT NULL,
+    cancel_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, cancel_id)
+);
+
+CREATE TABLE IF NOT EXISTS panels (
+    panel_id TEXT PRIMARY KEY,
+    parent_thread_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    subject_digest TEXT NOT NULL,
+    rubric_digest TEXT NOT NULL,
+    policy TEXT NOT NULL,
+    state TEXT NOT NULL,
+    result TEXT,
+    created_at TEXT NOT NULL,
+    settled_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS panel_members (
+    panel_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    provider_instance_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    verdict TEXT,
+    review TEXT,
+    PRIMARY KEY (panel_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS config_runtime (
+    project_key TEXT NOT NULL,
+    path TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_key, path)
+);
+
+CREATE TABLE IF NOT EXISTS config_snapshots (
+    project_key TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    activated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_pins (
+    run_id TEXT PRIMARY KEY,
+    definition_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    catalog_digest TEXT NOT NULL,
+    definition TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_runs (
+    import_id TEXT PRIMARY KEY,
+    export_id TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL,
+    receipt TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE (export_id, manifest_sha256)
+);
+
+CREATE TABLE IF NOT EXISTS import_source_map (
+    export_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    source_sequence INTEGER,
+    content_sha256 TEXT NOT NULL,
+    PRIMARY KEY (export_id, kind, source_id),
+    UNIQUE (kind, target_id, export_id)
+);
+
+CREATE TABLE IF NOT EXISTS imported_entities (
+    kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    import_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (kind, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS imported_events (
+    source_event_id TEXT PRIMARY KEY,
+    import_id TEXT NOT NULL,
+    source_sequence INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    tags TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reauth_requirements (
+    requirement_id TEXT PRIMARY KEY,
+    import_id TEXT NOT NULL,
+    provider_instance_id TEXT,
+    integration_kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+";
+
+/// Opens (creating and migrating) the database at `path` with `0600` permissions.
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(MIGRATION_1)?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT (key) DO NOTHING",
+        [SCHEMA_VERSION.to_string()],
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(conn)
+}

@@ -1,0 +1,102 @@
+//! Epic D9 + D1-3 JSON-RPC methods: the durable thread tree, local delegation and review
+//! panels, the four-layer catalog and the signed legacy importer.
+//!
+//! Every call runs on a blocking thread against the daemon's single
+//! [`tamma_threads::Threads`] runtime, which owns `TAMMA_HOME/threads/threads.sqlite`. Tree
+//! transitions, receipts and their DCB events commit in one transaction and drain into the
+//! event store with the outbox key as the store `command_id`.
+//!
+//! | Method | Story |
+//! |---|---|
+//! | `import.legacy_v1` / `import.status` / `import.reauth.complete` | D1-3 signed legacy import |
+//! | `thread.create` / `list` / `get` / `tree` / `steer` / `queue` / `send` / `interrupt` / `respond` / `cancel` / `merge_back` / `drive` | D9-1 tree runtime |
+//! | `thread.delegate` / `panel` / `capabilities` / `switch_provider` | D9-2 local delegation |
+//! | `config.resolve` / `layers` / `validate` / `set_local` / `reset_section` / `provenance` / `mounts` | D9-3 layered catalog |
+//!
+//! Agent turns always launch through this daemon's provider hub (ADR-D7); background drives
+//! run on the blocking pool via the runtime's kicker.
+
+use std::sync::{Arc, Weak};
+
+use serde_json::{json, Value};
+use tamma_core::ErrorCode;
+use tamma_threads::{Threads, ThreadsError};
+
+use super::router::ServerState;
+use super::rpc::RpcError;
+use super::transport::Peer;
+
+pub(crate) fn handles(method: &str) -> bool {
+    Threads::handles(method)
+}
+
+/// Routes delegation effects through the D4 autonomy policy (fail-safe: unknown or
+/// unavailable → human).
+#[derive(Debug)]
+pub(crate) struct ThreadGovernance(pub Weak<tamma_workflows::Workflows>);
+
+impl tamma_threads::Governance for ThreadGovernance {
+    fn decide(&self, action_key: &str) -> &'static str {
+        let Some(wf) = self.0.upgrade() else {
+            return "human";
+        };
+        match wf.governance_policy_check(json!({"action_key": action_key})) {
+            Ok(v) => match v["decision"].as_str() {
+                Some("automated") => "automated",
+                Some("denied") => "denied",
+                _ => "human",
+            },
+            Err(_) => "human",
+        }
+    }
+}
+
+/// Background drives on the blocking pool (holds the runtime weakly: no reference cycle).
+pub(crate) fn kicker(
+    threads: &Arc<Threads>,
+    handle: tokio::runtime::Handle,
+) -> tamma_threads::Kicker {
+    let weak = Arc::downgrade(threads);
+    Arc::new(move |thread_id: String| {
+        let Some(t) = weak.upgrade() else {
+            return;
+        };
+        handle.spawn_blocking(move || {
+            if let Err(e) = t.drive(&thread_id) {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("internal"),
+                    "background thread drive failed"
+                );
+            }
+        });
+    })
+}
+
+fn rpc_error(e: ThreadsError) -> RpcError {
+    let err = RpcError::new(e.code, e.message);
+    match e.data {
+        Some(d) => err.with_data(d),
+        None => err,
+    }
+}
+
+pub(crate) async fn dispatch(
+    state: &Arc<ServerState>,
+    peer: &Peer,
+    method: &str,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    let svc = state.threads.clone().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Internal,
+            "threads are unavailable: thread state failed to open at daemon start",
+        )
+    })?;
+    let method = method.to_owned();
+    let principal = peer.principal.as_str().to_owned();
+    let raw = raw.unwrap_or(Value::Null);
+    match tokio::task::spawn_blocking(move || svc.call(&method, &principal, raw)).await {
+        Ok(r) => r.map_err(rpc_error),
+        Err(_) => Err(RpcError::new(ErrorCode::Internal, "thread task failed")),
+    }
+}
