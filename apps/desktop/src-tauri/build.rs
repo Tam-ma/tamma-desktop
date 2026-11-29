@@ -20,6 +20,7 @@ fn main() {
             "config_apply",
             "config_ask_orc",
             "task_focus",
+            "daemon_call",
         ]),
     ))
     .expect("failed to run tauri-build");

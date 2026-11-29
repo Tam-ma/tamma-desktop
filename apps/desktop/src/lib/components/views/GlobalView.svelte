@@ -1,5 +1,5 @@
 <!--
-  Global views (Config Studio · Providers & Quotas · Tasks · Reading Room)
+  Global views (Config Studio · Usage & Limits · Tasks · Reading Room)
   render inside the center zone, so the left nav, right pane and sub-thread
   dock — the locked 4-zone shell — stay exactly where they are. Esc returns
   to the orc thread.
@@ -8,13 +8,13 @@
   import { ui, type GlobalView } from "../../stores/ui.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import ConfigStudio from "./ConfigStudio.svelte";
-  import ProvidersDashboard from "./ProvidersDashboard.svelte";
+  import UsageLimits from "./UsageLimits.svelte";
   import ReadingRoom from "./ReadingRoom.svelte";
   import TasksBoard from "./TasksBoard.svelte";
 
   const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = {
     config: { title: "Config Studio", subtitle: "Presets, routing priorities and role policy — no TOML required.", icon: "settings" },
-    providers: { title: "Providers & Quotas", subtitle: "Every subscription, its usage windows, tiers and failover trail.", icon: "gauge" },
+    providers: { title: "Usage & Limits", subtitle: "Tokens and API-equivalent cost, pooled subscription windows and the failover chain.", icon: "usage" },
     tasks: { title: "Tasks", subtitle: "Synced issues and milestones — focus orc on any of them in one click.", icon: "kanban" },
     inbox: { title: "Reading Room", subtitle: "Every Lawh decision waiting on a human, across projects.", icon: "book" },
   };
@@ -50,7 +50,7 @@
       {#if view === "config"}
         <ConfigStudio />
       {:else if view === "providers"}
-        <ProvidersDashboard />
+        <UsageLimits />
       {:else if view === "tasks"}
         <TasksBoard />
       {:else}

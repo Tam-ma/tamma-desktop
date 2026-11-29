@@ -1,0 +1,84 @@
+/**
+ * `daemon_call`: the closed set of typed tammad read/act operations (mirrors
+ * `src-tauri/src/daemon_ops.rs`). Each op is pinned host-side to exactly one
+ * tammad JSON-RPC method; there is no generic passthrough. When tammad is not
+ * attached, the labelled demo daemon serves the same response shapes, so the
+ * normalizers below run on both paths.
+ */
+
+export interface DiffCursorWire {
+  file: number;
+  hunk: number;
+  row: number;
+}
+
+export type DaemonOp =
+  // D5-4
+  | { op: "worktree_list"; repo_path?: string }
+  | { op: "diff_page"; checkpoint_id?: string; worktree_id?: string; turn_id?: string; cursor?: DiffCursorWire; max_rows?: number }
+  | { op: "checkpoint_restore"; checkpoint_id: string; expected_generation: number }
+  | { op: "pr_read"; repo: string; number: number; account_id?: string }
+  | { op: "ci_checks"; repo: string; number: number; account_id?: string }
+  | { op: "pr_review"; repo: string; number: number; commit_sha: string; body: string; comments: { path: string; line: number; body: string }[]; confirmed?: boolean }
+  | { op: "stack_status"; stack_id: string }
+  // D5-5
+  | { op: "pty_list" }
+  | { op: "pty_spawn"; worktree_id?: string; cwd?: string; rows?: number; cols?: number }
+  | { op: "pty_read"; terminal_id: string; cursor?: { epoch: string; offset: number }; max_bytes?: number }
+  | { op: "pty_write"; terminal_id: string; fence: number; frame: number; data: string }
+  | { op: "pty_resize"; terminal_id: string; fence: number; frame: number; rows: number; cols: number }
+  | { op: "pty_lease_acquire"; terminal_id: string; takeover?: boolean }
+  | { op: "pty_lease_release"; terminal_id: string }
+  // Usage & Limits
+  | { op: "quota_snapshot"; instance_id?: string }
+  | { op: "quota_probe"; instance_id: string }
+  | { op: "quota_redeem"; instance_id: string; credit_id: string; window_id?: string }
+  | { op: "budget_status"; scope?: string }
+  | { op: "routing_simulate"; role?: string; task_type?: string; phase?: string; estimated_input_tokens?: number }
+  // D9-4
+  | { op: "thread_list"; project_id?: string; limit?: number }
+  | { op: "thread_tree"; thread_id: string }
+  | { op: "thread_fork"; parent_thread_id: string; role: string; task: string; target_instance_id?: string }
+  | { op: "thread_cancel"; thread_id: string; reason?: string }
+  | { op: "thread_merge_back"; thread_id: string }
+  | { op: "config_resolve"; repo_path?: string; toml?: boolean }
+  | { op: "config_layers"; repo_path?: string }
+  | { op: "config_validate"; content: string; repo_path?: string }
+  | { op: "config_provenance"; path: string; repo_path?: string }
+  | { op: "import_legacy"; archive_path: string; dry_run?: boolean }
+  | { op: "import_status"; import_id?: string }
+  | { op: "import_reauth_complete"; requirement_id: string };
+
+export type DaemonOpName = DaemonOp["op"];
+
+// ---------------------------------------------------------------------------
+// Defensive JSON readers (daemon payloads are untrusted)
+// ---------------------------------------------------------------------------
+
+export type Json = Record<string, unknown>;
+export const obj = (v: unknown): Json => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : {});
+export const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+export const s = (v: unknown, d = ""): string => (typeof v === "string" ? v : d);
+export const sOrNull = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
+export const n = (v: unknown, d = 0): number => (typeof v === "number" && Number.isFinite(v) ? v : d);
+export const nOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+export const b = (v: unknown): boolean => v === true;
+
+/** Decode the base64 bytes tammad sends for PTY output (UTF-8, lossy). */
+export function decodeB64(data: string): string {
+  if (!data) return "";
+  try {
+    const bin = atob(data);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  } catch {
+    return "";
+  }
+}
+
+export function encodeB64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (const byte of bytes) bin += String.fromCharCode(byte);
+  return btoa(bin);
+}

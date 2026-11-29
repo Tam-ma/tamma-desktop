@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "Least-privilege allowlist for the main window: one event stream plus the app's typed commands (shell + narrow, typed tammad commands \u2014 no generic daemon passthrough). No fs/shell/keychain/opener/deep-link frontend plugins are granted.",
+  "description": "Least-privilege allowlist for the main window: one event stream plus the app's typed commands (shell + narrow, typed tammad commands, and `daemon_call`: a closed set of typed ops, each pinned to one tammad method \u2014 no generic daemon passthrough). No fs/shell/keychain/opener/deep-link frontend plugins are granted.",
   "windows": [
     "main"
   ],
@@ -24,6 +24,7 @@
     "allow-lawh-lock",
     "allow-config-apply",
     "allow-config-ask-orc",
-    "allow-task-focus"
+    "allow-task-focus",
+    "allow-daemon-call"
   ]
 }

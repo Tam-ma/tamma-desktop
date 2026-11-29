@@ -34,6 +34,7 @@
   import type { CloseBehavior, ConfigProposal } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import ConfigLayersPanel from "./ConfigLayersPanel.svelte";
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
 
@@ -482,6 +483,8 @@
           </article>
         {/each}
       </section>
+
+      <ConfigLayersPanel toml={tomlText || toToml(draft)} />
 
       <section class="card p-4" aria-label="Pending changes">
         <h3 class="mb-2 text-sm font-semibold">Changes vs tammad</h3>

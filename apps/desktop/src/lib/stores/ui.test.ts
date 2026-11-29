@@ -92,4 +92,41 @@ describe("UiStore (locked 4-zone layout)", () => {
     storage.setItem(LAYOUT_STORAGE_KEY, "{not json");
     expect(new UiStore(storage).leftOpen).toBe(true);
   });
+
+  it("persists the theme, dock panel and usage range; ignores junk", () => {
+    const st = memoryStorage();
+    const ui = new UiStore(st);
+    expect(ui.theme).toBe("system");
+    ui.setTheme("light");
+    ui.setDockPanel("terminal");
+    ui.setUsageRange("7d");
+    const back = new UiStore(st);
+    back.load();
+    expect([back.theme, back.resolvedTheme, back.dockPanel, back.usageRange]).toEqual(["light", "light", "terminal", "7d"]);
+    st.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({ theme: "neon", dockPanel: "nope", usageRange: "1y" }));
+    const junk = new UiStore(st);
+    junk.load();
+    expect([junk.theme, junk.dockPanel, junk.usageRange]).toEqual(["system", "threads", "30d"]);
+  });
+
+  it("the theme toggle pins the opposite of the effective theme and applies it to <html>", () => {
+    const ui = new UiStore(memoryStorage());
+    ui.setTheme("dark");
+    expect(document.documentElement.dataset["theme"]).toBe("dark");
+    ui.toggleTheme();
+    expect(ui.theme).toBe("light");
+    expect(document.documentElement.dataset["theme"]).toBe("light");
+    ui.setTheme("system");
+    expect(document.documentElement.dataset["theme"]).toBeUndefined();
+  });
+
+  it("⌘U toggles Usage & Limits and openUsage picks the tab", () => {
+    const ui = new UiStore(memoryStorage());
+    ui.dispatch("openUsage");
+    expect(ui.view).toBe("providers");
+    ui.dispatch("openUsage");
+    expect(ui.view).toBe("orc");
+    ui.openUsage("limits");
+    expect([ui.view, ui.usageTab]).toEqual(["providers", "limits"]);
+  });
 });

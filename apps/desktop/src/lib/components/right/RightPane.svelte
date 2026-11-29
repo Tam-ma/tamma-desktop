@@ -11,6 +11,8 @@
   import type { RightTab } from "../../stores/reducer";
   import { PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
+  import CheckpointsPanel from "./CheckpointsPanel.svelte";
+  import PrPanel from "./PrPanel.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
@@ -88,6 +90,14 @@
     browserUrl = v;
   }
   const deviceWidth = $derived(DEVICES.find((d) => d.id === device)?.w ?? "100%");
+
+  // -- Diff sub-views: turn diff (projected) · checkpoints (paged) · PR ------
+  let diffView = $state<"turn" | "checkpoints" | "pr">("turn");
+  /** owner/name from a GitHub-style PR link; null when the link names no repo. */
+  function repoOf(url: string | undefined): string | null {
+    const m = /^https:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/|$)/.exec(url ?? "");
+    return m ? `${m[1]}/${m[2]}` : null;
+  }
 
   // -- Diff (flattened + virtualized; rows keyed by line id) -------------------
   type DiffRow = { id: string; kind: "file"; file: DiffFile } | { id: string; kind: "line"; line: DiffLine };
@@ -235,7 +245,7 @@
           <Icon name={DEVICES.find((d) => d.id === device)?.icon ?? "monitor"} size={30} class="text-faint" />
           {#if browserUrl}
             <p class="max-w-full truncate font-mono text-fg" title={browserUrl}>{browserUrl}</p>
-            <p>Live previews render in a separate unprivileged webview with no IPC, fs or shell access (D5-5). This pane keeps your URL and device across restarts.</p>
+            <p data-testid="browser-unavailable">Embedded preview is unavailable in this window: the app CSP forbids framing (frame-src none), so pages never run with access to tammad. Use Open Externally; this pane keeps your URL and device across restarts.</p>
             {#if !openable(browserUrl)}<p class="text-warn">Only https URLs (or http on localhost) can be previewed.</p>{/if}
           {:else}
             <p>Enter a URL or start a dev server — orc will point the preview here automatically.</p>
@@ -258,7 +268,7 @@
         </div>
         <div class="mx-auto mt-4 flex aspect-[9/19] w-48 flex-col items-center justify-center gap-2 rounded-[2rem] border-4 border-border-strong bg-bg p-4 text-center text-[11px] text-muted" data-testid="simulator-frame">
           <Icon name="smartphone" size={24} class="text-faint" />
-          {sim.status === "booted" ? "Device mirroring opens externally" : "Waiting for the device to boot…"}
+          {sim.status === "booted" ? "60fps mirroring is not available in this build. Open Externally hands the booted device to Simulator.app." : "Waiting for the device to boot…"}
         </div>
         {#if sim.platform !== "ios"}<p class="mt-3 text-center text-[11px] text-muted">Open Externally is available for the iOS Simulator only.</p>{/if}
       {:else}
@@ -281,28 +291,41 @@
           </span>
         </div>
       {/if}
-      {#if diff && totals}
-        <div class="shrink-0 border-b border-border px-3 py-2">
-          <p class="flex items-center gap-2 text-xs">
-            <span class="chip !h-5 text-[10px] uppercase">{diff.scope}</span>
-            <span class="min-w-0 flex-1 truncate font-medium" title={diff.label}>{diff.label}</span>
-            <span class="text-ok">+{totals.add}</span><span class="text-danger">−{totals.del}</span>
-          </p>
-          <div class="mt-2 flex flex-wrap gap-1" role="group" aria-label="Changed files">
-            <button type="button" class="chip {fileFilter === null ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === null} onclick={() => (fileFilter = null)}>All {diff.files.length}</button>
-            {#each diff.files as f (f.path)}
-              <button type="button" class="chip max-w-full font-mono {fileFilter === f.path ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === f.path} title={f.path} onclick={() => (fileFilter = fileFilter === f.path ? null : f.path)}>
-                <span class="truncate">{f.path.split("/").at(-1)}</span>
-              </button>
-            {/each}
-          </div>
+      <div class="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5">
+        <div class="seg" role="tablist" aria-label="Diff views">
+          <button type="button" role="tab" aria-selected={diffView === "turn"} onclick={() => (diffView = "turn")}>Turn</button>
+          <button type="button" role="tab" aria-selected={diffView === "checkpoints"} onclick={() => (diffView = "checkpoints")}>Checkpoints</button>
+          <button type="button" role="tab" aria-selected={diffView === "pr"} onclick={() => (diffView = "pr")} disabled={!pr}>PR &amp; CI</button>
         </div>
-        <VirtualStream items={diffRows} row={diffRow} label="Diff hunks" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-[11px] leading-5" testId="diff-viewer" />
+      </div>
+      {#if diffView === "checkpoints"}
+        <CheckpointsPanel />
+      {:else if diffView === "pr" && pr}
+        <PrPanel repo={repoOf(pr.url)} number={pr.number} stackId={daemon.state.activeProjectId ?? "default"} />
       {:else}
-        <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
-          <Icon name="fileDiff" size={26} class="text-faint" />
-          {pr ? "No turn-scoped diff yet — orc posts one after each coding turn." : "No PR or diff for this project yet."}
-        </div>
+        {#if diff && totals}
+          <div class="shrink-0 border-b border-border px-3 py-2">
+            <p class="flex items-center gap-2 text-xs">
+              <span class="chip !h-5 text-[10px] uppercase">{diff.scope}</span>
+              <span class="min-w-0 flex-1 truncate font-medium" title={diff.label}>{diff.label}</span>
+              <span class="text-ok">+{totals.add}</span><span class="text-danger">−{totals.del}</span>
+            </p>
+            <div class="mt-2 flex flex-wrap gap-1" role="group" aria-label="Changed files">
+              <button type="button" class="chip {fileFilter === null ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === null} onclick={() => (fileFilter = null)}>All {diff.files.length}</button>
+              {#each diff.files as f (f.path)}
+                <button type="button" class="chip max-w-full font-mono {fileFilter === f.path ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === f.path} title={f.path} onclick={() => (fileFilter = fileFilter === f.path ? null : f.path)}>
+                  <span class="truncate">{f.path.split("/").at(-1)}</span>
+                </button>
+              {/each}
+            </div>
+          </div>
+          <VirtualStream items={diffRows} row={diffRow} label="Diff hunks" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-[11px] leading-5" testId="diff-viewer" />
+        {:else}
+          <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
+            <Icon name="fileDiff" size={26} class="text-faint" />
+            {pr ? "No turn-scoped diff yet — orc posts one after each coding turn." : "No PR or diff for this project yet."}
+          </div>
+        {/if}
       {/if}
     </Tabs.Content>
   </Tabs.Root>

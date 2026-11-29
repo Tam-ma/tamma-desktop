@@ -22,7 +22,8 @@ import type {
   TaskStatus,
   UsageMeter,
 } from "../ipc/types";
-import type { DaemonState, Effect } from "./reducer";
+import { checkpointFromEvent } from "../inspect/pr";
+import { MAX_CHECKPOINTS, MAX_USAGE_RECORDS, type DaemonState, type Effect } from "./reducer";
 
 /** Event types the desktop projects (documented contract for tammad producers). */
 export const PROJECTED_TYPES = [
@@ -50,6 +51,9 @@ export const PROJECTED_TYPES = [
   "WORKSPACE.DIFF.CAPTURED",
   "PREVIEW.SERVER.STARTED",
   "SIMULATOR.DEVICE.BOOTED",
+  "PROVIDER_RUN.FINISH.SUCCEEDED",
+  "CHECKPOINT.CAPTURE.SUCCEEDED",
+  "CHECKPOINT.RESTORE.SUCCEEDED",
 ] as const;
 
 /** Raw events kept for the DCB log view; projections hold the real state. */
@@ -491,6 +495,46 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       effects.push({ type: "attention", tab: "simulator" });
       return;
     }
+    case "PROVIDER_RUN.FINISH.SUCCEEDED": {
+      // Live Usage history: one row per completed provider turn.
+      const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
+      const account = str(p, "accountId");
+      const model = str(p, "model");
+      if (!usage || !account || !model) return;
+      const cached = num(usage, "cached_input_tokens") ?? 0;
+      state.usage.push({
+        id: ev.event_id || ev.seq,
+        at: at(ev),
+        provider: account.split(/[:/]/)[0] || account,
+        account,
+        environment: "local",
+        model,
+        // TokenUsage counts cached input separately from input_tokens; reasoning is output.
+        input: num(usage, "input_tokens") ?? 0,
+        output: (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0),
+        cacheRead: cached,
+        cacheWrite: 0,
+        speed: "standard",
+        session: str(p, "workflowId") ?? ev.correlation_id,
+      });
+      if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);
+      return;
+    }
+    case "CHECKPOINT.CAPTURE.SUCCEEDED": {
+      const cp = checkpointFromEvent(p, at(ev));
+      if (!cp) return;
+      const i = state.checkpoints.findIndex((c) => c.id === cp.id);
+      if (i >= 0) state.checkpoints[i] = cp;
+      else state.checkpoints.push(cp);
+      if (state.checkpoints.length > MAX_CHECKPOINTS) state.checkpoints.splice(0, state.checkpoints.length - MAX_CHECKPOINTS);
+      return;
+    }
+    case "CHECKPOINT.RESTORE.SUCCEEDED": {
+      const id = str(p, "checkpoint_id");
+      const cp = id ? state.checkpoints.find((c) => c.id === id) : undefined;
+      if (cp) cp.state = "restored";
+      return;
+    }
     default:
       // WORKSPACE.DIFF.CAPTURED carries blob refs resolved by D5-4's diff reader;
       // unrecognised types stay visible in the DCB log only.
@@ -524,6 +568,9 @@ export function resetLiveProjection(state: DaemonState): void {
   state.tasks = [];
   state.milestones = [];
   state.diffs = [];
+  state.usage = [];
+  state.checkpoints = [];
+  state.context = null;
   state.preview = null;
   state.simulator = null;
   state.config = structuredClone(DEFAULT_CONFIG);

@@ -31,9 +31,10 @@
 </script>
 
 <li class="group relative">
+  {#if active}<span class="absolute top-2.5 bottom-2.5 -left-[5px] w-0.5 rounded-full bg-accent" aria-hidden="true"></span>{/if}
   <button
     type="button"
-    class="flex w-full items-start gap-2.5 rounded-lg py-2 pr-2.5 pl-2.5 text-left {project.scratch ? '' : 'group-focus-within:pr-9 group-hover:pr-9'} transition-colors {active ? 'bg-raised' : 'hover:bg-surface-2'}"
+    class="flex w-full items-start gap-2.5 rounded-lg py-[7px] pr-2 pl-2 text-left {project.scratch ? '' : 'group-focus-within:pr-9 group-hover:pr-9'} transition-colors {active ? 'bg-active' : 'hover:bg-hover'}"
     aria-current={active ? "page" : undefined}
     onclick={() => {
       daemon.selectProject(project.id);
@@ -42,16 +43,16 @@
   >
     <span class="pt-1.5"><StatusDot {tone} label={statusLabel} /></span>
     <span class="min-w-0 flex-1">
-      <span class="block truncate font-medium {project.completed ? 'text-muted' : ''}" title={project.name}>{project.name}</span>
+      <span class="block truncate text-[13px] font-[550] {project.completed ? 'font-medium text-muted' : ''}" title={project.name}>{project.name}</span>
       {#if project.currentTask || project.activeSubThreads > 0 || project.pendingDecisions > 0}
         <span class="mt-0.5 flex items-center gap-1.5">
-          <span class="min-w-0 flex-1 truncate text-[11px] text-muted">{project.currentTask ?? ""}</span>
+          <span class="min-w-0 flex-1 truncate text-[11.5px] {active ? 'text-muted' : 'text-faint'}">{project.currentTask ?? ""}</span>
           {#if project.activeSubThreads > 0}
             <span class="shrink-0 rounded-md bg-surface-2 px-1.5 text-[10px] leading-4 font-medium text-muted" title="{project.activeSubThreads} active sub-threads">{project.activeSubThreads}</span>
           {/if}
           {#if project.pendingDecisions > 0}
-            <span class="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-danger/15 px-1.5 text-[10px] leading-4 font-semibold text-danger" title="{project.pendingDecisions} pending decisions">
-              <Icon name="flag" size={10} stroke={2.25} />{project.pendingDecisions}
+            <span class="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent/15 px-1.5 text-[10px] leading-4 font-semibold text-accent-2" title="{project.pendingDecisions} pending decisions">
+              <Icon name="vote" size={10} stroke={2.25} />{project.pendingDecisions}
             </span>
           {/if}
         </span>

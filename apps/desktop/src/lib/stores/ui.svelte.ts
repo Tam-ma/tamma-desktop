@@ -7,6 +7,10 @@ import type { ShortcutAction } from "../keybindings";
 import type { RightTab } from "./reducer";
 
 export type DockMode = "open" | "collapsed" | "maximized";
+export type DockPanel = "threads" | "terminal" | "tree";
+export type ThemePref = "system" | "dark" | "light";
+export type UsageTab = "usage" | "limits";
+export type UsageRange = "24h" | "7d" | "30d" | "90d";
 
 export const LAYOUT_STORAGE_KEY = "tamma.desktop.layout.v1";
 
@@ -21,6 +25,9 @@ interface Persisted {
   rightTab: RightTab;
   autoOpen: boolean;
   completedOpen: boolean;
+  dockPanel: DockPanel;
+  theme: ThemePref;
+  usageRange: UsageRange;
 }
 
 const DEFAULTS: Persisted = {
@@ -31,7 +38,14 @@ const DEFAULTS: Persisted = {
   rightTab: "lawh",
   autoOpen: true,
   completedOpen: false,
+  dockPanel: "threads",
+  theme: "system",
+  usageRange: "30d",
 };
+
+const DOCK_PANELS: readonly DockPanel[] = ["threads", "terminal", "tree"];
+const THEMES: readonly ThemePref[] = ["system", "dark", "light"];
+const USAGE_RANGES: readonly UsageRange[] = ["24h", "7d", "30d", "90d"];
 
 const RIGHT_TABS: readonly RightTab[] = ["lawh", "browser", "simulator", "diff"];
 const DOCK_MODES: readonly DockMode[] = ["open", "collapsed", "maximized"];
@@ -45,6 +59,9 @@ function sanitize(raw: unknown): Persisted {
   }
   if (DOCK_MODES.includes(r["dockMode"] as DockMode)) out.dockMode = r["dockMode"] as DockMode;
   if (RIGHT_TABS.includes(r["rightTab"] as RightTab)) out.rightTab = r["rightTab"] as RightTab;
+  if (DOCK_PANELS.includes(r["dockPanel"] as DockPanel)) out.dockPanel = r["dockPanel"] as DockPanel;
+  if (THEMES.includes(r["theme"] as ThemePref)) out.theme = r["theme"] as ThemePref;
+  if (USAGE_RANGES.includes(r["usageRange"] as UsageRange)) out.usageRange = r["usageRange"] as UsageRange;
   return out;
 }
 
@@ -76,7 +93,18 @@ export class UiStore {
   rightTab = $state<RightTab>(DEFAULTS.rightTab);
   autoOpen = $state(DEFAULTS.autoOpen);
   completedOpen = $state(DEFAULTS.completedOpen);
+  dockPanel = $state<DockPanel>(DEFAULTS.dockPanel);
+  theme = $state<ThemePref>(DEFAULTS.theme);
   zen = $state(false);
+
+  /** Usage & Limits view state (range persists; tab/env are per session). */
+  usageTab = $state<UsageTab>("usage");
+  usageRange = $state<UsageRange>(DEFAULTS.usageRange);
+  usageEnv = $state<string>("all");
+  /** Inline `/usage-limits` snapshot card above the composer. */
+  usageCard = $state(false);
+  /** Thread tree inspector selection (dock "Tree" panel). */
+  treeSelection = $state<string | null>(null);
 
   paletteOpen = $state(false);
   stopDaemonOpen = $state(false);
@@ -126,6 +154,10 @@ export class UiStore {
     this.rightTab = p.rightTab;
     this.autoOpen = p.autoOpen;
     this.completedOpen = p.completedOpen;
+    this.dockPanel = p.dockPanel;
+    this.theme = p.theme;
+    this.usageRange = p.usageRange;
+    this.applyTheme();
   }
 
   save(): void {
@@ -137,6 +169,9 @@ export class UiStore {
       rightTab: this.rightTab,
       autoOpen: this.autoOpen,
       completedOpen: this.completedOpen,
+      dockPanel: this.dockPanel,
+      theme: this.theme,
+      usageRange: this.usageRange,
     };
     try {
       this.storage?.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(p));
@@ -219,6 +254,48 @@ export class UiStore {
     this.save();
   }
 
+  /** Effective theme for the current system preference. */
+  get resolvedTheme(): "dark" | "light" {
+    if (this.theme !== "system") return this.theme;
+    const light = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: light)").matches;
+    return light ? "light" : "dark";
+  }
+
+  setTheme(theme: ThemePref): void {
+    this.theme = theme;
+    this.applyTheme();
+    this.save();
+  }
+
+  /** Sun/moon toggle: flip the effective theme and pin it. */
+  toggleTheme(): void {
+    this.setTheme(this.resolvedTheme === "dark" ? "light" : "dark");
+  }
+
+  applyTheme(): void {
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    if (this.theme === "system") delete root.dataset["theme"];
+    else root.dataset["theme"] = this.theme;
+  }
+
+  setDockPanel(panel: DockPanel): void {
+    this.dockPanel = panel;
+    if (this.dockMode === "collapsed") this.dockMode = "open";
+    this.save();
+  }
+
+  /** Open Usage & Limits (⌘U, top-bar chip popover, `/usage-limits` card link). */
+  openUsage(tab: UsageTab = this.usageTab): void {
+    this.usageTab = tab;
+    this.view = "providers";
+  }
+
+  setUsageRange(range: UsageRange): void {
+    this.usageRange = range;
+    this.save();
+  }
+
   setCompletedOpen(open: boolean): void {
     this.completedOpen = open;
     this.save();
@@ -250,6 +327,10 @@ export class UiStore {
         return this.toggleZen();
       case "openPalette":
         this.paletteOpen = true;
+        return;
+      case "openUsage":
+        if (this.view === "providers") this.closeView();
+        else this.openUsage();
         return;
       case "cycleRegion":
       case "cycleRegionBack":

@@ -27,7 +27,7 @@
   }
 </script>
 
-<header class="@container flex h-11 shrink-0 items-center gap-2 border-b border-border bg-surface px-3" aria-label="Thread top bar">
+<header class="@container flex h-11 shrink-0 items-center gap-2 border-b border-border bg-chrome px-3" aria-label="Thread top bar">
   <div class="flex min-w-0 flex-1 items-center gap-2">
     <span class="max-w-48 shrink-0 truncate text-[13px] font-semibold" title={project?.name}>{project?.name ?? "No project"}</span>
     {#if project?.branch}
@@ -72,10 +72,11 @@
     <AutonomyDial />
     <QuotaPill />
     <div class="ml-1 flex items-center gap-0.5 border-l border-border pl-2" role="group" aria-label="Pane toggles">
-      <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Left nav · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="panelLeft" /></button>
-      <button type="button" class="icon-btn" aria-pressed={ui.showDock} aria-label="Toggle sub-thread dock ({SHORTCUT_LABELS.toggleDock})" title="Sub-thread dock · {SHORTCUT_LABELS.toggleDock}" onclick={() => ui.toggleDock()}><Icon name="panelBottom" /></button>
-      <button type="button" class="icon-btn" aria-pressed={ui.showRight} aria-label="Toggle right pane ({SHORTCUT_LABELS.toggleRight})" title="Right pane · {SHORTCUT_LABELS.toggleRight}" onclick={() => ui.toggleRight()}><Icon name="panelRight" /></button>
-      <button type="button" class="icon-btn" aria-pressed={ui.zen} aria-label="Zen focus ({SHORTCUT_LABELS.toggleZen})" title="Zen focus · {SHORTCUT_LABELS.toggleZen}" onclick={() => ui.toggleZen()}><Icon name="focus" /></button>
+      <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Left nav · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>
+      <button type="button" class="icon-btn" aria-pressed={ui.showDock} aria-label="Toggle sub-thread dock ({SHORTCUT_LABELS.toggleDock})" title="Bottom dock · {SHORTCUT_LABELS.toggleDock}" onclick={() => ui.toggleDock()}><Icon name="sbBottom" size={17} filled={ui.showDock} /></button>
+      <button type="button" class="icon-btn" aria-pressed={ui.showRight} aria-label="Toggle right pane ({SHORTCUT_LABELS.toggleRight})" title="Inspector · {SHORTCUT_LABELS.toggleRight}" onclick={() => ui.toggleRight()}><Icon name="sbRight" size={17} filled={ui.showRight} /></button>
+      <button type="button" class="icon-btn" aria-pressed={ui.zen} aria-label="Zen focus ({SHORTCUT_LABELS.toggleZen})" title="Zen focus · {SHORTCUT_LABELS.toggleZen}" onclick={() => ui.toggleZen()}><Icon name="zen" size={17} filled={ui.zen} /></button>
+      <button type="button" class="icon-btn" aria-label="Switch to {ui.resolvedTheme === 'dark' ? 'light' : 'dark'} theme" title="Theme" data-testid="theme-toggle" onclick={() => ui.toggleTheme()}><Icon name={ui.resolvedTheme === "dark" ? "sun" : "moon"} size={16} /></button>
     </div>
   </div>
 </header>

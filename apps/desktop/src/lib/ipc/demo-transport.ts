@@ -19,6 +19,7 @@ import {
 import { proposeConfig } from "../config/assist";
 import { validateConfig } from "../config/studio";
 import { demoSnapshot } from "./demo-data";
+import { DemoOps } from "./demo-ops";
 import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "./transport";
 import { TransportError } from "./transport";
 import {
@@ -78,9 +79,12 @@ export class DemoTransport implements Transport {
   private seq = 0;
   private readonly opts: Required<DemoOptions>;
 
+  private readonly ops: DemoOps;
+
   constructor(options: DemoOptions = {}) {
     this.opts = { autoplay: false, replyDelayMs: 250, now: Date.now, ...options };
     this.state = demoSnapshot(this.opts.now());
+    this.ops = new DemoOps(() => this.state, this.opts.now);
   }
 
   async connect(): Promise<ConnectionInfo> {
@@ -144,6 +148,8 @@ export class DemoTransport implements Transport {
         return this.configAsk(args as CommandArgs<"config_ask_orc">);
       case "task_focus":
         return this.taskFocus(args as CommandArgs<"task_focus">);
+      case "daemon_call":
+        return this.ops.handle((args as CommandArgs<"daemon_call">).op);
       default:
         throw new TransportError(
           "DEMO.NATIVE_UNAVAILABLE",

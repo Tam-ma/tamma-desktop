@@ -1,17 +1,50 @@
 <!--
   Crisp inline SVG stroke icons (24×24 grid, currentColor, no icon font, no
-  network). Geometry follows the Lucide icon set (ISC License,
-  https://lucide.dev/license). Decorative by default: pair with a visible
-  label or an aria-label on the control.
+  network, never emoji). Base geometry follows the Lucide icon set (ISC
+  License, https://lucide.dev/license); the Quiet Studio set (orc, usage,
+  pane toggles, …) is bespoke. Pane toggles carry a fill region (`f`) drawn
+  only when `filled` — the pane is open. Decorative by default: pair with a
+  visible label or an aria-label on the control.
 -->
 <script lang="ts" module>
-  type Shape = { d: string } | { c: [number, number, number] } | { r: [number, number, number, number, number] };
+  type Shape = { d: string } | { c: [number, number, number] } | { r: [number, number, number, number, number] } | { f: string } | { dot: [number, number, number] };
 
   const rect = (x: number, y: number, w: number, h: number, rx = 2): Shape => ({ r: [x, y, w, h, rx] });
   const circle = (cx: number, cy: number, r: number): Shape => ({ c: [cx, cy, r] });
   const p = (d: string): Shape => ({ d });
+  /** Fill region, painted only when the icon is `filled` (pane open). */
+  const fill = (d: string): Shape => ({ f: d });
+  /** Solid dot (always filled). */
+  const dot = (cx: number, cy: number, r: number): Shape => ({ dot: [cx, cy, r] });
 
   export const ICONS = {
+    // -- Quiet Studio bespoke set ------------------------------------------------
+    orc: [circle(12, 12, 3.2), p("M19.97 7.4A9.2 4.2 -30 1 1 4.03 16.6A9.2 4.2 -30 1 1 19.97 7.4"), dot(19.9, 7.4, 1.4)],
+    usage: [p("M3 12a9 9 0 1 1 18 0"), p("M12 12l4.5-4.5"), dot(12, 12, 1.3), p("M5 17h3M16 17h3M10 20h4")],
+    tasks: [p("m3 17 2 2 4-4"), p("m3 7 2 2 4-4"), p("M13 6h8M13 12h8M13 18h8")],
+    sbLeft: [fill("M9 4H5.5A2.5 2.5 0 0 0 3 6.5v11A2.5 2.5 0 0 0 5.5 20H9z"), rect(3, 4, 18, 16, 2.5), p("M9 4v16")],
+    sbRight: [fill("M15 4h3.5A2.5 2.5 0 0 1 21 6.5v11a2.5 2.5 0 0 1-2.5 2.5H15z"), rect(3, 4, 18, 16, 2.5), p("M15 4v16")],
+    sbBottom: [fill("M3 14h18v3.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"), rect(3, 4, 18, 16, 2.5), p("M3 14h18")],
+    zen: [p("M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"), circle(12, 12, 2.6)],
+    sun: [circle(12, 12, 4), p("M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4")],
+    moon: [p("M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a6.6 6.6 0 0 0 11 11z")],
+    dollar: [p("M12 2.5v19"), p("M17 6H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6")],
+    cpu: [rect(5, 5, 14, 14, 2.5), rect(9, 9, 6, 6, 1), p("M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3")],
+    clock: [circle(12, 12, 9), p("M12 7v5l3 2")],
+    route: [circle(6, 19, 2.5), p("M8.5 19H17a3.5 3.5 0 0 0 0-7H7a3.5 3.5 0 0 1 0-7h8.5"), circle(18, 5, 2.5)],
+    server: [rect(3, 4, 18, 7, 2), rect(3, 13, 18, 7, 2), p("M7 7.5h.01M7 16.5h.01")],
+    ticket: [p("M3 8.5V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v1.5a2.5 2.5 0 0 0 0 5V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1.5a2.5 2.5 0 0 0 0-5z"), p("M14 5v14")],
+    threads: [p("M5 3v12a4 4 0 0 0 4 4h10"), p("M5 7a4 4 0 0 0 4 4h10")],
+    fork: [circle(6, 5, 2.5), circle(18, 5, 2.5), circle(12, 19, 2.5), p("M6 7.5v1a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-1"), p("M12 11.5v5")],
+    merge: [circle(6, 5, 2.5), circle(6, 19, 2.5), circle(18, 12, 2.5), p("M6 7.5v9"), p("M6 7.5a8 8 0 0 0 9.5 4.5")],
+    stop: [rect(5, 5, 14, 14, 2.5)],
+    shield: [p("M12 3 4.5 6v6c0 4.4 3.2 7.8 7.5 9 4.3-1.2 7.5-4.6 7.5-9V6z")],
+    key: [circle(8, 15, 4), p("m10.8 12.2 9.2-9.2"), p("m17 6 3 3"), p("m14.5 8.5 2 2")],
+    upload: [p("M12 15V3"), p("m7 8 5-5 5 5"), p("M5 15v3.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V15")],
+    eyeOff: [p("M10.7 5.1A10 10 0 0 1 12 5c7 0 10 7 10 7a13.2 13.2 0 0 1-1.7 2.7"), p("M6.6 6.6A13.5 13.5 0 0 0 2 12s3 7 10 7a9.7 9.7 0 0 0 5.4-1.6"), p("M9.9 9.9a3 3 0 0 0 4.2 4.2"), p("m2 2 20 20")],
+    chart: [p("M3 3v18h18"), p("m7 15 4-4 3 3 5-6")],
+    corner: [p("M5 4v7a4 4 0 0 0 4 4h11"), p("m16 11 4 4-4 4")],
+    // -- Base set -----------------------------------------------------------------
     settings: [
       p("M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"),
       circle(12, 12, 3),
@@ -108,9 +141,10 @@
     name,
     size = 18,
     stroke = 1.75,
+    filled = false,
     class: klass = "",
     title = undefined,
-  }: { name: IconName; size?: number; stroke?: number; class?: string; title?: string } = $props();
+  }: { name: IconName; size?: number; stroke?: number; filled?: boolean; class?: string; title?: string } = $props();
 
   const shapes = $derived(ICONS[name] as Shape[]);
 </script>
@@ -130,10 +164,15 @@
   role={title ? "img" : undefined}
   aria-label={title}
   data-icon={name}
+  data-filled={filled ? "true" : undefined}
 >
   {#each shapes as s, i (i)}
     {#if "d" in s}
       <path d={s.d} />
+    {:else if "f" in s}
+      {#if filled}<path d={s.f} fill="currentColor" fill-opacity="0.32" stroke="none" />{/if}
+    {:else if "dot" in s}
+      <circle cx={s.dot[0]} cy={s.dot[1]} r={s.dot[2]} fill="currentColor" stroke="none" />
     {:else if "c" in s}
       <circle cx={s.c[0]} cy={s.c[1]} r={s.c[2]} />
     {:else}

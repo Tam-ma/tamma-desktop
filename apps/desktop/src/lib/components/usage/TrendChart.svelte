@@ -1,0 +1,48 @@
+<!--
+  Daily (hourly for 24h) usage trend: token bars with the estimated cost line
+  on top. Pure inline SVG (no chart library), scales to its container.
+-->
+<script lang="ts">
+  import { fmtTokens, fmtUsd, type TrendPoint } from "../../usage/model";
+
+  let { points, label = "Usage trend", height = 120 }: { points: TrendPoint[]; label?: string; height?: number } = $props();
+  const W = 600;
+  const maxTokens = $derived(Math.max(1, ...points.map((p) => p.tokens)));
+  const maxCost = $derived(Math.max(0.0001, ...points.map((p) => p.cost)));
+  const bw = $derived(points.length ? W / points.length : W);
+  const line = $derived(
+    points.map((p, i) => `${i === 0 ? "M" : "L"}${(i + 0.5) * bw},${height - 4 - (p.cost / maxCost) * (height - 14)}`).join(" "),
+  );
+  const totalTokens = $derived(points.reduce((t, p) => t + p.tokens, 0));
+  let hover = $state<number | null>(null);
+  const hovered = $derived(hover === null ? null : (points[hover] ?? null));
+</script>
+
+<figure class="m-0" data-testid="trend-chart">
+  <figcaption class="mb-1 flex items-center gap-3 text-[11px] text-faint">
+    <span class="flex items-center gap-1"><span class="inline-block size-2 rounded-sm bg-accent/60"></span>Tokens</span>
+    <span class="flex items-center gap-1"><span class="inline-block h-0.5 w-3 bg-steer"></span>Est. cost</span>
+    <span class="ml-auto tabular-nums">
+      {#if hovered}{hovered.label} · {fmtTokens(hovered.tokens)} tokens · {fmtUsd(hovered.cost)}{:else}{fmtTokens(totalTokens)} tokens in range{/if}
+    </span>
+  </figcaption>
+  <svg viewBox="0 0 {W} {height}" preserveAspectRatio="none" class="block h-[120px] w-full" role="img" aria-label="{label}: {points.length} buckets">
+    {#each points as p, i (p.key)}
+      <rect
+        x={i * bw + bw * 0.15}
+        y={height - 2 - (p.tokens / maxTokens) * (height - 12)}
+        width={bw * 0.7}
+        height={Math.max(0, (p.tokens / maxTokens) * (height - 12))}
+        rx="1.5"
+        class={hover === i ? "fill-accent" : "fill-accent/45"}
+        role="presentation"
+        onmouseenter={() => (hover = i)}
+        onmouseleave={() => (hover = null)}
+      />
+    {/each}
+    <path d={line} fill="none" stroke="var(--color-steer)" stroke-width="1.6" vector-effect="non-scaling-stroke" />
+  </svg>
+  <div class="mt-0.5 flex justify-between text-[10px] text-dim tabular-nums">
+    <span>{points[0]?.label ?? ""}</span><span>{points.at(-1)?.label ?? ""}</span>
+  </div>
+</figure>

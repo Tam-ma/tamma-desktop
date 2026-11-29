@@ -6,6 +6,10 @@
  * clearly labelled demo daemon otherwise.
  */
 import type { ConfigChange, StudioConfig } from "../config/studio";
+import type { DaemonOp } from "./daemon-ops";
+import type { Checkpoint } from "../inspect/pr";
+import type { ContextWindow } from "../usage/limits";
+import type { UsageRecord } from "../usage/model";
 
 // ---------------------------------------------------------------------------
 // Shell (native host) types — mirror src-tauri/src/{ipc,lifecycle,deep_link}.rs
@@ -371,6 +375,12 @@ export interface DaemonSnapshot {
   tasks: TaskItem[];
   milestones: Milestone[];
   diffs: TurnDiff[];
+  /** Per-turn token usage history (Usage tab). */
+  usage: UsageRecord[];
+  /** Sealed / open turn checkpoints (D5-4 restore list). */
+  checkpoints: Checkpoint[];
+  /** Active thread context window, when the provider reports it. */
+  context: ContextWindow | null;
 }
 
 /** Command receipts are honest: the UI only reflects committed state from events. */
@@ -439,6 +449,8 @@ export interface CommandMap {
   config_apply: { args: { config: StudioConfig; summary: string }; result: Receipt };
   config_ask_orc: { args: { prompt: string }; result: Receipt };
   task_focus: { args: { taskId: string; projectId: string }; result: Receipt };
+  // Closed typed read/act ops (src-tauri/src/daemon_ops.rs): one fixed tammad method each
+  daemon_call: { args: { op: DaemonOp }; result: unknown };
 }
 
 export type CommandName = keyof CommandMap;
@@ -473,6 +485,7 @@ export const DAEMON_COMMANDS = [
   "config_apply",
   "config_ask_orc",
   "task_focus",
+  "daemon_call",
 ] as const satisfies readonly CommandName[];
 
 export const AUTONOMY_MIN = 70;

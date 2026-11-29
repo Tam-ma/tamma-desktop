@@ -34,7 +34,7 @@ describe("Global views & interactive panes", () => {
     await renderShell();
     const cases = [
       ["Settings", "Config Studio"],
-      ["Usage", "Providers & Quotas"],
+      ["Usage", "Usage & Limits"],
       ["Tasks", "Tasks"],
       ["Reading", "Reading Room"],
     ] as const;
@@ -55,6 +55,8 @@ describe("Global views & interactive panes", () => {
   it("Esc and 'Back to orc' leave a global view", async () => {
     await renderShell();
     await userEvent.click(screen.getByTestId("quota-pill"));
+    // bits-ui floats the popover with visibility:hidden until jsdom "measures" it.
+    await fireEvent.click((await screen.findByText(/Open Usage & Limits/)).closest("button")!);
     expect(await screen.findByTestId("providers-dashboard")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
@@ -106,9 +108,11 @@ describe("Global views & interactive panes", () => {
     await waitFor(() => expect(within(studio).queryByTestId("config-proposal")).toBeNull());
   });
 
-  it("Providers & Quotas shows 3-tier meters, tiers and the failover trail with switch-back", async () => {
+  it("Limits tab keeps 3-tier meters, tiers and the failover trail with switch-back", async () => {
     await renderShell();
     await userEvent.click(screen.getByTestId("quota-pill"));
+    // bits-ui floats the popover with visibility:hidden until jsdom "measures" it.
+    await fireEvent.click((await screen.findByText(/Open Usage & Limits/)).closest("button")!);
     const dash = await screen.findByTestId("providers-dashboard");
     const claude = within(dash).getByTestId("account-claude-max");
     for (const label of ["Live", "Passive", "Plan cap"]) expect(within(claude).getAllByText(label).length).toBeGreaterThan(0);

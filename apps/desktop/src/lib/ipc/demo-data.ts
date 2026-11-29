@@ -1,4 +1,5 @@
 import { DEFAULT_CONFIG } from "../config/studio";
+import { demoCheckpoints, demoContext, demoUsageHistory } from "./demo-history";
 import type { DaemonSnapshot, DiffFile, DiffLine, Milestone, ModelTier, OrcItem, Project, ProviderAccount, SubThread, TaskItem } from "./types";
 
 /** Build diff rows from a compact unified-diff body (stable ids for keyed rows). */
@@ -382,5 +383,8 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
         ],
       },
     ],
+    usage: demoUsageHistory(now),
+    checkpoints: demoCheckpoints(now),
+    context: demoContext(),
   };
 }

@@ -7,6 +7,7 @@
 
 pub mod daemon_client;
 pub mod daemon_link;
+pub mod daemon_ops;
 pub mod deep_link;
 pub mod external;
 pub mod ipc;
@@ -43,6 +44,7 @@ pub fn run() {
             daemon_link::config_apply,
             daemon_link::config_ask_orc,
             daemon_link::task_focus,
+            daemon_ops::daemon_call,
         ])
         .setup(|app| shell::setup(app))
         .on_window_event(shell::on_window_event)
