@@ -1,0 +1,97 @@
+name: Mobile Android (Compose + Foldables)
+
+# Path-filtered: only runs when the native Android companion, the Saqr crates it
+# binds, the cross-language vectors its parity tests read, or this file change.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/android/**"
+      - "crates/tamma-saqr/**"
+      - "crates/tamma-saqr-ffi/**"
+      - "packages/saqr-protocol/fixtures/**"
+      - ".github/workflows/mobile-android.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/android/**"
+      - "crates/tamma-saqr/**"
+      - "crates/tamma-saqr-ffi/**"
+      - "packages/saqr-protocol/fixtures/**"
+      - ".github/workflows/mobile-android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-android-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: apps/android
+
+jobs:
+  domain-jvm:
+    name: Domain (pure JVM, no Android SDK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Prove the SDK-less path: settings.gradle.kts must skip :app.
+      ANDROID_HOME: ""
+      ANDROID_SDK_ROOT: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Foldable postures, continuity, 5 surfaces, zero-PTY, push, Saqr vectors
+        run: ./gradlew -PjvmOnly=true :core:domain:test --console=plain
+
+      - name: Upload domain test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: domain-test-reports
+          path: apps/android/core/domain/build/reports/tests/
+          retention-days: 7
+
+  android-app:
+    name: Android app (Compose, Robolectric, assemble)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Show preinstalled Android SDK
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_HOME:-}" && test -d "$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms"
+
+      - name: Domain tests (with SDK present)
+        run: ./gradlew :core:domain:test --console=plain
+
+      - name: Compile, unit-test (Robolectric) and assemble :app
+        run: ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest :app:assembleDebug --console=plain
+
+      - name: Upload app test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-test-reports
+          path: apps/android/app/build/reports/tests/
+          retention-days: 7

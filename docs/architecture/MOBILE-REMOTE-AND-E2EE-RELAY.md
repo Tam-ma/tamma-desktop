@@ -5,6 +5,8 @@
 
 Mobile pairs with a particular `tammad` host and uses the same daemon command, governance, and read-model contracts as desktop. The relay provides reachability, bounded encrypted delivery, and notification forwarding. The design adapts Saqr's encrypted sync and T3 Connect's proof-of-possession, approval, offline holding, and allocation lifecycle. T3 Connect uses a trusted broker and normally routes traffic through a managed tunnel. TammaDesktop terminates the application cryptography on the paired endpoints and uses the Worker/DO for opaque relay traffic. [System design](./SYSTEM-DESIGN.md) · [Saqr](https://github.com/Hamza-Labs-Core/saqr) · [T3 Connect internals](../../../t3code/docs/internals/t3-connect.md)
 
+> **Owner decision — native mobile clients.** The companion ships as two native apps inside the `Tam-ma/tamma-desktop` monorepo: **iOS** (`apps/ios`, SwiftUI) and **Android** (`apps/android`, Kotlin + Jetpack Compose + Material 3 Adaptive with first-class Jetpack WindowManager foldable support). Both bind the same Rust protocol core through `crates/tamma-saqr-ffi` (UniFFI), so pairing, SAS, envelopes and sealed frames come from one implementation. Cross-language vectors in [`saqr-vectors.v1.json`](../../packages/saqr-protocol/fixtures/saqr-vectors.v1.json) pin that implementation. See §8.
+
 ## 1. Trust and protocol boundaries
 
 | Component | Owns | Observable data |
@@ -60,3 +62,27 @@ Offline mobile stores prompts or allowed steering commands in encrypted local st
 The host emits a generic wake or “Tamma needs attention” notification with opaque routing and optional per-device encrypted hint. APNs/FCM receive transport tokens and generic text/payload. Routes, repository names, prompts, diffs, provider labels and approval comments stay in encrypted sync or an opt-in private on-device view. Duplicate or late pushes coalesce by active scope. A push opens the authenticated app and fetches the inbox. Mobile never treats a push as authorization or guaranteed delivery. ActivityKit and Android equivalent surfaces show generic states by default and refresh through the app when possible. ActivityKit server pushes use generic content state since system rendering cannot depend on app-side decryption. Track ActivityKit tokens separately, end activities on terminal state or privacy-policy change, and handle OS throttling and stale indicators. [Apple ActivityKit](https://developer.apple.com/documentation/activitykit) · [FCM message types](https://firebase.google.com/docs/cloud-messaging/customize-messages/set-message-type)
 
 Release tests include host-key substitution, replayed pairing or DPoP proof, ciphertext tamper, revoked replay after hibernation, malicious queue metadata, simultaneous local/remote PTY input, allocation cleanup racing re-link, and receipt convergence on a lost ACK. Capture LAN, relay and push traffic with canary secrets and verify their absence from relay logs, persisted bytes and push payloads. Exercise sleep, interface change, relay fallback, offline expiry, and store-reset snapshots on both mobile platforms. Record reconnect percentiles and run a separate cryptography and authorization review before enabling remote access by default.
+
+## 8. Native mobile clients (iOS and Android)
+
+**Owner decision:** native iOS (`apps/ios`, SwiftUI) and native Android (`apps/android`, Jetpack Compose + Material 3 Adaptive) share `crates/tamma-saqr-ffi` (UniFFI) in the `Tam-ma/tamma-desktop` monorepo. Neither client reimplements cryptography in production. The FFI crate provides Noise IK, DPoP, SAS, envelope v1 and the XChaCha20-Poly1305 sealed frames. Each app keeps a pure-language reference implementation, used only as a test oracle against the shared vectors.
+
+| Concern | iOS (`apps/ios`) | Android (`apps/android`) |
+|---|---|---|
+| UI | SwiftUI | Jetpack Compose, Material 3 (`NavigationSuiteScaffold`, `ListDetailPaneScaffold`, `SupportingPaneScaffold`) |
+| Protocol core | `tamma-saqr-ffi` (UniFFI Swift) | `tamma-saqr-ffi` (UniFFI Kotlin over JNI), behind the `SaqrBridge` interface |
+| Device keys | Secure Enclave / Keychain | Android Keystore (StrongBox when available) wrapping DPoP, Noise and envelope secrets |
+| Glanceable surfaces | WidgetKit, ActivityKit | Glance widget (counts only), Live Updates notifications (generic state) |
+| Wake | APNs `{ wakeCode }` | FCM data `{ wakeCode }`, evaluated by the same content-free rule |
+| Lawh Reading Room | `WKWebView`, opaque origin | `WebView` loaded with a null base URL (opaque origin), no file or content access, no cookies, sub-resources blocked, link confirmation before leaving the app |
+
+### Android foldables
+
+Android treats foldables as a first-class layout target, not a scaled-up phone. `WindowInfoTracker.windowLayoutInfo(activity)` streams `FoldingFeature` geometry: state, orientation, `isSeparating`, `occlusionType` and hinge bounds. A pure-JVM posture engine (`:core:domain`) maps each emission to one of four layouts:
+
+1. **Compact single pane.** Folded cover screen or phone: bottom navigation bar and one destination.
+2. **Expanded dual pane.** Unfolded flat or tablet: navigation rail and list/detail. On dual-screen devices with a flat separating hinge, the split follows the hinge.
+3. **Book.** Half-opened with a vertical hinge: an exact `leftPaneWidthDp + hingeGutterDp + rightPaneWidthDp` split. The gutter covers the hinge, at least 24 dp, and stays empty, so no interactive element straddles the crease.
+4. **Tabletop.** Half-opened with a horizontal hinge: the `orc` thread, the Lawh decision artifact, the turn diff and usage charts sit above the hinge. The composer, Autonomy Dial (70–100), quick-steer bar and decision actions sit below it.
+
+Folding never recreates the Activity. The manifest's `configChanges` covers orientation, screen size, screen layout, smallest screen size and keyboard. The session lives outside the layout: draft text, project and thread cursor, diff scroll offset, selected decision, offline queue and connection generation. A posture change therefore causes no reload, no disconnect and no state loss. The zero-PTY rule from §6 is enforced at the route, command and domain levels (`REMOTE.PTY_FORBIDDEN`). CI ([`mobile-android.yml`](../../.github/workflows/mobile-android.yml)) runs the JVM domain suite without an Android SDK, plus the Compose/Robolectric suite and `assembleDebug`, and is filtered to paths that affect the app. Build details: [Android companion](../../apps/android/README.md).

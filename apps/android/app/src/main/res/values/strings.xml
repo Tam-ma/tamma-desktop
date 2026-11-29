@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tamma</string>
+    <string name="nav_inbox">Inbox</string>
+    <string name="nav_orc">orc</string>
+    <string name="nav_workflows">Workflows</string>
+    <string name="nav_quotas">Quotas</string>
+    <string name="nav_settings">Settings</string>
+
+    <string name="palette_title">Go to</string>
+    <string name="palette_hint">Ctrl+K · Ctrl+1–5</string>
+
+    <string name="inbox_empty">Nothing needs you</string>
+    <string name="action_approve">Approve</string>
+    <string name="action_reject">Reject</string>
+    <string name="action_acknowledge">I understand this is an always-escalate action</string>
+    <string name="action_bulk_approve">Approve %1$d routine decisions</string>
+    <string name="always_escalate">Always-escalate — decision required</string>
+    <string name="decision_required">Decision required</string>
+
+    <string name="composer_hint">Message orc in %1$s</string>
+    <string name="composer_send">Send prompt to orc</string>
+    <string name="composer_queue">Queue prompt on this phone</string>
+    <string name="composer_mode_queue">Queue</string>
+    <string name="composer_mode_steer">Steer</string>
+    <string name="voice_hold">Hold to talk</string>
+    <string name="voice_review">Review before sending</string>
+    <string name="dial_title">Autonomy dial</string>
+    <string name="dial_lower">Lower autonomy by 1</string>
+    <string name="dial_raise">Raise autonomy by 1</string>
+    <string name="dial_pending">Waiting for the workstation: %1$d</string>
+    <string name="subthreads_toggle">Sub-threads</string>
+    <string name="steer_bar">Quick steer</string>
+
+    <string name="workflow_stop">Stop</string>
+    <string name="workflow_stop_confirm">Confirm stop</string>
+    <string name="workflow_keep_running">Keep running</string>
+    <string name="diff_load_more">Load more hunks</string>
+
+    <string name="quotas_usage">Usage</string>
+    <string name="quotas_limits">Limits</string>
+    <string name="quotas_spend">Spend</string>
+    <string name="quotas_unknown">unknown</string>
+    <string name="spend_actual">Actual</string>
+    <string name="spend_estimated">Estimated</string>
+    <string name="spend_imputed">Imputed</string>
+
+    <string name="settings_route">Connection</string>
+    <string name="settings_pairing">Pair a workstation</string>
+    <string name="settings_devices">Paired devices</string>
+    <string name="settings_revoke">Revoke</string>
+    <string name="settings_revoke_prompt">Type the device name to revoke it</string>
+    <string name="settings_quiet_hours">Quiet hours</string>
+    <string name="settings_time_sensitive">Let always-escalate decisions break through quiet hours</string>
+    <string name="settings_voice">Speech</string>
+    <string name="settings_queue">Offline queue</string>
+    <string name="settings_privacy">Relay privacy statement</string>
+    <string name="settings_dynamic_color">Material You colours</string>
+    <string name="settings_sas_prompt">Type the code shown on your desktop</string>
+
+    <string name="detail_placeholder">Select an item</string>
+    <string name="reading_room_open_link">Open this link outside Tamma?</string>
+    <string name="reading_room_open">Open</string>
+    <string name="cancel">Cancel</string>
+
+    <string name="widget_label">Tamma summary</string>
+    <string name="widget_description">Pending decisions and quota headroom</string>
+    <string name="widget_pending">%1$d decisions pending</string>
+    <string name="widget_quota">5h limit %1$s</string>
+
+    <string name="channel_wake">Wake-ups</string>
+    <string name="channel_wake_desc">Generic “Tamma needs attention” alerts. Never contains your content.</string>
+    <string name="channel_escalations">Always-escalate decisions</string>
+    <string name="channel_live">Live Updates</string>
+    <string name="live_update_title">Workflow running</string>
+</resources>
