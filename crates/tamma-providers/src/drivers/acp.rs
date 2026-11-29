@@ -1,0 +1,1046 @@
+//! Agent Client Protocol (ACP) stdio adapter for `antigravity` and `acpRegistry:<slug>` (Wave 13B).
+//!
+//! Tamma is the ACP **client**: it launches the vendor's own agent binary inside the instance's
+//! isolated launch environment and speaks JSON-RPC 2.0 over stdio.
+//!
+//! * Handshake: `initialize` negotiates the protocol version (an incompatible agent is rejected
+//!   before any session exists) and advertises `fs.readTextFile` only.
+//! * Sessions: `session/new` (with `cwd` and injected stdio `mcpServers`, e.g. `tamma mcp`),
+//!   `session/load` when resuming a native session the agent can load, `session/set_model`,
+//!   `session/prompt` and `session/cancel` (bounded grace, then kill).
+//! * Streaming `session/update` → [`TurnEvent`]s; `session/request_permission` → the
+//!   [`crate::driver::ApprovalHandler`] with native option ids preserved (fail-closed);
+//!   `fs/read_text_file` → a bounded read confined to the session `cwd`.
+//!
+//! Agent processes are persistent: one is checked out of a per-driver pool per turn and keeps the
+//! sessions it created, so a resumed session on the same process needs no `session/load`.
+//!
+//! Antigravity additionally gets [`antigravity_launch_env`]: file-backed credential storage (no
+//! shared macOS keychain entry across accounts), ambient Google credentials stripped, and only the
+//! user-global *skills* directories linked into the private profile (MCP servers, hooks and rules
+//! in the real `~/.gemini` stay out). Antigravity cannot roll back its conversation, so
+//! `native_rollback` is `false` and rollback is refused before any effect.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use crate::driver::{
+    ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
+    HealthReport, McpServerSpec, Protocol, ProviderDriver, ProviderError, TokenUsage, TurnEvent,
+    TurnExecutionContext, TurnOutcome, TurnRequest,
+};
+use crate::drivers::codex::{
+    absolute_config_path, add_usage, call_error, cancelled, finish_turn, pool_slot, prompt_text,
+    str_at, u64_at, ConnPool, Frame, ProcessLauncher, ReadErr, RpcConn, RpcLaunch, RpcLauncher,
+    RpcLimits, INVALID_PARAMS, METHOD_NOT_FOUND, POLL, TOOL_OUTPUT_BUDGET,
+};
+use crate::drivers::harness::{classify_text, safe_token, HarnessDriver, HarnessSpec};
+use crate::ids::DriverKind;
+use crate::mcp_config::{merge_servers, validate_servers};
+
+/// ACP protocol version Tamma requests.
+pub const ACP_PROTOCOL_VERSION: u64 = 1;
+/// Agent protocol versions Tamma can speak.
+pub const ACP_SUPPORTED_VERSIONS: std::ops::RangeInclusive<u64> = 1..=2;
+/// Largest file `fs/read_text_file` returns.
+pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+/// ACP "authentication required".
+const AUTH_REQUIRED: i64 = -32000;
+const MAX_CONFIG_ARGS: usize = 32;
+
+/// Environment names removed from an Antigravity launch (ASCII case-insensitive), matching the
+/// vendor's documented profile-isolation constraints.
+pub const ANTIGRAVITY_STRIPPED_ENV: &[&str] = &[
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "AGY_ACP_CCPA_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "ANTIGRAVITY_HARNESS_PATH",
+    "BROWSER",
+];
+
+/// The two user-global skill directories under a Gemini home.
+fn skill_dirs(gemini_home: &Path) -> [PathBuf; 2] {
+    [
+        gemini_home.join("config").join("skills"),
+        gemini_home.join("antigravity-cli").join("skills"),
+    ]
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_dir(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Links `<user_home>/.gemini/{config,antigravity-cli}/skills` into the private Gemini home.
+/// Nothing else from the real `~/.gemini` (MCP servers, hooks, rules, credentials) is linked.
+/// Returns the links that now point at user skills. Failures are non-fatal.
+pub fn link_antigravity_user_skills(gemini_home: &Path, user_home: &Path) -> Vec<PathBuf> {
+    let links = skill_dirs(gemini_home);
+    let targets = skill_dirs(&user_home.join(".gemini"));
+    let mut linked = Vec::new();
+    for (link, target) in links.iter().zip(targets.iter()) {
+        let existing = std::fs::read_link(link).ok();
+        if !target.is_dir() {
+            // A dangling link would make the harness's own mkdir fail.
+            if existing.is_some() {
+                let _ = std::fs::remove_file(link);
+            }
+            continue;
+        }
+        if existing.as_deref() == Some(target.as_path()) {
+            linked.push(link.clone());
+            continue;
+        }
+        if existing.is_some() {
+            let _ = std::fs::remove_file(link);
+        } else if link.is_dir() {
+            // An empty placeholder from a launch without the link; never delete content.
+            if std::fs::remove_dir(link).is_err() {
+                continue;
+            }
+        }
+        if let Some(parent) = link.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if link_dir(target, link).is_ok() {
+            linked.push(link.clone());
+        }
+    }
+    linked
+}
+
+fn private_dir(path: &Path) -> Result<(), ProviderError> {
+    std::fs::create_dir_all(path).map_err(|e| {
+        ProviderError::new(
+            ErrorKind::Unavailable,
+            format!("cannot prepare the Antigravity profile: {}", e.kind()),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// The real user home whose `.gemini` skills are linked: `config.user_home` (absolute) or the
+/// daemon's own home.
+fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
+    absolute_config_path(&ctx.instance, "user_home")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            std::env::var_os(var)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        })
+}
+
+/// Builds the isolated Antigravity launch environment and prepares its private profile.
+///
+/// Starts from the instance's [`crate::launch_env::LaunchEnv`], removes
+/// [`ANTIGRAVITY_STRIPPED_ENV`], pins `GEMINI_HOME` to the instance's private directory, forces
+/// file-backed credential storage (`AGY_ACP_FORCE_FILE_STORAGE=1`) and links user skills.
+pub fn antigravity_launch_env(
+    ctx: &DriverContext,
+) -> Result<BTreeMap<String, String>, ProviderError> {
+    let gemini_home = ctx
+        .env
+        .get("GEMINI_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| ctx.profile_root.join("driver-home"));
+    let mut env: BTreeMap<String, String> = ctx
+        .env
+        .vars()
+        .iter()
+        .filter(|(k, _)| {
+            let upper = k.to_ascii_uppercase();
+            !ANTIGRAVITY_STRIPPED_ENV.contains(&upper.as_str())
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let acp_dir = gemini_home.join("antigravity-acp");
+    private_dir(&gemini_home)?;
+    private_dir(&acp_dir)?;
+    let settings = acp_dir.join("settings.json");
+    if !settings.exists() {
+        // Names the sign-in method only; never holds a credential.
+        let _ = std::fs::write(&settings, "{\"auth\":{\"type\":\"oauth-personal\"}}\n");
+    }
+    if let Some(home) = user_home(ctx) {
+        link_antigravity_user_skills(&gemini_home, &home);
+    }
+    env.insert(
+        "GEMINI_HOME".into(),
+        gemini_home.to_string_lossy().into_owned(),
+    );
+    env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
+    env.insert("PYTHONUNBUFFERED".into(), "1".into());
+    Ok(env)
+}
+
+/// Reads a text file for `fs/read_text_file`, strictly confined to `root`: the canonical path
+/// (symlinks and `..` resolved) must stay inside the canonical root. `line` is 1-based.
+pub fn read_text_file_confined(
+    root: &Path,
+    path: &str,
+    line: Option<u64>,
+    limit: Option<u64>,
+) -> Result<String, ProviderError> {
+    let denied = || ProviderError::unsupported("the path is outside the session workspace");
+    if path.is_empty() || path.contains('\0') {
+        return Err(denied());
+    }
+    let root = root.canonicalize().map_err(|_| denied())?;
+    let requested = Path::new(path);
+    let joined = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let real = joined.canonicalize().map_err(|e| {
+        ProviderError::new(
+            ErrorKind::Unknown,
+            format!("cannot read file: {}", e.kind()),
+        )
+    })?;
+    if !real.starts_with(&root) {
+        return Err(denied());
+    }
+    let file = std::fs::File::open(&real).map_err(|e| {
+        ProviderError::new(
+            ErrorKind::Unknown,
+            format!("cannot read file: {}", e.kind()),
+        )
+    })?;
+    let opened = file.metadata().map_err(|_| denied())?;
+    if !opened.is_file() {
+        return Err(ProviderError::unsupported("not a regular file"));
+    }
+    // Narrow the check-then-open window: after opening, the path must still resolve inside the
+    // root, and (on Unix) to the very file we hold. A component swapped for a symlink between
+    // the first check and the open is caught here.
+    let again = joined.canonicalize().map_err(|_| denied())?;
+    if again != real || !again.starts_with(&root) {
+        return Err(denied());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::metadata(&again).map_err(|_| denied())?;
+        if (now.dev(), now.ino()) != (opened.dev(), opened.ino()) {
+            return Err(denied());
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_READ_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            ProviderError::new(
+                ErrorKind::Unknown,
+                format!("cannot read file: {}", e.kind()),
+            )
+        })?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if line.is_none() && limit.is_none() {
+        return Ok(text);
+    }
+    let skip = line.map_or(0, |l| l.saturating_sub(1)) as usize;
+    let take = limit.map_or(usize::MAX, |l| l as usize);
+    Ok(text
+        .split_inclusive('\n')
+        .skip(skip)
+        .take(take)
+        .collect::<String>())
+}
+
+/// ACP stdio `mcpServers` entries.
+pub fn acp_mcp_servers(servers: &[McpServerSpec]) -> Value {
+    Value::Array(
+        servers
+            .iter()
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "command": s.command,
+                    "args": s.args,
+                    "env": s.env.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Picks the native permission option for a decision. `AllowOnce` never widens to an
+/// "always" option; a deny with no reject option cancels the request.
+pub fn acp_permission_outcome(options: &Value, decision: &ApprovalDecision) -> Value {
+    let find = |kinds: &[&str]| {
+        kinds.iter().find_map(|k| {
+            options.as_array()?.iter().find_map(|o| {
+                (str_at(o, "kind") == Some(*k))
+                    .then(|| str_at(o, "optionId"))
+                    .flatten()
+            })
+        })
+    };
+    let chosen = match decision {
+        ApprovalDecision::AllowOnce => find(&["allow_once"]),
+        ApprovalDecision::AllowSession => find(&["allow_always", "allow_once"]),
+        ApprovalDecision::Deny { .. } => find(&["reject_once", "reject_always"]),
+    };
+    let chosen = match (chosen, decision) {
+        (Some(id), _) => Some(id),
+        // AllowOnce with only an "always" option available fails closed to a reject.
+        (None, ApprovalDecision::AllowOnce) => find(&["reject_once", "reject_always"]),
+        (None, _) => None,
+    };
+    match chosen {
+        Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    }
+}
+
+/// ACP `Usage` → [`TokenUsage`].
+pub fn acp_usage(u: &Value) -> TokenUsage {
+    TokenUsage {
+        input_tokens: u64_at(u, "inputTokens"),
+        output_tokens: u64_at(u, "outputTokens"),
+        cached_input_tokens: u64_at(u, "cachedReadTokens"),
+        reasoning_tokens: u64_at(u, "thoughtTokens"),
+        cache_write_input_tokens: u64_at(u, "cachedWriteTokens"),
+    }
+}
+
+fn has_token_counts(u: &Value) -> bool {
+    u.get("inputTokens").is_some() || u.get("outputTokens").is_some()
+}
+
+/// Quota / rate-limit metadata an agent attaches under `_meta` (`rateLimit`, `rateLimits` or
+/// `quota`; an object or an array of objects).
+pub fn acp_rate_limit_events(meta: &Value) -> Vec<TurnEvent> {
+    let mut out = Vec::new();
+    for name in ["rateLimit", "rateLimits", "quota"] {
+        let entries: Vec<&Value> = match meta.get(name) {
+            Some(Value::Array(a)) => a.iter().collect(),
+            Some(v @ Value::Object(_)) => vec![v],
+            _ => continue,
+        };
+        for e in entries {
+            let utilization = e
+                .get("utilization")
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    e.get("usedPercent")
+                        .and_then(Value::as_f64)
+                        .map(|p| p / 100.0)
+                })
+                .map(|u| u.clamp(0.0, 1.0));
+            out.push(TurnEvent::RateLimitObserved {
+                status: str_at(e, "status").unwrap_or("allowed").to_owned(),
+                window_id: str_at(e, "windowId")
+                    .or_else(|| str_at(e, "window"))
+                    .or_else(|| str_at(e, "id"))
+                    .map(str::to_owned),
+                resets_at_ms: e.get("resetsAtMs").and_then(Value::as_i64).or_else(|| {
+                    e.get("resetsAt")
+                        .and_then(Value::as_i64)
+                        .map(|s| s.saturating_mul(1000))
+                }),
+                utilization,
+            });
+        }
+    }
+    out
+}
+
+fn tool_content_text(update: &Value) -> String {
+    let from_content = update
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|c| {
+                    c.pointer("/content/text")
+                        .and_then(Value::as_str)
+                        .or_else(|| str_at(c, "text"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|s| !s.is_empty());
+    from_content.unwrap_or_else(|| match update.get("rawOutput") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(v) => v.to_string(),
+    })
+}
+
+/// Per-turn decoder state.
+#[derive(Debug, Default)]
+struct AcpTurn {
+    session_id: String,
+    output: String,
+    started: std::collections::HashSet<String>,
+    done: std::collections::HashSet<String>,
+    prompt_usage: TokenUsage,
+    streamed_usage: Option<TokenUsage>,
+}
+
+impl AcpTurn {
+    fn on_update(&mut self, params: &Value, exec: &TurnExecutionContext) {
+        if str_at(params, "sessionId").is_some_and(|s| s != self.session_id) {
+            return;
+        }
+        let update = params.get("update").unwrap_or(&Value::Null);
+        if let Some(meta) = update.get("_meta").or_else(|| params.get("_meta")) {
+            for e in acp_rate_limit_events(meta) {
+                exec.sink.on_event(e);
+            }
+        }
+        match str_at(update, "sessionUpdate") {
+            Some("agent_message_chunk") => {
+                if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
+                    self.output.push_str(t);
+                    exec.sink.on_event(TurnEvent::TextDelta { text: t.into() });
+                }
+            }
+            Some("agent_thought_chunk") => {
+                if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
+                    exec.sink
+                        .on_event(TurnEvent::ThinkingDelta { text: t.into() });
+                }
+            }
+            Some(kind @ ("tool_call" | "tool_call_update")) => {
+                let id = str_at(update, "toolCallId").unwrap_or_default().to_owned();
+                if kind == "tool_call" && self.started.insert(id.clone()) {
+                    exec.sink.on_event(TurnEvent::ToolCallStarted {
+                        call_id: id.clone(),
+                        name: str_at(update, "title")
+                            .or_else(|| str_at(update, "kind"))
+                            .unwrap_or("tool")
+                            .to_owned(),
+                        input: update.get("rawInput").cloned().unwrap_or(Value::Null),
+                    });
+                }
+                let status = str_at(update, "status");
+                if matches!(status, Some("completed" | "failed")) && self.done.insert(id.clone()) {
+                    exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                        call_id: id,
+                        output: tamma_core::redact::sanitize(
+                            &tool_content_text(update),
+                            TOOL_OUTPUT_BUDGET,
+                        ),
+                        is_error: status == Some("failed"),
+                    });
+                }
+            }
+            Some("usage_update") => {
+                let u = update.get("usage").unwrap_or(update);
+                if has_token_counts(u) {
+                    let usage = acp_usage(u);
+                    self.streamed_usage = Some(usage);
+                    exec.sink.on_event(TurnEvent::UsageUpdated(usage));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn usage(&self) -> TokenUsage {
+        if self.prompt_usage == TokenUsage::default() {
+            self.streamed_usage.unwrap_or_default()
+        } else {
+            self.prompt_usage
+        }
+    }
+}
+
+/// ACP adapter for `antigravity` and `acpRegistry:<slug>` instances.
+#[derive(Debug, Clone)]
+pub struct AcpDriver {
+    kind: DriverKind,
+    launcher: Arc<dyn RpcLauncher>,
+    limits: RpcLimits,
+    pool: Arc<ConnPool>,
+    health: HarnessDriver,
+}
+
+impl AcpDriver {
+    /// `kind` should be [`DriverKind::Antigravity`] or [`DriverKind::AcpRegistry`]; any other
+    /// kind reports no structured turns.
+    pub fn new(kind: DriverKind) -> Self {
+        AcpDriver {
+            health: HarnessDriver::new(HarnessSpec::for_driver(&kind)),
+            kind,
+            launcher: Arc::new(ProcessLauncher),
+            limits: RpcLimits::default(),
+            pool: Arc::new(ConnPool::default()),
+        }
+    }
+
+    pub fn with_launcher(mut self, launcher: Arc<dyn RpcLauncher>) -> Self {
+        self.launcher = launcher;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: RpcLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Idle persistent agent processes held for reuse.
+    pub fn idle_sessions(&self) -> usize {
+        self.pool.idle_count()
+    }
+
+    /// The agent entrypoint. Registry agents require an absolute `config.binary` naming an
+    /// existing file; Antigravity defaults to `antigravity-acp` on the isolated `PATH`.
+    fn program(&self, ctx: &DriverContext) -> Result<String, ProviderError> {
+        match &self.kind {
+            DriverKind::Antigravity => Ok(absolute_config_path(&ctx.instance, "binary")
+                .unwrap_or_else(|| "antigravity-acp".to_owned())),
+            DriverKind::AcpRegistry(_) => absolute_config_path(&ctx.instance, "binary")
+                .filter(|p| Path::new(p).is_file())
+                .ok_or_else(|| {
+                    ProviderError::unsupported(
+                        "ACP registry instances require a validated absolute `config.binary`",
+                    )
+                }),
+            other => Err(ProviderError::unsupported(format!(
+                "`{other}` is not an ACP driver"
+            ))),
+        }
+    }
+
+    /// Optional `config.args`: plain strings passed after the entrypoint (e.g. `--acp`).
+    fn args(ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        let Some(v) = ctx.instance.config.get("args") else {
+            return Ok(Vec::new());
+        };
+        let bad = || {
+            ProviderError::unsupported(format!(
+                "config.args must be at most {MAX_CONFIG_ARGS} plain strings"
+            ))
+        };
+        let items = v.as_array().ok_or_else(bad)?;
+        if items.len() > MAX_CONFIG_ARGS {
+            return Err(bad());
+        }
+        items
+            .iter()
+            .map(|a| {
+                a.as_str()
+                    .filter(|s| !s.contains('\0') && s.len() <= 4096)
+                    .map(str::to_owned)
+                    .ok_or_else(bad)
+            })
+            .collect()
+    }
+
+    fn launch(&self, ctx: &DriverContext) -> Result<RpcLaunch, ProviderError> {
+        let program = self.program(ctx)?;
+        let env = match self.kind {
+            DriverKind::Antigravity => antigravity_launch_env(ctx)?,
+            _ => ctx.env.vars().clone(),
+        };
+        Ok(RpcLaunch {
+            program,
+            args: Self::args(ctx)?,
+            env,
+            cwd: ctx.profile_root.clone(),
+        })
+    }
+
+    fn acquire(
+        &self,
+        ctx: &DriverContext,
+        exec: &TurnExecutionContext,
+    ) -> Result<(RpcConn, String), ProviderError> {
+        let launch = self.launch(ctx)?;
+        let slot = pool_slot(&ctx.instance, &launch);
+        if let Some(conn) = self.pool.take(&slot, self.limits.idle_ttl) {
+            return Ok((conn, slot));
+        }
+        let mut conn = RpcConn::new(self.launcher.launch(&launch)?, true);
+        let init = json!({
+            "protocolVersion": ACP_PROTOCOL_VERSION,
+            "clientCapabilities": {
+                "fs": {"readTextFile": true, "writeTextFile": false},
+                "terminal": false,
+            },
+            "clientInfo": {"name": "tamma-desktop", "version": env!("CARGO_PKG_VERSION")},
+        });
+        let v = conn
+            .call(
+                "initialize",
+                init,
+                self.limits.request_timeout,
+                &exec.cancel,
+            )
+            .map_err(|e| call_error("initialize", e, &mut conn))?;
+        let version = v.get("protocolVersion").and_then(Value::as_u64);
+        if !version.is_some_and(|n| ACP_SUPPORTED_VERSIONS.contains(&n)) {
+            conn.kill();
+            return Err(ProviderError::unsupported(
+                "the ACP agent speaks an incompatible protocol version",
+            ));
+        }
+        conn.agent = v;
+        Ok((conn, slot))
+    }
+
+    fn rpc_failure(r: &crate::drivers::codex::RpcError) -> ProviderError {
+        let mut e = classify_text(&r.detail());
+        if r.code == AUTH_REQUIRED {
+            e.kind = ErrorKind::AuthExpired;
+        }
+        e
+    }
+
+    /// Creates or loads the native session; returns its id.
+    fn open_session(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        cwd: &Path,
+        exec: &TurnExecutionContext,
+    ) -> Result<String, ProviderError> {
+        let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
+        validate_servers(&servers)?;
+        let mcp = acp_mcp_servers(&servers);
+        let cwd_s = cwd.to_string_lossy().into_owned();
+        let model = (!req.model.is_empty())
+            .then(|| safe_token("model", &req.model))
+            .transpose()?;
+        let call = |conn: &mut RpcConn, method: &str, params: Value| {
+            conn.call(method, params, self.limits.request_timeout, &exec.cancel)
+                .map_err(|e| match e {
+                    crate::drivers::codex::CallError::Rpc(r) => Self::rpc_failure(&r),
+                    other => call_error(method, other, conn),
+                })
+        };
+        let resume = req
+            .native_thread_id
+            .as_deref()
+            .map(|id| safe_token("native thread id", id))
+            .transpose()?;
+        let can_load = conn
+            .agent
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let (session_id, models) = match resume {
+            Some(id) if conn.sessions.contains(id) => (id.to_owned(), Value::Null),
+            Some(id) if can_load => {
+                let v = call(
+                    conn,
+                    "session/load",
+                    json!({"sessionId": id, "cwd": cwd_s, "mcpServers": mcp}),
+                )?;
+                // History replayed by the load is not part of this turn.
+                conn.discard_queued(|f| {
+                    matches!(f, Frame::Notification { method, params }
+                        if method == "session/update" && str_at(params, "sessionId") == Some(id))
+                });
+                (
+                    id.to_owned(),
+                    v.get("models").cloned().unwrap_or(Value::Null),
+                )
+            }
+            // Without `loadSession` the portable handoff carries the context.
+            _ => {
+                let v = call(
+                    conn,
+                    "session/new",
+                    json!({"cwd": cwd_s, "mcpServers": mcp}),
+                )?;
+                let id = str_at(&v, "sessionId")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ProviderError::new(ErrorKind::Unknown, "session/new returned no session id")
+                            .uncertain()
+                    })?
+                    .to_owned();
+                (id, v.get("models").cloned().unwrap_or(Value::Null))
+            }
+        };
+        conn.sessions.insert(session_id.clone());
+        if let Some(model) = model {
+            let current = str_at(&models, "currentModelId");
+            if models.is_object() && current != Some(model) {
+                call(
+                    conn,
+                    "session/set_model",
+                    json!({"sessionId": session_id, "modelId": model}),
+                )
+                .map_err(|e| {
+                    if e.kind == ErrorKind::Unknown {
+                        ProviderError::unsupported("the ACP agent rejected the requested model")
+                    } else {
+                        e
+                    }
+                })?;
+            }
+        }
+        Ok(session_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn answer_request(
+        &self,
+        conn: &mut RpcConn,
+        st: &AcpTurn,
+        cwd: &Path,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        cancelling: bool,
+        exec: &TurnExecutionContext,
+    ) {
+        match method {
+            "session/request_permission" => {
+                let tool = params.get("toolCall").unwrap_or(&Value::Null);
+                let options = params.get("options").cloned().unwrap_or(Value::Null);
+                let req = ApprovalRequest {
+                    request_id: match id {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    },
+                    tool_name: str_at(tool, "title")
+                        .or_else(|| str_at(tool, "kind"))
+                        .unwrap_or("tool")
+                        .to_owned(),
+                    input: tool
+                        .get("rawInput")
+                        .cloned()
+                        .unwrap_or_else(|| tool.clone()),
+                    tool_use_id: str_at(tool, "toolCallId").map(str::to_owned),
+                    // Native option ids survive normalization: they are the only valid replies.
+                    suggestions: Some(options.clone()),
+                };
+                exec.sink
+                    .on_event(TurnEvent::ApprovalRequested(req.clone()));
+                let foreign = str_at(params, "sessionId").is_some_and(|s| s != st.session_id);
+                let decision = if cancelling || foreign {
+                    ApprovalDecision::deny("the turn is being cancelled")
+                } else {
+                    exec.decide(&req)
+                };
+                conn.respond(id, acp_permission_outcome(&options, &decision));
+            }
+            "fs/read_text_file" => {
+                let path = str_at(params, "path").unwrap_or_default();
+                let line = params.get("line").and_then(Value::as_u64);
+                let limit = params.get("limit").and_then(Value::as_u64);
+                match read_text_file_confined(cwd, path, line, limit) {
+                    Ok(content) => {
+                        conn.respond(id, json!({ "content": content }));
+                    }
+                    Err(e) => {
+                        conn.respond_error(id, INVALID_PARAMS, &e.message);
+                    }
+                }
+            }
+            _ => {
+                conn.respond_error(id, METHOD_NOT_FOUND, "not supported by this Tamma client");
+            }
+        }
+    }
+
+    /// Runs the prompt loop. Returns the result and whether `conn` is reusable.
+    fn turn(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> (Result<TurnOutcome, ProviderError>, bool) {
+        let started = Instant::now();
+        let cwd = ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone());
+        if !cwd.is_absolute() {
+            return (
+                Err(ProviderError::unsupported(
+                    "ACP sessions need an absolute workspace",
+                )),
+                true,
+            );
+        }
+        let session_id = match self.open_session(conn, ctx, req, &cwd, exec) {
+            Ok(id) => id,
+            Err(e) => {
+                let reusable = conn.alive();
+                return (Err(e), reusable);
+            }
+        };
+        exec.sink.on_event(TurnEvent::SessionStarted {
+            native_thread_id: session_id.clone(),
+        });
+        let mut st = AcpTurn {
+            session_id: session_id.clone(),
+            ..AcpTurn::default()
+        };
+        let prompt = |conn: &mut RpcConn, text: String| {
+            conn.request(
+                "session/prompt",
+                json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}),
+            )
+        };
+        let Some(mut prompt_id) = prompt(conn, prompt_text(req)) else {
+            return (
+                Err(call_error(
+                    "session/prompt",
+                    crate::drivers::codex::CallError::Closed,
+                    conn,
+                )),
+                false,
+            );
+        };
+        let mut queued_steer: Vec<String> = Vec::new();
+        let mut cancelled_at: Option<Instant> = None;
+
+        let result = loop {
+            let now = Instant::now();
+            if exec.cancel.is_cancelled() && cancelled_at.is_none() {
+                conn.notify("session/cancel", json!({"sessionId": st.session_id}));
+                cancelled_at = Some(now);
+            }
+            if let Some(at) = cancelled_at {
+                if now.duration_since(at) >= self.limits.cancel_grace {
+                    conn.kill();
+                    return (Err(cancelled()), false);
+                }
+            }
+            if now.duration_since(started) >= self.limits.turn_timeout {
+                conn.kill();
+                return (
+                    Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
+                    false,
+                );
+            }
+            if cancelled_at.is_none() {
+                while let Some(text) = exec.try_steer() {
+                    queued_steer.push(text);
+                }
+            }
+            let frame = match conn.read(POLL) {
+                Ok(f) => f,
+                Err(ReadErr::Timeout) => continue,
+                Err(ReadErr::Closed) => {
+                    let stderr = conn.kill_and_stderr();
+                    if cancelled_at.is_some() {
+                        return (Err(cancelled()), false);
+                    }
+                    let mut e = if stderr.trim().is_empty() {
+                        ProviderError::new(ErrorKind::Unavailable, "the ACP agent exited mid-turn")
+                    } else {
+                        classify_text(&stderr)
+                    };
+                    if e.kind == ErrorKind::Unknown {
+                        e.kind = ErrorKind::Unavailable;
+                    }
+                    return (Err(e.uncertain()), false);
+                }
+            };
+            match frame {
+                Frame::Notification { method, params } => {
+                    if method == "session/update" {
+                        st.on_update(&params, exec);
+                    }
+                }
+                Frame::Request { id, method, params } => self.answer_request(
+                    conn,
+                    &st,
+                    &cwd,
+                    &id,
+                    &method,
+                    &params,
+                    cancelled_at.is_some(),
+                    exec,
+                ),
+                Frame::Response { id, result } if id == prompt_id => {
+                    let v = match result {
+                        Ok(v) => v,
+                        Err(r) => break Err(Self::rpc_failure(&r)),
+                    };
+                    if let Some(meta) = v.get("_meta") {
+                        for e in acp_rate_limit_events(meta) {
+                            exec.sink.on_event(e);
+                        }
+                    }
+                    if let Some(u) = v.get("usage").filter(|u| has_token_counts(u)) {
+                        st.prompt_usage = add_usage(st.prompt_usage, acp_usage(u));
+                    }
+                    exec.sink.on_event(TurnEvent::UsageUpdated(st.usage()));
+                    match str_at(&v, "stopReason") {
+                        Some("cancelled") => break Err(cancelled()),
+                        Some("refusal") => {
+                            break Err(ProviderError::new(
+                                ErrorKind::Unknown,
+                                "the ACP agent refused the request",
+                            ))
+                        }
+                        // `end_turn`, `max_tokens`, `max_turn_requests`: the reply stands.
+                        _ => {}
+                    }
+                    if cancelled_at.is_none() {
+                        while let Some(text) = exec.try_steer() {
+                            queued_steer.push(text);
+                        }
+                    }
+                    if queued_steer.is_empty() || cancelled_at.is_some() {
+                        break Ok(());
+                    }
+                    let follow_up = std::mem::take(&mut queued_steer).join("\n\n");
+                    if !st.output.is_empty() {
+                        st.output.push_str("\n\n");
+                    }
+                    match prompt(conn, follow_up) {
+                        Some(id) => prompt_id = id,
+                        None => break Ok(()),
+                    }
+                }
+                Frame::Response { .. } => {}
+            }
+        };
+        let outcome = result.map(|()| TurnOutcome {
+            output: st.output.clone(),
+            native_thread_id: Some(st.session_id.clone()),
+            usage: st.usage(),
+            reported_cost_micros: None,
+            headers: Vec::new(),
+            usage_id: None,
+        });
+        let reusable = conn.alive();
+        (outcome, reusable)
+    }
+
+    fn run(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        if req.fork_session {
+            return Err(ProviderError::unsupported(
+                "native session fork is not supported by ACP agents",
+            ));
+        }
+        // Identifiers and MCP specs are validated before any process is touched.
+        if !req.model.is_empty() {
+            safe_token("model", &req.model)?;
+        }
+        if let Some(id) = &req.native_thread_id {
+            safe_token("native thread id", id)?;
+        }
+        validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
+        let (mut conn, slot) = self.acquire(ctx, exec)?;
+        let (result, reusable) = self.turn(&mut conn, ctx, req, exec);
+        if reusable {
+            self.pool.put(slot, conn);
+        }
+        result
+    }
+}
+
+impl ProviderDriver for AcpDriver {
+    fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
+        let mut c = Capabilities::none(Protocol::Acp);
+        if !matches!(
+            self.kind,
+            DriverKind::Antigravity | DriverKind::AcpRegistry(_)
+        ) {
+            c.notes
+                .push(format!("`{}` is not an ACP driver", self.kind));
+            return c;
+        }
+        c.structured_turns = true;
+        c.streaming = true;
+        c.handoff_injection = true;
+        c.native_resume = true;
+        c.native_fork = false;
+        c.native_rollback = false;
+        c.cancellation = true;
+        c.notes
+            .push("transport: persistent ACP stdio (JSON-RPC 2.0)".into());
+        c.notes
+            .push("conversation rollback is not supported by ACP agents".into());
+        if let Err(e) = self.program(ctx) {
+            c.structured_turns = false;
+            c.streaming = false;
+            c.notes.push(e.message);
+        }
+        c
+    }
+
+    fn health(&self, ctx: &DriverContext) -> HealthReport {
+        self.health.health(ctx)
+    }
+
+    fn run_turn(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        self.run_turn_streaming(ctx, req, &exec)
+    }
+
+    fn run_turn_streaming(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        if exec.cancel.is_cancelled() {
+            return finish_turn(
+                exec,
+                Err(ProviderError::new(
+                    ErrorKind::Cancelled,
+                    "turn cancelled before dispatch",
+                )),
+            );
+        }
+        let result = self.run(ctx, req, exec);
+        finish_turn(exec, result)
+    }
+
+    fn rollback_session(
+        &self,
+        _ctx: &DriverContext,
+        _native_thread_id: &str,
+        _turns: u32,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::unsupported(
+            "ACP agents cannot roll back their conversation",
+        ))
+    }
+}
