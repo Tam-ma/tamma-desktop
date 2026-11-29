@@ -122,10 +122,11 @@ class SaqrVectorsTest {
         val sealed = saqr.sealEnvelope(SealInput(ikm, h, purpose, epoch, expires, v.s("plaintext").encodeToByteArray(), Bytes.fromHex(v.s("nonceHex"))))
         assertEquals(v.s("frameHex"), Bytes.hex(sealed))
 
-        val opened = saqr.openEnvelope(ikm, Bytes.fromHex(v.s("frameHex")), expires - 30_000)
+        val opened = saqr.openEnvelope(ikm, Bytes.fromHex(v.s("frameHex")), expires - 30_000, purpose)
         assertIs<OpenResult.Ok>(opened)
         assertEquals(v.s("plaintext"), opened.plaintext.decodeToString())
         assertEquals(h, opened.header)
+        assertEquals(purpose, opened.purpose)
     }
 
     @Test
@@ -135,11 +136,21 @@ class SaqrVectorsTest {
         val frame = Bytes.fromHex(v.s("frameHex"))
         val expires = v.getValue("expiresAt").jsonPrimitive.long
         val tampered = frame.copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 1).toByte() }
-        assertEquals(OpenResult.Err(OpenError.ENVELOPE_AUTH_FAILED), saqr.openEnvelope(ikm, tampered, expires - 1))
-        assertEquals(OpenResult.Err(OpenError.ENVELOPE_EXPIRED), saqr.openEnvelope(ikm, frame, expires))
-        assertEquals(OpenResult.Err(OpenError.ENVELOPE_MALFORMED), saqr.openEnvelope(ikm, frame, expires - SaqrConstants.MAX_ENVELOPE_TTL_MS - 1))
+        assertEquals(OpenResult.Err(OpenError.ENVELOPE_AUTH_FAILED), saqr.openEnvelope(ikm, tampered, expires - 1, SealedPurpose.PhoneToHost))
+        assertEquals(OpenResult.Err(OpenError.ENVELOPE_EXPIRED), saqr.openEnvelope(ikm, frame, expires, SealedPurpose.PhoneToHost))
+        assertEquals(OpenResult.Err(OpenError.ENVELOPE_MALFORMED), saqr.openEnvelope(ikm, frame, expires - SaqrConstants.MAX_ENVELOPE_TTL_MS - 1, SealedPurpose.PhoneToHost))
         val wrongKey = ikm.copyOf().also { it[0] = (it[0].toInt() xor 0x80).toByte() }
-        assertEquals(OpenResult.Err(OpenError.ENVELOPE_AUTH_FAILED), saqr.openEnvelope(wrongKey, frame, expires - 1))
+        assertEquals(OpenResult.Err(OpenError.ENVELOPE_AUTH_FAILED), saqr.openEnvelope(wrongKey, frame, expires - 1, SealedPurpose.PhoneToHost))
+    }
+
+    @Test
+    fun `sealed v1 - a frame reflected in the other direction is refused`() {
+        val v = section("sealed")
+        val ikm = Bytes.fromHex(v.s("ikmHex"))
+        val frame = Bytes.fromHex(v.s("frameHex")) // purpose = phone-to-host
+        val expires = v.getValue("expiresAt").jsonPrimitive.long
+        assertEquals(OpenResult.Err(OpenError.ENVELOPE_PURPOSE_MISMATCH), saqr.openEnvelope(ikm, frame, expires - 1, SealedPurpose.HostToPhone))
+        assertEquals(OpenResult.Err(OpenError.ENVELOPE_PURPOSE_MISMATCH), saqr.openEnvelope(ikm, frame, expires - 1, SealedPurpose.LocalStorage))
     }
 
     @Test
@@ -150,7 +161,7 @@ class SaqrVectorsTest {
         val a = saqr.sealEnvelope(SealInput(secret, h, SealedPurpose.PhoneToHost, 1, 2_000_000, "hi".encodeToByteArray()))
         val b = saqr.sealEnvelope(SealInput(secret, h, SealedPurpose.PhoneToHost, 1, 2_000_000, "hi".encodeToByteArray()))
         assertFalse(a.contentEquals(b), "fresh 192-bit nonce per encryption")
-        val opened = saqr.openEnvelope(secret, a, 1_999_000)
+        val opened = saqr.openEnvelope(secret, a, 1_999_000, SealedPurpose.PhoneToHost)
         assertIs<OpenResult.Ok>(opened)
         assertContentEquals("hi".encodeToByteArray(), opened.plaintext)
     }

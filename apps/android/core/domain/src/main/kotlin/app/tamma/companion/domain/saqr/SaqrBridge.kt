@@ -38,7 +38,12 @@ public interface SaqrBridge {
 
     public fun sealEnvelope(input: SealInput): ByteArray
 
-    public fun openEnvelope(secret: ByteArray, frame: ByteArray, nowMs: Long): OpenResult
+    /**
+     * Opens a sealed frame. [expectedPurpose] binds the direction: a frame whose
+     * purpose byte differs (e.g. a phone-to-host frame reflected back to the
+     * phone) is refused before any key is derived.
+     */
+    public fun openEnvelope(secret: ByteArray, frame: ByteArray, nowMs: Long, expectedPurpose: SealedPurpose): OpenResult
 }
 
 public data class SasTranscript(
@@ -108,10 +113,10 @@ public class SealInput(
     public val nonce: ByteArray? = null,
 )
 
-public enum class OpenError { ENVELOPE_MALFORMED, ENVELOPE_EXPIRED, ENVELOPE_AUTH_FAILED, MALFORMED_FRAME, NOT_HOLDABLE, FRAME_TOO_LARGE }
+public enum class OpenError { ENVELOPE_PURPOSE_MISMATCH, ENVELOPE_MALFORMED, ENVELOPE_EXPIRED, ENVELOPE_AUTH_FAILED, MALFORMED_FRAME, NOT_HOLDABLE, FRAME_TOO_LARGE }
 
 public sealed interface OpenResult {
-    public class Ok(public val plaintext: ByteArray, public val header: FrameHeader, public val epoch: Long, public val expiresAtMs: Long) : OpenResult
+    public class Ok(public val plaintext: ByteArray, public val header: FrameHeader, public val purpose: SealedPurpose, public val epoch: Long, public val expiresAtMs: Long) : OpenResult
     public data class Err(val code: OpenError) : OpenResult
 }
 

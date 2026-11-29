@@ -162,7 +162,7 @@ public class KotlinSaqrReference(private val random: SecureRandom = SecureRandom
         return encodeEnvelope(input.header, body)
     }
 
-    override fun openEnvelope(secret: ByteArray, frame: ByteArray, nowMs: Long): OpenResult {
+    override fun openEnvelope(secret: ByteArray, frame: ByteArray, nowMs: Long, expectedPurpose: SealedPurpose): OpenResult {
         val header = when (val h = decodeEnvelopeHeader(frame)) {
             is HeaderResult.Err -> return OpenResult.Err(OpenError.valueOf(h.code.name))
             is HeaderResult.Ok -> h.header
@@ -174,6 +174,8 @@ public class KotlinSaqrReference(private val random: SecureRandom = SecureRandom
         if (body.size < SaqrConstants.SEALED_PREFIX_BYTES + SaqrConstants.TAG_BYTES) return malformed
         if (body[0] != MAGIC_T || body[1] != MAGIC_S || body[2] != SEALED_VERSION) return malformed
         val purpose = SealedPurpose.fromCode(body[3].toInt()) ?: return malformed
+        // Direction binding: never derive a key for a purpose the caller did not expect.
+        if (purpose != expectedPurpose) return OpenResult.Err(OpenError.ENVELOPE_PURPOSE_MISMATCH)
         val buf = ByteBuffer.wrap(body)
         val epoch = buf.getInt(4).toLong() and 0xffffffffL
         val expires = buf.getLong(8)
@@ -185,7 +187,7 @@ public class KotlinSaqrReference(private val random: SecureRandom = SecureRandom
         val ct = body.copyOfRange(40, body.size)
         return try {
             val pt = XChaCha20Poly1305.open(key, nonce, ct, sealedAad(headerBytes, purpose, epoch, expires))
-            OpenResult.Ok(pt, header, epoch, expires)
+            OpenResult.Ok(pt, header, purpose, epoch, expires)
         } catch (_: GeneralSecurityException) {
             OpenResult.Err(OpenError.ENVELOPE_AUTH_FAILED)
         }
