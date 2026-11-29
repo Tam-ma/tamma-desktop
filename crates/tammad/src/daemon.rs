@@ -66,6 +66,9 @@ pub struct DaemonConfig {
     /// Native Lawh settings (default `TAMMA_HOME/lawh`). Gate resumes are delivered to the
     /// workflow runtime when it is open.
     pub lawh: tamma_lawh::LawhConfig,
+    /// Tamma Saqr settings (default `TAMMA_HOME/saqr`). Authorized remote commands commit
+    /// to the event store under the device's remote principal.
+    pub saqr: tamma_saqr::SaqrConfig,
 }
 
 impl DaemonConfig {
@@ -85,6 +88,7 @@ impl DaemonConfig {
             connectors: tamma_connectors::ConnectorsConfig::for_state_root(&state_root),
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
+            saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
             state_root,
         }
     }
@@ -212,6 +216,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     )
     .await;
     server_state.lawh = open_lawh(&store, &config, server_state.workflows.clone()).await;
+    server_state.saqr = open_saqr(&store, &config).await;
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
@@ -399,6 +404,26 @@ async fn open_connectors(
             None
         }
     }
+}
+
+/// Binds the Saqr host to the store. When Saqr state already exists (remote access was used
+/// before) the runtime opens now so restart recovery and outbox redelivery run before any
+/// request; otherwise no identity is minted until the first Saqr call. A corrupt Saqr state
+/// is logged and retried on the next call instead of failing the daemon.
+async fn open_saqr(store: &Store, config: &DaemonConfig) -> Option<Arc<crate::ipc::SaqrHost>> {
+    let host = Arc::new(crate::ipc::SaqrHost::new(
+        config.saqr.clone(),
+        store.clone(),
+    ));
+    if host.provisioned() {
+        let h = host.clone();
+        match tokio::task::spawn_blocking(move || h.runtime().map(|_| ())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(code = e.code, "saqr deferred: state failed to open"),
+            Err(e) => tracing::warn!(error = %e, "saqr startup task failed"),
+        }
+    }
+    Some(host)
 }
 
 /// Opens the Lawh runtime, runs its restart recovery (outbox redelivery, staging reaper) and
@@ -595,6 +620,9 @@ async fn serve(
     }
     if let Some(l) = state.lawh.clone() {
         let _ = tokio::task::spawn_blocking(move || l.flush()).await;
+    }
+    if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
+        let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;

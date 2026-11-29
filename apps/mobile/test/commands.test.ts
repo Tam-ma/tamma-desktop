@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 // The relay's own verifier and envelope parser: the phone's output must pass them unmodified.
-import { verifyDpopProof } from "@tamma/relay/dpop";
-import { decodeEnvelopeHeader } from "@tamma/relay/envelope";
+import { verifyDpopProof } from "@tamma/saqr-protocol/dpop";
+import { decodeEnvelopeHeader } from "@tamma/saqr-protocol/envelope";
 
 import { DemoHost } from "../src/app/demoHost";
 import { DEMO_DEVICE_ID, DEMO_HOST_ID, demoProjections } from "../src/app/fixtures";

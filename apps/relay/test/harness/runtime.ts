@@ -9,18 +9,18 @@
  * without constructing an instance, like the real runtime.
  */
 
-import { HostRelayDO, type HostRelayDeps } from "../../src/host-do.js";
-import { handleRequest } from "../../src/worker.js";
-import type { RelayLogEvent, RelayLogFields } from "../../src/logger.js";
-import { DEFAULT_LIMITS, type RelayErrorCode, type RelayLimits } from "../../src/protocol.js";
-import type { PushTriggerChannel, WakePayload, WakeRoute } from "../../src/push.js";
+import { HostRelayDO, type HostRelayDeps } from "@tamma/saqr-relay/host-do";
+import { handleRequest } from "@tamma/saqr-relay/worker";
+import type { RelayLogEvent, RelayLogFields } from "@tamma/saqr-relay/logger";
+import { DEFAULT_LIMITS, type RelayErrorCode, type RelayLimits } from "@tamma/saqr-protocol/protocol";
+import type { PushTriggerChannel, WakePayload, WakeRoute } from "@tamma/saqr-relay/push";
 import type {
   DurableObjectNamespaceLike,
   DurableObjectStateLike,
   DurableObjectStorageLike,
   RelayEnv,
   WebSocketLike,
-} from "../../src/runtime.js";
+} from "@tamma/saqr-relay/runtime";
 import { FakeSqlStorage } from "./fake-sql.js";
 import { makeDpopProof, type ProofOverrides, type TestKey } from "./keys.js";
 

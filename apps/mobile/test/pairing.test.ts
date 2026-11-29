@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { PAIRING_TTL_MS, parsePairingQr } from "../src/pairing/qr";
-import { deriveSas, normalizeSas, SAS_ALPHABET, sasMatches, type SasTranscript } from "../src/pairing/sas";
+import { deriveSas, normalizeSas, SAS_ALPHABET, sasMatches, type SasTranscript } from "@tamma/saqr-protocol/sas";
 import { PairingSession } from "../src/pairing/session";
 import { buildPairingVM } from "../src/surfaces/settings";
 import { fakeClock, sha256, T0 } from "./support/doubles";

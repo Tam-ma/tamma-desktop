@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { HOLD_TTL_MS, MAX_FRAME_BYTES } from "../src/protocol.js";
+import { HOLD_TTL_MS, MAX_FRAME_BYTES } from "@tamma/saqr-protocol/protocol";
 import { makeFrame } from "./harness/frames.js";
 import { makeKey } from "./harness/keys.js";
 import { RelayHarness } from "./harness/runtime.js";

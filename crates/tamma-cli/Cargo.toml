@@ -29,6 +29,7 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tamma-saqr.workspace = true
 tempfile.workspace = true
 
 [lints]

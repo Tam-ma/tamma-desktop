@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_pty::{b64, Cursor, PtyError, SpawnRequest, TermSize, Terminal, TerminalEvent};
+use tamma_saqr::pty_guard::PtyOp;
 use tokio_util::sync::CancellationToken;
 
 use super::router::{params, Outbox, ServerState};
@@ -221,6 +222,14 @@ pub(crate) async fn dispatch(
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
     let sup = state.pty.clone();
+    // D7-6: remote device principals never reach a PTY (no spawn, attach, input or lease);
+    // local Desktop / CLI peers keep the D2 lease semantics.
+    let op = match method {
+        "pty.lease.acquire" => PtyOp::AcquireLease,
+        "pty.attach" => PtyOp::Attach,
+        _ => PtyOp::Write,
+    };
+    super::saqr::authorize_pty(peer.principal.as_str(), op)?;
     match method {
         "pty.spawn" => {
             let p: SpawnParams = params(raw)?;

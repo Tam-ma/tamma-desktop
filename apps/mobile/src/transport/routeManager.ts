@@ -13,7 +13,7 @@
 
 import type { RouteKind } from "../contracts/model";
 
-export const ROUTE_PREFERENCE: readonly RouteKind[] = Object.freeze(["lan", "tailscale", "relay"]);
+export const ROUTE_PREFERENCE: readonly RouteKind[] = Object.freeze(["lan", "tailscale", "tunnel", "relay"]);
 
 export interface RouteSession {
   readonly kind: RouteKind;
@@ -58,7 +58,7 @@ export interface RouteManagerOptions {
   readonly onSwitch?: (event: TransportSwitchedEvent) => void;
 }
 
-const ROUTE_NAMES: Readonly<Record<RouteKind, string>> = { lan: "LAN", tailscale: "Tailscale", relay: "relay" };
+const ROUTE_NAMES: Readonly<Record<RouteKind, string>> = { lan: "LAN", tailscale: "Tailscale", tunnel: "Cloudflare Tunnel", relay: "relay" };
 
 export function switchToast(event: TransportSwitchedEvent): string {
   return `switched to ${ROUTE_NAMES[event.to]} — ${event.reason}`;

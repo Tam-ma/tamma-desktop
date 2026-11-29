@@ -18,7 +18,7 @@ import { AUTONOMY_DIAL } from "../contracts/governance";
 import type { AutonomyPolicyView, MobileCache, OrcThread, SubThread } from "../contracts/model";
 import { formatClock } from "../core/time";
 import type { PromptQueueEngine, QueueItem } from "../queue/engine";
-import { QUEUE_STATE_COPY, TERMINAL_QUEUE_STATES } from "../queue/states";
+import { QUEUE_STATE_COPY, TERMINAL_QUEUE_STATES } from "@tamma/saqr-protocol/queue";
 
 export interface ThreadListItemVM {
   readonly key: string;

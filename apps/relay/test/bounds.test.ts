@@ -1,7 +1,7 @@
 /** AC3 — bounded frames and typed, honest rate/queue errors (no silent drops). */
 import { describe, expect, it } from "vitest";
 
-import { DEFAULT_LIMITS, MAX_CONTROL_BYTES, MAX_FRAME_BYTES } from "../src/protocol.js";
+import { DEFAULT_LIMITS, MAX_CONTROL_BYTES, MAX_FRAME_BYTES } from "@tamma/saqr-protocol/protocol";
 import { RelayHarness } from "./harness/runtime.js";
 import { connectDevice, deviceFrame, registerDevice, startHost } from "./harness/scenario.js";
 

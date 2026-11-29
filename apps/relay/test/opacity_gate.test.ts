@@ -6,13 +6,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { FILE_ALLOWLIST, RELAY_SRC_DIR, scanDirectory, scanSource } from "../scripts/opacity-gate.js";
+import { ENDPOINT_ONLY, FILE_ALLOWLIST, SAQR_RELAY_SRC_DIR, scanDirectory, scanSource } from "../scripts/opacity-gate.js";
 
 describe("AC2 static opacity gate", () => {
   it("src/ has zero decrypt APIs, crypto imports, payload decoding, content access or console logging", () => {
     const { files, violations } = scanDirectory();
     expect(files.length).toBeGreaterThanOrEqual(10);
     expect(files).toContain("host-do.ts");
+    // The extracted Saqr packages are scanned too (relay-reachable protocol modules).
+    expect(files).toEqual(expect.arrayContaining(["envelope.ts", "dpop.ts", "protocol.ts", "queue.ts", "sas.ts"]));
+    for (const endpointOnly of ENDPOINT_ONLY) expect(files).not.toContain(endpointOnly);
     expect(violations).toEqual([]);
   });
 
@@ -30,6 +33,7 @@ describe("AC2 static opacity gate", () => {
       { source: `import { createDecipheriv } from "node:crypto";`, rule: "crypto-import" },
       { source: `const { chacha20poly1305 } = await import("@noble/ciphers/chacha");`, rule: "crypto-import" },
       { source: `const x = require("tweetnacl");`, rule: "crypto-import" },
+      { source: `import { openEnvelope } from "@tamma/saqr-protocol/sealed";`, rule: "crypto-import" },
       { source: `await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);`, rule: "decrypt-api" },
       { source: `const key = await crypto.subtle.unwrapKey("raw", w, k, a, b, true, []);`, rule: "decrypt-api" },
       { source: `const bits = await crypto.subtle.deriveBits(params, priv, 256);`, rule: "decrypt-api" },
@@ -61,7 +65,7 @@ describe("AC2 static opacity gate", () => {
   });
 
   it("the relay never imports a decryption-capable module anywhere in src/", () => {
-    const worker = readFileSync(join(RELAY_SRC_DIR, "worker.ts"), "utf8");
+    const worker = readFileSync(join(SAQR_RELAY_SRC_DIR, "worker.ts"), "utf8");
     expect(worker).not.toMatch(/from\s+["'](node:)?crypto["']/);
   });
 });

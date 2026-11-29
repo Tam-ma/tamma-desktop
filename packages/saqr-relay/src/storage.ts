@@ -14,7 +14,7 @@ import type {
   HoldStateItem,
   RelayErrorCode,
   RelayLimits,
-} from "./protocol.js";
+} from "@tamma/saqr-protocol/protocol";
 import type { SqlRow, SqlStorageLike, SqlValue } from "./runtime.js";
 
 export const SCHEMA_STATEMENTS: readonly string[] = [

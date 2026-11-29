@@ -15,7 +15,7 @@ import { backoffDelay, DEFAULT_BACKOFF, type BackoffPolicy } from "../core/backo
 import { HOLD_TTL_MS, RELAY_ERROR_MESSAGES, type HoldReceipt, type HoldState, type HoldStateItem } from "../contracts/relay";
 import type { RouteKind } from "../contracts/model";
 import { COMMAND_SPECS, type CommandKind, type CommandPayloads, type CommandReceipt, type SendOutcome } from "../commands/kinds";
-import { canTransition, TERMINAL_QUEUE_STATES, type QueueFailure, type QueueState } from "./states";
+import { canTransition, TERMINAL_QUEUE_STATES, type QueueFailure, type QueueState } from "@tamma/saqr-protocol/queue";
 import type { DurableQueueStorage } from "./storage";
 
 /** Kinds whose `COMMAND_SPECS[kind].queueable` is true (pinned by a test). */

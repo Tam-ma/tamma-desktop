@@ -10,7 +10,7 @@
 
 import type { Sha256 } from "../core/bytes";
 import { parsePairingQr, type PairingInvitation, type QrParseError } from "./qr";
-import { deriveSas, sasMatches } from "./sas";
+import { deriveSas, sasMatches } from "@tamma/saqr-protocol/sas";
 
 export interface DeviceKeyInfo {
   readonly deviceId: string;

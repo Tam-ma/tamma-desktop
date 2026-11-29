@@ -1,7 +1,7 @@
 /** AC1 — per-host DO isolation, byte-level cross-tenant assertion. */
 import { describe, expect, it } from "vitest";
 
-import { INTERNAL_HEADERS } from "../src/host-do.js";
+import { INTERNAL_HEADERS } from "@tamma/saqr-relay/host-do";
 import { bytesEqual, containsAscii } from "./harness/frames.js";
 import { RelayHarness } from "./harness/runtime.js";
 import { connectDevice, deviceFrame, registerDevice, startHost } from "./harness/scenario.js";

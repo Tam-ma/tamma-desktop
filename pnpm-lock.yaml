@@ -238,9 +238,9 @@ importers:
       '@tamma/document-contracts':
         specifier: workspace:*
         version: link:../../packages/document-contracts
-      '@tamma/relay':
+      '@tamma/saqr-protocol':
         specifier: workspace:*
-        version: link:../relay
+        version: link:../../packages/saqr-protocol
       expo:
         specifier: ~58.1.0
         version: 58.1.0(@babel/core@7.29.16(supports-color@8.1.1))(react-native@0.88.1(@babel/core@7.29.16(supports-color@8.1.1))(@types/react@19.3.3)(react@19.3.0)(supports-color@8.1.1))(react@19.3.0)(supports-color@8.1.1)(typescript@5.9.3)
@@ -280,6 +280,13 @@ importers:
         version: 4.1.12(@types/node@24.19.4)(jsdom@27.4.0(supports-color@8.1.1))(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.23.15))
 
   apps/relay:
+    dependencies:
+      '@tamma/saqr-protocol':
+        specifier: workspace:*
+        version: link:../../packages/saqr-protocol
+      '@tamma/saqr-relay':
+        specifier: workspace:*
+        version: link:../../packages/saqr-relay
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ~5.20261104.1
@@ -352,6 +359,37 @@ importers:
       vitest:
         specifier: ^4.1.12
         version: 4.1.12(@types/node@24.19.4)(jsdom@27.4.0(supports-color@8.1.1))(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.23.15))
+
+  packages/saqr-protocol:
+    devDependencies:
+      '@noble/ciphers':
+        specifier: 2.4.0
+        version: 2.4.0
+      '@types/node':
+        specifier: ^24.10.0
+        version: 24.19.4
+      typescript:
+        specifier: ~5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.12
+        version: 4.1.12(@types/node@24.19.4)(jsdom@27.4.0(supports-color@8.1.1))(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.23.15))
+
+  packages/saqr-relay:
+    dependencies:
+      '@tamma/saqr-protocol':
+        specifier: workspace:*
+        version: link:../saqr-protocol
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: ~5.20261104.1
+        version: 5.20261104.1
+      '@types/node':
+        specifier: ^24.10.0
+        version: 24.19.4
+      typescript:
+        specifier: ~5.9.3
+        version: 5.9.3
 
 packages:
 
@@ -1165,6 +1203,10 @@ packages:
 
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
+
+  '@noble/ciphers@2.4.0':
+    resolution: {integrity: sha512-AnjFn0Jv92laAkvMrghlFZq4qQCIN/4DxFV/eooqtC2YTjB7kBeLMS2T9KJX4Dn+ZVXLOwK0lSgqDtx9gvxtiw==}
+    engines: {node: '>= 20.19.0'}
 
   '@noxcturnal/noxcturnal-darwin-arm64@0.1.14':
     resolution: {integrity: sha512-5g1fvtfmDsaDzNoqZicO7UKUUaGm9HOTJy30KNxXbSJRreLOQwK0fd0wuAA0OEbBgJSQAvVdAovpjT5HvYRIWw==}
@@ -4619,6 +4661,8 @@ snapshots:
     dependencies:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
+
+  '@noble/ciphers@2.4.0': {}
 
   '@noxcturnal/noxcturnal-darwin-arm64@0.1.14':
     optional: true

@@ -1,0 +1,30 @@
+{
+  "name": "@tamma/saqr-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reusable Tamma Saqr zero-knowledge relay core: Cloudflare Worker ingress (DPoP-lite edge check) and the per-host SQLite-backed Durable Object with WebSocket Hibernation, opaque frame forwarding, bounded offline holding, allocation/allowlist mirroring, content-free wake triggers and counters-only observability (Epic D7 / D7-3). apps/relay is the deployable Worker entry.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json",
+    "./*": "./src/*.ts"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.workers.json --noEmit"
+  },
+  "dependencies": {
+    "@tamma/saqr-protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "~5.20261104.1",
+    "@types/node": "^24.10.0",
+    "typescript": "~5.9.3"
+  }
+}

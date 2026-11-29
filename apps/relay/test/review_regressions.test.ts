@@ -4,9 +4,9 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { decodeEnvelopeHeader } from "../src/envelope.js";
-import { DEFAULT_LIMITS, HOLD_TTL_MS } from "../src/protocol.js";
-import { handleRequest } from "../src/worker.js";
+import { decodeEnvelopeHeader } from "@tamma/saqr-protocol/envelope";
+import { DEFAULT_LIMITS, HOLD_TTL_MS } from "@tamma/saqr-protocol/protocol";
+import { handleRequest } from "@tamma/saqr-relay/worker";
 import { bytesEqual, makeFrame } from "./harness/frames.js";
 import { makeDpopProof, makeKey } from "./harness/keys.js";
 import { RelayHarness } from "./harness/runtime.js";

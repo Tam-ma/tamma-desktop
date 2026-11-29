@@ -6,7 +6,7 @@ import { COMMAND_KINDS, COMMAND_SPECS, type CommandReceipt, type SendOutcome } f
 import { HOLD_TTL_MS, RELAY_ERROR_MESSAGES, type HoldReceipt } from "../src/contracts/relay";
 import { createUuidV7 } from "../src/core/uuidv7";
 import { EXPIRED_NOT_DELIVERED, PromptQueueEngine, QUEUEABLE_KINDS, QueueStateError, type QueueItem, type QueueSink } from "../src/queue/engine";
-import { canTransition, QUEUE_STATE_COPY, QUEUE_STATES, QUEUE_TRANSITIONS } from "../src/queue/states";
+import { canTransition, QUEUE_STATE_COPY, QUEUE_STATES, QUEUE_TRANSITIONS } from "@tamma/saqr-protocol/queue";
 import { SerializedMemoryStorage } from "../src/queue/storage";
 import { fakeClock, seededRandomBytes } from "./support/doubles";
 

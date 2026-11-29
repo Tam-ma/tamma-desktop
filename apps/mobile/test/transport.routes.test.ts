@@ -25,7 +25,7 @@ function setup(reach: { lan?: boolean; tailscale?: boolean; relay?: boolean } = 
 describe("route manager: LAN → Tailscale → Relay", () => {
   it("prefers LAN/mDNS", async () => {
     const { manager, tailscale, relay } = setup();
-    expect(ROUTE_PREFERENCE).toEqual(["lan", "tailscale", "relay"]);
+    expect(ROUTE_PREFERENCE).toEqual(["lan", "tailscale", "tunnel", "relay"]);
     await manager.connect();
     expect(manager.activeRoute).toBe("lan");
     expect(tailscale.attempts + relay.attempts).toBe(0);

@@ -3,7 +3,10 @@
  * scan proving the relay source has no decryption capability and never
  * inspects ciphertext or logs content.
  *
- * Rules run over `src/**\/*.ts` with comments and string literals blanked
+ * Rules run over every relay-reachable source — `apps/relay/src`,
+ * `packages/saqr-relay/src` and `packages/saqr-protocol/src` (minus the
+ * endpoint-only modules listed in `ENDPOINT_ONLY`, which the relay may never
+ * import) — with comments and string literals blanked
  * (so prose like "the relay never decrypts" is fine), except the import rule,
  * which reads module specifiers. A violation can only be waived with an
  * inline `// opacity-allow(<rule>): <justification>` on the same or previous
@@ -42,6 +45,8 @@ const FORBIDDEN_MODULES: readonly RegExp[] = [
   /^crypto-js/,
   /^openpgp/,
   /^@peculiar\//,
+  // Endpoint-only Saqr modules: key derivation and envelope opening.
+  /^@tamma\/saqr-protocol\/sealed/,
 ];
 
 interface PatternRule {
@@ -216,14 +221,38 @@ function listTsFiles(dir: string): string[] {
   return out.sort();
 }
 
-export const RELAY_SRC_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src");
+const APP_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+export const RELAY_SRC_DIR = resolve(APP_DIR, "src");
+export const SAQR_RELAY_SRC_DIR = resolve(APP_DIR, "..", "..", "packages", "saqr-relay", "src");
+export const SAQR_PROTOCOL_SRC_DIR = resolve(APP_DIR, "..", "..", "packages", "saqr-protocol", "src");
 
-export function scanDirectory(srcDir: string = RELAY_SRC_DIR): { files: string[]; violations: Violation[] } {
-  const files = listTsFiles(srcDir);
-  const violations = files.flatMap((full) =>
-    scanSource(relative(srcDir, full).split("\\").join("/"), readFileSync(full, "utf8")),
-  );
-  return { files: files.map((f) => relative(srcDir, f)), violations };
+/**
+ * `@tamma/saqr-protocol` modules that only endpoints (phone, host) use. They
+ * derive keys and open envelopes, so they are excluded from the scan and the
+ * relay is forbidden from importing them (see `FORBIDDEN_MODULES`).
+ */
+export const ENDPOINT_ONLY: readonly string[] = ["sealed.ts"];
+
+/** Every directory whose code runs inside the relay. */
+export const RELAY_SOURCE_ROOTS: readonly { readonly dir: string; readonly exclude: readonly string[] }[] = [
+  { dir: RELAY_SRC_DIR, exclude: [] },
+  { dir: SAQR_RELAY_SRC_DIR, exclude: [] },
+  { dir: SAQR_PROTOCOL_SRC_DIR, exclude: ENDPOINT_ONLY },
+];
+
+export function scanDirectory(srcDir?: string): { files: string[]; violations: Violation[] } {
+  const roots = srcDir === undefined ? RELAY_SOURCE_ROOTS : [{ dir: srcDir, exclude: [] as readonly string[] }];
+  const files: string[] = [];
+  const violations: Violation[] = [];
+  for (const root of roots) {
+    for (const full of listTsFiles(root.dir)) {
+      const rel = relative(root.dir, full).split("\\").join("/");
+      if (root.exclude.includes(rel)) continue;
+      files.push(rel);
+      violations.push(...scanSource(rel, readFileSync(full, "utf8")));
+    }
+  }
+  return { files, violations };
 }
 
 function main(): void {

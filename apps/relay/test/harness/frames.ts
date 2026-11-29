@@ -1,5 +1,5 @@
-import { encodeEnvelope, type FrameHeader } from "../../src/envelope.js";
-import type { FrameType } from "../../src/protocol.js";
+import { encodeEnvelope, type FrameHeader } from "@tamma/saqr-protocol/envelope";
+import type { FrameType } from "@tamma/saqr-protocol/protocol";
 
 /**
  * Stand-in "ciphertext": random bytes with an embedded ASCII canary. The relay

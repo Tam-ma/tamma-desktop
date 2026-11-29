@@ -1,7 +1,7 @@
 /** AC8 — content-free wake triggers: `{ wakeCode }` only, rate-limited per host. */
 import { describe, expect, it } from "vitest";
 
-import { buildWakePayload, httpPushTrigger } from "../src/push.js";
+import { buildWakePayload, httpPushTrigger } from "@tamma/saqr-relay/push";
 import { RelayHarness } from "./harness/runtime.js";
 import { connectDevice, deviceFrame, registerDevice, startHost } from "./harness/scenario.js";
 

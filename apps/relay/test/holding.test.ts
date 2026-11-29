@@ -1,8 +1,8 @@
 /** AC5 — holding semantics: SQLite FIFO, 24 h TTL, dedupe, per-device order. */
 import { describe, expect, it } from "vitest";
 
-import { decodeEnvelopeHeader } from "../src/envelope.js";
-import { HOLD_TTL_MS } from "../src/protocol.js";
+import { decodeEnvelopeHeader } from "@tamma/saqr-protocol/envelope";
+import { HOLD_TTL_MS } from "@tamma/saqr-protocol/protocol";
 import { bytesEqual } from "./harness/frames.js";
 import { RelayHarness } from "./harness/runtime.js";
 import { connectDevice, deviceFrame, reconnectHost, registerDevice, startHost } from "./harness/scenario.js";

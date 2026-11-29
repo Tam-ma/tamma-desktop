@@ -18,7 +18,7 @@
  *   and a phone retry collapses to the existing row (AC5–AC7).
  */
 
-import { decodeEnvelopeHeader, dedupeKeyOf, type FrameHeader } from "./envelope.js";
+import { decodeEnvelopeHeader, dedupeKeyOf, type FrameHeader } from "@tamma/saqr-protocol/envelope";
 import { errorResponse } from "./http.js";
 import { consoleLogger, type RelayLogger } from "./logger.js";
 import { BucketRegistry } from "./rate-limit.js";
@@ -42,7 +42,7 @@ import {
   type RelayErrorCode,
   type RelayLimits,
   type Role,
-} from "./protocol.js";
+} from "@tamma/saqr-protocol/protocol";
 import {
   buildWakePayload,
   httpPushTrigger,

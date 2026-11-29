@@ -615,28 +615,29 @@ pub const PAIRING_FEATURE: &str = "saqr";
 pub async fn pair(ctx: &Ctx, args: &PairArgs) -> Result<Outcome, CliError> {
     let mut s = ctx.session().await?;
     require(&s, PAIRING_FEATURE, "`tamma pair`")?;
-    let v = s
-        .client
-        .call(
-            "pair.create",
-            json!({"command_id": CommandId::generate().to_string()}),
-        )
-        .await?;
-    // The payload is sensitive while valid: only shown when explicitly requested.
+    let v = s.client.call("device.pair.start", json!({})).await?;
+    // The invitation URI is a bearer secret while valid: only shown when explicitly requested.
+    // The 4-character confirmation code exists only once the phone has scanned it, so it is
+    // compared later through `tamma devices list` / `tamma devices approve --sas`.
     let mut body = json!({
-        "sessionId": v["session_id"],
-        "expiresAt": v["expires_at"],
-        "confirmation": v["confirmation_code"],
+        "sessionId": v["invitationId"],
+        "expiresAt": v["expiresAt"],
+        "hostId": v["hostId"],
+        "signingFingerprint": v["signingFingerprint"],
+        "noiseFingerprint": v["noiseFingerprint"],
+        "confirmation": Value::Null,
     });
     let mut human = format!(
-        "pairing session {} · confirm code {} on the device · expires {}",
-        cell(&v, &["session_id"]),
-        cell(&v, &["confirmation_code"]),
-        cell(&v, &["expires_at"])
+        "pairing invitation {} · host {} · expires {}\n\
+         scan it on the phone, compare the 4-character code in `tamma devices list`, then \
+         `tamma devices approve <request> --sas <code>`",
+        cell(&v, &["invitationId"]),
+        cell(&v, &["signingFingerprint"]),
+        v["expiresAt"]
     );
     if args.show_payload {
-        body["payload"] = v["payload"].clone();
-        let _ = write!(human, "\n{}", cell(&v, &["payload"]));
+        body["payload"] = v["uri"].clone();
+        let _ = write!(human, "\n{}", cell(&v, &["uri"]));
     }
     Ok(Outcome::ok("pair", body, human))
 }
@@ -648,38 +649,73 @@ pub async fn devices(ctx: &Ctx, action: &DevicesAction) -> Result<Outcome, CliEr
         DevicesAction::List => {
             let v = format::redacted(&s.client.call("device.list", json!({})).await?);
             let devices = array(&v, "devices");
-            let human = table_of(
+            let p = format::redacted(&s.client.call("device.pair.pending", json!({})).await?);
+            let pending = array(&p, "pending");
+            let mut human = table_of(
                 &devices,
                 &[
-                    ("DEVICE", &["device_id", "id"]),
-                    ("NAME", &["name", "label"]),
-                    ("STATE", &["state", "status"]),
-                    ("LAST SEEN", &["last_seen_at", "last_seen"]),
+                    ("DEVICE", &["deviceId", "device_id"]),
+                    ("NAME", &["label", "name"]),
+                    ("PLATFORM", &["platform"]),
+                    ("STATE", &["status", "state"]),
                 ],
                 "no paired devices",
             );
+            if !pending.is_empty() {
+                let _ = write!(
+                    human,
+                    "\n\npending approval (compare CODE with the phone):\n{}",
+                    table_of(
+                        &pending,
+                        &[
+                            ("REQUEST", &["requestId"]),
+                            ("DEVICE", &["deviceId"]),
+                            ("NAME", &["label"]),
+                            ("CODE", &["sas"]),
+                        ],
+                        "",
+                    )
+                );
+            }
             Ok(Outcome::ok(
                 "devices.list",
-                json!({"count": devices.len(), "devices": devices}),
+                json!({"count": devices.len(), "devices": devices, "pending": pending}),
                 human,
             ))
         }
-        DevicesAction::Approve { id } | DevicesAction::Revoke { id } => {
-            let (method, verb) = match action {
-                DevicesAction::Approve { .. } => ("device.approve", "approved"),
-                _ => ("device.revoke", "revoked"),
-            };
+        DevicesAction::Approve { id, sas } => {
+            // Accept either the pairing request id or the requesting device id.
+            let p = s.client.call("device.pair.pending", json!({})).await?;
+            let request = array(&p, "pending")
+                .into_iter()
+                .find(|r| r["requestId"] == json!(id) || r["deviceId"] == json!(id))
+                .and_then(|r| r["requestId"].as_str().map(str::to_owned))
+                .ok_or_else(|| {
+                    CliError::new(
+                        crate::exit::Exit::NotFound,
+                        format!("no pending pairing request for {}", format::clean(id)),
+                    )
+                })?;
+            let mut params = json!({"requestId": request});
+            if let Some(code) = sas {
+                params["sas"] = json!(code);
+            }
+            let v = s.client.call("device.pair.approve", params).await?;
+            Ok(Outcome::ok(
+                "device.approve",
+                json!({"deviceId": v["deviceId"], "requestId": request, "state": "approved", "result": format::redacted(&v)}),
+                format!("approved {}", cell(&v, &["deviceId"])),
+            ))
+        }
+        DevicesAction::Revoke { id } => {
             let v = s
                 .client
-                .call(
-                    method,
-                    json!({"device_id": id, "command_id": CommandId::generate().to_string()}),
-                )
+                .call("device.revoke", json!({"deviceId": id}))
                 .await?;
             Ok(Outcome::ok(
-                method,
-                json!({"deviceId": id, "state": verb, "result": format::redacted(&v)}),
-                format!("{verb} {}", format::clean(id)),
+                "device.revoke",
+                json!({"deviceId": id, "state": "revoked", "result": format::redacted(&v)}),
+                format!("revoked {}", format::clean(id)),
             ))
         }
     }

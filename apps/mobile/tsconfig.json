@@ -13,8 +13,7 @@
     "declarationMap": false,
     "sourceMap": false,
     "paths": {
-      "@tamma/document-contracts": ["../../packages/document-contracts/src/index.ts"],
-      "@tamma/relay/*": ["../relay/src/*.ts"]
+      "@tamma/document-contracts": ["../../packages/document-contracts/src/index.ts"]
     }
   },
   "include": ["index.ts", "App.tsx", "src", "test", "vitest.config.mts"]

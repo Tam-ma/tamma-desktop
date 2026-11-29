@@ -1,0 +1,30 @@
+{
+  "name": "@tamma/saqr-protocol",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tamma Saqr wire protocol shared by the E2EE relay, the mobile companion and (via pinned cross-language vectors) the Rust tamma-saqr crate: relay framing + envelope v1 routing header, XChaCha20-Poly1305 sealed offline envelope codec + AAD + HKDF labels, RFC 9449 DPoP proof builder/verifier, hold states, the six-state offline queue taxonomy, the content-free { wakeCode } push contract, the 4-char Crockford SAS and the versioned relay PRIVACY_STATEMENT (Epic D7).",
+  "license": "UNLICENSED",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./fixtures/*": "./fixtures/*",
+    "./package.json": "./package.json",
+    "./*": "./src/*.ts"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@noble/ciphers": "2.4.0",
+    "@types/node": "^24.10.0",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

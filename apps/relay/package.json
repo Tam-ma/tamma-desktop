@@ -2,7 +2,7 @@
   "name": "@tamma/relay",
   "version": "0.1.0",
   "private": true,
-  "description": "Zero-knowledge E2EE relay (Cloudflare Workers + per-host Durable Objects) with offline holding, content-free wake triggers and counters-only observability (Story D7-3).",
+  "description": "Deployable Tamma Saqr zero-knowledge E2EE relay Worker (Story D7-3): binds the reusable @tamma/saqr-relay core (Cloudflare Workers + per-host Durable Objects, offline holding, content-free wake triggers, counters-only observability) and the @tamma/saqr-protocol wire vocabulary to wrangler.",
   "license": "UNLICENSED",
   "type": "module",
   "sideEffects": false,
@@ -13,6 +13,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.workers.json --noEmit",
     "test": "vitest run",
     "opacity:check": "tsx scripts/opacity-gate.ts"
+  },
+  "dependencies": {
+    "@tamma/saqr-protocol": "workspace:*",
+    "@tamma/saqr-relay": "workspace:*"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "~5.20261104.1",

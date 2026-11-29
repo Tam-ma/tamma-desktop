@@ -1,5 +1,5 @@
 /** Shared scenario helpers: a host with an allowlisted device or two. */
-import type { FrameType } from "../../src/protocol.js";
+import type { FrameType } from "@tamma/saqr-protocol/protocol";
 import { commandId, fakeCiphertext, makeFrame } from "./frames.js";
 import { makeKey, type TestKey } from "./keys.js";
 import type { RelayHarness, TestClient } from "./runtime.js";

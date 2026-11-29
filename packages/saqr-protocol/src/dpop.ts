@@ -1,4 +1,6 @@
 /**
+ * RFC 9449 DPoP proofs: the builder phones use and the relay's edge check.
+ *
  * Edge DPoP-lite (RFC 9449 proof check) — a cheap refusal gate, not
  * authorization (implementation plan D1). The relay checks:
  *
@@ -13,6 +15,10 @@
  * Full DPoP + Noise channel binding stays daemon-side: the host re-validates
  * every session even when the relay accepted the socket.
  */
+
+import { base64UrlDecode, base64UrlEncode, toArrayBuffer, utf8 } from "./bytes.js";
+
+export { base64UrlDecode, base64UrlEncode };
 
 export interface DpopCheckOptions {
   readonly method: string;
@@ -44,36 +50,11 @@ export type DpopResult =
 
 const MAX_PROOF_LENGTH = 4096;
 
-interface PublicJwk {
+interface VerifiableJwk {
   readonly kty: string;
   readonly crv: string;
   readonly x: string;
   readonly y?: string;
-}
-
-export function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-export function base64UrlDecode(input: string): Uint8Array<ArrayBuffer> | null {
-  if (!/^[A-Za-z0-9_-]*$/.test(input)) return null;
-  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((input.length + 3) % 4);
-  try {
-    const binary = atob(padded);
-    const out = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
-    return out;
-  } catch {
-    return null;
-  }
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const out = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(out).set(bytes);
-  return out;
 }
 
 function decodeJsonSegment(segment: string): Record<string, unknown> | null {
@@ -101,7 +82,7 @@ export function normalizeHtu(raw: string): string | null {
   }
 }
 
-function parsePublicJwk(value: unknown): PublicJwk | null {
+function parsePublicJwk(value: unknown): VerifiableJwk | null {
   if (typeof value !== "object" || value === null) return null;
   const jwk = value as Record<string, unknown>;
   if ("d" in jwk) return null; // never accept private key material
@@ -114,7 +95,7 @@ function parsePublicJwk(value: unknown): PublicJwk | null {
 }
 
 /** RFC 7638 JWK SHA-256 thumbprint, base64url (43 chars). */
-export async function jwkThumbprint(jwk: PublicJwk): Promise<string> {
+export async function jwkThumbprint(jwk: VerifiableJwk): Promise<string> {
   const canonical =
     jwk.kty === "EC"
       ? `{"crv":${JSON.stringify(jwk.crv)},"kty":"EC","x":${JSON.stringify(jwk.x)},"y":${JSON.stringify(jwk.y ?? "")}}`
@@ -125,7 +106,7 @@ export async function jwkThumbprint(jwk: PublicJwk): Promise<string> {
 
 async function verifySignature(
   alg: string,
-  jwk: PublicJwk,
+  jwk: VerifiableJwk,
   signature: ArrayBuffer,
   signingInput: ArrayBuffer,
 ): Promise<boolean> {
@@ -182,4 +163,48 @@ export async function verifyDpopProof(proof: string, options: DpopCheckOptions):
   if (typeof jti !== "string" || jti.length < 8 || jti.length > 128) return { ok: false, failure: "bad_jti" };
 
   return { ok: true, proof: { jkt: await jwkThumbprint(jwk), jti, iatMs } };
+}
+
+// ---------------------------------------------------------------------------
+// Builder (phones / clients). Byte-identical to the Rust `tamma_saqr::dpop`
+// builder for the same key and claims (Ed25519 is deterministic) — pinned by
+// the shared cross-language vectors.
+// ---------------------------------------------------------------------------
+
+export type PublicJwk =
+  | { readonly kty: "EC"; readonly crv: "P-256"; readonly x: string; readonly y: string }
+  | { readonly kty: "OKP"; readonly crv: "Ed25519"; readonly x: string };
+
+export interface DpopSigner {
+  readonly alg: "ES256" | "EdDSA";
+  readonly publicJwk: PublicJwk;
+  /** JWS signature over `signingInput` (raw r||s for ES256). */
+  sign(signingInput: Uint8Array): Promise<Uint8Array>;
+}
+
+export interface DpopProofInput {
+  readonly method: string;
+  readonly url: string;
+  readonly nowMs: number;
+  /** Unique per proof — never reuse a command id across retries. */
+  readonly jti: string;
+  /** Server-provided DPoP nonce (the host's per-session binding nonce). */
+  readonly nonce?: string;
+  /** Access-token / channel-binding hash when one rides along. */
+  readonly ath?: string;
+}
+
+export async function createDpopProof(signer: DpopSigner, input: DpopProofInput): Promise<string> {
+  const header = { typ: "dpop+jwt", alg: signer.alg, jwk: signer.publicJwk };
+  const payload: Record<string, string | number> = {
+    htm: input.method.toUpperCase(),
+    htu: input.url,
+    iat: Math.floor(input.nowMs / 1000),
+    jti: input.jti,
+  };
+  if (input.nonce !== undefined) payload["nonce"] = input.nonce;
+  if (input.ath !== undefined) payload["ath"] = input.ath;
+  const signingInput = `${base64UrlEncode(utf8(JSON.stringify(header)))}.${base64UrlEncode(utf8(JSON.stringify(payload)))}`;
+  const signature = await signer.sign(utf8(signingInput));
+  return `${signingInput}.${base64UrlEncode(signature)}`;
 }

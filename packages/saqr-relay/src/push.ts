@@ -1,33 +1,14 @@
-import { ENDPOINT_REF_PATTERN, WAKE_CODE_PATTERN } from "./protocol.js";
+import type { WakePayload, WakeRoute } from "@tamma/saqr-protocol/push";
 
 /**
- * Content-free wake triggers (MOBILE-REMOTE §7, story AC8).
- *
- * The payload is exactly `{ wakeCode }` — an opaque code the daemon chose and
- * registered; the daemon maps it to its own E2EE sync. The relay never
- * constructs notification text, titles, prompt snippets or diff content.
+ * Relay-side delivery of content-free wake triggers. The payload contract
+ * (`{ wakeCode }` only) lives in `@tamma/saqr-protocol/push`; this module only
+ * moves it to a daemon-operated push gateway.
  */
-export interface WakePayload {
-  readonly wakeCode: string;
-}
-
-/** Where the daemon asked wakes to be routed (an opaque push-sender reference). */
-export interface WakeRoute {
-  readonly endpointRef: string;
-}
+export { buildWakePayload, isValidEndpointRef, type WakePayload, type WakeRoute } from "@tamma/saqr-protocol/push";
 
 export interface PushTriggerChannel {
   trigger(route: WakeRoute, payload: WakePayload): Promise<void>;
-}
-
-/** Build the only payload shape the relay may emit. Throws on non-opaque codes. */
-export function buildWakePayload(wakeCode: string): WakePayload {
-  if (!WAKE_CODE_PATTERN.test(wakeCode)) throw new TypeError("wakeCode must be an opaque token");
-  return Object.freeze({ wakeCode });
-}
-
-export function isValidEndpointRef(value: unknown): value is string {
-  return typeof value === "string" && ENDPOINT_REF_PATTERN.test(value);
 }
 
 /** No gateway configured: wakes are counted, not sent. */

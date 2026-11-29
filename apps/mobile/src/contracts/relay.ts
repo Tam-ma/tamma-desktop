@@ -1,5 +1,5 @@
 /**
- * The relay wire vocabulary, imported verbatim from `apps/relay` (D7-3) so the
+ * The relay wire vocabulary, imported verbatim from `@tamma/saqr-protocol` so the
  * phone and the relay can never drift: envelope layout, hold-state taxonomy,
  * TTLs, id patterns, error messages and the versioned privacy statement.
  */
@@ -20,12 +20,12 @@ export {
   type HoldStateItem,
   type RelayControl,
   type RelayErrorCode,
-} from "@tamma/relay/protocol";
-export { decodeEnvelopeHeader, encodeEnvelope, type FrameHeader } from "@tamma/relay/envelope";
-export { PRIVACY_STATEMENT, type PrivacyStatement } from "@tamma/relay/privacy";
-export type { WakePayload } from "@tamma/relay/push";
+} from "@tamma/saqr-protocol/protocol";
+export { decodeEnvelopeHeader, encodeEnvelope, type FrameHeader } from "@tamma/saqr-protocol/envelope";
+export { PRIVACY_STATEMENT, type PrivacyStatement } from "@tamma/saqr-protocol/privacy";
+export type { WakePayload } from "@tamma/saqr-protocol/push";
 
-import type { RelayControl } from "@tamma/relay/protocol";
+import type { RelayControl } from "@tamma/saqr-protocol/protocol";
 
 /** The relay's per-frame hold receipt control message. */
 export type HoldReceipt = Extract<RelayControl, { t: "hold.receipt" }>;

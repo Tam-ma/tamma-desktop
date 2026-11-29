@@ -4,8 +4,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-import { PRIVACY_STATEMENT } from "../src/privacy.js";
-import { handleRequest } from "../src/worker.js";
+import { PRIVACY_STATEMENT } from "@tamma/saqr-protocol/privacy";
+import { handleRequest } from "@tamma/saqr-relay/worker";
 import { RelayHarness } from "./harness/runtime.js";
 import { connectDevice, deviceFrame, registerDevice, startHost } from "./harness/scenario.js";
 
