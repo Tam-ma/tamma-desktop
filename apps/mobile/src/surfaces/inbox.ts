@@ -18,7 +18,7 @@ import type { CommandReceipt, DecisionResponse } from "../commands/kinds";
 import type { DecisionCardData, MobileCache } from "../contracts/model";
 import { formatAge, formatClock } from "../core/time";
 import type { PromptQueueEngine, QueueItem } from "../queue/engine";
-import { QUEUE_STATE_COPY } from "../queue/states";
+import { QUEUE_STATE_COPY } from "@tamma/saqr-protocol/queue";
 
 export type CardStatus = "pending" | "submitting" | "queued" | "applied" | "resolved-elsewhere" | "failed" | "resolved";
 

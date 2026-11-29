@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { buildRelayHint, pairingConnectUrl, parseRelayHint } from "../src/relay-hint.js";
+import { buildRelayHint, pairingConnectUrl, parseRelayHint } from "@tamma/saqr-protocol/relay-hint";
 import { bytesEqual, fakeCiphertext, makeFrame } from "./harness/frames.js";
 import { makeKey } from "./harness/keys.js";
 import { RelayHarness } from "./harness/runtime.js";

@@ -1,0 +1,59 @@
+{
+  "derivation": "inputs are SHA-256(\"tamma-saqr-test-vector/<label>\"); see crates/tamma-saqr/tests/vectors.rs",
+  "dpop": {
+    "ath": "I4oGRVo1CyC8pkf5CJg7VAwPydaPIEE5PaLZLA1I5Tc",
+    "devicePublic": "bIyxCK0rr_WUoAyJ6uPydYSKuw7dk21azAi40YDKB8g",
+    "deviceSigningSeedLabel": "device-signing",
+    "htm": "POST",
+    "htu": "https://saqr.tamma.invalid/v1/hosts/host_vector_0000000001/rpc",
+    "jkt": "NkxN9sblvb4W9av4OjGgDslXY6Rt9Rg2Uc_FUK4FuC8",
+    "jti": "vector-jti-0001",
+    "nonce": "vector-nonce-01",
+    "nowMs": 1800000000123,
+    "proofSegments": [
+      "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVkRFNBIiwiandrIjp7Imt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiYkl5eENLMHJyX1dVb0F5SjZ1UHlkWVNLdXc3ZGsyMWF6QWk0MFlES0I4ZyJ9fQ",
+      "eyJodG0iOiJQT1NUIiwiaHR1IjoiaHR0cHM6Ly9zYXFyLnRhbW1hLmludmFsaWQvdjEvaG9zdHMvaG9zdF92ZWN0b3JfMDAwMDAwMDAwMS9ycGMiLCJpYXQiOjE4MDAwMDAwMDAsImp0aSI6InZlY3Rvci1qdGktMDAwMSIsIm5vbmNlIjoidmVjdG9yLW5vbmNlLTAxIiwiYXRoIjoiSTRvR1JWbzFDeUM4cGtmNUNKZzdWQXdQeWRhUElFRTVQYUxaTEExSTVUYyJ9",
+      "bMgwp6yXZjSrM7je1E5aG4AFzEKX9qCe3qHcDjW4anIGoK0bgQmKPODDA3ONiXJZfeZi3Y0khuL8frNU0JzQBA"
+    ]
+  },
+  "envelope": {
+    "bodyHex": "e488c80584abf65286aa2a9d",
+    "frameHex": "545201009f7b2276223a312c22686f73744964223a22686f73745f766563746f725f30303030303030303031222c226465766963654964223a226465766963655f766563746f725f3031222c226672616d6554797065223a2270726f6d7074222c22686f6c6461626c65223a747275652c22636f6d6d616e644964223a2230313934663663322d376433652d376131302d383030302d303030303030303063306465227de488c80584abf65286aa2a9d",
+    "header": {
+      "commandId": "0194f6c2-7d3e-7a10-8000-00000000c0de",
+      "deviceId": "device_vector_01",
+      "frameType": "prompt",
+      "holdable": true,
+      "hostId": "host_vector_0000000001",
+      "v": 1
+    },
+    "headerJson": "{\"v\":1,\"hostId\":\"host_vector_0000000001\",\"deviceId\":\"device_vector_01\",\"frameType\":\"prompt\",\"holdable\":true,\"commandId\":\"0194f6c2-7d3e-7a10-8000-00000000c0de\"}"
+  },
+  "sas": {
+    "canonical": "tamma-sas/v1\nl9gRsXpCbp_NetH_gjpGeesiPcVozTCrMBOKdMLBUpg\nZ73WNzQYdzyp635eSa6GXhPOCvabLwrh0Bqp3iMp5vU\nNkxN9sblvb4W9av4OjGgDslXY6Rt9Rg2Uc_FUK4FuC8\ntIIW-qvPYGYeV5TKxmrYw_qGiUqDnjjdt0z20U-wVCs\nZt0ObhbMFg9mLVGgw8i1TNbeTwgPQUiX\nVYY8SGy3RRBEHt5aVKvCiQ",
+    "deviceJkt": "NkxN9sblvb4W9av4OjGgDslXY6Rt9Rg2Uc_FUK4FuC8",
+    "deviceNoiseFingerprint": "tIIW-qvPYGYeV5TKxmrYw_qGiUqDnjjdt0z20U-wVCs",
+    "deviceNoisePublic": "eqmdpvx-BceDjUh0EVTOfkAwTaX81ZXkW7owDeyV1XM",
+    "deviceSigningPublic": "bIyxCK0rr_WUoAyJ6uPydYSKuw7dk21azAi40YDKB8g",
+    "hostNoiseFingerprint": "Z73WNzQYdzyp635eSa6GXhPOCvabLwrh0Bqp3iMp5vU",
+    "hostNoisePublic": "y0ZWXdpmNocF3Q3SzwQb-q7dvXZKIO9lSZ9yJMAphk4",
+    "hostSigningFingerprint": "l9gRsXpCbp_NetH_gjpGeesiPcVozTCrMBOKdMLBUpg",
+    "hostSigningPublic": "lyjRHCmPxOZKliS-pxYqT4TfPx1vU_FIhNXX_O75HmI",
+    "invitation": "Zt0ObhbMFg9mLVGgw8i1TNbeTwgPQUiX",
+    "nonce": "VYY8SGy3RRBEHt5aVKvCiQ",
+    "sas": "2SGQ"
+  },
+  "sealed": {
+    "aadHex": "74616d6d612d736171722f7365616c65642f7631000100000007000001a3185d3a60009f7b2276223a312c22686f73744964223a22686f73745f766563746f725f30303030303030303031222c226465766963654964223a226465766963655f766563746f725f3031222c226672616d6554797065223a2270726f6d7074222c22686f6c6461626c65223a747275652c22636f6d6d616e644964223a2230313934663663322d376433652d376131302d383030302d303030303030303063306465227d",
+    "epoch": 7,
+    "expiresAt": 1800000060000,
+    "frameHex": "545201009f7b2276223a312c22686f73744964223a22686f73745f766563746f725f30303030303030303031222c226465766963654964223a226465766963655f766563746f725f3031222c226672616d6554797065223a2270726f6d7074222c22686f6c6461626c65223a747275652c22636f6d6d616e644964223a2230313934663663322d376433652d376131302d383030302d303030303030303063306465227d5453010100000007000001a3185d3a607806c74a2273a37a261a9d7fb5ac488171eb2fe13c3e337b1b0da4de6237c328f2b911dd70332fe1789cf681504b7f599ceb76c5af04861b6534eb10b951b565922eb6aec73ae951b221ada9083234fecbb5ce3b43e1e2f2edef",
+    "ikmHex": "93d69940cf30558a0c4741b2d89bedb0525bfd1643b60c21a09c589be15dc42c",
+    "ikmLabel": "envelope-secret",
+    "nonceHex": "7806c74a2273a37a261a9d7fb5ac488171eb2fe13c3e337b",
+    "okmHex": "627a13a06d29bd9103cdb941af665a71a2e40bd1664715156ed6e18c59f4ea42",
+    "plaintext": "{\"method\":\"orc.prompt\",\"params\":{\"text\":\"vector\"}}",
+    "purpose": "phone-to-host"
+  },
+  "version": 1
+}

@@ -15,9 +15,9 @@ import type {
   RelayEnv,
   SqlStorageLike,
   WebSocketLike,
-} from "../src/runtime.js";
-import { HostRelayDO } from "../src/host-do.js";
-import worker from "../src/worker.js";
+} from "@tamma/saqr-relay/runtime";
+import { HostRelayDO } from "@tamma/saqr-relay/host-do";
+import worker from "@tamma/saqr-relay/worker";
 
 export function assertRuntimeCompat(
   state: DurableObjectState,

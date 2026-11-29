@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { DEFAULT_LIMITS, HOLD_TTL_MS, MAX_FRAME_BYTES } from "../src/protocol.js";
+import { DEFAULT_LIMITS, HOLD_TTL_MS, MAX_FRAME_BYTES } from "@tamma/saqr-protocol/protocol";
 import { RelayHarness, type TestClient } from "./harness/runtime.js";
 import { connectDevice, deviceFrame, reconnectHost, registerDevice, startHost } from "./harness/scenario.js";
 

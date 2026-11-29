@@ -35,7 +35,7 @@ export type QrParseResult =
   | { readonly ok: true; readonly invitation: PairingInvitation }
   | { readonly ok: false; readonly error: QrParseError };
 
-const HINT_KINDS: Readonly<Record<string, RouteKind>> = { lan: "lan", ts: "tailscale", relay: "relay" };
+const HINT_KINDS: Readonly<Record<string, RouteKind>> = { lan: "lan", ts: "tailscale", cf: "tunnel", relay: "relay" };
 
 function parseQuery(query: string): Map<string, string> | null {
   const out = new Map<string, string>();

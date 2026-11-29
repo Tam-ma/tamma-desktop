@@ -1,4 +1,4 @@
-import type { BucketSpec } from "./protocol.js";
+import type { BucketSpec } from "@tamma/saqr-protocol/protocol";
 
 /**
  * Token bucket. Buckets live in DO memory: they reset if the DO hibernates,

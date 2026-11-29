@@ -1,5 +1,5 @@
 /** DPoP test keys and proofs (RFC 9449 shape, ES256 or Ed25519). */
-import { base64UrlEncode, jwkThumbprint } from "../../src/dpop.js";
+import { base64UrlEncode, jwkThumbprint } from "@tamma/saqr-protocol/dpop";
 
 export interface TestKey {
   readonly alg: "ES256" | "EdDSA";

@@ -1,5 +1,7 @@
 /**
  * Four-character short authentication string (UX §2.2, MOBILE-REMOTE §2.3).
+ * Byte-for-byte the Rust `tamma_saqr::sas` derivation (pinned by the shared
+ * cross-language vectors in `fixtures/saqr-vectors.v1.json`).
  *
  * Derived from the pairing transcript — host key fingerprints, both device
  * keys, the invitation and the session nonce — so a key-substitution attack
@@ -7,7 +9,7 @@
  * base32 (no I, L, O, U), e.g. "4K72"; typed entry tolerates O→0 and I/L→1.
  */
 
-import { utf8, type Sha256 } from "../core/bytes";
+import { utf8, type Sha256 } from "./bytes.js";
 
 export const SAS_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 export const SAS_LENGTH = 4;

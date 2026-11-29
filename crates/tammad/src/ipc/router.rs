@@ -56,6 +56,7 @@ const EXTRA_FEATURES: &[&str] = &[
     "threads",
     "config",
     "lawh",
+    "saqr",
 ];
 
 /// Daemon-wide state shared by every connection.
@@ -87,6 +88,9 @@ pub struct ServerState {
     /// Native Tamma Lawh: tenants, publications, decisions, comments, agents and gates
     /// (Epic D10); `None` if its state failed to open.
     pub lawh: Option<Arc<tamma_lawh::Lawh>>,
+    /// Tamma Saqr secure remote access: pairing, devices, Noise sessions, offline envelopes,
+    /// routes and recovery backups (Epic D7), opened on first use.
+    pub saqr: Option<Arc<super::SaqrHost>>,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -115,6 +119,7 @@ impl ServerState {
             connectors: None,
             threads: None,
             lawh: None,
+            saqr: None,
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
@@ -446,7 +451,8 @@ impl Conn {
                 || super::workflows::handles(m)
                 || super::connectors::handles(m)
                 || super::threads::handles(m)
-                || super::lawh::handles(m) =>
+                || super::lawh::handles(m)
+                || super::saqr::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -795,6 +801,9 @@ async fn dispatch(
     }
     if super::lawh::handles(method) {
         return super::lawh::dispatch(state, peer, method, raw).await;
+    }
+    if super::saqr::handles(method) {
+        return super::saqr::dispatch(state, method, raw).await;
     }
     match method {
         "daemon.status" => {

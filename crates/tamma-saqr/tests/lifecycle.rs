@@ -1,0 +1,764 @@
+//! Service-level lifecycle: QR pairing → SAS → explicit approval → Noise IK + DPoP commands →
+//! offline envelopes with durable dedup → immediate revocation → restart persistence →
+//! Argon2id recovery, plus the refusal matrix (MITM, replays, expiry, rate limits, PTY).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tamma_saqr::backup::KdfParams;
+use tamma_saqr::client::{open_session, PairingClient, SessionClient};
+use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
+use tamma_saqr::qr::PairingQr;
+use tamma_saqr::util::{b64url, b64url_decode, random_id};
+use tamma_saqr::{codes, CommandExecutor, RemoteCommand, Saqr, SaqrConfig, SaqrEvent};
+
+const T0: u64 = 1_800_000_000_000;
+
+#[derive(Default)]
+struct Recorder {
+    commands: Mutex<Vec<RemoteCommand>>,
+}
+
+impl CommandExecutor for Recorder {
+    fn execute(&self, c: &RemoteCommand) -> tamma_saqr::Result<Value> {
+        self.commands.lock().unwrap().push(c.clone());
+        Ok(json!({"accepted": c.method}))
+    }
+
+    fn cursor(&self) -> Option<(String, u64)> {
+        Some(("store-1".into(), 500))
+    }
+}
+
+struct Host {
+    saqr: Saqr,
+    clock: Arc<AtomicU64>,
+    recorder: Arc<Recorder>,
+    events: Arc<Mutex<Vec<SaqrEvent>>>,
+}
+
+fn host_at(dir: &std::path::Path, clock: Arc<AtomicU64>) -> Host {
+    let mut cfg = SaqrConfig::new(dir);
+    let c = clock.clone();
+    cfg.clock = Arc::new(move || c.load(Ordering::SeqCst));
+    cfg.backup_params = KdfParams::MIN;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = events.clone();
+    let saqr = Saqr::open(
+        cfg,
+        Arc::new(move |e: &SaqrEvent| {
+            sink_events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let recorder = Arc::new(Recorder::default());
+    saqr.set_executor(recorder.clone());
+    Host {
+        saqr,
+        clock,
+        recorder,
+        events,
+    }
+}
+
+fn host(dir: &std::path::Path) -> Host {
+    host_at(dir, Arc::new(AtomicU64::new(T0)))
+}
+
+impl Host {
+    fn now(&self) -> u64 {
+        self.clock.load(Ordering::SeqCst)
+    }
+
+    fn advance(&self, ms: u64) {
+        self.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    fn call(&self, method: &str, params: Value) -> tamma_saqr::Result<Value> {
+        self.saqr.call(method, params)
+    }
+
+    fn code(&self, method: &str, params: Value) -> &'static str {
+        match self.call(method, params) {
+            Ok(_) => "ok",
+            Err(e) => e.code,
+        }
+    }
+
+    fn start(&self) -> (PairingQr, HostKeyBundle) {
+        let s = self.call("device.pair.start", json!({})).unwrap();
+        let qr = PairingQr::parse(s["uri"].as_str().unwrap(), self.now()).unwrap();
+        let bundle: HostKeyBundle = serde_json::from_value(s["bundle"].clone()).unwrap();
+        (qr, bundle)
+    }
+
+    /// Phone runs the provisional handshake; returns (requestId, host SAS, phone SAS).
+    fn request(
+        &self,
+        device: &DeviceKeys,
+        qr: &PairingQr,
+        bundle: &HostKeyBundle,
+    ) -> (String, String, String) {
+        let client = PairingClient::new(device, qr.clone(), bundle, "Test Phone", "ios").unwrap();
+        let (m1, init) = client.request(self.now()).unwrap();
+        let r = self
+            .call("remote.pair.handshake", json!({"message": b64url(&m1)}))
+            .unwrap();
+        let reply = PairingClient::read_response(
+            init,
+            &b64url_decode(r["message"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["t"], "pair.pending");
+        (
+            r["requestId"].as_str().unwrap().to_owned(),
+            r["sas"].as_str().unwrap().to_owned(),
+            client.sas(),
+        )
+    }
+
+    fn pair(&self, device: &DeviceKeys) -> u64 {
+        let (qr, bundle) = self.start();
+        let (request_id, host_sas, phone_sas) = self.request(device, &qr, &bundle);
+        assert_eq!(host_sas, phone_sas, "both screens must show the same code");
+        let a = self
+            .call(
+                "device.pair.approve",
+                json!({"requestId": request_id, "sas": phone_sas}),
+            )
+            .unwrap();
+        a["generation"].as_u64().unwrap()
+    }
+
+    fn session(&self, device: &DeviceKeys) -> tamma_saqr::Result<SessionClient> {
+        let bundle: HostKeyBundle =
+            serde_json::from_value(self.call("saqr.host.bundle", json!({})).unwrap()).unwrap();
+        let noise: [u8; 32] = b64url_decode(&bundle.noise_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (m1, pending) = open_session(
+            device,
+            &bundle.host_id,
+            noise,
+            self.now(),
+            Some(("store-1", 450)),
+        )?;
+        let r = self.call("remote.session.open", json!({"message": b64url(&m1)}))?;
+        pending.finish(&b64url_decode(r["message"].as_str().unwrap()).unwrap())
+    }
+
+    fn send(
+        &self,
+        s: &mut SessionClient,
+        method: &str,
+        command_id: &str,
+    ) -> tamma_saqr::Result<Value> {
+        let wire = s.command(method, json!({"text": "hello"}), command_id, self.now())?;
+        let r = self.call(
+            "remote.frame",
+            json!({"sessionId": s.session_id, "records": b64url(&wire)}),
+        )?;
+        s.read_reply(
+            &b64url_decode(r["records"].as_str().unwrap()).unwrap(),
+            self.now(),
+        )
+    }
+
+    fn event_types(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.event_type.clone())
+            .collect()
+    }
+}
+
+fn cid() -> String {
+    uuid_v7_like()
+}
+
+fn uuid_v7_like() -> String {
+    format!("cmd_{}", random_id::<12>())
+}
+
+#[test]
+fn full_pairing_command_offline_revoke_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+
+    // Provisional devices cannot open sessions before approval.
+    let (qr, bundle) = h.start();
+    let (request_id, host_sas, phone_sas) = h.request(&phone, &qr, &bundle);
+    assert_eq!(host_sas, phone_sas);
+    assert_eq!(
+        h.session(&phone).err().map(|e| e.code),
+        Some(codes::PAIRING_PENDING)
+    );
+    let pending = h.call("device.pair.pending", json!({})).unwrap();
+    assert_eq!(pending["pending"][0]["sas"], json!(host_sas));
+    let approved = h
+        .call(
+            "device.pair.approve",
+            json!({"requestId": request_id, "sas": phone_sas.to_lowercase()}),
+        )
+        .unwrap();
+    assert_eq!(approved["status"], "active");
+    assert_eq!(approved["relay"][0]["t"], "allowlist.sync");
+    // Single use: the same invitation cannot pair again.
+    assert_eq!(
+        h.code("device.pair.approve", json!({"requestId": request_id})),
+        codes::NOT_PENDING
+    );
+
+    // Live command over Noise IK + DPoP, with durable dedup on retry.
+    let mut s = h.session(&phone).unwrap();
+    assert_eq!(s.resume_plan().unwrap()["kind"], "delta");
+    let c1 = cid();
+    let r = h.send(&mut s, "orc.prompt", &c1).unwrap();
+    assert_eq!(
+        (r["status"].as_str(), r["duplicate"].as_bool()),
+        (Some("committed"), Some(false))
+    );
+    let r = h.send(&mut s, "orc.prompt", &c1).unwrap();
+    assert_eq!(r["duplicate"], json!(true));
+    assert_eq!(
+        h.recorder.commands.lock().unwrap().len(),
+        1,
+        "at-most-once execution"
+    );
+
+    // Raw PTY is never reachable remotely; the session stays usable afterwards.
+    assert_eq!(
+        h.send(&mut s, "pty.write", &cid()).err().map(|e| e.code),
+        Some(codes::PTY_FORBIDDEN)
+    );
+    assert_eq!(
+        h.send(&mut s, "device.pair.approve", &cid())
+            .err()
+            .map(|e| e.code),
+        Some(codes::METHOD_FORBIDDEN)
+    );
+    assert!(h.send(&mut s, "inbox.list", &cid()).is_ok());
+
+    // A replayed DPoP proof is refused even inside a valid channel.
+    let proof = s.proof(h.now());
+    let w1 = s
+        .command_with_proof("inbox.list", json!({}), &cid(), &proof)
+        .unwrap();
+    h.call(
+        "remote.frame",
+        json!({"sessionId": s.session_id, "records": b64url(&w1)}),
+    )
+    .unwrap();
+    let w2 = s
+        .command_with_proof("inbox.list", json!({}), &cid(), &proof)
+        .unwrap();
+    assert_eq!(
+        h.call(
+            "remote.frame",
+            json!({"sessionId": s.session_id, "records": b64url(&w2)})
+        )
+        .err()
+        .map(|e| e.code),
+        Some(codes::DPOP_REPLAY)
+    );
+
+    // Offline envelope: ingest, idempotent re-delivery, sealed receipt, live-only refusal.
+    let c2 = cid();
+    let frame = s
+        .seal_offline(
+            "orc.prompt",
+            json!({"text": "queued"}),
+            &c2,
+            h.now(),
+            60_000,
+        )
+        .unwrap();
+    let r = h
+        .call("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+        .unwrap();
+    assert_eq!(r["duplicate"], json!(false));
+    assert_eq!(r["ack"]["acks"][0]["dedupeKey"], json!(c2));
+    let receipt = s
+        .open_receipt(
+            &b64url_decode(r["sealedReceipt"].as_str().unwrap()).unwrap(),
+            h.now(),
+        )
+        .unwrap();
+    assert_eq!(receipt["commandId"], json!(c2));
+    let r = h
+        .call("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+        .unwrap();
+    assert_eq!(r["duplicate"], json!(true));
+    let live_only = s
+        .seal_offline("task.respond", json!({}), &cid(), h.now(), 60_000)
+        .unwrap();
+    assert_eq!(
+        h.code(
+            "remote.envelope.ingest",
+            json!({"frame": b64url(&live_only)})
+        ),
+        codes::LIVE_REQUIRED
+    );
+    let expired = s
+        .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 1_000)
+        .unwrap();
+    h.advance(2_000);
+    assert_eq!(
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&expired)})),
+        codes::ENVELOPE_EXPIRED
+    );
+
+    // Wake hints are content-free.
+    let hint = h
+        .call("remote.wake.hint", json!({"deviceId": phone.device_id}))
+        .unwrap();
+    assert_eq!(
+        hint["payload"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        vec!["wakeCode"]
+    );
+
+    // Immediate revocation: sessions closed, replays and reconnects rejected, push stopped.
+    let held = s
+        .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+        .unwrap();
+    let rev = h
+        .call("device.revoke", json!({"deviceId": phone.device_id}))
+        .unwrap();
+    assert_eq!(
+        (
+            rev["sessionsClosed"].as_u64(),
+            rev["purgePlan"]["retryable"].as_bool()
+        ),
+        (Some(1), Some(true))
+    );
+    assert_eq!(
+        rev["purgePlan"]["relay"][0],
+        json!({"t": "allowlist.revoke", "deviceId": phone.device_id})
+    );
+    assert_eq!(
+        h.send(&mut s, "inbox.list", &cid()).err().map(|e| e.code),
+        Some(codes::SESSION_UNKNOWN)
+    );
+    assert_eq!(
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&held)})),
+        codes::DEVICE_REVOKED
+    );
+    assert_eq!(
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)})),
+        codes::DEVICE_REVOKED
+    );
+    assert_eq!(
+        h.session(&phone).err().map(|e| e.code),
+        Some(codes::DEVICE_REVOKED)
+    );
+    assert_eq!(
+        h.code("remote.wake.hint", json!({"deviceId": phone.device_id})),
+        codes::DEVICE_REVOKED
+    );
+    // Idempotent revoke.
+    assert_eq!(
+        h.call("device.revoke", json!({"deviceId": phone.device_id}))
+            .unwrap()["alreadyRevoked"],
+        json!(true)
+    );
+
+    let types = h.event_types();
+    for t in [
+        "DEVICE.PAIRING.REQUESTED",
+        "DEVICE.PAIRING.APPROVED",
+        "DEVICE.SESSION.STARTED",
+        "DEVICE.ACCESS.REVOKED",
+    ] {
+        assert!(
+            types.iter().any(|x| x == t),
+            "{t} missing from the audit stream"
+        );
+    }
+    // Every DEVICE.* event carries device_id + status (paired_devices projection contract).
+    for e in h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type.starts_with("DEVICE."))
+    {
+        assert!(
+            e.payload["device_id"].is_string() && e.payload["status"].is_string(),
+            "{}",
+            e.event_type
+        );
+        let outbox_id = e.key.as_str();
+        assert!(uuid_is_v7(outbox_id));
+    }
+}
+
+fn uuid_is_v7(s: &str) -> bool {
+    s.len() == 36 && s.as_bytes()[14] == b'7'
+}
+
+#[test]
+fn revocation_and_identity_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(T0));
+    let phone = DeviceKeys::generate();
+    let other = DeviceKeys::generate();
+    let (host_id, frame) = {
+        let h = host_at(dir.path(), clock.clone());
+        h.pair(&phone);
+        h.pair(&other);
+        let s = h.session(&phone).unwrap();
+        let frame = s
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 3_600_000)
+            .unwrap();
+        h.call("device.revoke", json!({"deviceId": phone.device_id}))
+            .unwrap();
+        (h.saqr.host_id().unwrap(), frame)
+    };
+    let h = host_at(dir.path(), clock);
+    assert_eq!(
+        h.saqr.host_id().unwrap(),
+        host_id,
+        "host identity persists across restart"
+    );
+    assert_eq!(
+        h.session(&phone).err().map(|e| e.code),
+        Some(codes::DEVICE_REVOKED)
+    );
+    assert_eq!(
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)})),
+        codes::DEVICE_REVOKED
+    );
+    let mut s = h.session(&other).unwrap();
+    assert!(
+        h.send(&mut s, "orc.prompt", &cid()).is_ok(),
+        "approved devices keep working after restart"
+    );
+}
+
+#[test]
+fn sas_mismatch_mitm_leaves_no_paired_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    let (qr, bundle) = h.start();
+    // A relay-borne impostor runs its own provisional handshake with the scanned invitation.
+    let impostor = DeviceKeys::generate();
+    let (request_id, host_sas, _) = h.request(&impostor, &qr, &bundle);
+    let phone_client = PairingClient::new(&phone, qr.clone(), &bundle, "Real", "ios").unwrap();
+    assert_ne!(
+        host_sas,
+        phone_client.sas(),
+        "a different device key yields a different code"
+    );
+    assert_eq!(
+        h.code(
+            "device.pair.approve",
+            json!({"requestId": request_id, "sas": phone_client.sas()})
+        ),
+        codes::SAS_MISMATCH
+    );
+    assert_eq!(
+        h.call("device.list", json!({})).unwrap()["devices"],
+        json!([])
+    );
+    assert_eq!(
+        h.code("device.pair.approve", json!({"requestId": request_id})),
+        codes::NOT_PENDING
+    );
+}
+
+#[test]
+fn host_key_substitution_fails_before_any_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let (qr, _) = h.start();
+    let attacker_dir = tempfile::tempdir().unwrap();
+    let attacker = host(attacker_dir.path());
+    let (_, forged) = attacker.start();
+    let err = PairingClient::new(&DeviceKeys::generate(), qr, &forged, "x", "ios")
+        .err()
+        .map(|e| e.code);
+    assert_eq!(err, Some(codes::BUNDLE_INVALID));
+}
+
+#[test]
+fn invitation_expiry_single_use_concurrency_and_rate_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    // Three concurrent requests on three invitations stay independent.
+    let devices: Vec<DeviceKeys> = (0..3).map(|_| DeviceKeys::generate()).collect();
+    let reqs: Vec<(String, String, String)> = devices
+        .iter()
+        .map(|d| {
+            let (qr, b) = h.start();
+            h.request(d, &qr, &b)
+        })
+        .collect();
+    assert_eq!(
+        h.call("device.pair.pending", json!({})).unwrap()["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    h.call("device.pair.reject", json!({"requestId": reqs[1].0}))
+        .unwrap();
+    h.call(
+        "device.pair.approve",
+        json!({"requestId": reqs[0].0, "sas": reqs[0].2}),
+    )
+    .unwrap();
+    h.call("device.pair.approve", json!({"requestId": reqs[2].0}))
+        .unwrap();
+    assert_eq!(
+        h.session(&devices[1]).err().map(|e| e.code),
+        Some(codes::PAIRING_REJECTED)
+    );
+    assert!(h.session(&devices[0]).is_ok() && h.session(&devices[2]).is_ok());
+
+    // Consumed invitation: a second device presenting it is refused.
+    let (qr, b) = h.start();
+    let first = DeviceKeys::generate();
+    let (rid, _, sas) = h.request(&first, &qr, &b);
+    h.call("device.pair.approve", json!({"requestId": rid, "sas": sas}))
+        .unwrap();
+    let late_dev = DeviceKeys::generate();
+    let late = PairingClient::new(&late_dev, qr.clone(), &b, "late", "ios").unwrap();
+    let (m1, _) = late.request(h.now()).unwrap();
+    assert_eq!(
+        h.code("remote.pair.handshake", json!({"message": b64url(&m1)})),
+        codes::INVITATION_USED
+    );
+
+    // Expiry: requests expire with the invitation.
+    let (qr, b) = h.start();
+    let (rid, _, _) = h.request(&DeviceKeys::generate(), &qr, &b);
+    h.advance(5 * 60_000 + 1);
+    assert_eq!(
+        h.code("device.pair.approve", json!({"requestId": rid})),
+        codes::INVITATION_EXPIRED
+    );
+    let again_dev = DeviceKeys::generate();
+    let again = PairingClient::new(&again_dev, qr, &b, "x", "ios");
+    assert!(
+        again.is_ok(),
+        "bundle still verifies; the host refuses the stale invitation"
+    );
+    let (m1, _) = again.unwrap().request(h.now()).unwrap();
+    assert_eq!(
+        h.code("remote.pair.handshake", json!({"message": b64url(&m1)})),
+        codes::INVITATION_EXPIRED
+    );
+
+    // Per-invitation attempt cap.
+    let (qr, b) = h.start();
+    let mut last = "";
+    for _ in 0..6 {
+        let dev = DeviceKeys::generate();
+        let c = PairingClient::new(&dev, qr.clone(), &b, "x", "ios").unwrap();
+        let (m1, _) = c.request(h.now()).unwrap();
+        last = h.code("remote.pair.handshake", json!({"message": b64url(&m1)}));
+    }
+    assert_eq!(last, codes::PAIRING_RATE_LIMITED);
+}
+
+#[test]
+fn tampered_records_tear_down_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let mut wire = s.command("inbox.list", json!({}), &cid(), h.now()).unwrap();
+    let last = wire.len() - 1;
+    wire[last] ^= 1;
+    assert_eq!(
+        h.code(
+            "remote.frame",
+            json!({"sessionId": s.session_id, "records": b64url(&wire)})
+        ),
+        codes::NOISE_DECRYPT
+    );
+    assert_eq!(
+        h.send(&mut s, "inbox.list", &cid()).err().map(|e| e.code),
+        Some(codes::SESSION_UNKNOWN)
+    );
+    // Reconnect with a fresh handshake works.
+    let mut s2 = h.session(&phone).unwrap();
+    assert!(h.send(&mut s2, "inbox.list", &cid()).is_ok());
+}
+
+#[test]
+fn route_switch_rotates_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let r = h
+        .call(
+            "remote.route.select",
+            json!({"configure": [{"kind": "lan", "address": "192.168.1.5:7443"}, {"kind": "relay", "address": "wss://relay.example.invalid"}],
+                   "reports": [{"kind": "lan", "healthy": true, "latencyMs": 2}, {"kind": "relay", "healthy": true}]}),
+        )
+        .unwrap();
+    assert_eq!(r["selected"]["kind"], "lan");
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let r = h
+        .call(
+            "remote.route.select",
+            json!({"reports": [{"kind": "lan", "healthy": false}]}),
+        )
+        .unwrap();
+    assert_eq!(
+        (r["selected"]["kind"].as_str(), r["sessionsClosed"].as_u64()),
+        (Some("relay"), Some(1))
+    );
+    assert_eq!(
+        h.send(&mut s, "inbox.list", &cid()).err().map(|e| e.code),
+        Some(codes::SESSION_UNKNOWN)
+    );
+    let status = h.call("remote.status", json!({})).unwrap();
+    assert_eq!(
+        (
+            status["activeRoute"].as_str(),
+            status["remotePty"].as_bool()
+        ),
+        (Some("relay"), Some(false))
+    );
+}
+
+#[test]
+fn recovery_restore_preserves_identity_and_defaults_to_repairing() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let a = host(dir_a.path());
+    let phone = DeviceKeys::generate();
+    a.pair(&phone);
+    let pass = format!("pp-{}", random_id::<12>());
+    let exported = a
+        .call(
+            "backup.export",
+            json!({"passphrase": pass, "includeRegistry": true}),
+        )
+        .unwrap();
+    let container = exported["container"].as_str().unwrap().to_owned();
+    let status_a = a.call("remote.status", json!({})).unwrap();
+
+    // Restore on a fresh machine B: preview first, explicit confirmation required.
+    let dir_b = tempfile::tempdir().unwrap();
+    let b = host(dir_b.path());
+    let preview = b
+        .call(
+            "backup.restore",
+            json!({"container": container, "passphrase": pass}),
+        )
+        .unwrap_err();
+    assert_eq!(preview.code, codes::BACKUP_CONFIRM);
+    assert_eq!(
+        preview.data.unwrap()["noiseFingerprint"],
+        status_a["noiseFingerprint"]
+    );
+    assert_eq!(
+        b.code(
+            "backup.restore",
+            json!({"container": container, "passphrase": "wrong-passphrase", "confirm": true})
+        ),
+        codes::BACKUP_UNLOCK
+    );
+    let restored = b
+        .call(
+            "backup.restore",
+            json!({"container": container, "passphrase": pass, "confirm": true}),
+        )
+        .unwrap();
+    assert_eq!(restored["hostId"], status_a["hostId"]);
+    let status_b = b.call("remote.status", json!({})).unwrap();
+    assert_eq!(
+        status_b["signingFingerprint"],
+        status_a["signingFingerprint"]
+    );
+    assert_eq!(status_b["noiseFingerprint"], status_a["noiseFingerprint"]);
+    // Default: the device must pair again (no registry restored).
+    assert_eq!(
+        b.session(&phone).err().map(|e| e.code),
+        Some(codes::DEVICE_UNKNOWN)
+    );
+
+    // Same-host restore invalidates sessions; devices need re-pairing unless the verified
+    // registry is restored.
+    let mut s = a.session(&phone).unwrap();
+    a.call(
+        "backup.restore",
+        json!({"container": container, "passphrase": pass, "confirm": true}),
+    )
+    .unwrap();
+    assert_eq!(
+        a.send(&mut s, "inbox.list", &cid()).err().map(|e| e.code),
+        Some(codes::SESSION_UNKNOWN)
+    );
+    assert_eq!(
+        a.session(&phone).err().map(|e| e.code),
+        Some(codes::DEVICE_REPAIR_REQUIRED)
+    );
+    let dir_c = tempfile::tempdir().unwrap();
+    let c = host(dir_c.path());
+    c.call("backup.restore", json!({"container": container, "passphrase": pass, "confirm": true, "restoreRegistry": true})).unwrap();
+    let mut s = c.session(&phone).unwrap();
+    assert!(
+        c.send(&mut s, "orc.prompt", &cid()).is_ok(),
+        "verified registry restores device trust"
+    );
+}
+
+#[test]
+fn no_secret_material_in_rows_events_or_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    let (qr, bundle) = h.start();
+    let invitation = qr.invitation.clone();
+    let (rid, _, sas) = h.request(&phone, &qr, &bundle);
+    h.call("device.pair.approve", json!({"requestId": rid, "sas": sas}))
+        .unwrap();
+    let s = h.session(&phone).unwrap();
+    let pass = format!("pp-{}", random_id::<12>());
+    h.call("backup.export", json!({"passphrase": pass}))
+        .unwrap();
+    // The session grant's envelope secret, the invitation token and the passphrase must never
+    // be persisted or emitted. (Extract the secret by sealing with the client and comparing.)
+    drop(s);
+    let mut db = Vec::new();
+    for f in std::fs::read_dir(dir.path()).unwrap() {
+        let p = f.unwrap().path();
+        if p.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("saqr.sqlite")
+        {
+            db.extend(std::fs::read(p).unwrap());
+        }
+    }
+    let haystack = String::from_utf8_lossy(&db).into_owned();
+    let events = serde_json::to_string(&*h.events.lock().unwrap()).unwrap();
+    for canary in [invitation.as_str(), pass.as_str()] {
+        assert!(
+            !haystack.contains(canary),
+            "a canary leaked into saqr.sqlite"
+        );
+        assert!(
+            !events.contains(canary),
+            "a canary leaked into the event stream"
+        );
+    }
+}

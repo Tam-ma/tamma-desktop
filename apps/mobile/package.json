@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@tamma/document-contracts": "workspace:*",
-    "@tamma/relay": "workspace:*",
+    "@tamma/saqr-protocol": "workspace:*",
     "expo": "~58.1.0",
     "expo-camera": "~58.0.14",
     "expo-crypto": "~58.0.9",

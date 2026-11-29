@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { normalizeHtu, verifyDpopProof } from "../src/dpop.js";
+import { normalizeHtu, verifyDpopProof } from "@tamma/saqr-protocol/dpop";
 import { makeDpopProof, makeKey } from "./harness/keys.js";
 
 const URL_ = "https://relay.example.test/v1/hosts/abc/connect?role=device";

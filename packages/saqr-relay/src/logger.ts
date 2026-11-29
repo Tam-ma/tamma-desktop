@@ -1,4 +1,4 @@
-import type { FrameType, RelayErrorCode, Role } from "./protocol.js";
+import type { FrameType, RelayErrorCode, Role } from "@tamma/saqr-protocol/protocol";
 
 /**
  * Counters-only structured logging. The field types are deliberately narrow:

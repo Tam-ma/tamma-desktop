@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildWakePayload } from "@tamma/relay/push";
+import { buildWakePayload } from "@tamma/saqr-protocol/push";
 
 import { demoProjections } from "../src/app/fixtures";
 import type { MobileCache } from "../src/contracts/model";

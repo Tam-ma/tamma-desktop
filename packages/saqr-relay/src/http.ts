@@ -1,4 +1,4 @@
-import { RELAY_ERROR_HTTP_STATUS, RELAY_ERROR_MESSAGES, type RelayErrorBody, type RelayErrorCode } from "./protocol.js";
+import { RELAY_ERROR_HTTP_STATUS, RELAY_ERROR_MESSAGES, type RelayErrorBody, type RelayErrorCode } from "@tamma/saqr-protocol/protocol";
 
 export function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {

@@ -7,7 +7,7 @@
  */
 import { DatabaseSync } from "node:sqlite";
 
-import type { SqlCursorLike, SqlRow, SqlStorageLike, SqlValue } from "../../src/runtime.js";
+import type { SqlCursorLike, SqlRow, SqlStorageLike, SqlValue } from "@tamma/saqr-relay/runtime";
 
 function toBinding(value: unknown): string | number | null | Uint8Array {
   if (value === null || typeof value === "string" || typeof value === "number") return value;

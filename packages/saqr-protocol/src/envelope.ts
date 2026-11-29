@@ -57,11 +57,30 @@ export function dedupeKeyOf(header: FrameHeader): string | null {
 }
 
 /**
+ * Canonical routing-header bytes: keys in the fixed order `v`, `hostId`,
+ * `deviceId`, `frameType`, `holdable`, `commandId`, `dedupeKey` — identical to
+ * the Rust `tamma_saqr::envelope::FrameHeader` serialization, so both languages
+ * frame (and bind as sealed AAD) the same bytes.
+ */
+export function encodeHeader(header: FrameHeader): Uint8Array {
+  const canonical = {
+    v: header.v,
+    hostId: header.hostId,
+    deviceId: header.deviceId,
+    frameType: header.frameType,
+    holdable: header.holdable,
+    ...(header.commandId !== undefined ? { commandId: header.commandId } : {}),
+    ...(header.dedupeKey !== undefined ? { dedupeKey: header.dedupeKey } : {}),
+  };
+  return new TextEncoder().encode(JSON.stringify(canonical));
+}
+
+/**
  * Client/test-side helper: wrap already-encrypted bytes in an envelope.
  * The relay itself never calls this (it never constructs frames).
  */
 export function encodeEnvelope(header: FrameHeader, ciphertext: Uint8Array): Uint8Array {
-  const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+  const headerBytes = encodeHeader(header);
   if (headerBytes.byteLength === 0 || headerBytes.byteLength > MAX_HEADER_BYTES) {
     throw new RangeError("envelope header out of bounds");
   }

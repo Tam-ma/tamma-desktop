@@ -1,0 +1,1911 @@
+//! The Saqr host service: pairing intents, the approval queue, the device registry, live Noise
+//! sessions, offline envelope ingest, revocation, routes and recovery — over `saqr.sqlite`.
+//!
+//! Hosts call [`Saqr::call`] with JSON (the daemon exposes these as `device.*`, `remote.*`,
+//! `backup.*` and `saqr.*` RPC methods). Every mutation writes its events into the outbox in
+//! the same transaction; [`Saqr::flush`] drains them in order through the [`EventSink`], with
+//! each row's key (a UUIDv7) reused downstream as the idempotency key.
+//!
+//! Lock order is always `conn` → `mem`. The [`CommandExecutor`] runs under the `conn` lock (so a
+//! concurrent revocation is linearized before or after the command, never during) and must not
+//! call back into this service.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use crate::allowlist;
+use crate::backup::{self, KdfParams, RegistryDevice, RegistrySnapshot};
+use crate::client::htu;
+use crate::dpop::{ath_for, jwk_thumbprint, verify_proof, ReplayCache, VerifyOptions};
+use crate::envelope::{FrameHeader, FrameType};
+use crate::error::{codes, ErrorKind, Result, SaqrError};
+use crate::keys::HostIdentity;
+use crate::noise::{prologue, Responder, Transport};
+use crate::qr::{PairingQr, RouteHint, PAIRING_TTL_MS};
+use crate::record::{encode_records, seal_frame, split_records, Reassembler};
+use crate::routes::{plan_resume, RouteKind, RouteManager};
+use crate::sas::{derive_sas, sas_matches, SasTranscript};
+use crate::sealed::{self, Purpose};
+use crate::store::{self, meta_bump, meta_u64, RootKey};
+use crate::util::{
+    b64url, b64url_array, b64url_decode, bad_params, bool_param, bytes_param, fingerprint,
+    is_handle, opt_str_param, random_bytes, random_id, sha256, str_param,
+};
+
+/// Milliseconds since the Unix epoch.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// One event leaving the Saqr runtime (content-free: opaque ids, public fingerprints, states).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaqrEvent {
+    /// Stable idempotency key (a UUIDv7, reused downstream as the command id).
+    pub key: String,
+    pub event_type: String,
+    pub payload: Value,
+    pub tags: Vec<(String, String)>,
+}
+
+/// Receives committed events in order; an `Err` stops the drain (retried on the next flush).
+pub type EventSink = Arc<dyn Fn(&SaqrEvent) -> std::result::Result<(), String> + Send + Sync>;
+
+/// A sink that drops everything.
+pub fn null_sink() -> EventSink {
+    Arc::new(|_| Ok(()))
+}
+
+/// Every event type this crate emits. `DEVICE.*` payloads carry `device_id` and an explicit
+/// `status`, so they fold into the store's `paired_devices` projection.
+pub const EVENT_TYPES: &[&str] = &[
+    "DEVICE.PAIRING.REQUESTED",
+    "DEVICE.PAIRING.APPROVED",
+    "DEVICE.PAIRING.REJECTED",
+    "DEVICE.PAIRING.EXPIRED",
+    "DEVICE.SESSION.STARTED",
+    "DEVICE.ACCESS.REVOKED",
+    "DEVICE.ACCESS.RESTORED",
+    "REMOTE.IDENTITY.CREATED",
+    "REMOTE.IDENTITY.RESTORED",
+    "REMOTE.INVITATION.CREATED",
+    "REMOTE.ROUTE.SELECTED",
+    "REMOTE.BACKUP.EXPORTED",
+];
+
+/// Where a remote command arrived from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// A live, authenticated Noise session.
+    Live,
+    /// An offline envelope held by the relay (or retried directly).
+    Held,
+}
+
+/// An authorized remote command handed to the host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteCommand {
+    pub device_id: String,
+    pub command_id: String,
+    pub method: String,
+    pub params: Value,
+    pub origin: Origin,
+    pub generation: u64,
+}
+
+/// The host's execution seam: commits the same canonical command and receipt as local IPC.
+pub trait CommandExecutor: Send + Sync {
+    fn execute(&self, command: &RemoteCommand) -> Result<Value>;
+
+    /// `(store_id, head_seq)` for `after_seq` resume planning.
+    fn cursor(&self) -> Option<(String, u64)> {
+        None
+    }
+}
+
+/// Saqr runtime settings.
+#[derive(Clone)]
+pub struct SaqrConfig {
+    /// State directory (`saqr.sqlite`, `saqr.key`).
+    pub dir: PathBuf,
+    /// Route hints advertised in pairing QRs and managed by the route selector.
+    pub routes: Vec<RouteHint>,
+    pub pairing_ttl_ms: u64,
+    pub max_attempts_per_invitation: u32,
+    /// Global provisional-handshake budget per minute.
+    pub pairing_attempts_per_minute: usize,
+    pub dpop_max_age_ms: u64,
+    pub dpop_future_skew_ms: u64,
+    pub reassembly_timeout_ms: u64,
+    /// Default recovery KDF parameters.
+    pub backup_params: KdfParams,
+    pub clock: Clock,
+}
+
+impl std::fmt::Debug for SaqrConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaqrConfig")
+            .field("dir", &self.dir)
+            .field("routes", &self.routes)
+            .field("pairing_ttl_ms", &self.pairing_ttl_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SaqrConfig {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        SaqrConfig {
+            dir: dir.into(),
+            routes: Vec::new(),
+            pairing_ttl_ms: PAIRING_TTL_MS,
+            max_attempts_per_invitation: 5,
+            pairing_attempts_per_minute: 30,
+            dpop_max_age_ms: 60_000,
+            dpop_future_skew_ms: 5_000,
+            reassembly_timeout_ms: crate::record::DEFAULT_REASSEMBLY_TIMEOUT_MS,
+            backup_params: KdfParams::DEFAULT,
+            clock: Arc::new(crate::util::now_ms),
+        }
+    }
+}
+
+struct Session {
+    device_id: String,
+    generation: u64,
+    jkt: String,
+    transport: Transport,
+    reassembler: Reassembler,
+    binding_nonce: String,
+    ath: String,
+}
+
+struct Memory {
+    replay: ReplayCache,
+    sessions: HashMap<String, Session>,
+    routes: RouteManager,
+    attempts: VecDeque<u64>,
+}
+
+/// The Saqr host runtime.
+pub struct Saqr {
+    cfg: SaqrConfig,
+    conn: Mutex<Connection>,
+    root: RootKey,
+    identity: RwLock<HostIdentity>,
+    mem: Mutex<Memory>,
+    sink: EventSink,
+    executor: RwLock<Option<Arc<dyn CommandExecutor>>>,
+}
+
+impl std::fmt::Debug for Saqr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Saqr")
+            .field("dir", &self.cfg.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every JSON method [`Saqr::call`] serves.
+pub const METHODS: &[&str] = &[
+    "saqr.status",
+    "saqr.host.bundle",
+    "device.pair.start",
+    "device.pair.pending",
+    "device.pair.approve",
+    "device.pair.reject",
+    "device.list",
+    "device.revoke",
+    "remote.status",
+    "remote.route.select",
+    "remote.pair.handshake",
+    "remote.session.open",
+    "remote.frame",
+    "remote.envelope.ingest",
+    "remote.wake.hint",
+    "backup.export",
+    "backup.restore",
+];
+
+fn poisoned() -> SaqrError {
+    SaqrError::internal("saqr state lock poisoned")
+}
+
+fn ctx_identity(host_id: &str, epoch: u64) -> String {
+    format!("host-identity\0{host_id}\0{epoch}")
+}
+
+fn ctx_envelope(device_id: &str, epoch: u64) -> String {
+    format!("envelope-secret\0{device_id}\0{epoch}")
+}
+
+fn i64_of(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn u64_of(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+/// Writes an outbox event inside the caller's transaction.
+fn emit(
+    conn: &Connection,
+    event_type: &'static str,
+    payload: Value,
+    device_id: Option<&str>,
+) -> Result<()> {
+    debug_assert!(EVENT_TYPES.contains(&event_type), "{event_type}");
+    let mut tags = Vec::new();
+    if let Some(d) = device_id {
+        tags.push(("deviceId".to_owned(), d.to_owned()));
+    }
+    conn.execute(
+        "INSERT INTO outbox (event_key, event_type, payload, tags) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            uuid::Uuid::now_v7().to_string(),
+            event_type,
+            payload.to_string(),
+            serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into())
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct DeviceRow {
+    device_id: String,
+    label: String,
+    platform: String,
+    jkt: String,
+    signing_public: String,
+    noise_public: String,
+    generation: u64,
+    status: String,
+    approved_at: u64,
+    revoked_at: Option<u64>,
+    last_seen_at: Option<u64>,
+    envelope_epoch: u64,
+    push_enabled: bool,
+    repair_required: bool,
+}
+
+const DEVICE_COLUMNS: &str = "device_id, label, platform, jkt, signing_public, noise_public, generation, status, approved_at, revoked_at, last_seen_at, envelope_epoch, push_enabled, repair_required";
+
+fn device_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRow> {
+    Ok(DeviceRow {
+        device_id: r.get(0)?,
+        label: r.get(1)?,
+        platform: r.get(2)?,
+        jkt: r.get(3)?,
+        signing_public: r.get(4)?,
+        noise_public: r.get(5)?,
+        generation: u64_of(r.get(6)?),
+        status: r.get(7)?,
+        approved_at: u64_of(r.get(8)?),
+        revoked_at: r.get::<_, Option<i64>>(9)?.map(u64_of),
+        last_seen_at: r.get::<_, Option<i64>>(10)?.map(u64_of),
+        envelope_epoch: u64_of(r.get(11)?),
+        push_enabled: r.get::<_, i64>(12)? != 0,
+        repair_required: r.get::<_, i64>(13)? != 0,
+    })
+}
+
+fn load_device(conn: &Connection, device_id: &str) -> Result<Option<DeviceRow>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE device_id = ?1"),
+            [device_id],
+            device_from_row,
+        )
+        .optional()?)
+}
+
+fn device_json(d: &DeviceRow, sessions: usize) -> Value {
+    json!({
+        "deviceId": d.device_id,
+        "label": d.label,
+        "platform": d.platform,
+        "jkt": d.jkt,
+        "noiseFingerprint": b64url_decode(&d.noise_public).map(|k| fingerprint(&k)).unwrap_or_default(),
+        "generation": d.generation,
+        "status": d.status,
+        "approvedAt": d.approved_at,
+        "revokedAt": d.revoked_at,
+        "lastSeenAt": d.last_seen_at,
+        "envelopeEpoch": d.envelope_epoch,
+        "pushEnabled": d.push_enabled,
+        "repairRequired": d.repair_required,
+        "activeSessions": sessions,
+    })
+}
+
+/// Content-free label sanitation (labels are shown on the desktop).
+fn clean_label(raw: &str) -> Result<String> {
+    let label: String = raw.chars().filter(|c| !c.is_control()).take(64).collect();
+    if label.trim().is_empty() {
+        return Err(bad_params("`label` must not be empty"));
+    }
+    Ok(label)
+}
+
+fn clean_platform(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.len() > 16
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(bad_params("`platform` must be a short lowercase token"));
+    }
+    Ok(raw.to_owned())
+}
+
+impl Saqr {
+    /// Opens (or initializes) `cfg.dir`, loading or generating the host identity.
+    pub fn open(cfg: SaqrConfig, sink: EventSink) -> Result<Saqr> {
+        std::fs::create_dir_all(&cfg.dir)?;
+        restrict_dir(&cfg.dir);
+        let root = RootKey::load_or_create(&cfg.dir)?;
+        let conn = store::open(&cfg.dir.join("saqr.sqlite"))?;
+        let now = (cfg.clock)();
+        let identity = match conn
+            .query_row(
+                "SELECT host_id, identity_epoch, wrapped_secrets FROM host_identity WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            Some((host_id, epoch, wrapped)) => {
+                let secrets = root.unwrap(&ctx_identity(&host_id, u64_of(epoch)), &wrapped)?;
+                identity_from_secrets(&host_id, &secrets)?
+            }
+            None => {
+                let id = HostIdentity::generate();
+                store_identity(&conn, &root, &id, 1, now)?;
+                emit(
+                    &conn,
+                    "REMOTE.IDENTITY.CREATED",
+                    json!({"hostId": id.host_id(), "signingFingerprint": id.signing_fingerprint(), "noiseFingerprint": id.noise_fingerprint(), "identityEpoch": 1}),
+                    None,
+                )?;
+                id
+            }
+        };
+        let mut routes = RouteManager::new();
+        for r in &cfg.routes {
+            routes.configure(r.kind, &r.address);
+        }
+        let mem = Memory {
+            replay: ReplayCache::new(cfg.dpop_max_age_ms + cfg.dpop_future_skew_ms, 1024, 4096),
+            sessions: HashMap::new(),
+            routes,
+            attempts: VecDeque::new(),
+        };
+        let saqr = Saqr {
+            cfg,
+            conn: Mutex::new(conn),
+            root,
+            identity: RwLock::new(identity),
+            mem: Mutex::new(mem),
+            sink,
+            executor: RwLock::new(None),
+        };
+        saqr.expire_pending()?;
+        let _ = saqr.flush();
+        Ok(saqr)
+    }
+
+    /// Installs the host's command executor.
+    pub fn set_executor(&self, executor: Arc<dyn CommandExecutor>) {
+        if let Ok(mut slot) = self.executor.write() {
+            *slot = Some(executor);
+        }
+    }
+
+    pub fn handles(method: &str) -> bool {
+        METHODS.contains(&method)
+    }
+
+    fn now(&self) -> u64 {
+        (self.cfg.clock)()
+    }
+
+    fn db(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| poisoned())
+    }
+
+    fn mem(&self) -> Result<MutexGuard<'_, Memory>> {
+        self.mem.lock().map_err(|_| poisoned())
+    }
+
+    fn with_identity<T>(&self, f: impl FnOnce(&HostIdentity) -> T) -> Result<T> {
+        let id = self.identity.read().map_err(|_| poisoned())?;
+        Ok(f(&id))
+    }
+
+    pub fn host_id(&self) -> Result<String> {
+        self.with_identity(|i| i.host_id().to_owned())
+    }
+
+    /// Dispatches one JSON call, then drains the outbox.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let p = &params;
+        let out = match method {
+            "saqr.status" | "remote.status" => self.status(),
+            "saqr.host.bundle" => self.with_identity(|i| json!(i.bundle())),
+            "device.pair.start" => self.pair_start(p),
+            "device.pair.pending" => self.pair_pending(),
+            "device.pair.approve" => self.pair_approve(p),
+            "device.pair.reject" => self.pair_reject(p),
+            "device.list" => self.device_list(),
+            "device.revoke" => self.revoke(str_param(p, "deviceId")?),
+            "remote.route.select" => self.route_select(p),
+            "remote.pair.handshake" => self.pair_handshake(&bytes_param(p, "message")?),
+            "remote.session.open" => self.session_open(&bytes_param(p, "message")?),
+            "remote.frame" => self.frame(str_param(p, "sessionId")?, &bytes_param(p, "records")?),
+            "remote.envelope.ingest" => self.envelope_ingest(&bytes_param(p, "frame")?),
+            "remote.wake.hint" => self.wake_hint(str_param(p, "deviceId")?),
+            "backup.export" => self.backup_export(p),
+            "backup.restore" => self.backup_restore(p),
+            _ => Err(SaqrError::not_found(
+                codes::UNKNOWN_METHOD,
+                "unknown saqr method",
+            )),
+        };
+        if let Err(e) = self.flush() {
+            tracing::warn!(code = e.code, "saqr outbox flush deferred");
+        }
+        out
+    }
+
+    /// Drains undelivered outbox events in commit order. Returns how many were delivered.
+    pub fn flush(&self) -> Result<usize> {
+        let conn = self.db()?;
+        let rows: Vec<(i64, SaqrEvent)> = {
+            let mut stmt = conn.prepare(
+                "SELECT seq, event_key, event_type, payload, tags FROM outbox WHERE delivered = 0 ORDER BY seq LIMIT 512",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                let payload: String = r.get(3)?;
+                let tags: String = r.get(4)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    SaqrEvent {
+                        key: r.get(1)?,
+                        event_type: r.get(2)?,
+                        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                        tags: serde_json::from_str(&tags).unwrap_or_default(),
+                    },
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+        let mut delivered = 0;
+        for (seq, ev) in rows {
+            if let Err(e) = (self.sink)(&ev) {
+                tracing::warn!(error = %e, event_type = %ev.event_type, "saqr event delivery deferred");
+                break;
+            }
+            conn.execute("UPDATE outbox SET delivered = 1 WHERE seq = ?1", [seq])?;
+            delivered += 1;
+        }
+        Ok(delivered)
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Status and routes
+    // ------------------------------------------------------------------------------------
+
+    fn status(&self) -> Result<Value> {
+        let conn = self.db()?;
+        let count = |status: &str| -> Result<i64> {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM devices WHERE status = ?1",
+                [status],
+                |r| r.get(0),
+            )?)
+        };
+        let (active, revoked, repair) = (
+            count("active")?,
+            count("revoked")?,
+            count("repair_required")?,
+        );
+        let now = self.now();
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pairing_requests WHERE status = 'pending' AND expires_at > ?1",
+            [i64_of(now)],
+            |r| r.get(0),
+        )?;
+        let identity_epoch: i64 = conn.query_row(
+            "SELECT identity_epoch FROM host_identity WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let allowlist_generation = meta_u64(&conn, "allowlist_generation")?;
+        let routing_epoch = meta_u64(&conn, "routing_epoch")?;
+        drop(conn);
+        let mem = self.mem()?;
+        let (host_id, sfp, nfp, bundle) = self.with_identity(|i| {
+            (
+                i.host_id().to_owned(),
+                i.signing_fingerprint(),
+                i.noise_fingerprint(),
+                i.bundle(),
+            )
+        })?;
+        Ok(json!({
+            "protocol": crate::PROTOCOL_VERSION,
+            "hostId": host_id,
+            "signingFingerprint": sfp,
+            "noiseFingerprint": nfp,
+            "bundle": bundle,
+            "identityEpoch": identity_epoch,
+            "routingEpoch": routing_epoch,
+            "allowlistGeneration": allowlist_generation,
+            "routes": mem.routes.routes(),
+            "activeRoute": mem.routes.active(),
+            "routeGeneration": mem.routes.generation(),
+            "sessions": mem.sessions.len(),
+            "devices": {"active": active, "revoked": revoked, "repairRequired": repair, "pending": pending},
+            "remotePty": false,
+        }))
+    }
+
+    fn route_select(&self, p: &Value) -> Result<Value> {
+        let now = self.now();
+        let conn = self.db()?;
+        let mut mem = self.mem()?;
+        for c in p
+            .get("configure")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let kind = RouteKind::parse(str_param(c, "kind")?)?;
+            let address = str_param(c, "address")?;
+            if address.is_empty() || address.len() > 256 {
+                return Err(bad_params("`address` must be 1..256 characters"));
+            }
+            mem.routes.configure(kind, address);
+        }
+        for r in p
+            .get("reports")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let kind = RouteKind::parse(str_param(r, "kind")?)?;
+            let latency = r
+                .get("latencyMs")
+                .and_then(Value::as_u64)
+                .and_then(|l| u32::try_from(l).ok());
+            mem.routes
+                .report(kind, bool_param(r, "healthy"), latency, now)?;
+        }
+        match p.get("pin") {
+            Some(Value::String(k)) => mem.routes.pin(Some(RouteKind::parse(k)?))?,
+            Some(Value::Null) => mem.routes.pin(None)?,
+            _ => {}
+        }
+        let before = mem.routes.generation();
+        let selection = mem.routes.select();
+        let mut sessions_closed = 0;
+        if mem.routes.generation() != before {
+            // A route change means new physical connections: fresh handshakes, fresh keys.
+            sessions_closed = mem.sessions.len();
+            mem.sessions.clear();
+        }
+        let selection = selection?;
+        if selection.switched_from.is_some() || sessions_closed > 0 || before == 0 {
+            emit(
+                &conn,
+                "REMOTE.ROUTE.SELECTED",
+                json!({"kind": selection.kind, "generation": selection.generation, "from": selection.switched_from}),
+                None,
+            )?;
+        }
+        Ok(json!({
+            "selected": selection,
+            "routes": mem.routes.routes(),
+            "sessionsClosed": sessions_closed,
+        }))
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Pairing (D7-1)
+    // ------------------------------------------------------------------------------------
+
+    fn pair_start(&self, p: &Value) -> Result<Value> {
+        let now = self.now();
+        let ttl = p
+            .get("ttlMs")
+            .and_then(Value::as_u64)
+            .map_or(self.cfg.pairing_ttl_ms, |t| {
+                t.clamp(10_000, self.cfg.pairing_ttl_ms)
+            });
+        let token = random_id::<24>();
+        let invitation_id = random_id::<12>();
+        let expires_at = now + ttl;
+        let conn = self.db()?;
+        conn.execute(
+            "INSERT INTO invitations (invitation_id, token_hash, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![invitation_id, b64url(&sha256(token.as_bytes())), i64_of(now), i64_of(expires_at)],
+        )?;
+        emit(
+            &conn,
+            "REMOTE.INVITATION.CREATED",
+            json!({"invitationId": invitation_id, "expiresAt": expires_at}),
+            None,
+        )?;
+        let routes: Vec<RouteHint> = self
+            .mem()?
+            .routes
+            .routes()
+            .iter()
+            .map(|r| RouteHint {
+                kind: r.kind,
+                address: r.address.clone(),
+            })
+            .collect();
+        let (qr, bundle) = self.with_identity(|i| {
+            (
+                PairingQr {
+                    host_id: i.host_id().to_owned(),
+                    host_signing_fingerprint: i.signing_fingerprint(),
+                    host_noise_fingerprint: i.noise_fingerprint(),
+                    invitation: token.clone(),
+                    expires_at_ms: expires_at,
+                    routes,
+                },
+                i.bundle(),
+            )
+        })?;
+        Ok(json!({
+            "invitationId": invitation_id,
+            "uri": qr.encode(),
+            "expiresAt": expires_at,
+            "ttlMs": ttl,
+            "hostId": qr.host_id,
+            "signingFingerprint": qr.host_signing_fingerprint,
+            "noiseFingerprint": qr.host_noise_fingerprint,
+            "bundle": bundle,
+        }))
+    }
+
+    fn rate_limit_pairing(&self, now: u64) -> Result<()> {
+        let mut mem = self.mem()?;
+        while mem
+            .attempts
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) > 60_000)
+        {
+            mem.attempts.pop_front();
+        }
+        if mem.attempts.len() >= self.cfg.pairing_attempts_per_minute {
+            return Err(SaqrError::new(
+                ErrorKind::RateLimited,
+                codes::PAIRING_RATE_LIMITED,
+                "too many pairing attempts; wait a minute",
+            ));
+        }
+        mem.attempts.push_back(now);
+        Ok(())
+    }
+
+    /// Provisional pairing: Noise IK message 1 carrying the pairing request.
+    fn pair_handshake(&self, message: &[u8]) -> Result<Value> {
+        let now = self.now();
+        self.rate_limit_pairing(now)?;
+        let (host_id, sfp, nfp) = self.with_identity(|i| {
+            (
+                i.host_id().to_owned(),
+                i.signing_fingerprint(),
+                i.noise_fingerprint(),
+            )
+        })?;
+        let mut responder =
+            self.with_identity(|i| Responder::new(i.noise_secret(), &prologue(&host_id)))?;
+        let (payload, rs) = responder.read_message1(message)?;
+        let v: Value = serde_json::from_slice(&payload)
+            .map_err(|_| bad_params("pairing request is not JSON"))?;
+        if v.get("t").and_then(Value::as_str) != Some("pair.request") {
+            return Err(bad_params("expected a pairing request"));
+        }
+        let invitation = str_param(&v, "invitation")?;
+        let device_id = str_param(&v, "deviceId")?;
+        let nonce = str_param(&v, "nonce")?;
+        let device_nfp = str_param(&v, "noiseFingerprint")?;
+        if !is_handle(device_id, 8, 128)
+            || !is_handle(nonce, 8, 128)
+            || !is_handle(invitation, 22, 128)
+        {
+            return Err(bad_params("pairing request fields are malformed"));
+        }
+        let label = clean_label(str_param(&v, "label")?)?;
+        let platform = clean_platform(str_param(&v, "platform")?)?;
+        let signing_public: [u8; 32] = v["jwk"]["x"]
+            .as_str()
+            .filter(|_| v["jwk"]["kty"] == "OKP" && v["jwk"]["crv"] == "Ed25519")
+            .and_then(b64url_array)
+            .ok_or_else(|| bad_params("`jwk` must be an Ed25519 public JWK"))?;
+
+        // Invitation: count the attempt first so failures consume the budget.
+        let invitation_id = {
+            let conn = self.db()?;
+            let row = conn
+                .query_row(
+                    "SELECT invitation_id, expires_at, consumed_at, attempts FROM invitations WHERE token_hash = ?1",
+                    [b64url(&sha256(invitation.as_bytes()))],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?)),
+                )
+                .optional()?;
+            let Some((id, expires_at, consumed_at, attempts)) = row else {
+                return Err(SaqrError::not_found(
+                    codes::INVITATION_UNKNOWN,
+                    "this pairing code is not known to the host",
+                ));
+            };
+            conn.execute(
+                "UPDATE invitations SET attempts = attempts + 1 WHERE invitation_id = ?1",
+                [&id],
+            )?;
+            if consumed_at.is_some() {
+                return Err(SaqrError::conflict(
+                    codes::INVITATION_USED,
+                    "this pairing code was already used",
+                ));
+            }
+            if u64_of(expires_at) <= now {
+                return Err(SaqrError::expired(
+                    codes::INVITATION_EXPIRED,
+                    "this pairing code expired",
+                ));
+            }
+            if u64_of(attempts) >= u64::from(self.cfg.max_attempts_per_invitation) {
+                return Err(SaqrError::new(
+                    ErrorKind::RateLimited,
+                    codes::PAIRING_RATE_LIMITED,
+                    "too many attempts for this pairing code",
+                ));
+            }
+            if load_device(&conn, device_id)?.is_some_and(|d| d.status == "active") {
+                return Err(SaqrError::conflict(
+                    codes::ALREADY_PAIRED,
+                    "this device is already paired",
+                ));
+            }
+            (id, u64_of(expires_at))
+        };
+
+        // The Noise static in the handshake must be the key the device claims.
+        if fingerprint(&rs) != device_nfp {
+            return Err(SaqrError::unauthenticated(
+                codes::PAIRING_KEY_MISMATCH,
+                "the device Noise key does not match its claim",
+            ));
+        }
+        let jkt = jwk_thumbprint(&signing_public);
+        let transcript = SasTranscript {
+            host_signing_fingerprint: &sfp,
+            host_noise_fingerprint: &nfp,
+            device_jkt: &jkt,
+            device_noise_fingerprint: device_nfp,
+            invitation,
+            nonce,
+        };
+        let ath = ath_for(transcript.canonical().as_bytes());
+        let pair_htu = htu(&host_id, "pair");
+        let proof = verify_proof(
+            str_param(&v, "dpop")?,
+            &VerifyOptions {
+                method: "POST",
+                url: &pair_htu,
+                now_ms: now,
+                max_age_ms: self.cfg.dpop_max_age_ms,
+                max_future_skew_ms: self.cfg.dpop_future_skew_ms,
+                expected_jkt: Some(&jkt),
+                expected_nonce: None,
+                expected_ath: Some(&ath),
+            },
+        )?;
+        self.mem()?
+            .replay
+            .check_and_record(&proof.jkt, &proof.jti, now)?;
+        let sas = derive_sas(&transcript);
+        let request_id = random_id::<12>();
+        let (invitation_id, expires_at) = invitation_id;
+        {
+            let conn = self.db()?;
+            conn.execute(
+                "INSERT INTO pairing_requests (request_id, invitation_id, device_id, label, platform, jkt, signing_public, noise_public, sas, status, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11)",
+                params![request_id, invitation_id, device_id, label, platform, jkt, b64url(&signing_public), b64url(&rs), sas, i64_of(now), i64_of(expires_at)],
+            )?;
+            emit(
+                &conn,
+                "DEVICE.PAIRING.REQUESTED",
+                json!({"device_id": device_id, "status": "pending", "requestId": request_id, "label": label, "platform": platform, "jktPrefix": &jkt[..8], "requestedAt": now}),
+                Some(device_id),
+            )?;
+        }
+        let reply = json!({"t": "pair.pending", "requestId": request_id, "expiresAt": expires_at});
+        let (m2, _provisional) =
+            responder.write_message2(&serde_json::to_vec(&reply).unwrap_or_default())?;
+        Ok(json!({
+            "requestId": request_id,
+            "deviceId": device_id,
+            "label": label,
+            "sas": sas,
+            "expiresAt": expires_at,
+            "message": b64url(&m2),
+        }))
+    }
+
+    fn expire_pending(&self) -> Result<usize> {
+        let now = self.now();
+        let mut conn = self.db()?;
+        let tx = conn.transaction()?;
+        let expired: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT request_id, device_id FROM pairing_requests WHERE status = 'pending' AND expires_at <= ?1")?;
+            let rows = stmt.query_map([i64_of(now)], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (request_id, device_id) in &expired {
+            tx.execute("UPDATE pairing_requests SET status = 'expired', decided_at = ?2 WHERE request_id = ?1", params![request_id, i64_of(now)])?;
+            if load_device(&tx, device_id)?.is_none() {
+                emit(
+                    &tx,
+                    "DEVICE.PAIRING.EXPIRED",
+                    json!({"device_id": device_id, "status": "expired", "requestId": request_id}),
+                    Some(device_id),
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(expired.len())
+    }
+
+    fn pair_pending(&self) -> Result<Value> {
+        self.expire_pending()?;
+        let conn = self.db()?;
+        let mut stmt = conn.prepare(
+            "SELECT request_id, device_id, label, platform, jkt, sas, expires_at, created_at FROM pairing_requests WHERE status = 'pending' ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let jkt: String = r.get(4)?;
+            Ok(json!({
+                "requestId": r.get::<_, String>(0)?,
+                "deviceId": r.get::<_, String>(1)?,
+                "label": r.get::<_, String>(2)?,
+                "platform": r.get::<_, String>(3)?,
+                "jktPrefix": jkt.chars().take(8).collect::<String>(),
+                "sas": r.get::<_, String>(5)?,
+                "expiresAt": r.get::<_, i64>(6)?,
+                "requestedAt": r.get::<_, i64>(7)?,
+            }))
+        })?;
+        let items: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(json!({"pending": items}))
+    }
+
+    fn pair_approve(&self, p: &Value) -> Result<Value> {
+        let request_id = str_param(p, "requestId")?;
+        let typed = opt_str_param(p, "sas");
+        let now = self.now();
+        let mut conn = self.db()?;
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT invitation_id, device_id, label, platform, jkt, signing_public, noise_public, sas, status, expires_at FROM pairing_requests WHERE request_id = ?1",
+                [request_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, i64>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            invitation_id,
+            device_id,
+            label,
+            platform,
+            jkt,
+            signing_public,
+            noise_public,
+            sas,
+            status,
+            expires_at,
+        )) = row
+        else {
+            return Err(SaqrError::not_found(
+                codes::REQUEST_UNKNOWN,
+                "no such pairing request",
+            ));
+        };
+        if status != "pending" {
+            return Err(SaqrError::conflict(
+                codes::NOT_PENDING,
+                "this pairing request was already decided",
+            ));
+        }
+        if u64_of(expires_at) <= now {
+            tx.execute("UPDATE pairing_requests SET status = 'expired', decided_at = ?2 WHERE request_id = ?1", params![request_id, i64_of(now)])?;
+            tx.commit()?;
+            return Err(SaqrError::expired(
+                codes::INVITATION_EXPIRED,
+                "the pairing code expired before approval",
+            ));
+        }
+        if let Some(typed) = typed {
+            if !sas_matches(&sas, typed) {
+                // Mismatch is terminal: nothing paired, request closed, full re-run required.
+                tx.execute("UPDATE pairing_requests SET status = 'sas_mismatch', decided_at = ?2 WHERE request_id = ?1", params![request_id, i64_of(now)])?;
+                emit(
+                    &tx,
+                    "DEVICE.PAIRING.REJECTED",
+                    json!({"device_id": device_id, "status": "rejected", "requestId": request_id, "reason": "sas-mismatch"}),
+                    Some(&device_id),
+                )?;
+                tx.commit()?;
+                return Err(SaqrError::unauthenticated(
+                    codes::SAS_MISMATCH,
+                    "the codes did not match; pairing stopped",
+                ));
+            }
+        }
+        let consumed = tx.execute(
+            "UPDATE invitations SET consumed_at = ?2 WHERE invitation_id = ?1 AND consumed_at IS NULL AND expires_at > ?2",
+            params![invitation_id, i64_of(now)],
+        )?;
+        if consumed == 0 {
+            return Err(SaqrError::conflict(
+                codes::INVITATION_USED,
+                "this pairing code was already used",
+            ));
+        }
+        let prior = load_device(&tx, &device_id)?;
+        if prior.as_ref().is_some_and(|d| d.status == "active") {
+            return Err(SaqrError::conflict(
+                codes::ALREADY_PAIRED,
+                "this device is already paired",
+            ));
+        }
+        let generation = prior.as_ref().map_or(1, |d| d.generation + 1);
+        let epoch = prior.as_ref().map_or(1, |d| d.envelope_epoch + 1);
+        tx.execute(
+            &format!(
+                "INSERT INTO devices ({DEVICE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, NULL, NULL, ?9, 1, 0)
+                 ON CONFLICT (device_id) DO UPDATE SET label = excluded.label, platform = excluded.platform, jkt = excluded.jkt,
+                   signing_public = excluded.signing_public, noise_public = excluded.noise_public, generation = excluded.generation,
+                   status = 'active', approved_at = excluded.approved_at, revoked_at = NULL, envelope_epoch = excluded.envelope_epoch,
+                   push_enabled = 1, repair_required = 0"
+            ),
+            params![device_id, label, platform, jkt, signing_public, noise_public, i64_of(generation), i64_of(now), i64_of(epoch)],
+        )?;
+        self.provision_envelope(&tx, &device_id, epoch, now)?;
+        tx.execute("UPDATE pairing_requests SET status = 'approved', decided_at = ?2 WHERE request_id = ?1", params![request_id, i64_of(now)])?;
+        tx.execute(
+            "UPDATE pairing_requests SET status = 'superseded', decided_at = ?3 WHERE invitation_id = ?1 AND request_id != ?2 AND status = 'pending'",
+            params![invitation_id, request_id, i64_of(now)],
+        )?;
+        let allowlist_generation = meta_bump(&tx, "allowlist_generation")?;
+        let noise_fp = b64url_decode(&noise_public)
+            .map(|k| fingerprint(&k))
+            .unwrap_or_default();
+        emit(
+            &tx,
+            "DEVICE.PAIRING.APPROVED",
+            json!({"device_id": device_id, "status": "active", "label": label, "platform": platform, "jkt": jkt, "noiseFingerprint": noise_fp, "generation": generation, "approvedAt": now}),
+            Some(&device_id),
+        )?;
+        let allowlist = allowlist_sync(&tx, allowlist_generation)?;
+        tx.commit()?;
+        Ok(json!({
+            "deviceId": device_id,
+            "status": "active",
+            "generation": generation,
+            "label": label,
+            "allowlistGeneration": allowlist_generation,
+            "relay": [allowlist],
+        }))
+    }
+
+    /// Generates and stores (wrapped) a fresh per-device, per-epoch envelope secret.
+    fn provision_envelope(
+        &self,
+        tx: &Transaction<'_>,
+        device_id: &str,
+        epoch: u64,
+        now: u64,
+    ) -> Result<()> {
+        // Older epochs stay readable for one hold TTL so in-flight envelopes are not stranded.
+        tx.execute(
+            "UPDATE envelope_keys SET retire_after = ?2 WHERE device_id = ?1 AND retire_after IS NULL",
+            params![device_id, i64_of(now + sealed::MAX_ENVELOPE_TTL_MS)],
+        )?;
+        let secret = Zeroizing::new(random_bytes::<32>());
+        let wrapped = self
+            .root
+            .wrap(&ctx_envelope(device_id, epoch), secret.as_slice())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO envelope_keys (device_id, epoch, wrapped_secret, created_at, retire_after) VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![device_id, i64_of(epoch), wrapped, i64_of(now)],
+        )?;
+        Ok(())
+    }
+
+    fn envelope_secret(
+        &self,
+        conn: &Connection,
+        device_id: &str,
+        epoch: u64,
+        now: u64,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let wrapped: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT wrapped_secret FROM envelope_keys WHERE device_id = ?1 AND epoch = ?2 AND (retire_after IS NULL OR retire_after > ?3)",
+                params![device_id, i64_of(epoch), i64_of(now)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let wrapped = wrapped.ok_or_else(|| {
+            SaqrError::unauthenticated(
+                codes::ENVELOPE_EPOCH,
+                "no envelope key for this device epoch",
+            )
+        })?;
+        let plain = self
+            .root
+            .unwrap(&ctx_envelope(device_id, epoch), &wrapped)?;
+        let arr: [u8; 32] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| SaqrError::internal("envelope secret has the wrong length"))?;
+        Ok(Zeroizing::new(arr))
+    }
+
+    fn pair_reject(&self, p: &Value) -> Result<Value> {
+        let request_id = str_param(p, "requestId")?;
+        let now = self.now();
+        let conn = self.db()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT device_id, status FROM pairing_requests WHERE request_id = ?1",
+                [request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((device_id, status)) = row else {
+            return Err(SaqrError::not_found(
+                codes::REQUEST_UNKNOWN,
+                "no such pairing request",
+            ));
+        };
+        if status != "pending" {
+            return Err(SaqrError::conflict(
+                codes::NOT_PENDING,
+                "this pairing request was already decided",
+            ));
+        }
+        conn.execute("UPDATE pairing_requests SET status = 'rejected', decided_at = ?2 WHERE request_id = ?1", params![request_id, i64_of(now)])?;
+        emit(
+            &conn,
+            "DEVICE.PAIRING.REJECTED",
+            json!({"device_id": device_id, "status": "rejected", "requestId": request_id, "reason": "host"}),
+            Some(&device_id),
+        )?;
+        Ok(json!({"requestId": request_id, "deviceId": device_id, "status": "rejected"}))
+    }
+
+    fn device_list(&self) -> Result<Value> {
+        let conn = self.db()?;
+        let devices: Vec<DeviceRow> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {DEVICE_COLUMNS} FROM devices ORDER BY approved_at"
+            ))?;
+            let rows = stmt.query_map([], device_from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        drop(conn);
+        let mem = self.mem()?;
+        let items: Vec<Value> = devices
+            .iter()
+            .map(|d| {
+                device_json(
+                    d,
+                    mem.sessions
+                        .values()
+                        .filter(|s| s.device_id == d.device_id)
+                        .count(),
+                )
+            })
+            .collect();
+        Ok(json!({"devices": items}))
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Sessions and commands (D7-2)
+    // ------------------------------------------------------------------------------------
+
+    fn session_open(&self, message: &[u8]) -> Result<Value> {
+        let now = self.now();
+        let host_id = self.host_id()?;
+        let mut responder =
+            self.with_identity(|i| Responder::new(i.noise_secret(), &prologue(&host_id)))?;
+        let (payload, rs) = responder.read_message1(message)?;
+        let v: Value = serde_json::from_slice(&payload)
+            .map_err(|_| bad_params("session request is not JSON"))?;
+        if v.get("t").and_then(Value::as_str) != Some("session.open") {
+            return Err(bad_params("expected a session request"));
+        }
+        let device_id = str_param(&v, "deviceId")?;
+        let device = {
+            let conn = self.db()?;
+            match load_device(&conn, device_id)? {
+                Some(d) => d,
+                None => {
+                    let status: Option<String> = conn
+                        .query_row(
+                            "SELECT status FROM pairing_requests WHERE device_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                            [device_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    return Err(match status.as_deref() {
+                        Some("pending") => SaqrError::forbidden(
+                            codes::PAIRING_PENDING,
+                            "waiting for host approval",
+                        ),
+                        Some("rejected" | "sas_mismatch") => SaqrError::forbidden(
+                            codes::PAIRING_REJECTED,
+                            "the host rejected this device",
+                        ),
+                        _ => SaqrError::forbidden(
+                            codes::DEVICE_UNKNOWN,
+                            "this device is not paired with the host",
+                        ),
+                    });
+                }
+            }
+        };
+        check_admission(&device)?;
+        if device.noise_public != b64url(&rs) {
+            return Err(SaqrError::unauthenticated(
+                codes::DEVICE_KEY_MISMATCH,
+                "the session key is not the approved device key",
+            ));
+        }
+        let session_htu = htu(&host_id, "session");
+        let proof = verify_proof(
+            str_param(&v, "dpop")?,
+            &VerifyOptions {
+                method: "POST",
+                url: &session_htu,
+                now_ms: now,
+                max_age_ms: self.cfg.dpop_max_age_ms,
+                max_future_skew_ms: self.cfg.dpop_future_skew_ms,
+                expected_jkt: Some(&device.jkt),
+                expected_nonce: None,
+                expected_ath: None,
+            },
+        )?;
+        self.mem()?
+            .replay
+            .check_and_record(&proof.jkt, &proof.jti, now)?;
+
+        let resume = {
+            let executor = self.executor.read().map_err(|_| poisoned())?.clone();
+            executor.and_then(|e| e.cursor()).map(|(store_id, head)| {
+                plan_resume(
+                    opt_str_param(&v, "storeId"),
+                    v.get("afterSeq").and_then(Value::as_u64),
+                    &store_id,
+                    head,
+                )
+            })
+        };
+        let secret = {
+            let conn = self.db()?;
+            // Re-check under the writer lock (a revocation may have landed meanwhile).
+            let current = load_device(&conn, device_id)?.ok_or_else(|| {
+                SaqrError::forbidden(codes::DEVICE_UNKNOWN, "device is not paired")
+            })?;
+            check_admission(&current)?;
+            if current.generation != device.generation {
+                return Err(SaqrError::forbidden(
+                    codes::DEVICE_FENCED,
+                    "the device generation changed; reconnect",
+                ));
+            }
+            let secret = self.envelope_secret(&conn, device_id, current.envelope_epoch, now)?;
+            conn.execute(
+                "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
+                params![device_id, i64_of(now)],
+            )?;
+            emit(
+                &conn,
+                "DEVICE.SESSION.STARTED",
+                json!({"device_id": device_id, "status": "active", "generation": device.generation, "lastSessionAt": now}),
+                Some(device_id),
+            )?;
+            secret
+        };
+        let session_id = random_id::<16>();
+        let binding_nonce = random_id::<16>();
+        let route_generation = self.mem()?.routes.generation();
+        let grant = json!({
+            "t": "session.ok",
+            "sessionId": session_id,
+            "generation": device.generation,
+            "bindingNonce": binding_nonce,
+            "routeGeneration": route_generation,
+            "envelope": {"epoch": device.envelope_epoch, "secret": b64url(secret.as_slice())},
+            "resume": resume,
+        });
+        let grant_bytes = Zeroizing::new(serde_json::to_vec(&grant).unwrap_or_default());
+        let (m2, transport) = responder.write_message2(&grant_bytes)?;
+        let ath = ath_for(&transport.handshake_hash());
+        self.mem()?.sessions.insert(
+            session_id.clone(),
+            Session {
+                device_id: device_id.to_owned(),
+                generation: device.generation,
+                jkt: device.jkt.clone(),
+                transport,
+                reassembler: Reassembler::new(self.cfg.reassembly_timeout_ms),
+                binding_nonce,
+                ath,
+            },
+        );
+        Ok(json!({
+            "sessionId": session_id,
+            "deviceId": device_id,
+            "generation": device.generation,
+            "message": b64url(&m2),
+        }))
+    }
+
+    /// One batch of Noise records on a live session.
+    fn frame(&self, session_id: &str, wire: &[u8]) -> Result<Value> {
+        let now = self.now();
+        let host_id = self.host_id()?;
+        // Phase 1: authenticate, reassemble, authorize.
+        let (command, proof_jti, jkt) = {
+            let mut mem = self.mem()?;
+            let Memory {
+                sessions, replay, ..
+            } = &mut *mem;
+            let session = sessions.get_mut(session_id).ok_or_else(|| {
+                SaqrError::unauthenticated(codes::SESSION_UNKNOWN, "no such session; reconnect")
+            })?;
+            let records = match split_records(wire) {
+                Ok(r) => r,
+                Err(e) => {
+                    sessions.remove(session_id);
+                    return Err(e);
+                }
+            };
+            let mut complete = None;
+            for r in records {
+                match session.reassembler.push(&mut session.transport, r, now) {
+                    Ok(Some(f)) => complete = Some(f),
+                    Ok(None) => {}
+                    Err(e) => {
+                        // Out-of-order, duplicate or garbled records tear the connection down.
+                        sessions.remove(session_id);
+                        return Err(e);
+                    }
+                }
+            }
+            let Some(frame) = complete else {
+                return Ok(json!({"records": "", "pending": true}));
+            };
+            let v: Value = match serde_json::from_slice(&frame) {
+                Ok(v) => v,
+                Err(_) => {
+                    sessions.remove(session_id);
+                    return Err(SaqrError::invalid(
+                        codes::FRAME_MALFORMED,
+                        "command frame is not JSON",
+                    ));
+                }
+            };
+            let method = str_param(&v, "method")?.to_owned();
+            let command_id = str_param(&v, "commandId")?.to_owned();
+            if !is_handle(&command_id, 8, 64) {
+                return Err(bad_params("`commandId` is malformed"));
+            }
+            allowlist::check_live(&method)?;
+            let rpc_htu = htu(&host_id, "rpc");
+            let proof = verify_proof(
+                str_param(&v, "dpop")?,
+                &VerifyOptions {
+                    method: "POST",
+                    url: &rpc_htu,
+                    now_ms: now,
+                    max_age_ms: self.cfg.dpop_max_age_ms,
+                    max_future_skew_ms: self.cfg.dpop_future_skew_ms,
+                    expected_jkt: Some(&session.jkt),
+                    expected_nonce: Some(&session.binding_nonce),
+                    expected_ath: Some(&session.ath),
+                },
+            )?;
+            replay.check_and_record(&proof.jkt, &proof.jti, now)?;
+            (
+                RemoteCommand {
+                    device_id: session.device_id.clone(),
+                    command_id,
+                    method,
+                    params: v.get("params").cloned().unwrap_or(Value::Null),
+                    origin: Origin::Live,
+                    generation: session.generation,
+                },
+                proof.jti,
+                session.jkt.clone(),
+            )
+        };
+        let _ = (proof_jti, jkt);
+        // Phase 2: fence + dedup + execute under the writer lock.
+        let receipt = match self.commit(&command, now) {
+            Ok(r) => r,
+            Err(e) => {
+                if matches!(
+                    e.code,
+                    codes::DEVICE_REVOKED
+                        | codes::DEVICE_FENCED
+                        | codes::DEVICE_UNKNOWN
+                        | codes::DEVICE_REPAIR_REQUIRED
+                ) {
+                    self.mem()?.sessions.remove(session_id);
+                }
+                return Err(e);
+            }
+        };
+        // Phase 3: encrypt the reply on the same session.
+        let mut mem = self.mem()?;
+        let session = mem.sessions.get_mut(session_id).ok_or_else(|| {
+            SaqrError::unauthenticated(codes::SESSION_UNKNOWN, "the session closed")
+        })?;
+        let records = seal_frame(
+            &mut session.transport,
+            &serde_json::to_vec(&receipt).unwrap_or_default(),
+        )?;
+        Ok(json!({"records": b64url(&encode_records(&records))}))
+    }
+
+    /// Generation fence, durable dedup and execution (shared by live and held commands).
+    fn commit(&self, command: &RemoteCommand, now: u64) -> Result<Value> {
+        let conn = self.db()?;
+        let device = load_device(&conn, &command.device_id)?.ok_or_else(|| {
+            SaqrError::forbidden(
+                codes::DEVICE_UNKNOWN,
+                "this device is not paired with the host",
+            )
+        })?;
+        check_admission(&device)?;
+        if device.generation != command.generation {
+            return Err(SaqrError::forbidden(
+                codes::DEVICE_FENCED,
+                "the command targets a fenced device generation",
+            ));
+        }
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT receipt FROM receipts WHERE device_id = ?1 AND command_id = ?2",
+                params![command.device_id, command.command_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(stored) = existing {
+            let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+            receipt["duplicate"] = json!(true);
+            return Ok(receipt);
+        }
+        let executor = self
+            .executor
+            .read()
+            .map_err(|_| poisoned())?
+            .clone()
+            .ok_or_else(|| SaqrError::internal("no command executor is installed"))?;
+        let result = executor.execute(command)?;
+        let receipt = json!({
+            "commandId": command.command_id,
+            "deviceId": command.device_id,
+            "status": "committed",
+            "origin": command.origin,
+            "committedAt": now,
+            "result": result,
+            "duplicate": false,
+        });
+        conn.execute(
+            "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now)],
+        )?;
+        conn.execute(
+            "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
+            params![command.device_id, i64_of(now)],
+        )?;
+        Ok(receipt)
+    }
+
+    /// An offline envelope (held by the relay or retried directly by the phone).
+    fn envelope_ingest(&self, frame: &[u8]) -> Result<Value> {
+        let now = self.now();
+        let host_id = self.host_id()?;
+        let parsed = sealed::parse(frame)?;
+        if parsed.purpose != Purpose::PhoneToHost {
+            return Err(SaqrError::invalid(
+                codes::ENVELOPE_PURPOSE,
+                "not a phone-to-host envelope",
+            ));
+        }
+        if parsed.header.host_id != host_id {
+            return Err(SaqrError::invalid(
+                codes::ENVELOPE_ROUTING,
+                "the envelope is addressed to another host",
+            ));
+        }
+        let command_id = parsed
+            .header
+            .command_id
+            .clone()
+            .filter(|_| parsed.header.holdable)
+            .ok_or_else(|| {
+                SaqrError::invalid(
+                    codes::ENVELOPE_MALFORMED,
+                    "offline envelopes must be holdable commands",
+                )
+            })?;
+        let device_id = parsed.header.device_id.clone();
+        let (device, secret) = {
+            let conn = self.db()?;
+            let device = load_device(&conn, &device_id)?.ok_or_else(|| {
+                SaqrError::forbidden(
+                    codes::DEVICE_UNKNOWN,
+                    "this device is not paired with the host",
+                )
+            })?;
+            check_admission(&device)?;
+            let secret = self.envelope_secret(&conn, &device_id, u64::from(parsed.epoch), now)?;
+            (device, secret)
+        };
+        let plain = parsed.open(&secret, now)?; // authenticate before parsing the command
+        let body: Value = serde_json::from_slice(&plain).map_err(|_| {
+            SaqrError::invalid(codes::ENVELOPE_MALFORMED, "envelope body is not JSON")
+        })?;
+        let same = |k: &str, expected: &str| body.get(k).and_then(Value::as_str) == Some(expected);
+        if !same("hostId", &host_id)
+            || !same("deviceId", &device_id)
+            || !same("commandId", &command_id)
+            || body.get("expiresAt").and_then(Value::as_u64) != Some(parsed.expires_at_ms)
+        {
+            return Err(SaqrError::invalid(
+                codes::ENVELOPE_ROUTING,
+                "the envelope body does not match its routing",
+            ));
+        }
+        let generation = body
+            .get("expectedGeneration")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                SaqrError::invalid(
+                    codes::ENVELOPE_MALFORMED,
+                    "the envelope lacks an expected generation",
+                )
+            })?;
+        let method = str_param(&body, "method")?.to_owned();
+        allowlist::check_offline(&method)?;
+        let receipt = self.commit(
+            &RemoteCommand {
+                device_id: device_id.clone(),
+                command_id: command_id.clone(),
+                method,
+                params: body.get("params").cloned().unwrap_or(Value::Null),
+                origin: Origin::Held,
+                generation,
+            },
+            now,
+        )?;
+        let duplicate = receipt["duplicate"].as_bool().unwrap_or(false);
+        // A host-to-phone sealed copy of the receipt (opaque to the relay).
+        let sealed_receipt = {
+            let conn = self.db()?;
+            let current = self.envelope_secret(&conn, &device_id, device.envelope_epoch, now)?;
+            let header = FrameHeader {
+                v: 1,
+                host_id: host_id.clone(),
+                device_id: device_id.clone(),
+                frame_type: FrameType::Response,
+                holdable: false,
+                command_id: Some(command_id.clone()),
+                dedupe_key: None,
+            };
+            let epoch = u32::try_from(device.envelope_epoch).unwrap_or(u32::MAX);
+            sealed::seal(
+                &current,
+                &header,
+                Purpose::HostToPhone,
+                epoch,
+                now + 24 * 60 * 60 * 1000,
+                &serde_json::to_vec(&receipt).unwrap_or_default(),
+            )?
+        };
+        let dedupe_key = parsed.header.dedupe_key().unwrap_or(&command_id).to_owned();
+        Ok(json!({
+            "receipt": receipt,
+            "duplicate": duplicate,
+            "ack": {"t": "ack", "acks": [{"deviceId": device_id, "dedupeKey": dedupe_key}]},
+            "sealedReceipt": b64url(&sealed_receipt),
+        }))
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Revocation and push hints (D7-1)
+    // ------------------------------------------------------------------------------------
+
+    fn revoke(&self, device_id: &str) -> Result<Value> {
+        let now = self.now();
+        let mut conn = self.db()?;
+        let tx = conn.transaction()?;
+        let device = load_device(&tx, device_id)?
+            .ok_or_else(|| SaqrError::not_found(codes::DEVICE_UNKNOWN, "no such device"))?;
+        if device.status == "revoked" {
+            return Ok(
+                json!({"deviceId": device_id, "status": "revoked", "generation": device.generation, "alreadyRevoked": true, "sessionsClosed": 0}),
+            );
+        }
+        let fenced = device.generation;
+        let generation = fenced + 1;
+        tx.execute(
+            "UPDATE devices SET status = 'revoked', revoked_at = ?2, generation = ?3, push_enabled = 0 WHERE device_id = ?1",
+            params![device_id, i64_of(now), i64_of(generation)],
+        )?;
+        // Crypto-shred: held envelopes for this device can never be opened again.
+        tx.execute(
+            "DELETE FROM envelope_keys WHERE device_id = ?1",
+            [device_id],
+        )?;
+        tx.execute(
+            "UPDATE pairing_requests SET status = 'revoked', decided_at = ?2 WHERE device_id = ?1 AND status = 'pending'",
+            params![device_id, i64_of(now)],
+        )?;
+        let allowlist_generation = meta_bump(&tx, "allowlist_generation")?;
+        emit(
+            &tx,
+            "DEVICE.ACCESS.REVOKED",
+            json!({"device_id": device_id, "status": "revoked", "revokedAt": now, "generation": generation, "fencedGeneration": fenced}),
+            Some(device_id),
+        )?;
+        let sync = allowlist_sync(&tx, allowlist_generation)?;
+        tx.commit()?;
+        // Authoritative fence committed; now close live sessions and forget DPoP state.
+        let sessions_closed = {
+            let mut mem = self.mem()?;
+            let before = mem.sessions.len();
+            mem.sessions.retain(|_, s| s.device_id != device_id);
+            mem.replay.forget(&device.jkt);
+            before - mem.sessions.len()
+        };
+        Ok(json!({
+            "deviceId": device_id,
+            "status": "revoked",
+            "generation": generation,
+            "fencedGeneration": fenced,
+            "sessionsClosed": sessions_closed,
+            "pushStopped": true,
+            "purgePlan": {
+                "retryable": true,
+                "relay": [{"t": "allowlist.revoke", "deviceId": device_id}, sync],
+            },
+        }))
+    }
+
+    /// A content-free `{ wakeCode }` hint for an admitted device (never for revoked ones).
+    fn wake_hint(&self, device_id: &str) -> Result<Value> {
+        let conn = self.db()?;
+        let device = load_device(&conn, device_id)?
+            .ok_or_else(|| SaqrError::not_found(codes::DEVICE_UNKNOWN, "no such device"))?;
+        check_admission(&device)?;
+        if !device.push_enabled {
+            return Err(SaqrError::forbidden(
+                codes::DEVICE_REVOKED,
+                "push hints are disabled for this device",
+            ));
+        }
+        Ok(json!({"deviceId": device_id, "payload": {"wakeCode": random_id::<16>()}}))
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Recovery (D7-6)
+    // ------------------------------------------------------------------------------------
+
+    fn backup_export(&self, p: &Value) -> Result<Value> {
+        let passphrase = Zeroizing::new(str_param(p, "passphrase")?.to_owned());
+        let params = match p.get("params") {
+            Some(v) if !v.is_null() => serde_json::from_value::<KdfParams>(v.clone())
+                .map_err(|_| bad_params("`params` is malformed"))?,
+            _ => self.cfg.backup_params,
+        };
+        let include_registry = bool_param(p, "includeRegistry");
+        let now = self.now();
+        let conn = self.db()?;
+        let registry = if include_registry {
+            let generation = meta_u64(&conn, "allowlist_generation")?;
+            let devices: Vec<RegistryDevice> = {
+                let mut stmt = conn.prepare(&format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE status = 'active' ORDER BY device_id"))?;
+                let rows = stmt.query_map([], device_from_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|d| RegistryDevice {
+                        device_id: d.device_id,
+                        label: d.label,
+                        platform: d.platform,
+                        jkt: d.jkt,
+                        signing_public: d.signing_public,
+                        noise_public: d.noise_public,
+                        generation: d.generation,
+                    })
+                    .collect()
+            };
+            Some(self.with_identity(|i| RegistrySnapshot::sign(i, generation, now, devices))?)
+        } else {
+            None
+        };
+        let container = {
+            let id = self.identity.read().map_err(|_| poisoned())?;
+            backup::export(&id, registry, &passphrase, params, now)?
+        };
+        let host_id = self.host_id()?;
+        emit(
+            &conn,
+            "REMOTE.BACKUP.EXPORTED",
+            json!({"hostId": host_id, "includesRegistry": include_registry, "bytes": container.len(), "params": params}),
+            None,
+        )?;
+        Ok(json!({
+            "container": b64url(&container),
+            "bytes": container.len(),
+            "params": params,
+            "hostId": host_id,
+            "includesRegistry": include_registry,
+        }))
+    }
+
+    fn backup_restore(&self, p: &Value) -> Result<Value> {
+        let container = bytes_param(p, "container")?;
+        let passphrase = Zeroizing::new(str_param(p, "passphrase")?.to_owned());
+        let restore_registry = bool_param(p, "restoreRegistry");
+        let bundle = backup::open(&container, &passphrase)?;
+        let preview = json!({
+            "hostId": bundle.identity.host_id(),
+            "signingFingerprint": bundle.identity.signing_fingerprint(),
+            "noiseFingerprint": bundle.identity.noise_fingerprint(),
+            "createdAt": bundle.created_at_ms,
+            "includesRegistry": bundle.registry.is_some(),
+        });
+        if !bool_param(p, "confirm") {
+            return Err(SaqrError::invalid(
+                codes::BACKUP_CONFIRM,
+                "restoring replaces this host's identity; confirm locally to continue",
+            )
+            .with_data(preview));
+        }
+        let registry = if restore_registry {
+            let r = bundle.registry.clone().ok_or_else(|| {
+                SaqrError::invalid(
+                    codes::BACKUP_REGISTRY,
+                    "this backup has no approval registry",
+                )
+            })?;
+            r.verify(&bundle.identity)?;
+            Some(r)
+        } else {
+            None
+        };
+        let now = self.now();
+        let mut conn = self.db()?;
+        let tx = conn.transaction()?;
+        let old_epoch: i64 = tx.query_row(
+            "SELECT identity_epoch FROM host_identity WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let identity_epoch = u64_of(old_epoch) + 1;
+        store_identity(&tx, &self.root, &bundle.identity, identity_epoch, now)?;
+        // Old routing tokens and live session keys die with the old epoch.
+        let routing_epoch = meta_bump(&tx, "routing_epoch")?;
+        tx.execute(
+            "UPDATE invitations SET consumed_at = ?1 WHERE consumed_at IS NULL",
+            [i64_of(now)],
+        )?;
+        tx.execute("UPDATE pairing_requests SET status = 'superseded', decided_at = ?1 WHERE status = 'pending'", [i64_of(now)])?;
+        let existing: Vec<DeviceRow> = {
+            let mut stmt = tx.prepare(&format!("SELECT {DEVICE_COLUMNS} FROM devices"))?;
+            let rows = stmt.query_map([], device_from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut restored = 0usize;
+        let mut repair = 0usize;
+        tx.execute("DELETE FROM envelope_keys", [])?;
+        let in_registry = |d: &DeviceRow| {
+            registry.as_ref().and_then(|r| {
+                r.devices.iter().find(|x| {
+                    x.device_id == d.device_id && x.noise_public == d.noise_public && x.jkt == d.jkt
+                })
+            })
+        };
+        for d in &existing {
+            if d.status == "revoked" {
+                continue; // revocations survive a restore
+            }
+            let generation = d.generation + 1;
+            let epoch = d.envelope_epoch + 1;
+            if in_registry(d).is_some() {
+                tx.execute(
+                    "UPDATE devices SET status = 'active', generation = ?2, envelope_epoch = ?3, repair_required = 0 WHERE device_id = ?1",
+                    params![d.device_id, i64_of(generation), i64_of(epoch)],
+                )?;
+                self.provision_envelope(&tx, &d.device_id, epoch, now)?;
+                emit(
+                    &tx,
+                    "DEVICE.ACCESS.RESTORED",
+                    json!({"device_id": d.device_id, "status": "active", "generation": generation}),
+                    Some(&d.device_id),
+                )?;
+                restored += 1;
+            } else {
+                tx.execute(
+                    "UPDATE devices SET status = 'repair_required', generation = ?2, envelope_epoch = ?3, repair_required = 1, push_enabled = 0 WHERE device_id = ?1",
+                    params![d.device_id, i64_of(generation), i64_of(epoch)],
+                )?;
+                emit(
+                    &tx,
+                    "DEVICE.ACCESS.RESTORED",
+                    json!({"device_id": d.device_id, "status": "repair_required", "generation": generation}),
+                    Some(&d.device_id),
+                )?;
+                repair += 1;
+            }
+        }
+        // Registry devices unknown to this (fresh) host are re-admitted from the verified snapshot.
+        if let Some(r) = &registry {
+            for x in &r.devices {
+                if existing.iter().any(|d| d.device_id == x.device_id) {
+                    continue;
+                }
+                let generation = x.generation + 1;
+                tx.execute(
+                    &format!("INSERT INTO devices ({DEVICE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, NULL, NULL, 1, 1, 0)"),
+                    params![x.device_id, x.label, x.platform, x.jkt, x.signing_public, x.noise_public, i64_of(generation), i64_of(now)],
+                )?;
+                self.provision_envelope(&tx, &x.device_id, 1, now)?;
+                emit(
+                    &tx,
+                    "DEVICE.ACCESS.RESTORED",
+                    json!({"device_id": x.device_id, "status": "active", "generation": generation}),
+                    Some(&x.device_id),
+                )?;
+                restored += 1;
+            }
+        }
+        let allowlist_generation = meta_bump(&tx, "allowlist_generation")?;
+        emit(
+            &tx,
+            "REMOTE.IDENTITY.RESTORED",
+            json!({"hostId": bundle.identity.host_id(), "identityEpoch": identity_epoch, "routingEpoch": routing_epoch, "devicesRestored": restored, "devicesRequiringRepair": repair}),
+            None,
+        )?;
+        let sync = allowlist_sync(&tx, allowlist_generation)?;
+        tx.commit()?;
+        let sessions_closed = {
+            let mut mem = self.mem()?;
+            let n = mem.sessions.len();
+            mem.sessions.clear();
+            mem.replay = ReplayCache::new(
+                self.cfg.dpop_max_age_ms + self.cfg.dpop_future_skew_ms,
+                1024,
+                4096,
+            );
+            n
+        };
+        *self.identity.write().map_err(|_| poisoned())? = bundle.identity;
+        let mut out = preview;
+        out["identityEpoch"] = json!(identity_epoch);
+        out["routingEpoch"] = json!(routing_epoch);
+        out["devicesRestored"] = json!(restored);
+        out["devicesRequiringRepair"] = json!(repair);
+        out["sessionsClosed"] = json!(sessions_closed);
+        out["relay"] = json!([sync]);
+        Ok(out)
+    }
+}
+
+/// Admission: active, not awaiting re-pair.
+fn check_admission(d: &DeviceRow) -> Result<()> {
+    match d.status.as_str() {
+        "active" if !d.repair_required => Ok(()),
+        "revoked" => Err(SaqrError::forbidden(
+            codes::DEVICE_REVOKED,
+            "this device was revoked; pair again",
+        )),
+        _ => Err(SaqrError::forbidden(
+            codes::DEVICE_REPAIR_REQUIRED,
+            "the host identity was restored; pair this device again",
+        )),
+    }
+}
+
+/// The relay `allowlist.sync` control message for the current registry.
+fn allowlist_sync(conn: &Connection, generation: u64) -> Result<Value> {
+    let mut stmt = conn.prepare("SELECT device_id, jkt FROM devices WHERE status = 'active' AND repair_required = 0 ORDER BY device_id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(json!({"deviceId": r.get::<_, String>(0)?, "jkt": r.get::<_, String>(1)?}))
+    })?;
+    let devices: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
+    Ok(json!({"t": "allowlist.sync", "generation": generation, "devices": devices}))
+}
+
+fn identity_from_secrets(host_id: &str, secrets: &[u8]) -> Result<HostIdentity> {
+    if secrets.len() != 64 {
+        return Err(SaqrError::internal(
+            "stored host identity has the wrong length",
+        ));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    let mut noise = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&secrets[..32]);
+    noise.copy_from_slice(&secrets[32..]);
+    Ok(HostIdentity::from_secrets(host_id, &seed, &noise))
+}
+
+fn store_identity(
+    conn: &Connection,
+    root: &RootKey,
+    id: &HostIdentity,
+    epoch: u64,
+    now: u64,
+) -> Result<()> {
+    let (seed, noise) = id.secret_parts();
+    let mut both = Zeroizing::new(Vec::with_capacity(64));
+    both.extend_from_slice(seed.as_slice());
+    both.extend_from_slice(noise.as_slice());
+    let wrapped = root.wrap(&ctx_identity(id.host_id(), epoch), &both)?;
+    conn.execute(
+        "INSERT INTO host_identity (id, host_id, signing_public, noise_public, wrapped_secrets, identity_epoch, created_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (id) DO UPDATE SET host_id = excluded.host_id, signing_public = excluded.signing_public,
+           noise_public = excluded.noise_public, wrapped_secrets = excluded.wrapped_secrets,
+           identity_epoch = excluded.identity_epoch, created_at = excluded.created_at",
+        params![id.host_id(), b64url(&id.signing_public()), b64url(&id.noise_public()), wrapped, i64_of(epoch), i64_of(now)],
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_dir(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir(_path: &std::path::Path) {}

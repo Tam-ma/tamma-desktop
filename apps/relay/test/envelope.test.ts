@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { decodeEnvelopeHeader, encodeEnvelope, ENVELOPE_PREFIX_BYTES } from "../src/envelope.js";
-import { MAX_FRAME_BYTES, MAX_HEADER_BYTES } from "../src/protocol.js";
+import { decodeEnvelopeHeader, encodeEnvelope, ENVELOPE_PREFIX_BYTES } from "@tamma/saqr-protocol/envelope";
+import { MAX_FRAME_BYTES, MAX_HEADER_BYTES } from "@tamma/saqr-protocol/protocol";
 import { fakeCiphertext, makeFrame } from "./harness/frames.js";
 
 const HOST = "host-aaaaaaaaaaaaaaaa";

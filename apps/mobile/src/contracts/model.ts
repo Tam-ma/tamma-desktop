@@ -10,7 +10,7 @@
  * (MOBILE-REMOTE-AND-E2EE-RELAY §6, owner decision).
  */
 
-export type RouteKind = "lan" | "tailscale" | "relay";
+export type RouteKind = "lan" | "tailscale" | "tunnel" | "relay";
 export type SurfaceKind = "desktop" | "mobile" | "cli" | "saas" | "orc";
 
 // ---------------------------------------------------------------------------

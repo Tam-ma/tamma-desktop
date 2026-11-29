@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { decodeEnvelopeHeader } from "../src/envelope.js";
+import { decodeEnvelopeHeader } from "@tamma/saqr-protocol/envelope";
 import { RelayHarness, type TestClient } from "./harness/runtime.js";
 import { connectDevice, deviceFrame, reconnectHost, registerDevice, startHost } from "./harness/scenario.js";
 

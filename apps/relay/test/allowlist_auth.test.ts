@@ -1,7 +1,7 @@
 /** AC10 — ingress auth: DPoP refusal, allowlist enforcement, revocation, stale-mirror fail-closed. */
 import { describe, expect, it } from "vitest";
 
-import { INTERNAL_HEADERS } from "../src/host-do.js";
+import { INTERNAL_HEADERS } from "@tamma/saqr-relay/host-do";
 import { freshJti, makeDpopProof, makeKey } from "./harness/keys.js";
 import { RelayHarness } from "./harness/runtime.js";
 import { connectDevice, reconnectHost, registerDevice, startHost, syncAllowlist } from "./harness/scenario.js";
@@ -129,7 +129,7 @@ describe("AC10 ingress authentication and allowlist", () => {
     });
     expect(await h.connect({ role: "device", hostId: "bad!", key, deviceId: "phone-001" })).toMatchObject({ status: 400, code: "BAD_REQUEST" });
     expect(await h.connect({ role: "device", hostId: s.hostId, key })).toMatchObject({ status: 400, code: "BAD_REQUEST" });
-    const { handleRequest } = await import("../src/worker.js");
+    const { handleRequest } = await import("@tamma/saqr-relay/worker");
     const notFound = await handleRequest(new Request(`${h.origin}/nope`), h.env, { now: h.now });
     expect(notFound.status).toBe(404);
     const health = await handleRequest(new Request(`${h.origin}/healthz`), h.env, { now: h.now });

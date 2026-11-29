@@ -14,7 +14,7 @@ import { formatAge, formatClock } from "../core/time";
 import { PAIRING_FAILURE_COPY, type PairingStage } from "../pairing/session";
 import { NOTIFICATION_CATEGORIES, type NotificationCategory, type NotificationPrefs } from "../push/evaluate";
 import type { QueueItem } from "../queue/engine";
-import { QUEUE_STATE_COPY } from "../queue/states";
+import { QUEUE_STATE_COPY } from "@tamma/saqr-protocol/queue";
 import type { ConnectionIndicator } from "../transport/connectionView";
 import { CLOUD_DICTATION_PRIVACY_COPY, type VoicePrefs } from "../voice/voicePrompt";
 
@@ -26,7 +26,7 @@ const CATEGORY_LABEL: Readonly<Record<NotificationCategory, string>> = {
   "workflow-done": "Workflow settled",
 };
 
-const ROUTE_LABEL = { lan: "LAN", tailscale: "Tailscale", relay: "E2EE Relay" } as const;
+const ROUTE_LABEL = { lan: "LAN", tailscale: "Tailscale", tunnel: "Cloudflare Tunnel", relay: "E2EE Relay" } as const;
 
 export interface PairingVM {
   readonly stageLabel: string;

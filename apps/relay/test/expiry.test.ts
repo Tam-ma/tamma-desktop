@@ -1,7 +1,7 @@
 /** AC6 — honest hold states, 24 h expiry receipts, host audit list, receipt pruning. */
 import { describe, expect, it } from "vitest";
 
-import { HOLD_TTL_MS } from "../src/protocol.js";
+import { HOLD_TTL_MS } from "@tamma/saqr-protocol/protocol";
 import { RelayHarness } from "./harness/runtime.js";
 import { connectDevice, deviceFrame, reconnectHost, registerDevice, startHost, syncAllowlist } from "./harness/scenario.js";
 
@@ -56,7 +56,7 @@ describe("AC6 honest hold states and expiry", () => {
   });
 
   it("paginates the full hold-state listing (50 per page)", async () => {
-    const h = new RelayHarness({ limits: { rate: { ...(await import("../src/protocol.js")).DEFAULT_LIMITS.rate, deviceHoldable: { ratePerSec: 1000, burst: 1000 } } } });
+    const h = new RelayHarness({ limits: { rate: { ...(await import("@tamma/saqr-protocol/protocol")).DEFAULT_LIMITS.rate, deviceHoldable: { ratePerSec: 1000, burst: 1000 } } } });
     const s = await startHost(h);
     await registerDevice(s, "phone-001");
     await s.host.close();
