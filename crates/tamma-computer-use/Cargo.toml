@@ -1,0 +1,23 @@
+[package]
+name = "tamma-computer-use"
+description = "Standalone native runtime brokers (Epic D11): dual-mode persistent browser profiles and preview sessions with an external CDP/extension bridge, pinned iOS/Android device sessions with a latest-frame queue, governed OS computer-use with expiring safety leases, human auto-pause and a global kill switch, and typed Xcode/SwiftPM automation with human signing escalation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

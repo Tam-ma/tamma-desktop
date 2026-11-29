@@ -1678,6 +1678,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-computer-use"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "tamma-connectors"
 version = "0.1.0"
 dependencies = [
@@ -1878,6 +1891,7 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
+ "tamma-computer-use",
  "tamma-connectors",
  "tamma-core",
  "tamma-git",

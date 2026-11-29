@@ -69,6 +69,14 @@ pub struct DaemonConfig {
     /// Tamma Saqr settings (default `TAMMA_HOME/saqr`). Authorized remote commands commit
     /// to the event store under the device's remote principal.
     pub saqr: tamma_saqr::SaqrConfig,
+    /// Native runtime settings (Epic D11; default `TAMMA_HOME/native`, platform backends).
+    pub native: tamma_computer_use::RuntimeConfig,
+    /// The consent-surface executable (the Desktop app binary). Human approval for native
+    /// methods is accepted only from peers running exactly this executable; `None` (default)
+    /// disables human consent, so every consent-gated native call is refused.
+    pub native_consent_executable: Option<PathBuf>,
+    /// D2-6 self-healing thresholds and watchdog period.
+    pub health: crate::telemetry::HealthConfig,
 }
 
 impl DaemonConfig {
@@ -89,6 +97,9 @@ impl DaemonConfig {
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
+            native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
+            native_consent_executable: None,
+            health: crate::telemetry::HealthConfig::default(),
             state_root,
         }
     }
@@ -217,6 +228,20 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     .await;
     server_state.lawh = open_lawh(&store, &config, server_state.workflows.clone()).await;
     server_state.saqr = open_saqr(&store, &config).await;
+    server_state.native = open_native(&store, &config).await;
+    server_state.native_consent_executable = config
+        .native_consent_executable
+        .as_ref()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    if server_state.native.is_some() && server_state.native_consent_executable.is_some() {
+        match crate::ipc::ConsentProof::mint(&config.native.state_root) {
+            Ok(proof) => server_state.native_consent = proof,
+            Err(e) => {
+                tracing::warn!(error = %e.kind(), "consent attestation unavailable; native calls stay agent-only")
+            }
+        }
+    }
+    server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
@@ -226,6 +251,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let Some(wf) = state.workflows.clone() {
         start_workflow_background(wf, config.schedule_tick, shutdown.clone());
     }
+    start_watchdog(
+        state.clone(),
+        config.health.watchdog_interval,
+        shutdown.clone(),
+    );
     tracing::info!(pid = info.pid, endpoint = %info.endpoint.display(), store_id = %info.store_id, "tammad ready");
     let task = tokio::spawn(serve(state, listener, lock, config));
     Ok(RunningDaemon {
@@ -540,6 +570,67 @@ fn start_workflow_background(
                         if let Err(e) = wf.schedule_tick() {
                             tracing::warn!(error = %e, "schedule tick failed");
                         }
+                    })
+                    .await;
+                }
+            }
+        }
+    });
+}
+
+/// Opens the native runtime with a synchronous DCB audit sink, then reconciles GUI effects
+/// that were admitted before a crash but never got an outcome.
+async fn open_native(
+    store: &Store,
+    config: &DaemonConfig,
+) -> Option<Arc<tamma_computer_use::NativeRuntime>> {
+    let cfg = config.native.clone();
+    let store = store.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        let runtime = tamma_computer_use::NativeRuntime::open(
+            cfg,
+            crate::ipc::native_store_sink(store.clone()),
+        )?;
+        crate::ipc::native_reconcile_at_start(&runtime, &store);
+        Ok::<_, tamma_computer_use::CuError>(runtime)
+    })
+    .await;
+    match opened {
+        Ok(Ok(runtime)) => Some(Arc::new(runtime)),
+        Ok(Err(e)) => {
+            tracing::warn!(
+                code = e.code,
+                "native runtime unavailable: state failed to open"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "native runtime startup task failed");
+            None
+        }
+    }
+}
+
+/// The D2-6 watchdog: periodic health checks that heal what is healable.
+fn start_watchdog(state: Arc<ServerState>, period: Option<Duration>, shutdown: CancellationToken) {
+    let Some(period) = period else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let state = state.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let inputs = crate::telemetry::HealthInputs {
+                            store: &state.store,
+                            native: state.native.as_deref(),
+                        };
+                        state.health.watchdog_tick(&inputs);
                     })
                     .await;
                 }

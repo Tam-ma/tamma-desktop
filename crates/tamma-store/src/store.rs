@@ -21,6 +21,7 @@ use crate::error::{Result, StoreError};
 use crate::migrations;
 use crate::projection;
 use crate::query::{self, EventPage, EventQuery, Snapshot, SyncResponse};
+use crate::telemetry::{CheckpointMode, CheckpointReport, StatsState, StoreTelemetry};
 
 /// `PRAGMA synchronous` level for the writer connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +139,8 @@ struct Inner {
     hints: broadcast::Sender<Seq>,
     blobs: BlobFiles,
     reconcile: ReconcileReport,
+    stats: Arc<Mutex<StatsState>>,
+    last_checkpoint: Mutex<Option<CheckpointReport>>,
 }
 
 impl Drop for Inner {
@@ -232,6 +235,8 @@ impl Store {
                 hints,
                 blobs,
                 reconcile,
+                stats: Arc::new(Mutex::new(StatsState::default())),
+                last_checkpoint: Mutex::new(None),
             }),
         })
     }
@@ -313,8 +318,13 @@ impl Store {
     pub fn append(&self, mut req: AppendRequest) -> Result<AppendOutcome> {
         append::prepare(&mut req)?;
         let hints = self.inner.hints.clone();
+        let stats = self.inner.stats.clone();
         self.on_writer(move |conn| {
+            let started = std::time::Instant::now();
             let outcome = append::commit(conn, &req)?;
+            if !outcome.events.is_empty() {
+                lock(&stats).record(outcome.events.len() as u64, started.elapsed());
+            }
             if let Some(last) = outcome.events.last() {
                 let _ = hints.send(last.seq);
             }
@@ -421,6 +431,73 @@ impl Store {
             checkpoint_log_frames: log,
             checkpoint_checkpointed_frames: ckpt,
             live_expendable_blob_bytes: u64::try_from(live_expendable).unwrap_or(0),
+        })
+    }
+
+    fn sidecar_bytes(&self, suffix: &str) -> u64 {
+        let mut p = self.inner.db_path.clone().into_os_string();
+        p.push(suffix);
+        std::fs::metadata(PathBuf::from(p)).map_or(0, |m| m.len())
+    }
+
+    /// Current WAL file size in bytes.
+    pub fn wal_bytes(&self) -> u64 {
+        self.sidecar_bytes("-wal")
+    }
+
+    /// Runs a WAL checkpoint on the writer thread (serialized with appends).
+    pub fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointReport> {
+        let before = self.wal_bytes();
+        let started = std::time::Instant::now();
+        let (busy, log, ckpt): (i64, i64, i64) = self.on_writer(move |c| {
+            Ok(c.query_row(mode.pragma(), [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+        })?;
+        let report = CheckpointReport {
+            mode,
+            busy: busy != 0,
+            log_frames: log,
+            checkpointed_frames: ckpt,
+            wal_bytes_before: before,
+            wal_bytes_after: self.wal_bytes(),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            at: tamma_core::now_rfc3339(),
+        };
+        *lock(&self.inner.last_checkpoint) = Some(report.clone());
+        Ok(report)
+    }
+
+    /// `PRAGMA quick_check` on a read connection.
+    pub fn quick_check(&self) -> Result<bool> {
+        self.read(|c| {
+            let v: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            Ok(v.eq_ignore_ascii_case("ok"))
+        })
+    }
+
+    /// Structured resource telemetry (no checkpoint side effects).
+    pub fn telemetry(&self) -> Result<StoreTelemetry> {
+        let (head, count, page_size, page_count, freelist) = self.read(|c| {
+            let head = query::head(c)?;
+            let count: i64 = c.query_row("SELECT COUNT(*) FROM dcb_events", [], |r| r.get(0))?;
+            let page_size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            let page_count: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let freelist: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            Ok((head, count, page_size, page_count, freelist))
+        })?;
+        let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
+        Ok(StoreTelemetry {
+            store_id: self.inner.store_id.clone(),
+            head,
+            event_count: to_u64(count),
+            db_bytes: std::fs::metadata(&self.inner.db_path).map_or(0, |m| m.len()),
+            wal_bytes: self.wal_bytes(),
+            shm_bytes: self.sidecar_bytes("-shm"),
+            page_size: to_u64(page_size),
+            page_count: to_u64(page_count),
+            freelist_pages: to_u64(freelist),
+            appends: lock(&self.inner.stats).snapshot(),
+            last_checkpoint: lock(&self.inner.last_checkpoint).clone(),
+            writer_queue_capacity: self.inner.config.writer_queue,
         })
     }
 
