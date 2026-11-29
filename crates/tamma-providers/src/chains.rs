@@ -332,6 +332,8 @@ pub enum Exclusion {
     SameVendorRotation {
         vendor: String,
     },
+    /// The turn carries a tool allowlist / turn budget this account's driver cannot enforce.
+    RestrictionsUnenforced,
 }
 
 impl Exclusion {
@@ -371,6 +373,11 @@ pub trait Oracle {
     /// Budget admission check for a paid candidate (`Err(detail)` when denied).
     fn budget(&self, instance: &ProviderInstance, model: &str) -> Result<(), String>;
     fn now_ms(&self) -> i64;
+    /// Whether `instance` can enforce the turn's tool allowlist / turn budget (always `true`
+    /// for an unrestricted turn).
+    fn enforces_restrictions(&self, _instance: &ProviderInstance) -> bool {
+        true
+    }
 }
 
 /// Context of an automatic switch away from `from` (enables the vendor guard).
@@ -413,6 +420,9 @@ pub fn evaluate(
                     }
                     if !inst.driver.is_known() {
                         ex.push(Exclusion::UnknownDriver);
+                    }
+                    if !oracle.enforces_restrictions(inst) {
+                        ex.push(Exclusion::RestrictionsUnenforced);
                     }
                     if !inst.models.is_empty() && !inst.models.contains(&e.model) {
                         ex.push(Exclusion::ModelNotServed);

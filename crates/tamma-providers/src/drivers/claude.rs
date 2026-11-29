@@ -660,14 +660,28 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
 }
 
 /// Drives one turn over `peer`. `opening` frames are written first (the prompt or `start`).
+#[cfg(test)]
 pub(crate) fn drive_session(
-    mut peer: Peer,
+    peer: Peer,
     wire: &dyn Wire,
     opening: &[Value],
     exec: &TurnExecutionContext,
     limits: SessionLimits,
 ) -> Result<TurnOutcome, ProviderError> {
-    let result = drive_inner(&mut peer, wire, opening, exec, limits);
+    drive_session_restricted(peer, wire, opening, exec, limits, None)
+}
+
+/// [`drive_session`] with a tool allowlist: approval requests for any tool outside
+/// `allowed_tools` are denied by the driver itself, before the operator's handler is asked.
+pub(crate) fn drive_session_restricted(
+    mut peer: Peer,
+    wire: &dyn Wire,
+    opening: &[Value],
+    exec: &TurnExecutionContext,
+    limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
+) -> Result<TurnOutcome, ProviderError> {
+    let result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
     match &result {
         Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
         Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
@@ -681,6 +695,7 @@ fn drive_inner(
     opening: &[Value],
     exec: &TurnExecutionContext,
     limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
 ) -> Result<TurnOutcome, ProviderError> {
     let started = Instant::now();
     for frame in opening {
@@ -747,6 +762,8 @@ fn drive_inner(
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
                     let decision = if interrupted_at.is_some() {
                         ApprovalDecision::deny("the turn is being cancelled")
+                    } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
+                        ApprovalDecision::deny("the tool is not in this turn's allowlist")
                     } else if session_allowed.contains(&req.tool_name) {
                         ApprovalDecision::AllowOnce
                     } else {
@@ -901,6 +918,7 @@ impl ClaudeDriver {
                 "forking requires a native session to fork from",
             ));
         }
+        crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
         let prompt = Self::prompt(req);
@@ -920,6 +938,23 @@ impl ClaudeDriver {
                     if req.fork_session {
                         args.push("--fork-session".into());
                     }
+                }
+                if let Some(n) = req.max_turns {
+                    args.push(format!("--max-turns={n}"));
+                }
+                if let Some(tools) = &req.allowed_tools {
+                    // `--tools` limits which built-in tools exist at all (`""` = none);
+                    // `--allowedTools` pre-approves exactly those. Anything else (e.g. an MCP
+                    // tool) still asks over stdio and is denied by the session gate.
+                    let list = tools.join(",");
+                    args.push("--tools".into());
+                    args.push(list.clone());
+                    if !tools.is_empty() {
+                        args.push("--allowedTools".into());
+                        args.push(list);
+                    }
+                    // Only Tamma's per-session MCP config, never project/user MCP servers.
+                    args.push("--strict-mcp-config".into());
                 }
                 let mcp_file = if servers.is_empty() {
                     None
@@ -954,7 +989,7 @@ impl ClaudeDriver {
                     (bridge, Vec::new())
                 };
                 let claude_binary = absolute_config_path(&ctx.instance, "binary");
-                let start = json!({
+                let mut start = json!({
                     "type": "start",
                     "protocol": BRIDGE_PROTOCOL_VERSION,
                     "prompt": prompt,
@@ -966,6 +1001,14 @@ impl ClaudeDriver {
                     "claudeBinary": claude_binary,
                     "includePartialMessages": true,
                 });
+                // Sent only on restricted turns: an older bridge rejects the unknown fields
+                // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
+                if let Some(tools) = &req.allowed_tools {
+                    start["allowedTools"] = json!(tools);
+                }
+                if let Some(n) = req.max_turns {
+                    start["maxTurns"] = json!(n);
+                }
                 Ok(Launch {
                     program,
                     args,
@@ -994,6 +1037,10 @@ impl ProviderDriver for ClaudeDriver {
         c.native_fork = true;
         c.handoff_injection = true;
         c.cancellation = true;
+        // `--tools` / `--allowedTools` / `--max-turns` (stream-json) and the SDK's
+        // `tools` / `allowedTools` / `maxTurns` (bridge), plus the session approval gate.
+        c.enforces_tool_allowlist = true;
+        c.enforces_max_turns = true;
         match ClaudeTransport::from_config(&ctx.instance.config) {
             Ok(ClaudeTransport::StreamJson) => c
                 .notes
@@ -1004,6 +1051,8 @@ impl ProviderDriver for ClaudeDriver {
             Err(e) => {
                 c.structured_turns = false;
                 c.streaming = false;
+                c.enforces_tool_allowlist = false;
+                c.enforces_max_turns = false;
                 c.notes.push(e.message);
             }
         }
@@ -1085,12 +1134,13 @@ impl ProviderDriver for ClaudeDriver {
             Ok(p) => p,
             Err(e) => return fail(e),
         };
-        let result = drive_session(
+        let result = drive_session_restricted(
             peer,
             Self::wire(launch.transport),
             &launch.opening,
             exec,
             self.limits,
+            req.allowed_tools.as_deref(),
         );
         // The per-session MCP config lives exactly as long as the session.
         drop(launch.mcp_file);

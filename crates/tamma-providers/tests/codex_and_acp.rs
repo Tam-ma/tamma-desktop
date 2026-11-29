@@ -1598,3 +1598,70 @@ fn acp_registry_requires_a_validated_binary() {
     drop(driver);
     launcher.join();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Turn restrictions (Wave 14D).
+// ---------------------------------------------------------------------------------------------
+
+fn restricted_turns() -> Vec<TurnRequest> {
+    let mut a = turn("m", "go");
+    a.allowed_tools = Some(vec!["read".into()]);
+    a.max_turns = Some(3);
+    let mut b = turn("m", "go");
+    b.allowed_tools = Some(Vec::new());
+    let mut c = turn("m", "go");
+    c.max_turns = Some(1);
+    vec![a, b, c]
+}
+
+#[test]
+fn codex_fails_closed_on_restricted_turns_before_launching() {
+    for transport in ["auto", "app_server", "exec"] {
+        let f = fixture("codex", json!({"transport": transport}));
+        let launcher = MockLauncher::with(Vec::new());
+        let driver = codex(&launcher);
+        let caps = driver.capabilities(&f.ctx);
+        assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
+        for r in restricted_turns() {
+            let (sink, exec) = collecting();
+            let e = driver.run_turn_streaming(&f.ctx, &r, &exec).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Unsupported, "{transport}");
+            assert!(matches!(
+                sink.events().last(),
+                Some(TurnEvent::TurnFailed(_))
+            ));
+            assert_eq!(
+                driver.fork_session(&f.ctx, &r, &exec).unwrap_err().kind,
+                ErrorKind::Unsupported
+            );
+        }
+        assert!(
+            launcher.launches().is_empty(),
+            "{transport}: nothing launched"
+        );
+    }
+}
+
+#[test]
+fn acp_fails_closed_on_restricted_turns_before_launching() {
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let caps = driver.capabilities(&f.ctx);
+    assert!(caps.structured_turns);
+    assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
+    for r in restricted_turns() {
+        let (sink, exec) = collecting();
+        let e = driver.run_turn_streaming(&f.ctx, &r, &exec).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        assert!(matches!(
+            sink.events().last(),
+            Some(TurnEvent::TurnFailed(_))
+        ));
+        assert_eq!(
+            driver.run_turn(&f.ctx, &r).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+    }
+    assert!(launcher.launches().is_empty(), "nothing launched");
+}

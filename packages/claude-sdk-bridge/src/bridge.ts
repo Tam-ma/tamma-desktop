@@ -61,6 +61,10 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
     ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
     ...(start.cwd === null ? {} : { cwd: start.cwd }),
     ...(start.claudeBinary === null ? {} : { pathToClaudeCodeExecutable: start.claudeBinary }),
+    ...(start.allowedTools === null
+      ? {}
+      : { tools: [...start.allowedTools], allowedTools: [...start.allowedTools] }),
+    ...(start.maxTurns === null ? {} : { maxTurns: start.maxTurns }),
   };
 }
 
@@ -127,8 +131,14 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     for (const id of [...pending.keys()]) settle(id, { behavior: "deny", message });
   };
 
+  const allowlist = start.allowedTools;
   const canUseTool: CanUseTool = (toolName, input, context) =>
     new Promise<PermissionResult>((resolve) => {
+      // Restricted turn: a tool outside the allowlist is denied here, never forwarded.
+      if (allowlist !== null && !allowlist.includes(toolName)) {
+        resolve({ behavior: "deny", message: "the tool is not in this turn's allowlist" });
+        return;
+      }
       nextRequest += 1;
       const requestId = `a${nextRequest}`;
       const timer = setTimeout(

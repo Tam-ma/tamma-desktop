@@ -305,7 +305,19 @@ pub struct TurnSpec {
     /// over `provider.turn.run`.
     #[serde(skip)]
     pub ephemeral: bool,
+    /// Tool allowlist (`Some(vec![])` = no tools; `None` = unrestricted). Only accounts whose
+    /// driver genuinely enforces it are routed to; with none available the turn fails closed
+    /// (`provider_turn.restrictions_unenforced`).
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    /// Hard model-turn budget (`>= 1`), same routing contract as `allowed_tools`.
+    #[serde(default)]
+    pub max_turns: Option<u16>,
 }
+
+/// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
+/// turn.
+pub const RESTRICTIONS_UNENFORCED: &str = "provider_turn.restrictions_unenforced";
 
 /// `provider.routing.chain.set` params.
 #[derive(Debug, Clone, Deserialize)]
@@ -423,6 +435,8 @@ struct EpisodeInput<'a> {
     max_output_tokens: Option<u64>,
     budget_excluded: &'a BTreeSet<String>,
     manual: Option<(&'a str, Option<&'a str>)>,
+    /// Accounts (fold keys) that cannot enforce this turn's restrictions.
+    unenforcing: Option<&'a BTreeSet<String>>,
 }
 
 struct StateOracle<'a> {
@@ -433,9 +447,14 @@ struct StateOracle<'a> {
     input_tokens: u64,
     max_output_tokens: Option<u64>,
     excluded: &'a BTreeSet<String>,
+    unenforcing: Option<&'a BTreeSet<String>>,
 }
 
 impl Oracle for StateOracle<'_> {
+    fn enforces_restrictions(&self, inst: &ProviderInstance) -> bool {
+        self.unenforcing
+            .is_none_or(|u| !u.contains(&inst.instance_id.fold_key()))
+    }
     fn instance(&self, id: &str) -> Option<&ProviderInstance> {
         self.st.registry.get(id)
     }
@@ -508,6 +527,9 @@ fn exclusion_label(e: &Exclusion) -> String {
             required.as_deref().unwrap_or("(untiered)")
         ),
         Exclusion::RoleDenied { role } => format!("denied for `{role}`"),
+        Exclusion::RestrictionsUnenforced => {
+            "cannot enforce the turn's tool allowlist / turn budget".into()
+        }
         Exclusion::OverThreshold {
             used_pct,
             threshold_pct,
@@ -570,6 +592,18 @@ fn suspension(
         decisions: decisions.to_vec(),
         at_ms: now,
     }
+}
+
+/// The structured fail-closed error for a restricted turn no account can enforce.
+fn restrictions_unenforced(attempts: &[Value]) -> HubError {
+    HubError::invalid(
+        "no healthy provider account can enforce this turn's tool allowlist / turn budget",
+    )
+    .with_data(json!({
+        "reason": RESTRICTIONS_UNENFORCED,
+        "error_kind": ErrorKind::Unsupported,
+        "attempts": attempts,
+    }))
 }
 
 fn sel_of(d: &CandidateDecision) -> Selection {
@@ -703,6 +737,7 @@ impl HubState {
             input_tokens: inp.input_tokens,
             max_output_tokens: inp.max_output_tokens,
             excluded: inp.budget_excluded,
+            unenforcing: inp.unenforcing,
         };
         let plain = evaluate(&self.chains, &chain, inp.request, &oracle, None);
         let policy = &chain.policy;
@@ -1705,6 +1740,7 @@ impl ProviderHub {
                 max_output_tokens: None,
                 budget_excluded: &none,
                 manual: None,
+                unenforcing: None,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
                 continue;
@@ -1913,6 +1949,7 @@ impl ProviderHub {
                     .target_instance_id
                     .as_deref()
                     .map(|t| (t, spec.target_model.as_deref())),
+                unenforcing: None,
             },
         )?;
         let mut v = e.view();
@@ -1953,6 +1990,7 @@ impl ProviderHub {
                     .target_instance_id
                     .as_deref()
                     .map(|t| (t, spec.target_model.as_deref())),
+                unenforcing: None,
             },
         )?;
         self.save(inner)?;
@@ -2038,6 +2076,7 @@ impl ProviderHub {
         let input_tokens = spec
             .estimated_input_tokens
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
+        let unenforcing = self.restriction_gate(&spec, &req)?;
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
         let max_rounds = {
@@ -2070,6 +2109,7 @@ impl ProviderHub {
                         max_output_tokens: spec.max_output_tokens,
                         budget_excluded: &budget_excluded,
                         manual: None,
+                        unenforcing: unenforcing.as_ref(),
                     },
                 )?;
                 let mut events = inner.state.episode_events(&e, now, false);
@@ -2145,6 +2185,15 @@ impl ProviderHub {
                 };
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
+                if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
+                    // Defence in depth: routing already excluded non-enforcing accounts, but
+                    // capabilities can change between the gate and dispatch. Never dispatch.
+                    let _ = inner.attempts.finish(&fence);
+                    inner.state.cost.release(&fence.attempt_id);
+                    self.save(inner)?;
+                    self.emit(events);
+                    return Err(restrictions_unenforced(&attempts));
+                }
                 let lineage = inner.state.lineage_mut(&spec.workflow_id).clone();
                 let handoff = lineage.plan(
                     uuid::Uuid::now_v7().to_string(),
@@ -2179,6 +2228,8 @@ impl ProviderHub {
                     max_output_tokens: spec.max_output_tokens,
                     mcp_servers: Vec::new(),
                     fork_session: false,
+                    allowed_tools: spec.allowed_tools.clone(),
+                    max_turns: spec.max_turns,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -2255,6 +2306,69 @@ impl ProviderHub {
             }
         }
         Err(HubError::internal("failover round limit reached"))
+    }
+
+    /// Validates a restricted turn and returns the accounts (fold keys) whose driver cannot
+    /// enforce it — `None` for an unrestricted turn. Fails closed with
+    /// [`RESTRICTIONS_UNENFORCED`] when no usable account in the resolved chain can enforce
+    /// the restrictions. Capabilities are read without the hub lock (they may build contexts).
+    fn restriction_gate(
+        &self,
+        spec: &TurnSpec,
+        req: &RoutingRequest,
+    ) -> Result<Option<BTreeSet<String>>, HubError> {
+        if spec.allowed_tools.is_none() && spec.max_turns.is_none() {
+            return Ok(None);
+        }
+        crate::driver::validate_restrictions(spec.allowed_tools.as_deref(), spec.max_turns)
+            .map_err(|e| {
+                let reason = if spec.max_turns == Some(0) {
+                    "provider_turn.invalid_turn_budget"
+                } else {
+                    "provider_turn.invalid_tool_allowlist"
+                };
+                HubError::invalid(e.message).with_data(json!({ "reason": reason }))
+            })?;
+        let (instances, chain_ids) = {
+            let inner = self.lock();
+            let chain_ids: Vec<String> = inner
+                .state
+                .chains
+                .resolve(req)
+                .map(|c| c.entries.iter().map(|e| e.instance_id.clone()).collect())
+                .unwrap_or_default();
+            let instances: Vec<ProviderInstance> = inner
+                .state
+                .registry
+                .list(false)
+                .into_iter()
+                .cloned()
+                .collect();
+            (instances, chain_ids)
+        };
+        let mut unenforcing = BTreeSet::new();
+        let mut usable = false;
+        for inst in &instances {
+            let enforces = self.context(inst).is_ok_and(|ctx| {
+                self.factory
+                    .driver(inst)
+                    .capabilities(&ctx)
+                    .satisfies(spec.allowed_tools.as_deref(), spec.max_turns)
+            });
+            if !enforces {
+                unenforcing.insert(inst.instance_id.fold_key());
+            } else if inst.enabled
+                && chain_ids
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(inst.instance_id.as_str()))
+            {
+                usable = true;
+            }
+        }
+        if !usable && !chain_ids.is_empty() {
+            return Err(restrictions_unenforced(&[]));
+        }
+        Ok(Some(unenforcing))
     }
 
     fn settle_success(

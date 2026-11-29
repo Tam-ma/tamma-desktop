@@ -6,7 +6,8 @@
  * peer; both sides reject anything they do not understand.
  *
  * Inbound (driver → bridge):
- *   - `start`      exactly once, first: prompt, model, resume/fork, MCP servers
+ *   - `start`      exactly once, first: prompt, model, resume/fork, MCP servers and, on
+ *                  restricted turns only, `allowedTools` / `maxTurns`
  *   - `user`       mid-turn steering text
  *   - `approval`   answer to an `approval_request`
  *   - `interrupt`  cancel the running turn
@@ -42,7 +43,19 @@ export interface StartFrame {
   readonly cwd: string | null;
   readonly claudeBinary: string | null;
   readonly includePartialMessages: boolean;
+  /**
+   * Tool allowlist (`[]` = no tools). `null` = unrestricted. Only sent on restricted turns;
+   * when present it becomes the SDK's `tools` (available built-ins), `allowedTools`
+   * (pre-approved) and a hard `canUseTool` gate.
+   */
+  readonly allowedTools: readonly string[] | null;
+  /** Hard agentic turn budget (`>= 1`). `null` = unbounded. */
+  readonly maxTurns: number | null;
 }
+
+/** Upper bound on allowlist entries (mirrors the Rust driver). */
+export const MAX_ALLOWED_TOOLS = 64;
+const TOOL_NAME = /^[A-Za-z0-9_.:*-]{1,128}$/;
 
 export interface UserFrame {
   readonly type: "user";
@@ -146,6 +159,8 @@ function parseStart(o: Json): StartFrame {
     "cwd",
     "claudeBinary",
     "includePartialMessages",
+    "allowedTools",
+    "maxTurns",
   ]);
   const protocol = o["protocol"];
   if (protocol !== PROTOCOL_VERSION) {
@@ -171,7 +186,30 @@ function parseStart(o: Json): StartFrame {
     cwd: str(o, "cwd", { optional: true, nullable: true }) ?? null,
     claudeBinary: str(o, "claudeBinary", { optional: true, nullable: true }) ?? null,
     includePartialMessages: partial,
+    allowedTools: parseAllowedTools(o["allowedTools"]),
+    maxTurns: parseMaxTurns(o["maxTurns"]),
   };
+}
+
+function parseAllowedTools(v: unknown): string[] | null {
+  if (v === undefined || v === null) return null;
+  if (!Array.isArray(v) || v.length > MAX_ALLOWED_TOOLS) {
+    throw new ProtocolError(`\`allowedTools\` must be an array of at most ${MAX_ALLOWED_TOOLS} names`);
+  }
+  for (const t of v) {
+    if (typeof t !== "string" || !TOOL_NAME.test(t)) {
+      throw new ProtocolError("`allowedTools` entries must be 1-128 chars of [A-Za-z0-9_.:*-]");
+    }
+  }
+  return v as string[];
+}
+
+function parseMaxTurns(v: unknown): number | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 65_535) {
+    throw new ProtocolError("`maxTurns` must be an integer from 1 to 65535");
+  }
+  return v;
 }
 
 function parseApproval(o: Json): ApprovalFrame {

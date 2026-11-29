@@ -109,6 +109,9 @@ fn default_caps() -> Capabilities {
         cancellation: true,
         reset_credits: true,
         quiet_health: true,
+        enforces_tool_allowlist: true,
+        tool_allowlist_empty_only: false,
+        enforces_max_turns: true,
         notes: vec!["deterministic scripted shim".into()],
     }
 }
@@ -162,6 +165,15 @@ impl ScriptedAccount {
 
     pub fn set_capabilities(&self, caps: Capabilities) {
         self.lock().capabilities = caps;
+    }
+
+    /// Simulates a driver that cannot enforce tool allowlists / turn budgets: capabilities
+    /// report `false` and restricted turns fail closed (`enforcing = false`), or restores the
+    /// enforcing default (`enforcing = true`).
+    pub fn set_enforces_restrictions(&self, enforcing: bool) {
+        let mut s = self.lock();
+        s.capabilities.enforces_tool_allowlist = enforcing;
+        s.capabilities.enforces_max_turns = enforcing;
     }
 
     pub fn set_credits(&self, ids: &[&str]) {
@@ -273,6 +285,17 @@ fn wait_steer(exec: &TurnExecutionContext) -> Result<String, ProviderError> {
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Fails a restricted turn closed when the scripted capabilities say it cannot be enforced
+/// (recorded, so tests can prove nothing ran).
+fn check_restrictions(caps: &Capabilities, req: &TurnRequest) -> Result<(), ProviderError> {
+    crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
+    if caps.satisfies(req.allowed_tools.as_deref(), req.max_turns) {
+        Ok(())
+    } else {
+        req.reject_restricted("scripted (non-enforcing)")
     }
 }
 
@@ -413,8 +436,9 @@ impl ProviderDriver for ScriptedDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let mut s = self.account.lock();
-        s.counters.turns += 1;
         s.requests.push(req.clone());
+        check_restrictions(&s.capabilities, req)?;
+        s.counters.turns += 1;
         s.env_seen.push(ctx.env.vars().clone());
         if req.handoff.is_some() && !s.capabilities.handoff_injection {
             return Err(ProviderError::unsupported(
@@ -499,9 +523,18 @@ impl ScriptedDriver {
     ) -> Result<TurnOutcome, ProviderError> {
         let thread = {
             let mut s = self.account.lock();
+            s.requests.push(req.clone());
+            check_restrictions(&s.capabilities, req)?;
+            // A tool call costs one model turn and the final answer another.
+            let needed = if script.approval_tool.is_some() { 2 } else { 1 };
+            if req.max_turns.is_some_and(|m| m < needed) {
+                return Err(ProviderError::new(
+                    ErrorKind::Unknown,
+                    "scripted: the turn budget ran out (max turns reached)",
+                ));
+            }
             s.counters.turns += 1;
             s.counters.sessions_started += 1;
-            s.requests.push(req.clone());
             s.env_seen.push(ctx.env.vars().clone());
             s.next_thread += 1;
             let owner = &self.account.instance_id;
@@ -534,7 +567,11 @@ impl ScriptedDriver {
                 suggestions: None,
             };
             sink.on_event(TurnEvent::ApprovalRequested(approval.clone()));
-            let decision = exec.decide(&approval);
+            let decision = if req.tool_permitted(tool) {
+                exec.decide(&approval)
+            } else {
+                crate::driver::ApprovalDecision::deny("the tool is not in this turn's allowlist")
+            };
             self.account.lock().decisions.push(decision.clone());
             let (out, is_error) = match &decision {
                 crate::driver::ApprovalDecision::Deny { reason } => {

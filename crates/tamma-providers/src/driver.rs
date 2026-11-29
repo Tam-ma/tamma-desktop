@@ -144,6 +144,19 @@ pub struct Capabilities {
     pub cancellation: bool,
     pub reset_credits: bool,
     pub quiet_health: bool,
+    /// Turns carrying [`TurnRequest::allowed_tools`] are genuinely restricted to that tool set
+    /// (enforced by the harness itself, not merely requested in the prompt). A driver that
+    /// reports `false` fails a tool-restricted turn closed before any effect.
+    #[serde(default)]
+    pub enforces_tool_allowlist: bool,
+    /// Tool-allowlist enforcement holds only for an **empty** allowlist: the transport runs no
+    /// local tools at all (direct HTTP APIs), so it cannot grant a named harness tool.
+    #[serde(default)]
+    pub tool_allowlist_empty_only: bool,
+    /// Turns carrying [`TurnRequest::max_turns`] stop after that many model turns (agentic
+    /// steps). A driver that reports `false` fails a turn-budgeted turn closed before any effect.
+    #[serde(default)]
+    pub enforces_max_turns: bool,
     /// Human-readable notes (version gates, unsupported reasons).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -164,9 +177,66 @@ impl Capabilities {
             cancellation: false,
             reset_credits: false,
             quiet_health: true,
+            enforces_tool_allowlist: false,
+            tool_allowlist_empty_only: false,
+            enforces_max_turns: false,
             notes: Vec::new(),
         }
     }
+
+    /// Whether this driver can genuinely enforce the given turn restrictions.
+    pub fn satisfies(&self, allowed_tools: Option<&[String]>, max_turns: Option<u16>) -> bool {
+        let tools_ok = match allowed_tools {
+            None => true,
+            Some(tools) => {
+                self.enforces_tool_allowlist
+                    && (tools.is_empty() || !self.tool_allowlist_empty_only)
+            }
+        };
+        tools_ok && (max_turns.is_none() || self.enforces_max_turns)
+    }
+}
+
+/// Upper bound on [`TurnRequest::allowed_tools`] entries.
+pub const MAX_ALLOWED_TOOLS: usize = 64;
+/// Upper bound on one allowlisted tool name.
+pub const MAX_TOOL_NAME_BYTES: usize = 128;
+
+/// Validates turn restrictions: `max_turns` must be `>= 1`; the allowlist holds at most
+/// [`MAX_ALLOWED_TOOLS`] non-empty names of at most [`MAX_TOOL_NAME_BYTES`] bytes made of
+/// `[A-Za-z0-9_.:*-]` (tool names reach harness option parsers, so nothing else is accepted).
+pub fn validate_restrictions(
+    allowed_tools: Option<&[String]>,
+    max_turns: Option<u16>,
+) -> Result<(), ProviderError> {
+    if max_turns == Some(0) {
+        return Err(ProviderError::new(
+            ErrorKind::Unsupported,
+            "max_turns must be at least 1",
+        ));
+    }
+    if let Some(tools) = allowed_tools {
+        if tools.len() > MAX_ALLOWED_TOOLS {
+            return Err(ProviderError::unsupported(
+                "allowed_tools has too many entries",
+            ));
+        }
+        if tools.iter().any(|t| !valid_tool_name(t)) {
+            return Err(ProviderError::unsupported(
+                "allowed_tools entries must be 1-128 bytes of [A-Za-z0-9_.:*-]",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One allowlisted tool name (see [`validate_restrictions`]).
+pub fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TOOL_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:*-".contains(&b))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +327,14 @@ pub struct TurnRequest {
     /// Branch `native_thread_id` into a new native session instead of appending to it.
     #[serde(default)]
     pub fork_session: bool,
+    /// Tool allowlist: `None` = unrestricted (a normal user turn); `Some(vec![])` = no tools at
+    /// all; `Some(names)` = only these tools. A restriction, never a hint: drivers that cannot
+    /// enforce it fail the turn closed with [`ErrorKind::Unsupported`] before any effect.
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    /// Hard budget of model turns (agentic steps), `>= 1`. Same fail-closed contract.
+    #[serde(default)]
+    pub max_turns: Option<u16>,
 }
 
 impl TurnRequest {
@@ -277,7 +355,32 @@ impl TurnRequest {
             max_output_tokens: None,
             mcp_servers: Vec::new(),
             fork_session: false,
+            allowed_tools: None,
+            max_turns: None,
         }
+    }
+
+    /// Whether this turn carries a tool allowlist or a turn budget.
+    pub fn is_restricted(&self) -> bool {
+        self.allowed_tools.is_some() || self.max_turns.is_some()
+    }
+
+    /// Fails a restricted turn closed for a driver/transport that cannot enforce restrictions.
+    /// Call it before spawning, connecting or sending anything.
+    pub fn reject_restricted(&self, transport: &str) -> Result<(), ProviderError> {
+        if self.is_restricted() {
+            return Err(ProviderError::unsupported(format!(
+                "{transport} cannot enforce a tool allowlist or turn budget; the restricted turn was not started"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `tool` is permitted by the allowlist (always for an unrestricted turn).
+    pub fn tool_permitted(&self, tool: &str) -> bool {
+        self.allowed_tools
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|t| t == tool))
     }
 }
 

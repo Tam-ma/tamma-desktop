@@ -1873,7 +1873,7 @@ impl CodexDriver {
 
 impl ProviderDriver for CodexDriver {
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
-        match CodexTransport::from_config(&ctx.instance.config) {
+        let mut caps = match CodexTransport::from_config(&ctx.instance.config) {
             Ok(CodexTransport::Exec) => {
                 let mut c = Capabilities::none(Protocol::CliStructured);
                 c.structured_turns = true;
@@ -1909,7 +1909,10 @@ impl ProviderDriver for CodexDriver {
                 c.notes.push(e.message);
                 c
             }
-        }
+        };
+        caps.notes
+            .push("no native tool allowlist / turn budget: restricted turns fail closed".into());
+        caps
     }
 
     fn health(&self, ctx: &DriverContext) -> HealthReport {
@@ -1970,6 +1973,12 @@ impl ProviderDriver for CodexDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
+        // Codex runs its own tools (shell, apply_patch, reads inside the sandbox) and exposes no
+        // tool allowlist or agentic step budget on `app-server` or `exec`: approval policies
+        // only gate some effects, so a restricted turn fails closed before anything starts.
+        if let Err(e) = req.reject_restricted("the Codex driver") {
+            return finish_turn(exec, Err(e));
+        }
         if exec.cancel.is_cancelled() {
             return finish_turn(
                 exec,

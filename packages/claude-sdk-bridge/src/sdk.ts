@@ -52,6 +52,12 @@ export interface SdkOptions {
   readonly cwd?: string;
   readonly pathToClaudeCodeExecutable?: string;
   readonly includePartialMessages: boolean;
+  /** Built-in tools that exist in the session (`[]` = none). */
+  readonly tools?: string[];
+  /** Tools that run without a permission prompt. */
+  readonly allowedTools?: string[];
+  /** Hard bound on agentic turns. */
+  readonly maxTurns?: number;
   readonly canUseTool: CanUseTool;
   readonly abortController: AbortController;
 }
