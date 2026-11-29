@@ -98,6 +98,52 @@
   :root {
     color-scheme: dark;
   }
+  /* High-contrast Quiet Studio (D5-6): pure black canvas, white text, solid borders and
+     saturated state colors, every text token at WCAG AAA (>= 7:1) against --color-bg. */
+  :root[data-theme="high-contrast"] {
+    --color-chrome: #000000;
+    --color-bg: #000000;
+    --color-surface: #000000;
+    --color-surface-2: #0a0a0a;
+    --color-raised: #141414;
+    --color-pop: #000000;
+    --color-border: #8a8a8a;
+    --color-border-strong: #ffffff;
+    --color-fg: #ffffff;
+    --color-muted: #e0e0e0;
+    --color-faint: #c8c8c8;
+    --color-dim: #a8a8a8;
+    --color-accent: #c4b8ff;
+    --color-accent-2: #ddd5ff;
+    --color-on-accent: #000000;
+    --color-steer: #5ef0dc;
+    --color-on-steer: #000000;
+    --color-ok: #6dfcb0;
+    --color-warn: #ffd166;
+    --color-danger: #ff9aa5;
+    --color-info: #9fd0ff;
+    --color-meter: #3a3a3a;
+    --color-hover: rgb(255 255 255 / 0.14);
+    --color-active: rgb(255 255 255 / 0.22);
+    --shadow-pop: 0 0 0 2px #ffffff;
+    color-scheme: dark;
+  }
+  :root[data-theme="high-contrast"] :focus-visible {
+    outline: 3px solid #ffffff;
+    outline-offset: 2px;
+  }
+}
+
+/* Honour the OS reduced-motion preference everywhere (D5-6 accessibility gate). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 html,

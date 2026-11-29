@@ -45,6 +45,50 @@ pub enum WorkflowView {
     Pr,
 }
 
+/// Canvas mode requested by a live handoff (`tamma://workflow/<id>?tab=<mode>`, D1-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowTab {
+    Thread,
+    Pr,
+    Diff,
+    Lawh,
+    Terminal,
+}
+
+impl WorkflowTab {
+    fn parse(v: &str) -> Result<Self, DeepLinkError> {
+        match v {
+            "thread" => Ok(Self::Thread),
+            "pr" => Ok(Self::Pr),
+            "diff" => Ok(Self::Diff),
+            "lawh" => Ok(Self::Lawh),
+            "terminal" => Ok(Self::Terminal),
+            _ => Err(DeepLinkError::InvalidValue(
+                "tab",
+                "must be thread, pr, diff, lawh or terminal",
+            )),
+        }
+    }
+}
+
+/// Largest accepted handoff cursor: JavaScript-safe integers only, so the webview never
+/// rounds a sequence number.
+pub const MAX_CURSOR: u64 = (1 << 53) - 1;
+
+fn parse_cursor(v: &str) -> Result<u64, DeepLinkError> {
+    if v.is_empty() || v.len() > 16 || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DeepLinkError::InvalidValue(
+            "cursor",
+            "must be a sequence number",
+        ));
+    }
+    v.parse::<u64>()
+        .ok()
+        .filter(|c| *c <= MAX_CURSOR)
+        .ok_or(DeepLinkError::InvalidValue("cursor", "is out of range"))
+}
+
 /// The closed set of routes a `tamma://` URL may request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
@@ -59,6 +103,12 @@ pub enum DeepLinkRoute {
     Workflow {
         workflow_id: String,
         view: WorkflowView,
+        /// Last sequence the handing-off surface rendered; Desktop resumes after it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cursor: Option<u64>,
+        /// Canvas mode to focus.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tab: Option<WorkflowTab>,
     },
     Inbox {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -330,16 +380,23 @@ pub fn parse(raw: &str) -> Result<DeepLinkRoute, DeepLinkError> {
     match host.as_str() {
         "new" => parse_new(&url),
         "workflow" => {
-            Params::parse(&url, &[])?;
+            let p = Params::parse(&url, &["cursor", "tab"])?;
             let segs = path_segments(&url);
-            let (id, view) = match segs.as_slice() {
+            let (id, mut view) = match segs.as_slice() {
                 [id] => (id, WorkflowView::Thread),
                 [id, v] if v == "pr" => (id, WorkflowView::Pr),
                 _ => return Err(DeepLinkError::UnexpectedPath),
             };
+            let cursor = p.get("cursor").map(parse_cursor).transpose()?;
+            let tab = p.get("tab").map(WorkflowTab::parse).transpose()?;
+            if tab == Some(WorkflowTab::Pr) {
+                view = WorkflowView::Pr;
+            }
             Ok(DeepLinkRoute::Workflow {
                 workflow_id: id_param("workflow", id)?,
                 view,
+                cursor,
+                tab,
             })
         }
         "inbox" => {
@@ -389,20 +446,63 @@ mod tests {
             parse("tamma://workflow/wf-8f2").unwrap(),
             DeepLinkRoute::Workflow {
                 workflow_id: "wf-8f2".into(),
-                view: WorkflowView::Thread
+                view: WorkflowView::Thread,
+                cursor: None,
+                tab: None,
             }
         );
         assert_eq!(
             parse("tamma://workflow/wf-8f2/pr").unwrap(),
             DeepLinkRoute::Workflow {
                 workflow_id: "wf-8f2".into(),
-                view: WorkflowView::Pr
+                view: WorkflowView::Pr,
+                cursor: None,
+                tab: None,
             }
         );
         assert_eq!(
             parse("tamma://workflow/wf/other"),
             Err(DeepLinkError::UnexpectedPath)
         );
+    }
+
+    #[test]
+    fn parses_live_handoff_routes() {
+        assert_eq!(
+            parse("tamma://workflow/wf-1?cursor=42&tab=diff").unwrap(),
+            DeepLinkRoute::Workflow {
+                workflow_id: "wf-1".into(),
+                view: WorkflowView::Thread,
+                cursor: Some(42),
+                tab: Some(WorkflowTab::Diff),
+            }
+        );
+        assert_eq!(
+            parse("tamma://workflow/wf-1?tab=pr&cursor=0").unwrap(),
+            DeepLinkRoute::Workflow {
+                workflow_id: "wf-1".into(),
+                view: WorkflowView::Pr,
+                cursor: Some(0),
+                tab: Some(WorkflowTab::Pr),
+            }
+        );
+        let json =
+            serde_json::to_value(parse("tamma://workflow/wf-1?cursor=7&tab=terminal").unwrap())
+                .unwrap();
+        assert_eq!(json["cursor"], 7);
+        assert_eq!(json["tab"], "terminal");
+        for bad in [
+            "tamma://workflow/wf-1?cursor=-1",
+            "tamma://workflow/wf-1?cursor=1e3",
+            "tamma://workflow/wf-1?cursor=",
+            "tamma://workflow/wf-1?cursor=9007199254740992",
+            "tamma://workflow/wf-1?tab=settings",
+            "tamma://workflow/wf-1?cursor=1&cursor=2",
+            "tamma://workflow/wf-1?cursor=1&run=rm",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(parse("tamma://workflow/wf-1?cursor=9007199254740991").is_ok());
     }
 
     #[test]

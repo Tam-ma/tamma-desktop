@@ -1,33 +1,43 @@
 <script lang="ts">
   import { Command, Dialog } from "bits-ui";
-  import { SHORTCUT_LABELS } from "../../keybindings";
+  import { isMacPlatform, type ShortcutAction } from "../../keybindings";
+  import { openInTerminal } from "../../shell/actions";
+  import { fuzzyScore } from "../../shell/fuzzy";
+  import { isHandoffId } from "../../shell/handoff";
   import { daemon } from "../../stores/daemon.svelte";
-  import { ui } from "../../stores/ui.svelte";
+  import { ui, type ThemePref } from "../../stores/ui.svelte";
+
+  const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent);
+  const key = (a: ShortcutAction): string => ui.shortcutLabel(a, isMac);
+  const THEME_LABELS: Record<ThemePref, string> = { system: "Match system", dark: "Dark Quiet Studio", light: "Light Quiet Studio", "high-contrast": "High contrast" };
 
   interface PaletteItem {
     id: string;
     group: string;
     label: string;
-    hint?: string;
+    hint?: string | undefined;
     run: () => void;
   }
 
   const items = $derived.by((): PaletteItem[] => {
     const out: PaletteItem[] = [
-      { id: "left", group: "Layout", label: "Toggle left navigation", hint: SHORTCUT_LABELS.toggleLeft, run: () => ui.toggleLeft() },
-      { id: "dock", group: "Layout", label: "Toggle sub-thread dock", hint: SHORTCUT_LABELS.toggleDock, run: () => ui.toggleDock() },
-      { id: "right", group: "Layout", label: "Toggle right pane", hint: SHORTCUT_LABELS.toggleRight, run: () => ui.toggleRight() },
-      { id: "zen", group: "Layout", label: "Zen focus", hint: SHORTCUT_LABELS.toggleZen, run: () => ui.toggleZen() },
+      { id: "left", group: "Layout", label: "Toggle left navigation", hint: key("toggleLeft"), run: () => ui.toggleLeft() },
+      { id: "dock", group: "Layout", label: "Toggle sub-thread dock", hint: key("toggleDock"), run: () => ui.toggleDock() },
+      { id: "right", group: "Layout", label: "Toggle right pane", hint: key("toggleRight"), run: () => ui.toggleRight() },
+      { id: "zen", group: "Layout", label: "Zen focus", hint: key("toggleZen"), run: () => ui.toggleZen() },
       { id: "lawh", group: "Panes", label: "Open Lawh decisions", run: () => ui.openRight("lawh") },
       { id: "browser", group: "Panes", label: "Open browser preview", run: () => ui.openRight("browser") },
       { id: "sim", group: "Panes", label: "Open simulator", run: () => ui.openRight("simulator") },
       { id: "diff", group: "Panes", label: "Open diff / PR", run: () => ui.openRight("diff") },
       { id: "config", group: "Views", label: "Config Studio", run: () => ui.openView("config") },
-      { id: "providers", group: "Views", label: "Usage & Limits", hint: SHORTCUT_LABELS.openUsage, run: () => ui.openUsage("usage") },
+      { id: "providers", group: "Views", label: "Usage & Limits", hint: key("openUsage"), run: () => ui.openUsage("usage") },
+      { id: "usage-card", group: "Views", label: "/usage-limits snapshot card", run: () => (ui.usageCard = true) },
+      { id: "keybindings", group: "Settings", label: "Keybindings…", run: () => ui.openView("keybindings") },
       { id: "limits", group: "Views", label: "Usage & Limits · Limits tab", run: () => ui.openUsage("limits") },
       { id: "dock-terminal", group: "Panes", label: "Open terminal in the dock", run: () => { ui.setDockPanel("terminal"); if (!ui.showDock) ui.toggleDock(); } },
       { id: "dock-tree", group: "Panes", label: "Open thread tree in the dock", run: () => { ui.setDockPanel("tree"); if (!ui.showDock) ui.toggleDock(); } },
-      { id: "theme", group: "App", label: "Toggle light / dark theme", run: () => ui.toggleTheme() },
+      { id: "theme", group: "Theme", label: "Toggle light / dark theme", run: () => ui.toggleTheme() },
+      ...(["dark", "light", "high-contrast", "system"] as const).map((t) => ({ id: `theme-${t}`, group: "Theme", label: `Theme: ${THEME_LABELS[t]}`, hint: ui.theme === t ? "current" : undefined, run: () => ui.setTheme(t) })),
       { id: "tasks", group: "Views", label: "Tasks board", run: () => ui.openView("tasks") },
       { id: "inbox", group: "Views", label: "Reading Room inbox", run: () => ui.openView("inbox") },
       { id: "orc", group: "Views", label: "Back to orc thread", run: () => ui.closeView() },
@@ -39,8 +49,13 @@
         out.push({ id: `task-${item.id}`, group: "Jump to task", label: item.label, run: () => (ui.jumpTarget = item.id) });
       }
     }
+    const active = daemon.state.activeProjectId;
+    if (active && isHandoffId(active)) {
+      const cursor = ui.handoff?.workflowId === active ? (ui.handoff.cursor ?? undefined) : undefined;
+      out.push({ id: "open-in-terminal", group: "Handoff", label: "Open in terminal (tamma attach)", run: () => void openInTerminal(active, cursor) });
+    }
     for (const p of daemon.state.projects) {
-      out.push({ id: `proj-${p.id}`, group: "Switch project", label: p.name, run: () => daemon.selectProject(p.id) });
+      out.push({ id: `proj-${p.id}`, group: "Switch project", label: p.name, hint: p.id === active ? "current" : undefined, run: () => daemon.selectProject(p.id) });
     }
     return out;
   });
@@ -53,13 +68,18 @@
   }
 </script>
 
-<Dialog.Root bind:open={ui.paletteOpen}>
+<Dialog.Root bind:open={ui.paletteOpen} onOpenChange={(open) => { if (open) ui.rememberFocus(); }}>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-black/40" />
-    <Dialog.Content class="fixed top-[15%] left-1/2 z-50 w-[560px] max-w-[90vw] -translate-x-1/2 overflow-hidden rounded-lg border border-border bg-surface shadow-2xl">
+    <Dialog.Content
+      onCloseAutoFocus={(e) => {
+        // Escape / selection returns focus to exactly where it was before ⌘K.
+        if (ui.restoreFocus()) e.preventDefault();
+      }}
+      class="fixed top-[15%] left-1/2 z-50 w-[560px] max-w-[90vw] -translate-x-1/2 overflow-hidden rounded-lg border border-border bg-surface shadow-2xl">
       <Dialog.Title class="sr-only">Command palette</Dialog.Title>
-      <Command.Root class="flex flex-col" label="Command palette">
-        <Command.Input class="h-11 border-b border-border bg-transparent px-4 text-sm outline-none placeholder:text-muted" placeholder="Type a command, task or project…" />
+      <Command.Root class="flex flex-col" label="Command palette" filter={(value, search) => fuzzyScore(search, value)}>
+        <Command.Input class="h-11 border-b border-border bg-transparent px-4 text-sm outline-none placeholder:text-muted" placeholder="Type a command, workflow, view or theme…" />
         <Command.List class="max-h-80 overflow-y-auto p-1">
           <Command.Viewport>
             <Command.Empty class="px-3 py-6 text-center text-xs text-muted">No matches.</Command.Empty>
