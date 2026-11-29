@@ -1,0 +1,245 @@
+name: Release Desktop & CLI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  build-cli:
+    name: CLI & Daemon (${{ matrix.platform }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
+          - platform: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            ext: tar.gz
+          - platform: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+          - platform: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build release binaries
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$BUILD_TARGET" -p tamma-cli -p tammad
+
+      - name: Package CLI & daemon archive
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUILD_TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli stage
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            cp "target/${BUILD_TARGET}/release/tamma.exe" stage/
+            cp "target/${BUILD_TARGET}/release/tammad.exe" stage/
+            7z a "dist/cli/tamma-cli-${PLATFORM}.zip" ./stage/*
+          else
+            cp "target/${BUILD_TARGET}/release/tamma" stage/
+            cp "target/${BUILD_TARGET}/release/tammad" stage/
+            tar -C stage -czf "dist/cli/tamma-cli-${PLATFORM}.tar.gz" tamma tammad
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.platform }}
+          path: dist/cli/*
+          if-no-files-found: error
+
+  build-desktop:
+    name: Desktop App (${{ matrix.platform }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - platform: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            bundles: dmg
+          - platform: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - platform: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri Linux system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
+            libssl-dev libxdo-dev libgtk-3-dev build-essential pkg-config \
+            libfuse2 file
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install JS workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          key: desktop-${{ matrix.target }}
+
+      - name: Build Tauri bundles
+        working-directory: apps/desktop
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          BUNDLES: ${{ matrix.bundles }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          pnpm tauri build --target "$BUILD_TARGET" --bundles "$BUNDLES"
+
+      - name: Stage canonical release installers
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/desktop
+          BUNDLE_DIR="apps/desktop/src-tauri/target/${BUILD_TARGET}/release/bundle"
+          shopt -s nullglob
+          case "$PLATFORM" in
+            macos-arm64|macos-x64)
+              dmgs=("${BUNDLE_DIR}"/dmg/*.dmg)
+              test "${#dmgs[@]}" -ge 1
+              cp "${dmgs[0]}" "dist/desktop/TammaDesktop-${PLATFORM}.dmg"
+              ;;
+            windows-x64)
+              exes=("${BUNDLE_DIR}"/nsis/*-setup.exe)
+              msis=("${BUNDLE_DIR}"/msi/*.msi)
+              test "${#exes[@]}" -ge 1
+              cp "${exes[0]}" "dist/desktop/TammaDesktop-windows-x64-setup.exe"
+              if [ "${#msis[@]}" -ge 1 ]; then
+                cp "${msis[0]}" "dist/desktop/TammaDesktop-windows-x64.msi"
+              fi
+              ;;
+            linux-x64)
+              appimages=("${BUNDLE_DIR}"/appimage/*.AppImage)
+              debs=("${BUNDLE_DIR}"/deb/*.deb)
+              test "${#appimages[@]}" -ge 1
+              cp "${appimages[0]}" "dist/desktop/TammaDesktop-linux-x64.AppImage"
+              if [ "${#debs[@]}" -ge 1 ]; then
+                cp "${debs[0]}" "dist/desktop/TammaDesktop-linux-x64.deb"
+              fi
+              ;;
+          esac
+          ls -lh dist/desktop/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: dist/desktop/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-cli, build-desktop]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *)
+              echo "::error::Release tag must start with v<digit> (got: $TAG)"
+              exit 1
+              ;;
+          esac
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-assets/
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Tamma Desktop $TAG" \
+              --generate-notes
+          fi
