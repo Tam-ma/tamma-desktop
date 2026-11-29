@@ -1,0 +1,42 @@
+# Tamma Lawh hosted Reading Room — app Worker + separate exact content-origin Worker,
+# per-tenant SQLite Durable Objects and per-(tenant, project) hibernating live Durable Objects.
+#
+# Template only: no account id, routes, zones, bucket names or secrets are committed.
+#   - account: set CLOUDFLARE_ACCOUNT_ID in your shell/CI (never in this file)
+#   - secrets: `wrangler secret put LAWH_SEED_HEX` (64 hex chars, per environment)
+#   - origins: the app and content origins MUST be different registrable hosts
+#     (e.g. app.lawh.example.invalid vs content.lawh.example.invalid); set them in vars.
+
+name = "tamma-lawh-app"
+main = "src/app-worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[[durable_objects.bindings]]
+name = "TENANT_DO"
+class_name = "TenantDO"
+
+[[durable_objects.bindings]]
+name = "LIVE_DO"
+class_name = "LiveDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TenantDO", "LiveDO"]
+
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "tamma-lawh-blobs-template"
+
+[vars]
+APP_ORIGIN = "https://app.lawh.example.invalid"
+CONTENT_ORIGIN = "https://content.lawh.example.invalid"
+CONTENT_AUDIENCE = "lawh-content"
+
+[observability]
+enabled = true
+
+# The content Worker is deployed separately on the exact content origin:
+#   wrangler deploy --config wrangler.content.toml
+# It binds the same TENANT_DO namespace (script_name = "tamma-lawh-app") and BLOBS bucket
+# read-only, and serves nothing but signed version files.

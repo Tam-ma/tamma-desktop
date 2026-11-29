@@ -1,0 +1,25 @@
+{
+  "name": "@tamma/lawh-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Hosted multi-tenant Tamma Lawh Decision Server: app Worker, exact content-origin Worker, per-tenant SQLite Durable Object and per-(tenant, project) hibernating live-ping Durable Object (Stories D10-1 / D10-2 / D10-6).",
+  "license": "UNLICENSED",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.workers.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tamma/lawh-viewer": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "~5.20261104.1",
+    "@types/node": "^24.10.0",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.12"
+  }
+}
