@@ -4,6 +4,109 @@
 
 TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-ma/tamma`)](https://github.com/Tam-ma/tamma) so that **Tamma** operates as a pure multi-tenant SaaS platform while **TammaDesktop** delivers Tamma's complete autonomous engineering engine locally on a single machine — unlocking **personal AI subscriptions & multi-account provider rotation** (Claude Max/Pro, ChatGPT Plus/Pro Codex, Antigravity, Kimi Code, GLM Agent, Cursor CLI, OpenCode, Gemini CLI, Pi, plus BYOK API keys) that cannot run in a multi-tenant cloud SaaS.
 
+![Tamma Desktop Quiet Studio 4-zone workspace](docs/media/workspace-dark.png)
+
+## Installation
+
+### 1. Prebuilt Desktop Installers
+
+Download the latest signed installer from **[desktop.tamma.dev](https://desktop.tamma.dev)** or [GitHub Releases](https://github.com/Tam-ma/tamma-desktop/releases/latest):
+
+| Platform | Desktop App | CLI + Daemon (`tamma`, `tammad`) |
+|---|---|---|
+| **macOS (Apple Silicon)** | [`TammaDesktop-macos-arm64.dmg`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-macos-arm64.dmg) | [`tamma-cli-macos-arm64.tar.gz`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/tamma-cli-macos-arm64.tar.gz) |
+| **macOS (Intel)** | [`TammaDesktop-macos-x64.dmg`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-macos-x64.dmg) | [`tamma-cli-macos-x64.tar.gz`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/tamma-cli-macos-x64.tar.gz) |
+| **Windows (x64)** | [`TammaDesktop-windows-x64-setup.exe`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-windows-x64-setup.exe) · [`.msi`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-windows-x64.msi) | [`tamma-cli-windows-x64.zip`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/tamma-cli-windows-x64.zip) |
+| **Linux (x64)** | [`TammaDesktop-linux-x64.AppImage`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-linux-x64.AppImage) · [`.deb`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-linux-x64.deb) | [`tamma-cli-linux-x64.tar.gz`](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/tamma-cli-linux-x64.tar.gz) |
+
+Every release publishes a `SHA256SUMS.txt` manifest verified automatically by the install scripts below.
+
+### 2. Install Script (macOS, Linux & Windows)
+
+**macOS / Linux** (installs `tamma` + `tammad` into `~/.local/bin` with SHA-256 verification):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tam-ma/tamma-desktop/main/scripts/install.sh | sh
+```
+
+Useful flags:
+
+```sh
+# Also download the Desktop app installer (.dmg / .AppImage) into ~/Downloads
+curl -fsSL https://raw.githubusercontent.com/Tam-ma/tamma-desktop/main/scripts/install.sh | sh -s -- --desktop
+
+# Pin a specific release tag
+curl -fsSL https://raw.githubusercontent.com/Tam-ma/tamma-desktop/main/scripts/install.sh | sh -s -- --version v0.1.0
+
+# Build and install tamma + tammad directly from source using cargo
+curl -fsSL https://raw.githubusercontent.com/Tam-ma/tamma-desktop/main/scripts/install.sh | sh -s -- --from-source
+```
+
+**Windows (PowerShell)**:
+
+```powershell
+irm https://raw.githubusercontent.com/Tam-ma/tamma-desktop/main/scripts/install.ps1 | iex
+```
+
+To also download `TammaDesktop-windows-x64-setup.exe`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tam-ma/tamma-desktop/main/scripts/install.ps1))) -Desktop
+```
+
+### 3. Homebrew (macOS & Linux)
+
+A ready-to-use Homebrew Cask and CLI Formula live in [`packaging/homebrew/`](packaging/homebrew):
+
+```sh
+# Clone and install from local formula/cask (or mirror into Tam-ma/homebrew-tap)
+git clone --depth 1 https://github.com/Tam-ma/tamma-desktop.git
+brew install --formula ./tamma-desktop/packaging/homebrew/tamma.rb
+
+# Build latest main from source via Homebrew:
+brew install --HEAD ./tamma-desktop/packaging/homebrew/tamma.rb
+
+# macOS Desktop GUI app (TammaDesktop.app):
+brew install --cask ./tamma-desktop/packaging/homebrew/tamma-desktop.rb
+```
+
+### 4. Build from Source
+
+**Prerequisites:**
+- **Rust** `1.89+` (`rustup`)
+- **Node.js** `22+` and **pnpm** `10+` (only needed for the Tauri Desktop app)
+- **Linux Desktop builds only:** `sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config`
+
+**CLI & Daemon (`tamma` + `tammad`):**
+
+```sh
+git clone https://github.com/Tam-ma/tamma-desktop.git
+cd tamma-desktop
+
+# Build release binaries
+cargo build --release --locked -p tamma-cli -p tammad
+
+# Or install directly into ~/.cargo/bin
+cargo install --locked --path crates/tamma-cli
+cargo install --locked --path crates/tammad
+
+# Start the local daemon and verify
+tammad run &
+tamma status
+```
+
+**Desktop App (Tauri 2 + Svelte 5):**
+
+```sh
+pnpm install --frozen-lockfile
+
+# Run in interactive dev mode (hot-reload UI + Rust host)
+pnpm --filter @tamma/desktop tauri dev
+
+# Build a native production installer (.dmg / .msi / .AppImage / .deb)
+pnpm --filter @tamma/desktop tauri build
+```
+
 ## Core Pillars
 
 1. **Full Tamma Engine on One Machine** — Embedded SQLite WAL DCB Event Sourcing + projections + time-travel replay, all 17 Typed Work Documents, Universal `DocumentLifecycle` (`produce → validate → review → revise → accept`), ADL autonomous workflows, Resident Orchestrator Agent, Autonomy Dial (`70–100`), Task View inbox, and Action Catalog Governance — zero Docker, zero Postgres required.
