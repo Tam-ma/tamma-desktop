@@ -576,6 +576,10 @@ impl DriverFactory for OfficialDriverFactory {
     fn driver(&self, instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
         match instance.driver {
             DriverKind::ClaudeAgent => Arc::new(super::claude::ClaudeDriver::new()),
+            DriverKind::Codex => Arc::new(super::codex::CodexDriver::new()),
+            ref kind @ (DriverKind::Antigravity | DriverKind::AcpRegistry(_)) => {
+                Arc::new(super::acp::AcpDriver::new(kind.clone()))
+            }
             ref other => Arc::new(HarnessDriver::new(HarnessSpec::for_driver(other))),
         }
     }

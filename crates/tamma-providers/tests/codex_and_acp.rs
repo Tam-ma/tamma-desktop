@@ -1,0 +1,1600 @@
+//! Protocol tests for the Codex `app-server` and ACP (Antigravity / `acpRegistry:*`) drivers.
+//!
+//! Every peer is an in-process scripted mock behind the public [`RpcLauncher`] seam, so the
+//! suite is deterministic on macOS, Linux and Windows and never spawns a vendor binary.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tamma_providers::driver::DriverFactory;
+use tamma_providers::driver::{
+    ApprovalDecision, ApprovalRequest, CollectingSink, DriverContext, ErrorKind, FnApprovals,
+    FnSink, McpServerSpec, Protocol, ProviderDriver, TurnControl, TurnEvent, TurnExecutionContext,
+    TurnRequest,
+};
+use tamma_providers::drivers::acp::{
+    acp_permission_outcome, antigravity_launch_env, read_text_file_confined,
+};
+use tamma_providers::drivers::codex::codex_rate_limit_events;
+use tamma_providers::drivers::{
+    AcpDriver, CodexDriver, OfficialDriverFactory, RpcChannel, RpcLaunch, RpcLauncher, RpcLimits,
+    RpcProcess,
+};
+use tamma_providers::handoff::{ContextHandoff, HandoffStatus, HandoffStrategy};
+use tamma_providers::launch_env::LaunchEnv;
+use tamma_providers::profiles::ProfileLayout;
+use tamma_providers::registry::{InstanceSpec, Registry};
+use tamma_providers::DriverKind;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------------------------
+// In-process peer.
+// ---------------------------------------------------------------------------------------------
+
+/// Parses complete JSON lines written by the driver.
+struct LineWriter {
+    buf: Vec<u8>,
+    tx: mpsc::Sender<Value>,
+}
+
+impl Write for LineWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let v: Value = serde_json::from_slice(&line).expect("driver writes JSON lines");
+            let _ = self.tx.send(v);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct MockProcess {
+    finished: PeerThread,
+    kills: Arc<AtomicUsize>,
+}
+
+impl RpcProcess for MockProcess {
+    fn kill(&mut self) {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn wait_for(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let done = self
+                .finished
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished);
+            if done || Instant::now() >= deadline {
+                return done;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// The agent side of one scripted conversation.
+struct Agent {
+    rx: mpsc::Receiver<Value>,
+    tx: mpsc::Sender<String>,
+}
+
+impl Agent {
+    fn recv(&self) -> Value {
+        self.rx.recv_timeout(WAIT).expect("driver frame")
+    }
+
+    fn expect(&self, method: &str) -> Value {
+        let f = self.recv();
+        assert_eq!(f["method"], method, "unexpected frame {f}");
+        f
+    }
+
+    fn emit(&self, v: Value) {
+        let _ = self.tx.send(format!("{v}\n"));
+    }
+
+    fn reply(&self, req: &Value, result: Value) {
+        self.emit(json!({"id": req["id"], "result": result}));
+    }
+
+    fn fail(&self, req: &Value, code: i64, message: &str) {
+        self.emit(json!({"id": req["id"], "error": {"code": code, "message": message}}));
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        self.emit(json!({"method": method, "params": params}));
+    }
+
+    fn request(&self, id: u64, method: &str, params: Value) {
+        self.emit(json!({"id": id, "method": method, "params": params}));
+    }
+
+    /// Waits until the driver closes stdin (drops or kills the connection).
+    fn wait_eof(&self) {
+        while self.rx.recv_timeout(WAIT).is_ok() {}
+    }
+}
+
+type Script = Box<dyn FnOnce(Agent) + Send>;
+/// A scripted peer thread, taken once it is joined.
+type PeerThread = Arc<Mutex<Option<JoinHandle<()>>>>;
+
+#[derive(Default)]
+struct MockLauncher {
+    scripts: Mutex<VecDeque<Script>>,
+    launches: Mutex<Vec<RpcLaunch>>,
+    handles: Mutex<Vec<PeerThread>>,
+    kills: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for MockLauncher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MockLauncher")
+    }
+}
+
+impl MockLauncher {
+    fn with(scripts: Vec<Script>) -> Arc<Self> {
+        let l = MockLauncher::default();
+        l.scripts.lock().unwrap().extend(scripts);
+        Arc::new(l)
+    }
+
+    fn launches(&self) -> Vec<RpcLaunch> {
+        self.launches.lock().unwrap().clone()
+    }
+
+    fn kills(&self) -> usize {
+        self.kills.load(Ordering::SeqCst)
+    }
+
+    /// Joins every script, propagating assertion failures from the agent side.
+    fn join(&self) {
+        for h in self.handles.lock().unwrap().drain(..) {
+            if let Some(h) = h.lock().unwrap().take() {
+                h.join().expect("mock agent script panicked");
+            }
+        }
+        assert!(
+            self.scripts.lock().unwrap().is_empty(),
+            "every scripted peer was launched"
+        );
+    }
+}
+
+impl RpcLauncher for MockLauncher {
+    fn launch(
+        &self,
+        launch: &RpcLaunch,
+    ) -> Result<RpcChannel, tamma_providers::driver::ProviderError> {
+        self.launches.lock().unwrap().push(launch.clone());
+        let script = self.scripts.lock().unwrap().pop_front().ok_or_else(|| {
+            tamma_providers::driver::ProviderError::new(ErrorKind::Unavailable, "no peer scripted")
+        })?;
+        let (to_agent, from_driver) = mpsc::channel();
+        let (to_driver, lines) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            script(Agent {
+                rx: from_driver,
+                tx: to_driver,
+            })
+        });
+        let slot = Arc::new(Mutex::new(Some(handle)));
+        self.handles.lock().unwrap().push(slot.clone());
+        Ok(RpcChannel::new(
+            Box::new(LineWriter {
+                buf: Vec::new(),
+                tx: to_agent,
+            }),
+            lines,
+            Box::new(MockProcess {
+                finished: slot,
+                kills: self.kills.clone(),
+            }),
+            None,
+        ))
+    }
+}
+
+fn script(f: impl FnOnce(Agent) + Send + 'static) -> Script {
+    Box::new(f)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures.
+// ---------------------------------------------------------------------------------------------
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    ctx: DriverContext,
+}
+
+fn fixture(driver: &str, config: Value) -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let layout = ProfileLayout::new(root.join("providers")).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                instance_id: "acct-work".into(),
+                driver: driver.into(),
+                config: Some(config),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+    let ambient: Vec<(String, String)> = [
+        ("PATH", "/usr/bin:/bin"),
+        ("GOOGLE_API_KEY", "canary-google"),
+        ("GEMINI_API_KEY", "canary-gemini"),
+        ("OPENAI_API_KEY", "canary-openai"),
+        ("BROWSER", "canary-browser"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+    .collect();
+    let env = LaunchEnv::build(&inst, &profile, &ambient, None);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ctx = DriverContext {
+        instance: inst,
+        env,
+        profile_root: profile.root,
+        cwd: Some(ws),
+        mcp_servers: vec![McpServerSpec::new("tamma", "tamma").arg("mcp")],
+    };
+    Fixture {
+        _tmp: tmp,
+        root,
+        ctx,
+    }
+}
+
+fn limits() -> RpcLimits {
+    RpcLimits {
+        turn_timeout: Duration::from_secs(30),
+        cancel_grace: Duration::from_millis(300),
+        request_timeout: Duration::from_secs(5),
+        exit_grace: Duration::from_secs(5),
+        idle_ttl: Duration::from_secs(60),
+    }
+}
+
+fn collecting() -> (Arc<CollectingSink>, TurnExecutionContext) {
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone());
+    (sink, exec)
+}
+
+fn turn(model: &str, input: &str) -> TurnRequest {
+    TurnRequest::new("wf-1", "att-1", model, input)
+}
+
+fn codex(launcher: &Arc<MockLauncher>) -> CodexDriver {
+    CodexDriver::new()
+        .with_launcher(launcher.clone())
+        .with_limits(limits())
+}
+
+fn acp(kind: DriverKind, launcher: &Arc<MockLauncher>) -> AcpDriver {
+    AcpDriver::new(kind)
+        .with_launcher(launcher.clone())
+        .with_limits(limits())
+}
+
+/// Answers `initialize` + expects `initialized`; returns the initialize request.
+fn codex_handshake(a: &Agent) -> Value {
+    let init = a.expect("initialize");
+    a.reply(&init, json!({"userAgent": "codex_cli_rs/0.99"}));
+    a.expect("initialized");
+    init
+}
+
+/// Answers `thread/start|resume|fork` and `turn/start`; returns (thread request, turn request).
+fn codex_open(a: &Agent, method: &str, thread: &str, turn_id: &str) -> (Value, Value) {
+    let t = a.expect(method);
+    a.reply(
+        &t,
+        json!({"thread": {"id": thread}, "model": "gpt-6.2-astra"}),
+    );
+    let ts = a.expect("turn/start");
+    a.reply(
+        &ts,
+        json!({"turn": {"id": turn_id, "status": "inProgress", "items": []}}),
+    );
+    (t, ts)
+}
+
+fn codex_complete(a: &Agent, thread: &str, turn_id: &str) {
+    a.notify(
+        "turn/completed",
+        json!({"threadId": thread, "turn": {"id": turn_id, "status": "completed", "items": []}}),
+    );
+}
+
+fn handoff() -> ContextHandoff {
+    ContextHandoff {
+        handoff_id: "h-1".into(),
+        workflow_id: "wf-1".into(),
+        target_instance_id: "acct-work".into(),
+        target_native_thread_id: None,
+        strategy: HandoffStrategy::Full,
+        covered_runs: vec![1],
+        through_ordinal: 1,
+        checkpoint_id: None,
+        summary: "earlier: renamed the module".into(),
+        generator: "local".into(),
+        status: HandoffStatus::Pending,
+        created_at_ms: 1,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Codex app-server.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn codex_handshake_thread_start_streaming_and_mcp_injection() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        let init = codex_handshake(&a);
+        assert_eq!(
+            init["params"]["capabilities"]["optOutNotificationMethods"],
+            json!(["turn/diff/updated"])
+        );
+        assert!(init.get("jsonrpc").is_none(), "codex wire has no envelope");
+        let (thread, ts) = codex_open(&a, "thread/start", "th-1", "tu-1");
+        let p = &thread["params"];
+        assert_eq!(p["model"], "gpt-6.2-astra");
+        assert_eq!(p["approvalPolicy"], "on-request");
+        assert!(p["cwd"].as_str().unwrap().ends_with("ws"));
+        // Context-level and turn-level MCP servers are injected per thread.
+        assert_eq!(p["config"]["mcp_servers.tamma"]["command"], "tamma");
+        assert_eq!(p["config"]["mcp_servers.tamma"]["args"], json!(["mcp"]));
+        assert_eq!(p["config"]["mcp_servers.extra"]["command"], "extra-mcp");
+        let text = ts["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("<tamma-context-handoff"),
+            "handoff framing: {text}"
+        );
+        assert!(text.ends_with("User request:\nfix the bug"));
+
+        let tt = json!({"threadId": "th-1", "turnId": "tu-1"});
+        let with = |extra: Value| {
+            let mut v = tt.clone();
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        a.notify("turn/started", with(json!({})));
+        a.notify(
+            "item/reasoning/summaryTextDelta",
+            with(json!({"itemId": "r1", "delta": "thinking"})),
+        );
+        a.notify(
+            "item/started",
+            with(json!({"item": {"type": "commandExecution", "id": "c1", "command": "ls", "cwd": "/w"}})),
+        );
+        a.notify(
+            "item/completed",
+            with(
+                json!({"item": {"type": "commandExecution", "id": "c1", "command": "ls",
+                "aggregatedOutput": "a.rs\n", "exitCode": 0, "status": "completed"}}),
+            ),
+        );
+        a.notify(
+            "item/agentMessage/delta",
+            with(json!({"itemId": "m1", "delta": "Hel"})),
+        );
+        // A frame for another turn is ignored.
+        a.notify(
+            "item/agentMessage/delta",
+            json!({"threadId": "th-1", "turnId": "old", "itemId": "x", "delta": "STALE"}),
+        );
+        a.notify(
+            "item/agentMessage/delta",
+            with(json!({"itemId": "m1", "delta": "lo"})),
+        );
+        a.notify(
+            "item/completed",
+            with(json!({"item": {"type": "agentMessage", "id": "m1", "text": "Hello"}})),
+        );
+        a.notify(
+            "thread/tokenUsage/updated",
+            with(json!({"tokenUsage": {
+                "last": {"inputTokens": 10, "cachedInputTokens": 2, "outputTokens": 5,
+                         "reasoningOutputTokens": 1, "totalTokens": 18},
+                "total": {"inputTokens": 99, "cachedInputTokens": 0, "outputTokens": 0,
+                          "reasoningOutputTokens": 0, "totalTokens": 99}}})),
+        );
+        codex_complete(&a, "th-1", "tu-1");
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let (sink, exec) = collecting();
+    let mut req = turn("gpt-6.2-astra", "fix the bug");
+    req.handoff = Some(handoff());
+    req.mcp_servers = vec![McpServerSpec::new("extra", "extra-mcp")];
+    let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    assert_eq!(out.output, "Hello");
+    assert_eq!(out.native_thread_id.as_deref(), Some("th-1"));
+    assert_eq!(out.usage_id.as_deref(), Some("tu-1"));
+    assert_eq!(
+        (
+            out.usage.input_tokens,
+            out.usage.cached_input_tokens,
+            out.usage.output_tokens
+        ),
+        (10, 2, 5)
+    );
+    assert_eq!(sink.text(), "Hello");
+    let events = sink.events();
+    assert_eq!(
+        events[0],
+        TurnEvent::SessionStarted {
+            native_thread_id: "th-1".into()
+        }
+    );
+    assert!(events.contains(&TurnEvent::ThinkingDelta {
+        text: "thinking".into()
+    }));
+    assert!(events.iter().any(|e| matches!(e,
+        TurnEvent::ToolCallStarted { call_id, name, .. } if call_id == "c1" && name == "shell")));
+    assert!(events.contains(&TurnEvent::ToolCallCompleted {
+        call_id: "c1".into(),
+        output: "a.rs\n".into(),
+        is_error: false
+    }));
+    assert!(matches!(events.last(), Some(TurnEvent::TurnCompleted(_))));
+
+    // The launch is the official binary's app-server inside the isolated env.
+    let launches = launcher.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].program, "codex");
+    assert_eq!(launches[0].args, vec!["app-server".to_owned()]);
+    assert!(launches[0].env.contains_key("CODEX_HOME"));
+    assert!(launches[0].env.values().all(|v| !v.contains("canary")));
+    // The process stays alive for the next turn.
+    assert_eq!(driver.idle_sessions(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_pooled_session_resumes_without_a_second_handshake() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        codex_complete(&a, "th-1", "tu-1");
+        // Second turn on the same process: no initialize, native resume.
+        let (resume, _) = codex_open(&a, "thread/resume", "th-1", "tu-2");
+        assert_eq!(resume["params"]["threadId"], "th-1");
+        a.notify(
+            "item/completed",
+            json!({"threadId": "th-1", "turnId": "tu-2",
+                   "item": {"type": "agentMessage", "id": "m2", "text": "again"}}),
+        );
+        codex_complete(&a, "th-1", "tu-2");
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let first = driver.run_turn(&f.ctx, &turn("m", "one")).unwrap();
+    let mut second = turn("m", "two");
+    second.native_thread_id = first.native_thread_id.clone();
+    let (sink, exec) = collecting();
+    let out = driver.run_turn_streaming(&f.ctx, &second, &exec).unwrap();
+    assert_eq!(out.output, "again");
+    assert_eq!(
+        sink.text(),
+        "again",
+        "completed text without deltas is streamed once"
+    );
+    assert_eq!(launcher.launches().len(), 1, "one persistent app-server");
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_command_and_file_approvals_allow_deny_and_fail_closed() {
+    let f = fixture("codex", json!({}));
+    let run = |exec: TurnExecutionContext| -> Vec<String> {
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let seen = decisions.clone();
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-1", "tu-1");
+            a.request(
+                900,
+                "item/commandExecution/requestApproval",
+                json!({"threadId": "th-1", "turnId": "tu-1", "itemId": "c1", "command": "rm -rf build"}),
+            );
+            let r = a.recv();
+            assert_eq!(r["id"], 900);
+            seen.lock()
+                .unwrap()
+                .push(r["result"]["decision"].as_str().unwrap().to_owned());
+            a.request(
+                901,
+                "item/fileChange/requestApproval",
+                json!({"threadId": "th-1", "turnId": "tu-1", "itemId": "f1"}),
+            );
+            let r = a.recv();
+            assert_eq!(r["id"], 901);
+            seen.lock()
+                .unwrap()
+                .push(r["result"]["decision"].as_str().unwrap().to_owned());
+            // Unknown server requests get a JSON-RPC error, never silence.
+            a.request(902, "item/somethingNew", json!({}));
+            let r = a.recv();
+            assert_eq!(r["error"]["code"], -32601);
+            codex_complete(&a, "th-1", "tu-1");
+            a.wait_eof();
+        })]);
+        let driver = codex(&launcher);
+        driver
+            .run_turn_streaming(&f.ctx, &turn("m", "go"), &exec)
+            .unwrap();
+        drop(driver);
+        launcher.join();
+        let out = decisions.lock().unwrap().clone();
+        out
+    };
+
+    // A handler that allows shell once and file edits for the session.
+    let picky =
+        TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+            FnApprovals(|r: &ApprovalRequest| match r.tool_name.as_str() {
+                "shell" => {
+                    assert_eq!(r.input["command"], "rm -rf build");
+                    assert_eq!(r.tool_use_id.as_deref(), Some("c1"));
+                    ApprovalDecision::AllowOnce
+                }
+                _ => ApprovalDecision::AllowSession,
+            }),
+        ));
+    assert_eq!(run(picky), vec!["accept", "acceptForSession"]);
+
+    let deny = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(|_: &ApprovalRequest| ApprovalDecision::deny("no")),
+    ));
+    assert_eq!(run(deny), vec!["decline", "decline"]);
+
+    // No handler: fail closed.
+    assert_eq!(
+        run(TurnExecutionContext::new(Arc::new(CollectingSink::new()))),
+        vec!["decline", "decline"]
+    );
+
+    // A handler slower than the approval bound: fail closed.
+    let slow = TurnExecutionContext::new(Arc::new(CollectingSink::new()))
+        .with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+            std::thread::sleep(Duration::from_millis(400));
+            ApprovalDecision::AllowOnce
+        })))
+        .with_approval_timeout(Duration::from_millis(20));
+    assert_eq!(run(slow), vec!["decline", "decline"]);
+}
+
+#[test]
+fn codex_mid_turn_steering_uses_turn_steer() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        let steer = a.expect("turn/steer");
+        assert_eq!(steer["params"]["expectedTurnId"], "tu-1");
+        assert_eq!(steer["params"]["threadId"], "th-1");
+        assert_eq!(steer["params"]["input"][0]["text"], "also add tests");
+        a.reply(&steer, json!({"turnId": "tu-1"}));
+        codex_complete(&a, "th-1", "tu-1");
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let (_sink, mut exec) = collecting();
+    let tx = exec.steer_channel();
+    tx.send("also add tests".into()).unwrap();
+    driver
+        .run_turn_streaming(&f.ctx, &turn("m", "build it"), &exec)
+        .unwrap();
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_blocking_question_is_answered_by_the_next_steer_message() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        a.request(
+            77,
+            "item/tool/requestUserInput",
+            json!({"threadId": "th-1", "turnId": "tu-1", "itemId": "q1", "isBlocking": true,
+                   "questions": [{"id": "which", "header": "DB", "question": "Which DB?"}]}),
+        );
+        let r = a.recv();
+        assert_eq!(r["id"], 77);
+        assert_eq!(
+            r["result"]["answers"]["which"]["answers"],
+            json!(["sqlite"])
+        );
+        // The async form is a notification: surfaced, nothing to answer.
+        a.notify(
+            "item/tool/requestUserInput",
+            json!({"threadId": "th-1", "turnId": "tu-1", "itemId": "q2", "isBlocking": false,
+                   "questions": [{"id": "later"}]}),
+        );
+        codex_complete(&a, "th-1", "tu-1");
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let collected = Arc::new(CollectingSink::new());
+    let steer_tx: Arc<Mutex<Option<mpsc::Sender<String>>>> = Arc::new(Mutex::new(None));
+    let (inner, tx_slot) = (collected.clone(), steer_tx.clone());
+    let sink = Arc::new(FnSink(move |e: TurnEvent| {
+        if let TurnEvent::UserQuestionRequested(q) = &e {
+            if q.request_id == "q1" {
+                if let Some(tx) = tx_slot.lock().unwrap().as_ref() {
+                    tx.send("sqlite".into()).unwrap();
+                }
+            }
+        }
+        tamma_providers::driver::TurnEventSink::on_event(inner.as_ref(), e);
+    }));
+    let mut exec = TurnExecutionContext::new(sink);
+    *steer_tx.lock().unwrap() = Some(exec.steer_channel());
+    driver
+        .run_turn_streaming(&f.ctx, &turn("m", "set up storage"), &exec)
+        .unwrap();
+    let questions: Vec<_> = collected
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::UserQuestionRequested(q) => Some(q.request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(questions, vec!["q1".to_owned(), "q2".to_owned()]);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_cancel_interrupts_then_kills_after_grace() {
+    // Graceful: the app-server confirms the interrupt; the process stays reusable.
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        a.notify(
+            "item/agentMessage/delta",
+            json!({"threadId": "th-1", "turnId": "tu-1", "itemId": "m", "delta": "x"}),
+        );
+        let int = a.expect("turn/interrupt");
+        assert_eq!(int["params"], json!({"threadId": "th-1", "turnId": "tu-1"}));
+        a.reply(&int, json!({}));
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-1", "turn": {"id": "tu-1", "status": "interrupted", "items": []}}),
+        );
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let control = TurnControl::new();
+    let c = control.clone();
+    let collected = Arc::new(CollectingSink::new());
+    let inner = collected.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            c.cancel();
+        }
+        tamma_providers::driver::TurnEventSink::on_event(inner.as_ref(), e);
+    })))
+    .with_control(control);
+    let err = driver
+        .run_turn_streaming(&f.ctx, &turn("m", "long job"), &exec)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    assert!(matches!(
+        collected.events().last(),
+        Some(TurnEvent::TurnFailed(_))
+    ));
+    assert_eq!(driver.idle_sessions(), 1);
+    drop(driver);
+    launcher.join();
+
+    // Hung: no confirmation within the grace → killed and not pooled.
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        a.notify(
+            "item/agentMessage/delta",
+            json!({"threadId": "th-1", "turnId": "tu-1", "itemId": "m", "delta": "x"}),
+        );
+        a.expect("turn/interrupt");
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let control = TurnControl::new();
+    let c = control.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            c.cancel();
+        }
+    })))
+    .with_control(control);
+    let started = Instant::now();
+    let err = driver
+        .run_turn_streaming(&f.ctx, &turn("m", "long job"), &exec)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(launcher.kills() >= 1);
+    assert_eq!(driver.idle_sessions(), 0);
+    drop(driver);
+    launcher.join();
+
+    // Cancelled before dispatch: no process at all.
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = codex(&launcher);
+    let control = TurnControl::new();
+    control.cancel();
+    let exec = TurnExecutionContext::default().with_control(control);
+    assert_eq!(
+        driver
+            .run_turn_streaming(&f.ctx, &turn("m", "x"), &exec)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    assert!(launcher.launches().is_empty());
+}
+
+#[test]
+fn codex_fork_and_rollback() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let (fork, _) = codex_open(&a, "thread/fork", "th-fork", "tu-9");
+        assert_eq!(fork["params"]["threadId"], "th-1");
+        codex_complete(&a, "th-fork", "tu-9");
+        // Rollback on the same pooled process.
+        let resume = a.expect("thread/resume");
+        assert_eq!(resume["params"]["threadId"], "th-1");
+        a.reply(&resume, json!({"thread": {"id": "th-1"}}));
+        let rb = a.expect("thread/rollback");
+        assert_eq!(rb["params"], json!({"threadId": "th-1", "numTurns": 2}));
+        a.reply(&rb, json!({"thread": {"id": "th-1"}}));
+        // Older/newer app-servers without `thread/rollback`: list + revert.
+        let resume = a.expect("thread/resume");
+        a.reply(&resume, json!({"thread": {"id": "th-1"}}));
+        let rb = a.expect("thread/rollback");
+        a.fail(&rb, -32601, "method not found");
+        let list = a.expect("thread/turns/list");
+        assert_eq!(list["params"]["sortDirection"], "desc");
+        a.reply(
+            &list,
+            json!({"data": [{"id": "tu-3"}, {"id": "tu-2"}], "nextCursor": null}),
+        );
+        let rev = a.expect("thread/revert");
+        assert_eq!(
+            rev["params"],
+            json!({"threadId": "th-1", "beforeTurnId": "tu-2"})
+        );
+        a.reply(&rev, json!({"thread": {"id": "th-1"}}));
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let mut req = turn("m", "try another approach");
+    req.native_thread_id = Some("th-1".into());
+    let (_sink, exec) = collecting();
+    let out = driver.fork_session(&f.ctx, &req, &exec).unwrap();
+    assert_eq!(out.native_thread_id.as_deref(), Some("th-fork"));
+    driver.rollback_session(&f.ctx, "th-1", 2).unwrap();
+    driver.rollback_session(&f.ctx, "th-1", 2).unwrap();
+    // Invalid identifiers are refused before any effect.
+    assert_eq!(
+        driver
+            .rollback_session(&f.ctx, "--all", 1)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    // Fork without a source thread is refused before the thread call.
+    let (_sink, exec) = collecting();
+    assert_eq!(
+        driver
+            .fork_session(&f.ctx, &turn("m", "x"), &exec)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    assert_eq!(launcher.launches().len(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_rate_limit_notifications_capture_windows_and_reset_credits() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        a.notify(
+            "account/rateLimits/updated",
+            json!({"rateLimits": {
+                "primary": {"usedPercent": 42.0, "windowDurationMins": 300, "resetsAt": 1_900_000_000},
+                "secondary": {"usedPercent": 85.0, "windowDurationMins": 10080, "resetsAt": 1_900_500_000},
+                "credits": {"hasCredits": true, "unlimited": false},
+            }, "rateLimitResetCredits": {"availableCount": 2}}),
+        );
+        codex_complete(&a, "th-1", "tu-1");
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let (sink, exec) = collecting();
+    driver
+        .run_turn_streaming(&f.ctx, &turn("m", "hi"), &exec)
+        .unwrap();
+    let limits: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e, TurnEvent::RateLimitObserved { .. }))
+        .collect();
+    assert_eq!(
+        limits[0],
+        TurnEvent::RateLimitObserved {
+            status: "allowed".into(),
+            window_id: Some("session".into()),
+            resets_at_ms: Some(1_900_000_000_000),
+            utilization: Some(0.42),
+        }
+    );
+    assert_eq!(
+        limits[1],
+        TurnEvent::RateLimitObserved {
+            status: "allowed_warning".into(),
+            window_id: Some("weekly".into()),
+            resets_at_ms: Some(1_900_500_000_000),
+            utilization: Some(0.85),
+        }
+    );
+    assert!(limits.contains(&TurnEvent::RateLimitObserved {
+        status: "reset_credits:2".into(),
+        window_id: Some("reset_credits".into()),
+        resets_at_ms: None,
+        utilization: None,
+    }));
+    assert!(limits.iter().any(|e| matches!(e,
+        TurnEvent::RateLimitObserved { window_id: Some(w), status, .. } if w == "credits" && status == "available")));
+    // An exhausted window reads as rejected.
+    let full = codex_rate_limit_events(&json!({"rateLimits": {
+        "primary": {"usedPercent": 100.0, "windowDurationMins": 300},
+        "rateLimitReachedType": "rate_limit_reached"}}));
+    assert!(
+        matches!(&full[0], TurnEvent::RateLimitObserved { status, .. } if status == "rejected")
+    );
+    assert!(
+        matches!(&full[1], TurnEvent::RateLimitObserved { status, window_id: None, .. } if status == "rate_limit_reached")
+    );
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_failed_turns_are_classified() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-1", "turn": {"id": "tu-1", "status": "failed", "items": [],
+                "error": {"message": "You've hit your weekly usage limit"}}}),
+        );
+        // The process is still healthy; a peer crash mid-turn is Unavailable + uncertain.
+        codex_open(&a, "thread/start", "th-2", "tu-2");
+        drop(a);
+    })]);
+    let driver = codex(&launcher);
+    let (sink, exec) = collecting();
+    let err = driver
+        .run_turn_streaming(&f.ctx, &turn("m", "hi"), &exec)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(err.window_id.as_deref(), Some("weekly"));
+    assert!(
+        matches!(sink.events().last(), Some(TurnEvent::TurnFailed(e)) if e.kind == ErrorKind::QuotaExhausted)
+    );
+    let err = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert!(err.outcome_uncertain);
+    assert_eq!(driver.idle_sessions(), 0);
+    // Untrusted identifiers never reach the wire.
+    assert_eq!(
+        driver
+            .run_turn(&f.ctx, &turn("--yolo", "hi"))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_exec_transport_and_auto_fallback() {
+    let jsonl = |a: Agent| {
+        for line in [
+            json!({"type": "thread.started", "thread_id": "th-exec"}),
+            json!({"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "ls"}}),
+            json!({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "aggregated_output": "ok", "exit_code": 0, "status": "completed"}}),
+            json!({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "done"}}),
+            json!({"type": "turn.completed", "usage": {"input_tokens": 7, "cached_input_tokens": 1, "output_tokens": 3}}),
+        ] {
+            a.emit(line);
+        }
+    };
+    // Explicit exec transport.
+    let f = fixture("codex", json!({"transport": "exec"}));
+    let launcher = MockLauncher::with(vec![script(jsonl)]);
+    let driver = codex(&launcher);
+    let (sink, exec) = collecting();
+    let out = driver
+        .run_turn_streaming(&f.ctx, &turn("gpt-6.2-astra", "--not-an-option"), &exec)
+        .unwrap();
+    assert_eq!(out.output, "done");
+    assert_eq!(out.native_thread_id.as_deref(), Some("th-exec"));
+    assert_eq!(out.usage.input_tokens, 7);
+    assert_eq!(sink.text(), "done");
+    assert!(sink
+        .events()
+        .iter()
+        .any(|e| matches!(e, TurnEvent::ToolCallCompleted { call_id, .. } if call_id == "c1")));
+    let args = &launcher.launches()[0].args;
+    assert_eq!(
+        &args[..4],
+        &[
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--model=gpt-6.2-astra"
+        ]
+    );
+    assert!(args.contains(&"--config=mcp_servers.tamma.command=\"tamma\"".to_owned()));
+    assert!(args.contains(&"--config=mcp_servers.tamma.args=[\"mcp\"]".to_owned()));
+    let dd = args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        dd,
+        args.len() - 2,
+        "prompt is the only positional after `--`"
+    );
+    assert_eq!(args[dd + 1], "--not-an-option");
+    let caps = driver.capabilities(&f.ctx);
+    assert_eq!(caps.protocol, Protocol::CliStructured);
+    assert!(!caps.native_rollback && !caps.native_fork);
+    assert_eq!(
+        driver.rollback_session(&f.ctx, "th-1", 1).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    drop(driver);
+    launcher.join();
+
+    // Auto: the installed CLI has no app-server (exits before initialize) → exec, no side effect.
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(drop), script(jsonl)]);
+    let driver = codex(&launcher);
+    let out = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+    assert_eq!(out.output, "done");
+    let launches = launcher.launches();
+    assert_eq!(launches[0].args, vec!["app-server".to_owned()]);
+    assert_eq!(launches[1].args[0], "exec");
+    drop(driver);
+    launcher.join();
+
+    // Explicit app_server: no silent fallback.
+    let f = fixture("codex", json!({"transport": "app_server"}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        let init = a.expect("initialize");
+        a.fail(&init, -32601, "method not found");
+    })]);
+    let driver = codex(&launcher);
+    assert_eq!(
+        driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    assert_eq!(launcher.launches().len(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_capabilities_and_factory_wiring() {
+    let f = fixture("codex", json!({}));
+    let caps = CodexDriver::new().capabilities(&f.ctx);
+    assert_eq!(caps.protocol, Protocol::AppServerRpc);
+    assert!(caps.structured_turns && caps.streaming && caps.handoff_injection);
+    assert!(caps.native_resume && caps.native_fork && caps.native_rollback && caps.cancellation);
+    let factory = OfficialDriverFactory;
+    let d = factory.driver(&f.ctx.instance);
+    assert_eq!(d.capabilities(&f.ctx).protocol, Protocol::AppServerRpc);
+    let bad = fixture("codex", json!({"transport": "smoke-signals"}));
+    assert!(!CodexDriver::new().capabilities(&bad.ctx).structured_turns);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ACP: Antigravity and acpRegistry:*.
+// ---------------------------------------------------------------------------------------------
+
+fn acp_handshake(a: &Agent, caps: Value) -> Value {
+    let init = a.expect("initialize");
+    assert_eq!(init["jsonrpc"], "2.0");
+    a.reply(
+        &init,
+        json!({"protocolVersion": 1, "agentCapabilities": caps, "authMethods": []}),
+    );
+    init
+}
+
+fn update(session: &str, u: Value) -> Value {
+    json!({"sessionId": session, "update": u})
+}
+
+#[test]
+fn antigravity_session_new_streaming_mcp_and_isolated_env() {
+    let f = fixture("antigravity", json!({}));
+    // Real user home with skills plus MCP/hooks config that must not leak into the profile.
+    let user_home = f.root.join("real-home");
+    std::fs::create_dir_all(user_home.join(".gemini/config/skills/review")).unwrap();
+    std::fs::create_dir_all(user_home.join(".gemini/antigravity-cli/skills")).unwrap();
+    std::fs::write(
+        user_home.join(".gemini/settings.json"),
+        r#"{"mcpServers":{"x":{}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(user_home.join(".gemini/hooks")).unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"user_home": user_home.to_string_lossy()});
+
+    let launcher = MockLauncher::with(vec![script(|a| {
+        let init = acp_handshake(&a, json!({"loadSession": true}));
+        assert_eq!(
+            init["params"]["clientCapabilities"]["fs"]["readTextFile"],
+            true
+        );
+        assert_eq!(
+            init["params"]["clientCapabilities"]["fs"]["writeTextFile"],
+            false
+        );
+        let new = a.expect("session/new");
+        assert!(new["params"]["cwd"].as_str().unwrap().ends_with("ws"));
+        assert_eq!(
+            new["params"]["mcpServers"],
+            json!([{"name": "tamma", "command": "tamma", "args": ["mcp"], "env": []}])
+        );
+        a.reply(&new, json!({"sessionId": "s-1",
+            "models": {"currentModelId": "gemini-3-pro", "availableModels": [{"modelId": "gemini-3-flash"}]}}));
+        let sm = a.expect("session/set_model");
+        assert_eq!(
+            sm["params"],
+            json!({"sessionId": "s-1", "modelId": "gemini-3-flash"})
+        );
+        a.reply(&sm, json!({}));
+        let p = a.expect("session/prompt");
+        assert_eq!(p["params"]["prompt"][0]["text"], "explain");
+        a.notify("session/update", update("s-1", json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}})));
+        a.notify("session/update", update("s-1", json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read file", "kind": "read", "status": "pending", "rawInput": {"path": "a.rs"}})));
+        a.notify("session/update", update("s-1", json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "fn main() {}"}}]})));
+        a.notify("session/update", update("s-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "It "}})));
+        a.notify("session/update", update("other", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "STALE"}})));
+        a.notify("session/update", update("s-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "prints."},
+            "_meta": {"quota": {"status": "allowed_warning", "windowId": "daily", "usedPercent": 90.0, "resetsAt": 1_900_000_000}}})));
+        a.reply(&p, json!({"stopReason": "end_turn", "usage": {"inputTokens": 12, "outputTokens": 4, "cachedReadTokens": 3, "thoughtTokens": 2}}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let (sink, exec) = collecting();
+    let out = driver
+        .run_turn_streaming(&ctx, &turn("gemini-3-flash", "explain"), &exec)
+        .unwrap();
+    assert_eq!(out.output, "It prints.");
+    assert_eq!(out.native_thread_id.as_deref(), Some("s-1"));
+    assert_eq!(
+        (
+            out.usage.input_tokens,
+            out.usage.output_tokens,
+            out.usage.cached_input_tokens,
+            out.usage.reasoning_tokens
+        ),
+        (12, 4, 3, 2)
+    );
+    let events = sink.events();
+    assert!(events.contains(&TurnEvent::ThinkingDelta { text: "hmm".into() }));
+    assert!(events.iter().any(|e| matches!(e, TurnEvent::ToolCallStarted { call_id, name, .. } if call_id == "t1" && name == "Read file")));
+    assert!(events.contains(&TurnEvent::ToolCallCompleted {
+        call_id: "t1".into(),
+        output: "fn main() {}".into(),
+        is_error: false
+    }));
+    assert!(events.contains(&TurnEvent::RateLimitObserved {
+        status: "allowed_warning".into(),
+        window_id: Some("daily".into()),
+        resets_at_ms: Some(1_900_000_000_000),
+        utilization: Some(0.9),
+    }));
+    assert!(matches!(events.last(), Some(TurnEvent::TurnCompleted(_))));
+
+    // Launch: isolated env with file-backed credentials, no ambient Google credentials.
+    let launch = &launcher.launches()[0];
+    assert_eq!(launch.program, "antigravity-acp");
+    let env = &launch.env;
+    assert_eq!(
+        env.get("AGY_ACP_FORCE_FILE_STORAGE").map(String::as_str),
+        Some("1")
+    );
+    let gemini_home = std::path::PathBuf::from(env.get("GEMINI_HOME").unwrap());
+    assert!(
+        gemini_home.starts_with(&ctx.profile_root),
+        "GEMINI_HOME is the private profile"
+    );
+    for k in [
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "BROWSER",
+    ] {
+        assert!(!env.contains_key(k), "{k} must be stripped");
+    }
+    assert!(env.values().all(|v| !v.contains("canary")));
+    assert!(gemini_home.join("antigravity-acp/settings.json").is_file());
+    // Only the skills directories are linked; MCP/hooks/rules of the real ~/.gemini stay out.
+    assert!(!gemini_home.join("settings.json").exists());
+    assert!(!gemini_home.join("hooks").exists());
+    #[cfg(unix)]
+    {
+        let link = gemini_home.join("config/skills");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            user_home.join(".gemini/config/skills")
+        );
+        assert!(link.join("review").is_dir());
+    }
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn antigravity_launch_env_keeps_overrides_and_pins_private_profile() {
+    let f = fixture("antigravity", json!({}));
+    let mut ctx = f.ctx.clone();
+    ctx.instance
+        .env
+        .insert("MY_FEATURE_FLAG".into(), "on".into());
+    let env = antigravity_launch_env(&ctx).unwrap();
+    assert_eq!(env.get("PYTHONUNBUFFERED").map(String::as_str), Some("1"));
+    assert_eq!(
+        env.get("AGY_ACP_FORCE_FILE_STORAGE").map(String::as_str),
+        Some("1")
+    );
+    let home = std::path::PathBuf::from(env.get("GEMINI_HOME").unwrap());
+    assert!(home.is_absolute() && home.starts_with(&ctx.profile_root));
+    assert_eq!(
+        env.get("HOME"),
+        ctx.env.get("HOME").map(str::to_owned).as_ref()
+    );
+    for k in tamma_providers::drivers::acp::ANTIGRAVITY_STRIPPED_ENV {
+        if *k != "GEMINI_HOME" && *k != "AGY_ACP_FORCE_FILE_STORAGE" {
+            assert!(env.keys().all(|e| !e.eq_ignore_ascii_case(k)), "{k}");
+        }
+    }
+}
+
+#[test]
+fn acp_rejects_incompatible_protocol_before_any_session() {
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        let init = a.expect("initialize");
+        a.reply(
+            &init,
+            json!({"protocolVersion": 99, "agentCapabilities": {}}),
+        );
+        // No session/new or prompt may follow.
+        assert!(
+            a.rx.recv_timeout(WAIT).is_err(),
+            "no frame after a version mismatch"
+        );
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let err = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unsupported);
+    assert!(launcher.kills() >= 1);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn acp_session_load_resume_discards_replayed_history_and_reuses_live_sessions() {
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({"loadSession": true}));
+        let load = a.expect("session/load");
+        assert_eq!(load["params"]["sessionId"], "s-old");
+        assert_eq!(load["params"]["mcpServers"][0]["name"], "tamma");
+        // History replay before the load response must not stream into this turn.
+        a.notify("session/update", update("s-old", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OLD ANSWER"}})));
+        a.reply(&load, json!({}));
+        let p = a.expect("session/prompt");
+        assert_eq!(p["params"]["sessionId"], "s-old");
+        a.notify("session/update", update("s-old", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "new"}})));
+        a.reply(&p, json!({"stopReason": "end_turn"}));
+        // Same live process, same session: prompt directly, no load.
+        let p = a.expect("session/prompt");
+        assert_eq!(p["params"]["sessionId"], "s-old");
+        a.reply(&p, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let mut req = turn("", "continue");
+    req.native_thread_id = Some("s-old".into());
+    let (sink, exec) = collecting();
+    let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    assert_eq!(out.output, "new");
+    assert_eq!(sink.text(), "new");
+    driver.run_turn(&f.ctx, &req).unwrap();
+    assert_eq!(launcher.launches().len(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn acp_permission_requests_preserve_native_option_ids_and_fail_closed() {
+    let options = json!([
+        {"optionId": "proceed-once-7", "name": "Allow", "kind": "allow_once"},
+        {"optionId": "proceed-always-7", "name": "Always", "kind": "allow_always"},
+        {"optionId": "cancel-7", "name": "Reject", "kind": "reject_once"},
+    ]);
+    let run = |exec: TurnExecutionContext| -> Value {
+        let seen = Arc::new(Mutex::new(Value::Null));
+        let slot = seen.clone();
+        let opts = options.clone();
+        let f = fixture("antigravity", json!({}));
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            acp_handshake(&a, json!({}));
+            let new = a.expect("session/new");
+            a.reply(&new, json!({"sessionId": "s-1"}));
+            let p = a.expect("session/prompt");
+            a.request(5, "session/request_permission", json!({"sessionId": "s-1",
+                "toolCall": {"toolCallId": "t9", "title": "Run `make`", "kind": "execute", "rawInput": {"command": "make"}},
+                "options": opts}));
+            let r = a.recv();
+            assert_eq!(r["id"], 5);
+            assert_eq!(r["jsonrpc"], "2.0");
+            *slot.lock().unwrap() = r["result"].clone();
+            a.reply(&p, json!({"stopReason": "end_turn"}));
+            a.wait_eof();
+        })]);
+        let driver = acp(DriverKind::Antigravity, &launcher);
+        driver
+            .run_turn_streaming(&f.ctx, &turn("", "build"), &exec)
+            .unwrap();
+        drop(driver);
+        launcher.join();
+        let v = seen.lock().unwrap().clone();
+        v
+    };
+    let with = |d: ApprovalDecision| {
+        TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+            FnApprovals(move |r: &ApprovalRequest| {
+                assert_eq!(r.tool_use_id.as_deref(), Some("t9"));
+                assert_eq!(r.input["command"], "make");
+                assert_eq!(
+                    r.suggestions.as_ref().unwrap()[0]["optionId"],
+                    "proceed-once-7"
+                );
+                d.clone()
+            }),
+        ))
+    };
+    let selected = |v: Value| v["outcome"]["optionId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        selected(run(with(ApprovalDecision::AllowOnce))),
+        "proceed-once-7"
+    );
+    assert_eq!(
+        selected(run(with(ApprovalDecision::AllowSession))),
+        "proceed-always-7"
+    );
+    assert_eq!(
+        selected(run(with(ApprovalDecision::deny("no")))),
+        "cancel-7"
+    );
+    // No handler: fail closed with the native reject option.
+    assert_eq!(
+        selected(run(TurnExecutionContext::new(Arc::new(
+            CollectingSink::new()
+        )))),
+        "cancel-7"
+    );
+    // AllowOnce never widens to "always"; with no reject option a deny cancels.
+    let only_always = json!([{"optionId": "a", "kind": "allow_always"}, {"optionId": "r", "kind": "reject_always"}]);
+    assert_eq!(
+        acp_permission_outcome(&only_always, &ApprovalDecision::AllowOnce)["outcome"]["optionId"],
+        "r"
+    );
+    assert_eq!(
+        acp_permission_outcome(
+            &json!([{"optionId": "a", "kind": "allow_once"}]),
+            &ApprovalDecision::deny("x")
+        ),
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+}
+
+#[test]
+fn acp_fs_read_text_file_is_confined_to_the_workspace() {
+    let f = fixture("antigravity", json!({}));
+    let ws = f.ctx.cwd.clone().unwrap();
+    std::fs::write(ws.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(f.root.join("secret-outside.txt"), "canary-outside").unwrap();
+    let inside = ws.join("notes.txt").to_string_lossy().into_owned();
+    let escape = ws
+        .join("..")
+        .join("secret-outside.txt")
+        .to_string_lossy()
+        .into_owned();
+    let (inside2, escape2) = (inside.clone(), escape.clone());
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-1"}));
+        let p = a.expect("session/prompt");
+        a.request(
+            1,
+            "fs/read_text_file",
+            json!({"sessionId": "s-1", "path": inside2, "line": 2, "limit": 1}),
+        );
+        let r = a.recv();
+        assert_eq!(r["result"]["content"], "two\n");
+        a.request(
+            2,
+            "fs/read_text_file",
+            json!({"sessionId": "s-1", "path": escape2}),
+        );
+        let r = a.recv();
+        assert!(r.get("result").is_none(), "traversal must be refused: {r}");
+        assert!(!r.to_string().contains("canary-outside"));
+        a.request(
+            3,
+            "fs/write_text_file",
+            json!({"sessionId": "s-1", "path": "x", "content": "y"}),
+        );
+        assert_eq!(a.recv()["error"]["code"], -32601);
+        a.reply(&p, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    driver.run_turn(&f.ctx, &turn("", "read")).unwrap();
+    drop(driver);
+    launcher.join();
+
+    assert_eq!(
+        read_text_file_confined(&ws, &inside, None, None).unwrap(),
+        "one\ntwo\nthree\n"
+    );
+    assert_eq!(
+        read_text_file_confined(&ws, "notes.txt", Some(3), None).unwrap(),
+        "three\n"
+    );
+    assert!(read_text_file_confined(&ws, &escape, None, None).is_err());
+    assert!(read_text_file_confined(&ws, "../secret-outside.txt", None, None).is_err());
+    assert!(read_text_file_confined(&ws, "", None, None).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.root.join("secret-outside.txt"), ws.join("link.txt")).unwrap();
+        assert!(read_text_file_confined(&ws, "link.txt", None, None).is_err());
+    }
+}
+
+#[test]
+fn acp_cancel_sends_session_cancel_and_steer_becomes_a_follow_up_prompt() {
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-1"}));
+        let p = a.expect("session/prompt");
+        a.notify("session/update", update("s-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working"}})));
+        let c = a.expect("session/cancel");
+        assert_eq!(c["params"]["sessionId"], "s-1");
+        assert!(c.get("id").is_none(), "session/cancel is a notification");
+        a.reply(&p, json!({"stopReason": "cancelled"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let control = TurnControl::new();
+    let c = control.clone();
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            c.cancel();
+        }
+    })))
+    .with_control(control);
+    assert_eq!(
+        driver
+            .run_turn_streaming(&f.ctx, &turn("", "go"), &exec)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    drop(driver);
+    launcher.join();
+
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-1"}));
+        let p = a.expect("session/prompt");
+        a.notify("session/update", update("s-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "first"}})));
+        a.reply(
+            &p,
+            json!({"stopReason": "end_turn", "usage": {"inputTokens": 1, "outputTokens": 1}}),
+        );
+        let p2 = a.expect("session/prompt");
+        assert_eq!(p2["params"]["prompt"][0]["text"], "and the docs");
+        a.notify("session/update", update("s-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "second"}})));
+        a.reply(
+            &p2,
+            json!({"stopReason": "end_turn", "usage": {"inputTokens": 2, "outputTokens": 2}}),
+        );
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let (_sink, mut exec) = collecting();
+    exec.steer_channel().send("and the docs".into()).unwrap();
+    let out = driver
+        .run_turn_streaming(&f.ctx, &turn("", "go"), &exec)
+        .unwrap();
+    assert_eq!(out.output, "first\n\nsecond");
+    assert_eq!(out.usage.input_tokens, 3);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn acp_errors_are_classified() {
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.fail(&new, -32000, "Authentication required");
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-2"}));
+        let p = a.expect("session/prompt");
+        a.fail(&p, -32603, "Resource exhausted: daily quota exceeded");
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    assert_eq!(
+        driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err().kind,
+        ErrorKind::AuthExpired
+    );
+    assert_eq!(
+        driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err().kind,
+        ErrorKind::QuotaExhausted
+    );
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn acp_capabilities_refuse_rollback_and_fork() {
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let caps = driver.capabilities(&f.ctx);
+    assert_eq!(caps.protocol, Protocol::Acp);
+    assert!(caps.structured_turns && caps.streaming && caps.handoff_injection);
+    assert!(caps.native_resume && caps.cancellation);
+    assert!(
+        !caps.native_rollback,
+        "Antigravity cannot roll back its conversation"
+    );
+    assert!(!caps.native_fork);
+    assert_eq!(
+        driver.rollback_session(&f.ctx, "s-1", 1).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    let mut req = turn("", "x");
+    req.native_thread_id = Some("s-1".into());
+    let (_s, exec) = collecting();
+    assert_eq!(
+        driver.fork_session(&f.ctx, &req, &exec).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    assert!(
+        launcher.launches().is_empty(),
+        "refusals happen before any effect"
+    );
+    let d = OfficialDriverFactory.driver(&f.ctx.instance);
+    assert!(!d.capabilities(&f.ctx).native_rollback);
+}
+
+#[test]
+fn acp_registry_requires_a_validated_binary() {
+    // Missing binary: refused before any launch.
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    assert_eq!(
+        driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    assert!(!driver.capabilities(&f.ctx).structured_turns);
+    // Relative or non-existent paths are refused too.
+    let rel = fixture("acpRegistry:kimi-code", json!({"binary": "kimi"}));
+    assert_eq!(
+        driver.run_turn(&rel.ctx, &turn("", "hi")).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    assert!(launcher.launches().is_empty());
+
+    // A real file: launched with config.args in the plain isolated env.
+    let ok = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = ok.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = ok.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy(), "args": ["--acp"]});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "k-1"}));
+        let p = a.expect("session/prompt");
+        a.notify("session/update", update("k-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}})));
+        a.reply(&p, json!({"stopReason": "max_tokens"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out = driver.run_turn(&ctx, &turn("", "hi")).unwrap();
+    assert_eq!(out.output, "hi");
+    let launch = &launcher.launches()[0];
+    assert_eq!(launch.program, bin.to_string_lossy());
+    assert_eq!(launch.args, vec!["--acp".to_owned()]);
+    assert!(!launch.env.contains_key("AGY_ACP_FORCE_FILE_STORAGE"));
+    let bad_args = {
+        let mut c = ctx.clone();
+        c.instance.config = json!({"binary": bin.to_string_lossy(), "args": [1]});
+        c
+    };
+    assert_eq!(
+        driver
+            .run_turn(&bad_args, &turn("", "hi"))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    drop(driver);
+    launcher.join();
+}

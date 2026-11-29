@@ -1,0 +1,1970 @@
+//! Codex `app-server` JSON-RPC adapter and the shared JSON-RPC stdio transport (Wave 13B).
+//!
+//! The adapter launches the user's **own signed-in official `codex` binary** inside the
+//! instance's isolated launch environment (private `CODEX_HOME`, empty base environment,
+//! ambient provider tokens stripped) and speaks its documented `app-server` protocol over stdio.
+//! It never extracts OAuth material, spoofs headers or talks to OpenAI directly.
+//!
+//! | `config.transport` | Peer | Wire |
+//! |---|---|---|
+//! | absent / `auto` (default) | `codex app-server` (falls back to `exec` when the installed CLI has no app-server) | JSON-RPC: `initialize` / `initialized`, `thread/start` / `thread/resume` / `thread/fork` / `thread/rollback`, `turn/start` / `turn/steer` / `turn/interrupt`, streaming `item/*`, `thread/tokenUsage/updated`, `account/rateLimits/updated`, `turn/completed` |
+//! | `app_server` | `codex app-server` (no fallback) | as above |
+//! | `exec` | `codex exec --json …` | single-shot JSONL events |
+//!
+//! App-server processes are **persistent**: a connection is checked out of a per-driver pool
+//! for one turn at a time and returned after a clean turn, so later turns skip the handshake.
+//! A connection is retired (killed) on any protocol doubt, cancellation that outlives its grace,
+//! or after an idle TTL.
+//!
+//! The JSON-RPC plumbing here ([`RpcLauncher`], [`RpcChannel`], [`RpcProcess`]) is shared with
+//! the ACP adapter in [`super::acp`] and is public so protocol tests can drive an in-process
+//! peer deterministically on every OS.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::driver::{
+    ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
+    HealthReport, McpServerSpec, Protocol, ProviderDriver, ProviderError, TokenUsage, TurnControl,
+    TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest, UserQuestionRequest,
+};
+use crate::drivers::harness::{
+    classify_text, parse_codex_events, safe_token, HarnessDriver, HarnessSpec,
+};
+use crate::ids::DriverKind;
+use crate::mcp_config::{merge_servers, validate_servers};
+use crate::registry::ProviderInstance;
+
+/// Longest single JSON-RPC frame accepted from a peer.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+/// Tool output kept per `ToolCallCompleted` event.
+pub(crate) const TOOL_OUTPUT_BUDGET: usize = 64 * 1024;
+const STDERR_BUDGET: u64 = 64 * 1024;
+pub(crate) const POLL: Duration = Duration::from_millis(20);
+/// Idle connections kept per driver.
+const MAX_IDLE: usize = 4;
+
+/// JSON-RPC "method not found".
+pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
+/// JSON-RPC "invalid params".
+pub(crate) const INVALID_PARAMS: i64 = -32602;
+
+// ---------------------------------------------------------------------------------------------
+// Peer seam: a line-oriented process (or an in-process mock in tests).
+// ---------------------------------------------------------------------------------------------
+
+/// Process control for a JSON-RPC peer.
+pub trait RpcProcess: Send {
+    /// Terminates the peer (idempotent).
+    fn kill(&mut self);
+    /// Waits up to `timeout` for exit; `true` when the peer has exited.
+    fn wait_for(&mut self, timeout: Duration) -> bool;
+}
+
+/// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
+/// and an optional bounded stderr capture.
+pub struct RpcChannel {
+    writer: Option<Box<dyn Write + Send>>,
+    lines: mpsc::Receiver<String>,
+    process: Box<dyn RpcProcess>,
+    stderr: Option<JoinHandle<String>>,
+}
+
+impl Debug for RpcChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcChannel")
+            .field("stdin_open", &self.writer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RpcChannel {
+    pub fn new(
+        writer: Box<dyn Write + Send>,
+        lines: mpsc::Receiver<String>,
+        process: Box<dyn RpcProcess>,
+        stderr: Option<JoinHandle<String>>,
+    ) -> Self {
+        RpcChannel {
+            writer: Some(writer),
+            lines,
+            process,
+            stderr,
+        }
+    }
+
+    fn take_stderr(&mut self) -> String {
+        self.stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+/// What to start: program, argv, the complete child environment and the working directory.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RpcLaunch {
+    pub program: String,
+    pub args: Vec<String>,
+    /// The complete environment (the child starts from an empty one).
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+}
+
+impl Debug for RpcLaunch {
+    // Environment values may carry bound credentials; only names are shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcLaunch")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .field("cwd", &self.cwd)
+            .finish()
+    }
+}
+
+impl RpcLaunch {
+    /// Stable identity used to decide whether a pooled process can serve another turn.
+    fn fingerprint(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.program.hash(&mut h);
+        self.args.hash(&mut h);
+        self.env.hash(&mut h);
+        self.cwd.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// Starts peers. The default spawns real processes; tests substitute an in-process peer.
+pub trait RpcLauncher: Send + Sync + Debug {
+    fn launch(&self, launch: &RpcLaunch) -> Result<RpcChannel, ProviderError>;
+}
+
+/// Spawns the program from an empty environment plus [`RpcLaunch::env`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessLauncher;
+
+struct ChildProcess(Child);
+
+impl RpcProcess for ChildProcess {
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+
+    fn wait_for(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) | Err(_) => return true,
+                Ok(None) if Instant::now() >= deadline => return false,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+/// Discards input up to and including the next newline without buffering it.
+fn skip_line(reader: &mut impl BufRead) -> bool {
+    loop {
+        let (done, used) = match reader.fill_buf() {
+            Ok([]) | Err(_) => return false,
+            Ok(buf) => match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => (true, i + 1),
+                None => (false, buf.len()),
+            },
+        };
+        reader.consume(used);
+        if done {
+            return true;
+        }
+    }
+}
+
+/// Splits a reader into lines on a background thread. Oversized lines are dropped.
+pub fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(r);
+        loop {
+            let mut buf = Vec::new();
+            match (&mut reader)
+                .take(MAX_LINE as u64)
+                .read_until(b'\n', &mut buf)
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if buf.len() >= MAX_LINE && buf.last() != Some(&b'\n') {
+                if !skip_line(&mut reader) {
+                    break;
+                }
+                continue;
+            }
+            if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut r).take(STDERR_BUDGET).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut r, &mut std::io::sink());
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+impl RpcLauncher for ProcessLauncher {
+    fn launch(&self, launch: &RpcLaunch) -> Result<RpcChannel, ProviderError> {
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.args)
+            .env_clear()
+            .envs(&launch.env)
+            .current_dir(&launch.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let program = &launch.program;
+        let mut child = cmd.spawn().map_err(|e| {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                format!("`{program}` is not installed on the isolated PATH")
+            } else {
+                format!("could not start `{program}`: {}", e.kind())
+            };
+            ProviderError::new(ErrorKind::Unavailable, msg)
+        })?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ProviderError::new(
+                ErrorKind::Unavailable,
+                "the harness has no stdio pipes",
+            ));
+        };
+        Ok(RpcChannel::new(
+            Box::new(stdin),
+            spawn_line_reader(stdout),
+            Box::new(ChildProcess(child)),
+            Some(spawn_stderr_reader(stderr)),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON-RPC connection.
+// ---------------------------------------------------------------------------------------------
+
+/// A JSON-RPC error object.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    /// Message plus any string-ish `data`, for classification.
+    pub fn detail(&self) -> String {
+        match &self.data {
+            Some(Value::String(s)) => format!("{} {s}", self.message),
+            Some(Value::Null) | None => self.message.clone(),
+            Some(other) => format!("{} {other}", self.message),
+        }
+    }
+}
+
+/// One decoded inbound frame.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Frame {
+    Response {
+        id: u64,
+        result: Result<Value, RpcError>,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+}
+
+pub(crate) fn parse_frame(line: &str) -> Option<Frame> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+    let method = v.get("method").and_then(Value::as_str);
+    let id = v.get("id").filter(|i| !i.is_null());
+    let params = v.get("params").cloned().unwrap_or(Value::Null);
+    match (method, id) {
+        (Some(m), Some(id)) => Some(Frame::Request {
+            id: id.clone(),
+            method: m.to_owned(),
+            params,
+        }),
+        (Some(m), None) => Some(Frame::Notification {
+            method: m.to_owned(),
+            params,
+        }),
+        (None, Some(id)) => {
+            let id = id
+                .as_u64()
+                .or_else(|| id.as_str().and_then(|s| s.parse().ok()))?;
+            let result = match v.get("error").filter(|e| !e.is_null()) {
+                Some(e) => Err(RpcError {
+                    code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    message: e
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("request failed")
+                        .to_owned(),
+                    data: e.get("data").cloned(),
+                }),
+                None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            Some(Frame::Response { id, result })
+        }
+        (None, None) => None,
+    }
+}
+
+/// Why a blocking call did not produce a result.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CallError {
+    Rpc(RpcError),
+    Timeout,
+    Closed,
+    Cancelled,
+}
+
+/// Why a read produced no frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadErr {
+    Timeout,
+    Closed,
+}
+
+/// A JSON-RPC 2.0 connection over a line-oriented peer.
+pub(crate) struct RpcConn {
+    chan: RpcChannel,
+    next_id: u64,
+    queued: VecDeque<Frame>,
+    /// Emit the `"jsonrpc": "2.0"` envelope (ACP); Codex's app-server omits it.
+    envelope: bool,
+    /// The peer's `initialize` result.
+    pub agent: Value,
+    /// Native sessions this live process already holds (ACP).
+    pub sessions: HashSet<String>,
+    dead: bool,
+}
+
+impl Debug for RpcConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcConn")
+            .field("next_id", &self.next_id)
+            .field("queued", &self.queued.len())
+            .field("dead", &self.dead)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RpcConn {
+    fn drop(&mut self) {
+        self.chan.writer = None;
+        self.chan.process.kill();
+    }
+}
+
+impl RpcConn {
+    pub fn new(chan: RpcChannel, envelope: bool) -> Self {
+        RpcConn {
+            chan,
+            next_id: 1,
+            queued: VecDeque::new(),
+            envelope,
+            agent: Value::Null,
+            sessions: HashSet::new(),
+            dead: false,
+        }
+    }
+
+    fn write(&mut self, mut frame: Value) -> bool {
+        if self.envelope {
+            frame["jsonrpc"] = json!("2.0");
+        }
+        let Some(w) = self.chan.writer.as_mut() else {
+            self.dead = true;
+            return false;
+        };
+        let mut line = frame.to_string();
+        line.push('\n');
+        let ok = w
+            .write_all(line.as_bytes())
+            .and_then(|()| w.flush())
+            .is_ok();
+        if !ok {
+            self.chan.writer = None;
+            self.dead = true;
+        }
+        ok
+    }
+
+    /// Sends a request; returns its id, or `None` when the peer is gone.
+    pub fn request(&mut self, method: &str, params: Value) -> Option<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut f = json!({"id": id, "method": method});
+        if !params.is_null() {
+            f["params"] = params;
+        }
+        self.write(f).then_some(id)
+    }
+
+    pub fn notify(&mut self, method: &str, params: Value) -> bool {
+        let mut f = json!({"method": method});
+        if !params.is_null() {
+            f["params"] = params;
+        }
+        self.write(f)
+    }
+
+    pub fn respond(&mut self, id: &Value, result: Value) -> bool {
+        self.write(json!({"id": id, "result": result}))
+    }
+
+    pub fn respond_error(&mut self, id: &Value, code: i64, message: &str) -> bool {
+        self.write(json!({"id": id, "error": {"code": code, "message": message}}))
+    }
+
+    /// Next frame: queued frames first, then the wire.
+    pub fn read(&mut self, timeout: Duration) -> Result<Frame, ReadErr> {
+        if let Some(f) = self.queued.pop_front() {
+            return Ok(f);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.chan.lines.recv_timeout(left) {
+                Ok(line) => {
+                    if let Some(f) = parse_frame(&line) {
+                        return Ok(f);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(ReadErr::Timeout);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(ReadErr::Timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.dead = true;
+                    return Err(ReadErr::Closed);
+                }
+            }
+        }
+    }
+
+    /// Sends a request and waits for its response; every other frame is queued for the turn
+    /// loop, in order.
+    pub fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: &TurnControl,
+    ) -> Result<Value, CallError> {
+        let Some(id) = self.request(method, params) else {
+            return Err(CallError::Closed);
+        };
+        let deadline = Instant::now() + timeout;
+        let mut held = VecDeque::new();
+        // Frames already queued precede the response on the wire.
+        std::mem::swap(&mut held, &mut self.queued);
+        let result = loop {
+            if cancel.is_cancelled() {
+                break Err(CallError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                break Err(CallError::Timeout);
+            }
+            match self.chan.lines.recv_timeout(POLL) {
+                Ok(line) => match parse_frame(&line) {
+                    Some(Frame::Response { id: rid, result }) if rid == id => {
+                        break result.map_err(CallError::Rpc)
+                    }
+                    Some(f) => held.push_back(f),
+                    None => {}
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.dead = true;
+                    break Err(CallError::Closed);
+                }
+            }
+        };
+        self.queued = held;
+        result
+    }
+
+    /// Drops queued frames matching `pred` (e.g. history replayed by `session/load`).
+    pub fn discard_queued(&mut self, pred: impl Fn(&Frame) -> bool) {
+        self.queued.retain(|f| !pred(f));
+    }
+
+    /// Whether the connection can serve another turn.
+    pub fn alive(&mut self) -> bool {
+        !self.dead && self.chan.writer.is_some() && !self.chan.process.wait_for(Duration::ZERO)
+    }
+
+    pub fn kill(&mut self) {
+        self.dead = true;
+        self.chan.writer = None;
+        self.chan.process.kill();
+    }
+
+    /// Kills the peer and returns its captured stderr.
+    pub fn kill_and_stderr(&mut self) -> String {
+        self.kill();
+        self.chan.take_stderr()
+    }
+
+    pub fn close_stdin(&mut self) {
+        self.chan.writer = None;
+    }
+
+    /// Waits for the peer to exit (after stdin closed), killing it after `grace`.
+    pub fn finish(&mut self, grace: Duration) -> String {
+        self.chan.writer = None;
+        if !self.chan.process.wait_for(grace) {
+            self.chan.process.kill();
+        }
+        self.dead = true;
+        self.chan.take_stderr()
+    }
+}
+
+/// Converts a failed setup call into a normalized error.
+pub(crate) fn call_error(what: &str, e: CallError, conn: &mut RpcConn) -> ProviderError {
+    match e {
+        CallError::Rpc(r) => {
+            let mut pe = classify_text(&r.detail());
+            if r.code == METHOD_NOT_FOUND {
+                pe.kind = ErrorKind::Unsupported;
+            }
+            pe
+        }
+        CallError::Timeout => {
+            conn.kill();
+            ProviderError::new(ErrorKind::Unavailable, format!("{what} timed out")).uncertain()
+        }
+        CallError::Cancelled => {
+            conn.kill();
+            cancelled()
+        }
+        CallError::Closed => {
+            let stderr = conn.kill_and_stderr();
+            let mut pe = if stderr.trim().is_empty() {
+                ProviderError::new(
+                    ErrorKind::Unavailable,
+                    format!("the harness exited during {what}"),
+                )
+            } else {
+                classify_text(&stderr)
+            };
+            if pe.kind == ErrorKind::Unknown {
+                pe.kind = ErrorKind::Unavailable;
+            }
+            pe
+        }
+    }
+}
+
+pub(crate) fn cancelled() -> ProviderError {
+    ProviderError::new(ErrorKind::Cancelled, "turn cancelled by the operator").uncertain()
+}
+
+/// Idle persistent connections, checked out for one turn at a time.
+#[derive(Default)]
+pub(crate) struct ConnPool {
+    idle: Mutex<Vec<(String, Instant, RpcConn)>>,
+}
+
+impl Debug for ConnPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.idle.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("ConnPool").field("idle", &n).finish()
+    }
+}
+
+impl ConnPool {
+    pub fn take(&self, slot: &str, ttl: Duration) -> Option<RpcConn> {
+        let mut g = self.idle.lock().ok()?;
+        // Expired or dead connections are dropped (which kills them).
+        g.retain_mut(|(_, at, c)| at.elapsed() < ttl && c.alive());
+        let pos = g.iter().position(|(s, _, _)| s == slot)?;
+        Some(g.swap_remove(pos).2)
+    }
+
+    pub fn put(&self, slot: String, mut conn: RpcConn) {
+        if !conn.alive() {
+            return;
+        }
+        // Stale frames from the finished turn must not leak into the next one.
+        conn.queued.clear();
+        if let Ok(mut g) = self.idle.lock() {
+            if g.len() >= MAX_IDLE {
+                g.remove(0);
+            }
+            g.push((slot, Instant::now(), conn));
+        }
+    }
+
+    pub fn idle_count(&self) -> usize {
+        self.idle.lock().map(|g| g.len()).unwrap_or(0)
+    }
+}
+
+/// Pool slot for a launch on an instance generation.
+pub(crate) fn pool_slot(instance: &ProviderInstance, launch: &RpcLaunch) -> String {
+    format!(
+        "{}#{}#{:016x}",
+        instance.instance_id,
+        instance.config_generation,
+        launch.fingerprint()
+    )
+}
+
+/// Timing bounds shared by the JSON-RPC adapters.
+#[derive(Debug, Clone, Copy)]
+pub struct RpcLimits {
+    pub turn_timeout: Duration,
+    /// Grace between the interrupt request and a kill.
+    pub cancel_grace: Duration,
+    /// Bound on setup requests (`initialize`, thread / session lifecycle).
+    pub request_timeout: Duration,
+    /// Grace for a single-shot peer to exit after its output ends.
+    pub exit_grace: Duration,
+    /// How long an idle persistent process is kept for reuse.
+    pub idle_ttl: Duration,
+}
+
+impl Default for RpcLimits {
+    fn default() -> Self {
+        RpcLimits {
+            turn_timeout: Duration::from_secs(30 * 60),
+            cancel_grace: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(30),
+            exit_grace: Duration::from_secs(5),
+            idle_ttl: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+pub(crate) fn absolute_config_path(instance: &ProviderInstance, name: &str) -> Option<String> {
+    instance
+        .config
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|p| !p.contains('\0') && Path::new(p).is_absolute())
+        .map(str::to_owned)
+}
+
+pub(crate) fn prompt_text(req: &TurnRequest) -> String {
+    req.handoff
+        .as_ref()
+        .map_or_else(|| req.input.clone(), |h| h.framed_prompt(&req.input))
+}
+
+pub(crate) fn str_at<'a>(v: &'a Value, name: &str) -> Option<&'a str> {
+    v.get(name).and_then(Value::as_str)
+}
+
+pub(crate) fn u64_at(v: &Value, name: &str) -> u64 {
+    v.get(name).and_then(Value::as_u64).unwrap_or(0)
+}
+
+pub(crate) fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: a.input_tokens.saturating_add(b.input_tokens),
+        output_tokens: a.output_tokens.saturating_add(b.output_tokens),
+        cached_input_tokens: a.cached_input_tokens.saturating_add(b.cached_input_tokens),
+        reasoning_tokens: a.reasoning_tokens.saturating_add(b.reasoning_tokens),
+        cache_write_input_tokens: a
+            .cache_write_input_tokens
+            .saturating_add(b.cache_write_input_tokens),
+    }
+}
+
+/// Emits the terminal event for `result`.
+pub(crate) fn finish_turn(
+    exec: &TurnExecutionContext,
+    result: Result<TurnOutcome, ProviderError>,
+) -> Result<TurnOutcome, ProviderError> {
+    match &result {
+        Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
+        Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------------------------
+// Codex wire mapping.
+// ---------------------------------------------------------------------------------------------
+
+/// Which Codex peer an instance speaks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexTransport {
+    /// `app-server`, falling back to `exec` when the installed CLI has no app-server.
+    Auto,
+    /// `app-server` only.
+    AppServer,
+    /// `exec --json` only.
+    Exec,
+}
+
+impl CodexTransport {
+    /// Reads `config.transport` (absent → `auto`).
+    pub fn from_config(config: &Value) -> Result<Self, ProviderError> {
+        match config.get("transport").and_then(Value::as_str) {
+            None | Some("auto") => Ok(CodexTransport::Auto),
+            Some("app_server") => Ok(CodexTransport::AppServer),
+            Some("exec") => Ok(CodexTransport::Exec),
+            Some(_) => Err(ProviderError::unsupported(
+                "config.transport must be `auto`, `app_server` or `exec`",
+            )),
+        }
+    }
+}
+
+/// Client capabilities sent with `initialize`. Tamma derives diffs from workspace checkpoints, so
+/// the per-turn aggregated diff stream is opted out of.
+pub fn codex_initialize_params() -> Value {
+    json!({
+        "clientInfo": {
+            "name": "tamma_desktop",
+            "title": "Tamma Desktop",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "capabilities": {
+            "experimentalApi": true,
+            "optOutNotificationMethods": ["turn/diff/updated"],
+        },
+    })
+}
+
+/// Codex per-thread config overrides injecting MCP servers (`mcp_servers.<name>`).
+pub fn codex_mcp_config(servers: &[McpServerSpec]) -> Map<String, Value> {
+    let mut config = Map::new();
+    for s in servers {
+        config.insert(
+            format!("mcp_servers.{}", s.name),
+            json!({"command": s.command, "args": s.args, "env": s.env}),
+        );
+    }
+    config
+}
+
+/// Maps an `account/rateLimits/updated` (or `account/rateLimits/read`) payload to events.
+///
+/// Windows are identified by duration: ≤ 1 day → `session` (Codex's 5-hour window), ≥ 7 days →
+/// `weekly`. Account credits surface as window `credits`; reset credits as window
+/// `reset_credits` with status `reset_credits:<available count>`.
+pub fn codex_rate_limit_events(params: &Value) -> Vec<TurnEvent> {
+    let mut out = Vec::new();
+    let rl = params.get("rateLimits").unwrap_or(params);
+    for (slot, default_id) in [("primary", "session"), ("secondary", "weekly")] {
+        let Some(w) = rl.get(slot).filter(|w| w.is_object()) else {
+            continue;
+        };
+        let window_id = match w.get("windowDurationMins").and_then(Value::as_u64) {
+            Some(m) if m <= 24 * 60 => "session".to_owned(),
+            Some(m) if m >= 7 * 24 * 60 => "weekly".to_owned(),
+            Some(m) => format!("{m}m"),
+            None => default_id.to_owned(),
+        };
+        let used = w.get("usedPercent").and_then(Value::as_f64);
+        let status = match used {
+            Some(u) if u >= 100.0 => "rejected",
+            Some(u) if u >= 80.0 => "allowed_warning",
+            _ => "allowed",
+        };
+        out.push(TurnEvent::RateLimitObserved {
+            status: status.into(),
+            window_id: Some(window_id),
+            resets_at_ms: w
+                .get("resetsAt")
+                .and_then(Value::as_i64)
+                .map(|s| s.saturating_mul(1000)),
+            utilization: used.map(|u| (u / 100.0).clamp(0.0, 1.0)),
+        });
+    }
+    if let Some(reached) = str_at(rl, "rateLimitReachedType") {
+        out.push(TurnEvent::RateLimitObserved {
+            status: reached.to_owned(),
+            window_id: None,
+            resets_at_ms: None,
+            utilization: None,
+        });
+    }
+    if let Some(c) = rl.get("credits").filter(|c| c.is_object()) {
+        let status = if c.get("unlimited").and_then(Value::as_bool) == Some(true) {
+            "unlimited"
+        } else if c.get("hasCredits").and_then(Value::as_bool) == Some(true) {
+            "available"
+        } else {
+            "exhausted"
+        };
+        out.push(TurnEvent::RateLimitObserved {
+            status: status.into(),
+            window_id: Some("credits".into()),
+            resets_at_ms: None,
+            utilization: None,
+        });
+    }
+    let resets = params
+        .get("rateLimitResetCredits")
+        .or_else(|| rl.get("rateLimitResetCredits"))
+        .or_else(|| params.get("resetCredits"))
+        .filter(|r| r.is_object());
+    if let Some(r) = resets {
+        let n = r
+            .get("availableCount")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                r.get("credits")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() as u64)
+            })
+            .unwrap_or(0);
+        out.push(TurnEvent::RateLimitObserved {
+            status: format!("reset_credits:{n}"),
+            window_id: Some("reset_credits".into()),
+            resets_at_ms: None,
+            utilization: None,
+        });
+    }
+    out
+}
+
+/// `thread/tokenUsage/updated` breakdown → [`TokenUsage`].
+pub fn codex_usage(breakdown: &Value) -> TokenUsage {
+    TokenUsage {
+        input_tokens: u64_at(breakdown, "inputTokens"),
+        output_tokens: u64_at(breakdown, "outputTokens"),
+        cached_input_tokens: u64_at(breakdown, "cachedInputTokens"),
+        reasoning_tokens: u64_at(breakdown, "reasoningOutputTokens"),
+        cache_write_input_tokens: u64_at(breakdown, "cacheWriteInputTokens"),
+    }
+}
+
+const TOOL_ITEMS: &[&str] = &[
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "webSearch",
+    "imageView",
+    "collabAgentToolCall",
+];
+
+/// Tool name and input for a Codex tool item.
+fn tool_identity(item: &Value) -> Option<(String, Value)> {
+    let ty = str_at(item, "type")?;
+    if !TOOL_ITEMS.contains(&ty) {
+        return None;
+    }
+    Some(match ty {
+        "commandExecution" => (
+            "shell".into(),
+            json!({"command": item.get("command"), "cwd": item.get("cwd")}),
+        ),
+        "fileChange" => (
+            "apply_patch".into(),
+            json!({"changes": item.get("changes")}),
+        ),
+        "mcpToolCall" => (
+            format!(
+                "mcp:{}/{}",
+                str_at(item, "server").unwrap_or("?"),
+                str_at(item, "tool").unwrap_or("?")
+            ),
+            item.get("arguments").cloned().unwrap_or(Value::Null),
+        ),
+        "dynamicToolCall" => (
+            str_at(item, "tool").unwrap_or("dynamic_tool").to_owned(),
+            item.get("arguments").cloned().unwrap_or(Value::Null),
+        ),
+        other => (other.to_owned(), item.clone()),
+    })
+}
+
+fn content_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| b.to_string(), str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other
+            .get("content")
+            .map(content_text)
+            .unwrap_or_else(|| other.to_string()),
+    }
+}
+
+/// Output text and error flag for a completed Codex tool item.
+fn tool_result(item: &Value) -> (String, bool) {
+    let status = str_at(item, "status").unwrap_or("completed");
+    let mut is_error = matches!(status, "failed" | "declined");
+    let output = match str_at(item, "type") {
+        Some("commandExecution") => {
+            if item
+                .get("exitCode")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0)
+            {
+                is_error = true;
+            }
+            str_at(item, "aggregatedOutput")
+                .unwrap_or_default()
+                .to_owned()
+        }
+        Some("fileChange") => item
+            .get("changes")
+            .and_then(Value::as_array)
+            .map(|cs| {
+                cs.iter()
+                    .filter_map(|c| str_at(c, "path"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+        Some("mcpToolCall") => match item.get("error").filter(|e| !e.is_null()) {
+            Some(e) => {
+                is_error = true;
+                str_at(e, "message").map_or_else(|| e.to_string(), str::to_owned)
+            }
+            None => content_text(item.get("result").unwrap_or(&Value::Null)),
+        },
+        _ => item
+            .get("result")
+            .map(content_text)
+            .unwrap_or_else(|| status.to_owned()),
+    };
+    (output, is_error)
+}
+
+/// Codex approval decision wire value.
+pub fn codex_decision(decision: &ApprovalDecision) -> &'static str {
+    match decision {
+        ApprovalDecision::AllowOnce => "accept",
+        ApprovalDecision::AllowSession => "acceptForSession",
+        ApprovalDecision::Deny { .. } => "decline",
+    }
+}
+
+/// Per-turn decoder state.
+#[derive(Debug, Default)]
+struct CodexTurn {
+    thread_id: String,
+    turn_id: String,
+    /// Agent message item ids in first-seen order.
+    message_order: Vec<String>,
+    deltas: HashMap<String, String>,
+    finals: HashMap<String, String>,
+    tools_started: HashSet<String>,
+    tools_done: HashSet<String>,
+    usage: TokenUsage,
+    last_error: Option<String>,
+}
+
+/// What a frame meant for the turn.
+enum Step {
+    Continue,
+    Done(Result<(), ProviderError>),
+}
+
+impl CodexTurn {
+    fn output(&self) -> String {
+        self.message_order
+            .iter()
+            .filter_map(|id| self.finals.get(id).or_else(|| self.deltas.get(id)))
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn note_message(&mut self, id: &str) {
+        if !self.message_order.iter().any(|m| m == id) {
+            self.message_order.push(id.to_owned());
+        }
+    }
+
+    /// Whether a notification belongs to another thread or turn.
+    fn foreign(&self, params: &Value) -> bool {
+        let other_thread = str_at(params, "threadId").is_some_and(|t| t != self.thread_id);
+        let other_turn = str_at(params, "turnId")
+            .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
+            .is_some_and(|t| !self.turn_id.is_empty() && t != self.turn_id);
+        other_thread || other_turn
+    }
+
+    fn on_notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+        exec: &TurnExecutionContext,
+    ) -> Step {
+        if method == "account/rateLimits/updated" {
+            for e in codex_rate_limit_events(params) {
+                exec.sink.on_event(e);
+            }
+            return Step::Continue;
+        }
+        if self.foreign(params) {
+            return Step::Continue;
+        }
+        match method {
+            "item/agentMessage/delta" => {
+                let id = str_at(params, "itemId").unwrap_or_default().to_owned();
+                if let Some(d) = str_at(params, "delta") {
+                    self.note_message(&id);
+                    self.deltas.entry(id).or_default().push_str(d);
+                    exec.sink.on_event(TurnEvent::TextDelta { text: d.into() });
+                }
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                if let Some(d) = str_at(params, "delta") {
+                    exec.sink
+                        .on_event(TurnEvent::ThinkingDelta { text: d.into() });
+                }
+            }
+            "item/started" => {
+                let item = params.get("item").unwrap_or(&Value::Null);
+                let id = str_at(item, "id").unwrap_or_default().to_owned();
+                if let Some((name, input)) = tool_identity(item) {
+                    if self.tools_started.insert(id.clone()) {
+                        exec.sink.on_event(TurnEvent::ToolCallStarted {
+                            call_id: id,
+                            name,
+                            input,
+                        });
+                    }
+                } else if str_at(item, "type") == Some("agentMessage") {
+                    self.note_message(&id);
+                }
+            }
+            "item/completed" => {
+                let item = params.get("item").unwrap_or(&Value::Null);
+                let id = str_at(item, "id").unwrap_or_default().to_owned();
+                match str_at(item, "type") {
+                    Some("agentMessage") => {
+                        let text = str_at(item, "text").unwrap_or_default().to_owned();
+                        self.note_message(&id);
+                        if !self.deltas.contains_key(&id) && !text.is_empty() {
+                            exec.sink
+                                .on_event(TurnEvent::TextDelta { text: text.clone() });
+                        }
+                        self.finals.insert(id, text);
+                    }
+                    _ => {
+                        if let Some((name, input)) = tool_identity(item) {
+                            if self.tools_started.insert(id.clone()) {
+                                exec.sink.on_event(TurnEvent::ToolCallStarted {
+                                    call_id: id.clone(),
+                                    name,
+                                    input,
+                                });
+                            }
+                            if self.tools_done.insert(id.clone()) {
+                                let (output, is_error) = tool_result(item);
+                                exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                                    call_id: id,
+                                    output: tamma_core::redact::sanitize(
+                                        &output,
+                                        TOOL_OUTPUT_BUDGET,
+                                    ),
+                                    is_error,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                if let Some(last) = params.pointer("/tokenUsage/last") {
+                    self.usage = add_usage(self.usage, codex_usage(last));
+                    exec.sink.on_event(TurnEvent::UsageUpdated(self.usage));
+                }
+            }
+            "item/tool/requestUserInput" => {
+                // The async (non-blocking) form arrives as a notification: it is answered later
+                // with a new user message, so nothing is pending on the wire.
+                exec.sink
+                    .on_event(TurnEvent::UserQuestionRequested(UserQuestionRequest {
+                        request_id: str_at(params, "itemId").unwrap_or_default().to_owned(),
+                        questions: params.get("questions").cloned().unwrap_or(Value::Null),
+                    }));
+            }
+            "error" => {
+                let retrying = params.get("willRetry").and_then(Value::as_bool) == Some(true);
+                if !retrying {
+                    self.last_error = params
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+            }
+            "turn/failed" => {
+                let msg = params
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .or(self.last_error.as_deref())
+                    .unwrap_or("the Codex turn failed")
+                    .to_owned();
+                return Step::Done(Err(classify_text(&msg)));
+            }
+            "turn/completed" => {
+                let turn = params.get("turn").unwrap_or(&Value::Null);
+                return Step::Done(match str_at(turn, "status") {
+                    Some("interrupted") => Err(cancelled()),
+                    Some("failed") => {
+                        let err = turn.get("error").unwrap_or(&Value::Null);
+                        let mut msg = str_at(err, "message")
+                            .map(str::to_owned)
+                            .or_else(|| self.last_error.clone())
+                            .unwrap_or_else(|| "the Codex turn failed".to_owned());
+                        if let Some(more) = str_at(err, "additionalDetails") {
+                            msg = format!("{msg}: {more}");
+                        }
+                        Err(classify_text(&msg))
+                    }
+                    _ => Ok(()),
+                });
+            }
+            _ => {}
+        }
+        Step::Continue
+    }
+}
+
+/// Collects a blocking `item/tool/requestUserInput` answer: the next steering message answers
+/// every question; no answer within the approval bound (or cancellation) answers nothing.
+fn await_question_answer(params: &Value, exec: &TurnExecutionContext) -> Value {
+    let deadline = Instant::now() + exec.approval_timeout;
+    let answer = loop {
+        if exec.cancel.is_cancelled() || Instant::now() >= deadline {
+            break None;
+        }
+        if let Some(text) = exec.try_steer() {
+            break Some(text);
+        }
+        std::thread::sleep(POLL);
+    };
+    let mut answers = Map::new();
+    if let Some(text) = answer {
+        for q in params
+            .get("questions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = str_at(q, "id") {
+                answers.insert(id.to_owned(), json!({"answers": [text.clone()]}));
+            }
+        }
+    }
+    json!({ "answers": answers })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The driver.
+// ---------------------------------------------------------------------------------------------
+
+/// Codex adapter: persistent `app-server` JSON-RPC sessions with an `exec --json` fallback.
+#[derive(Debug, Clone)]
+pub struct CodexDriver {
+    launcher: Arc<dyn RpcLauncher>,
+    limits: RpcLimits,
+    pool: Arc<ConnPool>,
+    health: HarnessDriver,
+}
+
+impl Default for CodexDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Outcome of acquiring an app-server connection.
+enum Acquire {
+    Ready(RpcConn),
+    /// The installed CLI has no usable app-server; no side effect happened.
+    NoAppServer(ProviderError),
+}
+
+impl CodexDriver {
+    pub fn new() -> Self {
+        CodexDriver {
+            launcher: Arc::new(ProcessLauncher),
+            limits: RpcLimits::default(),
+            pool: Arc::new(ConnPool::default()),
+            health: HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::Codex)),
+        }
+    }
+
+    pub fn with_launcher(mut self, launcher: Arc<dyn RpcLauncher>) -> Self {
+        self.launcher = launcher;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: RpcLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Idle persistent app-server processes held for reuse.
+    pub fn idle_sessions(&self) -> usize {
+        self.pool.idle_count()
+    }
+
+    fn program(instance: &ProviderInstance) -> String {
+        absolute_config_path(instance, "binary").unwrap_or_else(|| "codex".to_owned())
+    }
+
+    fn app_server_launch(ctx: &DriverContext) -> RpcLaunch {
+        RpcLaunch {
+            program: Self::program(&ctx.instance),
+            args: vec!["app-server".into()],
+            env: ctx.env.vars().clone(),
+            // One process serves many workspaces: the per-thread `cwd` is sent on the wire.
+            cwd: ctx.profile_root.clone(),
+        }
+    }
+
+    fn acquire(&self, ctx: &DriverContext, cancel: &TurnControl) -> Result<Acquire, ProviderError> {
+        let launch = Self::app_server_launch(ctx);
+        let slot = pool_slot(&ctx.instance, &launch);
+        if let Some(conn) = self.pool.take(&slot, self.limits.idle_ttl) {
+            return Ok(Acquire::Ready(conn));
+        }
+        let mut conn = RpcConn::new(self.launcher.launch(&launch)?, false);
+        match conn.call(
+            "initialize",
+            codex_initialize_params(),
+            self.limits.request_timeout,
+            cancel,
+        ) {
+            Ok(v) => {
+                conn.agent = v;
+                if !conn.notify("initialized", Value::Null) {
+                    return Err(call_error("initialize", CallError::Closed, &mut conn));
+                }
+                Ok(Acquire::Ready(conn))
+            }
+            Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => {
+                conn.kill();
+                Ok(Acquire::NoAppServer(ProviderError::unsupported(
+                    "the installed codex has no app-server initialize",
+                )))
+            }
+            Err(CallError::Closed) => {
+                // An older CLI rejects the `app-server` subcommand and exits. Only an
+                // unclassifiable exit means "no app-server"; auth/quota text is a real failure.
+                let e = call_error("initialize", CallError::Closed, &mut conn);
+                if e.kind == ErrorKind::Unavailable {
+                    Ok(Acquire::NoAppServer(e))
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(call_error("initialize", e, &mut conn)),
+        }
+    }
+
+    fn release(&self, ctx: &DriverContext, conn: RpcConn) {
+        let slot = pool_slot(&ctx.instance, &Self::app_server_launch(ctx));
+        self.pool.put(slot, conn);
+    }
+
+    fn thread_params(ctx: &DriverContext, model: &str, servers: &[McpServerSpec]) -> Value {
+        let mut p =
+            json!({ "model": model, "approvalPolicy": Self::approval_policy(&ctx.instance) });
+        if let Some(cwd) = &ctx.cwd {
+            p["cwd"] = json!(cwd.to_string_lossy());
+        }
+        let config = codex_mcp_config(servers);
+        if !config.is_empty() {
+            p["config"] = Value::Object(config);
+        }
+        p
+    }
+
+    /// `config.approval_policy` when it is a plain token; otherwise Codex asks Tamma.
+    fn approval_policy(instance: &ProviderInstance) -> String {
+        instance
+            .config
+            .get("approval_policy")
+            .and_then(Value::as_str)
+            .and_then(|p| safe_token("approval policy", p).ok())
+            .unwrap_or("on-request")
+            .to_owned()
+    }
+
+    /// Starts, resumes or forks the native thread; returns its id.
+    fn open_thread(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        model: &str,
+        servers: &[McpServerSpec],
+        exec: &TurnExecutionContext,
+    ) -> Result<String, ProviderError> {
+        let mut params = Self::thread_params(ctx, model, servers);
+        let method = match req.native_thread_id.as_deref() {
+            Some(id) => {
+                params["threadId"] = json!(safe_token("native thread id", id)?);
+                if req.fork_session {
+                    "thread/fork"
+                } else {
+                    "thread/resume"
+                }
+            }
+            None if req.fork_session => {
+                return Err(ProviderError::unsupported(
+                    "forking requires a native session to fork from",
+                ))
+            }
+            None => "thread/start",
+        };
+        let v = conn
+            .call(method, params, self.limits.request_timeout, &exec.cancel)
+            .map_err(|e| call_error(method, e, conn))?;
+        let id = v
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .or_else(|| str_at(&v, "threadId"))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ProviderError::new(
+                    ErrorKind::Unknown,
+                    format!("{method} returned no thread id"),
+                )
+                .uncertain()
+            })?;
+        Ok(id.to_owned())
+    }
+
+    /// Runs one app-server turn on `conn`. Returns the result and whether `conn` is reusable.
+    fn app_server_turn(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> (Result<TurnOutcome, ProviderError>, bool) {
+        let started = Instant::now();
+        let model = match safe_token("model", &req.model) {
+            Ok(m) => m.to_owned(),
+            Err(e) => return (Err(e), true),
+        };
+        let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
+        if let Err(e) = validate_servers(&servers) {
+            return (Err(e), true);
+        }
+        let thread_id = match self.open_thread(conn, ctx, req, &model, &servers, exec) {
+            Ok(id) => id,
+            Err(e) => {
+                let reusable = conn.alive();
+                return (Err(e), reusable);
+            }
+        };
+        exec.sink.on_event(TurnEvent::SessionStarted {
+            native_thread_id: thread_id.clone(),
+        });
+        let turn_params = json!({
+            "threadId": thread_id,
+            "model": model,
+            "input": [{"type": "text", "text": prompt_text(req), "text_elements": []}],
+        });
+        let turn = match conn.call(
+            "turn/start",
+            turn_params,
+            self.limits.request_timeout,
+            &exec.cancel,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = call_error("turn/start", e, conn);
+                let reusable = conn.alive();
+                return (Err(err), reusable);
+            }
+        };
+        let mut st = CodexTurn {
+            thread_id: thread_id.clone(),
+            turn_id: turn
+                .pointer("/turn/id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            ..CodexTurn::default()
+        };
+        let mut interrupted_at: Option<Instant> = None;
+
+        let done = loop {
+            let now = Instant::now();
+            if exec.cancel.is_cancelled() && interrupted_at.is_none() {
+                conn.request(
+                    "turn/interrupt",
+                    json!({"threadId": st.thread_id, "turnId": st.turn_id}),
+                );
+                interrupted_at = Some(now);
+            }
+            if let Some(at) = interrupted_at {
+                if now.duration_since(at) >= self.limits.cancel_grace {
+                    conn.kill();
+                    return (Err(cancelled()), false);
+                }
+            }
+            if now.duration_since(started) >= self.limits.turn_timeout {
+                conn.kill();
+                return (
+                    Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
+                    false,
+                );
+            }
+            if interrupted_at.is_none() {
+                while let Some(text) = exec.try_steer() {
+                    conn.request(
+                        "turn/steer",
+                        json!({
+                            "threadId": st.thread_id,
+                            "expectedTurnId": st.turn_id,
+                            "input": [{"type": "text", "text": text, "text_elements": []}],
+                        }),
+                    );
+                }
+            }
+            let frame = match conn.read(POLL) {
+                Ok(f) => f,
+                Err(ReadErr::Timeout) => continue,
+                Err(ReadErr::Closed) => {
+                    let stderr = conn.kill_and_stderr();
+                    if interrupted_at.is_some() {
+                        return (Err(cancelled()), false);
+                    }
+                    let mut e = if stderr.trim().is_empty() {
+                        ProviderError::new(
+                            ErrorKind::Unavailable,
+                            "the Codex app-server exited mid-turn",
+                        )
+                    } else {
+                        classify_text(&stderr)
+                    };
+                    if e.kind == ErrorKind::Unknown {
+                        e.kind = ErrorKind::Unavailable;
+                    }
+                    return (Err(e.uncertain()), false);
+                }
+            };
+            match frame {
+                Frame::Notification { method, params } => {
+                    if let Step::Done(r) = st.on_notification(&method, &params, exec) {
+                        break r;
+                    }
+                }
+                Frame::Request { id, method, params } => {
+                    self.answer_request(conn, &st, &id, &method, &params, interrupted_at, exec);
+                }
+                // Responses to steer / interrupt requests carry nothing the turn needs.
+                Frame::Response { .. } => {}
+            }
+        };
+        let result = done.map(|()| TurnOutcome {
+            output: st.output(),
+            native_thread_id: Some(st.thread_id.clone()),
+            usage: st.usage,
+            reported_cost_micros: None,
+            headers: Vec::new(),
+            usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
+        });
+        let reusable = conn.alive();
+        (result, reusable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn answer_request(
+        &self,
+        conn: &mut RpcConn,
+        st: &CodexTurn,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        interrupted_at: Option<Instant>,
+        exec: &TurnExecutionContext,
+    ) {
+        match method {
+            "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval" => {
+                let tool_name = match method {
+                    "item/commandExecution/requestApproval" => "shell",
+                    "item/fileChange/requestApproval" => "apply_patch",
+                    _ => "permissions",
+                };
+                let req = ApprovalRequest {
+                    request_id: match id {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    },
+                    tool_name: tool_name.into(),
+                    input: params.clone(),
+                    tool_use_id: str_at(params, "itemId").map(str::to_owned),
+                    suggestions: None,
+                };
+                exec.sink
+                    .on_event(TurnEvent::ApprovalRequested(req.clone()));
+                let decision = if interrupted_at.is_some() || st.foreign(params) {
+                    ApprovalDecision::deny("the turn is being cancelled")
+                } else {
+                    exec.decide(&req)
+                };
+                conn.respond(id, json!({"decision": codex_decision(&decision)}));
+            }
+            "item/tool/requestUserInput" => {
+                exec.sink
+                    .on_event(TurnEvent::UserQuestionRequested(UserQuestionRequest {
+                        request_id: str_at(params, "itemId")
+                            .map_or_else(|| id.to_string(), str::to_owned),
+                        questions: params.get("questions").cloned().unwrap_or(Value::Null),
+                    }));
+                let blocking = params.get("isBlocking").and_then(Value::as_bool) == Some(true);
+                let answer = if blocking && interrupted_at.is_none() {
+                    await_question_answer(params, exec)
+                } else {
+                    json!({"answers": {}})
+                };
+                conn.respond(id, answer);
+            }
+            _ => {
+                conn.respond_error(id, METHOD_NOT_FOUND, "not supported by this Tamma session");
+            }
+        }
+    }
+
+    fn run_app_server(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+        transport: CodexTransport,
+    ) -> Result<TurnOutcome, ProviderError> {
+        // Identifiers and MCP specs are validated before any process is touched.
+        safe_token("model", &req.model)?;
+        if let Some(id) = &req.native_thread_id {
+            safe_token("native thread id", id)?;
+        } else if req.fork_session {
+            return Err(ProviderError::unsupported(
+                "forking requires a native session to fork from",
+            ));
+        }
+        validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
+        let mut conn = match self.acquire(ctx, &exec.cancel)? {
+            Acquire::Ready(c) => c,
+            Acquire::NoAppServer(_) if transport == CodexTransport::Auto && !req.fork_session => {
+                return self.run_exec(ctx, req, exec);
+            }
+            Acquire::NoAppServer(e) => return Err(e),
+        };
+        let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
+        if reusable {
+            self.release(ctx, conn);
+        }
+        result
+    }
+
+    /// `exec --json` argv. Untrusted text never reaches the option parser: values are bound with
+    /// `--opt=value` and the prompt follows `--`.
+    pub(crate) fn exec_args(
+        req: &TurnRequest,
+        servers: &[McpServerSpec],
+    ) -> Result<Vec<String>, ProviderError> {
+        let model = safe_token("model", &req.model)?;
+        let mut a: Vec<String> = vec![
+            "exec".into(),
+            "--json".into(),
+            "--skip-git-repo-check".into(),
+            format!("--model={model}"),
+        ];
+        for s in servers {
+            let toml_str = |v: &str| Value::String(v.to_owned()).to_string();
+            a.push(format!(
+                "--config=mcp_servers.{}.command={}",
+                s.name,
+                toml_str(&s.command)
+            ));
+            a.push(format!(
+                "--config=mcp_servers.{}.args={}",
+                s.name,
+                Value::from(s.args.clone())
+            ));
+            if !s.env.is_empty() {
+                let pairs = s
+                    .env
+                    .iter()
+                    .map(|(k, v)| format!("{} = {}", toml_str(k), toml_str(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                a.push(format!("--config=mcp_servers.{}.env={{{pairs}}}", s.name));
+            }
+        }
+        a.push("--".into());
+        a.push(prompt_text(req));
+        Ok(a)
+    }
+
+    /// The single-shot `codex exec --json` fallback (streams JSONL events as they arrive).
+    fn run_exec(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        if req.fork_session {
+            return Err(ProviderError::unsupported(
+                "native session fork needs the Codex app-server transport",
+            ));
+        }
+        let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
+        validate_servers(&servers)?;
+        let launch = RpcLaunch {
+            program: Self::program(&ctx.instance),
+            args: Self::exec_args(req, &servers)?,
+            env: ctx.env.vars().clone(),
+            cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
+        };
+        let mut conn = RpcConn::new(self.launcher.launch(&launch)?, false);
+        conn.close_stdin();
+        let started = Instant::now();
+        let mut kept = String::new();
+        let mut tools = HashSet::new();
+        loop {
+            if exec.cancel.is_cancelled() {
+                conn.kill();
+                return Err(cancelled());
+            }
+            if started.elapsed() >= self.limits.turn_timeout {
+                conn.kill();
+                return Err(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()
+                );
+            }
+            let line = match conn.chan.lines.recv_timeout(POLL) {
+                Ok(l) => l,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            let ty = str_at(&v, "type").unwrap_or_default().to_owned();
+            let item = v.get("item").unwrap_or(&Value::Null);
+            let item_ty = str_at(item, "type").unwrap_or_default();
+            let item_id = str_at(item, "id").unwrap_or_default().to_owned();
+            match ty.as_str() {
+                "thread.started" => {
+                    if let Some(id) = str_at(&v, "thread_id") {
+                        exec.sink.on_event(TurnEvent::SessionStarted {
+                            native_thread_id: id.to_owned(),
+                        });
+                    }
+                }
+                "item.started" if item_ty != "agent_message" && item_ty != "reasoning" => {
+                    if tools.insert(item_id.clone()) {
+                        exec.sink.on_event(TurnEvent::ToolCallStarted {
+                            call_id: item_id,
+                            name: item_ty.to_owned(),
+                            input: item.clone(),
+                        });
+                    }
+                }
+                "item.completed" => match item_ty {
+                    "agent_message" => {
+                        if let Some(t) = str_at(item, "text") {
+                            exec.sink.on_event(TurnEvent::TextDelta { text: t.into() });
+                        }
+                    }
+                    "reasoning" => {
+                        if let Some(t) = str_at(item, "text") {
+                            exec.sink
+                                .on_event(TurnEvent::ThinkingDelta { text: t.into() });
+                        }
+                    }
+                    _ => {
+                        let output = str_at(item, "aggregated_output")
+                            .map_or_else(|| item.to_string(), str::to_owned);
+                        let is_error = str_at(item, "status") == Some("failed")
+                            || item
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|c| c != 0);
+                        exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                            call_id: item_id,
+                            output: tamma_core::redact::sanitize(&output, TOOL_OUTPUT_BUDGET),
+                            is_error,
+                        });
+                    }
+                },
+                _ => {}
+            }
+            // Keep only what the final parse needs (tool output is not buffered).
+            let wanted = match ty.as_str() {
+                "item.completed" => item_ty == "agent_message",
+                t => matches!(
+                    t,
+                    "thread.started" | "turn.completed" | "turn.failed" | "error"
+                ),
+            };
+            if wanted {
+                kept.push_str(line.trim());
+                kept.push('\n');
+            }
+        }
+        let stderr = conn.finish(self.limits.exit_grace);
+        match parse_codex_events(&kept) {
+            Ok(o) => {
+                exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+                Ok(o)
+            }
+            Err(e) if e.kind == ErrorKind::Unknown && !stderr.trim().is_empty() => {
+                let mut c = classify_text(&stderr);
+                c.outcome_uncertain = c.kind == ErrorKind::Unknown;
+                Err(c)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rolls back via `thread/turns/list` + `thread/revert` on app-servers without
+    /// `thread/rollback`.
+    fn revert_turns(
+        &self,
+        conn: &mut RpcConn,
+        thread_id: &str,
+        turns: u32,
+        cancel: &TurnControl,
+    ) -> Result<(), ProviderError> {
+        let mut remaining = turns;
+        let mut before: Option<String> = None;
+        let mut cursor = Value::Null;
+        let mut seen = HashSet::new();
+        while remaining > 0 {
+            if !seen.insert(cursor.to_string()) {
+                return Err(ProviderError::new(
+                    ErrorKind::Unknown,
+                    "thread history pagination repeated a cursor",
+                ));
+            }
+            let page = conn
+                .call(
+                    "thread/turns/list",
+                    json!({
+                        "threadId": thread_id,
+                        "cursor": cursor,
+                        "limit": remaining.min(100),
+                        "sortDirection": "desc",
+                        "itemsView": "summary",
+                    }),
+                    self.limits.request_timeout,
+                    cancel,
+                )
+                .map_err(|e| call_error("thread/turns/list", e, conn))?;
+            for t in page
+                .get("data")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                before = str_at(t, "id").map(str::to_owned);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            cursor = page.get("nextCursor").cloned().unwrap_or(Value::Null);
+            if cursor.is_null() {
+                break;
+            }
+        }
+        let Some(before) = before else {
+            return Ok(());
+        };
+        conn.call(
+            "thread/revert",
+            json!({"threadId": thread_id, "beforeTurnId": before}),
+            self.limits.request_timeout,
+            cancel,
+        )
+        .map(|_| ())
+        .map_err(|e| call_error("thread/revert", e, conn))
+    }
+}
+
+impl ProviderDriver for CodexDriver {
+    fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
+        match CodexTransport::from_config(&ctx.instance.config) {
+            Ok(CodexTransport::Exec) => {
+                let mut c = Capabilities::none(Protocol::CliStructured);
+                c.structured_turns = true;
+                c.streaming = true;
+                c.handoff_injection = true;
+                c.cancellation = true;
+                c.notes.push(
+                    "transport: codex exec --json (native resume/fork/rollback need app-server)"
+                        .into(),
+                );
+                c
+            }
+            Ok(t) => {
+                let mut c = Capabilities::none(Protocol::AppServerRpc);
+                c.structured_turns = true;
+                c.streaming = true;
+                c.handoff_injection = true;
+                c.native_resume = true;
+                c.native_fork = true;
+                c.native_rollback = true;
+                c.cancellation = true;
+                c.notes.push(if t == CodexTransport::Auto {
+                    "transport: persistent codex app-server (exec fallback when unavailable)".into()
+                } else {
+                    "transport: persistent codex app-server".into()
+                });
+                c
+            }
+            Err(e) => {
+                let mut c = Capabilities::none(Protocol::AppServerRpc);
+                c.notes.push(e.message);
+                c
+            }
+        }
+    }
+
+    fn health(&self, ctx: &DriverContext) -> HealthReport {
+        self.health.health(ctx)
+    }
+
+    fn run_turn(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        self.run_turn_streaming(ctx, req, &exec)
+    }
+
+    fn run_turn_streaming(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        if exec.cancel.is_cancelled() {
+            return finish_turn(
+                exec,
+                Err(ProviderError::new(
+                    ErrorKind::Cancelled,
+                    "turn cancelled before dispatch",
+                )),
+            );
+        }
+        let result = CodexTransport::from_config(&ctx.instance.config).and_then(|t| match t {
+            CodexTransport::Exec => self.run_exec(ctx, req, exec),
+            t => self.run_app_server(ctx, req, exec, t),
+        });
+        finish_turn(exec, result)
+    }
+
+    fn fork_session(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let mut forked = req.clone();
+        forked.fork_session = true;
+        self.run_turn_streaming(ctx, &forked, exec)
+    }
+
+    fn rollback_session(
+        &self,
+        ctx: &DriverContext,
+        native_thread_id: &str,
+        turns: u32,
+    ) -> Result<(), ProviderError> {
+        if CodexTransport::from_config(&ctx.instance.config)? == CodexTransport::Exec {
+            return Err(ProviderError::unsupported(
+                "native rollback needs the Codex app-server transport",
+            ));
+        }
+        let thread_id = safe_token("native thread id", native_thread_id)?.to_owned();
+        if turns == 0 {
+            return Ok(());
+        }
+        let cancel = TurnControl::new();
+        let mut conn = match self.acquire(ctx, &cancel)? {
+            Acquire::Ready(c) => c,
+            Acquire::NoAppServer(e) => return Err(e),
+        };
+        let resumed = conn
+            .call(
+                "thread/resume",
+                json!({"threadId": thread_id}),
+                self.limits.request_timeout,
+                &cancel,
+            )
+            .map_err(|e| call_error("thread/resume", e, &mut conn));
+        let result = resumed.and_then(|_| {
+            match conn.call(
+                "thread/rollback",
+                json!({"threadId": thread_id, "numTurns": turns}),
+                self.limits.request_timeout,
+                &cancel,
+            ) {
+                Ok(_) => Ok(()),
+                Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => {
+                    self.revert_turns(&mut conn, &thread_id, turns, &cancel)
+                }
+                Err(e) => Err(call_error("thread/rollback", e, &mut conn)),
+            }
+        });
+        if conn.alive() {
+            self.release(ctx, conn);
+        }
+        result
+    }
+}
