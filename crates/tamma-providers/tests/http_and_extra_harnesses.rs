@@ -1,0 +1,1665 @@
+//! Wave 13C: direct HTTP streaming API adapters against real loopback HTTP servers (no external
+//! network), and mock-peer protocol tests for the OpenCode, Pi, Cursor CLI and Gemini CLI
+//! adapters (in-process peers; no harness binaries required, so these run on every OS).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tamma_providers::driver::{
+    ApprovalDecision, ApprovalRequest, CollectingSink, DriverContext, DriverFactory, ErrorKind,
+    FnApprovals, FnSink, HealthStatus, McpServerSpec, Protocol, ProviderDriver, ProviderError,
+    TurnControl, TurnEvent, TurnEventSink, TurnExecutionContext, TurnOutcome, TurnRequest,
+};
+use tamma_providers::drivers::{
+    ExtraHarness, ExtraHarnessDriver, HttpApi, HttpApiDriver, HttpLimits, OfficialDriverFactory,
+    PeerConnector, PeerControl, PeerIo, PeerLaunch, SessionLimits,
+};
+use tamma_providers::launch_env::LaunchEnv;
+use tamma_providers::profiles::ProfileLayout;
+use tamma_providers::registry::{InstanceSpec, Registry};
+
+/// A fake bound credential; it must never appear in any error, event or debug output.
+const CANARY: &str = "canary-bound-value-7f3a9c";
+const WAIT: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------------------------
+// Shared fixtures.
+// ---------------------------------------------------------------------------------------------
+
+fn mk_ctx(driver: &str, config: Value, bound: Option<&str>) -> (tempfile::TempDir, DriverContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                instance_id: "inst-13c".into(),
+                driver: driver.into(),
+                config: Some(config),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+    let env = LaunchEnv::build(&inst, &profile, &[], bound);
+    let ctx = DriverContext {
+        instance: inst,
+        env,
+        profile_root: profile.root,
+        cwd: None,
+        mcp_servers: Vec::new(),
+    };
+    (tmp, ctx)
+}
+
+fn collecting() -> (Arc<CollectingSink>, TurnExecutionContext) {
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone());
+    (sink, exec)
+}
+
+fn req(model: &str, input: &str) -> TurnRequest {
+    TurnRequest::new("wf-1", "a-1", model, input)
+}
+
+/// Nothing a turn reports may contain the bound credential.
+fn assert_no_leak(sink: &CollectingSink, result: &Result<TurnOutcome, ProviderError>) {
+    let events = serde_json::to_string(&sink.events()).unwrap();
+    assert!(!events.contains(CANARY), "credential leaked into events");
+    let shown = format!("{result:?}");
+    assert!(!shown.contains(CANARY), "credential leaked into the result");
+}
+
+fn rate_limits(sink: &CollectingSink) -> Vec<(String, Option<String>, Option<f64>)> {
+    sink.events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::RateLimitObserved {
+                status,
+                window_id,
+                utilization,
+                ..
+            } => Some((status, window_id, utilization)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn thinking(sink: &CollectingSink) -> String {
+    sink.events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::ThinkingDelta { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loopback HTTP server.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Canned {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    content_type: &'static str,
+    chunks: Vec<String>,
+    chunk_delay: Duration,
+    /// Keep the connection open (silent) after the last chunk.
+    hang: bool,
+}
+
+impl Canned {
+    fn sse(chunks: Vec<String>) -> Self {
+        Canned {
+            status: 200,
+            headers: Vec::new(),
+            content_type: "text/event-stream",
+            chunks,
+            chunk_delay: Duration::from_millis(5),
+            hang: false,
+        }
+    }
+
+    fn json(status: u16, body: &str) -> Self {
+        Canned {
+            status,
+            headers: Vec::new(),
+            content_type: "application/json",
+            chunks: vec![body.to_owned()],
+            chunk_delay: Duration::ZERO,
+            hang: false,
+        }
+    }
+
+    fn header(mut self, k: &'static str, v: &str) -> Self {
+        self.headers.push((k, v.to_owned()));
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Recorded {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+
+impl Recorded {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn sse_event(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+fn sse_data(data: &Value) -> String {
+    format!("data: {data}\n\n")
+}
+
+/// Serves each canned response to one connection, in order, on a real loopback socket.
+fn serve(responses: Vec<Canned>) -> (String, mpsc::Receiver<Recorded>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            for canned in responses {
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(Duration::from_secs(20), listener.accept()).await
+                else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 4096];
+                let head_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(p);
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let mut lines = head.split("\r\n");
+                let mut start = lines.next().unwrap_or_default().split(' ');
+                let method = start.next().unwrap_or_default().to_owned();
+                let path = start.next().unwrap_or_default().to_owned();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+                    .collect();
+                let len: usize = headers
+                    .iter()
+                    .find(|(k, _)| k == "content-length")
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = buf[head_end + 4..].to_vec();
+                while body.len() < len {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                let _ = tx.send(Recorded {
+                    method,
+                    path,
+                    headers,
+                    body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                });
+                let mut head = format!(
+                    "HTTP/1.1 {} Mock\r\ncontent-type: {}\r\nconnection: close\r\n",
+                    canned.status, canned.content_type
+                );
+                for (name, value) in &canned.headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    continue;
+                }
+                for chunk in &canned.chunks {
+                    if sock.write_all(chunk.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(canned.chunk_delay).await;
+                }
+                if canned.hang {
+                    // Stay silent until the client aborts (a write then fails) or 20 s pass.
+                    for _ in 0..200 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if sock.write_all(b": keep\n").await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+    });
+    (format!("http://{addr}"), rx)
+}
+
+fn recorded(rx: &mpsc::Receiver<Recorded>) -> Recorded {
+    rx.recv_timeout(WAIT).expect("the server saw a request")
+}
+
+fn quick_limits() -> HttpLimits {
+    HttpLimits {
+        connect_timeout: Duration::from_secs(5),
+        turn_timeout: Duration::from_secs(30),
+        idle_timeout: Duration::from_secs(20),
+        probe_timeout: Duration::from_secs(5),
+    }
+}
+
+fn http_driver(api: HttpApi) -> HttpApiDriver {
+    HttpApiDriver::new(api).with_limits(quick_limits())
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP: happy paths.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn anthropic_streams_text_thinking_cache_usage_and_ratelimit_headers() {
+    let chunks = vec![
+        sse_event(
+            "message_start",
+            &json!({"type": "message_start", "message": {"id": "msg_01", "usage": {
+                "input_tokens": 10, "output_tokens": 1,
+                "cache_read_input_tokens": 7, "cache_creation_input_tokens": 3}}}),
+        ),
+        ": keep-alive comment\n\n".to_owned(),
+        sse_event(
+            "content_block_delta",
+            &json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": "pondering"}}),
+        ),
+        sse_event(
+            "content_block_delta",
+            &json!({"type": "content_block_delta", "index": 1,
+                    "delta": {"type": "text_delta", "text": "Hello "}}),
+        ),
+        // A frame split across TCP writes.
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,"
+            .to_owned(),
+        "\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n".to_owned(),
+        sse_event(
+            "message_delta",
+            &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 25}}),
+        ),
+        sse_event("message_stop", &json!({"type": "message_stop"})),
+    ];
+    let canned = Canned::sse(chunks)
+        .header("anthropic-ratelimit-requests-limit", "100")
+        .header("anthropic-ratelimit-requests-remaining", "5")
+        .header("anthropic-ratelimit-requests-reset", "2030-01-01T00:00:00Z")
+        .header("anthropic-ratelimit-tokens-limit", "1000")
+        .header("anthropic-ratelimit-tokens-remaining", "900")
+        .header("request-id", "req_123")
+        .header("set-cookie", "tracking=1");
+    let (base, rx) = serve(vec![canned]);
+    let (_t, ctx) = mk_ctx("anthropicApi", json!({"base_url": base}), Some(CANARY));
+    let (sink, exec) = collecting();
+    let result = http_driver(HttpApi::Anthropic).run_turn_streaming(
+        &ctx,
+        &req("claude-opus-5-5", "hi"),
+        &exec,
+    );
+    assert_no_leak(&sink, &result);
+    let out = result.unwrap();
+
+    let r = recorded(&rx);
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/messages")
+    );
+    assert_eq!(r.header("x-api-key"), Some(CANARY));
+    assert_eq!(r.header("anthropic-version"), Some("2023-06-01"));
+    assert!(r.header("authorization").is_none());
+    assert_eq!(r.body["stream"], true);
+    assert_eq!(r.body["model"], "claude-opus-5-5");
+    assert_eq!(r.body["messages"][0]["content"], "hi");
+
+    assert_eq!(out.output, "Hello world");
+    assert_eq!(sink.text(), "Hello world");
+    assert_eq!(thinking(&sink), "pondering");
+    assert_eq!(out.usage.input_tokens, 10);
+    assert_eq!(out.usage.output_tokens, 25);
+    assert_eq!(out.usage.cached_input_tokens, 7);
+    assert_eq!(out.usage.cache_write_input_tokens, 3);
+    assert_eq!(out.usage_id.as_deref(), Some("msg_01"));
+    assert_eq!(out.native_thread_id, None);
+    let names: Vec<&str> = out.headers.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(names.contains(&"anthropic-ratelimit-requests-remaining"));
+    assert!(names.contains(&"request-id"));
+    assert!(
+        !names.contains(&"set-cookie"),
+        "only telemetry headers are kept"
+    );
+
+    let rl = rate_limits(&sink);
+    let requests = rl
+        .iter()
+        .find(|(_, w, _)| w.as_deref() == Some("requests"))
+        .unwrap();
+    assert_eq!(requests.0, "allowed_warning");
+    assert!((requests.2.unwrap() - 0.95).abs() < 1e-9);
+    let tokens = rl
+        .iter()
+        .find(|(_, w, _)| w.as_deref() == Some("tokens"))
+        .unwrap();
+    assert_eq!(tokens.0, "allowed");
+    let resets = sink.events().into_iter().find_map(|e| match e {
+        TurnEvent::RateLimitObserved {
+            window_id: Some(w),
+            resets_at_ms,
+            ..
+        } if w == "requests" => resets_at_ms,
+        _ => None,
+    });
+    assert_eq!(resets, Some(1_893_456_000_000));
+    assert!(matches!(
+        sink.events().last(),
+        Some(TurnEvent::TurnCompleted(_))
+    ));
+}
+
+#[test]
+fn openai_responses_streams_with_cached_and_reasoning_tokens() {
+    let chunks = vec![
+        sse_event(
+            "response.created",
+            &json!({"type": "response.created", "response": {"id": "resp_1"}}),
+        ),
+        sse_event(
+            "response.reasoning_summary_text.delta",
+            &json!({"type": "response.reasoning_summary_text.delta", "delta": "thinking"}),
+        ),
+        sse_event(
+            "response.output_text.delta",
+            &json!({"type": "response.output_text.delta", "delta": "Hi"}),
+        ),
+        sse_event(
+            "response.output_text.delta",
+            &json!({"type": "response.output_text.delta", "delta": " there"}),
+        ),
+        sse_event(
+            "response.completed",
+            &json!({"type": "response.completed", "response": {"id": "resp_1", "usage": {
+                "input_tokens": 100, "input_tokens_details": {"cached_tokens": 40},
+                "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 20}}}}),
+        ),
+    ];
+    let canned = Canned::sse(chunks)
+        .header("x-ratelimit-limit-requests", "500")
+        .header("x-ratelimit-remaining-requests", "499")
+        .header("x-ratelimit-reset-requests", "120ms")
+        .header("x-ratelimit-limit-tokens", "10000")
+        .header("x-ratelimit-remaining-tokens", "500")
+        .header("x-ratelimit-reset-tokens", "6m0s");
+    let (base, rx) = serve(vec![canned]);
+    let (_t, ctx) = mk_ctx("openaiApi", json!({"base_url": base}), Some(CANARY));
+    let (sink, exec) = collecting();
+    let mut r = req("gpt-5", "hello");
+    r.max_output_tokens = Some(64);
+    let result = http_driver(HttpApi::OpenAi).run_turn_streaming(&ctx, &r, &exec);
+    assert_no_leak(&sink, &result);
+    let out = result.unwrap();
+
+    let rec = recorded(&rx);
+    assert_eq!(rec.path, "/v1/responses");
+    assert_eq!(
+        rec.header("authorization"),
+        Some(format!("Bearer {CANARY}").as_str())
+    );
+    assert_eq!(rec.body["input"], "hello");
+    assert_eq!(rec.body["stream"], true);
+    assert_eq!(rec.body["max_output_tokens"], 64);
+
+    assert_eq!(out.output, "Hi there");
+    assert_eq!(thinking(&sink), "thinking");
+    // Disjoint buckets: cached split out of input, reasoning out of output.
+    assert_eq!(out.usage.input_tokens, 60);
+    assert_eq!(out.usage.cached_input_tokens, 40);
+    assert_eq!(out.usage.output_tokens, 30);
+    assert_eq!(out.usage.reasoning_tokens, 20);
+    assert_eq!(out.usage_id.as_deref(), Some("resp_1"));
+    assert!(out
+        .headers
+        .iter()
+        .any(|(k, v)| k == "x-ratelimit-reset-tokens" && v == "6m0s"));
+    let rl = rate_limits(&sink);
+    assert!(rl
+        .iter()
+        .any(|(s, w, _)| s == "allowed" && w.as_deref() == Some("requests")));
+    assert!(rl
+        .iter()
+        .any(|(s, w, _)| s == "allowed_warning" && w.as_deref() == Some("tokens")));
+}
+
+#[test]
+fn openai_chat_completions_mode_streams_usage() {
+    let chunks = vec![
+        sse_data(
+            &json!({"id": "chatcmpl-1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}),
+        ),
+        sse_data(
+            &json!({"id": "chatcmpl-1", "choices": [{"index": 0, "delta": {"content": "Hey"}}]}),
+        ),
+        sse_data(
+            &json!({"id": "chatcmpl-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        ),
+        sse_data(&json!({"id": "chatcmpl-1", "choices": [], "usage": {
+            "prompt_tokens": 12, "completion_tokens": 9,
+            "prompt_tokens_details": {"cached_tokens": 2},
+            "completion_tokens_details": {"reasoning_tokens": 4}}})),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let (base, rx) = serve(vec![Canned::sse(chunks)]);
+    let (_t, ctx) = mk_ctx(
+        "openaiApi",
+        json!({"base_url": base, "api_mode": "chat_completions"}),
+        Some(CANARY),
+    );
+    let (sink, exec) = collecting();
+    let result = http_driver(HttpApi::OpenAi).run_turn_streaming(&ctx, &req("gpt-5", "yo"), &exec);
+    assert_no_leak(&sink, &result);
+    let out = result.unwrap();
+    let rec = recorded(&rx);
+    assert_eq!(rec.path, "/v1/chat/completions");
+    assert_eq!(rec.body["stream_options"]["include_usage"], true);
+    assert_eq!(rec.body["messages"][0]["content"], "yo");
+    assert_eq!(out.output, "Hey");
+    assert_eq!(out.usage.input_tokens, 10);
+    assert_eq!(out.usage.cached_input_tokens, 2);
+    assert_eq!(out.usage.output_tokens, 5);
+    assert_eq!(out.usage.reasoning_tokens, 4);
+    assert_eq!(out.usage_id.as_deref(), Some("chatcmpl-1"));
+}
+
+#[test]
+fn openrouter_sends_attribution_headers_and_reports_cost() {
+    let chunks = vec![
+        sse_data(&json!({"id": "gen-1", "choices": [{"delta": {"reasoning": "hmm"}}]})),
+        sse_data(
+            &json!({"id": "gen-1", "choices": [{"delta": {"content": "routed"}, "finish_reason": "stop"}]}),
+        ),
+        sse_data(&json!({"id": "gen-1", "choices": [], "usage": {
+            "prompt_tokens": 5, "completion_tokens": 3, "cost": 0.0042}})),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let canned = Canned::sse(chunks)
+        .header("X-RateLimit-Limit", "200")
+        .header("X-RateLimit-Remaining", "199")
+        .header("X-RateLimit-Reset", "1893456000000");
+    let (base, rx) = serve(vec![canned]);
+    let (_t, ctx) = mk_ctx(
+        "openrouter",
+        json!({"base_url": format!("{base}/api"), "referer": "https://tamma.example", "title": "Tamma"}),
+        Some(CANARY),
+    );
+    let (sink, exec) = collecting();
+    let result = http_driver(HttpApi::OpenRouter).run_turn_streaming(
+        &ctx,
+        &req("anthropic/claude-opus-5-5", "go"),
+        &exec,
+    );
+    assert_no_leak(&sink, &result);
+    let out = result.unwrap();
+    let rec = recorded(&rx);
+    assert_eq!(rec.path, "/api/v1/chat/completions");
+    assert_eq!(rec.header("http-referer"), Some("https://tamma.example"));
+    assert_eq!(rec.header("x-title"), Some("Tamma"));
+    assert_eq!(
+        rec.header("authorization"),
+        Some(format!("Bearer {CANARY}").as_str())
+    );
+    assert_eq!(rec.body["usage"]["include"], true);
+    assert_eq!(out.output, "routed");
+    assert_eq!(thinking(&sink), "hmm");
+    assert_eq!(out.reported_cost_micros, Some(4200));
+    assert_eq!(out.usage.input_tokens, 5);
+    assert!(out
+        .headers
+        .iter()
+        .any(|(k, _)| k == "x-ratelimit-remaining"));
+    let rl = rate_limits(&sink);
+    assert!(rl
+        .iter()
+        .any(|(s, w, _)| s == "allowed" && w.as_deref() == Some("requests")));
+}
+
+#[test]
+fn ollama_streams_ndjson_without_credentials() {
+    let chunks = vec![
+        format!(
+            "{}\n",
+            json!({"model": "llama3", "message": {"role": "assistant", "content": "", "thinking": "local thought"}, "done": false})
+        ),
+        format!(
+            "{}\n",
+            json!({"model": "llama3", "message": {"role": "assistant", "content": "Local"}, "done": false})
+        ),
+        format!(
+            "{}\n",
+            json!({"model": "llama3", "message": {"role": "assistant", "content": " reply"}, "done": false})
+        ),
+        // Final line without a trailing newline.
+        json!({"model": "llama3", "message": {"role": "assistant", "content": ""}, "done": true,
+               "prompt_eval_count": 26, "eval_count": 8})
+        .to_string(),
+    ];
+    let mut canned = Canned::sse(chunks);
+    canned.content_type = "application/x-ndjson";
+    let (base, rx) = serve(vec![canned]);
+    let (_t, ctx) = mk_ctx("ollama", json!({"base_url": base}), None);
+    let (sink, exec) = collecting();
+    let mut r = req("llama3", "local?");
+    r.max_output_tokens = Some(32);
+    let out = http_driver(HttpApi::Ollama)
+        .run_turn_streaming(&ctx, &r, &exec)
+        .unwrap();
+    let rec = recorded(&rx);
+    assert_eq!(rec.path, "/api/chat");
+    assert!(rec.header("authorization").is_none());
+    assert_eq!(rec.body["options"]["num_predict"], 32);
+    assert_eq!(out.output, "Local reply");
+    assert_eq!(thinking(&sink), "local thought");
+    assert_eq!((out.usage.input_tokens, out.usage.output_tokens), (26, 8));
+}
+
+#[test]
+fn lmstudio_streams_and_discovers_models_explicitly() {
+    let chunks = vec![
+        sse_data(&json!({"id": "lms-1", "choices": [{"delta": {"reasoning_content": "r"}}]})),
+        sse_data(
+            &json!({"id": "lms-1", "choices": [{"delta": {"content": "studio"}, "finish_reason": "stop"}],
+                         "usage": {"prompt_tokens": 3, "completion_tokens": 1}}),
+        ),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let models = Canned::json(200, r#"{"data":[{"id":"qwen3-8b"},{"id":"gemma-3"}]}"#);
+    let (base, rx) = serve(vec![Canned::sse(chunks), models]);
+    let (_t, ctx) = mk_ctx("lmstudio", json!({"base_url": base}), None);
+    let (sink, exec) = collecting();
+    let driver = http_driver(HttpApi::LmStudio);
+    let out = driver
+        .run_turn_streaming(&ctx, &req("qwen3-8b", "q"), &exec)
+        .unwrap();
+    assert_eq!(recorded(&rx).path, "/v1/chat/completions");
+    assert_eq!(out.output, "studio");
+    assert_eq!(thinking(&sink), "r");
+    let ids = driver.discover_models(&ctx).unwrap();
+    let rec = recorded(&rx);
+    assert_eq!(
+        (rec.method.as_str(), rec.path.as_str()),
+        ("GET", "/v1/models")
+    );
+    assert_eq!(ids, vec!["qwen3-8b", "gemma-3"]);
+}
+
+#[test]
+fn ollama_discovery_and_opt_in_loopback_health() {
+    let tags = r#"{"models":[{"name":"llama3:8b"},{"name":"qwen3:4b"}]}"#;
+    let (base, rx) = serve(vec![Canned::json(200, tags), Canned::json(200, tags)]);
+    let (_t, quiet) = mk_ctx("ollama", json!({"base_url": base}), None);
+    let driver = http_driver(HttpApi::Ollama);
+    // Without the opt-in, health never touches the network.
+    assert_eq!(driver.health(&quiet).status, HealthStatus::Unknown);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        driver.discover_models(&quiet).unwrap(),
+        vec!["llama3:8b", "qwen3:4b"]
+    );
+    assert_eq!(recorded(&rx).path, "/api/tags");
+    let (_t2, opted) = mk_ctx(
+        "ollama",
+        json!({"base_url": base, "health_probe": true}),
+        None,
+    );
+    let h = driver.health(&opted);
+    assert_eq!(h.status, HealthStatus::Healthy, "{h:?}");
+    assert_eq!(recorded(&rx).path, "/api/tags");
+    // A non-loopback endpoint is never probed implicitly, even with the opt-in.
+    let (_t3, remote) = mk_ctx(
+        "ollama",
+        json!({"base_url": "http://192.0.2.10:11434", "health_probe": true}),
+        None,
+    );
+    assert_eq!(driver.health(&remote).status, HealthStatus::Unknown);
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP: errors, credentials and cancellation.
+// ---------------------------------------------------------------------------------------------
+
+fn run_error(driver: &str, api: HttpApi, canned: Canned) -> (ProviderError, Arc<CollectingSink>) {
+    let (base, rx) = serve(vec![canned]);
+    let (_t, ctx) = mk_ctx(driver, json!({"base_url": base}), Some(CANARY));
+    let (sink, exec) = collecting();
+    let result = http_driver(api).run_turn_streaming(&ctx, &req("m-1", "x"), &exec);
+    let _ = recorded(&rx);
+    assert_no_leak(&sink, &result);
+    assert!(matches!(
+        sink.events().last(),
+        Some(TurnEvent::TurnFailed(_))
+    ));
+    (result.unwrap_err(), sink)
+}
+
+#[test]
+fn http_errors_are_normalized_without_leaking_the_credential() {
+    // The endpoint echoes the credential back; it must be scrubbed.
+    let echo = format!(
+        r#"{{"type":"error","error":{{"type":"authentication_error","message":"invalid x-api-key {CANARY}"}}}}"#
+    );
+    let (e, _) = run_error("anthropicApi", HttpApi::Anthropic, Canned::json(401, &echo));
+    assert_eq!(e.kind, ErrorKind::AuthExpired);
+    assert!(!e.message.contains(CANARY));
+    assert!(e.message.contains("401"));
+
+    let (e, _) = run_error(
+        "openaiApi",
+        HttpApi::OpenAi,
+        Canned::json(403, r#"{"error":{"message":"forbidden"}}"#),
+    );
+    assert_eq!(e.kind, ErrorKind::AuthExpired);
+
+    let (e, sink) = run_error(
+        "openaiApi",
+        HttpApi::OpenAi,
+        Canned::json(
+            429,
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}"#,
+        )
+        .header("retry-after", "3")
+        .header("x-ratelimit-limit-requests", "60")
+        .header("x-ratelimit-remaining-requests", "0"),
+    );
+    assert_eq!(e.kind, ErrorKind::RateLimited);
+    assert_eq!(e.retry_after_ms, Some(3000));
+    assert!(rate_limits(&sink)
+        .iter()
+        .any(|(s, w, u)| s == "rejected" && w.as_deref() == Some("requests") && *u == Some(1.0)));
+
+    let (e, _) = run_error(
+        "openaiApi",
+        HttpApi::OpenAi,
+        Canned::json(
+            429,
+            r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+        ),
+    );
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+
+    let (e, _) = run_error(
+        "anthropicApi",
+        HttpApi::Anthropic,
+        Canned::json(
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+        ),
+    );
+    assert_eq!(e.kind, ErrorKind::ContextOverflow);
+
+    let (e, _) = run_error(
+        "openrouter",
+        HttpApi::OpenRouter,
+        Canned::json(
+            400,
+            r#"{"error":{"code":400,"message":"This endpoint's maximum context length is 8192 tokens"}}"#,
+        ),
+    );
+    assert_eq!(e.kind, ErrorKind::ContextOverflow);
+
+    let (e, _) = run_error(
+        "anthropicApi",
+        HttpApi::Anthropic,
+        Canned::json(
+            529,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        ),
+    );
+    assert_eq!(e.kind, ErrorKind::Unavailable);
+    assert!(e.kind.is_transient());
+}
+
+#[test]
+fn mid_stream_errors_are_classified_and_uncertain() {
+    let chunks = vec![
+        sse_event(
+            "message_start",
+            &json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 1}}}),
+        ),
+        sse_event(
+            "content_block_delta",
+            &json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "par"}}),
+        ),
+        sse_event(
+            "error",
+            &json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+        ),
+    ];
+    let (e, sink) = run_error("anthropicApi", HttpApi::Anthropic, Canned::sse(chunks));
+    assert_eq!(e.kind, ErrorKind::Unavailable);
+    assert!(e.outcome_uncertain);
+    assert_eq!(sink.text(), "par");
+
+    let truncated = vec![sse_data(
+        &json!({"choices": [{"delta": {"content": "half"}}]}),
+    )];
+    let (e, _) = run_error("lmstudio", HttpApi::LmStudio, Canned::sse(truncated));
+    assert_eq!(e.kind, ErrorKind::Unavailable);
+    assert!(
+        e.outcome_uncertain,
+        "a stream cut before completion is uncertain"
+    );
+}
+
+#[test]
+fn missing_credential_fails_before_any_network_effect() {
+    // Unroutable on purpose: a request would hang or fail differently.
+    let (_t, ctx) = mk_ctx(
+        "anthropicApi",
+        json!({"base_url": "http://192.0.2.1:9"}),
+        None,
+    );
+    let (sink, exec) = collecting();
+    let started = Instant::now();
+    let e = http_driver(HttpApi::Anthropic)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::AuthExpired);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(matches!(
+        sink.events().last(),
+        Some(TurnEvent::TurnFailed(_))
+    ));
+    let h = http_driver(HttpApi::Anthropic).health(&ctx);
+    assert_eq!(h.status, HealthStatus::Degraded);
+    let (_t2, bound) = mk_ctx("openrouter", json!({}), Some(CANARY));
+    let h = http_driver(HttpApi::OpenRouter).health(&bound);
+    assert_eq!(h.status, HealthStatus::Unknown, "no implicit network probe");
+    assert!(
+        !format!("{bound:?}").contains(CANARY),
+        "launch env debug is redacted"
+    );
+}
+
+#[test]
+fn invalid_base_urls_and_modes_are_rejected_before_dispatch() {
+    for bad in [
+        "ftp://example.com",
+        "http://user:pw@127.0.0.1:1",
+        "http://127.0.0.1:1/\u{7}",
+    ] {
+        let (_t, ctx) = mk_ctx("openaiApi", json!({"base_url": bad}), Some(CANARY));
+        let (_sink, exec) = collecting();
+        let e = http_driver(HttpApi::OpenAi)
+            .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported, "{bad}");
+        assert!(
+            !http_driver(HttpApi::OpenAi)
+                .capabilities(&ctx)
+                .structured_turns
+        );
+    }
+    let (_t, ctx) = mk_ctx("openaiApi", json!({"api_mode": "assistants"}), Some(CANARY));
+    let (_sink, exec) = collecting();
+    let e = http_driver(HttpApi::OpenAi)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+    let mut fork = req("m", "x");
+    fork.fork_session = true;
+    let (_t, ctx) = mk_ctx("openaiApi", json!({}), Some(CANARY));
+    assert_eq!(
+        http_driver(HttpApi::OpenAi)
+            .run_turn_streaming(&ctx, &fork, &exec)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn cancellation_aborts_the_in_flight_stream() {
+    let mut canned = Canned::sse(vec![sse_data(
+        &json!({"id": "c", "choices": [{"delta": {"content": "first"}}]}),
+    )]);
+    canned.hang = true;
+    let (base, rx) = serve(vec![canned]);
+    let (_t, ctx) = mk_ctx("openrouter", json!({"base_url": base}), Some(CANARY));
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let seen: Arc<Mutex<Vec<TurnEvent>>> = Arc::default();
+    let log = seen.clone();
+    let sink = Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            trigger.cancel();
+        }
+        log.lock().unwrap().push(e);
+    }));
+    let exec = TurnExecutionContext::new(sink).with_control(control);
+    let started = Instant::now();
+    let e = http_driver(HttpApi::OpenRouter)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    let _ = recorded(&rx);
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(e.outcome_uncertain);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancel is prompt"
+    );
+    let events = seen.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, TurnEvent::TextDelta { text } if text == "first")));
+    assert!(matches!(events.last(), Some(TurnEvent::TurnFailed(_))));
+
+    // Cancelled before dispatch: no request at all.
+    let (_t2, ctx2) = mk_ctx(
+        "openrouter",
+        json!({"base_url": "http://192.0.2.1:9"}),
+        Some(CANARY),
+    );
+    let control = TurnControl::new();
+    control.cancel();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_control(control);
+    assert_eq!(
+        http_driver(HttpApi::OpenRouter)
+            .run_turn_streaming(&ctx2, &req("m", "x"), &exec)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+}
+
+#[test]
+fn official_factory_routes_http_and_extra_harness_kinds() {
+    for (driver, protocol) in [
+        ("anthropicApi", Protocol::Http),
+        ("openaiApi", Protocol::Http),
+        ("openrouter", Protocol::Http),
+        ("ollama", Protocol::Http),
+        ("lmstudio", Protocol::Http),
+        ("opencode", Protocol::AppServerRpc),
+        ("pi", Protocol::AppServerRpc),
+        ("cursor", Protocol::CliStructured),
+        ("gemini", Protocol::CliStructured),
+    ] {
+        let (_t, ctx) = mk_ctx(driver, json!({}), None);
+        let d = OfficialDriverFactory.driver(&ctx.instance);
+        let caps = d.capabilities(&ctx);
+        assert_eq!(caps.protocol, protocol, "{driver}");
+        assert!(
+            caps.structured_turns && caps.streaming && caps.cancellation,
+            "{driver}"
+        );
+        assert!(caps.handoff_injection, "{driver}");
+        if protocol == Protocol::Http {
+            assert!(caps.model_discovery && !caps.native_resume, "{driver}");
+        } else {
+            assert!(caps.native_resume, "{driver}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mock peers for the extra harnesses.
+// ---------------------------------------------------------------------------------------------
+
+/// Forwards complete JSON lines from the driver to the mock.
+struct LineWriter {
+    buf: Vec<u8>,
+    tx: mpsc::Sender<Value>,
+}
+
+impl Write for LineWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let v: Value = serde_json::from_slice(&line).expect("driver writes JSON lines");
+            let _ = self.tx.send(v);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct MockControl {
+    handle: Option<std::thread::JoinHandle<()>>,
+    killed: Arc<AtomicBool>,
+}
+
+impl PeerControl for MockControl {
+    fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_for(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while let Some(h) = &self.handle {
+            if h.is_finished() {
+                if let Some(h) = self.handle.take() {
+                    h.join().expect("mock peer panicked");
+                }
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+/// The harness side of the conversation.
+struct MockPeer {
+    rx: mpsc::Receiver<Value>,
+    tx: mpsc::Sender<String>,
+    killed: Arc<AtomicBool>,
+}
+
+impl MockPeer {
+    fn recv(&self) -> Value {
+        self.rx.recv_timeout(WAIT).expect("driver frame")
+    }
+
+    fn emit(&self, v: Value) {
+        let _ = self.tx.send(format!("{v}\n"));
+    }
+
+    /// Waits until the driver closes stdin (or it never opened it).
+    fn wait_eof(&self) {
+        while self.rx.recv_timeout(WAIT).is_ok() {}
+    }
+
+    fn wait_killed(&self) {
+        let deadline = Instant::now() + WAIT;
+        while !self.killed.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+type Script = Box<dyn FnOnce(MockPeer) + Send>;
+
+#[derive(Default)]
+struct MockConnector {
+    script: Mutex<Option<Script>>,
+    launches: Mutex<Vec<PeerLaunch>>,
+    killed: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for MockConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MockConnector")
+    }
+}
+
+impl MockConnector {
+    fn new(script: impl FnOnce(MockPeer) + Send + 'static) -> Arc<Self> {
+        Arc::new(MockConnector {
+            script: Mutex::new(Some(Box::new(script))),
+            ..MockConnector::default()
+        })
+    }
+
+    fn launch(&self) -> PeerLaunch {
+        self.launches.lock().unwrap()[0].clone()
+    }
+}
+
+impl PeerConnector for MockConnector {
+    fn connect(&self, launch: &PeerLaunch, _ctx: &DriverContext) -> Result<PeerIo, ProviderError> {
+        self.launches.lock().unwrap().push(launch.clone());
+        let script = self
+            .script
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one session per mock");
+        let (to_mock, from_driver) = mpsc::channel();
+        let (to_driver, lines) = mpsc::channel();
+        let killed = self.killed.clone();
+        let k = killed.clone();
+        let handle = std::thread::spawn(move || {
+            script(MockPeer {
+                rx: from_driver,
+                tx: to_driver,
+                killed: k,
+            })
+        });
+        Ok(PeerIo {
+            stdin: Some(Box::new(LineWriter {
+                buf: Vec::new(),
+                tx: to_mock,
+            })),
+            lines,
+            control: Box::new(MockControl {
+                handle: Some(handle),
+                killed,
+            }),
+            stderr: None,
+        })
+    }
+}
+
+fn limits() -> SessionLimits {
+    SessionLimits {
+        turn_timeout: Duration::from_secs(30),
+        cancel_grace: Duration::from_millis(300),
+        exit_grace: Duration::from_secs(5),
+    }
+}
+
+fn harness(h: ExtraHarness, connector: Arc<MockConnector>) -> ExtraHarnessDriver {
+    ExtraHarnessDriver::new(h)
+        .with_connector(connector)
+        .with_limits(limits())
+}
+
+/// (started: call id + name, completed: call id + is_error).
+type ToolLog = (Vec<(String, String)>, Vec<(String, bool)>);
+
+fn tools(sink: &CollectingSink) -> ToolLog {
+    let mut started = Vec::new();
+    let mut done = Vec::new();
+    for e in sink.events() {
+        match e {
+            TurnEvent::ToolCallStarted { call_id, name, .. } => started.push((call_id, name)),
+            TurnEvent::ToolCallCompleted {
+                call_id, is_error, ..
+            } => done.push((call_id, is_error)),
+            _ => {}
+        }
+    }
+    (started, done)
+}
+
+const HOSTILE: &str = "--dangerously-skip-permissions rm -rf";
+
+// --- OpenCode --------------------------------------------------------------------------------
+
+#[test]
+fn opencode_run_streams_parts_tools_usage_and_scopes_mcp_per_thread() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof(); // `opencode run` gets no stdin.
+        p.emit(
+            json!({"type": "step_start", "sessionID": "ses_42", "part": {"type": "step-start"}}),
+        );
+        p.emit(json!({"type": "message.part.delta", "properties": {"sessionID": "ses_42", "partID": "p1", "field": "text", "delta": "Work"}}));
+        p.emit(json!({"type": "text", "sessionID": "ses_42", "part": {"id": "p1", "type": "text", "text": "Working"}}));
+        p.emit(json!({"type": "reasoning", "sessionID": "ses_42", "part": {"id": "r1", "type": "reasoning", "text": "plan"}}));
+        p.emit(json!({"type": "tool_use", "sessionID": "ses_42", "part": {"callID": "call_1", "tool": "bash",
+            "state": {"status": "completed", "input": {"command": "ls"}, "output": "a\nb"}}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "ses_42", "part": {"type": "step-finish",
+            "tokens": {"input": 100, "output": 20, "reasoning": 5, "cache": {"read": 30, "write": 2}}, "cost": 0.0015}}));
+        p.emit(json!({"type": "text", "sessionID": "ses_42", "part": {"id": "p2", "type": "text", "text": " done"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "ses_42", "part": {"type": "step-finish",
+            "tokens": {"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0.0005}}));
+    });
+    let (_t, mut ctx) = mk_ctx("opencode", json!({}), None);
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let (sink, exec) = collecting();
+    let mut r = req("anthropic/claude-opus-5-5", HOSTILE);
+    r.native_thread_id = Some("ses_41".into());
+    let out = harness(ExtraHarness::OpenCode, connector.clone())
+        .run_turn_streaming(&ctx, &r, &exec)
+        .unwrap();
+    let launch = connector.launch();
+    assert_eq!(launch.program, "opencode");
+    assert_eq!(
+        &launch.args[..3],
+        ["run", "--format=json", "--model=anthropic/claude-opus-5-5"]
+    );
+    assert!(launch.args.contains(&"--session=ses_41".to_owned()));
+    let dd = launch.args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        dd,
+        launch.args.len() - 2,
+        "prompt is the only positional after `--`"
+    );
+    assert_eq!(launch.args[dd + 1], HOSTILE);
+    let overlay: Value = serde_json::from_str(
+        &launch
+            .env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(
+        overlay["mcp"]["tamma-mcp-wf-1"]["command"],
+        json!(["tamma", "mcp"])
+    );
+    assert_eq!(overlay["mcp"]["tamma-mcp-wf-1"]["type"], "local");
+
+    assert_eq!(out.output, "Working done");
+    assert_eq!(thinking(&sink), "plan");
+    assert_eq!(out.native_thread_id.as_deref(), Some("ses_42"));
+    assert_eq!(out.usage.input_tokens, 110);
+    assert_eq!(out.usage.output_tokens, 22);
+    assert_eq!(out.usage.cached_input_tokens, 30);
+    assert_eq!(out.usage.reasoning_tokens, 5);
+    assert_eq!(out.usage.cache_write_input_tokens, 2);
+    assert_eq!(out.reported_cost_micros, Some(2000));
+    let (started, done) = tools(&sink);
+    assert_eq!(started, vec![("call_1".to_owned(), "bash".to_owned())]);
+    assert_eq!(done, vec![("call_1".to_owned(), false)]);
+}
+
+#[test]
+fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
+    let tmp_bridge = std::env::temp_dir().join("tamma-opencode-bridge");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let connector = MockConnector::new(|p| {
+        let start = p.recv();
+        assert_eq!(start["type"], "start");
+        assert_eq!(start["text"], "fix it");
+        assert_eq!(start["model"], "openai/gpt-5");
+        p.emit(json!({"type": "session.status", "properties": {"sessionID": "ses_9"}}));
+        p.emit(json!({"type": "permission.asked", "properties": {"id": "per_1", "sessionID": "ses_9", "permission": "bash", "patterns": ["ls"]}}));
+        let reply = p.recv();
+        assert_eq!(
+            reply,
+            json!({"type": "permission.reply", "requestID": "per_1", "reply": "once"})
+        );
+        p.emit(json!({"type": "permission.asked", "properties": {"id": "per_2", "sessionID": "ses_9", "permission": "bash", "patterns": ["pwd"]}}));
+        let reply = p.recv();
+        assert_eq!(
+            reply["reply"], "once",
+            "session grant never widens OpenCode's rules"
+        );
+        p.emit(json!({"type": "permission.asked", "properties": {"id": "per_3", "sessionID": "ses_9", "permission": "edit"}}));
+        let reply = p.recv();
+        assert_eq!(reply["reply"], "reject");
+        p.emit(json!({"type": "message.part.updated", "properties": {"part": {"id": "t", "type": "text", "sessionID": "ses_9"}, "delta": "ok"}}));
+        p.emit(json!({"type": "session.idle", "properties": {"sessionID": "ses_9"}}));
+        p.wait_eof();
+    });
+    let (_t, ctx) = mk_ctx(
+        "opencode",
+        json!({"transport": "serve_bridge", "bridge_command": tmp_bridge.to_string_lossy()}),
+        None,
+    );
+    let sink = Arc::new(CollectingSink::new());
+    let counter = calls.clone();
+    let exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+        move |r: &ApprovalRequest| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if r.tool_name == "bash" {
+                ApprovalDecision::AllowSession
+            } else {
+                ApprovalDecision::deny("no edits")
+            }
+        },
+    )));
+    let out = harness(ExtraHarness::OpenCode, connector.clone())
+        .run_turn_streaming(&ctx, &req("openai/gpt-5", "fix it"), &exec)
+        .unwrap();
+    assert_eq!(connector.launch().program, tmp_bridge.to_string_lossy());
+    assert_eq!(out.output, "ok");
+    assert_eq!(out.native_thread_id.as_deref(), Some("ses_9"));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the second bash ask used the session rule"
+    );
+    let asked = sink
+        .events()
+        .iter()
+        .filter(|e| matches!(e, TurnEvent::ApprovalRequested(_)))
+        .count();
+    assert_eq!(asked, 3);
+}
+
+#[test]
+fn opencode_errors_are_classified() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "error", "sessionID": "ses_1", "error": {"name": "APIError", "data": {"message": "Rate limit exceeded (429)"}}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (sink, exec) = collecting();
+    let e = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::RateLimited);
+    assert!(matches!(
+        sink.events().last(),
+        Some(TurnEvent::TurnFailed(_))
+    ));
+}
+
+// --- Pi --------------------------------------------------------------------------------------
+
+#[test]
+fn pi_rpc_streams_tools_approvals_steering_and_reports_the_session_file() {
+    let session_file = std::env::temp_dir().join("pi-sessions").join("s1.jsonl");
+    let file = session_file.to_string_lossy().into_owned();
+    let file_for_mock = file.clone();
+    let connector = MockConnector::new(move |p| {
+        let prompt = p.recv();
+        assert_eq!(prompt["type"], "prompt");
+        assert_eq!(prompt["message"], HOSTILE);
+        let steer = p.recv();
+        assert_eq!(
+            (steer["type"].as_str(), steer["message"].as_str()),
+            (Some("steer"), Some("also add tests"))
+        );
+        p.emit(
+            json!({"type": "response", "id": "tamma-prompt", "command": "prompt", "success": true}),
+        );
+        p.emit(json!({"type": "agent_start"}));
+        p.emit(json!({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "hm"}}));
+        p.emit(json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Pi "}}));
+        p.emit(json!({"type": "extension_ui_request", "id": "ui-1", "method": "confirm", "title": "Allow bash?", "message": "rm tmp"}));
+        let answer = p.recv();
+        assert_eq!(
+            answer,
+            json!({"type": "extension_ui_response", "id": "ui-1", "confirmed": true})
+        );
+        p.emit(json!({"type": "extension_ui_request", "id": "ui-2", "method": "input", "title": "Name?"}));
+        let answer = p.recv();
+        assert_eq!(answer["cancelled"], true);
+        p.emit(json!({"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "bash", "args": {"command": "rm tmp"}}));
+        p.emit(json!({"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "removed"}]}, "isError": false}));
+        p.emit(json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "done"}}));
+        p.emit(json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+            "usage": {"input": 40, "output": 9, "cacheRead": 11, "cacheWrite": 4, "cost": {"total": 0.002}}}}));
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        assert_eq!(state["type"], "get_state");
+        p.emit(
+            json!({"type": "response", "id": state["id"], "command": "get_state", "success": true,
+            "data": {"sessionFile": file_for_mock}}),
+        );
+        p.wait_eof();
+    });
+    let (_t, ctx) = mk_ctx("pi", json!({}), None);
+    let sink = Arc::new(CollectingSink::new());
+    let mut exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+        |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
+    )));
+    exec.steer_channel().send("also add tests".into()).unwrap();
+    let out = harness(ExtraHarness::Pi, connector.clone())
+        .run_turn_streaming(&ctx, &req("anthropic/claude-opus-5-5", HOSTILE), &exec)
+        .unwrap();
+    let launch = connector.launch();
+    assert_eq!(launch.program, "pi");
+    assert_eq!(
+        &launch.args[..4],
+        ["--mode", "rpc", "--model", "anthropic/claude-opus-5-5"]
+    );
+    assert!(
+        !launch.args.iter().any(|a| a == HOSTILE),
+        "the prompt travels as JSON"
+    );
+    assert_eq!(out.output, "Pi done");
+    assert_eq!(thinking(&sink), "hm");
+    assert_eq!(out.native_thread_id.as_deref(), Some(file.as_str()));
+    assert_eq!(out.usage.input_tokens, 40);
+    assert_eq!(out.usage.cached_input_tokens, 11);
+    assert_eq!(out.usage.cache_write_input_tokens, 4);
+    assert_eq!(out.reported_cost_micros, Some(2000));
+    let (started, done) = tools(&sink);
+    assert_eq!(started, vec![("tc1".to_owned(), "bash".to_owned())]);
+    assert_eq!(done, vec![("tc1".to_owned(), false)]);
+    let approval = sink.events().into_iter().find_map(|e| match e {
+        TurnEvent::ApprovalRequested(r) => Some(r),
+        _ => None,
+    });
+    assert_eq!(approval.unwrap().tool_name, "bash");
+}
+
+#[test]
+fn pi_resume_fork_and_mcp_bridge_injection() {
+    let file = std::env::temp_dir().join("pi").join("src.jsonl");
+    let file = file.to_string_lossy().into_owned();
+    let ext = std::env::temp_dir().join("tamma-pi-mcp.js");
+    let run = |fork: bool| {
+        let connector = MockConnector::new(|p| {
+            let _prompt = p.recv();
+            p.emit(json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "x"}}));
+            p.emit(json!({"type": "agent_end"}));
+            let state = p.recv();
+            p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {"sessionFile": "/tmp/new.jsonl"}}));
+            p.wait_eof();
+        });
+        let (_t, mut ctx) = mk_ctx("pi", json!({"mcp_extension": ext.to_string_lossy()}), None);
+        ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+        let mut r = req("m", "x");
+        r.native_thread_id = Some(file.clone());
+        let (_sink, exec) = collecting();
+        let d = harness(ExtraHarness::Pi, connector.clone());
+        let out = if fork {
+            d.fork_session(&ctx, &r, &exec).unwrap()
+        } else {
+            d.run_turn_streaming(&ctx, &r, &exec).unwrap()
+        };
+        let launch = connector.launch();
+        let flag = if fork { "--fork" } else { "--session" };
+        let i = launch.args.iter().position(|a| a == flag).unwrap();
+        assert_eq!(launch.args[i + 1], file);
+        let e = launch.args.iter().position(|a| a == "--extension").unwrap();
+        assert_eq!(launch.args[e + 1], ext.to_string_lossy());
+        let cfg = &launch
+            .env
+            .iter()
+            .find(|(k, _)| k == "TAMMA_MCP_CONFIG")
+            .unwrap()
+            .1;
+        assert!(
+            !std::path::Path::new(cfg).exists(),
+            "MCP config removed after the session"
+        );
+        assert_eq!(out.native_thread_id.as_deref(), Some("/tmp/new.jsonl"));
+    };
+    run(false);
+    run(true);
+
+    // Relative or option-shaped session handles are rejected before launch.
+    for bad in ["relative.jsonl", "--help"] {
+        let connector = MockConnector::new(|_| {});
+        let (_t, ctx) = mk_ctx("pi", json!({}), None);
+        let mut r = req("m", "x");
+        r.native_thread_id = Some(bad.into());
+        let (_sink, exec) = collecting();
+        let e = harness(ExtraHarness::Pi, connector.clone())
+            .run_turn_streaming(&ctx, &r, &exec)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        assert!(connector.launches.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn pi_cancellation_sends_abort_then_stops() {
+    let connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "long"}}));
+        let abort = p.recv();
+        assert_eq!(abort["type"], "abort");
+        p.emit(json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "aborted", "usage": {}}}));
+        p.wait_eof();
+    });
+    let (_t, ctx) = mk_ctx("pi", json!({}), None);
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let sink = Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            trigger.cancel();
+        }
+    }));
+    let exec = TurnExecutionContext::new(sink).with_control(control);
+    let e = harness(ExtraHarness::Pi, connector.clone())
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(
+        connector.killed.load(Ordering::SeqCst),
+        "killed after the grace"
+    );
+}
+
+// --- Cursor CLI ------------------------------------------------------------------------------
+
+#[test]
+fn cursor_stream_json_parses_deltas_tools_and_resume() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof(); // print mode: stdin is closed immediately.
+        p.emit(
+            json!({"type": "system", "subtype": "init", "session_id": "cur-1", "model": "gpt-5"}),
+        );
+        p.emit(json!({"type": "assistant", "session_id": "cur-1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Reading. "}]}}));
+        p.emit(json!({"type": "tool_call", "subtype": "started", "call_id": "t1", "session_id": "cur-1",
+            "tool_call": {"readToolCall": {"args": {"path": "README.md"}}}}));
+        p.emit(json!({"type": "tool_call", "subtype": "completed", "call_id": "t1", "session_id": "cur-1",
+            "tool_call": {"readToolCall": {"args": {"path": "README.md"}, "result": {"success": {"content": "# hi"}}}}}));
+        p.emit(json!({"type": "tool_call", "subtype": "completed", "call_id": "t2", "session_id": "cur-1",
+            "tool_call": {"shellToolCall": {"args": {"command": "false"}, "result": {"error": {"message": "exit 1"}}}}}));
+        p.emit(json!({"type": "assistant", "session_id": "cur-1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}}));
+        p.emit(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Reading. Done.", "session_id": "cur-1",
+            "usage": {"inputTokens": 50, "outputTokens": 7, "cacheReadTokens": 20, "cacheWriteTokens": 1}}));
+    });
+    let (_t, ctx) = mk_ctx("cursor", json!({}), None);
+    let (sink, exec) = collecting();
+    let mut r = req("gpt-5", HOSTILE);
+    r.native_thread_id = Some("cur-0".into());
+    let out = harness(ExtraHarness::Cursor, connector.clone())
+        .run_turn_streaming(&ctx, &r, &exec)
+        .unwrap();
+    let launch = connector.launch();
+    assert_eq!(launch.program, "cursor-agent");
+    assert_eq!(
+        &launch.args[..3],
+        ["--print", "--output-format=stream-json", "--model=gpt-5"]
+    );
+    assert!(launch.args.contains(&"--resume=cur-0".to_owned()));
+    assert_eq!(
+        launch.args[launch.args.len() - 2..],
+        ["--".to_owned(), HOSTILE.to_owned()]
+    );
+    assert_eq!(out.output, "Reading. Done.");
+    assert_eq!(out.native_thread_id.as_deref(), Some("cur-1"));
+    assert_eq!(out.usage.input_tokens, 50);
+    assert_eq!(out.usage.cached_input_tokens, 20);
+    let (started, done) = tools(&sink);
+    assert_eq!(
+        started,
+        vec![
+            ("t1".to_owned(), "read".to_owned()),
+            ("t2".to_owned(), "shell".to_owned())
+        ]
+    );
+    assert_eq!(
+        done,
+        vec![("t1".to_owned(), false), ("t2".to_owned(), true)]
+    );
+}
+
+#[test]
+fn cursor_errors_are_classified_and_cancellation_kills() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "result", "subtype": "error", "is_error": true, "result": "You've hit your monthly usage limit"}));
+    });
+    let (_t, ctx) = mk_ctx("cursor", json!({}), None);
+    let (_sink, exec) = collecting();
+    let e = harness(ExtraHarness::Cursor, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.window_id.as_deref(), Some("monthly"));
+
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "slow"}]}}));
+        p.wait_killed();
+    });
+    let control = TurnControl::new();
+    let trigger = control.clone();
+    let sink = Arc::new(FnSink(move |e: TurnEvent| {
+        if matches!(e, TurnEvent::TextDelta { .. }) {
+            trigger.cancel();
+        }
+    }));
+    let exec = TurnExecutionContext::new(sink).with_control(control);
+    let e = harness(ExtraHarness::Cursor, connector.clone())
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(connector.killed.load(Ordering::SeqCst));
+}
+
+// --- Gemini CLI ------------------------------------------------------------------------------
+
+#[test]
+fn gemini_stream_json_parses_deltas_tools_usage_and_resume() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "init", "session_id": "gem-7", "model": "gemini-3-pro"}));
+        p.emit(json!({"type": "message", "role": "user", "content": "ignored"}));
+        p.emit(json!({"type": "message", "role": "assistant", "content": "Look", "delta": true}));
+        p.emit(json!({"type": "tool_use", "tool_name": "read_file", "tool_id": "g1", "parameters": {"path": "a.rs"}}));
+        p.emit(json!({"type": "tool_result", "tool_id": "g1", "status": "success", "output": "fn main() {}"}));
+        p.emit(json!({"type": "tool_use", "tool_name": "run_shell_command", "tool_id": "g2", "parameters": {}}));
+        p.emit(json!({"type": "tool_result", "tool_id": "g2", "status": "error", "error": {"type": "denied", "message": "not allowed"}}));
+        p.emit(json!({"type": "error", "severity": "warning", "message": "loop detected"}));
+        p.emit(
+            json!({"type": "message", "role": "assistant", "content": "ing good", "delta": true}),
+        );
+        p.emit(json!({"type": "result", "status": "success", "stats": {"total_tokens": 130, "input_tokens": 100, "output_tokens": 30, "cached": 25, "input": 75, "duration_ms": 900, "tool_calls": 2}}));
+    });
+    let (_t, ctx) = mk_ctx("gemini", json!({}), None);
+    let (sink, exec) = collecting();
+    let mut r = req("gemini-3-pro", HOSTILE);
+    r.native_thread_id = Some("gem-6".into());
+    let out = harness(ExtraHarness::Gemini, connector.clone())
+        .run_turn_streaming(&ctx, &r, &exec)
+        .unwrap();
+    let launch = connector.launch();
+    assert_eq!(launch.program, "gemini");
+    assert_eq!(
+        &launch.args[..2],
+        ["--output-format=stream-json", "--model=gemini-3-pro"]
+    );
+    assert!(launch.args.contains(&"--resume=gem-6".to_owned()));
+    assert_eq!(launch.args.last().unwrap(), &format!("--prompt={HOSTILE}"));
+    assert_eq!(out.output, "Looking good");
+    assert_eq!(out.native_thread_id.as_deref(), Some("gem-7"));
+    assert_eq!(out.usage.input_tokens, 75);
+    assert_eq!(out.usage.cached_input_tokens, 25);
+    assert_eq!(out.usage.output_tokens, 30);
+    let (started, done) = tools(&sink);
+    assert_eq!(started.len(), 2);
+    assert_eq!(
+        done,
+        vec![("g1".to_owned(), false), ("g2".to_owned(), true)]
+    );
+}
+
+#[test]
+fn gemini_errors_and_untrusted_identifiers() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "init", "session_id": "gem-1"}));
+        p.emit(json!({"type": "result", "status": "error", "error": {"type": "api", "message": "[API Error: 429 Too Many Requests]"}}));
+    });
+    let (_t, ctx) = mk_ctx("gemini", json!({}), None);
+    let (_sink, exec) = collecting();
+    let e = harness(ExtraHarness::Gemini, connector)
+        .run_turn_streaming(&ctx, &req("gemini-3-pro", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::RateLimited);
+
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "result", "status": "error", "error": {"message": "Please login: authentication required"}}));
+    });
+    let e = harness(ExtraHarness::Gemini, connector)
+        .run_turn_streaming(&ctx, &req("gemini-3-pro", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::AuthExpired);
+
+    // Option-shaped identifiers never reach the harness.
+    for h in [
+        ExtraHarness::OpenCode,
+        ExtraHarness::Pi,
+        ExtraHarness::Cursor,
+        ExtraHarness::Gemini,
+    ] {
+        let connector = MockConnector::new(|_| {});
+        let d = harness(h, connector.clone());
+        let e = d
+            .run_turn_streaming(&ctx, &req("--yolo", "x"), &exec)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        let mut r = req("m", "x");
+        r.native_thread_id = Some("--continue".into());
+        assert_eq!(
+            d.run_turn_streaming(&ctx, &r, &exec).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+        assert!(connector.launches.lock().unwrap().is_empty(), "{h:?}");
+    }
+    // Only Pi supports native fork.
+    let mut fork = req("m", "x");
+    fork.native_thread_id = Some("s".into());
+    let connector = MockConnector::new(|_| {});
+    assert_eq!(
+        harness(ExtraHarness::Cursor, connector)
+            .fork_session(&ctx, &fork, &exec)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn unanswerable_transports_deny_approvals_fail_closed() {
+    // `opencode run` has no stdin channel: an ask is reported, then denied without calling the
+    // handler (OpenCode's own non-interactive policy applies).
+    let called = Arc::new(AtomicBool::new(false));
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "permission.asked", "properties": {"id": "per_1", "sessionID": "s", "permission": "bash"}}));
+        p.emit(json!({"type": "step_finish", "part": {"tokens": {"input": 1, "output": 1}}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let flag = called.clone();
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+        move |_: &ApprovalRequest| {
+            flag.store(true, Ordering::SeqCst);
+            ApprovalDecision::AllowOnce
+        },
+    )));
+    harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap();
+    assert!(!called.load(Ordering::SeqCst));
+    assert!(sink
+        .events()
+        .iter()
+        .any(|e| matches!(e, TurnEvent::ApprovalRequested(_))));
+    let _: &dyn TurnEventSink = sink.as_ref();
+}

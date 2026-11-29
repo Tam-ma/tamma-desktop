@@ -576,6 +576,33 @@ impl DriverFactory for OfficialDriverFactory {
     fn driver(&self, instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
         match instance.driver {
             DriverKind::ClaudeAgent => Arc::new(super::claude::ClaudeDriver::new()),
+            DriverKind::AnthropicApi => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::Anthropic,
+            )),
+            DriverKind::OpenAiApi => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::OpenAi,
+            )),
+            DriverKind::OpenRouter => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::OpenRouter,
+            )),
+            DriverKind::Ollama => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::Ollama,
+            )),
+            DriverKind::LmStudio => Arc::new(super::http_api::HttpApiDriver::new(
+                super::http_api::HttpApi::LmStudio,
+            )),
+            DriverKind::OpenCode => Arc::new(super::extra_harnesses::ExtraHarnessDriver::new(
+                super::extra_harnesses::ExtraHarness::OpenCode,
+            )),
+            DriverKind::Pi => Arc::new(super::extra_harnesses::ExtraHarnessDriver::new(
+                super::extra_harnesses::ExtraHarness::Pi,
+            )),
+            DriverKind::Cursor => Arc::new(super::extra_harnesses::ExtraHarnessDriver::new(
+                super::extra_harnesses::ExtraHarness::Cursor,
+            )),
+            DriverKind::Gemini => Arc::new(super::extra_harnesses::ExtraHarnessDriver::new(
+                super::extra_harnesses::ExtraHarness::Gemini,
+            )),
             ref other => Arc::new(HarnessDriver::new(HarnessSpec::for_driver(other))),
         }
     }
