@@ -20,7 +20,6 @@ import app.tamma.companion.domain.foldable.DiffCursor
 import app.tamma.companion.domain.foldable.PaneAssignment
 import app.tamma.companion.domain.foldable.WindowPostureInput
 import app.tamma.companion.domain.queue.OfflineQueue
-import app.tamma.companion.domain.saqr.KotlinSaqrReference
 import app.tamma.companion.domain.surfaces.ComposerMode
 import app.tamma.companion.domain.surfaces.DecisionResponse
 import app.tamma.companion.domain.surfaces.DialResult
@@ -34,6 +33,7 @@ import app.tamma.companion.domain.surfaces.SettingsViewModel
 import app.tamma.companion.domain.surfaces.VoicePrompt
 import app.tamma.companion.domain.surfaces.WorkflowsViewModel
 import app.tamma.companion.input.ShortcutAction
+import app.tamma.companion.platform.SaqrBridgeProvider
 
 /**
  * Owns the companion session for the Activity's whole life. Because the
@@ -48,7 +48,7 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
     val inbox = InboxViewModel(gateway, DemoFixtures.decisions)
     val orc = OrcThreadsViewModel(gateway, DemoFixtures.threads, DemoFixtures.policy)
     val workflows = WorkflowsViewModel(gateway, DemoFixtures.workflows)
-    val settings = SettingsViewModel(gateway, PairingFlow(KotlinSaqrReference()), DemoFixtures.devices)
+    val settings = SettingsViewModel(gateway, PairingFlow(SaqrBridgeProvider.select(app)), DemoFixtures.devices)
     val diffPager = DiffPager(DemoFixtures.turnDiff, DemoFixtures.hunks)
     val voice = VoicePrompt(onDeviceAvailable = onDeviceSpeech(app))
 

@@ -16,6 +16,12 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+
+        // Exactly the ABIs scripts/build-jni-libs.sh builds libtamma_saqr_ffi.so for (the JNA
+        // AAR also ships armeabi/mips/x86 dispatch libraries we never pair with the core).
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     buildFeatures {
@@ -41,6 +47,10 @@ android {
 
 dependencies {
     implementation(project(":core:domain"))
+    // The UniFFI bindings in :core:domain call through JNA; the AAR carries libjnidispatch.so
+    // for every ABI. libtamma_saqr_ffi.so itself comes from src/main/jniLibs/ (gitignored),
+    // produced by scripts/build-jni-libs.sh.
+    implementation(libs.jna) { artifact { type = "aar" } }
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

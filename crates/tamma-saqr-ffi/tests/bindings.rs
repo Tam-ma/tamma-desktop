@@ -1,13 +1,14 @@
-//! The Swift bindings are generated reproducibly from the compiled library by the bundled
-//! `uniffi-bindgen` binary and must match the copy checked in at `apps/ios/Bindings/`.
-//! Refresh with `SAQR_UPDATE_BINDINGS=1 cargo test -p tamma-saqr-ffi --test bindings`.
+//! The Swift and Kotlin bindings are generated reproducibly from the compiled library by the
+//! bundled `uniffi-bindgen` binary and must match the copies checked in at `apps/ios/Bindings/`
+//! (Swift) and `apps/android/core/domain/src/main/kotlin/uniffi/tamma_saqr_ffi/` (Kotlin/JNA).
+//! Refresh both with `SAQR_UPDATE_BINDINGS=1 cargo test -p tamma-saqr-ffi --test bindings`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const FILES: [&str; 3] = [
+const SWIFT_FILES: [&str; 3] = [
     "tamma_saqr_ffi.swift",
     "tamma_saqr_ffiFFI.h",
     "tamma_saqr_ffiFFI.modulemap",
@@ -69,24 +70,56 @@ fn library() -> PathBuf {
         })
 }
 
-fn checked_in() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/ios/Bindings")
+fn repo_path(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel)
 }
 
-#[test]
-fn swift_bindings_are_reproducible_and_checked_in() {
+/// Runs the bundled `uniffi-bindgen` against the freshly built cdylib into a temp dir.
+///
+/// `--metadata-no-deps` keeps `cargo metadata` offline and fast; `--no-format` (Kotlin) keeps
+/// the output independent of whether `ktlint` happens to be installed on the machine.
+fn generate(language: &str, extra: &[&str]) -> tempfile::TempDir {
     let out = tempfile::tempdir().unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_uniffi-bindgen"))
         .args(["generate", "--library"])
         .arg(library())
-        .args(["--language", "swift", "--metadata-no-deps", "--out-dir"])
+        .args(["--language", language, "--metadata-no-deps"])
+        .args(extra)
+        .arg("--out-dir")
         .arg(out.path())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
         .unwrap();
-    assert!(status.success(), "uniffi-bindgen failed");
+    assert!(status.success(), "uniffi-bindgen ({language}) failed");
+    out
+}
 
-    let swift = std::fs::read_to_string(out.path().join(FILES[0])).unwrap();
+/// Compares (or, with `SAQR_UPDATE_BINDINGS`, rewrites) each generated file against its
+/// checked-in copy below `pinned_dir` (repo-relative).
+fn assert_pinned(generated: &Path, pinned_dir: &str, files: &[&str]) {
+    let update = std::env::var_os("SAQR_UPDATE_BINDINGS").is_some();
+    let dir = repo_path(pinned_dir);
+    for name in files {
+        let fresh = fs::read_to_string(generated.join(name)).unwrap();
+        let pinned = dir.join(name);
+        if update {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(&pinned, &fresh).unwrap();
+        }
+        let current = fs::read_to_string(&pinned).unwrap_or_default();
+        assert!(
+            current == fresh,
+            "{pinned_dir}/{name} is stale; regenerate with SAQR_UPDATE_BINDINGS=1"
+        );
+    }
+}
+
+#[test]
+fn swift_bindings_are_reproducible_and_checked_in() {
+    let out = generate("swift", &[]);
+    let swift = fs::read_to_string(out.path().join(SWIFT_FILES[0])).unwrap();
     for api in [
         "public func parsePairingQr(",
         "public func deriveSas(",
@@ -103,19 +136,45 @@ fn swift_bindings_are_reproducible_and_checked_in() {
     ] {
         assert!(swift.contains(api), "generated Swift lacks `{api}`");
     }
+    assert_pinned(out.path(), "apps/ios/Bindings", &SWIFT_FILES);
+}
 
-    let update = std::env::var_os("SAQR_UPDATE_BINDINGS").is_some();
-    for name in FILES {
-        let fresh = std::fs::read_to_string(out.path().join(name)).unwrap();
-        let pinned = checked_in().join(name);
-        if update {
-            std::fs::create_dir_all(checked_in()).unwrap();
-            std::fs::write(&pinned, &fresh).unwrap();
-        }
-        let current = std::fs::read_to_string(&pinned).unwrap_or_default();
-        assert!(
-            current == fresh,
-            "apps/ios/Bindings/{name} is stale; regenerate with SAQR_UPDATE_BINDINGS=1"
-        );
+/// The Kotlin package directory UniFFI derives from the namespace (`uniffi.tamma_saqr_ffi`).
+const KOTLIN_FILE: &str = "uniffi/tamma_saqr_ffi/tamma_saqr_ffi.kt";
+
+#[test]
+fn kotlin_bindings_are_reproducible_and_checked_in() {
+    let out = generate("kotlin", &["--no-format"]);
+    let kotlin = fs::read_to_string(out.path().join(KOTLIN_FILE)).unwrap();
+    for api in [
+        "package uniffi.tamma_saqr_ffi",
+        "import com.sun.jna.Native",
+        "fun `parsePairingQr`(",
+        "fun `deriveSas`(",
+        "open class SaqrPairingSession",
+        "open class SaqrNoiseSession",
+        // Kotlin-only fixups applied by the bundled generator (see src/bin/uniffi-bindgen.rs).
+        "fun `closeSession`()",
+        "override val message: kotlin.String = `message`",
+        "fun `sealEnvelope`(",
+        "fun `openEnvelope`(",
+        "fun `buildDpopProof`(",
+        "open class SaqrOfflineQueue",
+        "fun `reconcileSyncDeltas`(",
+        "fun `validateWakePayload`(",
+        "fun `assertMobileCommandAllowed`(",
+        "sealed class SaqrFfiException",
+    ] {
+        assert!(kotlin.contains(api), "generated Kotlin lacks `{api}`");
     }
+    // The JNA loader must resolve the plain library name, so `jna.library.path`, Android's
+    // `jniLibs/<abi>/libtamma_saqr_ffi.so` and a host cdylib all load the same component.
+    assert!(kotlin.contains("return \"tamma_saqr_ffi\""));
+    // No machine-specific path may leak into the checked-in source.
+    assert!(!kotlin.contains(env!("CARGO_MANIFEST_DIR")));
+    assert_pinned(
+        &out.path().join("uniffi/tamma_saqr_ffi"),
+        "apps/android/core/domain/src/main/kotlin/uniffi/tamma_saqr_ffi",
+        &["tamma_saqr_ffi.kt"],
+    );
 }
