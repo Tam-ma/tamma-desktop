@@ -51,8 +51,32 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Foldable postures, continuity, 5 surfaces, zero-PTY, push, Saqr vectors
+      - name: Foldable postures, continuity, 5 surfaces, zero-PTY, push, Saqr vectors (no native lib → reference fallback)
         run: ./gradlew -PjvmOnly=true :core:domain:test --console=plain
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust — build the tamma-saqr-ffi cdylib and check the pinned Kotlin/Swift bindings
+        working-directory: .
+        run: |
+          set -euo pipefail
+          cargo build -p tamma-saqr-ffi --lib
+          cargo test -p tamma-saqr-ffi --test bindings
+          ls -l target/debug/libtamma_saqr_ffi.so
+
+      # TAMMA_SAQR_FFI_LIB_DIR makes the live test mandatory: Gradle forwards it as
+      # -Djna.library.path and a load failure fails the build instead of skipping.
+      - name: Live Kotlin → Rust UniFFI parity (SAS, envelope v1, XChaCha20, DPoP, queue, push, zero-PTY)
+        env:
+          TAMMA_SAQR_FFI_LIB_DIR: ${{ github.workspace }}/target/debug
+        run: |
+          set -euo pipefail
+          ./gradlew -PjvmOnly=true :core:domain:test --console=plain
+          report=core/domain/build/test-results/test/TEST-app.tamma.companion.domain.saqr.UniFFISaqrBridgeTest.xml
+          grep -q 'skipped="0" failures="0" errors="0"' "$report" || { cat "$report"; exit 1; }
+          grep -o 'tests="[0-9]*"' "$report" | head -n1
 
       - name: Upload domain test reports
         if: failure()

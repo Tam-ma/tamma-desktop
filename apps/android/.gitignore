@@ -7,3 +7,7 @@ local.properties
 captures/
 .cxx/
 .externalNativeBuild/
+
+# Native libraries built by scripts/build-jni-libs.sh (never committed)
+app/src/main/jniLibs/
+native/

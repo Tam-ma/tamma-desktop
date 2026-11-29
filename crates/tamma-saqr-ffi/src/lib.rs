@@ -7,7 +7,12 @@
 //! cargo build -p tamma-saqr-ffi
 //! cargo run -p tamma-saqr-ffi --bin uniffi-bindgen -- generate \
 //!     --library target/debug/libtamma_saqr_ffi.dylib --language swift --out-dir apps/ios/Bindings
+//! cargo run -p tamma-saqr-ffi --bin uniffi-bindgen -- generate --no-format \
+//!     --library target/debug/libtamma_saqr_ffi.dylib --language kotlin \
+//!     --out-dir apps/android/core/domain/src/main/kotlin
 //! ```
+//!
+//! (`SAQR_UPDATE_BINDINGS=1 cargo test -p tamma-saqr-ffi --test bindings` does both.)
 //!
 //! | Module | Surface |
 //! |---|---|
