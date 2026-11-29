@@ -17,6 +17,7 @@ tamma-providers.workspace = true
 tamma-workflows.workspace = true
 tamma-connectors.workspace = true
 tamma-threads.workspace = true
+tamma-lawh.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 serde.workspace = true

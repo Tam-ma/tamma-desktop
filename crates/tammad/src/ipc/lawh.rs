@@ -1,0 +1,178 @@
+//! Epic D10 JSON-RPC methods: native Tamma Lawh (`lawh.*`, aliased as `reading_room.*`).
+//!
+//! The daemon is a thin host around the standalone [`tamma_lawh::Lawh`] library, which owns
+//! `TAMMA_HOME/lawh` (tenant catalog, wrapped keys and per-tenant encrypted blobs). Catalog
+//! rows and their events commit in one transaction (a transactional outbox) and are drained
+//! into the event store with the outbox key as the store `command_id`, so redelivery after a
+//! crash is idempotent.
+//!
+//! Decisions bound to workflow gates are resumed through [`WorkflowGateResumer`], which calls
+//! `task.respond` (driving the resumed workflow) with a deterministic command id (`lawh-gate-<resumeId>`): a crash between
+//! the workflow resume and the Lawh consume replays the receipt instead of resuming twice.
+
+use std::sync::{Arc, Weak};
+
+use serde_json::{json, Value};
+use tamma_core::ErrorCode;
+use tamma_lawh::{ErrorKind, GateResume, GateResumer, Lawh, LawhError, LawhEvent};
+
+use super::router::ServerState;
+use super::rpc::RpcError;
+use super::transport::Peer;
+
+/// Store principal for Lawh-runtime appends.
+pub(crate) const STORE_PRINCIPAL: &str = "tammad.lawh";
+
+pub(crate) fn handles(method: &str) -> bool {
+    Lawh::handles(method)
+}
+
+fn error_code(kind: ErrorKind) -> ErrorCode {
+    match kind {
+        ErrorKind::Invalid | ErrorKind::Unprocessable => ErrorCode::InvalidParams,
+        ErrorKind::NotFound => ErrorCode::NotFound,
+        ErrorKind::Conflict => ErrorCode::Conflict,
+        ErrorKind::Unauthenticated | ErrorKind::Forbidden => ErrorCode::InvalidRequest,
+        ErrorKind::Internal => ErrorCode::Internal,
+    }
+}
+
+fn rpc_error(e: LawhError) -> RpcError {
+    let mut data = json!({"code": e.code, "status": e.kind.status()});
+    if let Some(extra) = e.data {
+        data["details"] = extra;
+    }
+    RpcError::new(error_code(e.kind), e.message).with_data(data)
+}
+
+/// Converts an outbox event into an idempotent store append.
+pub(crate) fn store_request(e: &LawhEvent) -> Result<tamma_store::AppendRequest, String> {
+    use tamma_core::{CommandId, EventType, NewEvent, PrincipalId, RequestDigest};
+    let ty = EventType::parse(&e.event_type).map_err(|err| err.to_string())?;
+    let mut event = NewEvent::new(ty, e.payload.clone());
+    for (k, v) in &e.tags {
+        event = event.with_tag(k, v).map_err(|err| err.to_string())?;
+    }
+    let digest = RequestDigest::compute(
+        "lawh.event",
+        &json!({"type": e.event_type, "payload": e.payload, "tags": e.tags}),
+    );
+    let mut req = tamma_store::AppendRequest::events(vec![event]);
+    req.command = Some(tamma_store::CommandIdentity {
+        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        command_id: CommandId::parse(&e.key).map_err(|err| err.to_string())?,
+        digest,
+    });
+    Ok(req)
+}
+
+/// The daemon sink: appends each outbox event to the DCB store. Transient failures retry on
+/// the next flush; an event the store rejects as invalid is logged (type only) and skipped.
+pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_lawh::EventSink {
+    Arc::new(move |e: &LawhEvent| {
+        let req = match store_request(e) {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(error = %err, event_type = %e.event_type, "dropping an invalid lawh event");
+                return Ok(());
+            }
+        };
+        match store.append(req) {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_client_facing() => {
+                tracing::warn!(error = %err, event_type = %e.event_type, "store rejected a lawh event");
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    })
+}
+
+/// Resumes bound workflow gates through the D4 task inbox.
+#[derive(Debug)]
+pub(crate) struct WorkflowGateResumer(pub Weak<tamma_workflows::Workflows>);
+
+impl GateResumer for WorkflowGateResumer {
+    fn resume(&self, r: &GateResume) -> Result<Value, String> {
+        let wf = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "LAWH.GATE.RUNTIME_UNAVAILABLE".to_owned())?;
+        let mut params = json!({
+            "task_id": r.task_id,
+            "expected_revision": r.task_revision,
+            "command_id": r.command_id(),
+            "response": r.response,
+        });
+        match r.response.as_str() {
+            "request_revision" => params["feedback"] = json!("Revision requested in Lawh"),
+            "reject" => params["reason"] = json!("Rejected in Lawh"),
+            _ => {}
+        }
+        match wf.task_respond(params, STORE_PRINCIPAL) {
+            Ok(v) => Ok(json!({
+                "outcome": "resumed",
+                "taskId": r.task_id,
+                "workflowStatus": v["workflow"]["status"].as_str().unwrap_or("pending"),
+            })),
+            // Terminal answers: the task moved on (decided elsewhere, superseded or gone), so
+            // the binding is consumed with the reason rather than retried forever.
+            Err(e)
+                if matches!(
+                    e.code,
+                    ErrorCode::Conflict | ErrorCode::NotFound | ErrorCode::InvalidParams
+                ) =>
+            {
+                let code = e
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("TASK.RESPOND.REJECTED")
+                    .to_owned();
+                Ok(json!({"outcome": "superseded", "taskId": r.task_id, "code": code}))
+            }
+            Err(_) => Err("LAWH.GATE.RESUME_DEFERRED".to_owned()),
+        }
+    }
+}
+
+/// Drains pending gate resumes (no-op without a workflow runtime).
+pub(crate) fn drain_gates(lawh: &Lawh, workflows: Option<&Arc<tamma_workflows::Workflows>>) {
+    let Some(wf) = workflows else { return };
+    let resumer = WorkflowGateResumer(Arc::downgrade(wf));
+    match lawh.drain_gates(&resumer) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(consumed = n, "lawh gate resumes delivered"),
+        Err(e) => tracing::warn!(code = e.code, "lawh gate drain failed"),
+    }
+}
+
+pub(crate) async fn dispatch(
+    state: &Arc<ServerState>,
+    peer: &Peer,
+    method: &str,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    let svc = state.lawh.clone().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Internal,
+            "lawh is unavailable: lawh state failed to open at daemon start",
+        )
+    })?;
+    let workflows = state.workflows.clone();
+    let method = method.to_owned();
+    let principal = peer.principal.as_str().to_owned();
+    let raw = raw.unwrap_or(Value::Null);
+    let task = move || {
+        let out = svc.call(&method, &principal, raw);
+        if out.is_ok() {
+            drain_gates(&svc, workflows.as_ref());
+        }
+        out
+    };
+    match tokio::task::spawn_blocking(task).await {
+        Ok(r) => r.map_err(rpc_error),
+        Err(_) => Err(RpcError::new(ErrorCode::Internal, "lawh task failed")),
+    }
+}

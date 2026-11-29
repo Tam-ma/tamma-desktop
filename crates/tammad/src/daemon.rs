@@ -63,6 +63,9 @@ pub struct DaemonConfig {
     /// `TAMMA_HOME`, trusted import keys from `TAMMA_HOME/import-trust.toml`). The daemon
     /// binds its provider hub, Git workspace and D4 governance when they are open.
     pub threads: tamma_threads::ThreadsConfig,
+    /// Native Lawh settings (default `TAMMA_HOME/lawh`). Gate resumes are delivered to the
+    /// workflow runtime when it is open.
+    pub lawh: tamma_lawh::LawhConfig,
 }
 
 impl DaemonConfig {
@@ -81,6 +84,7 @@ impl DaemonConfig {
             schedule_tick: Some(Duration::from_secs(30)),
             connectors: tamma_connectors::ConnectorsConfig::for_state_root(&state_root),
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
+            lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             state_root,
         }
     }
@@ -207,6 +211,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.workflows.clone(),
     )
     .await;
+    server_state.lawh = open_lawh(&store, &config, server_state.workflows.clone()).await;
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
@@ -396,6 +401,37 @@ async fn open_connectors(
     }
 }
 
+/// Opens the Lawh runtime, runs its restart recovery (outbox redelivery, staging reaper) and
+/// delivers any gate resumes that were committed before the last shutdown. A corrupt Lawh
+/// catalog disables the D10 methods instead of failing daemon startup.
+async fn open_lawh(
+    store: &Store,
+    config: &DaemonConfig,
+    workflows: Option<Arc<tamma_workflows::Workflows>>,
+) -> Option<Arc<tamma_lawh::Lawh>> {
+    let cfg = config.lawh.clone();
+    let sink = crate::ipc::lawh_store_sink(store.clone());
+    let opened = tokio::task::spawn_blocking(move || {
+        let svc = tamma_lawh::Lawh::open(cfg, sink)?;
+        svc.recover()?;
+        crate::ipc::lawh_drain_gates(&svc, workflows.as_ref());
+        svc.flush();
+        Ok::<_, tamma_lawh::LawhError>(svc)
+    })
+    .await;
+    match opened {
+        Ok(Ok(svc)) => Some(Arc::new(svc)),
+        Ok(Err(e)) => {
+            tracing::warn!(code = e.code, "lawh disabled");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "lawh startup task failed");
+            None
+        }
+    }
+}
+
 /// Opens the thread runtime and runs its restart recovery: in-flight attempts are sealed and
 /// re-queued, pending checkouts reconciled, undelivered child notices wake their parents and
 /// committed events are redelivered. A corrupt thread database disables the D9 methods
@@ -556,6 +592,9 @@ async fn serve(
     }
     if let Some(t) = state.threads.clone() {
         let _ = tokio::task::spawn_blocking(move || t.flush()).await;
+    }
+    if let Some(l) = state.lawh.clone() {
+        let _ = tokio::task::spawn_blocking(move || l.flush()).await;
     }
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;

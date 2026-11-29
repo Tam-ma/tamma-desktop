@@ -2,6 +2,7 @@
 
 pub mod codec;
 mod connectors;
+mod lawh;
 mod providers;
 pub mod router;
 pub mod rpc;
@@ -12,6 +13,7 @@ mod workflows;
 mod workspace;
 
 pub(crate) use connectors::{document_source as connector_document_source, WorkflowGovernance};
+pub(crate) use lawh::{drain_gates as lawh_drain_gates, store_sink as lawh_store_sink};
 pub(crate) use providers::event_sink as provider_event_sink;
 pub(crate) use terminal::event_sink as terminal_event_sink;
 pub(crate) use threads::{kicker as thread_kicker, ThreadGovernance};

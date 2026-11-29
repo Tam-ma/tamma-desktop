@@ -5,6 +5,7 @@ members = [
     "crates/tamma-connectors",
     "crates/tamma-core",
     "crates/tamma-git",
+    "crates/tamma-lawh",
     "crates/tamma-providers",
     "crates/tamma-pty",
     "crates/tamma-store",
@@ -25,6 +26,7 @@ publish = false
 tamma-connectors = { path = "crates/tamma-connectors" }
 tamma-core = { path = "crates/tamma-core" }
 tamma-git = { path = "crates/tamma-git" }
+tamma-lawh = { path = "crates/tamma-lawh" }
 tamma-providers = { path = "crates/tamma-providers" }
 tamma-pty = { path = "crates/tamma-pty" }
 tamma-store = { path = "crates/tamma-store" }
@@ -33,13 +35,17 @@ tamma-workflows = { path = "crates/tamma-workflows" }
 tammad = { path = "crates/tammad" }
 
 base64 = "0.22"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
 flate2 = "1"
+getrandom = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
 nix = { version = "0.28", default-features = false, features = ["signal", "process"] }
 portable-pty = "0.9"
 regex = "1"
@@ -48,6 +54,7 @@ rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
+subtle = "2.6"
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
@@ -57,6 +64,7 @@ toml = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time", "fs"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 tracing = "0.1"
+unicode-normalization = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 

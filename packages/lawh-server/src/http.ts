@@ -1,0 +1,46 @@
+import { notFoundHeaders } from "@tamma/lawh-viewer";
+
+export type ErrorCode = "NOT_FOUND" | "FORBIDDEN_ORIGIN" | "UNAUTHENTICATED" | "BAD_REQUEST" | "CONFLICT" | "UNPROCESSABLE" | "METHOD_NOT_ALLOWED" | "TOO_LARGE";
+
+const STATUS: Record<ErrorCode, number> = {
+  NOT_FOUND: 404,
+  FORBIDDEN_ORIGIN: 403,
+  UNAUTHENTICATED: 401,
+  BAD_REQUEST: 400,
+  CONFLICT: 409,
+  UNPROCESSABLE: 422,
+  METHOD_NOT_ALLOWED: 405,
+  TOO_LARGE: 413,
+};
+
+const JSON_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
+
+export function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
+}
+
+/** One shape per code; 404 carries no detail so unknown and unauthorized are identical. */
+export function fail(code: ErrorCode, data?: Record<string, unknown>): Response {
+  const body = code === "NOT_FOUND" || data === undefined ? { error: code } : { error: code, ...data };
+  return json(body, STATUS[code]);
+}
+
+export function contentNotFound(): Response {
+  return new Response("not found", { status: 404, headers: notFoundHeaders() });
+}
+
+export async function readJson(request: Request, maxBytes: number): Promise<Record<string, unknown> | null> {
+  const text = await request.text();
+  if (text.length > maxBytes) return null;
+  try {
+    const v: unknown = JSON.parse(text);
+    return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}

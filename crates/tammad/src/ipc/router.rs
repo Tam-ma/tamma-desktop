@@ -55,6 +55,7 @@ const EXTRA_FEATURES: &[&str] = &[
     "connectors",
     "threads",
     "config",
+    "lawh",
 ];
 
 /// Daemon-wide state shared by every connection.
@@ -83,6 +84,9 @@ pub struct ServerState {
     /// The durable thread tree, local delegation, the layered catalog and the legacy importer
     /// (Epic D9 + D1-3); `None` if its state failed to open.
     pub threads: Option<Arc<tamma_threads::Threads>>,
+    /// Native Tamma Lawh: tenants, publications, decisions, comments, agents and gates
+    /// (Epic D10); `None` if its state failed to open.
+    pub lawh: Option<Arc<tamma_lawh::Lawh>>,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -110,6 +114,7 @@ impl ServerState {
             workflows: None,
             connectors: None,
             threads: None,
+            lawh: None,
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
@@ -440,7 +445,8 @@ impl Conn {
                 || m.starts_with("provider.")
                 || super::workflows::handles(m)
                 || super::connectors::handles(m)
-                || super::threads::handles(m) =>
+                || super::threads::handles(m)
+                || super::lawh::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -786,6 +792,9 @@ async fn dispatch(
     }
     if super::threads::handles(method) {
         return super::threads::dispatch(state, peer, method, raw).await;
+    }
+    if super::lawh::handles(method) {
+        return super::lawh::dispatch(state, peer, method, raw).await;
     }
     match method {
         "daemon.status" => {
