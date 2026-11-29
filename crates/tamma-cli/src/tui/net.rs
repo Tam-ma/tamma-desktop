@@ -31,7 +31,20 @@ pub enum NetCommand {
         decision: Decision,
         feedback: Option<String>,
     },
-    OpenDesktop(Option<String>),
+    /// `/desktop`: hand the workflow to Desktop at the rendered cursor.
+    OpenDesktop {
+        workflow: Option<String>,
+        cursor: Seq,
+    },
+    /// `/steer <text>` on the attached thread.
+    Steer {
+        thread_id: String,
+        text: String,
+    },
+    /// Confirmed `/stop yes`.
+    StopWorkflow(String),
+    /// Fetch stage progress for a workflow.
+    Stages(String),
 }
 
 /// Updates for the UI.
@@ -53,6 +66,11 @@ pub enum NetEvent {
     },
     Status(Value),
     Dial(Dial),
+    /// Stage progress of one workflow.
+    Stages {
+        workflow_id: String,
+        stages: Vec<(String, String)>,
+    },
     Notice {
         ok: bool,
         text: String,
@@ -294,6 +312,45 @@ async fn notification(
     Ok(())
 }
 
+/// Sends stage progress for `wf`; silently skipped when the daemon has no workflow engine
+/// or does not know the workflow (projection-only workflows have no stage graph).
+async fn stages(
+    client: &mut Client,
+    wf: &str,
+    tx: &mpsc::Sender<NetEvent>,
+) -> Result<(), CliError> {
+    let v = match client
+        .call("workflow.status", json!({"workflow_id": wf}))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let e = CliError::from(e);
+            return if is_disconnect(&e) { Err(e) } else { Ok(()) };
+        }
+    };
+    let stages = v["stages"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|s| {
+                    (
+                        s["stage_id"].as_str().unwrap_or("?").to_owned(),
+                        s["state"].as_str().unwrap_or("?").to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = tx
+        .send(NetEvent::Stages {
+            workflow_id: wf.to_owned(),
+            stages,
+        })
+        .await;
+    Ok(())
+}
+
 async fn refresh(client: &mut Client, tx: &mpsc::Sender<NetEvent>) -> Result<(), CliError> {
     let status = client.call("daemon.status", json!({})).await?;
     let _ = tx.send(NetEvent::Status(status)).await;
@@ -327,13 +384,49 @@ async fn handle(
             model::decide(client, &item, decision, feedback.as_deref()).await?;
             format!("{} {}", decision.status(), item.id)
         }
-        NetCommand::OpenDesktop(workflow) => {
-            let url = crate::desktop::route(workflow.as_deref())?;
+        NetCommand::OpenDesktop { workflow, cursor } => {
+            let url = match workflow.as_deref() {
+                Some(wf) if crate::desktop::is_handoff_id(wf) => {
+                    crate::desktop::handoff_route(wf, cursor.get(), "thread")?
+                }
+                other => crate::desktop::route(other)?,
+            };
             let launch_url = url.clone();
+            // A failed launch keeps this TUI attached and prints the route to open manually.
             tokio::task::spawn_blocking(move || crate::desktop::launch(&launch_url))
                 .await
                 .map_err(|e| CliError::internal(e.to_string()))??;
-            format!("opened {url} in TammaDesktop")
+            format!("handed off to TammaDesktop at cursor {cursor}: {url} (still attached here)")
+        }
+        NetCommand::Steer { thread_id, text } => {
+            client
+                .call(
+                    "thread.steer",
+                    json!({"thread_id": thread_id, "text": text}),
+                )
+                .await?;
+            format!("steer queued for {}", crate::format::clean(&thread_id))
+        }
+        NetCommand::StopWorkflow(wf) => {
+            let receipt = client
+                .call(
+                    "workflow.cancel",
+                    json!({
+                        "workflow_id": wf,
+                        "command_id": tamma_core::CommandId::generate().to_string(),
+                        "reason": "cancelled from the tamma TUI",
+                    }),
+                )
+                .await?;
+            format!(
+                "cancelled {} · receipt {}",
+                crate::format::clean(&wf),
+                crate::ops::cell(&receipt, &["command_id", "status"])
+            )
+        }
+        NetCommand::Stages(wf) => {
+            stages(client, &wf, tx).await?;
+            return Ok(());
         }
     };
     let _ = tx

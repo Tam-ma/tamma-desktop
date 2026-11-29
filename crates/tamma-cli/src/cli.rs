@@ -48,12 +48,48 @@ pub enum Command {
     Dial(DialArgs),
     /// Provider instances, health and quota windows.
     Accounts(AccountsArgs),
-    /// Workflows and sub-threads known to the daemon.
-    Threads,
+    /// Pooled 5h / weekly / monthly usage and limits per provider account.
+    Quotas(QuotasArgs),
+    /// Spend ledger (actual / estimated / imputed) and configured budget caps.
+    Cost(CostArgs),
+    /// Workflows and the durable thread tree.
+    Threads(ThreadsArgs),
     /// Read-only replay of a workflow's DCB event history.
     Replay(ReplayArgs),
     /// Start or attach to the daemon-backed engine (interactive TUI by default).
     Start(StartArgs),
+    /// Start a workflow headlessly (scripting parity with the TUI workflow selector).
+    Run(RunArgs),
+    /// Cancel a running workflow (asks for confirmation unless `--yes`).
+    Stop(StopArgs),
+    /// Committed event log, optionally following live events.
+    Logs(LogsArgs),
+    /// Layered configuration (builtin → global → repo → local).
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Import a signed legacy Tamma archive into this state root.
+    Import(ImportArgs),
+    /// Pair a mobile device with this daemon (requires daemon `saqr` support).
+    Pair(PairArgs),
+    /// Paired devices.
+    Devices {
+        #[command(subcommand)]
+        action: DevicesAction,
+    },
+    /// Native Tamma Lawh pages, decisions and comments.
+    Lawh {
+        #[command(subcommand)]
+        action: LawhAction,
+    },
+    /// Hand the live workflow to another surface without restarting it.
+    Handoff {
+        #[command(subcommand)]
+        target: HandoffTarget,
+    },
+    /// Attach this terminal to a live workflow (Desktop "Open in terminal").
+    Attach(AttachArgs),
     /// Open TammaDesktop on a workflow (or the inbox).
     Desktop(DesktopArgs),
 }
@@ -71,10 +107,21 @@ pub enum DaemonAction {
     Start,
     /// Request a graceful shutdown and wait for the drain.
     Stop,
+    /// Stop (if running) and start tammad again, picking up the installed build.
+    Restart,
     /// Report whether tammad is running (exit 5 when it is not).
     Status,
     /// Round-trip `daemon.ping` and report latency.
     Ping,
+    /// Print the daemon's structured log (redacted JSON lines).
+    Logs {
+        /// Number of trailing lines to print.
+        #[arg(long, short = 'n', default_value_t = 50, value_name = "N")]
+        lines: usize,
+        /// Keep printing new lines as they are written (Ctrl-C to stop).
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
     /// Run the daemon in the foreground (the embedded tammad entry mode).
     Run {
         /// Mirror structured logs to stderr.
@@ -85,12 +132,33 @@ pub enum DaemonAction {
 
 #[derive(Debug, Args)]
 pub struct InboxArgs {
-    /// State pill: `pending` (default), `all`, or an exact status such as `approved`.
+    /// State pill: one of `pending` (default), `accepted`, `revision_requested`, `rejected`,
+    /// `escalated`, `resolved`, `cancelled`, `expired`, `failed`, `all` — or an exact status.
     #[arg(long, default_value = "pending", value_name = "PILL")]
     pub state: String,
 
     #[command(subcommand)]
     pub action: Option<InboxAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RespondOption {
+    Accept,
+    Revise,
+    Reject,
+    Escalate,
+}
+
+impl RespondOption {
+    /// Wire value of `task.respond.response`.
+    pub fn wire(self) -> &'static str {
+        match self {
+            RespondOption::Accept => "accept",
+            RespondOption::Revise => "request_revision",
+            RespondOption::Reject => "reject",
+            RespondOption::Escalate => "escalate",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -107,6 +175,20 @@ pub enum InboxAction {
         /// Why it was rejected.
         #[arg(long, short = 'm')]
         feedback: Option<String>,
+    },
+    /// Resolve a Task View item (revision-checked, first completion wins).
+    Respond {
+        /// Task id.
+        id: String,
+        /// The decision to record.
+        #[arg(long, value_enum)]
+        option: RespondOption,
+        /// Feedback (required for `revise` / `reject`) or the escalation reason.
+        #[arg(long, short = 'm')]
+        feedback: Option<String>,
+        /// Revision you reviewed (compare-and-swap; default: the current revision).
+        #[arg(long, value_name = "N")]
+        revision: Option<i64>,
     },
 }
 
@@ -130,6 +212,61 @@ pub struct AccountsArgs {
     /// Include session/weekly/monthly usage windows.
     #[arg(long)]
     pub usage: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct QuotasArgs {
+    /// Limit to one provider instance.
+    #[arg(long, value_name = "ID")]
+    pub instance: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CostArgs {
+    /// Budget scope (e.g. `global`, `provider:<id>`, `workflow:<id>`).
+    #[arg(long, value_name = "SCOPE")]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ThreadsArgs {
+    #[command(subcommand)]
+    pub action: Option<ThreadsAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ThreadsAction {
+    /// Workflows and sub-threads (the default).
+    List,
+    /// The delegation tree under one thread.
+    Tree {
+        /// Root thread id.
+        thread_id: String,
+    },
+    /// Delegate a task to a child thread.
+    Delegate {
+        /// Parent thread id.
+        parent: String,
+        /// Role of the child (e.g. `implementer`, `reviewer`).
+        #[arg(long)]
+        role: String,
+        /// Task for the child.
+        #[arg(long)]
+        task: String,
+        /// Optional child title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Workspace isolation (`shared` or `worktree`).
+        #[arg(long)]
+        isolation: Option<String>,
+    },
+    /// Steer a running thread (delivered at the next safe point).
+    Steer {
+        /// Thread id.
+        thread_id: String,
+        /// Steering text.
+        text: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -174,6 +311,236 @@ pub struct StartArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Workflow definition id (e.g. `issue-to-pr`).
+    #[arg(long, short = 'd', value_name = "ID")]
+    pub definition: String,
+    /// Human title.
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Brief / prompt for the workflow.
+    #[arg(long)]
+    pub brief: Option<String>,
+    /// Repository path the workflow operates on.
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+    /// Issue id to work on.
+    #[arg(long, value_name = "ID")]
+    pub issue: Option<String>,
+    /// Validate and plan without executing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StopArgs {
+    /// Workflow to cancel.
+    pub workflow_id: String,
+    /// Skip the interactive confirmation (required when stdin is not a terminal).
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Reason recorded in the audit trail.
+    #[arg(long)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LogsArgs {
+    /// Only events of this workflow.
+    #[arg(long, value_name = "ID")]
+    pub workflow: Option<String>,
+    /// Exclusive lower bound (default: the last `--tail` events).
+    #[arg(long, value_name = "N")]
+    pub after_seq: Option<u64>,
+    /// How many recent events to print before following.
+    #[arg(long, default_value_t = 50, value_name = "N")]
+    pub tail: u64,
+    /// Keep streaming live events (JSON lines with `--json`) until Ctrl-C.
+    #[arg(long, short = 'f')]
+    pub follow: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// The effective merged configuration.
+    Resolve {
+        /// Repository whose `.tamma` layer participates.
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+        /// Only one top-level section.
+        #[arg(long)]
+        section: Option<String>,
+    },
+    /// Every layer with its provenance.
+    Layers {
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+    },
+    /// Validate the merged config, or a candidate TOML file.
+    Validate {
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+        /// Candidate `config.toml` to validate instead of the live layers.
+        #[arg(long, value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+    /// Set one key in the local (or repo) layer. VALUE is parsed as JSON, else as a string.
+    Set {
+        /// Dotted key path, e.g. `autonomy.dial`.
+        path: String,
+        /// New value.
+        value: String,
+        /// Layer to write (`local` default, or `repo`).
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+        /// Compare-and-swap generation from `config resolve`.
+        #[arg(long, value_name = "N")]
+        expected_generation: Option<i64>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// Signed legacy archive.
+    pub archive: PathBuf,
+    /// Verify and plan without writing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PairArgs {
+    /// Print the one-time pairing payload (sensitive while valid).
+    #[arg(long)]
+    pub show_payload: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DevicesAction {
+    /// Paired devices (non-secret metadata only).
+    List,
+    /// Approve a pending pairing request.
+    Approve {
+        /// Device id.
+        id: String,
+    },
+    /// Revoke a device and invalidate its remote sessions.
+    Revoke {
+        /// Device id.
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LawhAction {
+    /// Published pages.
+    Pages {
+        /// Workspace id or slug (default: personal).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Filter by page status.
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+    },
+    /// Decisions across readable projects (or one page).
+    Decisions {
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Only this page.
+        #[arg(long)]
+        page: Option<String>,
+        /// Filter by decision status (e.g. `open`).
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Answer a decision (compare-and-swap on revision and answer sequence).
+    Answer {
+        /// Decision id.
+        decision_id: String,
+        /// Option to choose.
+        #[arg(long)]
+        option: String,
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Notes attached to the answer.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Revision you reviewed (default: current).
+        #[arg(long, value_name = "N")]
+        revision: Option<i64>,
+        /// Last answer sequence you observed (default: current).
+        #[arg(long, value_name = "N")]
+        expected_seq: Option<i64>,
+    },
+    /// Comment threads on a page.
+    Comments {
+        /// Page id.
+        page: String,
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+}
+
+/// Canvas mode Desktop should open on after a handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HandoffTab {
+    Thread,
+    Pr,
+    Diff,
+    Lawh,
+    Terminal,
+}
+
+impl HandoffTab {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HandoffTab::Thread => "thread",
+            HandoffTab::Pr => "pr",
+            HandoffTab::Diff => "diff",
+            HandoffTab::Lawh => "lawh",
+            HandoffTab::Terminal => "terminal",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HandoffTarget {
+    /// Focus TammaDesktop on the same live workflow at the current cursor.
+    Desktop {
+        /// Workflow to hand off.
+        workflow_id: String,
+        /// Canvas mode to open.
+        #[arg(long, value_enum, default_value = "thread")]
+        tab: HandoffTab,
+        /// Hand off at this cursor instead of the workflow's current head.
+        #[arg(long, value_name = "SEQ")]
+        cursor: Option<u64>,
+        /// Print the deep link without launching Desktop.
+        #[arg(long)]
+        no_launch: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// Workflow to attach to.
+    pub workflow_id: String,
+    /// Resume the stream after this sequence (no events at or before it are replayed twice).
+    #[arg(long, value_name = "SEQ")]
+    pub cursor: Option<u64>,
+    /// Take the single-writer lease of this D2 terminal for the session.
+    #[arg(long, value_name = "TERMINAL_ID")]
+    pub pty: Option<String>,
+    /// Verify the attachment and print it instead of opening the TUI.
+    #[arg(long)]
+    pub no_tui: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct DesktopArgs {
     /// Workflow to open (otherwise the Workflow Inbox).
     #[arg(long, value_name = "ID")]
@@ -190,6 +557,7 @@ impl Cli {
         match &self.command {
             None => true,
             Some(Command::Start(s)) => s.mode != Some(StartMode::Service),
+            Some(Command::Attach(a)) => !a.no_tui,
             _ => false,
         }
     }
@@ -275,11 +643,55 @@ mod tests {
 
     #[test]
     fn daemon_subcommands() {
-        for sub in ["start", "stop", "status", "ping", "run"] {
+        for sub in ["start", "stop", "restart", "status", "ping", "logs", "run"] {
             assert!(parse(&["daemon", sub]).is_ok(), "{sub}");
         }
         assert!(parse(&["daemon"]).is_err());
         assert!(parse(&["daemon", "explode"]).is_err());
+    }
+
+    #[test]
+    fn d1_command_families_parse() {
+        let ok = [
+            vec!["daemon", "restart"],
+            vec!["daemon", "logs", "-n", "5"],
+            vec!["run", "-d", "issue-to-pr", "--title", "x", "--dry-run"],
+            vec!["stop", "wf-1", "--yes"],
+            vec!["logs", "--workflow", "wf-1", "--follow"],
+            vec!["config", "resolve", "--section", "autonomy"],
+            vec!["config", "layers"],
+            vec!["config", "validate", "--file", "/tmp/c.toml"],
+            vec!["config", "set", "autonomy.dial", "90"],
+            vec!["import", "/tmp/a.tar", "--dry-run"],
+            vec!["threads"],
+            vec!["threads", "tree", "th-1"],
+            vec![
+                "threads", "delegate", "th-1", "--role", "reviewer", "--task", "t",
+            ],
+            vec!["threads", "steer", "th-1", "focus on tests"],
+            vec!["inbox", "respond", "t-1", "--option", "revise", "-m", "why"],
+            vec!["quotas"],
+            vec!["cost", "--scope", "global"],
+            vec!["pair"],
+            vec!["devices", "list"],
+            vec!["devices", "revoke", "dev-1"],
+            vec!["lawh", "pages"],
+            vec!["lawh", "decisions", "--status", "open"],
+            vec!["lawh", "answer", "dc-1", "--option", "a"],
+            vec!["lawh", "comments", "pg-1"],
+            vec!["handoff", "desktop", "wf-1", "--tab", "diff", "--no-launch"],
+            vec!["attach", "wf-1", "--cursor", "42", "--pty", "term-1"],
+        ];
+        for args in ok {
+            assert!(parse(&args).is_ok(), "{args:?}");
+        }
+        assert!(parse(&["inbox", "respond", "t-1", "--option", "maybe"]).is_err());
+        assert!(parse(&["handoff", "desktop", "wf-1", "--tab", "bogus"]).is_err());
+        assert!(parse(&["attach", "wf-1", "--cursor", "-1"]).is_err());
+        assert!(parse(&["attach", "wf-1"]).unwrap().is_interactive());
+        assert!(!parse(&["attach", "wf-1", "--no-tui"])
+            .unwrap()
+            .is_interactive());
     }
 
     #[test]

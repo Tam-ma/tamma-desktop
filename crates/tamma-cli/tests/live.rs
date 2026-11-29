@@ -168,10 +168,13 @@ async fn dial_accounts_and_threads() {
     assert_eq!(stdout_json(&out)["autonomy"]["documentType"], "prd");
     // Per-document override does not change the global value…
     let out = tamma_async(home.path(), &["dial"]).await;
+    let human = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
+        human.lines().next().unwrap_or_default(),
         "dial 92 (global, source: daemon)"
     );
+    // The always-escalate floor is displayed and never lowered by the dial.
+    assert!(human.contains("always-escalate floors"), "{human}");
     // …and other document types fall back to it.
     let out = tamma_async(home.path(), &["dial", "--document-type", "adr", "--json"]).await;
     assert_eq!(stdout_json(&out)["autonomy"]["value"], 92);
