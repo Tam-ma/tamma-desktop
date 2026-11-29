@@ -32,6 +32,18 @@ export type DaemonOp =
   // Usage & Limits
   | { op: "quota_snapshot"; instance_id?: string }
   | { op: "quota_probe"; instance_id: string }
+  | { op: "provider_quota_probe"; instance_id: string }
+  // Wave 13D provider setup / official sign-in / streaming turns. Only ids and operator text
+  // cross the WebView: sign-in runs the provider's own flow inside tammad, never a credential.
+  | { op: "provider_setup_check"; instance_id: string }
+  | { op: "provider_login_start"; instance_id: string }
+  | { op: "provider_login_status"; login_id?: string; instance_id?: string }
+  | { op: "provider_models_refresh"; instance_id: string }
+  | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }
+  | { op: "provider_turn_steer"; turn_id: string; input: string }
+  | { op: "provider_turn_cancel"; turn_id: string }
+  | { op: "provider_approval_respond"; turn_id: string; request_id: string; decision: ApprovalDecisionWire; reason?: string }
+  | { op: "provider_turn_events"; turn_id: string; after_seq?: number; limit?: number }
   | { op: "quota_redeem"; instance_id: string; credit_id: string; window_id?: string }
   | { op: "budget_status"; scope?: string }
   | { op: "handoff_plan"; workflow_id: string; target_instance_id: string }
@@ -70,6 +82,8 @@ export type DaemonOp =
   | { op: "computer_use_reconcile"; action_id: string; human_confirmed?: boolean }
   | { op: "device_session_resume"; thread_id: string; session_id: string; human_confirmed?: boolean }
   | { op: "browser_profile_delete"; profile_id: string; human_confirmed?: boolean };
+
+export type ApprovalDecisionWire = "allow_once" | "allow_session" | "deny";
 
 export type ComputerUseAction = "inspect" | "capture" | "press" | "set_value" | "pointer" | "key" | "scroll";
 

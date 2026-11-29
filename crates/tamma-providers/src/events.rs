@@ -18,6 +18,8 @@ use serde_json::Value;
 pub const ACCOUNT_REGISTERED: &str = "PROVIDER.ACCOUNT.REGISTERED";
 pub const ACCOUNT_REMOVED: &str = "PROVIDER.ACCOUNT.REMOVED";
 pub const ACCOUNT_SIGNED_OUT: &str = "PROVIDER.ACCOUNT.SIGNED_OUT";
+pub const ACCOUNT_LOGIN_COMPLETED: &str = "PROVIDER.ACCOUNT.LOGIN_COMPLETED";
+pub const ACCOUNT_MODELS_REFRESHED: &str = "PROVIDER.ACCOUNT.MODELS_REFRESHED";
 pub const CREDENTIAL_REPLACED: &str = "PROVIDER.CREDENTIAL.REPLACED";
 pub const QUOTA_UPDATED: &str = "PROVIDER.QUOTA.UPDATED";
 pub const QUOTA_EXHAUSTED: &str = "PROVIDER.QUOTA.EXHAUSTED";
@@ -37,6 +39,9 @@ pub const BUDGET_UPDATED: &str = "BUDGET.POLICY.UPDATED";
 pub const BUDGET_DENIED: &str = "BUDGET.RESERVE.DENIED";
 pub const BUDGET_ALERTED: &str = "BUDGET.ALERT.TRIGGERED";
 pub const COST_RECORDED: &str = "COST.USAGE.RECORDED";
+/// Streamed turn events (`provider.turn.start`). A non-projected aggregate on purpose: a
+/// `PROVIDER.*` type would merge-patch text deltas into the account read model.
+pub const TURN_STREAMED: &str = "PROVIDER_RUN.TURN.STREAMED";
 
 /// Tag keys.
 pub const TAG_INSTANCE: &str = "providerInstanceId";

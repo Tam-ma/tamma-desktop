@@ -1,0 +1,533 @@
+//! Wave 13D end-to-end daemon tests: streaming `provider.turn.*` RPCs (start → events →
+//! approval → steer → completed, cancel, fail-closed approval timeout), guided setup, official
+//! login tracking and explicit model refresh — all against deterministic scripted drivers.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use serde_json::{json, Value};
+use tamma_core::ErrorCode;
+use tamma_providers::driver::{ErrorKind, ProviderError};
+use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
+use tamma_providers::setup::{AuthState, AuthStatus, LoginOutcome, LoginProgress};
+use tamma_providers::{AmbientEnv, HubConfig};
+use tammad::{Client, RunningDaemon};
+
+async fn start(home: &Home, factory: &Arc<ScriptedFactory>) -> RunningDaemon {
+    start_with(home, factory, Vec::new()).await
+}
+
+async fn start_with(
+    home: &Home,
+    factory: &Arc<ScriptedFactory>,
+    mcp: Vec<tamma_providers::driver::McpServerSpec>,
+) -> RunningDaemon {
+    let mut config = home.config();
+    config.inject_tamma_mcp = false;
+    config.providers = HubConfig {
+        providers_dir: home.root.path().join("providers"),
+        factory: factory.clone(),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+        default_mcp_servers: mcp,
+    };
+    tammad::start(config).await.unwrap()
+}
+
+fn code(err: &tammad::ClientError) -> Option<ErrorCode> {
+    err.rpc().and_then(|e| e.kind())
+}
+
+async fn register_claude(c: &mut Client, id: &str) {
+    c.call(
+        "provider.account.register",
+        json!({"instance_id": id, "driver": "claude", "account": id, "models": ["claude-opus-5-5"]}),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "provider.routing.chain.set",
+        json!({"chain": {"id": format!("{id}-chain"), "scope": {"project": id},
+               "entries": [{"instance_id": id, "model": "claude-opus-5-5"}]}}),
+    )
+    .await
+    .unwrap();
+}
+
+/// Long-polls `provider.turn.events` until `pred` matches an event (returns every event seen).
+async fn events_until(
+    c: &mut Client,
+    turn_id: &str,
+    after: &mut u64,
+    pred: impl Fn(&Value) -> bool,
+) -> (Vec<Value>, Value) {
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        let page = c
+            .call(
+                "provider.turn.events",
+                json!({"turn_id": turn_id, "after_seq": *after, "wait_ms": 2000}),
+            )
+            .await
+            .unwrap();
+        *after = page["next_after_seq"].as_u64().unwrap();
+        let events: Vec<Value> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["event"].clone())
+            .collect();
+        let hit = events.iter().any(&pred);
+        seen.extend(events);
+        if hit {
+            return (seen, page);
+        }
+    }
+    panic!("the expected event never arrived; saw {seen:?}");
+}
+
+fn types(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| e["type"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn streaming_turn_with_approval_and_steering_completes() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let spec =
+        tamma_providers::driver::McpServerSpec::new("tamma", "/opt/tamma/bin/tamma").arg("mcp");
+    let daemon = start_with(&home, &factory, vec![spec]).await;
+    let mut c = client(&daemon).await;
+    register_claude(&mut c, "work").await;
+    factory
+        .account("work")
+        .next_interactive_turn(InteractiveTurn {
+            text_before: "planning".into(),
+            approval_tool: Some("Bash".into()),
+            wait_for_steer: true,
+            text_after: " done".into(),
+        });
+
+    let started = c
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-live", "project_id": "work", "input": "build it"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["status"], "running");
+    let turn_id = started["turn_id"].as_str().unwrap().to_owned();
+
+    // Live notifications reach the starting connection.
+    let n = c.next_notification(WAIT).await.unwrap();
+    assert_eq!(n.method, "provider.turn.event");
+    assert_eq!(n.params["turn_id"], turn_id.as_str());
+
+    // A second connection follows the same turn through the cursor-paged buffer.
+    let mut follower = client(&daemon).await;
+    let mut after = 0;
+    let (seen, page) = events_until(&mut follower, &turn_id, &mut after, |e| {
+        e["type"] == "approval_requested"
+    })
+    .await;
+    assert!(types(&seen).starts_with(&["turn_started".to_owned()]));
+    let pending = page["pending_approvals"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "{page}");
+    let request_id = pending[0]["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(pending[0]["request"]["tool_name"], "Bash");
+
+    // A second turn for the same workflow is refused while this one runs.
+    let err = c
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-live", "project_id": "work", "input": "again"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::Conflict));
+
+    let r = follower
+        .call(
+            "provider.turn.approval.respond",
+            json!({"turn_id": turn_id, "request_id": request_id, "decision": "allow_once"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["decision"]["decision"], "allow_once", "{r}");
+    // Answering twice is refused (the request is no longer pending).
+    let err = follower
+        .call(
+            "provider.turn.approval.respond",
+            json!({"turn_id": turn_id, "request_id": request_id, "decision": "deny"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::NotFound));
+
+    let (seen, _) = events_until(&mut follower, &turn_id, &mut after, |e| {
+        e["type"] == "tool_call_completed"
+    })
+    .await;
+    assert!(types(&seen).contains(&"approval_resolved".to_owned()));
+    follower
+        .call(
+            "provider.turn.steer",
+            json!({"turn_id": turn_id, "input": "use the fast path"}),
+        )
+        .await
+        .unwrap();
+    let (seen, page) = events_until(&mut follower, &turn_id, &mut after, |e| {
+        e["type"] == "turn_finished"
+    })
+    .await;
+    let t = types(&seen);
+    assert!(t.contains(&"turn_completed".to_owned()), "{t:?}");
+    assert_eq!(page["status"], "completed");
+    assert_eq!(page["result"]["status"], "completed");
+    assert!(page["result"]["output"]
+        .as_str()
+        .unwrap()
+        .contains("steered: use the fast path"));
+
+    let shim = factory.account("work");
+    assert!(shim.decisions()[0].is_allow());
+    assert_eq!(shim.steers(), vec!["use the fast path"]);
+    // The daemon's default MCP servers reach the driver context.
+    assert_eq!(shim.mcp_seen(), vec![vec!["tamma".to_owned()]]);
+
+    // Steering a finished turn is a conflict; the turn stays listed.
+    let err = follower
+        .call(
+            "provider.turn.steer",
+            json!({"turn_id": turn_id, "input": "late"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::Conflict));
+    let list = follower
+        .call("provider.turn.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["turns"][0]["status"], "completed");
+
+    // Lifecycle (not deltas) is recorded under the non-projected PROVIDER_RUN type.
+    let replay = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 512}))
+        .await
+        .unwrap();
+    let streamed: Vec<&Value> = replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "PROVIDER_RUN.TURN.STREAMED")
+        .collect();
+    assert!(!streamed.is_empty());
+    assert!(streamed
+        .iter()
+        .all(|e| e["payload"]["event"]["type"] != "text_delta"));
+
+    // `provider.turn.run` is unchanged.
+    let r = c
+        .call(
+            "provider.turn.run",
+            json!({"workflow_id": "wf-blocking", "project_id": "work", "input": "hello"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_and_approval_timeout_fail_closed() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register_claude(&mut c, "work").await;
+    let shim = factory.account("work");
+
+    // An unanswered approval denies after its bound and the turn continues.
+    shim.next_interactive_turn(InteractiveTurn {
+        text_before: "t".into(),
+        approval_tool: Some("Write".into()),
+        wait_for_steer: false,
+        text_after: "".into(),
+    });
+    let started = c
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-timeout", "project_id": "work", "input": "x",
+                   "approval_timeout_ms": 1000}),
+        )
+        .await
+        .unwrap();
+    let turn_id = started["turn_id"].as_str().unwrap().to_owned();
+    let mut after = 0;
+    let (seen, page) = events_until(&mut c, &turn_id, &mut after, |e| {
+        e["type"] == "turn_finished"
+    })
+    .await;
+    let resolved = seen
+        .iter()
+        .find(|e| e["type"] == "approval_resolved")
+        .expect("the approval resolved");
+    assert_eq!(resolved["cause"], "timeout");
+    assert_eq!(resolved["decision"]["decision"], "deny");
+    assert!(!shim.decisions()[0].is_allow());
+    assert!(page["pending_approvals"].as_array().unwrap().is_empty());
+
+    // Cancelling a turn parked on an approval denies it and ends the turn as cancelled.
+    shim.next_interactive_turn(InteractiveTurn {
+        text_before: "t".into(),
+        approval_tool: Some("Bash".into()),
+        wait_for_steer: true,
+        text_after: "".into(),
+    });
+    let started = c
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-cancel", "project_id": "work", "input": "x"}),
+        )
+        .await
+        .unwrap();
+    let turn_id = started["turn_id"].as_str().unwrap().to_owned();
+    let mut after = 0;
+    events_until(&mut c, &turn_id, &mut after, |e| {
+        e["type"] == "approval_requested"
+    })
+    .await;
+    let r = c
+        .call("provider.turn.cancel", json!({"turn_id": turn_id}))
+        .await
+        .unwrap();
+    assert_eq!(r["cancelled"], true);
+    let (_, page) = events_until(&mut c, &turn_id, &mut after, |e| {
+        e["type"] == "turn_finished"
+    })
+    .await;
+    assert_eq!(page["status"], "cancelled", "{page}");
+    assert!(!shim.decisions()[1].is_allow());
+
+    // Unknown turns / params are rejected.
+    let err = c
+        .call("provider.turn.cancel", json!({"turn_id": "nope"}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::NotFound));
+    let err = c
+        .call(
+            "provider.turn.approval.respond",
+            json!({"turn_id": turn_id, "request_id": "r", "decision": "always"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::InvalidParams));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn setup_check_login_and_models_refresh() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register_claude(&mut c, "work").await;
+    let shim = factory.account("work");
+
+    // Signed out: the setup check reports a sign-in step and never starts a login itself.
+    shim.set_auth(AuthStatus::new(AuthState::Required, "not signed in"));
+    let report = c
+        .call(
+            "provider.account.setup.check",
+            json!({"instance_id": "work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report["auth"]["state"], "required", "{report}");
+    assert_eq!(report["ready"], false);
+    assert!(report["pending_login"].is_null());
+    assert_eq!(shim.counters().logins, 0);
+
+    // Drive the instance into AuthRequired through a quiet probe.
+    shim.set_probe(Err(ProviderError::new(
+        ErrorKind::AuthExpired,
+        "signed out",
+    )));
+    c.call("provider.quota.probe", json!({"instance_id": "work"}))
+        .await
+        .unwrap();
+    let st = c
+        .call("provider.account.status", json!({"instance_id": "work"}))
+        .await
+        .unwrap();
+    assert_eq!(st["account"]["state"], "auth_required", "{st}");
+
+    shim.script_login(
+        LoginProgress {
+            verification_uri: Some("https://example.com/device".into()),
+            user_code: Some("ABCD-EFGH".into()),
+            message: None,
+        },
+        Ok(LoginOutcome {
+            verified: true,
+            detail: "signed in".into(),
+            models: Vec::new(),
+        }),
+    );
+    let started = c
+        .call(
+            "provider.account.login.start",
+            json!({"instance_id": "work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["started"], true);
+    let login_id = started["login"]["login_id"].as_str().unwrap().to_owned();
+    // Starting again while pending returns the same session.
+    let again = c
+        .call(
+            "provider.account.login.start",
+            json!({"instance_id": "work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["started"], false);
+    assert_eq!(again["login"]["login_id"], login_id.as_str());
+
+    let mut status = Value::Null;
+    for _ in 0..100 {
+        status = c
+            .call(
+                "provider.account.login.status",
+                json!({"login_id": login_id}),
+            )
+            .await
+            .unwrap();
+        if status["login"]["user_code"] == "ABCD-EFGH" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status["login"]["status"], "pending", "{status}");
+    assert_eq!(
+        status["login"]["verification_uri"],
+        "https://example.com/device"
+    );
+    assert_eq!(status["instance_state"], "auth_required");
+
+    shim.release_login();
+    for _ in 0..200 {
+        status = c
+            .call(
+                "provider.account.login.status",
+                json!({"instance_id": "work"}),
+            )
+            .await
+            .unwrap();
+        if status["login"]["status"] != "pending" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status["login"]["status"], "completed", "{status}");
+    assert_eq!(status["login"]["verified"], true);
+    assert_eq!(status["instance_state"], "active");
+    assert_eq!(shim.counters().logins, 1);
+
+    // Explicit model refresh persists the catalog and bumps the config generation.
+    shim.set_models(Ok(vec![
+        "claude-opus-5-5".into(),
+        "claude-sonnet-5-5".into(),
+    ]));
+    let r = c
+        .call(
+            "provider.account.models.refresh",
+            json!({"instance_id": "work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(r["models"], json!(["claude-opus-5-5", "claude-sonnet-5-5"]));
+    let r2 = c
+        .call(
+            "provider.account.models.refresh",
+            json!({"instance_id": "work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2["changed"], false);
+    shim.set_models(Err(ProviderError::unsupported("no catalog")));
+    let err = c
+        .call(
+            "provider.account.models.refresh",
+            json!({"instance_id": "work"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::InvalidParams));
+
+    let replay = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 512}))
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    assert!(kinds.contains(&"PROVIDER.ACCOUNT.LOGIN_COMPLETED"));
+    assert!(kinds.contains(&"PROVIDER.ACCOUNT.MODELS_REFRESHED"));
+    // No device code or verification URL is persisted to the event store.
+    assert!(!replay.to_string().contains("ABCD-EFGH"));
+
+    // A failed login leaves AuthRequired untouched.
+    shim.set_probe(Err(ProviderError::new(
+        ErrorKind::AuthExpired,
+        "signed out",
+    )));
+    c.call("provider.quota.probe", json!({"instance_id": "work"}))
+        .await
+        .unwrap();
+    shim.script_login(
+        LoginProgress::default(),
+        Err(ProviderError::new(ErrorKind::AuthExpired, "denied")),
+    );
+    shim.release_login();
+    let started = c
+        .call(
+            "provider.account.login.start",
+            json!({"instance_id": "work"}),
+        )
+        .await
+        .unwrap();
+    let login_id = started["login"]["login_id"].as_str().unwrap().to_owned();
+    for _ in 0..200 {
+        status = c
+            .call(
+                "provider.account.login.status",
+                json!({"login_id": login_id}),
+            )
+            .await
+            .unwrap();
+        if status["login"]["status"] != "pending" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status["login"]["status"], "failed", "{status}");
+    assert_eq!(status["instance_state"], "auth_required");
+    daemon.shutdown().await;
+}

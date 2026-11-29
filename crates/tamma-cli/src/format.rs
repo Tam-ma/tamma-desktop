@@ -60,6 +60,23 @@ pub fn redacted(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Like [`redacted`], but scrubs each string leaf in place, so structured responses that
+/// carry numeric fields with sensitive-looking names (`credential_generation`) keep their
+/// shape instead of collapsing into one redacted string.
+pub fn redacted_leaves(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(tamma_core::redact::redact(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redacted_leaves).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redacted_leaves(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// A stored event with its payload redacted, ready for `--json` / service output.
 pub fn redacted_event(e: &StoredEvent) -> serde_json::Value {
     let mut v = serde_json::to_value(e).unwrap_or(serde_json::Value::Null);

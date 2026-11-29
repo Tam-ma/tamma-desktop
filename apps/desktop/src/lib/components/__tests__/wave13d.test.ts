@@ -1,0 +1,126 @@
+/**
+ * Wave 13D against the demo daemon: guided Account Connection (setup check → official
+ * sign-in tracked while pending → completed → model refresh) and the Interactive Approval
+ * Card (Allow once / Allow for this session / Deny, fail-closed copy). No credential ever
+ * crosses the WebView, which the op spy below asserts.
+ */
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "../../i18n/i18n.svelte";
+import { DemoTransport } from "../../ipc/demo-transport";
+import { daemon } from "../../stores/daemon.svelte";
+import { normalizeLogin, normalizeSetup, normalizeTurnPage, oneLine, safeUserCode, safeVerificationUri, summarizeInput } from "../../usage/provider-setup";
+import ApprovalCard from "../canvas/ApprovalCard.svelte";
+import ProviderSetup from "../usage/ProviderSetup.svelte";
+
+/** Every daemon op the WebView sent, with its field names. */
+function opsSent(spy: ReturnType<typeof vi.spyOn>): Record<string, unknown>[] {
+  return spy.mock.calls.filter((c: unknown[]) => c[0] === "daemon_call").map((c: unknown[]) => (c[1] as { op: Record<string, unknown> }).op);
+}
+
+describe("Wave 13D provider setup normalizers", () => {
+  it("only shows https or loopback verification pages and well-formed codes", () => {
+    expect(safeVerificationUri("https://example.com/device")).toBe("https://example.com/device");
+    expect(safeVerificationUri("http://127.0.0.1:8080/cb")).toBe("http://127.0.0.1:8080/cb");
+    expect(safeVerificationUri("http://example.com/device")).toBeNull();
+    expect(safeVerificationUri("javascript:alert(1)")).toBeNull();
+    expect(safeVerificationUri("https://user:pw@example.com/")).toBeNull();
+    expect(safeUserCode("ABCD-EFGH")).toBe("ABCD-EFGH");
+    expect(safeUserCode("<img src=x>")).toBeNull();
+    expect(safeUserCode("AB")).toBeNull();
+  });
+
+  it("normalizes setup reports, logins and turn pages defensively", () => {
+    const report = normalizeSetup({
+      instance_id: "a",
+      ready: false,
+      auth: { state: "required", detail: "x" },
+      login: "official_cli",
+      binary: { program: "claude", installed: true, version: "2.1.0" },
+      steps: [{ id: "sign_in", title: "Sign in", detail: "", done: false }],
+      pending_login: { login_id: "l1", status: "pending", user_code: "WXYZ-1234", verification_uri: "ftp://nope" },
+    });
+    expect(report.auth.state).toBe("required");
+    expect(report.binary?.installed).toBe(true);
+    expect(report.pendingLogin?.userCode).toBe("WXYZ-1234");
+    expect(report.pendingLogin?.verificationUri).toBeNull();
+    expect(normalizeSetup(null).auth.state).toBe("unknown");
+    expect(normalizeLogin({ login_id: "l", status: "bogus" })?.status).toBe("failed");
+    expect(normalizeLogin({})).toBeNull();
+
+    const page = normalizeTurnPage({
+      turn_id: "t1",
+      status: "running",
+      next_after_seq: 3,
+      events: [{ seq: 1, event: { type: "text_delta", text: "hi" } }],
+      pending_approvals: [{ request: { request_id: "r1", tool_name: "Bash", input: { command: "rm   -rf\n build" } }, expires_at_ms: 99 }, { request: {} }],
+    });
+    expect(page.events[0]).toEqual({ seq: 1, type: "text_delta", text: "hi" });
+    expect(page.approvals).toEqual([{ turnId: "t1", requestId: "r1", toolName: "Bash", summary: "rm -rf build", expiresAt: 99 }]);
+    expect(oneLine("x".repeat(500)).length).toBe(160);
+    expect(summarizeInput({ file_path: "/a/b" })).toBe("/a/b");
+  });
+});
+
+describe("Wave 13D Account Connection and Approval Card", () => {
+  beforeEach(async () => {
+    i18n.setLocale("en");
+    await daemon.start(new DemoTransport({ replyDelayMs: 0 }));
+  });
+  afterEach(() => {
+    cleanup();
+    daemon.stop();
+    vi.restoreAllMocks();
+  });
+
+  it("checks setup, runs the official sign-in until verified and refreshes models", async () => {
+    const spy = vi.spyOn(daemon, "request");
+    render(ProviderSetup, { props: { instanceId: "claude-pro", pollMs: 5 } });
+    await userEvent.click(screen.getByRole("button", { name: "Check setup" }));
+    await waitFor(() => expect(screen.getByTestId("setup-ready")).toHaveTextContent("Needs setup"));
+    expect(screen.getByText(/Sign-in required/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(screen.getByTestId("login-status")).toHaveAttribute("data-status", "pending"));
+    expect(screen.getByTestId("login-code")).toHaveTextContent("DEMO-1234");
+    expect(screen.getByRole("link", { name: "https://example.com/device" })).toHaveAttribute("rel", "noopener noreferrer");
+
+    await waitFor(() => expect(screen.getByTestId("login-status")).toHaveAttribute("data-status", "completed"));
+    await waitFor(() => expect(screen.getByTestId("setup-ready")).toHaveTextContent("Ready to route"));
+
+    await userEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    await waitFor(() => expect(screen.getByTestId("models-count")).toHaveTextContent("3 models available"));
+
+    const allowed = new Set(["op", "instance_id", "login_id"]);
+    const sent = opsSent(spy);
+    expect(sent.map((o) => o["op"])).toEqual(expect.arrayContaining(["provider_setup_check", "provider_login_start", "provider_login_status", "provider_models_refresh"]));
+    for (const op of sent) for (const k of Object.keys(op)) expect(allowed.has(k), `${String(op["op"])}.${k}`).toBe(true);
+  });
+
+  it("answers a pending tool approval and the turn completes", async () => {
+    const started = (await daemon.request("daemon_call", { op: { op: "provider_turn_start", workflow_id: "wf-13d", input: "run the tests" } })) as { turn_id: string };
+    const page = normalizeTurnPage(await daemon.request("daemon_call", { op: { op: "provider_turn_events", turn_id: started.turn_id } }));
+    expect(page.approvals).toHaveLength(1);
+    const approval = page.approvals[0]!;
+    const onResolved = vi.fn();
+    render(ApprovalCard, { props: { approval, now: (approval.expiresAt ?? 0) - 120_000, onResolved } });
+    expect(screen.getByText("Bash wants to run")).toBeInTheDocument();
+    expect(screen.getByText("pnpm test")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-expiry")).toHaveTextContent("Denied automatically in 2m");
+
+    await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
+    await waitFor(() => expect(onResolved).toHaveBeenCalledWith("allow_once"));
+    const after = normalizeTurnPage(await daemon.request("daemon_call", { op: { op: "provider_turn_events", turn_id: started.turn_id, after_seq: page.nextAfterSeq } }));
+    expect(after.status).toBe("completed");
+    expect(after.approvals).toEqual([]);
+    expect(after.events.map((e) => e.type)).toContain("approval_resolved");
+  });
+
+  it("states the fail-closed rule and surfaces a stale answer", async () => {
+    render(ApprovalCard, { props: { approval: { turnId: "nope", requestId: "r", toolName: "Write", summary: "", expiresAt: null }, now: 0 } });
+    expect(screen.getByTestId("approval-expiry")).toHaveTextContent("Unanswered requests are denied.");
+    await userEvent.click(screen.getByRole("button", { name: "Deny" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/unknown turn/));
+  });
+});

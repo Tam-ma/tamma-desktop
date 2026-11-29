@@ -36,7 +36,7 @@ use crate::driver::{
 };
 use crate::drivers::harness::classify_text;
 use crate::ids::DriverKind;
-use crate::usage::WindowKind;
+use crate::usage::{UsageSnapshot, WindowKind};
 
 /// Largest single SSE event / NDJSON line accepted from an endpoint.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -398,10 +398,12 @@ impl HttpApiDriver {
         })
     }
 
-    /// Explicit, user-requested model discovery (`/api/tags` for Ollama, `/v1/models` otherwise).
-    /// Never called implicitly.
-    pub fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
-        let base = self.base_url(ctx)?;
+    /// Headers for a read-only request (auth + Anthropic version). Fails when a non-local API
+    /// has no bound credential.
+    fn read_headers(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<(HeaderMap, Option<String>), ProviderError> {
         let auth_value = self.credential(ctx);
         if auth_value.is_none() && !self.api.is_local() {
             return Err(ProviderError::new(
@@ -419,23 +421,43 @@ impl HttpApiDriver {
                 HeaderValue::from_static(ANTHROPIC_VERSION),
             );
         }
-        let (url, list_key, id_key) = if self.api == HttpApi::Ollama {
-            (format!("{base}/api/tags"), "models", "name")
+        Ok((headers, auth_value))
+    }
+
+    /// `GET {base}{path}` with the read-only headers; returns the JSON body and telemetry
+    /// headers.
+    fn read(
+        &self,
+        ctx: &DriverContext,
+        path: &str,
+    ) -> Result<(Value, Vec<(String, String)>), ProviderError> {
+        let base = self.base_url(ctx)?;
+        let (headers, auth_value) = self.read_headers(ctx)?;
+        self.get_json(&format!("{base}{path}"), headers, auth_value.as_deref())
+    }
+
+    /// The model catalog path and list / id keys.
+    fn catalog(&self) -> (&'static str, &'static str, &'static str) {
+        if self.api == HttpApi::Ollama {
+            ("/api/tags", "models", "name")
         } else {
-            (format!("{base}/v1/models"), "data", "id")
-        };
-        let body = self.get_json(&url, headers, auth_value.as_deref())?;
-        Ok(body
-            .get(list_key)
+            ("/v1/models", "data", "id")
+        }
+    }
+
+    fn catalog_ids(&self, body: &Value) -> Vec<String> {
+        let (_, list_key, id_key) = self.catalog();
+        body.get(list_key)
             .and_then(Value::as_array)
             .map(|items| {
                 items
                     .iter()
                     .filter_map(|m| m.get(id_key).and_then(Value::as_str))
+                    .filter(|id| crate::probers::valid_model_id(id))
                     .map(str::to_owned)
                     .collect()
             })
-            .unwrap_or_default())
+            .unwrap_or_default()
     }
 
     fn get_json(
@@ -443,7 +465,7 @@ impl HttpApiDriver {
         url: &str,
         headers: HeaderMap,
         auth_value: Option<&str>,
-    ) -> Result<Value, ProviderError> {
+    ) -> Result<(Value, Vec<(String, String)>), ProviderError> {
         let limits = self.limits;
         let url = url.to_owned();
         let scrub = auth_value.map(str::to_owned);
@@ -462,9 +484,11 @@ impl HttpApiDriver {
                 if !(200..300).contains(&status) {
                     return Err(classify_http(status, &telemetry, &text));
                 }
-                serde_json::from_str::<Value>(&text).map_err(|_| {
-                    ProviderError::new(ErrorKind::Unknown, "the endpoint returned invalid JSON")
-                })
+                serde_json::from_str::<Value>(&text)
+                    .map(|v| (v, telemetry))
+                    .map_err(|_| {
+                        ProviderError::new(ErrorKind::Unknown, "the endpoint returned invalid JSON")
+                    })
             };
             tokio::time::timeout(limits.probe_timeout, fut)
                 .await
@@ -1384,6 +1408,7 @@ impl ProviderDriver for HttpApiDriver {
         c.streaming = true;
         c.handoff_injection = true;
         c.model_discovery = true;
+        c.usage_probe = true;
         c.cancellation = true;
         c.native_resume = false;
         match self.base_url(ctx) {
@@ -1461,6 +1486,47 @@ impl ProviderDriver for HttpApiDriver {
                 version: None,
                 detail: e.message,
             },
+        }
+    }
+
+    /// Explicit, user-requested catalog discovery (`/api/tags` for Ollama, `/v1/models`
+    /// otherwise). Never called implicitly.
+    fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        let (path, _, _) = self.catalog();
+        let (body, _) = self.read(ctx, path)?;
+        Ok(self.catalog_ids(&body))
+    }
+
+    /// Quiet, read-only Tier-1 probe (never spends):
+    ///
+    /// * OpenRouter — `GET /v1/auth/key` credit limits;
+    /// * Ollama — `GET /api/version` + `/api/ps` runtime metadata (no quota);
+    /// * LM Studio — `GET /v1/models` runtime metadata (no quota);
+    /// * Anthropic / OpenAI — no quota endpoint exists: `GET /v1/models` and a Tier-2 rollup of
+    ///   its rate-limit headers (`source: passive_telemetry`).
+    fn probe_usage(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
+        let now = now_ms();
+        match self.api {
+            HttpApi::OpenRouter => {
+                let (body, _) = self.read(ctx, "/v1/auth/key")?;
+                crate::probers::openrouter_key_snapshot(&body, now)
+            }
+            HttpApi::Ollama => {
+                let (version, _) = self.read(ctx, "/api/version")?;
+                let ps = self.read(ctx, "/api/ps").ok().map(|(v, _)| v);
+                let runtime = crate::probers::ollama_runtime(Some(&version), ps.as_ref());
+                Ok(crate::probers::local_runtime_snapshot(runtime, now))
+            }
+            HttpApi::LmStudio => {
+                let (body, _) = self.read(ctx, "/v1/models")?;
+                let models = self.catalog_ids(&body);
+                let runtime = json!({"engine": "lmstudio", "models_available": models.len()});
+                Ok(crate::probers::local_runtime_snapshot(runtime, now))
+            }
+            HttpApi::Anthropic | HttpApi::OpenAi => {
+                let (_, headers) = self.read(ctx, "/v1/models")?;
+                Ok(UsageSnapshot::passive(now, &headers))
+            }
         }
     }
 

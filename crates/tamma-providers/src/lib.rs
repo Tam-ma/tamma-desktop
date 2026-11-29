@@ -18,6 +18,12 @@
 //!   eligibility (D3-4).
 //! * [`handoff`] — canonical lineage, native thread coverage and `ContextHandoff` (D3-5).
 //! * [`cost`] — fixed-point ledger buckets, budgets and hard spend admission (D3-6).
+//! * [`probers`] — quiet Tier-1 quota probe parsers (OpenRouter, Ollama, Codex, ACP, header
+//!   rollups) shared by the drivers (Wave 13D).
+//! * [`setup`] — guided setup reports, quiet sign-in status and official interactive login
+//!   sessions (Wave 13D).
+//! * [`turns`] — the per-daemon `ActiveTurnRegistry`: non-blocking streaming turns, buffered
+//!   cursor-paged events, steering, cancellation and interactive approvals (Wave 13D).
 //! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
 
 pub mod chains;
@@ -35,8 +41,11 @@ pub mod launch_env;
 pub mod lease;
 pub mod mcp_config;
 mod persist;
+pub mod probers;
 pub mod profiles;
 pub mod registry;
+pub mod setup;
+pub mod turns;
 pub mod usage;
 
 pub use error::HubError;

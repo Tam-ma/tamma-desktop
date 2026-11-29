@@ -1029,6 +1029,29 @@ impl ProviderDriver for ClaudeDriver {
         report
     }
 
+    /// Quiet probe: Claude Code exposes no quota query outside a session, so this only runs
+    /// the official `claude auth status` check (no session, no turn, no spend). A signed-out
+    /// profile reports `AuthExpired`; otherwise — including binaries without the status
+    /// command — it reports `Unsupported`, so Tier 2 (streamed rate-limit events) and Tier 3
+    /// (plan limits) keep the account visible instead of blanking it.
+    fn probe_usage(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        if let Some((program, args)) = crate::setup::official_status_command(ctx) {
+            let status = crate::setup::run_status_command(ctx, &program, &args);
+            if status.state == crate::setup::AuthState::Required {
+                return Err(ProviderError::new(
+                    ErrorKind::AuthExpired,
+                    "Claude Code reports this profile is signed out",
+                ));
+            }
+        }
+        Err(ProviderError::unsupported(
+            "Claude Code has no quiet quota query; streamed rate-limit events and plan limits stay active",
+        ))
+    }
+
     fn run_turn(
         &self,
         ctx: &DriverContext,

@@ -348,6 +348,32 @@ pub trait ProviderDriver: Send + Sync + Debug {
         ))
     }
 
+    /// Explicit, user-requested model catalog discovery. Quiet: never creates a model session,
+    /// runs hooks, opens a browser or spends. Never called by background health checks.
+    fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        Err(ProviderError::unsupported(
+            "model discovery is not supported by this driver",
+        ))
+    }
+
+    /// Explicit sign-in status check (`provider.account.setup.check`): the harness's official
+    /// quiet status command, or BYOK validation for HTTP drivers.
+    fn auth_status(&self, ctx: &DriverContext) -> crate::setup::AuthStatus {
+        crate::setup::default_auth_status(self, ctx)
+    }
+
+    /// Explicit, user-initiated sign-in (`provider.account.login.start`). Runs on a worker
+    /// thread; reports a verification URL / device code through `progress` and honours
+    /// `cancel`. Never triggered by background checks.
+    fn login(
+        &self,
+        ctx: &DriverContext,
+        cancel: &TurnControl,
+        progress: &dyn Fn(crate::setup::LoginProgress),
+    ) -> Result<crate::setup::LoginOutcome, ProviderError> {
+        crate::setup::default_login(self, ctx, cancel, progress)
+    }
+
     /// Runs one turn to completion. Streaming drivers implement this as
     /// [`ProviderDriver::run_turn_streaming`] with a [`CollectingSink`], so both paths share one
     /// implementation.

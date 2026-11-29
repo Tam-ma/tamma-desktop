@@ -9,6 +9,7 @@ import { encodeB64 } from "./daemon-ops";
 import { TransportError } from "./transport";
 import type { DaemonSnapshot, DiffLine } from "./types";
 import { DemoConnectors } from "./demo-connectors";
+import { DemoProviders } from "./demo-providers";
 
 const HOUR = 3_600_000;
 /** The demo host connection id (stands in for the desktop's tammad connection). */
@@ -48,6 +49,7 @@ export class DemoOps {
   private reviews: { sha: string; body: string; comments: number }[] = [];
   private generation = 4;
   private readonly connectors: DemoConnectors;
+  private readonly providers: DemoProviders;
 
   constructor(
     private readonly state: () => DaemonSnapshot,
@@ -59,6 +61,7 @@ export class DemoOps {
     this.terminals.push(agent);
     this.terminals[0]!.output = "tamma-desktop on feat/d5-1 \n$ ";
     this.connectors = new DemoConnectors(now);
+    this.providers = new DemoProviders(now);
   }
 
   private makeTerminal(program: string, cwd: string, worktreeId: string | null, holder: number | null): DemoTerminal {
@@ -191,7 +194,18 @@ export class DemoOps {
       }
       case "quota_snapshot":
         return this.quotaSnapshot();
+      case "provider_setup_check":
+      case "provider_login_start":
+      case "provider_login_status":
+      case "provider_models_refresh":
+      case "provider_turn_start":
+      case "provider_turn_steer":
+      case "provider_turn_cancel":
+      case "provider_approval_respond":
+      case "provider_turn_events":
+        return this.providers.handle(op);
       case "quota_probe":
+      case "provider_quota_probe":
         return { account: (this.quotaSnapshot().accounts as Record<string, unknown>[]).find((a) => a["instance_id"] === op.instance_id) ?? null };
       case "quota_redeem":
         this.redeemed.add(op.credit_id);

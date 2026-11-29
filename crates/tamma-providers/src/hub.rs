@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,8 +22,8 @@ use crate::clock::{rfc3339, Clock, SystemClock};
 use crate::cost::{format_usd, Attribution, Bucket, CostLedger, Micros, Period, PriceBook};
 use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
 use crate::driver::{
-    Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, ProviderError,
-    RedeemOutcome, TurnOutcome, TurnRequest,
+    Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, McpServerSpec,
+    ProviderError, RedeemOutcome, TurnExecutionContext, TurnOutcome, TurnRequest,
 };
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
@@ -34,7 +34,8 @@ use crate::launch_env::LaunchEnv;
 use crate::lease::AttemptCoordinator;
 use crate::profiles::ProfileLayout;
 use crate::registry::{CredentialBinding, InstanceSpec, InstanceState, ProviderInstance, Registry};
-use crate::usage::{PlanLimit, ProbeApply, UsageSample, UsageState, UsageWindow};
+use crate::setup::{LoginOutcome, LoginRegistry, LoginView};
+use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageState, UsageWindow};
 
 const STATE_VERSION: u32 = 1;
 
@@ -55,6 +56,10 @@ pub struct HubConfig {
     pub factory: Arc<dyn DriverFactory>,
     pub clock: Arc<dyn Clock>,
     pub ambient: AmbientEnv,
+    /// MCP servers injected into **every** launched harness session through the isolated
+    /// per-session config (e.g. the `tamma mcp` control-plane bridge resolved by `tammad`).
+    /// A per-turn server with the same name wins.
+    pub default_mcp_servers: Vec<McpServerSpec>,
 }
 
 impl HubConfig {
@@ -64,7 +69,14 @@ impl HubConfig {
             factory: Arc::new(OfficialDriverFactory),
             clock: Arc::new(SystemClock),
             ambient: AmbientEnv::Process,
+            default_mcp_servers: Vec::new(),
         }
+    }
+
+    /// Sets the MCP servers injected into every harness session.
+    pub fn with_default_mcp_servers(mut self, servers: Vec<McpServerSpec>) -> Self {
+        self.default_mcp_servers = servers;
+        self
     }
 
     pub fn for_state_root(root: &tamma_core::StateRoot) -> Self {
@@ -1124,6 +1136,8 @@ pub struct ProviderHub {
     clock: Arc<dyn Clock>,
     ambient: AmbientEnv,
     sink: EventSink,
+    default_mcp_servers: Vec<McpServerSpec>,
+    logins: LoginRegistry,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -1176,6 +1190,8 @@ impl ProviderHub {
             clock: config.clock,
             ambient: config.ambient,
             sink,
+            default_mcp_servers: config.default_mcp_servers,
+            logins: LoginRegistry::default(),
         };
         {
             let mut inner = hub.lock();
@@ -1254,8 +1270,13 @@ impl ProviderHub {
             instance: inst.clone(),
             profile_root: profile.root,
             cwd: None,
-            mcp_servers: Vec::new(),
+            mcp_servers: self.default_mcp_servers.clone(),
         })
+    }
+
+    /// The MCP servers injected into every harness session.
+    pub fn default_mcp_servers(&self) -> &[McpServerSpec] {
+        &self.default_mcp_servers
     }
 
     fn bind_credential(
@@ -1549,6 +1570,7 @@ impl ProviderHub {
             "circuit_open_until_ms": u.circuit_open_until(now),
             "reset_credits": u.reset_credits,
             "zero_spend_cap": u.zero_spend_cap,
+            "runtime": u.runtime,
             "live": live,
             "passive": passive,
             "plan_cap": cap.map(|(used, cap, unit)| json!({"used": used, "cap": cap, "unit": unit})),
@@ -1974,6 +1996,27 @@ impl ProviderHub {
     /// `provider.turn.run`: admission → budget hold → handoff → fenced dispatch → settle,
     /// failing over across the chain on classified quota/transient/auth/budget outcomes.
     pub fn run_turn(&self, spec: TurnSpec) -> Result<Value, HubError> {
+        self.run_turn_inner(spec, None)
+    }
+
+    /// `provider.turn.start` backend: the same admission → failover → settle pipeline as
+    /// [`ProviderHub::run_turn`], but each dispatch streams through
+    /// [`crate::driver::ProviderDriver::run_turn_streaming`] with `exec`'s sink, interactive
+    /// approvals, steering channel and cancellation. Blocking; the turn registry runs it on a
+    /// worker thread.
+    pub fn run_turn_streaming(
+        &self,
+        spec: TurnSpec,
+        exec: &TurnExecutionContext,
+    ) -> Result<Value, HubError> {
+        self.run_turn_inner(spec, Some(exec))
+    }
+
+    fn run_turn_inner(
+        &self,
+        spec: TurnSpec,
+        exec: Option<&TurnExecutionContext>,
+    ) -> Result<Value, HubError> {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
@@ -2132,6 +2175,18 @@ impl ProviderHub {
                     mcp_servers: Vec::new(),
                     fork_session: false,
                 };
+                if exec.is_some_and(|e| e.cancel.is_cancelled()) {
+                    let _ = inner.attempts.finish(&fence);
+                    inner.state.cost.release(&fence.attempt_id);
+                    self.save(inner)?;
+                    self.emit(events);
+                    return Ok(json!({
+                        "workflow_id": spec.workflow_id,
+                        "status": "cancelled",
+                        "selected": selection,
+                        "attempts": attempts,
+                    }));
+                }
                 self.save(inner)?;
                 self.emit(events);
                 Dispatch {
@@ -2144,7 +2199,12 @@ impl ProviderHub {
                 }
             };
 
-            let result = dispatch.driver.run_turn(&dispatch.ctx, &dispatch.request);
+            let result = match exec {
+                Some(e) => dispatch
+                    .driver
+                    .run_turn_streaming(&dispatch.ctx, &dispatch.request, e),
+                None => dispatch.driver.run_turn(&dispatch.ctx, &dispatch.request),
+            };
 
             let now = self.now();
             let mut guard = self.lock();
@@ -2548,4 +2608,263 @@ impl ProviderHub {
         self.emit(vec![ProviderEvent::new(ev::BUDGET_UPDATED, out.clone())]);
         Ok(out)
     }
+}
+
+// ----------------------------------------------------------------- setup & sign-in (Wave 13D)
+
+/// Most models persisted from one catalog refresh.
+const MAX_CATALOG_MODELS: usize = 500;
+
+impl ProviderHub {
+    fn live_context(&self, id: &str) -> Result<(ProviderInstance, DriverContext), HubError> {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let ctx = self.context(&inst)?;
+        Ok((inst, ctx))
+    }
+
+    /// `provider.account.setup.check`: explicit binary / profile / auth / endpoint check with
+    /// the recommended ToS-safe setup steps. Read-only: it never changes the instance state.
+    pub fn setup_check(&self, id: &str) -> Result<Value, HubError> {
+        let (inst, ctx) = self.live_context(id)?;
+        let driver = self.factory.driver(&inst);
+        let health = driver.health(&ctx);
+        let auth = driver.auth_status(&ctx);
+        let report = crate::setup::setup_report(&ctx, &health, auth);
+        let mut v = serde_json::to_value(&report)?;
+        if let Some(o) = v.as_object_mut() {
+            o.insert("instance_state".into(), json!(inst.state));
+            o.insert("health".into(), json!(health));
+            o.insert(
+                "pending_login".into(),
+                json!(self
+                    .logins
+                    .latest_for(inst.instance_id.as_str())
+                    .filter(|l| l.status == crate::setup::LoginStatus::Pending)),
+            );
+        }
+        Ok(v)
+    }
+
+    /// `provider.account.login.start`: starts the instance's official sign-in on a worker
+    /// thread and returns the pending session immediately. A second start while one is pending
+    /// returns that session. A verified completion clears `AuthRequired`.
+    pub fn login_start(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
+        let (inst, ctx) = self.live_context(id)?;
+        let method = crate::setup::login_method(&inst.driver);
+        let (view, control, fresh) =
+            self.logins
+                .begin(inst.instance_id.as_str(), method, self.now());
+        if fresh {
+            let weak: Weak<Self> = Arc::downgrade(self);
+            let driver = self.factory.driver(&inst);
+            let login_id = view.login_id.clone();
+            let generation = inst.credential_generation;
+            let spawned = std::thread::Builder::new()
+                .name("tamma-provider-login".into())
+                .spawn(move || {
+                    let progress_weak = weak.clone();
+                    let progress_id = login_id.clone();
+                    let progress = move |p: crate::setup::LoginProgress| {
+                        if let Some(hub) = progress_weak.upgrade() {
+                            hub.logins.progress(&progress_id, &p);
+                        }
+                    };
+                    let result = driver.login(&ctx, &control, &progress);
+                    if let Some(hub) = weak.upgrade() {
+                        hub.finish_login(&login_id, generation, result);
+                    }
+                });
+            if spawned.is_err() {
+                let err = ProviderError::new(ErrorKind::Unavailable, "cannot start sign-in");
+                self.logins.finish(&view.login_id, &Err(err), self.now());
+            }
+        }
+        let current = self.logins.get(&view.login_id).unwrap_or(view);
+        Ok(json!({"login": current, "started": fresh}))
+    }
+
+    fn finish_login(
+        &self,
+        login_id: &str,
+        generation: u64,
+        result: Result<LoginOutcome, ProviderError>,
+    ) {
+        let now = self.now();
+        let Some(view) = self.logins.finish(login_id, &result, now) else {
+            return;
+        };
+        let Ok(outcome) = result else {
+            return;
+        };
+        if !outcome.verified {
+            return;
+        }
+        if let Err(e) = self.apply_login(&view, generation, &outcome, now) {
+            let _ = self.logins.finish(
+                login_id,
+                &Err(ProviderError::new(ErrorKind::Unknown, e.message)),
+                now,
+            );
+        }
+    }
+
+    /// Applies a verified sign-in: `AuthRequired` → `Active`, clears the auth-required usage
+    /// marker and fills an empty model list from the validation answer.
+    fn apply_login(
+        &self,
+        view: &LoginView,
+        generation: u64,
+        outcome: &LoginOutcome,
+        now: i64,
+    ) -> Result<(), HubError> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let id = view.instance_id.as_str();
+        let inst = {
+            let i = inner.state.registry.live_mut(id)?;
+            if i.credential_generation != generation {
+                return Err(HubError::conflict(
+                    "the credential changed while signing in; start sign-in again",
+                ));
+            }
+            let was = i.state;
+            if i.state == InstanceState::AuthRequired {
+                i.state = InstanceState::Active;
+            }
+            if i.models.is_empty() && !outcome.models.is_empty() {
+                i.models = sanitize_catalog(&outcome.models);
+            }
+            if was != i.state {
+                i.config_generation += 1;
+            }
+            i.clone()
+        };
+        {
+            let u = inner.state.usage_mut(&inst);
+            if u.unavailable == Some(Unavailability::AuthRequired) {
+                u.unavailable = None;
+            }
+        }
+        self.save(inner)?;
+        let status = inner.state.account_status(&inst, now);
+        self.emit(vec![
+            ProviderEvent::new(
+                ev::ACCOUNT_LOGIN_COMPLETED,
+                json!({
+                    "provider_instance_id": inst.instance_id, "status": status,
+                    "accountId": inst.instance_id, "loginId": view.login_id,
+                    "method": view.method, "verified": outcome.verified,
+                    "configGeneration": inst.config_generation,
+                }),
+            )
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+            inner
+                .state
+                .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
+        ]);
+        Ok(())
+    }
+
+    /// `provider.account.login.status`: by `login_id`, or the instance's latest session.
+    pub fn login_status(
+        &self,
+        login_id: Option<&str>,
+        instance_id: Option<&str>,
+    ) -> Result<Value, HubError> {
+        let view = match (login_id, instance_id) {
+            (Some(l), _) => self.logins.get(l),
+            (None, Some(i)) => {
+                self.lock().state.registry.live(i)?;
+                self.logins.latest_for(i)
+            }
+            (None, None) => return Err(HubError::invalid("pass login_id or instance_id")),
+        };
+        let view = view.ok_or_else(|| HubError::not_found("no sign-in session found"))?;
+        let state = self
+            .lock()
+            .state
+            .registry
+            .get(&view.instance_id)
+            .map(|i| i.state);
+        Ok(json!({"login": view, "instance_state": state}))
+    }
+
+    /// `provider.account.login.cancel`.
+    pub fn login_cancel(&self, login_id: &str) -> Result<Value, HubError> {
+        Ok(json!({"login": self.logins.cancel(login_id)?}))
+    }
+
+    /// `provider.account.models.refresh`: explicit catalog discovery, persisted to the
+    /// instance (bounded, deduplicated) and announced to the projection.
+    pub fn models_refresh(&self, id: &str) -> Result<Value, HubError> {
+        let (inst, ctx) = self.live_context(id)?;
+        let driver = self.factory.driver(&inst);
+        let discovered = driver.discover_models(&ctx).map_err(|e| {
+            HubError::new(
+                match e.kind {
+                    ErrorKind::Unsupported => tamma_core::ErrorCode::InvalidParams,
+                    ErrorKind::AuthExpired => tamma_core::ErrorCode::Conflict,
+                    _ => tamma_core::ErrorCode::Internal,
+                },
+                e.message.clone(),
+            )
+            .with_data(json!({"error": e}))
+        })?;
+        let models = sanitize_catalog(&discovered);
+        let now = self.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let updated = {
+            let i = inner.state.registry.live_mut(id)?;
+            if i.credential_generation != inst.credential_generation {
+                return Err(HubError::conflict(
+                    "the credential changed during the refresh; refresh again",
+                ));
+            }
+            let changed = i.models != models;
+            if changed {
+                i.models = models.clone();
+                i.config_generation += 1;
+            }
+            (i.clone(), changed)
+        };
+        let (inst, changed) = updated;
+        self.save(inner)?;
+        let status = inner.state.account_status(&inst, now);
+        self.emit(vec![
+            ProviderEvent::new(
+                ev::ACCOUNT_MODELS_REFRESHED,
+                json!({
+                    "provider_instance_id": inst.instance_id, "status": status,
+                    "accountId": inst.instance_id, "modelCount": models.len(),
+                    "changed": changed, "configGeneration": inst.config_generation,
+                }),
+            )
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+            inner
+                .state
+                .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
+        ]);
+        Ok(json!({
+            "instance_id": inst.instance_id,
+            "models": models,
+            "changed": changed,
+            "config_generation": inst.config_generation,
+        }))
+    }
+}
+
+/// Bounded, deduplicated, order-preserving catalog.
+fn sanitize_catalog(models: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in models {
+        if crate::probers::valid_model_id(m) && !out.contains(m) {
+            out.push(m.clone());
+            if out.len() >= MAX_CATALOG_MODELS {
+                break;
+            }
+        }
+    }
+    out
 }

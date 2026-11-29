@@ -124,10 +124,97 @@ pub struct UsageSnapshot {
     pub reset_credits: Vec<ResetCredit>,
     #[serde(default)]
     pub zero_spend_cap: Option<bool>,
+    /// `upstream_probe` (default) for real quota endpoints / status RPCs. `passive_telemetry`
+    /// marks a rollup of rate-limit headers captured during an explicit read-only request
+    /// (e.g. a `GET /v1/models` catalog refresh): its windows feed Tier 2, Tier 1 stays
+    /// unsupported and nothing is cleared.
+    #[serde(default = "default_provenance")]
+    pub source: Provenance,
+    /// Non-quota runtime metadata (local engine version, loaded models, VRAM, throughput).
+    #[serde(default)]
+    pub runtime: Option<serde_json::Value>,
+}
+
+impl UsageSnapshot {
+    /// An empty full Tier-1 snapshot observed at `checked_at_ms`.
+    pub fn new(checked_at_ms: i64) -> Self {
+        UsageSnapshot {
+            checked_at_ms,
+            full: true,
+            windows: Vec::new(),
+            reset_credits: Vec::new(),
+            zero_spend_cap: None,
+            source: Provenance::UpstreamProbe,
+            runtime: None,
+        }
+    }
+
+    /// A Tier-2 rollup of rate-limit headers observed at `checked_at_ms`.
+    pub fn passive(checked_at_ms: i64, headers: &[(String, String)]) -> Self {
+        UsageSnapshot {
+            full: false,
+            windows: windows_from_headers(headers, checked_at_ms),
+            source: Provenance::PassiveTelemetry,
+            ..UsageSnapshot::new(checked_at_ms)
+        }
+    }
 }
 
 fn yes() -> bool {
     true
+}
+
+/// Tier-2 windows from `x-ratelimit-*` / `anthropic-ratelimit-*` response headers.
+pub fn windows_from_headers(headers: &[(String, String)], now_ms: i64) -> Vec<UsageWindow> {
+    let get = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    let mut out: BTreeMap<String, UsageWindow> = BTreeMap::new();
+    for unit in ["requests", "tokens", "input-tokens", "output-tokens"] {
+        for (limit_h, remaining_h, reset_h) in [
+            (
+                format!("x-ratelimit-limit-{unit}"),
+                format!("x-ratelimit-remaining-{unit}"),
+                format!("x-ratelimit-reset-{unit}"),
+            ),
+            (
+                format!("anthropic-ratelimit-{unit}-limit"),
+                format!("anthropic-ratelimit-{unit}-remaining"),
+                format!("anthropic-ratelimit-{unit}-reset"),
+            ),
+        ] {
+            let (Some(limit), Some(remaining)) = (get(&limit_h), get(&remaining_h)) else {
+                continue;
+            };
+            let (Ok(limit), Ok(remaining)) = (limit.parse::<f64>(), remaining.parse::<f64>())
+            else {
+                continue;
+            };
+            if !(limit.is_finite() && remaining.is_finite()) || limit <= 0.0 {
+                continue;
+            }
+            let used = (100.0 * (1.0 - remaining / limit)).clamp(0.0, 100.0);
+            let resets = get(&reset_h).and_then(|r| parse_reset(&r, now_ms));
+            let id = format!("passive:{unit}");
+            out.insert(
+                id.clone(),
+                UsageWindow {
+                    id,
+                    kind: WindowKind::Other,
+                    label: format!("Rate limit ({unit})"),
+                    used_percent: used,
+                    resets_at_ms: resets,
+                    window_duration_mins: None,
+                    model_scope: None,
+                    provenance: Provenance::PassiveTelemetry,
+                },
+            );
+        }
+    }
+    out.into_values().collect()
 }
 
 /// Why Tier-1 data is absent.
@@ -309,6 +396,9 @@ pub struct UsageState {
     pub transient: TransientStreak,
     #[serde(default)]
     pub samples: Vec<UsageSample>,
+    /// Last non-quota runtime metadata reported by a probe (local engines).
+    #[serde(default)]
+    pub runtime: Option<serde_json::Value>,
 }
 
 impl UsageState {
@@ -340,6 +430,29 @@ impl UsageState {
             .is_some_and(|last| snapshot.checked_at_ms < last)
         {
             return Ok((ProbeApply::RejectedOutOfOrder, ProbeEffects::default()));
+        }
+        if snapshot.runtime.is_some() {
+            self.runtime = snapshot.runtime.take();
+        }
+        if snapshot.source == Provenance::PassiveTelemetry {
+            for w in &mut snapshot.windows {
+                w.validate()?;
+                w.provenance = Provenance::PassiveTelemetry;
+            }
+            self.last_checked_ms = Some(snapshot.checked_at_ms);
+            if !snapshot.windows.is_empty() {
+                self.passive_observed_ms = Some(snapshot.checked_at_ms);
+            }
+            for w in snapshot.windows {
+                self.passive.insert(w.id.clone(), w);
+            }
+            // Tier 1 stays unsupported; previous readings and blocks are untouched.
+            if self.upstream.is_empty() {
+                self.unavailable = Some(Unavailability::Unsupported);
+                self.probe_supported = Some(false);
+            }
+            self.stale = false;
+            return Ok((ProbeApply::Accepted, ProbeEffects::default()));
         }
         for w in &mut snapshot.windows {
             w.validate()?;
@@ -493,54 +606,10 @@ impl UsageState {
 
     /// Tier 2: extracts rate-limit windows from response headers.
     pub fn ingest_headers(&mut self, headers: &[(String, String)], now_ms: i64) -> bool {
-        let get = |name: &str| {
-            headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.trim().to_owned())
-        };
-        let mut changed = false;
-        for unit in ["requests", "tokens", "input-tokens", "output-tokens"] {
-            for (limit_h, remaining_h, reset_h) in [
-                (
-                    format!("x-ratelimit-limit-{unit}"),
-                    format!("x-ratelimit-remaining-{unit}"),
-                    format!("x-ratelimit-reset-{unit}"),
-                ),
-                (
-                    format!("anthropic-ratelimit-{unit}-limit"),
-                    format!("anthropic-ratelimit-{unit}-remaining"),
-                    format!("anthropic-ratelimit-{unit}-reset"),
-                ),
-            ] {
-                let (Some(limit), Some(remaining)) = (get(&limit_h), get(&remaining_h)) else {
-                    continue;
-                };
-                let (Ok(limit), Ok(remaining)) = (limit.parse::<f64>(), remaining.parse::<f64>())
-                else {
-                    continue;
-                };
-                if !(limit.is_finite() && remaining.is_finite()) || limit <= 0.0 {
-                    continue;
-                }
-                let used = (100.0 * (1.0 - remaining / limit)).clamp(0.0, 100.0);
-                let resets = get(&reset_h).and_then(|r| parse_reset(&r, now_ms));
-                let id = format!("passive:{unit}");
-                self.passive.insert(
-                    id.clone(),
-                    UsageWindow {
-                        id,
-                        kind: WindowKind::Other,
-                        label: format!("Rate limit ({unit})"),
-                        used_percent: used,
-                        resets_at_ms: resets,
-                        window_duration_mins: None,
-                        model_scope: None,
-                        provenance: Provenance::PassiveTelemetry,
-                    },
-                );
-                changed = true;
-            }
+        let windows = windows_from_headers(headers, now_ms);
+        let changed = !windows.is_empty();
+        for w in windows {
+            self.passive.insert(w.id.clone(), w);
         }
         if changed {
             self.passive_observed_ms = Some(now_ms);
@@ -854,6 +923,8 @@ mod tests {
             windows,
             reset_credits: vec![],
             zero_spend_cap: None,
+            source: Provenance::UpstreamProbe,
+            runtime: None,
         }
     }
 

@@ -7,14 +7,41 @@
 //! "exactly one external redemption").
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::driver::{
-    Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, HealthStatus, Protocol,
-    ProviderDriver, ProviderError, RedeemOutcome, TokenUsage, TurnOutcome, TurnRequest,
+    replay_outcome, ApprovalRequest, Capabilities, DriverContext, DriverFactory, ErrorKind,
+    HealthReport, HealthStatus, Protocol, ProviderDriver, ProviderError, RedeemOutcome, TokenUsage,
+    TurnControl, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest,
 };
 use crate::registry::ProviderInstance;
+use crate::setup::{AuthState, AuthStatus, LoginOutcome, LoginProgress};
 use crate::usage::UsageSnapshot;
+
+/// Longest a scripted interactive step waits for steering / a login gate.
+const SCRIPT_WAIT: Duration = Duration::from_secs(20);
+
+/// One scripted interactive streaming turn (Wave 13D conformance fixture).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractiveTurn {
+    /// Streamed before anything else.
+    pub text_before: String,
+    /// Ask approval for this tool before continuing.
+    pub approval_tool: Option<String>,
+    /// Wait for one steering message (until cancelled) after the approval.
+    pub wait_for_steer: bool,
+    /// Streamed last.
+    pub text_after: String,
+}
+
+#[derive(Debug, Clone)]
+struct LoginScript {
+    progress: LoginProgress,
+    outcome: Result<LoginOutcome, ProviderError>,
+    gate: Arc<AtomicBool>,
+}
 
 /// What a scripted redemption does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,6 +61,8 @@ pub struct Counters {
     pub health_checks: u32,
     pub redeem_dispatches: u32,
     pub credits_spent: u32,
+    pub logins: u32,
+    pub discoveries: u32,
 }
 
 #[derive(Debug)]
@@ -50,6 +79,13 @@ struct Script {
     requests: Vec<TurnRequest>,
     env_seen: Vec<BTreeMap<String, String>>,
     next_thread: u32,
+    interactive: VecDeque<InteractiveTurn>,
+    decisions: Vec<crate::driver::ApprovalDecision>,
+    steers: Vec<String>,
+    login: Option<LoginScript>,
+    models: Option<Result<Vec<String>, ProviderError>>,
+    auth: Option<AuthStatus>,
+    mcp_seen: Vec<Vec<String>>,
 }
 
 /// One scripted account.
@@ -94,6 +130,13 @@ impl ScriptedAccount {
                 requests: Vec::new(),
                 env_seen: Vec::new(),
                 next_thread: 0,
+                interactive: VecDeque::new(),
+                decisions: Vec::new(),
+                steers: Vec::new(),
+                login: None,
+                models: None,
+                auth: None,
+                mcp_seen: Vec::new(),
             }),
         }
     }
@@ -158,6 +201,79 @@ impl ScriptedAccount {
     pub fn credits_remaining(&self) -> Vec<String> {
         self.lock().credits.iter().cloned().collect()
     }
+
+    /// Queues an interactive streaming turn (served by `run_turn_streaming`).
+    pub fn next_interactive_turn(&self, turn: InteractiveTurn) {
+        self.lock().interactive.push_back(turn);
+    }
+
+    /// Approval decisions received by interactive turns, in order.
+    pub fn decisions(&self) -> Vec<crate::driver::ApprovalDecision> {
+        self.lock().decisions.clone()
+    }
+
+    /// Steering messages received by interactive turns, in order.
+    pub fn steers(&self) -> Vec<String> {
+        self.lock().steers.clone()
+    }
+
+    /// Scripts the next sign-in: report `progress`, then wait for [`Self::release_login`] (or
+    /// cancellation) and return `outcome`.
+    pub fn script_login(
+        &self,
+        progress: LoginProgress,
+        outcome: Result<LoginOutcome, ProviderError>,
+    ) {
+        self.lock().login = Some(LoginScript {
+            progress,
+            outcome,
+            gate: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    /// Lets a scripted sign-in finish.
+    pub fn release_login(&self) {
+        if let Some(l) = &self.lock().login {
+            l.gate.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// What explicit model discovery returns.
+    pub fn set_models(&self, result: Result<Vec<String>, ProviderError>) {
+        self.lock().models = Some(result);
+    }
+
+    /// What the sign-in status check reports.
+    pub fn set_auth(&self, status: AuthStatus) {
+        self.lock().auth = Some(status);
+    }
+
+    /// MCP server names injected into each turn's context, in order.
+    pub fn mcp_seen(&self) -> Vec<Vec<String>> {
+        self.lock().mcp_seen.clone()
+    }
+}
+
+fn wait_steer(exec: &TurnExecutionContext) -> Result<String, ProviderError> {
+    let deadline = Instant::now() + SCRIPT_WAIT;
+    loop {
+        if exec.cancel.is_cancelled() {
+            return Err(ProviderError::new(
+                ErrorKind::Cancelled,
+                "turn cancelled by the operator",
+            ));
+        }
+        if let Some(s) = exec.try_steer() {
+            return Ok(s);
+        }
+        if Instant::now() >= deadline {
+            return Err(ProviderError::new(
+                ErrorKind::Unavailable,
+                "scripted: no steering arrived",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The scripted driver bound to one account.
@@ -180,6 +296,97 @@ impl ProviderDriver for ScriptedDriver {
             version: Some("scripted-1".into()),
             detail: "scripted shim".into(),
         }
+    }
+
+    fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        let mut s = self.account.lock();
+        s.counters.discoveries += 1;
+        s.env_seen.push(ctx.env.vars().clone());
+        s.models
+            .clone()
+            .unwrap_or_else(|| Err(ProviderError::unsupported("scripted: no model catalog")))
+    }
+
+    fn auth_status(&self, _ctx: &DriverContext) -> AuthStatus {
+        self.account
+            .lock()
+            .auth
+            .clone()
+            .unwrap_or_else(|| AuthStatus::new(AuthState::Authenticated, "scripted sign-in"))
+    }
+
+    fn login(
+        &self,
+        ctx: &DriverContext,
+        cancel: &TurnControl,
+        progress: &dyn Fn(LoginProgress),
+    ) -> Result<LoginOutcome, ProviderError> {
+        let script = {
+            let mut s = self.account.lock();
+            s.counters.logins += 1;
+            s.env_seen.push(ctx.env.vars().clone());
+            s.login.clone()
+        };
+        let Some(script) = script else {
+            return Ok(LoginOutcome {
+                verified: true,
+                detail: "scripted sign-in".into(),
+                models: Vec::new(),
+            });
+        };
+        progress(script.progress.clone());
+        let deadline = Instant::now() + SCRIPT_WAIT;
+        while !script.gate.load(Ordering::SeqCst) {
+            if cancel.is_cancelled() {
+                return Err(ProviderError::new(
+                    ErrorKind::Cancelled,
+                    "sign-in cancelled",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(ProviderError::new(
+                    ErrorKind::Unavailable,
+                    "scripted: login gate timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        script.outcome
+    }
+
+    fn run_turn_streaming(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let script = {
+            let mut s = self.account.lock();
+            s.mcp_seen
+                .push(ctx.mcp_servers.iter().map(|m| m.name.clone()).collect());
+            s.interactive.pop_front()
+        };
+        let Some(script) = script else {
+            // The default legacy adapter.
+            let result = if exec.cancel.is_cancelled() {
+                Err(ProviderError::new(
+                    ErrorKind::Cancelled,
+                    "turn cancelled before dispatch",
+                ))
+            } else {
+                self.run_turn(ctx, req)
+            };
+            match &result {
+                Ok(o) => replay_outcome(exec.sink.as_ref(), o),
+                Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
+            }
+            return result;
+        };
+        let result = self.interactive(ctx, req, exec, script);
+        if let Err(e) = &result {
+            exec.sink.on_event(TurnEvent::TurnFailed(e.clone()));
+        }
+        result
     }
 
     fn probe_usage(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
@@ -279,6 +486,109 @@ impl ProviderDriver for ScriptedDriver {
                 )
             }
         }
+    }
+}
+
+impl ScriptedDriver {
+    fn interactive(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+        script: InteractiveTurn,
+    ) -> Result<TurnOutcome, ProviderError> {
+        let thread = {
+            let mut s = self.account.lock();
+            s.counters.turns += 1;
+            s.counters.sessions_started += 1;
+            s.requests.push(req.clone());
+            s.env_seen.push(ctx.env.vars().clone());
+            s.next_thread += 1;
+            let owner = &self.account.instance_id;
+            let n = s.next_thread;
+            format!("native-{owner}-{n}")
+        };
+        let sink = exec.sink.as_ref();
+        sink.on_event(TurnEvent::SessionStarted {
+            native_thread_id: thread.clone(),
+        });
+        let mut output = script.text_before.clone();
+        if !script.text_before.is_empty() {
+            sink.on_event(TurnEvent::TextDelta {
+                text: script.text_before.clone(),
+            });
+        }
+        if let Some(tool) = &script.approval_tool {
+            let call_id = format!("call-{}", req.attempt_id);
+            let input = serde_json::json!({"command": "echo scripted"});
+            sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: call_id.clone(),
+                name: tool.clone(),
+                input: input.clone(),
+            });
+            let approval = ApprovalRequest {
+                request_id: format!("approval-{}", req.attempt_id),
+                tool_name: tool.clone(),
+                input,
+                tool_use_id: Some(call_id.clone()),
+                suggestions: None,
+            };
+            sink.on_event(TurnEvent::ApprovalRequested(approval.clone()));
+            let decision = exec.decide(&approval);
+            self.account.lock().decisions.push(decision.clone());
+            let (out, is_error) = match &decision {
+                crate::driver::ApprovalDecision::Deny { reason } => {
+                    (format!("denied: {reason}"), true)
+                }
+                _ => ("scripted tool ran".to_owned(), false),
+            };
+            sink.on_event(TurnEvent::ToolCallCompleted {
+                call_id,
+                output: out,
+                is_error,
+            });
+        }
+        if exec.cancel.is_cancelled() {
+            return Err(ProviderError::new(
+                ErrorKind::Cancelled,
+                "turn cancelled by the operator",
+            ));
+        }
+        if script.wait_for_steer {
+            let steer = wait_steer(exec)?;
+            self.account.lock().steers.push(steer.clone());
+            let text = format!(" [steered: {steer}]");
+            output.push_str(&text);
+            sink.on_event(TurnEvent::TextDelta { text });
+        }
+        if !script.text_after.is_empty() {
+            output.push_str(&script.text_after);
+            sink.on_event(TurnEvent::TextDelta {
+                text: script.text_after.clone(),
+            });
+        }
+        let usage = TokenUsage {
+            input_tokens: (req.input.len() as u64 / 4).max(1),
+            output_tokens: (output.len() as u64 / 4).max(1),
+            ..TokenUsage::default()
+        };
+        sink.on_event(TurnEvent::RateLimitObserved {
+            status: "allowed".into(),
+            window_id: Some("session".into()),
+            resets_at_ms: None,
+            utilization: Some(0.25),
+        });
+        sink.on_event(TurnEvent::UsageUpdated(usage));
+        let outcome = TurnOutcome {
+            output,
+            native_thread_id: Some(thread),
+            usage,
+            reported_cost_micros: None,
+            headers: Vec::new(),
+            usage_id: Some(format!("usage-{}", req.attempt_id)),
+        };
+        sink.on_event(TurnEvent::TurnCompleted(outcome.clone()));
+        Ok(outcome)
     }
 }
 

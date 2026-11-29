@@ -36,8 +36,8 @@ use crate::driver::{
 };
 use crate::drivers::codex::{
     absolute_config_path, add_usage, call_error, cancelled, finish_turn, pool_slot, prompt_text,
-    str_at, u64_at, ConnPool, Frame, ProcessLauncher, ReadErr, RpcConn, RpcLaunch, RpcLauncher,
-    RpcLimits, INVALID_PARAMS, METHOD_NOT_FOUND, POLL, TOOL_OUTPUT_BUDGET,
+    str_at, u64_at, CallError, ConnPool, Frame, ProcessLauncher, ReadErr, RpcConn, RpcLaunch,
+    RpcLauncher, RpcLimits, INVALID_PARAMS, METHOD_NOT_FOUND, POLL, TOOL_OUTPUT_BUDGET,
 };
 use crate::drivers::harness::{classify_text, safe_token, HarnessDriver, HarnessSpec};
 use crate::ids::DriverKind;
@@ -971,6 +971,25 @@ impl AcpDriver {
     }
 }
 
+impl AcpDriver {
+    /// Runs `f` on an initialized (pooled) agent connection without creating a session.
+    fn with_agent<T>(
+        &self,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+        f: impl FnOnce(&mut RpcConn, &Value) -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        let exec = TurnExecutionContext::default().with_control(cancel.clone());
+        let (mut conn, slot) = self.acquire(ctx, &exec)?;
+        let init = conn.agent.clone();
+        let result = f(&mut conn, &init);
+        if conn.alive() {
+            self.pool.put(slot, conn);
+        }
+        result
+    }
+}
+
 impl ProviderDriver for AcpDriver {
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::Acp);
@@ -1003,6 +1022,114 @@ impl ProviderDriver for AcpDriver {
 
     fn health(&self, ctx: &DriverContext) -> HealthReport {
         self.health.health(ctx)
+    }
+
+    /// Quiet Tier-1 probe: only when the agent advertises a quota extension method in
+    /// `initialize` (`agentCapabilities._meta.quotaMethod`). No session is created; agents
+    /// without the extension report `Unsupported` so Tier 2/3 stay active.
+    fn probe_usage(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        let cancel = crate::driver::TurnControl::new();
+        let timeout = self.limits.request_timeout;
+        self.with_agent(ctx, &cancel, |conn, init| {
+            let Some(method) = crate::probers::acp_quota_method(init) else {
+                return Err(ProviderError::unsupported(
+                    "this ACP agent advertises no quiet quota query",
+                ));
+            };
+            let result = match conn.call(&method, json!({}), timeout, &cancel) {
+                Ok(v) => v,
+                Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => {
+                    return Err(ProviderError::unsupported(
+                        "this ACP agent advertises no quiet quota query",
+                    ))
+                }
+                Err(CallError::Rpc(r)) => return Err(Self::rpc_failure(&r)),
+                Err(e) => return Err(call_error(&method, e, conn)),
+            };
+            crate::probers::acp_quota_snapshot(
+                &result,
+                crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+            )
+        })
+    }
+
+    /// Explicit catalog refresh from the models the agent advertises in `initialize`
+    /// (`agentCapabilities._meta.models`); no session is created to list them.
+    fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        let cancel = crate::driver::TurnControl::new();
+        self.with_agent(ctx, &cancel, |_, init| {
+            crate::probers::acp_advertised_models(init).ok_or_else(|| {
+                ProviderError::unsupported(
+                    "this ACP agent does not advertise its model catalog without a session",
+                )
+            })
+        })
+    }
+
+    /// ACP sign-in: the agent's own `authenticate` flow with the first advertised auth method
+    /// (or `config.auth_method`). The agent opens its official sign-in; Tamma never sees tokens.
+    fn login(
+        &self,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+        progress: &dyn Fn(crate::setup::LoginProgress),
+    ) -> Result<crate::setup::LoginOutcome, ProviderError> {
+        self.with_agent(ctx, cancel, |conn, init| {
+            let methods: Vec<String> = init
+                .get("authMethods")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| m.get("id").and_then(Value::as_str))
+                        .filter(|id| safe_token("auth method", id).is_ok())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if methods.is_empty() {
+                return Ok(crate::setup::LoginOutcome {
+                    verified: true,
+                    detail: "the agent requires no sign-in".into(),
+                    models: Vec::new(),
+                });
+            }
+            let chosen = ctx
+                .instance
+                .config
+                .get("auth_method")
+                .and_then(Value::as_str)
+                .filter(|m| methods.iter().any(|x| x == m))
+                .map_or_else(|| methods[0].clone(), str::to_owned);
+            progress(crate::setup::LoginProgress {
+                message: Some(format!(
+                    "the agent is running its `{chosen}` sign-in; finish it in the window it opened"
+                )),
+                ..crate::setup::LoginProgress::default()
+            });
+            match conn.call(
+                "authenticate",
+                json!({"methodId": chosen}),
+                crate::setup::LOGIN_TIMEOUT,
+                cancel,
+            ) {
+                Ok(_) => Ok(crate::setup::LoginOutcome {
+                    verified: true,
+                    detail: "signed in through the agent's authenticate flow".into(),
+                    models: Vec::new(),
+                }),
+                Err(CallError::Rpc(r)) => {
+                    let mut e = Self::rpc_failure(&r);
+                    if e.kind == ErrorKind::Unknown {
+                        e.kind = ErrorKind::AuthExpired;
+                    }
+                    Err(e)
+                }
+                Err(e) => Err(call_error("authenticate", e, conn)),
+            }
+        })
     }
 
     fn run_turn(

@@ -97,12 +97,12 @@ impl HarnessSpec {
 
 /// Process output captured under a byte budget.
 #[derive(Debug)]
-struct Captured {
-    success: bool,
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
+pub(crate) struct Captured {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
 }
 
 fn read_bounded(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
@@ -116,7 +116,7 @@ fn read_bounded(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<St
 }
 
 /// Runs `program` from an empty environment plus `ctx.env`, bounded in time and output.
-fn run_bounded(
+pub(crate) fn run_bounded(
     program: &str,
     args: &[String],
     ctx: &DriverContext,
@@ -368,7 +368,7 @@ impl HarnessDriver {
     }
 
     /// Explicit `config.binary` (absolute path) wins over the spec default.
-    fn program(&self, instance: &ProviderInstance) -> Option<String> {
+    pub(crate) fn program(&self, instance: &ProviderInstance) -> Option<String> {
         instance
             .config
             .get("binary")

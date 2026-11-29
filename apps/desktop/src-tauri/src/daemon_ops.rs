@@ -44,6 +44,29 @@ pub struct ReviewComment {
     pub body: String,
 }
 
+/// An operator's answer to an interactive tool approval.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecisionChoice {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+impl ApprovalDecisionChoice {
+    fn wire(self) -> &'static str {
+        match self {
+            ApprovalDecisionChoice::AllowOnce => "allow_once",
+            ApprovalDecisionChoice::AllowSession => "allow_session",
+            ApprovalDecisionChoice::Deny => "deny",
+        }
+    }
+}
+
+/// Bounds of a streaming turn's steering / input text.
+const MAX_TURN_INPUT: usize = 64 * 1024;
+const MAX_STEER: usize = 16 * 1024;
+
 /// The complete set of operations the desktop may run against tammad.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -142,8 +165,64 @@ pub enum DaemonOp {
         #[serde(default)]
         instance_id: Option<String>,
     },
+    #[serde(alias = "provider_quota_probe")]
     QuotaProbe {
         instance_id: String,
+    },
+    // -- Wave 13D provider setup / sign-in / streaming turns ---------------------------
+    // Only instance / turn / request ids and operator text cross the webview: sign-in runs
+    // the provider's official flow inside the daemon, so no credential is ever sent here.
+    ProviderSetupCheck {
+        instance_id: String,
+    },
+    ProviderLoginStart {
+        instance_id: String,
+    },
+    ProviderLoginStatus {
+        #[serde(default)]
+        login_id: Option<String>,
+        #[serde(default)]
+        instance_id: Option<String>,
+    },
+    ProviderModelsRefresh {
+        instance_id: String,
+    },
+    ProviderTurnStart {
+        workflow_id: String,
+        input: String,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        task: Option<String>,
+        #[serde(default)]
+        max_output_tokens: Option<u64>,
+        #[serde(default)]
+        interactive: Option<bool>,
+        #[serde(default)]
+        approval_timeout_ms: Option<u64>,
+    },
+    ProviderTurnSteer {
+        turn_id: String,
+        input: String,
+    },
+    ProviderTurnCancel {
+        turn_id: String,
+    },
+    ProviderApprovalRespond {
+        turn_id: String,
+        request_id: String,
+        decision: ApprovalDecisionChoice,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ProviderTurnEvents {
+        turn_id: String,
+        #[serde(default)]
+        after_seq: u64,
+        #[serde(default)]
+        limit: Option<u32>,
     },
     QuotaRedeem {
         instance_id: String,
@@ -750,6 +829,105 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.quota.probe"
         }
+        DaemonOp::ProviderSetupCheck { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.setup.check"
+        }
+        DaemonOp::ProviderLoginStart { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.login.start"
+        }
+        DaemonOp::ProviderLoginStatus {
+            login_id,
+            instance_id,
+        } => {
+            if login_id.is_none() == instance_id.is_none() {
+                return Err(bad("exactly one of login_id or instance_id is required"));
+            }
+            put(&mut m, "login_id", opt_id("login_id", login_id)?);
+            put(&mut m, "instance_id", opt_id("instance_id", instance_id)?);
+            "provider.account.login.status"
+        }
+        DaemonOp::ProviderModelsRefresh { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.models.refresh"
+        }
+        DaemonOp::ProviderTurnStart {
+            workflow_id,
+            input,
+            project_id,
+            role,
+            task,
+            max_output_tokens,
+            interactive,
+            approval_timeout_ms,
+        } => {
+            if input.trim().is_empty() {
+                return Err(bad("input must not be empty"));
+            }
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            m.insert("input".into(), json!(text("input", input, MAX_TURN_INPUT)?));
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "role", opt_id("role", role)?);
+            put(
+                &mut m,
+                "task",
+                task.as_deref()
+                    .map(|t| text("task", t, MAX_BODY))
+                    .transpose()?,
+            );
+            put(&mut m, "max_output_tokens", *max_output_tokens);
+            put(&mut m, "interactive", *interactive);
+            if let Some(ms) = approval_timeout_ms {
+                if !(1_000..=3_600_000).contains(ms) {
+                    return Err(bad("approval_timeout_ms must be 1000-3600000"));
+                }
+                m.insert("approval_timeout_ms".into(), json!(ms));
+            }
+            "provider.turn.start"
+        }
+        DaemonOp::ProviderTurnSteer { turn_id, input } => {
+            if input.trim().is_empty() {
+                return Err(bad("input must not be empty"));
+            }
+            m.insert("turn_id".into(), json!(id("turn_id", turn_id)?));
+            m.insert("input".into(), json!(text("input", input, MAX_STEER)?));
+            "provider.turn.steer"
+        }
+        DaemonOp::ProviderTurnCancel { turn_id } => {
+            m.insert("turn_id".into(), json!(id("turn_id", turn_id)?));
+            "provider.turn.cancel"
+        }
+        DaemonOp::ProviderApprovalRespond {
+            turn_id,
+            request_id,
+            decision,
+            reason,
+        } => {
+            m.insert("turn_id".into(), json!(id("turn_id", turn_id)?));
+            m.insert("request_id".into(), json!(id("request_id", request_id)?));
+            m.insert("decision".into(), json!(decision.wire()));
+            put(
+                &mut m,
+                "reason",
+                reason
+                    .as_deref()
+                    .map(|r| text("reason", r, 2_000))
+                    .transpose()?,
+            );
+            "provider.turn.approval.respond"
+        }
+        DaemonOp::ProviderTurnEvents {
+            turn_id,
+            after_seq,
+            limit,
+        } => {
+            m.insert("turn_id".into(), json!(id("turn_id", turn_id)?));
+            m.insert("after_seq".into(), json!(after_seq));
+            // No `wait_ms`: the shared daemon link must never park on a long-poll.
+            put(&mut m, "limit", limit.map(|l| l.clamp(1, 1_000)));
+            "provider.turn.events"
+        }
         DaemonOp::QuotaRedeem {
             instance_id,
             credit_id,
@@ -1191,6 +1369,46 @@ mod tests {
                 "pty.lease.release",
             ),
             (json!({"op": "quota_snapshot"}), "provider.quota.snapshot"),
+            (
+                json!({"op": "provider_quota_probe", "instance_id": "a"}),
+                "provider.quota.probe",
+            ),
+            (
+                json!({"op": "provider_setup_check", "instance_id": "a"}),
+                "provider.account.setup.check",
+            ),
+            (
+                json!({"op": "provider_login_start", "instance_id": "a"}),
+                "provider.account.login.start",
+            ),
+            (
+                json!({"op": "provider_login_status", "login_id": "l1"}),
+                "provider.account.login.status",
+            ),
+            (
+                json!({"op": "provider_models_refresh", "instance_id": "a"}),
+                "provider.account.models.refresh",
+            ),
+            (
+                json!({"op": "provider_turn_start", "workflow_id": "wf", "input": "go"}),
+                "provider.turn.start",
+            ),
+            (
+                json!({"op": "provider_turn_steer", "turn_id": "t", "input": "faster"}),
+                "provider.turn.steer",
+            ),
+            (
+                json!({"op": "provider_turn_cancel", "turn_id": "t"}),
+                "provider.turn.cancel",
+            ),
+            (
+                json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_session"}),
+                "provider.turn.approval.respond",
+            ),
+            (
+                json!({"op": "provider_turn_events", "turn_id": "t", "after_seq": 4}),
+                "provider.turn.events",
+            ),
             (json!({"op": "budget_status"}), "provider.budget.status"),
             (
                 json!({"op": "routing_simulate", "role": "coder"}),
@@ -1266,6 +1484,52 @@ mod tests {
             let parsed = op(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
             assert_eq!(plan(&parsed).expect("valid op").0, method, "{raw}");
         }
+    }
+
+    #[test]
+    fn provider_setup_and_turn_ops_are_closed_and_secret_free() {
+        // No op accepts a credential: sign-in is the provider's official flow in the daemon.
+        for raw in [
+            json!({"op": "provider_login_start", "instance_id": "a", "credential": {"source": "inline"}}),
+            json!({"op": "provider_setup_check", "instance_id": "a", "value": "x"}),
+            json!({"op": "provider_turn_events", "turn_id": "t", "wait_ms": 30000}),
+            json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "always"}),
+        ] {
+            assert!(op(raw.clone()).is_err(), "{raw}");
+        }
+        let both = op(json!({"op": "provider_login_status", "login_id": "l", "instance_id": "a"}))
+            .unwrap();
+        assert!(plan(&both).is_err());
+        let neither = op(json!({"op": "provider_login_status"})).unwrap();
+        assert!(plan(&neither).is_err());
+        let empty =
+            op(json!({"op": "provider_turn_start", "workflow_id": "wf", "input": "  "})).unwrap();
+        assert!(plan(&empty).is_err());
+        let fast = op(json!({"op": "provider_turn_start", "workflow_id": "wf", "input": "x", "approval_timeout_ms": 10})).unwrap();
+        assert!(plan(&fast).is_err());
+        let big = op(json!({"op": "provider_turn_steer", "turn_id": "t", "input": "x".repeat(MAX_STEER + 1)})).unwrap();
+        assert!(plan(&big).is_err());
+
+        let start = op(
+            json!({"op": "provider_turn_start", "workflow_id": "wf", "input": "go",
+                              "interactive": true, "approval_timeout_ms": 60000}),
+        )
+        .unwrap();
+        let (_, params) = plan(&start).unwrap();
+        assert_eq!(
+            params,
+            json!({"workflow_id": "wf", "input": "go", "interactive": true, "approval_timeout_ms": 60000})
+        );
+        let respond = op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "deny", "reason": "no"})).unwrap();
+        assert_eq!(plan(&respond).unwrap().1["decision"], "deny");
+        let events =
+            op(json!({"op": "provider_turn_events", "turn_id": "t", "limit": 5000})).unwrap();
+        let (_, params) = plan(&events).unwrap();
+        assert_eq!(
+            params,
+            json!({"turn_id": "t", "after_seq": 0, "limit": 1000})
+        );
+        assert_eq!(consent_of(&events), Consent::NotRequired);
     }
 
     #[test]
