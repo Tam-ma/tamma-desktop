@@ -152,5 +152,16 @@ describe("appearance preservation", () => {
     expect(out).toContain('<html lang="en" class="x" data-lawh-mode="dark" data-lawh-lang="ar">');
     expect(out.match(/data-lawh-mode/g)?.length).toBe(1);
     expect(preserveRootAttributes("<p>x</p>", "light", "en")).toBe('<html data-lawh-mode="light" data-lawh-lang="en"><p>x</p></html>');
+    expect(preserveRootAttributes("<HTML DATA-LAWH-LANG=en dir='ltr'>", "dark", "en")).toBe(`<HTML dir='ltr' data-lawh-mode="dark" data-lawh-lang="en">`.replace("<HTML", "<html"));
+    expect(preserveRootAttributes("<htmlx><p>", "light", "en")).toBe('<html data-lawh-mode="light" data-lawh-lang="en"><htmlx><p></html>');
+  });
+
+  it("stays linear on adversarial markup", () => {
+    const evil = `<html${" ".repeat(200_000)}data-lawh-mode${" ".repeat(200_000)}x`;
+    const t0 = performance.now();
+    preserveRootAttributes(evil, "light", "en");
+    preserveRootAttributes("<html".repeat(50_000), "light", "en");
+    preserveRootAttributes(`<html ${'a="'.repeat(50_000)}>`, "light", "en");
+    expect(performance.now() - t0).toBeLessThan(1000);
   });
 });

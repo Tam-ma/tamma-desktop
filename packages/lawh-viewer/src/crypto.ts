@@ -76,7 +76,10 @@ export async function deriveTenantKey(seed: Uint8Array, tenantId: string, epoch:
 export function b64url(bytes: Uint8Array): string {
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_");
+  let end = b64.length;
+  while (end > 0 && b64[end - 1] === "=") end -= 1;
+  return b64.slice(0, end);
 }
 
 export function fromB64url(text: string): Bytes | null {

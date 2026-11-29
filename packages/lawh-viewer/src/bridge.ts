@@ -232,6 +232,55 @@ export function applyAppearance(root: RootLike, message: unknown): boolean {
   return true;
 }
 
+const isSpace = (c: string | undefined): boolean => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+
+/** Index just past the `<html` start-tag name (case-insensitive), or -1. Single pass. */
+function findHtmlTag(html: string): number {
+  const lower = html.toLowerCase();
+  let at = lower.indexOf("<html");
+  while (at >= 0) {
+    const next = lower[at + 5];
+    if (next === undefined || next === ">" || next === "/" || isSpace(next)) return at;
+    at = lower.indexOf("<html", at + 5);
+  }
+  return -1;
+}
+
+/**
+ * Drops our `data-lawh-mode` / `data-lawh-lang` attributes from a start-tag attribute
+ * string and keeps every other attribute verbatim. Linear-time hand-written scanner (no
+ * backtracking regex over untrusted page markup).
+ */
+function stripOurAttributes(attrs: string): string {
+  let out = "";
+  let i = 0;
+  const n = attrs.length;
+  while (i < n) {
+    const begin = i;
+    while (i < n && isSpace(attrs[i])) i += 1;
+    const nameStart = i;
+    while (i < n && !isSpace(attrs[i]) && attrs[i] !== "=") i += 1;
+    const name = attrs.slice(nameStart, i).toLowerCase();
+    let j = i;
+    while (j < n && isSpace(attrs[j])) j += 1;
+    if (attrs[j] === "=") {
+      j += 1;
+      while (j < n && isSpace(attrs[j])) j += 1;
+      const q = attrs[j];
+      if (q === '"' || q === "'") {
+        const close = attrs.indexOf(q, j + 1);
+        j = close < 0 ? n : close + 1;
+      } else {
+        while (j < n && !isSpace(attrs[j])) j += 1;
+      }
+      i = j;
+    }
+    if (i === begin) i += 1; // always progress
+    if (name !== "data-lawh-mode" && name !== "data-lawh-lang") out += attrs.slice(begin, i);
+  }
+  return out;
+}
+
 /**
  * Rewrites the `<html>` start tag so the published page boots in the host appearance before
  * any script runs; existing attributes other than ours are kept verbatim.
@@ -239,9 +288,9 @@ export function applyAppearance(root: RootLike, message: unknown): boolean {
 export function preserveRootAttributes(html: string, mode: Mode, lang: Lang): string {
   if (!MODES.includes(mode) || !LANGS.includes(lang)) throw new RangeError("unsupported appearance");
   const ours = ` data-lawh-mode="${mode}" data-lawh-lang="${lang}"`;
-  const re = /<html\b([^>]*)>/i;
-  const m = re.exec(html);
-  if (!m) return `<html${ours}>${html}</html>`;
-  const kept = (m[1] ?? "").replace(/\s+data-lawh-(?:mode|lang)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-  return html.replace(re, `<html${kept}${ours}>`);
+  const at = findHtmlTag(html);
+  const end = at < 0 ? -1 : html.indexOf(">", at + 5);
+  if (at < 0 || end < 0) return `<html${ours}>${html}</html>`;
+  const kept = stripOurAttributes(html.slice(at + 5, end));
+  return `${html.slice(0, at)}<html${kept}${ours}>${html.slice(end + 1)}`;
 }
