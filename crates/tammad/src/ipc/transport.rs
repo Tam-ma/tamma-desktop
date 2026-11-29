@@ -24,6 +24,8 @@ pub type BoxStream = Box<dyn IpcStream>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub principal: PrincipalId,
+    /// Peer process id from the transport credentials, when the platform reports it.
+    pub pid: Option<u32>,
 }
 
 pub use imp::{connect, Listener};
@@ -80,8 +82,8 @@ mod imp {
         pub async fn accept(&mut self) -> io::Result<(BoxStream, Peer)> {
             loop {
                 let (stream, _) = self.inner.accept().await?;
-                let uid = match stream.peer_cred() {
-                    Ok(cred) => cred.uid(),
+                let (uid, pid) = match stream.peer_cred() {
+                    Ok(cred) => (cred.uid(), cred.pid().and_then(|p| u32::try_from(p).ok())),
                     Err(e) => {
                         tracing::warn!(error = %e, "rejecting peer without credentials");
                         continue;
@@ -95,6 +97,7 @@ mod imp {
                     Box::new(stream),
                     Peer {
                         principal: PrincipalId::local_user(uid),
+                        pid,
                     },
                 ));
             }
@@ -161,6 +164,8 @@ mod imp {
                 Box::new(connected),
                 Peer {
                     principal: PrincipalId::local_user(user),
+                    // Named-pipe client PIDs need an unsafe Win32 call; consent stays unavailable.
+                    pid: None,
                 },
             ))
         }

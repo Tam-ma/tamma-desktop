@@ -71,6 +71,10 @@ pub struct DaemonConfig {
     pub saqr: tamma_saqr::SaqrConfig,
     /// Native runtime settings (Epic D11; default `TAMMA_HOME/native`, platform backends).
     pub native: tamma_computer_use::RuntimeConfig,
+    /// The consent-surface executable (the Desktop app binary). Human approval for native
+    /// methods is accepted only from peers running exactly this executable; `None` (default)
+    /// disables human consent, so every consent-gated native call is refused.
+    pub native_consent_executable: Option<PathBuf>,
     /// D2-6 self-healing thresholds and watchdog period.
     pub health: crate::telemetry::HealthConfig,
 }
@@ -94,6 +98,7 @@ impl DaemonConfig {
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
+            native_consent_executable: None,
             health: crate::telemetry::HealthConfig::default(),
             state_root,
         }
@@ -224,7 +229,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.lawh = open_lawh(&store, &config, server_state.workflows.clone()).await;
     server_state.saqr = open_saqr(&store, &config).await;
     server_state.native = open_native(&store, &config).await;
-    if server_state.native.is_some() {
+    server_state.native_consent_executable = config
+        .native_consent_executable
+        .as_ref()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    if server_state.native.is_some() && server_state.native_consent_executable.is_some() {
         match crate::ipc::ConsentProof::mint(&config.native.state_root) {
             Ok(proof) => server_state.native_consent = proof,
             Err(e) => {

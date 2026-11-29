@@ -100,6 +100,8 @@ pub struct ServerState {
     pub health: Arc<crate::telemetry::HealthEngine>,
     /// Per-start consent-surface attestation for the native runtime (redacted `Debug`).
     pub native_consent: super::ConsentProof,
+    /// Canonical path of the consent-surface executable; `None` disables human consent.
+    pub native_consent_executable: Option<std::path::PathBuf>,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -131,6 +133,7 @@ impl ServerState {
             saqr: None,
             native: None,
             native_consent: super::ConsentProof::default(),
+            native_consent_executable: None,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),

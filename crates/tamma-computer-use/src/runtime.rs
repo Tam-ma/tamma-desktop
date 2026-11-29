@@ -131,7 +131,15 @@ impl CallContext {
 /// Methods that change policy and therefore always need the consent surface.
 /// `computer_use.human_input` too: human signals are observed by the Desktop, never posted by
 /// an agent (the kill switch itself stays open to every caller because it only revokes).
-const CONSENT_METHODS: &[&str] = &["computer_use.mode.set", "computer_use.human_input"];
+/// `device.session.resume` returns control to the agent after a human handoff, and
+/// `browser.profile.delete` destroys a person's durable browser state, so both need the person.
+/// Restrictive calls (handoff, revoke, release, kill switch) stay open to agents.
+const CONSENT_METHODS: &[&str] = &[
+    "computer_use.mode.set",
+    "computer_use.human_input",
+    "device.session.resume",
+    "browser.profile.delete",
+];
 
 /// Whether params assert a human decision.
 fn claims_human(params: &Value) -> bool {
@@ -881,6 +889,16 @@ mod tests {
             .dispatch("browser.external.grant", &json!({"thread_id": "t", "backend": "cdp_chromium", "tab_id": "T", "origin": "https://a.test", "approved_by_human": true}), &agent)
             .unwrap_err();
         assert_eq!(e.code, codes::CONSENT_REQUIRED);
+        for m in ["device.session.resume", "browser.profile.delete"] {
+            let e = rt
+                .dispatch(
+                    m,
+                    &json!({"thread_id": "t", "session_id": "s", "profile_id": "p"}),
+                    &agent,
+                )
+                .unwrap_err();
+            assert_eq!(e.code, codes::CONSENT_REQUIRED, "{m}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -31,8 +31,9 @@ pub const ATTESTATION_FILE: &str = "consent.attest";
 ///
 /// Ordinary local peers are **agents**: they get `CallContext::agent` and cannot assert human
 /// approval. A call is human-attested only when it presents the value minted at daemon start
-/// into an owner-only file that the consent surface reads; agent sandboxes do not get that
-/// file. The value is never logged and `Debug` is redacted.
+/// into an owner-only file **and** the peer process (from kernel-reported credentials) runs
+/// the configured consent-surface executable. The value is never logged and `Debug` is
+/// redacted.
 #[derive(Clone, Default)]
 pub struct ConsentProof(Option<Arc<str>>);
 
@@ -84,6 +85,42 @@ impl ConsentProof {
         }
         a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
     }
+}
+
+/// Resolves a peer process's executable path with safe, platform-native collectors
+/// (`/proc/<pid>/exe` on Linux, `ps -o comm=` on macOS / BSD). `None` when unknown.
+pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether the peer runs the configured consent-surface executable.
+fn is_consent_surface(state: &ServerState, peer: &Peer) -> bool {
+    let (Some(expected), Some(pid)) = (state.native_consent_executable.as_ref(), peer.pid) else {
+        return false;
+    };
+    peer_executable(pid)
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .is_some_and(|actual| &actual == expected)
 }
 
 pub(crate) fn handles(method: &str) -> bool {
@@ -227,7 +264,11 @@ pub(crate) async fn dispatch(
         .as_object_mut()
         .and_then(|o| o.remove(ATTESTATION_PARAM))
         .and_then(|v| v.as_str().map(str::to_owned));
-    let ctx = if presented.is_some_and(|p| state.native_consent.verifies(&p)) {
+    // Human consent needs both the per-start attestation and a peer whose executable is the
+    // configured consent surface (checked from kernel-reported credentials), so a same-user
+    // agent that reads the attestation file still cannot impersonate the Desktop.
+    let attested = presented.is_some_and(|p| state.native_consent.verifies(&p));
+    let ctx = if attested && is_consent_surface(state, peer) {
         CallContext::human(principal)
     } else {
         CallContext::agent(principal)

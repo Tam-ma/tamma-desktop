@@ -33,7 +33,13 @@ fn config(home: &Home) -> DaemonConfig {
     config.schedule_tick = None;
     config.health.watchdog_interval = None;
     config.native.clock = Arc::new(ManualClock::new(1_000));
+    // This test binary plays the Desktop consent surface.
+    config.native_consent_executable = Some(std::env::current_exe().unwrap());
     config
+}
+
+fn attestation(cfg: &DaemonConfig) -> String {
+    std::fs::read_to_string(cfg.native.state_root.join(tammad::ipc::ATTESTATION_FILE)).unwrap()
 }
 
 async fn start(config: DaemonConfig) -> RunningDaemon {
@@ -158,6 +164,16 @@ async fn scenario_1_profiles_ephemeral_cleanup_and_reading_room() {
             json!({"profile_id": "default"})
         )
         .await,
+        "CONSENT_REQUIRED",
+        "deleting a person's profile is the person's decision"
+    );
+    assert_eq!(
+        code(
+            &mut c,
+            "browser.profile.delete",
+            json!({"profile_id": "default", "consent_attestation": attestation(&cfg)})
+        )
+        .await,
         codes::PROFILE_IN_USE
     );
 
@@ -228,9 +244,10 @@ async fn scenario_2_pinned_device_stale_frames_rotation_and_handoff() {
     let mut b = Backends::platform_default();
     b.devices = vec![Arc::new(android.clone())];
     cfg.native.backends = b;
-    let daemon = start(cfg).await;
+    let daemon = start(cfg.clone()).await;
     let mut c = client(&daemon).await;
     let dev = "emulator-5554";
+    let att = attestation(&cfg);
 
     // `device.list` stays Saqr's; native sessions live under `device.session.*`.
     let listed = call(&mut c, "device.session.list", json!({})).await;
@@ -302,8 +319,15 @@ async fn scenario_2_pinned_device_stale_frames_rotation_and_handoff() {
         before,
         "paused input never reaches the device"
     );
+    // Returning control to the agent is the person's decision.
     assert_eq!(
-        call(&mut c, "device.session.resume", sess.clone()).await["controller"],
+        code(&mut c, "device.session.resume", sess.clone()).await,
+        "CONSENT_REQUIRED"
+    );
+    let mut resume = sess.clone();
+    resume["consent_attestation"] = json!(att);
+    assert_eq!(
+        call(&mut c, "device.session.resume", resume).await["controller"],
         "agent"
     );
     call(&mut c, "device.session.close", sess).await;
@@ -685,5 +709,42 @@ async fn scenario_5_telemetry_wal_self_healing_and_perf_gate() {
             .count(),
         0
     );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn consent_needs_the_configured_surface_executable_not_just_the_file() {
+    let home = Home::new();
+    let mut cfg = config(&home);
+    // Another binary is the consent surface: this peer can read the file but is not it.
+    cfg.native_consent_executable = Some(std::path::PathBuf::from("/bin/sh"));
+    let desktop = FakeDesktop::new();
+    desktop.add_window(
+        window(1, "com.apple.dt.Xcode", "Xcode"),
+        vec![el("run", "button", "Run", 10)],
+    );
+    let mut b = Backends::platform_default();
+    b.desktop = Arc::new(desktop);
+    cfg.native.backends = b;
+    let daemon = start(cfg.clone()).await;
+    let mut c = client(&daemon).await;
+    let att = attestation(&cfg);
+    let req = json!({"thread_id": "t", "window_id": 1, "allowed_actions": ["press"], "approved_by_human": true, "consent_attestation": att});
+    assert_eq!(
+        code(&mut c, "computer_use.lease.acquire", req).await,
+        "CONSENT_REQUIRED"
+    );
+    daemon.shutdown().await;
+
+    // No consent surface configured: no attestation is minted at all.
+    let home = Home::new();
+    let mut cfg = config(&home);
+    cfg.native_consent_executable = None;
+    let daemon = start(cfg.clone()).await;
+    assert!(!cfg
+        .native
+        .state_root
+        .join(tammad::ipc::ATTESTATION_FILE)
+        .exists());
     daemon.shutdown().await;
 }
