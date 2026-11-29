@@ -5,6 +5,7 @@
  */
 import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "../keybindings";
 import type { HandoffReceipt } from "../shell/handoff";
+import type { PolicyChange } from "../ipc/types";
 import type { RightTab } from "./reducer";
 
 export type DockMode = "open" | "collapsed" | "maximized";
@@ -76,8 +77,8 @@ function safeStorage(): Storage | null {
 }
 
 /** Global views open in the center zone; the 4-zone shell stays intact. */
-export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings";
-export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings"];
+export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings" | "welcome" | "connectors" | "lineage" | "preferences";
+export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings", "welcome", "connectors", "lineage", "preferences"];
 
 /** `true` when the OS asks for reduced motion (animations are also disabled in CSS). */
 export function prefersReducedMotion(): boolean {
@@ -114,6 +115,12 @@ export class UiStore {
   treeSelection = $state<string | null>(null);
 
   paletteOpen = $state(false);
+  /** Mid-run `POLICY.CHANGED` toast (D6-2 AC8): what changed and which workflows re-read it. */
+  policyToast = $state<{ change: PolicyChange; workflows: string[] } | null>(null);
+  /** Status-bar Autonomy Dial popover (⌘L). */
+  dialOpen = $state(false);
+  /** Document selected in the Lineage inspector (D6-3). */
+  lineageDocument = $state<string | null>(null);
   stopDaemonOpen = $state(false);
   view = $state<GlobalView>("orc");
   pendingNewWorkflow = $state<PendingRoute | null>(null);
@@ -387,6 +394,10 @@ export class UiStore {
       case "openUsage":
         if (this.view === "providers") this.closeView();
         else this.openUsage();
+        return;
+      case "openDial":
+        if (!this.dialOpen) this.rememberFocus();
+        this.dialOpen = !this.dialOpen;
         return;
       case "cycleRegion":
       case "cycleRegionBack":

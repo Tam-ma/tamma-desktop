@@ -232,6 +232,38 @@ export interface LawhDecision {
   myVote: string | null;
   /** Set once the decision is locked; final. */
   lockedOption: string | null;
+  /** Signed Lawh content URL (opaque-origin sandbox frame); absent until published. */
+  contentUrl?: string | null;
+  /** Agreeing deciders required before the decision can lock (multi-decider). */
+  quorum?: number;
+  /** Who locked it, on which surface and when (CAS winner) — rendered on conflicts. */
+  decidedBy?: { who: string; surface: string; at: number } | null;
+  /** Autonomy context ("why me") from the inbox projection — data, never client prose. */
+  context?: string | null;
+}
+
+// -- Policy (D6-2) -------------------------------------------------------------
+
+export type PolicySurface = "desktop" | "status-bar" | "welcome" | "settings";
+
+/** One audited `POLICY.AUTONOMY.CHANGED` (old → new, which surface made it). */
+export interface PolicyChange {
+  id: string;
+  at: number;
+  old: number | null;
+  new: number;
+  surface: string;
+  actor: string;
+}
+
+/**
+ * Action-catalog read model row: the dial level from which an always-escalate
+ * class is permitted. `at: null` = the hard floor (never auto-approved).
+ */
+export interface ActionClassThreshold {
+  actionClass: string;
+  label: string;
+  at: number | null;
 }
 
 // -- Providers & quotas (D6-4 / D9-4) ----------------------------------------
@@ -381,6 +413,10 @@ export interface DaemonSnapshot {
   checkpoints: Checkpoint[];
   /** Active thread context window, when the provider reports it. */
   context: ContextWindow | null;
+  /** D4 action-catalog thresholds (dial tick marks + effect summary source). */
+  actionCatalog?: ActionClassThreshold[];
+  /** Audited dial changes, newest last. */
+  policyHistory?: PolicyChange[];
 }
 
 /** Command receipts are honest: the UI only reflects committed state from events. */
@@ -404,6 +440,7 @@ export type DaemonEvent =
   | { kind: "steer.mirrored"; projectId: string; card: InterventionItem }
   | { kind: "quota"; quota: QuotaState }
   | { kind: "autonomy"; value: number }
+  | { kind: "policy.changed"; change: PolicyChange }
   | { kind: "lawh.decision"; decision: LawhDecision }
   | { kind: "preview.started"; preview: PreviewState }
   | { kind: "simulator.booted"; simulator: SimulatorState }
@@ -442,7 +479,7 @@ export interface CommandMap {
   // tammad commands: each submits ONE typed DCB event live; served by the demo daemon otherwise
   orc_send: { args: { projectId: string; text: string }; result: Receipt };
   subthread_steer: { args: { subThreadId: string; text: string }; result: Receipt };
-  set_autonomy: { args: { value: number }; result: Receipt };
+  set_autonomy: { args: { value: number; surface?: PolicySurface }; result: Receipt };
   set_project_completed: { args: { projectId: string; completed: boolean }; result: Receipt };
   lawh_vote: { args: { decisionId: string; optionId: string }; result: Receipt };
   lawh_lock: { args: { decisionId: string; optionId: string }; result: Receipt };

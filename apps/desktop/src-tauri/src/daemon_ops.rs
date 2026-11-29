@@ -154,6 +154,11 @@ pub enum DaemonOp {
         #[serde(default)]
         scope: Option<String>,
     },
+    /// D6-4 manual switch: plan a `ContextHandoff` to the target account (receipted).
+    HandoffPlan {
+        workflow_id: String,
+        target_instance_id: String,
+    },
     RoutingSimulate {
         #[serde(default)]
         role: Option<String>,
@@ -221,6 +226,85 @@ pub enum DaemonOp {
     ImportReauthComplete {
         requirement_id: String,
     },
+    // -- D6-3 document lineage / D8-6 connectors, stacks and doc publishing ------
+    DocumentList {
+        #[serde(default)]
+        issue_id: Option<String>,
+        #[serde(default)]
+        workflow_id: Option<String>,
+        #[serde(default)]
+        document_type: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    DocumentLineage {
+        #[serde(default)]
+        document_id: Option<String>,
+        #[serde(default)]
+        issue_id: Option<String>,
+    },
+    ConnectorAccountList {
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    ConnectorAccountStatus {
+        account_id: String,
+        #[serde(default)]
+        probe: bool,
+    },
+    ConnectorSyncRun {
+        resource: String,
+        #[serde(default)]
+        account_id: Option<String>,
+    },
+    StackList {
+        #[serde(default)]
+        repo_path: Option<String>,
+    },
+    StackMerge {
+        stack_id: String,
+        #[serde(default)]
+        confirmed: bool,
+    },
+    LinearDocPublish {
+        linear_project_id: String,
+        document_id: String,
+        #[serde(default)]
+        account_id: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        confirmed: bool,
+    },
+    LinearDocReconcile {
+        publication_id: String,
+    },
+    LawhPublishDocument {
+        document: PublishedDocument,
+        #[serde(default)]
+        project: Option<String>,
+    },
+}
+
+/// A typed document handed to the local Reading Room publisher (`lawh.publish_document`).
+/// Mirrors `tamma_lawh::publishers::TypedDocument`; the body is bounded, never raw files.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedDocument {
+    pub document_id: String,
+    pub document_type: String,
+    #[serde(default = "one")]
+    pub schema_version: u32,
+    #[serde(default = "one")]
+    pub revision: u32,
+    pub digest: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub body: Value,
+}
+
+fn one() -> u32 {
+    1
 }
 
 fn bad(message: impl Into<String>) -> CommandError {
@@ -294,6 +378,67 @@ fn put<T: serde::Serialize>(m: &mut Map<String, Value>, key: &str, v: Option<T>)
     if let Some(v) = v {
         m.insert(key.to_owned(), json!(v));
     }
+}
+
+/// The 17 typed document kinds (`@tamma/document-contracts` registry).
+pub const DOCUMENT_TYPES: [&str; 17] = [
+    "findings",
+    "ambiguity-assessment",
+    "clarification",
+    "decomposition",
+    "plan",
+    "design",
+    "review",
+    "triage-decision",
+    "diagnosis",
+    "test-spec",
+    "acceptance-criteria",
+    "backlog-ordering",
+    "sprint-plan",
+    "test-plan",
+    "threat-model",
+    "ux-spec",
+    "prose",
+];
+
+const CONNECTOR_KINDS: [&str; 6] = [
+    "github",
+    "gitlab",
+    "gitea",
+    "linear",
+    "jira",
+    "github_projects",
+];
+
+fn document_type(v: &str) -> Result<String, CommandError> {
+    let t = v.trim();
+    if !DOCUMENT_TYPES.contains(&t) {
+        return Err(bad(
+            "document_type must be one of the 17 typed document kinds",
+        ));
+    }
+    Ok(t.to_owned())
+}
+
+fn digest(v: &str) -> Result<String, CommandError> {
+    let t = v.trim().strip_prefix("sha256:").unwrap_or(v.trim());
+    if t.len() != 64 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad("digest must be a SHA-256 hex digest"));
+    }
+    Ok(v.trim().to_ascii_lowercase())
+}
+
+/// Sync resources are `linear`, `jira:<key>` or `github_project:<id>` style selectors.
+fn resource(v: &str) -> Result<String, CommandError> {
+    let t = v.trim();
+    let ok = !t.is_empty()
+        && t.len() <= MAX_ID
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ":_-.".contains(c));
+    if !ok {
+        return Err(bad("resource must be a connector sync selector"));
+    }
+    Ok(t.to_owned())
 }
 
 /// Maps one op to its fixed tammad method and validated params.
@@ -497,6 +642,17 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "scope", opt_id("scope", scope)?);
             "provider.budget.status"
         }
+        DaemonOp::HandoffPlan {
+            workflow_id,
+            target_instance_id,
+        } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            m.insert(
+                "target_instance_id".into(),
+                json!(id("target_instance_id", target_instance_id)?),
+            );
+            "provider.handoff.plan"
+        }
         DaemonOp::RoutingSimulate {
             role,
             task_type,
@@ -614,6 +770,141 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             );
             "import.reauth.complete"
         }
+        DaemonOp::DocumentList {
+            issue_id,
+            workflow_id,
+            document_type: kind,
+            limit,
+        } => {
+            put(&mut m, "issue_id", opt_id("issue_id", issue_id)?);
+            put(&mut m, "workflow_id", opt_id("workflow_id", workflow_id)?);
+            put(
+                &mut m,
+                "document_type",
+                kind.as_deref().map(document_type).transpose()?,
+            );
+            put(&mut m, "limit", limit.map(|l| l.clamp(1, 100)));
+            "document.list"
+        }
+        DaemonOp::DocumentLineage {
+            document_id,
+            issue_id,
+        } => {
+            let doc = opt_id("document_id", document_id)?;
+            let issue = opt_id("issue_id", issue_id)?;
+            if doc.is_some() == issue.is_some() {
+                return Err(bad("pass exactly one of document_id or issue_id"));
+            }
+            put(&mut m, "document_id", doc);
+            put(&mut m, "issue_id", issue);
+            "document.lineage"
+        }
+        DaemonOp::ConnectorAccountList { kind } => {
+            if let Some(k) = kind.as_deref() {
+                if !CONNECTOR_KINDS.contains(&k.trim()) {
+                    return Err(bad("kind must be a supported connector kind"));
+                }
+                m.insert("kind".into(), json!(k.trim()));
+            }
+            "connector.account.list"
+        }
+        DaemonOp::ConnectorAccountStatus { account_id, probe } => {
+            m.insert("account_id".into(), json!(id("account_id", account_id)?));
+            m.insert("probe".into(), json!(probe));
+            "connector.account.status"
+        }
+        DaemonOp::ConnectorSyncRun {
+            resource: r,
+            account_id,
+        } => {
+            m.insert("resource".into(), json!(resource(r)?));
+            put(&mut m, "account_id", opt_id("account_id", account_id)?);
+            "connector.sync.run"
+        }
+        DaemonOp::StackList { repo_path } => {
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            "stack.list"
+        }
+        DaemonOp::StackMerge {
+            stack_id,
+            confirmed,
+        } => {
+            m.insert("stack_id".into(), json!(id("stack_id", stack_id)?));
+            m.insert("confirmed".into(), json!(confirmed));
+            m.insert("command_id".into(), json!(new_command_id()));
+            "stack.merge"
+        }
+        DaemonOp::LinearDocPublish {
+            linear_project_id,
+            document_id,
+            account_id,
+            title,
+            confirmed,
+        } => {
+            m.insert(
+                "linear_project_id".into(),
+                json!(id("linear_project_id", linear_project_id)?),
+            );
+            m.insert("document_id".into(), json!(id("document_id", document_id)?));
+            put(&mut m, "account_id", opt_id("account_id", account_id)?);
+            put(
+                &mut m,
+                "title",
+                title
+                    .as_deref()
+                    .map(|t| text("title", t.trim(), 256))
+                    .transpose()?,
+            );
+            m.insert("confirmed".into(), json!(confirmed));
+            m.insert("command_id".into(), json!(new_command_id()));
+            "tracker.linear.doc.publish"
+        }
+        DaemonOp::LinearDocReconcile { publication_id } => {
+            m.insert(
+                "publication_id".into(),
+                json!(id("publication_id", publication_id)?),
+            );
+            "tracker.linear.doc.reconcile"
+        }
+        DaemonOp::LawhPublishDocument { document, project } => {
+            let body = serde_json::to_string(&document.body).map_err(|e| bad(e.to_string()))?;
+            if body.len() > MAX_CONFIG || !document.body.is_object() {
+                return Err(bad(format!(
+                    "document body must be a JSON object of at most {MAX_CONFIG} bytes"
+                )));
+            }
+            let doc_id = id("document_id", &document.document_id)?;
+            let mut d = Map::new();
+            d.insert("document_id".into(), json!(doc_id));
+            d.insert(
+                "document_type".into(),
+                json!(document_type(&document.document_type)?),
+            );
+            d.insert(
+                "schema_version".into(),
+                json!(document.schema_version.max(1)),
+            );
+            d.insert("revision".into(), json!(document.revision.max(1)));
+            d.insert("digest".into(), json!(digest(&document.digest)?));
+            put(
+                &mut d,
+                "title",
+                document
+                    .title
+                    .as_deref()
+                    .map(|t| text("title", t.trim(), 256))
+                    .transpose()?,
+            );
+            d.insert("body".into(), document.body.clone());
+            m.insert("document".into(), Value::Object(d));
+            m.insert("destination".into(), json!("local"));
+            m.insert(
+                "idempotency_key".into(),
+                json!(format!("desktop:{doc_id}:{}", document.revision.max(1))),
+            );
+            put(&mut m, "project", opt_id("project", project)?);
+            "lawh.publish_document"
+        }
     };
     Ok((method, Value::Object(m)))
 }
@@ -711,6 +1002,43 @@ mod tests {
                 json!({"op": "import_reauth_complete", "requirement_id": "rq-1"}),
                 "import.reauth.complete",
             ),
+            (
+                json!({"op": "document_list", "document_type": "plan"}),
+                "document.list",
+            ),
+            (
+                json!({"op": "document_lineage", "document_id": "doc-1"}),
+                "document.lineage",
+            ),
+            (
+                json!({"op": "connector_account_list"}),
+                "connector.account.list",
+            ),
+            (
+                json!({"op": "connector_account_status", "account_id": "gh-work", "probe": true}),
+                "connector.account.status",
+            ),
+            (
+                json!({"op": "connector_sync_run", "resource": "github_project:PVT_demo"}),
+                "connector.sync.run",
+            ),
+            (json!({"op": "stack_list"}), "stack.list"),
+            (
+                json!({"op": "handoff_plan", "workflow_id": "wf-1", "target_instance_id": "claude-max"}),
+                "provider.handoff.plan",
+            ),
+            (
+                json!({"op": "stack_merge", "stack_id": "s1", "confirmed": true}),
+                "stack.merge",
+            ),
+            (
+                json!({"op": "linear_doc_publish", "linear_project_id": "p1", "document_id": "doc-1"}),
+                "tracker.linear.doc.publish",
+            ),
+            (
+                json!({"op": "linear_doc_reconcile", "publication_id": "pub-1"}),
+                "tracker.linear.doc.reconcile",
+            ),
         ];
         for (raw, method) in cases {
             let parsed = op(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
@@ -743,6 +1071,57 @@ mod tests {
         let rows =
             op(json!({"op": "diff_page", "checkpoint_id": "c", "max_rows": 999999})).unwrap();
         assert_eq!(plan(&rows).unwrap().1["max_rows"], json!(2000));
+    }
+
+    #[test]
+    fn connector_and_document_ops_are_validated() {
+        let both =
+            op(json!({"op": "document_lineage", "document_id": "d", "issue_id": "i"})).unwrap();
+        assert!(plan(&both).is_err(), "exactly one lineage anchor");
+        let none = op(json!({"op": "document_lineage"})).unwrap();
+        assert!(plan(&none).is_err());
+        let kind = op(json!({"op": "document_list", "document_type": "novel"})).unwrap();
+        assert!(plan(&kind).is_err(), "only the 17 typed kinds");
+        let sel = op(json!({"op": "connector_sync_run", "resource": "linear; rm -rf"})).unwrap();
+        assert!(plan(&sel).is_err());
+        let conn = op(json!({"op": "connector_account_list", "kind": "svn"})).unwrap();
+        assert!(plan(&conn).is_err());
+        let merge = op(json!({"op": "stack_merge", "stack_id": "s1"})).unwrap();
+        let (_, params) = plan(&merge).unwrap();
+        assert_eq!(
+            params["confirmed"],
+            json!(false),
+            "never implicitly confirmed"
+        );
+        assert!(params["command_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(DOCUMENT_TYPES.len(), 17);
+    }
+
+    #[test]
+    fn reading_room_publish_is_local_and_idempotent() {
+        let digest_hex = "a".repeat(64);
+        let publish = op(json!({
+            "op": "lawh_publish_document",
+            "document": {"document_id": "doc-7", "document_type": "plan", "revision": 3,
+                         "digest": format!("sha256:{digest_hex}"), "body": {"summary": "x"}}
+        }))
+        .unwrap();
+        let (method, params) = plan(&publish).unwrap();
+        assert_eq!(method, "lawh.publish_document");
+        assert_eq!(params["destination"], json!("local"));
+        assert_eq!(params["idempotency_key"], json!("desktop:doc-7:3"));
+        let raw_body = op(json!({
+            "op": "lawh_publish_document",
+            "document": {"document_id": "d", "document_type": "plan", "digest": digest_hex, "body": "text"}
+        }))
+        .unwrap();
+        assert!(plan(&raw_body).is_err(), "body must be an object");
+        let bad_digest = op(json!({
+            "op": "lawh_publish_document",
+            "document": {"document_id": "d", "document_type": "plan", "digest": "zz", "body": {}}
+        }))
+        .unwrap();
+        assert!(plan(&bad_digest).is_err());
     }
 
     #[test]

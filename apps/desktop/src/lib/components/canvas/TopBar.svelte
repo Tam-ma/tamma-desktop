@@ -6,7 +6,6 @@
   import { attachCommand, isHandoffId } from "../../shell/handoff";
   import { openInTerminal } from "../../shell/actions";
   import Icon from "../primitives/Icon.svelte";
-  import AutonomyDial from "./AutonomyDial.svelte";
   import QuotaPill from "./QuotaPill.svelte";
 
   const project = $derived(daemon.activeProject);
@@ -79,7 +78,6 @@
         <Icon name="terminal" size={13} /><span class="hidden @[56rem]:inline">Open in terminal</span>
       </button>
     {/if}
-    <AutonomyDial />
     <QuotaPill />
     <div class="ml-1 flex items-center gap-0.5 border-l border-border pl-2" role="group" aria-label="Pane toggles">
       <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Left nav · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>

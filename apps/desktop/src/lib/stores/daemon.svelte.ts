@@ -10,7 +10,7 @@
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
 import type { StudioConfig } from "../config/studio";
-import type { CommandArgs, CommandName, CommandResult, DaemonEvent, Receipt, SubThread } from "../ipc/types";
+import type { CommandArgs, CommandName, CommandResult, DaemonEvent, PolicySurface, Receipt, SubThread } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
 import { applyBatch, initialDaemonState, type DaemonState, type Effect } from "./reducer";
 
@@ -161,8 +161,9 @@ export class DaemonStore {
     return this.request("subthread_steer", { subThreadId, text });
   }
 
-  setAutonomy(value: number): Promise<Receipt> {
-    return this.request("set_autonomy", { value });
+  /** One dial write path for every surface; `surface` tags the audit event. */
+  setAutonomy(value: number, surface?: PolicySurface): Promise<Receipt> {
+    return this.request("set_autonomy", surface ? { value, surface } : { value });
   }
 
   setProjectCompleted(projectId: string, completed: boolean): Promise<Receipt> {

@@ -13,6 +13,7 @@
   import { formatCountdown } from "../../usage/limits";
   import { environmentsOf, USAGE_RANGES } from "../../usage/model";
   import Icon from "../primitives/Icon.svelte";
+  import AccountSwitcher from "../usage/AccountSwitcher.svelte";
   import LimitsTab from "../usage/LimitsTab.svelte";
   import UsageTab from "../usage/UsageTab.svelte";
 
@@ -77,6 +78,7 @@
     {#if ui.usageTab === "usage"}
       <UsageTab {now} />
     {:else}
+      <div class="mb-4"><AccountSwitcher /></div>
       <LimitsTab {now} />
     {/if}
   </div>

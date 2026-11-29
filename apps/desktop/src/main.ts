@@ -5,4 +5,4 @@ import "./app.css";
 const target = document.getElementById("app");
 if (!target) throw new Error("#app mount point missing");
 
-export default mount(App, { target });
+export default mount(App, { target, props: { firstRun: true } });

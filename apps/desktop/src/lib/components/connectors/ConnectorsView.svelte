@@ -1,0 +1,365 @@
+<!--
+  Connectors & Sync (D8-6): multi-account connector health (GitHub, GitLab,
+  Gitea, Linear, Jira, GitHub Projects v2), the visual branch-stack viewer
+  with resumable stack merges, and the proposal-safe document publishing
+  flow (typed Work Document → destination → redacted preview → explicit
+  confirmation → receipt). Every read and write is one typed `daemon_call`
+  op pinned host-side to a single tammad method; governed writes surface the
+  daemon's own `GOVERNANCE.CONFIRMATION_REQUIRED` instead of bypassing it.
+-->
+<script lang="ts">
+  import { announcer } from "../../a11y/announcer.svelte";
+  import {
+    containsSecrets,
+    destinationCapability,
+    flowReduce,
+    healthOf,
+    INITIAL_FLOW,
+    normalizeAccounts,
+    normalizeDocuments,
+    normalizeMerge,
+    normalizeStacks,
+    normalizeStatus,
+    PUBLISH_DESTINATIONS,
+    receiptFromLawh,
+    receiptFromLinear,
+    renderPreview,
+    stackResumable,
+    type AccountStatus,
+    type BranchStack,
+    type ConnectorAccount,
+    type FlowAction,
+    type PublishDestination,
+    type SyncHealth,
+    type WorkDocument,
+  } from "../../connectors/model";
+  import { i18n } from "../../i18n/i18n.svelte";
+  import type { DaemonOp } from "../../ipc/daemon-ops";
+  import { redactSecrets } from "../../redact";
+  import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
+  import { typeName } from "../../lineage/model";
+  import Icon, { type IconName } from "../primitives/Icon.svelte";
+
+  type Tab = "accounts" | "stacks" | "publish";
+  let tab = $state<Tab>("accounts");
+
+  const call = (op: DaemonOp) => daemon.request("daemon_call", { op });
+  const message = (e: unknown) => redactSecrets(e instanceof Error ? e.message : String(e));
+
+  // -- accounts -------------------------------------------------------------------
+  let accounts = $state<ConnectorAccount[] | null>(null);
+  let accountsError = $state<string | null>(null);
+  let statuses = $state<Record<string, AccountStatus>>({});
+  let probing = $state<string | null>(null);
+  let syncing = $state<string | null>(null);
+
+  async function loadAccounts(): Promise<void> {
+    accountsError = null;
+    try {
+      accounts = normalizeAccounts(await call({ op: "connector_account_list" }));
+      for (const a of accounts) void loadStatus(a.id, false);
+    } catch (e) {
+      accounts = [];
+      accountsError = message(e);
+    }
+  }
+  async function loadStatus(id: string, probe: boolean): Promise<void> {
+    if (probe) probing = id;
+    try {
+      statuses[id] = normalizeStatus(await call({ op: "connector_account_status", account_id: id, probe }));
+    } catch (e) {
+      statuses[id] = { probe: { ok: false, reason: message(e) }, sync: [], budget: null, mutations: {} };
+    } finally {
+      if (probe) probing = null;
+    }
+  }
+  async function syncNow(resource: string, accountId: string): Promise<void> {
+    syncing = resource;
+    try {
+      await call({ op: "connector_sync_run", resource, account_id: accountId });
+      await loadStatus(accountId, false);
+      announcer.announce("transport", { state: i18n.t("connectors.synced", { resource }) });
+    } catch (e) {
+      ui.notice = { level: "error", message: message(e) };
+    } finally {
+      syncing = null;
+    }
+  }
+
+  const HEALTH: Record<SyncHealth, { icon: IconName; cls: string }> = {
+    healthy: { icon: "checkCircle", cls: "text-ok" },
+    stale: { icon: "clock", cls: "text-warn" },
+    expired: { icon: "key", cls: "text-danger" },
+    degraded: { icon: "alert", cls: "text-warn" },
+    unknown: { icon: "circleDashed", cls: "text-muted" },
+  };
+
+  // -- stacks -----------------------------------------------------------------------
+  let stacks = $state<BranchStack[] | null>(null);
+  let stacksError = $state<string | null>(null);
+  let merging = $state<string | null>(null);
+  let confirmMerge = $state<string | null>(null);
+  let mergeNote = $state<string | null>(null);
+
+  async function loadStacks(): Promise<void> {
+    stacksError = null;
+    try {
+      stacks = normalizeStacks(await call({ op: "stack_list" }));
+    } catch (e) {
+      stacks = [];
+      stacksError = message(e);
+    }
+  }
+  async function merge(st: BranchStack): Promise<void> {
+    merging = st.id;
+    mergeNote = null;
+    try {
+      const out = normalizeMerge(await call({ op: "stack_merge", stack_id: st.id, confirmed: true }));
+      mergeNote = out.status === "merged" ? i18n.t("connectors.stack.merged", { count: out.reconciled.length }) : i18n.t("connectors.stack.paused", { reason: out.reason ?? "—" });
+      if (out.stack && stacks) stacks = stacks.map((x) => (x.id === out.stack?.id ? out.stack : x));
+      announcer.announce("workflow", { name: st.name, status: out.status });
+    } catch (e) {
+      mergeNote = message(e);
+    } finally {
+      merging = null;
+      confirmMerge = null;
+    }
+  }
+
+  // -- publishing -----------------------------------------------------------------
+  let documents = $state<WorkDocument[] | null>(null);
+  let docsError = $state<string | null>(null);
+  let flow = $state(INITIAL_FLOW);
+  let linearProject = $state("tamma-desktop");
+  const dispatch = (a: FlowAction) => (flow = flowReduce(flow, a));
+  const selectedDoc = $derived(documents?.find((d) => d.id === flow.documentId) ?? null);
+  const preview = $derived(selectedDoc && flow.destination ? renderPreview(selectedDoc, flow.destination) : []);
+
+  async function loadDocuments(): Promise<void> {
+    docsError = null;
+    try {
+      documents = normalizeDocuments(await call({ op: "document_list", limit: 100 }));
+    } catch (e) {
+      documents = [];
+      docsError = message(e);
+    }
+  }
+  async function publish(): Promise<void> {
+    const doc = selectedDoc;
+    const dest = flow.destination;
+    // Fail closed: never send a document whose preview had to be redacted.
+    if (doc && containsSecrets(doc)) return;
+    dispatch({ type: "publish" });
+    if (flow.step !== "publishing" || !doc || !dest) return;
+    try {
+      if (dest === "linear") {
+        const raw = await call({ op: "linear_doc_publish", linear_project_id: linearProject.trim(), document_id: doc.id, title: doc.title, confirmed: true });
+        dispatch({ type: "receipt", receipt: receiptFromLinear(raw, Date.now()) });
+      } else if (dest === "reading_room") {
+        const raw = await call({ op: "lawh_publish_document", document: { document_id: doc.id, document_type: doc.type, schema_version: doc.schemaVersion, revision: doc.revision, digest: doc.digest, title: doc.title, body: doc.body } });
+        dispatch({ type: "receipt", receipt: receiptFromLawh(raw, Date.now()) });
+      }
+      announcer.announce("workflow", { name: doc.title, status: i18n.t("connectors.publish.published") });
+    } catch (e) {
+      dispatch({ type: "fail", error: message(e) });
+      announcer.announce("error", { message: message(e) });
+    }
+  }
+
+  $effect(() => {
+    if (daemon.connection.phase !== "connected") return;
+    if (tab === "accounts" && accounts === null) void loadAccounts();
+    if (tab === "stacks" && stacks === null) void loadStacks();
+    if (tab === "publish") {
+      if (documents === null) void loadDocuments();
+      if (accounts === null) void loadAccounts();
+    }
+  });
+
+  const TABS: { id: Tab; icon: IconName }[] = [
+    { id: "accounts", icon: "key" },
+    { id: "stacks", icon: "layers" },
+    { id: "publish", icon: "upload" },
+  ];
+  const DEST_ICON: Record<PublishDestination, IconName> = { linear: "ticket", reading_room: "book", forge: "branch" };
+</script>
+
+<div class="mx-auto flex max-w-5xl flex-col gap-4 p-5" data-testid="connectors-view">
+  <div class="seg self-start" role="tablist" aria-label={i18n.t("connectors.tabs")}>
+    {#each TABS as t (t.id)}
+      <button type="button" role="tab" aria-selected={tab === t.id} onclick={() => (tab = t.id)} data-testid="connectors-tab-{t.id}"><Icon name={t.icon} size={13} />{i18n.t(`connectors.tab.${t.id}`)}</button>
+    {/each}
+  </div>
+
+  {#if tab === "accounts"}
+    <section aria-labelledby="conn-accounts-title" class="flex flex-col gap-2">
+      <h2 id="conn-accounts-title" class="text-sm font-semibold">{i18n.t("connectors.accounts.title")}</h2>
+      {#if accountsError}<p class="text-xs text-warn" role="alert">{i18n.t("connectors.loadError", { reason: accountsError })}</p>{/if}
+      {#if accounts === null}
+        <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>
+      {:else}
+        <ul class="flex flex-col gap-2">
+          {#each accounts as a (a.id)}
+            {@const st = statuses[a.id] ?? null}
+            {@const h = healthOf(a, st)}
+            <li class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-{a.id}" data-health={h}>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="chip !h-5 font-mono text-[10px]">{i18n.t(`connectors.kind.${a.kind}`)}</span>
+                <span class="font-medium">{a.id}</span>
+                <span class="text-muted">{a.login}@{a.host}</span>
+                <span class="ms-auto flex items-center gap-1 {HEALTH[h].cls}"><Icon name={HEALTH[h].icon} size={13} />{i18n.t(`connectors.health.${h}`)}</span>
+              </div>
+              {#if !a.writable}<p class="text-[11px] text-muted">{i18n.t("connectors.readOnly", { reason: a.writeReason ?? "—" })}</p>{/if}
+              {#if st?.probe && !st.probe.ok}<p class="text-[11px] text-danger">{st.probe.reason}</p>{/if}
+              {#if st}
+                <div class="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+                  {#each st.sync as c (c.resource)}
+                    <span class="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 {c.stale ? 'text-warn' : ''}">
+                      <span class="font-mono">{c.resource}</span>· {c.syncedAt ? i18n.t("connectors.syncedAt", { time: i18n.time(c.syncedAt) }) : i18n.t("connectors.neverSynced")}
+                      <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing === c.resource} onclick={() => void syncNow(c.resource, a.id)}>{syncing === c.resource ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                    </span>
+                  {/each}
+                  {#if st.budget}<span>{i18n.t("connectors.budget", { remaining: st.budget.remaining, limit: st.budget.limit })}</span>{/if}
+                  {#if (st.mutations["quarantined"] ?? 0) > 0}<span class="text-warn">{i18n.t("connectors.quarantined", { count: st.mutations["quarantined"] ?? 0 })}</span>{/if}
+                </div>
+              {/if}
+              <button type="button" class="btn btn-sm self-start" disabled={probing === a.id} onclick={() => void loadStatus(a.id, true)}>{probing === a.id ? i18n.t("connectors.probing") : i18n.t("connectors.probe")}</button>
+            </li>
+          {:else}
+            <li class="card flex flex-col items-center gap-2 p-8 text-center text-xs text-muted" data-testid="connectors-empty">
+              <Icon name="key" size={24} class="text-faint" />
+              <h3 class="text-sm font-semibold text-fg">{i18n.t("connectors.emptyTitle")}</h3>
+              {i18n.t("connectors.emptyBody")}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {:else if tab === "stacks"}
+    <section aria-labelledby="conn-stacks-title" class="flex flex-col gap-2">
+      <h2 id="conn-stacks-title" class="text-sm font-semibold">{i18n.t("connectors.stacks.title")}</h2>
+      {#if stacksError}<p class="text-xs text-warn" role="alert">{i18n.t("connectors.loadError", { reason: stacksError })}</p>{/if}
+      {#if mergeNote}<p class="text-xs text-muted" role="status" data-testid="merge-note">{mergeNote}</p>{/if}
+      {#if stacks === null}
+        <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>
+      {:else}
+        {#each stacks as st (st.id)}
+          <article class="card p-3 text-xs" data-testid="stack-{st.id}" data-status={st.status}>
+            <div class="flex flex-wrap items-center gap-2">
+              <Icon name="layers" size={14} class="text-accent" />
+              <h3 class="font-semibold">{st.name}</h3>
+              <span class="font-mono text-muted">{st.repo}</span>
+              <span class="chip !h-5 text-[10px]">{i18n.t(`connectors.stack.status.${st.status === "merged" || st.status === "interrupted" || st.status === "paused" ? st.status : "open"}`)}</span>
+            </div>
+            <ol class="mt-3 flex flex-col gap-1" aria-label={i18n.t("connectors.stack.legs")}>
+              <li class="flex items-center gap-2 font-mono text-muted"><Icon name="branch" size={12} />{st.trunk}</li>
+              {#each st.legs as leg (leg.branch)}
+                <li class="flex items-center gap-2" style:padding-inline-start="{(leg.position + 1) * 14}px" data-testid="leg-{leg.branch}" data-merge={leg.mergeState}>
+                  <Icon name={leg.mergeState === "merged" ? "merge" : "branch"} size={12} class={leg.mergeState === "merged" ? "text-ok" : "text-muted"} />
+                  <span class="font-mono">{leg.branch}</span>
+                  {#if leg.pr !== null}<span class="chip !h-5 text-[10px]">PR #{leg.pr}</span>{/if}
+                  <span class="text-[11px] {leg.mergeState === 'merged' ? 'text-ok' : 'text-muted'}">{i18n.t(leg.mergeState === "merged" ? "connectors.leg.merged" : "connectors.leg.pending")}</span>
+                  <span class="ms-auto font-mono text-[10.5px] text-faint">{leg.tip}</span>
+                </li>
+              {/each}
+            </ol>
+            {#if st.status !== "merged"}
+              <div class="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-2">
+                {#if confirmMerge === st.id}
+                  <span class="text-warn">{i18n.t("connectors.stack.confirm", { count: st.legs.filter((l) => l.mergeState !== "merged").length })}</span>
+                  <button type="button" class="btn btn-sm btn-primary" disabled={merging === st.id} onclick={() => void merge(st)} data-testid="stack-merge-confirm">{i18n.t("connectors.stack.confirmAction")}</button>
+                  <button type="button" class="btn btn-sm" onclick={() => (confirmMerge = null)}>{i18n.t("common.cancel")}</button>
+                {:else}
+                  <button type="button" class="btn btn-sm" onclick={() => (confirmMerge = st.id)} data-testid="stack-merge">{stackResumable(st) ? i18n.t("connectors.stack.resume") : i18n.t("connectors.stack.merge")}</button>
+                  {#if stackResumable(st)}<span class="text-[11px] text-muted">{i18n.t("connectors.stack.resumeNote")}</span>{/if}
+                {/if}
+              </div>
+            {/if}
+          </article>
+        {:else}
+          <div class="card flex flex-col items-center gap-2 p-8 text-center text-xs text-muted" data-testid="stacks-empty">
+            <Icon name="layers" size={24} class="text-faint" />
+            <h3 class="text-sm font-semibold text-fg">{i18n.t("connectors.stacks.emptyTitle")}</h3>
+            {i18n.t("connectors.stacks.emptyBody")}
+          </div>
+        {/each}
+      {/if}
+    </section>
+  {:else}
+    <section aria-labelledby="conn-publish-title" class="flex flex-col gap-3" data-testid="publish-flow" data-step={flow.step}>
+      <h2 id="conn-publish-title" class="text-sm font-semibold">{i18n.t("connectors.publish.title")}</h2>
+      <ol class="flex flex-wrap gap-1.5 text-[11px]" aria-label={i18n.t("connectors.publish.steps")}>
+        {#each ["select", "destination", "preview", "receipt"] as const as s (s)}
+          <li class="chip {flow.step === s || (s === 'receipt' && flow.step === 'publishing') ? 'border-accent text-accent' : ''}">{i18n.t(`connectors.publish.step.${s}`)}</li>
+        {/each}
+      </ol>
+      {#if docsError}<p class="text-xs text-warn" role="alert">{i18n.t("connectors.loadError", { reason: docsError })}</p>{/if}
+
+      {#if flow.step === "select"}
+        {#if documents === null}
+          <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>
+        {:else}
+          <ul class="grid gap-1.5 sm:grid-cols-2">
+            {#each documents as d (d.id)}
+              <li>
+                <button type="button" class="card flex w-full items-center gap-2 p-2.5 text-start text-xs hover:border-border-strong" onclick={() => dispatch({ type: "select", documentId: d.id })} data-testid="publish-doc-{d.id}">
+                  <span class="chip !h-5 text-[10px]">{typeName(d.type)}</span>
+                  <span class="min-w-0 flex-1 truncate">{d.title}</span>
+                  <span class="text-[10.5px] {d.state === 'accepted' ? 'text-ok' : 'text-muted'}">{d.state} · r{d.revision}</span>
+                </button>
+              </li>
+            {:else}
+              <li class="text-xs text-muted">{i18n.t("connectors.publish.noDocs")}</li>
+            {/each}
+          </ul>
+        {/if}
+      {:else if flow.step === "destination" && selectedDoc}
+        <p class="text-xs">{i18n.t("connectors.publish.chosen", { title: selectedDoc.title, revision: selectedDoc.revision })}</p>
+        <div class="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label={i18n.t("connectors.publish.destination")}>
+          {#each PUBLISH_DESTINATIONS as dest (dest)}
+            {@const cap = destinationCapability(dest, accounts ?? [])}
+            <button type="button" role="radio" aria-checked={false} class="card flex flex-col items-start gap-1 p-3 text-start text-xs {cap.available ? 'hover:border-border-strong' : 'opacity-60'}" disabled={!cap.available} onclick={() => dispatch({ type: "destination", destination: dest })} data-testid="publish-dest-{dest}">
+              <span class="flex items-center gap-1.5 font-medium"><Icon name={DEST_ICON[dest]} size={14} />{i18n.t(`connectors.dest.${dest}`)}</span>
+              {#if cap.reasonKey}<span class="text-[11px] text-muted">{i18n.t(cap.reasonKey as "connectors.publish.forgeUnavailable")}</span>{/if}
+            </button>
+          {/each}
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => dispatch({ type: "back" })}>{i18n.t("common.back")}</button>
+      {:else if (flow.step === "preview" || flow.step === "publishing") && selectedDoc && flow.destination}
+        {#if flow.destination === "linear"}
+          <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("connectors.publish.linearProject")}</span><input class="field !h-7 !w-56 font-mono" bind:value={linearProject} /></label>
+        {/if}
+        <div class="rounded-lg border border-border bg-bg font-mono text-[11px] leading-5" data-testid="publish-preview" dir="ltr">
+          {#each preview as line, i (i)}
+            <div class="flex {line.kind === 'add' ? 'bg-ok/10' : ''}"><span class="w-5 shrink-0 text-center text-faint select-none">{line.kind === "add" ? "+" : ""}</span><span class="min-w-0 flex-1 pe-3 break-all whitespace-pre-wrap">{line.text}</span></div>
+          {/each}
+        </div>
+        <p class="text-[11px] text-muted">{i18n.t("connectors.publish.redacted")}</p>
+        {#if selectedDoc && containsSecrets(selectedDoc)}<p class="text-[11px] text-warn" role="alert" data-testid="publish-blocked">{i18n.t("connectors.publish.blocked")}</p>{/if}
+        <label class="flex items-start gap-2 text-xs">
+          <input type="checkbox" class="mt-0.5" checked={flow.confirmed} onchange={(e) => dispatch({ type: "confirm", confirmed: e.currentTarget.checked })} data-testid="publish-confirm" />
+          {i18n.t("connectors.publish.confirm", { destination: i18n.t(`connectors.dest.${flow.destination}`) })}
+        </label>
+        <div class="flex gap-2">
+          <button type="button" class="btn btn-sm btn-ghost" onclick={() => dispatch({ type: "back" })}>{i18n.t("common.back")}</button>
+          <button type="button" class="btn btn-sm btn-primary" disabled={!flow.confirmed || flow.step === "publishing" || (selectedDoc !== null && containsSecrets(selectedDoc))} onclick={() => void publish()} data-testid="publish-go">
+            <Icon name="upload" size={13} />{flow.step === "publishing" ? i18n.t("connectors.publish.publishing") : i18n.t("connectors.publish.go")}
+          </button>
+        </div>
+      {:else if flow.step === "receipt" && flow.receipt}
+        <div class="card flex flex-col gap-1 p-3 text-xs" role="status" data-testid="publish-receipt">
+          <p class="flex items-center gap-1.5 font-semibold text-ok"><Icon name="checkCircle" size={14} />{i18n.t("connectors.publish.receipt")}</p>
+          <p>{i18n.t("connectors.publish.receiptBody", { destination: i18n.t(`connectors.dest.${flow.receipt.destination}`), status: flow.receipt.status, reference: flow.receipt.reference, time: i18n.time(flow.receipt.at) })}</p>
+          <div class="mt-1 flex gap-2">
+            {#if flow.receipt.destination === "reading_room"}<button type="button" class="btn btn-sm" onclick={() => ui.openView("inbox")}>{i18n.t("connectors.publish.openReadingRoom")}</button>{/if}
+            <button type="button" class="btn btn-sm btn-ghost" onclick={() => dispatch({ type: "reset" })}>{i18n.t("connectors.publish.another")}</button>
+          </div>
+        </div>
+      {:else if flow.step === "error"}
+        <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert" data-testid="publish-error">{flow.error}</p>
+        <button type="button" class="btn btn-sm self-start" onclick={() => dispatch({ type: "back" })}>{i18n.t("connectors.publish.recover")}</button>
+      {/if}
+    </section>
+  {/if}
+</div>

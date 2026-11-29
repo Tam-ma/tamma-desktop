@@ -1,58 +1,118 @@
 <!--
-  Autonomy Dial (70–100). A dial change is a daemon policy change: the shown
-  value is the daemon's committed value; dragging only previews until commit.
-  Ticks mark where always-escalate-adjacent classes become auto-allowed; the
-  hard always-escalate floor (force-push, prod deploy) never moves.
+  Autonomy Dial (D6-2), the status bar's permanent trust control. One click or
+  ⌘L opens the popover; it closes with snap and returns focus to the trigger.
+  The shown value is ALWAYS the daemon's committed value (a drag only previews,
+  and a pending write is labelled as such). Tick marks and the effect summary
+  are two renderings of one action-catalog read model (`lib/policy/dial.ts`),
+  so the floor can never be visually lied about. Running workflows re-read
+  policy at their next gate; the popover says so instead of pretending.
 -->
 <script lang="ts">
   import { Popover, Slider } from "bits-ui";
+  import { announcer } from "../../a11y/announcer.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
   import { AUTONOMY_MAX, AUTONOMY_MIN } from "../../ipc/types";
+  import { affectedWorkflows, clampDial, effectSummary, latestChanges, nextUnlock, stepDial, ticksFor } from "../../policy/dial";
   import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  const TICKS = [
-    { at: 75, label: "Reviews auto-accepted" },
-    { at: 85, label: "Dependency bumps" },
-    { at: 95, label: "Merges to main" },
-  ] as const;
-
   let draft = $state<number | null>(null);
+  let pending = $state<number | null>(null);
+  let typed = $state("");
   let error = $state<string | null>(null);
-  const shown = $derived(draft ?? daemon.state.autonomy);
-  const effect = $derived(
-    TICKS.filter((t) => shown >= t.at)
-      .map((t) => t.label)
-      .join(" · ") || "Every gate asks you",
-  );
-  const pos = (v: number) => ((v - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100;
+  let showHistory = $state(false);
+
+  const committed = $derived(daemon.state.autonomy);
+  const shown = $derived(draft ?? committed);
+  const catalog = $derived(daemon.state.actionCatalog);
+  const ticks = $derived(ticksFor(catalog, shown));
+  const summary = $derived(effectSummary(catalog, shown));
+  const next = $derived(nextUnlock(catalog, shown));
+  const running = $derived(affectedWorkflows(daemon.state.projects));
+  const history = $derived(latestChanges(daemon.state.policyHistory, 12));
+
+  $effect(() => {
+    // Keep the typed field in step with the committed value when not editing.
+    if (draft === null) typed = String(committed);
+  });
 
   async function commit(value: number): Promise<void> {
+    const v = clampDial(value);
     error = null;
+    if (v === committed) {
+      draft = null;
+      return;
+    }
+    pending = v;
     try {
-      const receipt = await daemon.setAutonomy(value);
-      if (receipt.state !== "committed") error = receipt.reason ?? "change was not committed";
+      const receipt = await daemon.setAutonomy(v, "status-bar");
+      if (receipt.state !== "committed") {
+        error = receipt.reason ?? i18n.t("dial.notCommitted");
+        announcer.announce("error", { message: error });
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
+      announcer.announce("error", { message: error });
     } finally {
+      pending = null;
       draft = null;
+    }
+  }
+
+  function onSliderKey(e: KeyboardEvent): void {
+    // Shift+Arrow steps by 5 (bits-ui handles plain arrows ±1).
+    if (!e.shiftKey) return;
+    const v = stepDial(shown, e.key, true);
+    if (v === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void commit(v);
+  }
+
+  function onTyped(e: SubmitEvent): void {
+    e.preventDefault();
+    const v = Number.parseInt(typed, 10);
+    if (!Number.isFinite(v) || v < AUTONOMY_MIN || v > AUTONOMY_MAX) {
+      error = i18n.t("dial.rangeError", { min: AUTONOMY_MIN, max: AUTONOMY_MAX });
+      return;
+    }
+    void commit(v);
+  }
+
+  function surfaceLabel(s: string): string {
+    switch (s) {
+      case "status-bar":
+        return i18n.t("dial.surface.statusBar");
+      case "welcome":
+        return i18n.t("dial.surface.welcome");
+      case "settings":
+        return i18n.t("dial.surface.settings");
+      default:
+        return i18n.t("dial.surface.desktop");
     }
   }
 </script>
 
-<Popover.Root>
+<Popover.Root bind:open={ui.dialOpen}>
   <Popover.Trigger
-    class="flex h-8 items-center gap-2 rounded-lg border border-border px-2.5 text-xs transition-colors hover:bg-surface-2 data-[state=open]:border-border-strong data-[state=open]:bg-raised"
-    aria-label="Autonomy dial {daemon.state.autonomy}"
+    class="flex h-6 items-center gap-1.5 rounded-md px-2 text-[11.5px] transition-colors hover:bg-surface-2 data-[state=open]:bg-raised"
+    aria-label={i18n.t("dial.trigger", { value: committed })}
+    data-testid="dial-trigger"
   >
-    <Icon name="sliders" size={14} class="text-muted" />
-    <span class="hidden text-muted @[44rem]:inline">Dial</span>
-    <span class="font-mono font-semibold tabular-nums">{daemon.state.autonomy}</span>
+    <Icon name="sliders" size={13} class="text-muted" />
+    <span class="text-muted">{i18n.t("dial.short")}</span>
+    <span class="font-mono font-semibold tabular-nums">{committed}</span>
+    <span class="relative h-1 w-10 overflow-hidden rounded-full bg-raised" aria-hidden="true">
+      <span class="absolute inset-y-0 start-0 bg-accent" style:width="{((committed - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100}%"></span>
+    </span>
+    {#if pending !== null}<span class="text-[10px] text-warn">{i18n.t("dial.pending")}</span>{/if}
   </Popover.Trigger>
   <Popover.Portal>
-    <Popover.Content sideOffset={8} align="end" class="z-50 w-80 rounded-xl border border-border bg-surface p-4 text-xs shadow-[var(--shadow-pop)]">
+    <Popover.Content side="top" sideOffset={8} align="start" class="z-50 w-[22rem] rounded-xl border border-border bg-surface p-4 text-xs shadow-[var(--shadow-pop)]" data-testid="dial-popover">
       <div class="mb-3 flex items-baseline justify-between">
-        <span class="text-sm font-semibold">Autonomy Dial</span>
-        <span class="font-mono text-2xl font-semibold tabular-nums" aria-live="polite">{shown}</span>
+        <span class="text-sm font-semibold">{i18n.t("dial.title")}</span>
+        <span class="font-mono text-2xl font-semibold tabular-nums">{shown}</span>
       </div>
       <Slider.Root
         type="single"
@@ -62,19 +122,65 @@
         value={shown}
         onValueChange={(v) => (draft = v)}
         onValueCommit={(v) => void commit(v)}
+        onkeydowncapture={onSliderKey}
         class="relative flex h-6 w-full touch-none items-center select-none"
       >
         <span class="relative h-1.5 w-full grow rounded-full bg-raised">
           <Slider.Range class="absolute h-full rounded-full bg-accent" />
         </span>
-        {#each TICKS as t (t.at)}
-          <span class="pointer-events-none absolute top-1/2 h-3 w-0.5 -translate-y-1/2 rounded bg-border-strong" style:left="{pos(t.at)}%" title={t.label}></span>
+        {#each ticks as tk (tk.at)}
+          <span class="pointer-events-none absolute top-1/2 h-3 w-0.5 -translate-y-1/2 rounded {tk.reached ? 'bg-accent-2' : 'bg-border-strong'}" style:inset-inline-start="{tk.pos}%" data-testid="dial-tick" data-at={tk.at}></span>
         {/each}
-        <Slider.Thumb index={0} aria-label="Autonomy" class="block size-4.5 rounded-full border-2 border-accent bg-bg shadow" />
+        <Slider.Thumb index={0} aria-label={i18n.t("dial.slider")} aria-valuetext={i18n.t("dial.valuetext", { value: shown })} class="block size-4.5 rounded-full border-2 border-accent bg-bg shadow" />
       </Slider.Root>
-      <div class="mt-1.5 flex justify-between text-[11px] text-muted"><span>70 · ask more</span><span>100 · autonomous</span></div>
-      <p class="mt-3 rounded-lg bg-surface-2 px-2.5 py-2"><span class="text-muted">At {shown}:</span> {effect}</p>
-      <p class="mt-2 flex items-start gap-1.5 text-muted"><Icon name="lock" size={13} class="mt-px" />Always-escalate actions (force-push, prod deploy, secret reads) ask at every setting.</p>
+      <div class="mt-1.5 flex justify-between text-[11px] text-muted"><span>{i18n.t("dial.min")}</span><span>{i18n.t("dial.max")}</span></div>
+
+      <form class="mt-2 flex items-center gap-2" onsubmit={onTyped}>
+        <label class="text-[11px] text-muted" for="dial-typed">{i18n.t("dial.typed")}</label>
+        <input id="dial-typed" class="field !h-7 !w-16 font-mono" inputmode="numeric" bind:value={typed} onfocus={() => (draft = draft ?? committed)} onblur={() => (draft = null)} />
+        <button type="submit" class="btn btn-sm">{i18n.t("dial.set")}</button>
+      </form>
+
+      {#if summary.unavailable}
+        <p class="mt-3 rounded-lg bg-surface-2 px-2.5 py-2 text-muted" data-testid="dial-catalog-unavailable">{i18n.t("dial.catalogUnavailable")}</p>
+      {:else}
+        <p class="mt-3 rounded-lg bg-surface-2 px-2.5 py-2" data-testid="dial-effect">
+          <span class="text-muted">{i18n.t("dial.at", { value: shown })}</span>
+          {summary.auto.length ? i18n.t("dial.autoList", { list: summary.auto.join(" · ") }) : i18n.t("dial.everyGate")}
+          {#if summary.escalate.length}<span class="text-muted"> — {i18n.t("dial.escalateList", { list: summary.escalate.join(" · ") })}</span>{/if}
+        </p>
+        <ul class="mt-2 flex flex-col gap-1" aria-label={i18n.t("dial.ticksLabel")}>
+          {#each ticks as tk (tk.at)}
+            <li class="flex items-center gap-2"><span class="w-7 font-mono tabular-nums text-muted">{tk.at}</span><Icon name={tk.reached ? "checkCircle" : "circleDashed"} size={12} class={tk.reached ? "text-ok" : "text-faint"} /><span>{tk.labels.join(" · ")}</span></li>
+          {/each}
+        </ul>
+        {#if next}<p class="mt-2 text-muted">{i18n.t("dial.next", { at: next.at, list: next.labels.join(" · ") })}</p>{/if}
+        {#if summary.floor.length}
+          <p class="mt-2 flex items-start gap-1.5 text-muted" data-testid="dial-floor"><Icon name="lock" size={13} class="mt-px shrink-0" />{i18n.t("dial.floor", { list: summary.floor.join(" · ") })}</p>
+        {/if}
+      {/if}
+
+      <p class="mt-2 flex items-start gap-1.5 rounded-lg border border-border px-2.5 py-2 text-muted" data-testid="dial-midrun">
+        <Icon name="activity" size={13} class="mt-px shrink-0" />
+        <span>{i18n.t("dial.midRun")}{#if running.length} {i18n.t("dial.runningNow", { list: running.join(", ") })}{/if}</span>
+      </p>
+
+      <button type="button" class="btn btn-sm btn-ghost mt-2" aria-expanded={showHistory} onclick={() => (showHistory = !showHistory)}>
+        <Icon name="clock" size={13} />{i18n.t("dial.history", { count: daemon.state.policyHistory.length })}
+      </button>
+      {#if showHistory}
+        <ol class="mt-1 max-h-40 overflow-y-auto" aria-label={i18n.t("dial.historyLabel")} data-testid="dial-history">
+          {#each history as c (c.id)}
+            <li class="flex items-center gap-2 py-0.5 font-mono text-[11px]">
+              <span class="text-faint">{i18n.time(c.at)}</span>
+              <span>{c.old ?? "—"} → {c.new}</span>
+              <span class="ms-auto font-sans text-muted">{surfaceLabel(c.surface)} · {c.actor}</span>
+            </li>
+          {:else}
+            <li class="py-1 text-muted">{i18n.t("dial.historyEmpty")}</li>
+          {/each}
+        </ol>
+      {/if}
       {#if error}<p class="mt-2 text-danger" role="alert">{error}</p>{/if}
     </Popover.Content>
   </Popover.Portal>

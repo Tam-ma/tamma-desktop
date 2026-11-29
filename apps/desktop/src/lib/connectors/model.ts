@@ -1,0 +1,326 @@
+/**
+ * D8-6 connector, branch-stack and publication normalizers. Daemon payloads
+ * are untrusted: every reader is defensive, credentials never survive
+ * normalization (only the vault backend name), and the publish flow is a
+ * small explicit state machine that cannot reach `publishing` without a
+ * rendered preview and an explicit human confirmation.
+ */
+import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import { redactSecrets, redactValue } from "../redact";
+
+export type ConnectorKind = "github" | "gitlab" | "gitea" | "linear" | "jira" | "github_projects";
+export const CONNECTOR_KINDS: readonly ConnectorKind[] = ["github", "gitlab", "gitea", "linear", "jira", "github_projects"];
+
+export type SyncHealth = "healthy" | "stale" | "expired" | "degraded" | "unknown";
+
+export interface ConnectorAccount {
+  id: string;
+  kind: ConnectorKind;
+  host: string;
+  login: string;
+  authStatus: string;
+  status: string;
+  writable: boolean;
+  writeReason: string | null;
+  generation: number;
+  updatedAt: string;
+}
+
+export interface AccountStatus {
+  probe: { ok: boolean; reason: string | null } | null;
+  sync: { resource: string; syncedAt: number | null; stale: boolean }[];
+  budget: { remaining: number; limit: number } | null;
+  mutations: Record<string, number>;
+}
+
+export function normalizeAccounts(raw: unknown): ConnectorAccount[] {
+  return arr(obj(raw)["accounts"]).flatMap((a) => {
+    const o = obj(a);
+    const kind = s(o["kind"]) as ConnectorKind;
+    if (!CONNECTOR_KINDS.includes(kind)) return [];
+    const write = obj(obj(obj(o["capabilities"])["operations"])["write"]);
+    return [
+      {
+        id: s(o["account_id"]),
+        kind,
+        host: s(o["host"]),
+        login: s(obj(o["principal"])["login"]),
+        authStatus: s(o["auth_status"], "unknown"),
+        status: s(o["status"], "active"),
+        writable: write["writable"] === undefined ? true : b(write["writable"]),
+        writeReason: sOrNull(write["reason"]),
+        generation: n(o["generation"]),
+        updatedAt: s(o["updated_at"]),
+      },
+    ];
+  });
+}
+
+export function normalizeStatus(raw: unknown): AccountStatus {
+  const o = obj(raw);
+  const probe = o["probe"] === null || o["probe"] === undefined ? null : obj(o["probe"]);
+  const budget = obj(o["budget"]);
+  const mutations: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj(o["mutations"]))) if (typeof v === "number") mutations[k] = v;
+  return {
+    probe: probe ? { ok: b(probe["ok"]), reason: sOrNull(probe["reason"]) ? redactSecrets(s(probe["reason"])) : null } : null,
+    sync: arr(o["sync"]).map((c) => {
+      const x = obj(c);
+      const at = Date.parse(s(x["synced_at"]));
+      return { resource: s(x["resource"]), syncedAt: Number.isFinite(at) ? at : null, stale: b(x["stale"]) };
+    }),
+    budget: typeof budget["limit"] === "number" ? { remaining: n(budget["remaining"]), limit: n(budget["limit"]) } : null,
+    mutations,
+  };
+}
+
+/** One honest health word per account (never "healthy" without evidence). */
+export function healthOf(a: ConnectorAccount, st: AccountStatus | null): SyncHealth {
+  if (a.authStatus === "expired" || st?.probe?.ok === false) return "expired";
+  if (!st) return a.authStatus === "ok" ? "unknown" : "degraded";
+  if ((st.mutations["quarantined"] ?? 0) > 0) return "degraded";
+  if (st.sync.some((c) => c.stale)) return "stale";
+  return a.authStatus === "ok" ? "healthy" : "degraded";
+}
+
+// -- Branch stacks ---------------------------------------------------------------
+
+export interface StackLeg {
+  position: number;
+  branch: string;
+  parent: string | null;
+  tip: string;
+  pr: number | null;
+  mergeState: string;
+}
+
+export interface BranchStack {
+  id: string;
+  name: string;
+  trunk: string;
+  status: string;
+  repo: string;
+  accountId: string;
+  generation: number;
+  legs: StackLeg[];
+}
+
+export function normalizeStack(raw: unknown): BranchStack {
+  const o = obj(raw);
+  return {
+    id: s(o["stack_id"]),
+    name: s(o["name"]),
+    trunk: s(o["trunk"], "main"),
+    status: s(o["status"], "unknown"),
+    repo: s(o["repo"]),
+    accountId: s(o["account_id"]),
+    generation: n(o["generation"]),
+    legs: arr(o["legs"])
+      .map((l) => {
+        const x = obj(l);
+        return { position: n(x["position"]), branch: s(x["branch"]), parent: sOrNull(x["parent"]), tip: s(x["tip_oid"]).slice(0, 12), pr: nOrNull(x["pr_number"]), mergeState: s(x["merge_state"], "pending") };
+      })
+      .sort((a, b2) => a.position - b2.position),
+  };
+}
+
+export function normalizeStacks(raw: unknown): BranchStack[] {
+  return arr(obj(raw)["stacks"]).map(normalizeStack);
+}
+
+/** A stack is resumable when a previous merge was interrupted or paused part-way. */
+export function stackResumable(st: BranchStack): boolean {
+  return (st.status === "interrupted" || st.status === "paused") && st.legs.some((l) => l.mergeState !== "merged");
+}
+
+export interface MergeOutcome {
+  status: "merged" | "paused" | "unknown";
+  reason: string | null;
+  reconciled: string[];
+  stack: BranchStack | null;
+}
+
+export function normalizeMerge(raw: unknown): MergeOutcome {
+  const o = obj(raw);
+  const status = s(o["status"]);
+  return {
+    status: status === "merged" || status === "paused" ? status : "unknown",
+    reason: sOrNull(o["reason"]),
+    reconciled: arr(o["reconciled"]).filter((x): x is string => typeof x === "string"),
+    stack: o["stack"] ? normalizeStack(o["stack"]) : null,
+  };
+}
+
+// -- Typed work documents (publication sources) ---------------------------------
+
+export interface WorkDocument {
+  id: string;
+  type: string;
+  revision: number;
+  parentRevision: number | null;
+  schemaVersion: number;
+  digest: string;
+  state: string;
+  title: string;
+  issueId: string;
+  lineageId: string;
+  inputIds: string[];
+  createdAt: number | null;
+  body: Record<string, unknown>;
+}
+
+/** `tamma_workflows::StoredDocument` (envelope in camelCase) → UI row. */
+export function normalizeDocument(raw: unknown): WorkDocument | null {
+  const o = obj(raw);
+  const env = obj(o["envelope"]);
+  const id = s(env["documentId"]);
+  if (!id) return null;
+  const body = obj(env["body"]);
+  const created = Date.parse(s(env["createdAt"]));
+  return {
+    id,
+    type: s(env["documentType"]),
+    revision: n(env["revision"], 1),
+    parentRevision: nOrNull(env["parentRevision"]),
+    schemaVersion: n(env["schemaVersion"], 1),
+    digest: s(env["contentDigest"]),
+    state: s(o["state"], "draft"),
+    title: s(body["title"]) || id,
+    issueId: s(o["issue_id"]),
+    lineageId: s(env["lineageId"]),
+    inputIds: arr(env["inputIds"]).filter((x): x is string => typeof x === "string"),
+    createdAt: Number.isFinite(created) ? created : null,
+    body,
+  };
+}
+
+export function normalizeDocuments(raw: unknown): WorkDocument[] {
+  return arr(obj(raw)["documents"]).flatMap((d) => {
+    const doc = normalizeDocument(d);
+    return doc ? [doc] : [];
+  });
+}
+
+// -- Proposal-safe publishing flow -------------------------------------------------
+
+export type PublishDestination = "linear" | "forge" | "reading_room";
+export const PUBLISH_DESTINATIONS: readonly PublishDestination[] = ["linear", "reading_room", "forge"];
+
+/** Capability reasons for destinations this tammad cannot publish to (honest, never a dead button). */
+export function destinationCapability(dest: PublishDestination, accounts: readonly ConnectorAccount[]): { available: boolean; reasonKey: string | null } {
+  if (dest === "forge") return { available: false, reasonKey: "connectors.publish.forgeUnavailable" };
+  if (dest === "linear") {
+    const linear = accounts.find((a) => a.kind === "linear");
+    if (!linear) return { available: false, reasonKey: "connectors.publish.noLinear" };
+    if (!linear.writable) return { available: false, reasonKey: "connectors.publish.linearReadOnly" };
+  }
+  return { available: true, reasonKey: null };
+}
+
+export type PublishStep = "select" | "destination" | "preview" | "publishing" | "receipt" | "error";
+
+export interface PublishFlow {
+  step: PublishStep;
+  documentId: string | null;
+  destination: PublishDestination | null;
+  /** Explicit human confirmation captured on the preview step. */
+  confirmed: boolean;
+  receipt: PublishReceipt | null;
+  error: string | null;
+}
+
+export interface PublishReceipt {
+  destination: PublishDestination;
+  status: string;
+  reference: string;
+  url: string | null;
+  at: number;
+}
+
+export const INITIAL_FLOW: PublishFlow = { step: "select", documentId: null, destination: null, confirmed: false, receipt: null, error: null };
+
+export type FlowAction =
+  | { type: "select"; documentId: string }
+  | { type: "destination"; destination: PublishDestination }
+  | { type: "confirm"; confirmed: boolean }
+  | { type: "publish" }
+  | { type: "receipt"; receipt: PublishReceipt }
+  | { type: "fail"; error: string }
+  | { type: "back" }
+  | { type: "reset" };
+
+/** Pure transition function; `publish` is refused without a preview + explicit confirmation. */
+export function flowReduce(f: PublishFlow, a: FlowAction): PublishFlow {
+  switch (a.type) {
+    case "select":
+      return { ...INITIAL_FLOW, step: "destination", documentId: a.documentId };
+    case "destination":
+      return f.documentId ? { ...f, step: "preview", destination: a.destination, confirmed: false, error: null } : f;
+    case "confirm":
+      return f.step === "preview" ? { ...f, confirmed: a.confirmed } : f;
+    case "publish":
+      return f.step === "preview" && f.confirmed && f.documentId && f.destination ? { ...f, step: "publishing", error: null } : f;
+    case "receipt":
+      return f.step === "publishing" ? { ...f, step: "receipt", receipt: a.receipt } : f;
+    case "fail":
+      return { ...f, step: "error", error: redactSecrets(a.error), confirmed: false };
+    case "back":
+      if (f.step === "preview" || f.step === "error") return { ...f, step: "destination", confirmed: false, error: null };
+      if (f.step === "destination") return { ...INITIAL_FLOW };
+      return f;
+    case "reset":
+      return { ...INITIAL_FLOW };
+  }
+}
+
+export interface PreviewLine {
+  kind: "add" | "ctx";
+  text: string;
+}
+
+/**
+ * Deterministic, redacted markdown preview of what will be published (the
+ * renderer version is independent of the source schema; D8-6 tech notes).
+ */
+export const PREVIEW_RENDERER_VERSION = 1;
+
+/**
+ * Fail-closed publish guard: the preview is redacted, but the payload must
+ * carry the exact digested body (and tammad renders Linear content itself
+ * from the document id), so a document with credential-shaped content is
+ * refused for every destination rather than published unredacted.
+ */
+export function containsSecrets(doc: Pick<WorkDocument, "title" | "body">): boolean {
+  return redactSecrets(doc.title) !== doc.title || JSON.stringify(redactValue(doc.body)) !== JSON.stringify(doc.body);
+}
+
+export function renderPreview(doc: WorkDocument, dest: PublishDestination): PreviewLine[] {
+  const body = redactValue(doc.body) as Record<string, unknown>;
+  const lines: PreviewLine[] = [
+    { kind: "ctx", text: `<!-- tamma:managed renderer=v${PREVIEW_RENDERER_VERSION} doc=${doc.id} rev=${doc.revision} -->` },
+    { kind: "add", text: `# ${redactSecrets(doc.title)}` },
+    { kind: "add", text: "" },
+    { kind: "add", text: `> ${doc.type} · revision ${doc.revision} · schema v${doc.schemaVersion} · ${doc.state}` },
+    { kind: "add", text: `> digest ${doc.digest.slice(0, 19)}…` },
+    { kind: "add", text: "" },
+  ];
+  for (const [k, v] of Object.entries(body)) {
+    if (k === "title") continue;
+    const text = typeof v === "string" ? v : JSON.stringify(v);
+    lines.push({ kind: "add", text: `**${k}**: ${text.slice(0, 400)}` });
+  }
+  lines.push({ kind: "ctx", text: dest === "linear" ? "<!-- provider-owned text outside managed sections is preserved -->" : "<!-- published to the local Reading Room (opaque-origin sandbox) -->" });
+  return lines;
+}
+
+export function receiptFromLinear(raw: unknown, now: number): PublishReceipt {
+  const o = obj(raw);
+  const p = obj(o["publication"]);
+  return { destination: "linear", status: s(o["status"], "unknown"), reference: s(p["publication_id"]), url: null, at: now };
+}
+
+export function receiptFromLawh(raw: unknown, now: number): PublishReceipt {
+  const o = obj(raw);
+  const url = sOrNull(o["url"]);
+  return { destination: "reading_room", status: `v${n(o["version"], 1)}`, reference: s(o["page"]), url: url && url.startsWith("https://") ? url : null, at: now };
+}

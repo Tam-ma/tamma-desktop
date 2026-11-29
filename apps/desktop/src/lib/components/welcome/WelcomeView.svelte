@@ -1,0 +1,216 @@
+<!--
+  First-run Welcome & local discovery (D6-1). A projection consumer, not a
+  state owner: everything shown comes from the daemon connection,
+  `worktree.list` and the provider accounts; wizard-local state is only the
+  step position and draft choices (resumable, every step skippable). Each
+  source renders an explicit state — checking / ready / unavailable / missing
+  — and never fake progress. The initial dial goes through the SAME policy
+  command as the status bar (`surface: welcome`).
+-->
+<script lang="ts">
+  import { announcer } from "../../a11y/announcer.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
+  import { normalizeWorktrees } from "../../inspect/pr";
+  import { selectTransport } from "../../ipc/select";
+  import { AUTONOMY_MAX, AUTONOMY_MIN } from "../../ipc/types";
+  import { effectSummary } from "../../policy/dial";
+  import { daemon } from "../../stores/daemon.svelte";
+  import { ui, type ThemePref } from "../../stores/ui.svelte";
+  import { accountItems, cliItems, daemonItem, loadProgress, repoItems, resumeStep, saveProgress, WELCOME_STEPS, type DiscoveryItem, type DiscoveryState, type WelcomeStep, type WorktreeRow } from "../../welcome/discovery";
+  import Icon, { type IconName } from "../primitives/Icon.svelte";
+
+  const storage = (() => {
+    try {
+      return typeof localStorage === "undefined" ? null : localStorage;
+    } catch {
+      return null;
+    }
+  })();
+  const initialProgress = loadProgress(storage);
+  let progress = $state(initialProgress);
+  let step = $state<WelcomeStep>(resumeStep(initialProgress));
+  let worktrees = $state<WorktreeRow[] | null>(null);
+  let repoError = $state<string | null>(null);
+  let ignored = $state<string[]>([]);
+  let dial = $state(daemon.state.autonomy);
+  let dialReceipt = $state<string | null>(null);
+  let retrying = $state(false);
+
+  const daemonState = $derived(daemonItem(daemon.connection, daemon.state.live));
+  const repos = $derived(repoItems(daemon.state.projects, worktrees, repoError).filter((r) => !ignored.includes(r.id)));
+  const loadingAccounts = $derived(daemon.connection.phase === "connecting" || daemon.connection.phase === "idle");
+  const clis = $derived(cliItems(daemon.state.accounts, loadingAccounts));
+  const accounts = $derived(accountItems(daemon.state.accounts));
+  const summary = $derived(effectSummary(daemon.state.actionCatalog, dial));
+
+  $effect(() => {
+    if (daemon.connection.phase !== "connected" || worktrees !== null || repoError !== null) return;
+    void (async () => {
+      try {
+        const rows = normalizeWorktrees(await daemon.request("daemon_call", { op: { op: "worktree_list" } }));
+        worktrees = rows.map((w) => ({ worktree_id: w.id, branch: w.branch }));
+        announcer.announce("workflow", { name: i18n.t("welcome.step.repos"), status: i18n.t("welcome.discovered", { count: rows.length }) });
+      } catch (e) {
+        repoError = i18n.t("welcome.repoError", { reason: e instanceof Error ? e.message : String(e) });
+        announcer.announce("error", { message: repoError });
+      }
+    })();
+  });
+
+  const STEP_META: Record<WelcomeStep, { icon: IconName }> = {
+    daemon: { icon: "server" },
+    repos: { icon: "branch" },
+    providers: { icon: "cpu" },
+    scratch: { icon: "circleDashed" },
+    dial: { icon: "sliders" },
+    theme: { icon: "sun" },
+  };
+  const STATE_META: Record<DiscoveryState, { icon: IconName; cls: string }> = {
+    checking: { icon: "circleDashed", cls: "text-muted" },
+    ready: { icon: "checkCircle", cls: "text-ok" },
+    unavailable: { icon: "alert", cls: "text-warn" },
+    missing: { icon: "x", cls: "text-faint" },
+  };
+
+  function persist(): void {
+    saveProgress(storage, progress);
+  }
+  function complete(s: WelcomeStep, how: "done" | "skipped"): void {
+    progress = { ...progress, [how]: [...new Set([...progress[how], s])] };
+    persist();
+    const i = WELCOME_STEPS.indexOf(s);
+    const next = WELCOME_STEPS[i + 1];
+    if (next) step = next;
+    else finish();
+  }
+  function finish(): void {
+    progress = { ...progress, finished: true };
+    persist();
+    ui.closeView();
+  }
+  async function retryDaemon(): Promise<void> {
+    retrying = true;
+    try {
+      await daemon.reconnect(selectTransport());
+    } finally {
+      retrying = false;
+    }
+  }
+  async function confirmDial(): Promise<void> {
+    dialReceipt = null;
+    const r = await daemon.setAutonomy(dial, "welcome");
+    if (r.state === "committed") {
+      dialReceipt = i18n.t("welcome.dialCommitted", { value: dial });
+      complete("dial", "done");
+    } else dialReceipt = r.reason ?? i18n.t("dial.notCommitted");
+  }
+  function promoteScratch(): void {
+    const scratch = daemon.scratch;
+    if (!scratch) return;
+    daemon.selectProject(scratch.id);
+    ui.setDraft(scratch.id, i18n.t("welcome.promoteDraft"));
+    complete("scratch", "done");
+    ui.closeView();
+  }
+  const THEMES: ThemePref[] = ["system", "light", "dark"];
+</script>
+
+{#snippet itemRow(item: DiscoveryItem)}
+  {@const m = STATE_META[item.state]}
+  <li class="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs" data-testid="discovery-{item.id}" data-state={item.state}>
+    <Icon name={m.icon} size={14} class={m.cls} />
+    <span class="min-w-0 flex-1 truncate font-medium">{item.label}</span>
+    {#if item.detail}<span class="max-w-[50%] truncate text-muted" title={item.detail}>{item.detail}</span>{/if}
+    <span class="chip !h-5 text-[10px] {m.cls}">{i18n.t(`discovery.${item.state}`)}</span>
+  </li>
+{/snippet}
+
+<div class="mx-auto flex max-w-3xl flex-col gap-4 p-5" data-testid="welcome">
+  <p class="text-sm text-muted">{i18n.t("welcome.intro")}</p>
+  <ol class="flex flex-wrap gap-1.5" aria-label={i18n.t("welcome.steps")}>
+    {#each WELCOME_STEPS as s, i (s)}
+      {@const isDone = progress.done.includes(s)}
+      {@const isSkipped = progress.skipped.includes(s)}
+      <li>
+        <button type="button" class="chip {step === s ? 'border-accent text-accent' : ''}" aria-current={step === s ? "step" : undefined} onclick={() => (step = s)}>
+          <span class="font-mono text-[10px]">{i + 1}</span>
+          <Icon name={isDone ? "check" : STEP_META[s].icon} size={12} />{i18n.t(`welcome.step.${s}`)}
+          {#if isSkipped}<span class="text-faint">· {i18n.t("welcome.skipped")}</span>{/if}
+        </button>
+      </li>
+    {/each}
+  </ol>
+
+  <section class="card flex flex-col gap-3 p-4" aria-labelledby="welcome-step-title" data-testid="welcome-step" data-step={step}>
+    <h2 id="welcome-step-title" class="flex items-center gap-2 text-sm font-semibold"><Icon name={STEP_META[step].icon} size={16} class="text-accent" />{i18n.t(`welcome.step.${step}`)}</h2>
+
+    {#if step === "daemon"}
+      <p class="text-xs text-muted">{i18n.t("welcome.daemonBody")}</p>
+      <ul>{@render itemRow({ ...daemonState, label: i18n.t("welcome.daemonLabel") })}</ul>
+      {#if daemonState.state === "checking"}<p class="text-xs text-muted" role="status">{i18n.t("welcome.daemonStarting")}</p>{/if}
+      {#if daemonState.state === "unavailable"}
+        <p class="text-xs text-warn">{i18n.t("welcome.daemonUnavailable")}</p>
+        {#if daemon.connection.native}<button type="button" class="btn btn-sm self-start" disabled={retrying} onclick={() => void retryDaemon()}><Icon name="refresh" size={13} />{i18n.t("welcome.retry")}</button>{/if}
+      {/if}
+    {:else if step === "repos"}
+      <p class="text-xs text-muted">{i18n.t("welcome.reposBody")}</p>
+      <ul class="flex flex-col gap-1.5">
+        {#each repos as r (r.id)}
+          <div class="flex items-center gap-2">
+            <div class="min-w-0 flex-1">{@render itemRow(r)}</div>
+            {#if r.state === "ready"}<button type="button" class="btn btn-sm btn-ghost" onclick={() => (ignored = [...ignored, r.id])}>{i18n.t("welcome.ignore")}</button>{/if}
+          </div>
+        {/each}
+      </ul>
+      <p class="text-[11px] text-faint">{i18n.t("welcome.scanNote")}</p>
+    {:else if step === "providers"}
+      <p class="text-xs text-muted">{i18n.t("welcome.providersBody")}</p>
+      <ul class="grid gap-1.5 sm:grid-cols-2">
+        {#each clis as c (c.id)}
+{@render itemRow(c)}{/each}
+      </ul>
+      {#if accounts.length}
+        <h3 class="eyebrow">{i18n.t("welcome.accounts")}</h3>
+        <ul class="flex flex-col gap-1.5">{#each accounts as a (a.id)}
+{@render itemRow(a)}{/each}</ul>
+      {/if}
+      <p class="flex items-start gap-1.5 text-[11px] text-muted"><Icon name="key" size={12} class="mt-px shrink-0" />{i18n.t("welcome.credentials")}</p>
+      <button type="button" class="btn btn-sm self-start" onclick={() => ui.openUsage("limits")}>{i18n.t("welcome.signIn")}</button>
+    {:else if step === "scratch"}
+      <p class="text-xs text-muted">{i18n.t("welcome.scratchBody")}</p>
+      {#if daemon.scratch}
+        <ul>{@render itemRow({ id: "scratch", label: daemon.scratch.name, state: "ready", detail: i18n.t("welcome.scratchReady") })}</ul>
+        <button type="button" class="btn btn-sm self-start" onclick={promoteScratch} data-testid="promote-scratch"><Icon name="arrowUp" size={13} />{i18n.t("welcome.promote")}</button>
+      {:else}
+        <ul>{@render itemRow({ id: "scratch", label: i18n.t("welcome.step.scratch"), state: daemon.connection.phase === "connected" ? "missing" : "checking", detail: "" })}</ul>
+      {/if}
+    {:else if step === "dial"}
+      <p class="text-xs text-muted">{i18n.t("welcome.dialBody")}</p>
+      <label class="flex items-center gap-3 text-xs">
+        <span class="w-24 text-muted">{i18n.t("dial.title")}</span>
+        <input type="range" min={AUTONOMY_MIN} max={AUTONOMY_MAX} step="1" bind:value={dial} class="flex-1" aria-valuetext={i18n.t("dial.valuetext", { value: dial })} />
+        <span class="w-8 font-mono text-base font-semibold tabular-nums">{dial}</span>
+      </label>
+      <p class="rounded-lg bg-surface-2 px-2.5 py-2 text-xs" data-testid="welcome-dial-effect">
+        {#if summary.unavailable}{i18n.t("dial.catalogUnavailable")}{:else}{i18n.t("dial.at", { value: dial })} {summary.auto.length ? i18n.t("dial.autoList", { list: summary.auto.join(" · ") }) : i18n.t("dial.everyGate")}{#if summary.floor.length} · {i18n.t("dial.floor", { list: summary.floor.join(" · ") })}{/if}{/if}
+      </p>
+      <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => void confirmDial()} data-testid="welcome-dial-confirm">{i18n.t("welcome.dialConfirm", { value: dial })}</button>
+      {#if dialReceipt}<p class="text-xs text-muted" role="status">{dialReceipt}</p>{/if}
+    {:else if step === "theme"}
+      <p class="text-xs text-muted">{i18n.t("welcome.themeBody")}</p>
+      <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
+        {#each THEMES as th (th)}
+          <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
+        {/each}
+      </div>
+    {/if}
+
+    <div class="mt-2 flex items-center gap-2 border-t border-border pt-3">
+      <button type="button" class="btn btn-sm btn-ghost" onclick={() => complete(step, "skipped")} data-testid="welcome-skip">{i18n.t("welcome.skip")}</button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={finish}>{i18n.t("welcome.skipAll")}</button>
+      {#if step !== "dial"}
+        <button type="button" class="btn btn-sm btn-primary ms-auto" onclick={() => complete(step, "done")} data-testid="welcome-next">{step === "theme" ? i18n.t("welcome.finish") : i18n.t("welcome.next")}</button>
+      {/if}
+    </div>
+  </section>
+</div>

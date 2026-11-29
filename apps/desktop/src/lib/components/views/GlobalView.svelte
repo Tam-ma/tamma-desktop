@@ -12,14 +12,23 @@
   import ReadingRoom from "./ReadingRoom.svelte";
   import TasksBoard from "./TasksBoard.svelte";
   import KeybindingsEditor from "./KeybindingsEditor.svelte";
+  import WelcomeView from "../welcome/WelcomeView.svelte";
+  import ConnectorsView from "../connectors/ConnectorsView.svelte";
+  import LineageView from "../lineage/LineageView.svelte";
+  import PreferencesView from "../prefs/PreferencesView.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
 
-  const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = {
+  const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = $derived({
     config: { title: "Config Studio", subtitle: "Presets, routing priorities and role policy — no TOML required.", icon: "settings" },
     providers: { title: "Usage & Limits", subtitle: "Tokens and API-equivalent cost, pooled subscription windows and the failover chain.", icon: "usage" },
     tasks: { title: "Tasks", subtitle: "Synced issues and milestones — focus orc on any of them in one click.", icon: "kanban" },
     inbox: { title: "Reading Room", subtitle: "Every Lawh decision waiting on a human, across projects.", icon: "book" },
     keybindings: { title: "Keybindings", subtitle: "Rebind any shortcut; conflicts are refused and every change can be reset.", icon: "command" },
-  };
+    welcome: { title: i18n.t("view.welcome.title"), subtitle: i18n.t("view.welcome.subtitle"), icon: "sparkles" },
+    connectors: { title: i18n.t("view.connectors.title"), subtitle: i18n.t("view.connectors.subtitle"), icon: "branch" },
+    lineage: { title: i18n.t("view.lineage.title"), subtitle: i18n.t("view.lineage.subtitle"), icon: "layers" },
+    preferences: { title: i18n.t("view.preferences.title"), subtitle: i18n.t("view.preferences.subtitle"), icon: "sliders" },
+  });
   const view = $derived(ui.view === "orc" ? null : ui.view);
   const meta = $derived(view ? META[view] : null);
 
@@ -47,7 +56,7 @@
         <p class="truncate text-xs text-muted">{meta.subtitle}</p>
       </div>
       <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.closeView()} aria-label="Back to orc thread (Esc)">
-        <Icon name="arrowLeft" size={14} />Back to orc <span class="kbd">Esc</span>
+        <Icon name="arrowLeft" size={14} class="rtl:-scale-x-100" />Back to orc <span class="kbd">Esc</span>
       </button>
     </div>
     <div class="min-h-0 flex-1 overflow-y-auto">
@@ -59,6 +68,14 @@
         <TasksBoard />
       {:else if view === "keybindings"}
         <KeybindingsEditor />
+      {:else if view === "welcome"}
+        <WelcomeView />
+      {:else if view === "connectors"}
+        <ConnectorsView />
+      {:else if view === "lineage"}
+        <LineageView />
+      {:else if view === "preferences"}
+        <PreferencesView />
       {:else}
         <ReadingRoom />
       {/if}

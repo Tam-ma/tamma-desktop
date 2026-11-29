@@ -1,0 +1,93 @@
+<!--
+  Preferences (D6-6): language (English LTR / Arabic RTL — syncs
+  `<html lang dir>` and Lawh frames' `data-lawh-lang`), screen-reader
+  verbosity (quiet / standard / verbose) with a live preview of each level on
+  a scripted event set (AC13), and theme.
+-->
+<script lang="ts">
+  import { ANNOUNCE_FAMILIES, announcer, VERBOSITIES, type AnnounceFamily, type Verbosity } from "../../a11y/announcer.svelte";
+  import { i18n, LOCALES, type Locale } from "../../i18n/i18n.svelte";
+  import { ui, type ThemePref } from "../../stores/ui.svelte";
+  import Icon from "../primitives/Icon.svelte";
+
+  const SAMPLE: Record<AnnounceFamily, Record<string, string | number>> = {
+    workflow: { name: "tamma-desktop", status: "running" },
+    phase: { name: "Plan", phase: "in-review" },
+    decision: { title: "Approve CSP change", state: "pending" },
+    escalation: { title: "Force-push to PR branch", state: "pending" },
+    provider_switch: { from: "codex-pro", to: "claude-max", reason: "recovered" },
+    failover: { from: "claude-max", to: "codex-pro", reason: "exhausted" },
+    quota: { account: "Claude Max", pct: 90 },
+    transport: { state: "connected" },
+    policy: { old: 75, new: 82, surface: "status-bar" },
+    reversible: { action: "Snooze", target: "Approve CSP change", until: "16:02" },
+    error: { message: "account health probe failed: token expired" },
+  };
+  let previewLevel = $state<Verbosity>(announcer.verbosity);
+  const THEMES: ThemePref[] = ["system", "light", "dark", "high-contrast"];
+
+  function firePreview(): void {
+    const prev = announcer.verbosity;
+    announcer.verbosity = previewLevel;
+    announcer.announce("decision", SAMPLE.decision);
+    announcer.verbosity = prev;
+  }
+</script>
+
+<div class="mx-auto flex max-w-3xl flex-col gap-5 p-5" data-testid="preferences">
+  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-lang">
+    <h2 id="prefs-lang" class="flex items-center gap-2 text-sm font-semibold"><Icon name="languages" size={15} class="text-accent" />{i18n.t("prefs.language")}</h2>
+    <p class="text-xs text-muted">{i18n.t("prefs.languageBody")}</p>
+    <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.language")}>
+      {#each LOCALES as l (l)}
+        <button type="button" role="radio" aria-checked={i18n.locale === l} lang={l} onclick={() => i18n.setLocale(l as Locale)} data-testid="locale-{l}">{i18n.t(`prefs.lang.${l}`)}</button>
+      {/each}
+    </div>
+    <p class="text-[11px] text-faint">{i18n.t("prefs.direction", { dir: i18n.dir.toUpperCase() })}</p>
+  </section>
+
+  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-sr">
+    <h2 id="prefs-sr" class="flex items-center gap-2 text-sm font-semibold"><Icon name="message" size={15} class="text-accent" />{i18n.t("prefs.verbosity")}</h2>
+    <p class="text-xs text-muted">{i18n.t("prefs.verbosityBody")}</p>
+    <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.verbosity")}>
+      {#each VERBOSITIES as v (v)}
+        <button type="button" role="radio" aria-checked={announcer.verbosity === v} onclick={() => { announcer.setVerbosity(v); previewLevel = v; }} data-testid="verbosity-{v}">{i18n.t(`prefs.verbosity.${v}`)}</button>
+      {/each}
+    </div>
+    <div class="mt-2 overflow-x-auto">
+      <table class="w-full text-start text-[11px]" data-testid="verbosity-preview">
+        <caption class="mb-1 text-start text-muted">{i18n.t("prefs.previewCaption")}</caption>
+        <thead><tr><th scope="col" class="py-1 pe-2 text-start font-medium">{i18n.t("prefs.family")}</th>{#each VERBOSITIES as v (v)}
+<th scope="col" class="py-1 pe-2 text-start font-medium">{i18n.t(`prefs.verbosity.${v}`)}</th>{/each}</tr></thead>
+        <tbody>
+          {#each ANNOUNCE_FAMILIES as f (f)}
+            <tr class="border-t border-border align-top">
+              <th scope="row" class="py-1 pe-2 text-start font-mono font-normal text-muted">{f}</th>
+              {#each VERBOSITIES as v (v)}
+                {@const text = announcer.render(f, SAMPLE[f], v)}
+                <td class="py-1 pe-2 {text ? '' : 'text-faint'}">{text || i18n.t("prefs.silent")}</td>
+              {/each}
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+    <div class="flex items-center gap-2">
+      <select class="field !h-7 !w-auto" bind:value={previewLevel} aria-label={i18n.t("prefs.previewLevel")}>
+        {#each VERBOSITIES as v (v)}
+<option value={v}>{i18n.t(`prefs.verbosity.${v}`)}</option>{/each}
+      </select>
+      <button type="button" class="btn btn-sm" onclick={firePreview} data-testid="verbosity-fire"><Icon name="play" size={13} />{i18n.t("prefs.firePreview")}</button>
+    </div>
+  </section>
+
+  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-theme">
+    <h2 id="prefs-theme" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sun" size={15} class="text-accent" />{i18n.t("prefs.theme")}</h2>
+    <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
+      {#each THEMES as th (th)}
+        <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
+      {/each}
+    </div>
+    <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
+  </section>
+</div>

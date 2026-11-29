@@ -578,7 +578,21 @@ pub fn steer_event(sub_thread_id: &str, text: &str) -> Result<NewEvent, CommandE
 pub const AUTONOMY_MIN: u8 = 70;
 pub const AUTONOMY_MAX: u8 = 100;
 
+/// Surfaces allowed to write the dial: one write path, one audit family (D6-1 / D6-2).
+pub const POLICY_SURFACES: [&str; 4] = ["desktop", "status-bar", "welcome", "settings"];
+
 pub fn autonomy_event(value: i64) -> Result<NewEvent, CommandError> {
+    autonomy_event_on(value, "desktop")
+}
+
+/// `POLICY.AUTONOMY.CHANGED` tagged with the surface that made the change.
+pub fn autonomy_event_on(value: i64, surface: &str) -> Result<NewEvent, CommandError> {
+    if !POLICY_SURFACES.contains(&surface) {
+        return Err(err(
+            "COMMAND.INVALID_ARGUMENT",
+            "surface must be one of desktop, status-bar, welcome, settings",
+        ));
+    }
     if !(i64::from(AUTONOMY_MIN)..=i64::from(AUTONOMY_MAX)).contains(&value) {
         return Err(err(
             "COMMAND.INVALID_ARGUMENT",
@@ -587,8 +601,8 @@ pub fn autonomy_event(value: i64) -> Result<NewEvent, CommandError> {
     }
     Ok(event(
         "POLICY.AUTONOMY.CHANGED",
-        json!({"value": value, "surface": "desktop"}),
-        &[("policy", "autonomy")],
+        json!({"value": value, "surface": surface}),
+        &[("policy", "autonomy"), ("surface", surface)],
     ))
 }
 
@@ -708,8 +722,13 @@ pub async fn subthread_steer(
 }
 
 #[tauri::command]
-pub async fn set_autonomy(link: Link<'_>, value: i64) -> Result<Receipt, CommandError> {
-    link.submit(autonomy_event(value)?).await
+pub async fn set_autonomy(
+    link: Link<'_>,
+    value: i64,
+    surface: Option<String>,
+) -> Result<Receipt, CommandError> {
+    let surface = surface.as_deref().unwrap_or("desktop");
+    link.submit(autonomy_event_on(value, surface)?).await
 }
 
 #[tauri::command]
@@ -851,6 +870,8 @@ mod tests {
         assert!(autonomy_event(69).is_err());
         assert!(autonomy_event(101).is_err());
         assert!(autonomy_event(70).is_ok());
+        assert!(autonomy_event_on(80, "status-bar").is_ok());
+        assert!(autonomy_event_on(80, "mobile-backdoor").is_err());
         assert!(config_apply_event(&json!([1, 2]), "").is_err());
         let huge = json!({"blob": "x".repeat(MAX_CONFIG_BYTES)});
         assert!(config_apply_event(&huge, "").is_err());

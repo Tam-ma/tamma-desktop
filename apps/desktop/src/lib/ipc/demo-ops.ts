@@ -8,6 +8,7 @@ import type { DaemonOp } from "./daemon-ops";
 import { encodeB64 } from "./daemon-ops";
 import { TransportError } from "./transport";
 import type { DaemonSnapshot, DiffLine } from "./types";
+import { DemoConnectors } from "./demo-connectors";
 
 const HOUR = 3_600_000;
 /** The demo host connection id (stands in for the desktop's tammad connection). */
@@ -46,6 +47,7 @@ export class DemoOps {
   private redeemed = new Set<string>();
   private reviews: { sha: string; body: string; comments: number }[] = [];
   private generation = 4;
+  private readonly connectors: DemoConnectors;
 
   constructor(
     private readonly state: () => DaemonSnapshot,
@@ -56,6 +58,7 @@ export class DemoOps {
     agent.output = "\u001b[32m  VITE v8.4.0\u001b[0m  ready in 412 ms\n\n  >  Local:   http://localhost:1420/\n";
     this.terminals.push(agent);
     this.terminals[0]!.output = "tamma-desktop on feat/d5-1 \n$ ";
+    this.connectors = new DemoConnectors(now);
   }
 
   private makeTerminal(program: string, cwd: string, worktreeId: string | null, holder: number | null): DemoTerminal {
@@ -247,6 +250,33 @@ export class DemoOps {
         for (const imp of this.imports) for (const r of imp.reauth) if (r.requirement_id === op.requirement_id) r.status = "completed";
         return { requirement_id: op.requirement_id, status: "completed" };
       }
+      case "handoff_plan":
+        return {
+          handoff_id: `ho-${op.workflow_id}-${op.target_instance_id}`,
+          workflow_id: op.workflow_id,
+          target_instance_id: op.target_instance_id,
+          // A real native thread handle: the UI must summarize it, never show it.
+          target_native_thread_id: "native-thread-7f3a9c2e41b8",
+          strategy: "summary_replay",
+          covered_runs: [41, 42, 43],
+          through_ordinal: 43,
+          checkpoint_id: "cp-d5-1-7",
+          summary: "Outgoing account was wiring the status bar dial (policy.dial.set) and had 2 failing tests in AutonomyDial. Incoming receives the plan, the last diff and the open TODOs.",
+          generator: "local-digest-v1",
+          status: "planned",
+          created_at_ms: this.now(),
+        };
+      case "document_list":
+      case "document_lineage":
+      case "connector_account_list":
+      case "connector_account_status":
+      case "connector_sync_run":
+      case "stack_list":
+      case "stack_merge":
+      case "linear_doc_publish":
+      case "linear_doc_reconcile":
+      case "lawh_publish_document":
+        return this.connectors.handle(op);
     }
   }
 

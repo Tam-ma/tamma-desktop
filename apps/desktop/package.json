@@ -16,6 +16,7 @@
   "dependencies": {
     "@internationalized/date": "^3.10.0",
     "@tamma/document-contracts": "workspace:*",
+    "@tamma/lawh-viewer": "workspace:*",
     "@tanstack/svelte-virtual": "^3.13.54",
     "@tauri-apps/api": "~2.12.5",
     "bits-ui": "^2.22.0",

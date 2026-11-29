@@ -1,0 +1,130 @@
+<!--
+  Persistent bottom status bar (D6-2 AC1, AC10, AC11). Rendered by App.svelte
+  OUTSIDE the pane group, so no window state, canvas mode, Zen, theme or
+  density can hide it. The escalation badge is a product invariant: it is
+  rendered unconditionally (also at zero) and reads `daemon.pendingDecisions`
+  directly — snooze/pin/archive cannot affect it. Do not make it conditional.
+-->
+<script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
+  import { reversible } from "../../reversible/actions.svelte";
+  import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
+  import AutonomyDial from "../canvas/AutonomyDial.svelte";
+  import Icon from "../primitives/Icon.svelte";
+
+  const pending = $derived(daemon.pendingDecisions.length);
+  const failovers = $derived(daemon.state.failover.length);
+  const lastFailover = $derived(daemon.state.failover.at(-1) ?? null);
+  const recovered = $derived(lastFailover?.reason === "recovered");
+
+  type Health = "ok" | "demo" | "connecting" | "offline";
+  const health = $derived.by((): Health => {
+    const c = daemon.connection;
+    if (c.phase === "connecting" || c.phase === "idle") return "connecting";
+    if (c.phase === "error") return "offline";
+    if (c.source === "demo") return "demo";
+    return daemon.state.live?.state === "connected" ? "ok" : "offline";
+  });
+
+  // IPC heartbeat: a native round trip every 10 s (honest "n/a" without the native host).
+  let latency = $state<number | null>(null);
+  $effect(() => {
+    if (!daemon.connection.native) {
+      latency = null;
+      return;
+    }
+    let alive = true;
+    const beat = async () => {
+      const t0 = performance.now();
+      try {
+        await daemon.request("daemon_status", {});
+        if (alive) latency = Math.round(performance.now() - t0);
+      } catch {
+        if (alive) latency = null;
+      }
+    };
+    void beat();
+    const id = setInterval(() => void beat(), 10_000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  });
+  const latencyTone = $derived(latency === null ? "text-faint" : latency > 150 ? "text-danger" : latency > 50 ? "text-warn" : "text-muted");
+
+  function openFirstPending(): void {
+    const first = daemon.pendingDecisions.slice().sort((a, b) => a.at - b.at)[0];
+    ui.openView("inbox");
+    if (ui.view !== "inbox") ui.view = "inbox";
+    if (first) {
+      ui.focusDecision = first.id;
+      queueMicrotask(() => {
+        const card = document.querySelector<HTMLElement>(`[data-testid="reading-room"] [data-testid="decision-${first.id}"] button`);
+        card?.focus();
+      });
+    }
+  }
+
+  function toggleLocale(): void {
+    i18n.setLocale(i18n.locale === "en" ? "ar" : "en");
+  }
+</script>
+
+<footer class="flex h-7 shrink-0 items-center gap-1 border-t border-border bg-chrome px-2 text-[11.5px]" aria-label={i18n.t("status.region")} data-testid="status-bar" data-focus-region="status" tabindex="-1">
+  <span class="flex items-center gap-1.5 px-1.5 {health === 'ok' ? 'text-ok' : health === 'offline' ? 'text-danger' : 'text-warn'}" data-testid="status-health" title={daemon.connection.note}>
+    <span class="size-1.5 rounded-full bg-current" aria-hidden="true"></span>
+    {i18n.t(`status.health.${health}`)}
+  </span>
+  <span class="px-1.5 font-mono {latencyTone}" data-testid="status-latency" title={i18n.t("status.latencyTitle")}>
+    {latency === null ? i18n.t("status.latencyNa") : i18n.t("status.latency", { ms: latency })}
+  </span>
+  {#if latency !== null && latency > 50}
+    <button type="button" class="btn btn-sm btn-ghost !h-5" onclick={() => (ui.notice = { level: "info", message: i18n.t("status.diagnose", { ms: latency ?? 0 }) })}>{i18n.t("status.diagnoseAction")}</button>
+  {/if}
+
+  <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
+  <AutonomyDial />
+
+  <button
+    type="button"
+    class="flex h-6 items-center gap-1 rounded-md px-2 font-medium transition-colors hover:bg-surface-2 {pending > 0 ? 'text-warn' : 'text-muted'}"
+    data-testid="escalation-badge"
+    aria-label={i18n.t("status.badge", { count: pending })}
+    onclick={openFirstPending}
+  >
+    <Icon name="flag" size={13} /><span class="font-mono tabular-nums">{pending}</span>
+  </button>
+
+  <button
+    type="button"
+    class="flex h-6 items-center gap-1 rounded-md px-2 text-muted transition-colors hover:bg-surface-2"
+    data-testid="failover-indicator"
+    aria-label={recovered && lastFailover ? i18n.t("status.recovered", { to: lastFailover.to }) : i18n.t("status.failovers", { count: failovers })}
+    title={recovered && lastFailover ? i18n.t("status.recovered", { to: lastFailover.to }) : i18n.t("status.failovers", { count: failovers })}
+    onclick={() => ui.openUsage("limits")}
+  >
+    <Icon name="swap" size={13} /><span class="font-mono tabular-nums">{failovers}</span>
+    {#if recovered}<span class="text-ok" data-testid="recovered-indicator">{i18n.t("status.switchedBack")}</span>{/if}
+  </button>
+
+  <span class="ms-auto"></span>
+  <button type="button" class="flex h-6 items-center gap-1 rounded-md px-2 text-muted hover:bg-surface-2" aria-label={i18n.t("history.title")} onclick={() => { ui.rememberFocus(); reversible.historyOpen = true; }} data-testid="history-button">
+    <Icon name="rotateCcw" size={13} /><span class="font-mono tabular-nums">{reversible.history.length}</span>
+  </button>
+  <button type="button" class="flex h-6 items-center gap-1 rounded-md px-2 text-muted hover:bg-surface-2" aria-label={i18n.t("status.language", { lang: i18n.t(i18n.locale === "en" ? "prefs.lang.ar" : "prefs.lang.en") })} onclick={toggleLocale} data-testid="locale-toggle">
+    <Icon name="languages" size={13} />{i18n.locale === "en" ? "EN" : "AR"}
+  </button>
+</footer>
+
+{#if ui.policyToast}
+  {@const toast = ui.policyToast}
+  <div class="fixed bottom-9 start-3 z-50 flex max-w-md items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2.5 text-xs shadow-xl" role="status" data-testid="policy-toast">
+    <Icon name="sliders" size={14} class="mt-px shrink-0 text-accent" />
+    <div class="min-w-0 flex-1">
+      <p class="font-medium">{i18n.t("policy.toastTitle", { old: toast.change.old ?? "—", new: toast.change.new, surface: toast.change.surface })}</p>
+      <p class="mt-0.5 text-muted">{i18n.t("policy.toastBody", { list: toast.workflows.join(", ") })}</p>
+    </div>
+    <button type="button" class="-m-1 flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-2" aria-label={i18n.t("common.dismiss")} onclick={() => (ui.policyToast = null)}><Icon name="x" size={13} /></button>
+  </div>
+{/if}
