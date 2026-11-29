@@ -10,6 +10,7 @@
 use crate::daemon_client::{new_command_id, ClientError};
 use crate::daemon_link::Link;
 use crate::ipc::CommandError;
+use crate::native_consent::{self, Attestation, ConsentError, ATTESTATION_PARAM};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -284,6 +285,128 @@ pub enum DaemonOp {
         #[serde(default)]
         project: Option<String>,
     },
+    // -- D11 native consent (kernel-verified; see `native_consent`) --------------
+    // Each of these is consent-gated in tammad. The host attaches the consent attestation
+    // only when the UI's confirmation flow set `human_confirmed`; otherwise it refuses the
+    // call before reading the attestation or touching the daemon.
+    ComputerUseLeaseAcquire {
+        thread_id: String,
+        window_id: u64,
+        allowed_actions: Vec<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        human_confirmed: bool,
+    },
+    ComputerUseModeSet {
+        mode: String,
+        #[serde(default)]
+        human_confirmed: bool,
+    },
+    ComputerUseHumanInput {
+        signal: HumanSignal,
+        #[serde(default)]
+        human_confirmed: bool,
+    },
+    ComputerUseReconcile {
+        action_id: String,
+        #[serde(default)]
+        human_confirmed: bool,
+    },
+    DeviceSessionResume {
+        thread_id: String,
+        session_id: String,
+        #[serde(default)]
+        human_confirmed: bool,
+    },
+    BrowserProfileDelete {
+        profile_id: String,
+        #[serde(default)]
+        human_confirmed: bool,
+    },
+}
+
+/// Human / environment signals the Desktop observes (`tamma_computer_use::HumanSignal`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "signal", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HumanSignal {
+    MouseMoved { x: i32, y: i32 },
+    KeyPressed,
+    KillSwitch,
+    AppRestarted { pid: u32 },
+    ScreenLocked,
+    ObserverLost,
+}
+
+impl HumanSignal {
+    fn wire(&self) -> Value {
+        match self {
+            HumanSignal::MouseMoved { x, y } => json!({"signal": "mouse_moved", "x": x, "y": y}),
+            HumanSignal::KeyPressed => json!({"signal": "key_pressed"}),
+            HumanSignal::KillSwitch => json!({"signal": "kill_switch"}),
+            HumanSignal::AppRestarted { pid } => json!({"signal": "app_restarted", "pid": pid}),
+            HumanSignal::ScreenLocked => json!({"signal": "screen_locked"}),
+            HumanSignal::ObserverLost => json!({"signal": "observer_lost"}),
+        }
+    }
+}
+
+/// `tamma_computer_use::ActionKind` wire names.
+const ACTION_KINDS: [&str; 7] = [
+    "inspect",
+    "capture",
+    "press",
+    "set_value",
+    "pointer",
+    "key",
+    "scroll",
+];
+
+/// `tamma_computer_use::SafetyMode` wire names.
+const SAFETY_MODES: [&str; 3] = [
+    "scoped_leases",
+    "confirm_each_mutation",
+    "isolated_desktop_only",
+];
+
+/// Whether an op needs the kernel-verified human consent surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent {
+    /// Background / agent / ordinary UI op: never reads or carries the attestation.
+    NotRequired,
+    /// A native-consent op the person explicitly confirmed in the Desktop UI.
+    Confirmed,
+    /// A native-consent op without `human_confirmed`: refused host-side.
+    Unconfirmed,
+}
+
+pub fn consent_of(op: &DaemonOp) -> Consent {
+    let confirmed = match op {
+        DaemonOp::ComputerUseLeaseAcquire {
+            human_confirmed, ..
+        }
+        | DaemonOp::ComputerUseModeSet {
+            human_confirmed, ..
+        }
+        | DaemonOp::ComputerUseHumanInput {
+            human_confirmed, ..
+        }
+        | DaemonOp::ComputerUseReconcile {
+            human_confirmed, ..
+        }
+        | DaemonOp::DeviceSessionResume {
+            human_confirmed, ..
+        }
+        | DaemonOp::BrowserProfileDelete {
+            human_confirmed, ..
+        } => *human_confirmed,
+        _ => return Consent::NotRequired,
+    };
+    if confirmed {
+        Consent::Confirmed
+    } else {
+        Consent::Unconfirmed
+    }
 }
 
 /// A typed document handed to the local Reading Room publisher (`lawh.publish_document`).
@@ -905,8 +1028,105 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "project", opt_id("project", project)?);
             "lawh.publish_document"
         }
+        DaemonOp::ComputerUseLeaseAcquire {
+            thread_id,
+            window_id,
+            allowed_actions,
+            ttl_ms,
+            human_confirmed,
+        } => {
+            if allowed_actions.is_empty() || allowed_actions.len() > ACTION_KINDS.len() {
+                return Err(bad("allowed_actions must list 1-7 action kinds"));
+            }
+            let actions = allowed_actions
+                .iter()
+                .map(|a| {
+                    let a = a.trim();
+                    ACTION_KINDS
+                        .contains(&a)
+                        .then(|| a.to_owned())
+                        .ok_or_else(|| bad("allowed_actions holds an unknown action kind"))
+                })
+                .collect::<Result<Vec<_>, CommandError>>()?;
+            m.insert("thread_id".into(), json!(id("thread_id", thread_id)?));
+            m.insert("window_id".into(), json!(window_id));
+            m.insert("allowed_actions".into(), json!(actions));
+            put(&mut m, "ttl_ms", ttl_ms.map(|t| t.clamp(1_000, 3_600_000)));
+            // Human approval is asserted only for a confirmed op; tammad still refuses it
+            // unless the attestation and the kernel-verified peer executable both check out.
+            if *human_confirmed {
+                m.insert("approved_by_human".into(), json!(true));
+                m.insert("entry_point".into(), json!("desktop"));
+            }
+            "computer_use.lease.acquire"
+        }
+        DaemonOp::ComputerUseModeSet { mode, .. } => {
+            let mode = mode.trim();
+            if !SAFETY_MODES.contains(&mode) {
+                return Err(bad("mode must be a computer-use safety mode"));
+            }
+            m.insert("mode".into(), json!(mode));
+            "computer_use.mode.set"
+        }
+        DaemonOp::ComputerUseHumanInput { signal, .. } => {
+            if let Value::Object(w) = signal.wire() {
+                m.extend(w);
+            }
+            "computer_use.human_input"
+        }
+        DaemonOp::ComputerUseReconcile {
+            action_id,
+            human_confirmed,
+        } => {
+            m.insert("action_id".into(), json!(id("action_id", action_id)?));
+            if *human_confirmed {
+                m.insert("by_human".into(), json!(true));
+            }
+            "computer_use.reconcile"
+        }
+        DaemonOp::DeviceSessionResume {
+            thread_id,
+            session_id,
+            ..
+        } => {
+            m.insert("thread_id".into(), json!(id("thread_id", thread_id)?));
+            m.insert("session_id".into(), json!(id("session_id", session_id)?));
+            "device.session.resume"
+        }
+        DaemonOp::BrowserProfileDelete { profile_id, .. } => {
+            m.insert("profile_id".into(), json!(id("profile_id", profile_id)?));
+            "browser.profile.delete"
+        }
     };
     Ok((method, Value::Object(m)))
+}
+
+fn consent_error(e: ConsentError) -> CommandError {
+    CommandError {
+        code: e.code().to_owned(),
+        message: e.message().to_owned(),
+    }
+}
+
+/// Plans an op and, **only** for a human-confirmed native-consent op, reads the attestation
+/// (via `read`) and attaches it. `read` is never called for any other op, and an unconfirmed
+/// consent op is refused before it is called.
+pub fn prepare<F>(op: &DaemonOp, read: F) -> Result<(&'static str, Value), CommandError>
+where
+    F: FnOnce() -> Result<Attestation, ConsentError>,
+{
+    let consent = consent_of(op);
+    if consent == Consent::Unconfirmed {
+        return Err(consent_error(ConsentError::NotConfirmed));
+    }
+    let (method, mut params) = plan(op)?;
+    if consent == Consent::Confirmed {
+        let attestation = read().map_err(consent_error)?;
+        if let Value::Object(m) = &mut params {
+            m.insert(ATTESTATION_PARAM.into(), attestation.into_param());
+        }
+    }
+    Ok((method, params))
 }
 
 fn client_error(e: ClientError) -> CommandError {
@@ -919,7 +1139,9 @@ fn client_error(e: ClientError) -> CommandError {
 /// Runs one typed op against the attached tammad.
 #[tauri::command]
 pub async fn daemon_call(link: Link<'_>, op: DaemonOp) -> Result<Value, CommandError> {
-    let (method, params) = plan(&op)?;
+    // The attestation never crosses into the WebView: it is read here, moved into the
+    // outbound params, and the daemon strips it before anything is echoed back.
+    let (method, params) = prepare(&op, native_consent::read_current)?;
     let client = link.client().await.ok_or_else(|| CommandError {
         code: "DAEMON.NOT_CONNECTED".into(),
         message: "tammad is not connected".into(),
@@ -1137,5 +1359,175 @@ mod tests {
         assert_eq!(params["commit_sha"], json!("abcdef1234"));
         assert_eq!(params["event"], json!("comment"));
         assert!(params["command_id"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    // -- D11 native consent ------------------------------------------------------
+
+    const FAKE_ATTESTATION: &str =
+        "feedfacecafebeef00112233445566778899aabbccddeeff0011223344556677";
+
+    /// Every consent-gated op, confirmed, with the method it must map to.
+    fn consent_ops() -> Vec<(Value, &'static str)> {
+        vec![
+            (
+                json!({"op": "computer_use_lease_acquire", "thread_id": "t", "window_id": 1,
+                       "allowed_actions": ["inspect", "press"], "human_confirmed": true}),
+                "computer_use.lease.acquire",
+            ),
+            (
+                json!({"op": "computer_use_mode_set", "mode": "confirm_each_mutation", "human_confirmed": true}),
+                "computer_use.mode.set",
+            ),
+            (
+                json!({"op": "computer_use_human_input", "signal": {"signal": "mouse_moved", "x": 3, "y": 4}, "human_confirmed": true}),
+                "computer_use.human_input",
+            ),
+            (
+                json!({"op": "computer_use_reconcile", "action_id": "ca_1", "human_confirmed": true}),
+                "computer_use.reconcile",
+            ),
+            (
+                json!({"op": "device_session_resume", "thread_id": "t", "session_id": "ds_1", "human_confirmed": true}),
+                "device.session.resume",
+            ),
+            (
+                json!({"op": "browser_profile_delete", "profile_id": "default", "human_confirmed": true}),
+                "browser.profile.delete",
+            ),
+        ]
+    }
+
+    #[test]
+    fn attestation_is_attached_only_to_human_confirmed_native_ops() {
+        for (raw, method) in consent_ops() {
+            let parsed = op(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(consent_of(&parsed), Consent::Confirmed, "{raw}");
+            let mut reads = 0;
+            let (m, params) = prepare(&parsed, || {
+                reads += 1;
+                Ok(Attestation::for_test(FAKE_ATTESTATION))
+            })
+            .unwrap_or_else(|e| panic!("{raw}: {}", e.code));
+            assert_eq!(m, method, "{raw}");
+            assert_eq!(
+                reads, 1,
+                "read exactly once, freshly, per confirmed call: {raw}"
+            );
+            assert!(
+                params[ATTESTATION_PARAM].as_str() == Some(FAKE_ATTESTATION),
+                "confirmed op carries the attestation: {raw}"
+            );
+        }
+        let lease = op(consent_ops()[0].0.clone()).unwrap();
+        let (_, params) = prepare(&lease, || Ok(Attestation::for_test(FAKE_ATTESTATION))).unwrap();
+        assert_eq!(params["approved_by_human"], json!(true));
+        assert_eq!(params["entry_point"], json!("desktop"));
+    }
+
+    #[test]
+    fn unconfirmed_native_ops_never_read_or_attach_the_attestation() {
+        for (mut raw, _) in consent_ops() {
+            for confirmation in [None, Some(false)] {
+                match confirmation {
+                    None => raw.as_object_mut().unwrap().remove("human_confirmed"),
+                    Some(v) => raw
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("human_confirmed".into(), json!(v)),
+                };
+                let parsed = op(raw.clone()).unwrap();
+                assert_eq!(consent_of(&parsed), Consent::Unconfirmed, "{raw}");
+                let mut reads = 0;
+                let err = prepare(&parsed, || {
+                    reads += 1;
+                    Ok(Attestation::for_test(FAKE_ATTESTATION))
+                })
+                .expect_err("unconfirmed consent op is refused host-side");
+                assert_eq!(err.code, "CONSENT.NOT_CONFIRMED");
+                assert_eq!(reads, 0, "the attestation is never read: {raw}");
+                // Even the bare plan never asserts human approval without confirmation.
+                let (_, params) = plan(&parsed).unwrap();
+                assert!(params.get(ATTESTATION_PARAM).is_none());
+                assert!(params.get("approved_by_human").is_none());
+                assert!(params.get("by_human").is_none());
+                assert!(params.get("entry_point").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn non_consent_ops_never_read_or_attach_the_attestation() {
+        let ordinary = [
+            json!({"op": "pty_list"}),
+            json!({"op": "quota_snapshot"}),
+            json!({"op": "stack_merge", "stack_id": "s1", "confirmed": true}),
+            json!({"op": "thread_tree", "thread_id": "th-1"}),
+            json!({"op": "connector_account_status", "account_id": "gh-work", "probe": true}),
+        ];
+        for raw in ordinary {
+            let parsed = op(raw.clone()).unwrap();
+            assert_eq!(consent_of(&parsed), Consent::NotRequired, "{raw}");
+            let mut reads = 0;
+            let (_, params) = prepare(&parsed, || {
+                reads += 1;
+                Ok(Attestation::for_test(FAKE_ATTESTATION))
+            })
+            .unwrap();
+            assert_eq!(reads, 0, "background / agent ops never read it: {raw}");
+            assert!(params.get(ATTESTATION_PARAM).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn the_webview_cannot_supply_or_smuggle_consent() {
+        // The attestation and human-claim params are host-owned: the WebView cannot pass them.
+        for smuggled in [
+            json!({"op": "browser_profile_delete", "profile_id": "p", "human_confirmed": true, "consent_attestation": "x"}),
+            json!({"op": "computer_use_lease_acquire", "thread_id": "t", "window_id": 1, "allowed_actions": ["press"], "approved_by_human": true}),
+            json!({"op": "pty_list", "consent_attestation": "x"}),
+            json!({"op": "computer_use_reconcile", "action_id": "a", "by_human": true}),
+        ] {
+            assert!(
+                op(smuggled).is_err(),
+                "host-owned consent fields are rejected"
+            );
+        }
+        let bad_kind = op(
+            json!({"op": "computer_use_lease_acquire", "thread_id": "t", "window_id": 1,
+                                 "allowed_actions": ["rm"], "human_confirmed": true}),
+        )
+        .unwrap();
+        let mut reads = 0;
+        assert!(prepare(&bad_kind, || {
+            reads += 1;
+            Ok(Attestation::for_test(FAKE_ATTESTATION))
+        })
+        .is_err());
+        assert_eq!(
+            reads, 0,
+            "invalid params are refused before the attestation is read"
+        );
+        let bad_mode =
+            op(json!({"op": "computer_use_mode_set", "mode": "yolo", "human_confirmed": true}))
+                .unwrap();
+        assert!(plan(&bad_mode).is_err());
+    }
+
+    #[test]
+    fn consent_failures_never_leak_the_attestation() {
+        let parsed = op(consent_ops()[5].0.clone()).unwrap();
+        for e in [
+            ConsentError::Unavailable,
+            ConsentError::Insecure,
+            ConsentError::Malformed,
+        ] {
+            let err = prepare(&parsed, || Err(e)).expect_err("read failure refuses the call");
+            assert_eq!(err.code, e.code());
+            assert!(!err.message.contains(FAKE_ATTESTATION));
+        }
+        let (_, params) = prepare(&parsed, || Ok(Attestation::for_test(FAKE_ATTESTATION))).unwrap();
+        // The op itself (what the WebView sent) never holds the value, and its Debug is clean.
+        assert!(!format!("{parsed:?}").contains(FAKE_ATTESTATION));
+        assert!(params.get(ATTESTATION_PARAM).is_some());
     }
 }

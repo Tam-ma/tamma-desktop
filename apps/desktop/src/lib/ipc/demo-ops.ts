@@ -277,6 +277,14 @@ export class DemoOps {
       case "linear_doc_reconcile":
       case "lawh_publish_document":
         return this.connectors.handle(op);
+      case "computer_use_lease_acquire":
+      case "computer_use_mode_set":
+      case "computer_use_human_input":
+      case "computer_use_reconcile":
+      case "device_session_resume":
+      case "browser_profile_delete":
+        // Kernel-verified consent needs the live tammad and this Desktop as its consent surface.
+        throw new TransportError("CONSENT.UNAVAILABLE", "native consent actions need a live tammad");
     }
   }
 

@@ -424,6 +424,8 @@ pub enum DevicesAction {
     /// Approve a pending pairing request (after comparing the code shown on the phone).
     Approve {
         /// Pairing request id or the requesting device id (see `tamma devices list`).
+        /// Base64url ids may start with `-`, so hyphen-leading values are accepted here.
+        #[arg(allow_hyphen_values = true)]
         id: String,
         /// The 4-character code the phone shows; a mismatch rejects the request.
         #[arg(long)]
@@ -431,7 +433,8 @@ pub enum DevicesAction {
     },
     /// Revoke a device and invalidate its remote sessions.
     Revoke {
-        /// Device id.
+        /// Device id (base64url; may start with `-`).
+        #[arg(allow_hyphen_values = true)]
         id: String,
     },
 }
@@ -609,6 +612,34 @@ mod tests {
             assert_eq!(err.exit_code(), 2, "{bad}");
         }
         assert!(parse(&["dial", "80", "--show"]).is_err());
+    }
+
+    #[test]
+    fn leading_dash_device_ids_parse_for_approve_and_revoke() {
+        const ID: &str = "-abc123_XYZ";
+        let approve = |args: &[&str]| match parse(args).map(|c| c.command) {
+            Ok(Some(Command::Devices {
+                action: DevicesAction::Approve { id, sas },
+            })) => (id, sas),
+            other => panic!("approve did not parse: {other:?}"),
+        };
+        assert_eq!(approve(&["devices", "approve", ID]), (ID.to_owned(), None));
+        let (id, sas) = approve(&["devices", "approve", ID, "--sas", "K7QX"]);
+        assert_eq!((id.as_str(), sas.as_deref()), (ID, Some("K7QX")));
+        let (id, sas) = approve(&["--json", "devices", "approve", "--sas", "K7QX", "--", ID]);
+        assert_eq!((id.as_str(), sas.as_deref()), (ID, Some("K7QX")));
+
+        for args in [
+            &["devices", "revoke", ID][..],
+            &["devices", "--json", "revoke", "--", ID][..],
+        ] {
+            match parse(args).map(|c| c.command) {
+                Ok(Some(Command::Devices {
+                    action: DevicesAction::Revoke { id },
+                })) => assert_eq!(id, ID),
+                other => panic!("revoke did not parse: {other:?}"),
+            }
+        }
     }
 
     #[test]

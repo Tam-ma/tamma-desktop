@@ -12,6 +12,7 @@ pub mod deep_link;
 pub mod external;
 pub mod ipc;
 pub mod lifecycle;
+pub mod native_consent;
 pub mod shell;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

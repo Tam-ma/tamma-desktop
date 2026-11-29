@@ -60,7 +60,26 @@ export type DaemonOp =
   | { op: "stack_merge"; stack_id: string; confirmed?: boolean }
   | { op: "linear_doc_publish"; linear_project_id: string; document_id: string; account_id?: string; title?: string; confirmed?: boolean }
   | { op: "linear_doc_reconcile"; publication_id: string }
-  | { op: "lawh_publish_document"; document: PublishedDocumentWire; project?: string };
+  | { op: "lawh_publish_document"; document: PublishedDocumentWire; project?: string }
+  // D11 native consent. `human_confirmed` is set only by an explicit confirmation flow; the
+  // host then attaches tammad's consent attestation itself. The attestation never reaches
+  // the WebView, so there is deliberately no field for it here.
+  | { op: "computer_use_lease_acquire"; thread_id: string; window_id: number; allowed_actions: ComputerUseAction[]; ttl_ms?: number; human_confirmed?: boolean }
+  | { op: "computer_use_mode_set"; mode: "scoped_leases" | "confirm_each_mutation" | "isolated_desktop_only"; human_confirmed?: boolean }
+  | { op: "computer_use_human_input"; signal: HumanSignalWire; human_confirmed?: boolean }
+  | { op: "computer_use_reconcile"; action_id: string; human_confirmed?: boolean }
+  | { op: "device_session_resume"; thread_id: string; session_id: string; human_confirmed?: boolean }
+  | { op: "browser_profile_delete"; profile_id: string; human_confirmed?: boolean };
+
+export type ComputerUseAction = "inspect" | "capture" | "press" | "set_value" | "pointer" | "key" | "scroll";
+
+export type HumanSignalWire =
+  | { signal: "mouse_moved"; x: number; y: number }
+  | { signal: "key_pressed" }
+  | { signal: "kill_switch" }
+  | { signal: "app_restarted"; pid: number }
+  | { signal: "screen_locked" }
+  | { signal: "observer_lost" };
 
 /** `tamma_lawh::publishers::TypedDocument` (the host validates every field again). */
 export interface PublishedDocumentWire {

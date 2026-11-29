@@ -230,10 +230,12 @@ async fn scripting_json_contracts_and_exit_codes() {
         &[
             "devices",
             "approve",
-            &request,
             "--sas",
             &phone_code,
             "--json",
+            // Base64url ids may start with `-`; `--` ends option parsing before the id.
+            "--",
+            &request,
         ],
     )
     .await);
@@ -242,7 +244,7 @@ async fn scripting_json_contracts_and_exit_codes() {
     let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
     assert_eq!(v["count"], 1);
     assert_eq!(v["devices"][0]["status"], "active");
-    let v = ok(&tamma_async(p, &["devices", "revoke", &phone.device_id, "--json"]).await);
+    let v = ok(&tamma_async(p, &["devices", "revoke", "--json", "--", &phone.device_id]).await);
     assert_eq!(v["state"], "revoked");
     let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
     assert_eq!(v["devices"][0]["status"], "revoked");

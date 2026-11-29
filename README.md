@@ -11,7 +11,7 @@ TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-
 3. **Two Local Modes Sharing One Native Daemon (`tammad`)**:
    - **CLI Mode** — Pure-Rust native CLI & `ratatui` TUI (`<15 ms` startup, `~10 MiB` RAM, zero Node runtime required) preserving and extending the `tamma` CLI (`init`, `start`, `status`, `inbox`, `dial`, `cost`, `pair`, `accounts`, `threads`, `desktop` & headless service mode).
    - **Desktop Mode** — Low-latency, low-memory, cross-platform **Tauri 2** native desktop app (macOS, Windows, Linux; target ≤40 MiB daemon idle, ≤180 MiB total desktop tree idle, ≤1s cold open, 120Hz/60fps UI) combining T3 Code/Claude Code/Codex control-plane UX (worktrees, turn-scoped diffs, PTY terminal, live app preview, PR/CI panel, command palette) with Tamma's autonomy drivetrain (Autonomy Dial, Task View, DAG board, Document Lineage, DCB Timeline Scrubber).
-4. **Mobile Remote Companion (iOS & Android)** — React Native / Expo companion app paired via short-lived QR + DPoP host-approved device keys, connecting directly over LAN/mDNS or Tailscale with automatic fallback to a zero-knowledge **E2EE Cloudflare Workers + Durable Objects relay** (inspired by `Hamza-Labs-Core/saqr` and `T3 Connect` — Noise / XChaCha20-Poly1305, Argon2id key recovery, iOS Live Activities, Android Live Updates, push notifications, voice quick-prompt, offline prompt queue).
+4. **Mobile Remote Companion (iOS & Android)** — native SwiftUI ([`apps/ios`](apps/ios)) and Jetpack Compose ([`apps/android`](apps/android), with first-class foldables) companion apps sharing the Rust Saqr core through UniFFI ([`tamma-saqr-ffi`](crates/tamma-saqr-ffi)), paired via short-lived QR + DPoP host-approved device keys, connecting directly over LAN/mDNS or Tailscale with automatic fallback to a zero-knowledge **E2EE Cloudflare Workers + Durable Objects relay** (inspired by `Hamza-Labs-Core/saqr` and `T3 Connect` — Noise / XChaCha20-Poly1305, Argon2id key recovery, iOS Live Activities, Android Live Updates, push notifications, voice quick-prompt, offline prompt queue).
 5. **Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors** — T3 Code-grade local source control (stacked PRs, PR watch, CI log tailing & reruns, inline review threads, AI review guides, merge readiness, branch/worktree stacks, multi-account Git/Forge identity) rebuilt natively on `tammad` + **full-fidelity issue tracker connectors** (not a limited flat bridge): full **Linear** connector (Teams, Initiatives, Projects, Milestones, Cycles, Parent/Sub-issue Epics, Priorities, Relations, Team Labels, Project Documents, Attachments, Webhooks), full **GitHub Issues & Projects v2**, and **Jira**, backed by OS keychain OAuth and an offline-capable local SQLite sync cache.
 
 ## Rust Workspace (Epic D2 foundation)
@@ -46,7 +46,7 @@ cargo run -p tammad -- stop --home /tmp/tamma-dev    # graceful shutdown
 
 | Package | Purpose |
 |---|---|
-| [`@tamma/saqr-protocol`](packages/saqr-protocol) | The shared wire vocabulary used by the relay, the mobile app and, through pinned cross-language vectors in [`fixtures/saqr-vectors.v1.json`](packages/saqr-protocol/fixtures/saqr-vectors.v1.json), the Rust `tamma-saqr` crate. It covers relay framing with the envelope v1 routing header, the endpoint-only XChaCha20-Poly1305 sealed-envelope codec, an RFC 9449 DPoP builder and verifier, hold states, the six-state offline queue, the content-free `{ wakeCode }` push contract, the SAS and the versioned `PRIVACY_STATEMENT` |
+| [`@tamma/saqr-protocol`](packages/saqr-protocol) | The shared wire vocabulary used by the relay and TS/web tooling and, through pinned cross-language vectors in [`fixtures/saqr-vectors.v1.json`](packages/saqr-protocol/fixtures/saqr-vectors.v1.json), the Rust `tamma-saqr` crate. It covers relay framing with the envelope v1 routing header, the endpoint-only XChaCha20-Poly1305 sealed-envelope codec, an RFC 9449 DPoP builder and verifier, hold states, the six-state offline queue, the content-free `{ wakeCode }` push contract, the SAS and the versioned `PRIVACY_STATEMENT` |
 | [`@tamma/saqr-relay`](packages/saqr-relay) | The reusable zero-knowledge relay core: a Worker plus a per-host Durable Object handling ingress, allowlist auth, offline holding, wake triggers and counters-only observability. [`apps/relay`](apps/relay) is the deployable wrangler entry, and its opacity gate scans both packages |
 
 ### Native iOS/iPadOS companion (Wave 11A)
@@ -64,6 +64,16 @@ cargo test -p tamma-saqr-ffi
 cd apps/ios && swift build && swift test
 apps/ios/scripts/build-xcframework.sh && (cd apps/ios && xcodegen generate)
 ```
+
+### Native Android companion (Wave 11B)
+
+[`apps/android`](apps/android) is a Kotlin + Jetpack Compose + Material 3 Adaptive app with first-class Jetpack WindowManager foldable support. `:core:domain` is pure Kotlin/JVM (foldable posture engine, the five companion view models, the six-state offline queue, the zero-PTY contract); `:app` adds the Compose UI, Android Keystore vault, widgets, Live Updates and the Lawh Reading Room. It shares the Saqr protocol with iOS through `tamma-saqr-ffi`. See [`apps/android/README.md`](apps/android/README.md).
+
+```sh
+cd apps/android && ./gradlew -PjvmOnly=true :core:domain:test
+```
+
+The earlier Expo / React Native companion (`apps/mobile`) is retired; the native apps above supersede it.
 
 ### Lawh TypeScript packages (Epic D10)
 
