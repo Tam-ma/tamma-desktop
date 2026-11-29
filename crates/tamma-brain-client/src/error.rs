@@ -1,0 +1,120 @@
+//! Typed client errors that preserve the Brain's structured `ErrorCode` and HTTP status.
+
+use crate::protocol::ErrorCode;
+
+/// Stable code for the local Free-mode refusal (identical to the server's entitlement code, so
+/// callers handle "Tamma AI is off" and "the seat is not entitled" with one branch).
+pub const ENTITLEMENT_REQUIRED: &str = "ENTITLEMENT.TAMMA_AI_REQUIRED";
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum BrainClientError {
+    /// Tamma AI is OFF locally: refused before any network I/O.
+    #[error("Tamma AI is off: remote workflows need Tamma AI (Free mode runs the Basic Local Orchestrator)")]
+    TammaAiDisabled,
+    #[error("not signed in to Tamma AI: run `tamma ai login --token-stdin`")]
+    NotSignedIn,
+    #[error("this device is not registered with Tamma AI: run `tamma ai device register`")]
+    DeviceNotRegistered,
+    /// A structured error response from the Brain.
+    #[error("Tamma AI Brain refused the request ({status}): {message}")]
+    Api {
+        status: u16,
+        code: Option<ErrorCode>,
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
+    #[error("could not reach the Tamma AI Brain: {0}")]
+    Transport(String),
+    #[error("invalid Brain URL: {0}")]
+    InvalidUrl(String),
+    #[error("invalid input: {0}")]
+    Invalid(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("unexpected Brain response: {0}")]
+    Protocol(String),
+    #[error("local Tamma AI state: {0}")]
+    Local(String),
+    #[error("cancelled")]
+    Cancelled,
+}
+
+impl BrainClientError {
+    /// Stable machine code (`ENTITLEMENT.TAMMA_AI_REQUIRED`, `WORKFLOW.VERSION_RETIRED`,
+    /// `CELL.UNAVAILABLE`, `BRAIN.UNAUTHORIZED`, …).
+    pub fn stable_code(&self) -> String {
+        match self {
+            BrainClientError::TammaAiDisabled => ENTITLEMENT_REQUIRED.to_owned(),
+            BrainClientError::NotSignedIn => "BRAIN.NOT_SIGNED_IN".to_owned(),
+            BrainClientError::DeviceNotRegistered => "BRAIN.DEVICE_NOT_REGISTERED".to_owned(),
+            BrainClientError::Api { code: Some(c), .. } => c.stable(),
+            BrainClientError::Api { status, .. } => match status {
+                401 => "BRAIN.UNAUTHORIZED".to_owned(),
+                403 => "BRAIN.FORBIDDEN".to_owned(),
+                429 => "BRAIN.RATE_LIMITED".to_owned(),
+                _ => "BRAIN.HTTP_ERROR".to_owned(),
+            },
+            BrainClientError::Transport(_) => "BRAIN.UNREACHABLE".to_owned(),
+            BrainClientError::InvalidUrl(_) => "BRAIN.INVALID_URL".to_owned(),
+            BrainClientError::Invalid(_) => "BRAIN.INVALID_INPUT".to_owned(),
+            BrainClientError::NotFound(_) => "BRAIN.NOT_FOUND".to_owned(),
+            BrainClientError::Protocol(_) => "BRAIN.PROTOCOL".to_owned(),
+            BrainClientError::Local(_) => "BRAIN.LOCAL_STATE".to_owned(),
+            BrainClientError::Cancelled => "BRAIN.CANCELLED".to_owned(),
+        }
+    }
+
+    /// The server's `ErrorCode`, when the Brain answered with one (Free mode maps to the
+    /// entitlement code too).
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            BrainClientError::Api { code, .. } => *code,
+            BrainClientError::TammaAiDisabled => Some(ErrorCode::EntitlementTammaAiRequired),
+            _ => None,
+        }
+    }
+
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            BrainClientError::Api { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            BrainClientError::Api { retry_after_ms, .. } => *retry_after_ms,
+            _ => None,
+        }
+    }
+
+    /// Worth retrying after a pause (cell offline, rate limit, transport blip).
+    pub fn is_transient(&self) -> bool {
+        matches!(self, BrainClientError::Transport(_))
+            || matches!(
+                self.code(),
+                Some(ErrorCode::CellUnavailable)
+                    | Some(ErrorCode::RateLimited)
+                    | Some(ErrorCode::Unavailable)
+            )
+    }
+
+    /// The seat is not (or no longer) authorized: bearer rejected or device revoked.
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self.http_status(), Some(401))
+    }
+}
+
+impl From<rusqlite::Error> for BrainClientError {
+    fn from(e: rusqlite::Error) -> Self {
+        BrainClientError::Local(e.to_string())
+    }
+}
+
+impl From<std::io::Error> for BrainClientError {
+    fn from(e: std::io::Error) -> Self {
+        BrainClientError::Local(e.to_string())
+    }
+}
+
+pub type BrainResult<T> = Result<T, BrainClientError>;

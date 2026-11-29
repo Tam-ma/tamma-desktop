@@ -1,0 +1,628 @@
+//! A loopback mock of `tamma-brain` for integration tests (feature `mock`).
+//!
+//! It is deliberately strict where the real server is: it verifies the bearer, every DPoP
+//! proof (method, path, `ath`, time window, single-use `jti`, Ed25519 strict signature against
+//! the registered device key), revocation, run-token freshness and child fan-in completion
+//! proofs. Requests are bounded (16 KiB of headers, 256 KiB of body) before any parsing.
+//!
+//! Scenario for `workflow_id = "feature.v1"`:
+//! 1. `start` → step 1 (`plan`) with all four `ExactCall` kinds and a brief containing the
+//!    configured sentinel;
+//! 2. `next-step` → `spawn_sub_workflows` with two depth-1 children;
+//! 3. each child's `next-step` → `complete`;
+//! 4. parent fan-in `next-step` carrying both `completion_proof`s → `complete`.
+//!
+//! Any other `workflow_id` gets one default-turn step (no `exact_calls`) and then `complete`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+use crate::device::{access_hash, b64d, now_ms, DpopClaims};
+use crate::protocol::{
+    limits, ChildOutcome, ChildRunSummary, Decision, ErrorCode, ExactCall, ModelTier,
+    NextStepRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
+    DPOP_HEADER, PROTOCOL_VERSION,
+};
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_SKEW_MS: u64 = 60_000;
+
+/// One request the mock received (method + path only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+}
+
+#[derive(Debug)]
+struct RunState {
+    token: String,
+    counter: u32,
+    parent: Option<String>,
+    children: Vec<String>,
+    phase: u8,
+    scenario_full: bool,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    seen: Vec<Seen>,
+    devices: HashMap<String, VerifyingKey>,
+    revoked: HashSet<String>,
+    jtis: HashSet<String>,
+    runs: HashMap<String, RunState>,
+    next_run: u32,
+    injected: VecDeque<(String, u16, ErrorCode)>,
+    fan_in_verified: bool,
+    orc_calls: u32,
+    receipts: Vec<Value>,
+}
+
+/// Running mock server.
+#[derive(Debug)]
+pub struct MockBrain {
+    addr: SocketAddr,
+    state: Arc<Mutex<State>>,
+    stop: CancellationToken,
+}
+
+#[derive(Clone)]
+struct Ctx {
+    expected_auth: Arc<String>,
+    marker: Arc<String>,
+    state: Arc<Mutex<State>>,
+}
+
+impl MockBrain {
+    /// Starts on `127.0.0.1:0`. `expected_seat` is the only accepted seat value; `marker`
+    /// is embedded in every `compiled_brief` (disk-forensics sentinel).
+    pub async fn start(expected_seat: &str, marker: &str) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let state = Arc::new(Mutex::new(State::default()));
+        let stop = CancellationToken::new();
+        let ctx = Ctx {
+            expected_auth: Arc::new(["Bearer ", expected_seat].concat()),
+            marker: Arc::new(marker.to_owned()),
+            state: state.clone(),
+        };
+        let token = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    accepted = listener.accept() => {
+                        if let Ok((stream, _)) = accepted {
+                            let ctx = ctx.clone();
+                            tokio::spawn(async move { let _ = serve(stream, ctx).await; });
+                        }
+                    }
+                }
+            }
+        });
+        Ok(MockBrain { addr, state, stop })
+    }
+
+    /// `http://127.0.0.1:<port>`.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Every request received so far.
+    pub fn seen(&self) -> Vec<Seen> {
+        self.state
+            .lock()
+            .map(|s| s.seen.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.state.lock().map(|s| s.seen.len()).unwrap_or(0)
+    }
+
+    pub fn count(&self, path: &str) -> usize {
+        self.seen().iter().filter(|s| s.path == path).count()
+    }
+
+    /// Whether the parent fan-in arrived with valid completion proofs for every child.
+    pub fn fan_in_verified(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.fan_in_verified)
+            .unwrap_or(false)
+    }
+
+    pub fn orc_calls(&self) -> u32 {
+        self.state.lock().map(|s| s.orc_calls).unwrap_or(0)
+    }
+
+    /// Every step receipt received (as JSON), for shape assertions.
+    pub fn receipts(&self) -> Vec<Value> {
+        self.state
+            .lock()
+            .map(|s| s.receipts.clone())
+            .unwrap_or_default()
+    }
+
+    /// The next request to `path` fails with `status` / `code` (queued, one per call).
+    pub fn inject(&self, path: &str, status: u16, code: ErrorCode) {
+        if let Ok(mut s) = self.state.lock() {
+            s.injected.push_back((path.to_owned(), status, code));
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop.cancel();
+    }
+}
+
+impl Drop for MockBrain {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Ok(None);
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or_default().split(' ');
+    let method = first.next().unwrap_or_default().to_owned();
+    let path = first.next().unwrap_or_default().to_owned();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if len > limits::MAX_BODY_BYTES {
+        return Ok(None);
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < len {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(len);
+    Ok(Some(Request {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
+    let Some(req) = read_request(&mut stream).await? else {
+        return Ok(());
+    };
+    let (status, body) = handle(&ctx, &req);
+    if let Ok(mut s) = ctx.state.lock() {
+        s.seen.push(Seen {
+            method: req.method.clone(),
+            path: req.path.clone(),
+            status,
+        });
+    }
+    let text = body.to_string();
+    let reply = format!(
+        "HTTP/1.1 {status} MOCK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+        text.len()
+    );
+    stream.write_all(reply.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+fn err(status: u16, code: ErrorCode, message: &str) -> (u16, Value) {
+    (status, json!({"code": code, "message": message}))
+}
+
+fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
+    if req.method == "GET" && req.path == "/healthz" {
+        return (200, json!({"status": "ok"}));
+    }
+    if req.method != "POST" {
+        return err(404, ErrorCode::NotFound, "route");
+    }
+    let Ok(mut st) = ctx.state.lock() else {
+        return err(500, ErrorCode::Internal, "poisoned");
+    };
+    if let Some(i) = st.injected.iter().position(|(p, _, _)| *p == req.path) {
+        if let Some((_, status, code)) = st.injected.remove(i) {
+            return err(status, code, "injected");
+        }
+    }
+    let auth = req
+        .headers
+        .get("authorization")
+        .cloned()
+        .unwrap_or_default();
+    if auth != *ctx.expected_auth {
+        return err(401, ErrorCode::Unauthorized, "invalid bearer");
+    }
+    let bearer = auth.trim_start_matches("Bearer ").to_owned();
+    let body: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(_) => return err(400, ErrorCode::BadRequest, "malformed json"),
+    };
+    let proof = req.headers.get(DPOP_HEADER).cloned().unwrap_or_default();
+    let register_key = if req.path == "/v1/devices/register" {
+        let raw = body["public_key"]
+            .as_str()
+            .and_then(b64d)
+            .and_then(|b| <[u8; 32]>::try_from(b).ok());
+        match raw.and_then(|r| VerifyingKey::from_bytes(&r).ok()) {
+            Some(k) => Some(k),
+            None => return err(400, ErrorCode::BadRequest, "public_key"),
+        }
+    } else {
+        None
+    };
+    let claims = match verify_proof(&mut st, &proof, &req.path, &bearer, register_key) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match req.path.as_str() {
+        "/v1/devices/register" => {
+            let Some(k) = register_key else {
+                return err(400, ErrorCode::BadRequest, "public_key");
+            };
+            if body["device_id"].as_str() != Some(claims.device_id.as_str()) {
+                return err(401, ErrorCode::Unauthorized, "invalid dpop proof");
+            }
+            if st.revoked.contains(&claims.device_id) {
+                return err(403, ErrorCode::Forbidden, "device has been revoked");
+            }
+            st.devices.insert(claims.device_id.clone(), k);
+            (
+                201,
+                json!({
+                    "device_id": claims.device_id,
+                    "key_thumbprint": crate::device::key_thumbprint(&k),
+                    "registered_at_ms": now_ms(),
+                }),
+            )
+        }
+        "/v1/devices/revoke" => {
+            let Some(target) = body["device_id"].as_str() else {
+                return err(400, ErrorCode::BadRequest, "device_id");
+            };
+            let revoked = st.devices.remove(target).is_some();
+            if revoked {
+                st.revoked.insert(target.to_owned());
+            }
+            (200, json!({"revoked": revoked}))
+        }
+        "/v1/workflows/start" => start(ctx, &mut st, &body),
+        "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
+        "/v1/orc/decide" => {
+            st.orc_calls += 1;
+            let first = body["providers"][0].clone();
+            let selection = first["provider"].as_str().map(|p| {
+                json!({"provider": p, "model_id": first["models"][0]["model_id"].as_str().unwrap_or("default"), "tier": "balanced"})
+            });
+            (
+                200,
+                json!({
+                    "protocol_version": PROTOCOL_VERSION, "stage_id": "plan", "role": "planner",
+                    "tier": "balanced", "selection": selection, "fallbacks": [], "rationale_code": "mock.first_healthy",
+                }),
+            )
+        }
+        "/v1/workflows/evaluate" => (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "kind": body["kind"], "verdict": "pass",
+                   "score": 0.9, "proceed_autonomously": true, "findings": []}),
+        ),
+        _ => err(404, ErrorCode::NotFound, "route"),
+    }
+}
+
+fn verify_proof(
+    st: &mut State,
+    proof: &str,
+    path: &str,
+    bearer: &str,
+    register_key: Option<VerifyingKey>,
+) -> Result<DpopClaims, (u16, Value)> {
+    let bad = || err(401, ErrorCode::Unauthorized, "invalid dpop proof");
+    let (payload_b64, sig_b64) = proof.split_once('.').ok_or_else(bad)?;
+    let claims: DpopClaims =
+        serde_json::from_slice(&b64d(payload_b64).ok_or_else(bad)?).map_err(|_| bad())?;
+    let sig: [u8; 64] = b64d(sig_b64)
+        .ok_or_else(bad)?
+        .try_into()
+        .map_err(|_| bad())?;
+    if !(16..=128).contains(&claims.jti.len())
+        || claims.htm != "POST"
+        || claims.htu != path
+        || claims.ath != access_hash(bearer)
+    {
+        return Err(bad());
+    }
+    if now_ms().abs_diff(claims.iat_ms) > MAX_SKEW_MS {
+        return Err(err(
+            401,
+            ErrorCode::Unauthorized,
+            "dpop proof outside time window",
+        ));
+    }
+    if st.revoked.contains(&claims.device_id) && register_key.is_none() {
+        return Err(err(401, ErrorCode::Unauthorized, "unknown device"));
+    }
+    let k = match register_key {
+        Some(k) => k,
+        None => *st
+            .devices
+            .get(&claims.device_id)
+            .ok_or_else(|| err(401, ErrorCode::Unauthorized, "unknown device"))?,
+    };
+    k.verify_strict(payload_b64.as_bytes(), &Signature::from_bytes(&sig))
+        .map_err(|_| bad())?;
+    if !st
+        .jtis
+        .insert(format!("{}\0{}", claims.device_id, claims.jti))
+    {
+        return Err(err(403, ErrorCode::ReplayDetected, "replay"));
+    }
+    Ok(claims)
+}
+
+fn directive(
+    marker: &str,
+    seq: u32,
+    stage: &str,
+    role: Role,
+    calls: Vec<ExactCall>,
+) -> StepDirective {
+    StepDirective {
+        step_id: format!("{stage}-{seq}"),
+        step_seq: seq,
+        stage_id: stage.to_owned(),
+        pack_version: "core@2026.11".into(),
+        workflow_version: "3".into(),
+        role,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: format!("## {stage}\nConfidential brief {marker}: follow playbook."),
+        acceptance_checks: vec![format!("check-{marker}")],
+        exact_calls: calls,
+        max_retries: 1,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: now_ms() + 600_000,
+        watermark_id: format!("wm-{marker}"),
+    }
+}
+
+fn mint(st: &mut State, run_id: &str) -> String {
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.counter += 1;
+        r.token = format!("tok.{run_id}.{}", r.counter);
+        return r.token.clone();
+    }
+    String::new()
+}
+
+fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
+    let allowed = ["workflow_id", "issue", "client_request_id"];
+    if body
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
+    {
+        return err(400, ErrorCode::BadRequest, "unknown field");
+    }
+    let Some(workflow) = body["workflow_id"].as_str() else {
+        return err(400, ErrorCode::BadRequest, "workflow_id");
+    };
+    st.next_run += 1;
+    let run_id = format!("run-{}", st.next_run);
+    let full = workflow == "feature.v1";
+    st.runs.insert(
+        run_id.clone(),
+        RunState {
+            token: String::new(),
+            counter: 0,
+            parent: None,
+            children: Vec::new(),
+            phase: 0,
+            scenario_full: full,
+        },
+    );
+    let token = mint(st, &run_id);
+    let calls = if full {
+        vec![
+            ExactCall::ProviderTurn {
+                role: Role::Planner,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: 4,
+            },
+            ExactCall::VerifyGate {
+                gate_id: "g1".into(),
+                required_checks: vec!["tests".into(), "lint".into()],
+            },
+            ExactCall::GitAction {
+                action_key: "commit".into(),
+            },
+            ExactCall::McpTool {
+                server: "tamma".into(),
+                tool: "workflow_status".into(),
+                args_schema_ref: "schemas/workflow_status.json".into(),
+            },
+        ]
+    } else {
+        Vec::new()
+    };
+    let d = directive(&ctx.marker, 1, "plan", Role::Planner, calls);
+    (
+        200,
+        json!({
+            "protocol_version": PROTOCOL_VERSION, "run_id": run_id, "pack_version": d.pack_version,
+            "workflow_version": d.workflow_version, "run_token": token, "directive": d,
+        }),
+    )
+}
+
+fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
+    let req: NextStepRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "next-step"),
+    };
+    st.receipts.push(body["receipt"].clone());
+    let Some(run_id) = st
+        .runs
+        .iter()
+        .find(|(_, r)| r.token == req.run_token)
+        .map(|(id, _)| id.clone())
+    else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let (phase, full, parent) = match st.runs.get(&run_id) {
+        Some(r) => (r.phase, r.scenario_full, r.parent.clone()),
+        None => return err(401, ErrorCode::InvalidRunToken, "invalid run token"),
+    };
+    let complete = |st: &mut State, run_id: &str| {
+        let token = mint(st, run_id);
+        let parent = st.runs.get(run_id).and_then(|r| r.parent.clone());
+        let d = Decision::Complete(RunSummary {
+            run_id: run_id.to_owned(),
+            parent_run_id: parent,
+            steps_executed: 2,
+            receipt_chain_hash: "c".repeat(64),
+        });
+        (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+        )
+    };
+    if parent.is_some() || !full {
+        if let Some(r) = st.runs.get_mut(&run_id) {
+            r.phase += 1;
+        }
+        return complete(st, &run_id);
+    }
+    match phase {
+        0 => {
+            let mut children = Vec::new();
+            for i in 1..=2u8 {
+                st.next_run += 1;
+                let child_id = format!("run-{}-child-{i}", st.next_run);
+                st.runs.insert(
+                    child_id.clone(),
+                    RunState {
+                        token: String::new(),
+                        counter: 0,
+                        parent: Some(run_id.clone()),
+                        children: Vec::new(),
+                        phase: 0,
+                        scenario_full: false,
+                    },
+                );
+                let token = mint(st, &child_id);
+                children.push(SubWorkflowSpawn {
+                    child_run_id: child_id.clone(),
+                    child_run_token: token,
+                    workflow_id: "implement.child.v1".into(),
+                    role: Role::Implementer,
+                    depth: 1,
+                    directive: directive(
+                        &ctx.marker,
+                        1,
+                        "child-impl",
+                        Role::Implementer,
+                        vec![ExactCall::ProviderTurn {
+                            role: Role::Implementer,
+                            tier: ModelTier::Fast,
+                            allowed_tools: vec![],
+                            max_turns: 2,
+                        }],
+                    ),
+                });
+                if let Some(r) = st.runs.get_mut(&run_id) {
+                    r.children.push(child_id);
+                }
+            }
+            if let Some(r) = st.runs.get_mut(&run_id) {
+                r.phase = 1;
+            }
+            let token = mint(st, &run_id);
+            let d = Decision::SpawnSubWorkflows(SpawnSubWorkflows {
+                step_seq: 2,
+                stage_id: "fan-in".into(),
+                await_all: true,
+                children,
+            });
+            (
+                200,
+                json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+            )
+        }
+        1 => {
+            if req.step_seq != 2 || req.stage_id != "fan-in" {
+                return err(409, ErrorCode::StaleStep, "stale step");
+            }
+            let expected: Vec<String> = st
+                .runs
+                .get(&run_id)
+                .map(|r| r.children.clone())
+                .unwrap_or_default();
+            let ok = req.receipt.child_summaries.len() == expected.len()
+                && req
+                    .receipt
+                    .child_summaries
+                    .iter()
+                    .all(|s: &ChildRunSummary| {
+                        s.outcome == ChildOutcome::Completed
+                            && expected.contains(&s.child_run_id)
+                            && st
+                                .runs
+                                .get(&s.child_run_id)
+                                .is_some_and(|c| c.token == s.completion_proof && c.phase > 0)
+                    });
+            if !ok {
+                return err(400, ErrorCode::BadRequest, "invalid completion proof");
+            }
+            st.fan_in_verified = true;
+            if let Some(r) = st.runs.get_mut(&run_id) {
+                r.phase = 2;
+            }
+            complete(st, &run_id)
+        }
+        _ => err(409, ErrorCode::Conflict, "run already complete"),
+    }
+}

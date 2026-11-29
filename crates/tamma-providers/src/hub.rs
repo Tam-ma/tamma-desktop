@@ -300,6 +300,11 @@ pub struct TurnSpec {
     /// Workspace checkpoint this run starts from (D2-3).
     #[serde(default)]
     pub checkpoint_id: Option<String>,
+    /// Keep the turn's input and output out of persisted lineage (Tamma AI remote steps:
+    /// their compiled briefs are volatile and must never be written to disk). Not settable
+    /// over `provider.turn.run`.
+    #[serde(skip)]
+    pub ephemeral: bool,
 }
 
 /// `provider.routing.chain.set` params.
@@ -2304,8 +2309,16 @@ impl ProviderHub {
             instance_id: inst.instance_id.to_string(),
             model: d.selection.model.clone(),
             native_thread_id: outcome.native_thread_id.clone(),
-            input: spec.input.clone(),
-            output: outcome.output.clone(),
+            input: if spec.ephemeral {
+                String::new()
+            } else {
+                spec.input.clone()
+            },
+            output: if spec.ephemeral {
+                String::new()
+            } else {
+                outcome.output.clone()
+            },
             checkpoint_id: spec.checkpoint_id.clone(),
             at_ms: now,
             handoff_id: None,

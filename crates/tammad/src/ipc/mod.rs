@@ -1,5 +1,6 @@
 //! Local IPC: framing, JSON-RPC messages, transports and the per-connection router.
 
+mod brain;
 pub mod codec;
 mod connectors;
 mod health;

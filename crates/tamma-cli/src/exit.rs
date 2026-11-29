@@ -198,6 +198,19 @@ pub fn exit_for_code(code: &str) -> Option<Exit> {
     let family = code.split('.').next().unwrap_or_default();
     match family {
         "GOVERNANCE" => Some(Exit::Governance),
+        "ENTITLEMENT" => Some(Exit::Auth),
+        "CELL" => Some(Exit::Unavailable),
+        "BRAIN" => match code {
+            "BRAIN.NOT_SIGNED_IN"
+            | "BRAIN.DEVICE_NOT_REGISTERED"
+            | "BRAIN.UNAUTHORIZED"
+            | "BRAIN.FORBIDDEN" => Some(Exit::Auth),
+            "BRAIN.NOT_FOUND" => Some(Exit::NotFound),
+            "BRAIN.UNREACHABLE" | "BRAIN.UNAVAILABLE" | "BRAIN.RATE_LIMITED" => {
+                Some(Exit::Unavailable)
+            }
+            _ => None,
+        },
         "BUDGET" | "QUOTA" => Some(Exit::Exhausted),
         "IMPORT" => Some(match code {
             "IMPORT.EXPORT_ID_CONFLICT" | "IMPORT.ID_COLLISION" => Exit::Conflict,
@@ -253,6 +266,9 @@ mod tests {
             ("IMPORT.CHECKSUM_MISMATCH", Exit::Integrity),
             ("IMPORT.EXPORT_ID_CONFLICT", Exit::Conflict),
             ("TASK.REVISION.CONFLICT", Exit::Conflict),
+            ("ENTITLEMENT.TAMMA_AI_REQUIRED", Exit::Auth),
+            ("BRAIN.NOT_SIGNED_IN", Exit::Auth),
+            ("CELL.UNAVAILABLE", Exit::Unavailable),
         ];
         for (code, exit) in cases {
             let rpc = RpcError::new(ErrorCode::InvalidParams, "x")

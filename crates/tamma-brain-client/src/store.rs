@@ -1,0 +1,440 @@
+//! `BrainStore`: `TAMMA_HOME/brain/brain.sqlite` (WAL).
+//!
+//! Persists **only opaque run metadata**. There is deliberately no column for a compiled
+//! brief, acceptance checks, exact calls, watermark, prompt, graph or any other directive
+//! content: the schema itself makes leaking Brain IP to disk impossible through this store.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+
+use crate::error::{BrainClientError, BrainResult};
+use crate::protocol::SeatTier;
+
+/// Default production Brain origin.
+pub const DEFAULT_BRAIN_URL: &str = "https://brain.tamma.dev";
+
+const SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS brain_config (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    tamma_ai_enabled  INTEGER NOT NULL DEFAULT 0,
+    brain_url         TEXT    NOT NULL DEFAULT 'https://brain.tamma.dev',
+    device_registered INTEGER NOT NULL DEFAULT 0,
+    seat_tier         TEXT    NOT NULL DEFAULT 'free',
+    updated_at        TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS brain_runs (
+    run_id             TEXT PRIMARY KEY,
+    parent_run_id      TEXT,
+    depth              INTEGER NOT NULL DEFAULT 0,
+    workflow_id        TEXT NOT NULL,
+    pack_version       TEXT NOT NULL DEFAULT '',
+    workflow_version   TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL,
+    stage_id           TEXT,
+    step_seq           INTEGER NOT NULL DEFAULT 0,
+    run_token          TEXT,
+    receipt_chain_hash TEXT,
+    escalation_code    TEXT,
+    escalation_message TEXT,
+    last_error_code    TEXT,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS brain_runs_parent ON brain_runs(parent_run_id);
+CREATE INDEX IF NOT EXISTS brain_runs_created ON brain_runs(created_at);
+";
+
+/// Run lifecycle states.
+pub mod status {
+    pub const RUNNING: &str = "running";
+    pub const AWAITING_CHILDREN: &str = "awaiting_children";
+    pub const COMPLETED: &str = "completed";
+    pub const ESCALATED: &str = "escalated";
+    pub const HALTED: &str = "halted";
+    pub const CANCELLED: &str = "cancelled";
+    pub const FAILED: &str = "failed";
+    /// The seat lost its Tamma AI entitlement mid-run.
+    pub const ENTITLEMENT_REQUIRED: &str = "entitlement_required";
+    /// The pinned workflow version was retired server-side.
+    pub const RETIRED: &str = "retired";
+    /// The pinned cell stayed unavailable through every retry; safe to resume later.
+    pub const SUSPENDED: &str = "suspended";
+    /// The process stopped while the run was live (restart recovery).
+    pub const INTERRUPTED: &str = "interrupted";
+
+    pub fn is_terminal(s: &str) -> bool {
+        !matches!(s, RUNNING | AWAITING_CHILDREN)
+    }
+}
+
+/// Local Tamma AI settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrainSettings {
+    pub tamma_ai_enabled: bool,
+    pub brain_url: String,
+    pub device_registered: bool,
+    pub seat_tier: SeatTier,
+    pub updated_at: String,
+}
+
+/// Opaque run metadata row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunRecord {
+    pub run_id: String,
+    pub parent_run_id: Option<String>,
+    pub depth: u8,
+    pub workflow_id: String,
+    pub pack_version: String,
+    pub workflow_version: String,
+    pub status: String,
+    pub stage_id: Option<String>,
+    pub step_seq: u32,
+    /// Opaque AEAD cursor; never returned over IPC.
+    #[serde(skip)]
+    pub run_token: Option<String>,
+    pub receipt_chain_hash: Option<String>,
+    pub escalation_code: Option<String>,
+    pub escalation_message: Option<String>,
+    pub last_error_code: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A new run row.
+#[derive(Debug, Clone)]
+pub struct NewRun<'a> {
+    pub run_id: &'a str,
+    pub parent_run_id: Option<&'a str>,
+    pub depth: u8,
+    pub workflow_id: &'a str,
+    pub pack_version: &'a str,
+    pub workflow_version: &'a str,
+    pub stage_id: &'a str,
+    pub step_seq: u32,
+    pub run_token: &'a str,
+}
+
+/// A partial update of a run row (`None` leaves a column unchanged).
+#[derive(Debug, Clone, Default)]
+pub struct RunUpdate<'a> {
+    pub status: Option<&'a str>,
+    pub stage_id: Option<&'a str>,
+    pub step_seq: Option<u32>,
+    pub run_token: Option<&'a str>,
+    pub receipt_chain_hash: Option<&'a str>,
+    pub escalation: Option<(&'a str, &'a str)>,
+    pub last_error_code: Option<&'a str>,
+}
+
+#[derive(Debug)]
+pub struct BrainStore {
+    conn: Mutex<Connection>,
+}
+
+fn now() -> String {
+    crate::device::now_rfc3339()
+}
+
+impl BrainStore {
+    /// Opens (creating) `dir/brain.sqlite`.
+    pub fn open(dir: &Path) -> BrainResult<Self> {
+        std::fs::create_dir_all(dir)?;
+        let conn = Connection::open(dir.join("brain.sqlite"))?;
+        Self::init(conn)
+    }
+
+    /// In-memory store (tests).
+    pub fn open_in_memory() -> BrainResult<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> BrainResult<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO brain_config (id, updated_at) VALUES (1, ?1)",
+            params![now()],
+        )?;
+        Ok(BrainStore {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> BrainResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| BrainClientError::Local("brain store lock poisoned".into()))
+    }
+
+    pub fn settings(&self) -> BrainResult<BrainSettings> {
+        let c = self.lock()?;
+        let s = c.query_row(
+            "SELECT tamma_ai_enabled, brain_url, device_registered, seat_tier, updated_at
+             FROM brain_config WHERE id = 1",
+            [],
+            |r| {
+                Ok(BrainSettings {
+                    tamma_ai_enabled: r.get::<_, i64>(0)? != 0,
+                    brain_url: r.get(1)?,
+                    device_registered: r.get::<_, i64>(2)? != 0,
+                    seat_tier: SeatTier::parse(&r.get::<_, String>(3)?).unwrap_or_default(),
+                    updated_at: r.get(4)?,
+                })
+            },
+        )?;
+        Ok(s)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> BrainResult<()> {
+        self.lock()?.execute(
+            "UPDATE brain_config SET tamma_ai_enabled = ?1, updated_at = ?2 WHERE id = 1",
+            params![i64::from(enabled), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_url(&self, url: &str) -> BrainResult<()> {
+        self.lock()?.execute(
+            "UPDATE brain_config SET brain_url = ?1, updated_at = ?2 WHERE id = 1",
+            params![url, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_device_registered(&self, registered: bool) -> BrainResult<()> {
+        self.lock()?.execute(
+            "UPDATE brain_config SET device_registered = ?1, updated_at = ?2 WHERE id = 1",
+            params![i64::from(registered), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_seat_tier(&self, tier: SeatTier) -> BrainResult<()> {
+        self.lock()?.execute(
+            "UPDATE brain_config SET seat_tier = ?1, updated_at = ?2 WHERE id = 1",
+            params![tier.as_str(), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_run(&self, run: &NewRun<'_>) -> BrainResult<()> {
+        let at = now();
+        self.lock()?.execute(
+            "INSERT INTO brain_runs (run_id, parent_run_id, depth, workflow_id, pack_version,
+                workflow_version, status, stage_id, step_seq, run_token, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+             ON CONFLICT(run_id) DO UPDATE SET status = excluded.status,
+                stage_id = excluded.stage_id, step_seq = excluded.step_seq,
+                run_token = excluded.run_token, updated_at = excluded.updated_at",
+            params![
+                run.run_id,
+                run.parent_run_id,
+                i64::from(run.depth),
+                run.workflow_id,
+                run.pack_version,
+                run.workflow_version,
+                status::RUNNING,
+                run.stage_id,
+                i64::from(run.step_seq),
+                run.run_token,
+                at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_run(&self, run_id: &str, u: &RunUpdate<'_>) -> BrainResult<()> {
+        let (esc_code, esc_msg) = match u.escalation {
+            Some((c, m)) => (Some(c), Some(m)),
+            None => (None, None),
+        };
+        self.lock()?.execute(
+            "UPDATE brain_runs SET
+                status = COALESCE(?2, status),
+                stage_id = COALESCE(?3, stage_id),
+                step_seq = COALESCE(?4, step_seq),
+                run_token = COALESCE(?5, run_token),
+                receipt_chain_hash = COALESCE(?6, receipt_chain_hash),
+                escalation_code = COALESCE(?7, escalation_code),
+                escalation_message = COALESCE(?8, escalation_message),
+                last_error_code = COALESCE(?9, last_error_code),
+                updated_at = ?10
+             WHERE run_id = ?1",
+            params![
+                run_id,
+                u.status,
+                u.stage_id,
+                u.step_seq.map(i64::from),
+                u.run_token,
+                u.receipt_chain_hash,
+                esc_code,
+                esc_msg,
+                u.last_error_code,
+                now(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn run(&self, run_id: &str) -> BrainResult<Option<RunRecord>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                &format!("{SELECT_RUN} WHERE run_id = ?1"),
+                params![run_id],
+                row_to_run,
+            )
+            .optional()?)
+    }
+
+    /// Newest first. `parent` filters to the children of one run.
+    pub fn runs(&self, limit: u32, parent: Option<&str>) -> BrainResult<Vec<RunRecord>> {
+        let c = self.lock()?;
+        let limit = i64::from(limit.clamp(1, 500));
+        let rows = match parent {
+            Some(p) => {
+                let mut st = c.prepare(&format!(
+                    "{SELECT_RUN} WHERE parent_run_id = ?1 ORDER BY created_at DESC, run_id LIMIT ?2"
+                ))?;
+                let it = st.query_map(params![p, limit], row_to_run)?;
+                it.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut st = c.prepare(&format!(
+                    "{SELECT_RUN} ORDER BY created_at DESC, run_id LIMIT ?1"
+                ))?;
+                let it = st.query_map(params![limit], row_to_run)?;
+                it.collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Marks runs that were live when the process stopped as `interrupted` (restart recovery).
+    pub fn interrupt_live_runs(&self) -> BrainResult<usize> {
+        Ok(self.lock()?.execute(
+            "UPDATE brain_runs SET status = ?1, updated_at = ?2 WHERE status IN (?3, ?4)",
+            params![
+                status::INTERRUPTED,
+                now(),
+                status::RUNNING,
+                status::AWAITING_CHILDREN
+            ],
+        )?)
+    }
+}
+
+const SELECT_RUN: &str = "SELECT run_id, parent_run_id, depth, workflow_id, pack_version,
+    workflow_version, status, stage_id, step_seq, run_token, receipt_chain_hash,
+    escalation_code, escalation_message, last_error_code, created_at, updated_at FROM brain_runs";
+
+fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
+    Ok(RunRecord {
+        run_id: r.get(0)?,
+        parent_run_id: r.get(1)?,
+        depth: u8::try_from(r.get::<_, i64>(2)?).unwrap_or(u8::MAX),
+        workflow_id: r.get(3)?,
+        pack_version: r.get(4)?,
+        workflow_version: r.get(5)?,
+        status: r.get(6)?,
+        stage_id: r.get(7)?,
+        step_seq: u32::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+        run_token: r.get(9)?,
+        receipt_chain_hash: r.get(10)?,
+        escalation_code: r.get(11)?,
+        escalation_message: r.get(12)?,
+        last_error_code: r.get(13)?,
+        created_at: r.get(14)?,
+        updated_at: r.get(15)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_free_mode() {
+        let s = BrainStore::open_in_memory().unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(!cfg.tamma_ai_enabled);
+        assert_eq!(cfg.brain_url, DEFAULT_BRAIN_URL);
+        assert!(!cfg.device_registered);
+        assert_eq!(cfg.seat_tier, SeatTier::Free);
+    }
+
+    #[test]
+    fn schema_has_no_column_for_directive_content() {
+        let s = BrainStore::open_in_memory().unwrap();
+        let c = s.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT name FROM pragma_table_info('brain_runs')")
+            .unwrap();
+        let cols: Vec<String> = st
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for banned in [
+            "compiled_brief",
+            "brief",
+            "acceptance_checks",
+            "exact_calls",
+            "watermark_id",
+            "prompt",
+            "graph",
+            "directive",
+        ] {
+            assert!(!cols.iter().any(|c| c == banned), "{banned}");
+        }
+    }
+
+    #[test]
+    fn runs_round_trip_and_children_filter() {
+        let s = BrainStore::open_in_memory().unwrap();
+        let root = NewRun {
+            run_id: "r1",
+            parent_run_id: None,
+            depth: 0,
+            workflow_id: "feature.v1",
+            pack_version: "p@1",
+            workflow_version: "1",
+            stage_id: "plan",
+            step_seq: 1,
+            run_token: "opaque",
+        };
+        s.insert_run(&root).unwrap();
+        s.insert_run(&NewRun {
+            run_id: "c1",
+            parent_run_id: Some("r1"),
+            depth: 1,
+            ..root.clone()
+        })
+        .unwrap();
+        s.update_run(
+            "r1",
+            &RunUpdate {
+                status: Some(status::COMPLETED),
+                receipt_chain_hash: Some("abc"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = s.run("r1").unwrap().unwrap();
+        assert_eq!(r.status, status::COMPLETED);
+        assert_eq!(r.receipt_chain_hash.as_deref(), Some("abc"));
+        assert_eq!(r.stage_id.as_deref(), Some("plan"));
+        let kids = s.runs(10, Some("r1")).unwrap();
+        assert_eq!(kids.len(), 1);
+        assert_eq!(kids[0].depth, 1);
+        assert_eq!(s.interrupt_live_runs().unwrap(), 1);
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("run_token").is_none(), "run_token never serialized");
+    }
+}

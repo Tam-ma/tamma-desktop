@@ -7,6 +7,7 @@
 //! * [`client`] — async protocol client.
 //! * [`logging`] — redacted, budgeted structured JSON logs.
 
+mod brain_exec;
 pub mod client;
 pub mod daemon;
 pub mod ipc;

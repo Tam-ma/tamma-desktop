@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use tamma_core::CommandId;
 
 use crate::cli::{
-    AccountsAction, ConfigAction, CostArgs, DevicesAction, ImportArgs, LawhAction, PairArgs,
-    QuotasArgs, RespondOption, RunArgs, StopArgs, ThreadsAction,
+    AccountsAction, AiAction, AiDeviceAction, AiRunAction, ConfigAction, CostArgs, DevicesAction,
+    ImportArgs, LawhAction, PairArgs, QuotasArgs, RespondOption, RunArgs, StopArgs, ThreadsAction,
 };
 use crate::commands::{Ctx, Outcome};
 use crate::exit::{CliError, Exit};
@@ -1147,6 +1147,235 @@ pub async fn lawh(ctx: &Ctx, action: &LawhAction) -> Result<Outcome, CliError> {
                 human,
             ))
         }
+    }
+}
+
+// ── ai (Tamma AI remote Brain) ──────────────────────────────────────────────────────────────
+
+/// Environment variable carrying the seat sign-in value for `tamma ai login`.
+pub const SEAT_ENV: &str = "TAMMA_SEAT_JWT";
+
+fn ai_mode_line(v: &Value) -> String {
+    let paid = v["tamma_ai_enabled"] == true;
+    let mut human = if paid {
+        "Tamma AI: ON — remote workflows via the cloud Brain".to_owned()
+    } else {
+        "Tamma AI: OFF — Free, Basic Local Orchestrator ($0 cloud usage)".to_owned()
+    };
+    let _ = write!(
+        human,
+        "\n  brain     {}\n  device    {} ({})\n  signed in {} · registered {} · seat {}\n  active    {} run(s)",
+        cell(v, &["brain_url"]),
+        cell(v, &["device_id"]),
+        cell(v, &["key_thumbprint"]),
+        cell(v, &["signed_in"]),
+        cell(v, &["device_registered"]),
+        cell(v, &["seat_tier"]),
+        cell(v, &["active_runs"]),
+    );
+    human
+}
+
+/// Reads the seat sign-in value from stdin or `TAMMA_SEAT_JWT` (never from argv).
+fn read_seat_value(from_stdin: bool) -> Result<zeroize::Zeroizing<String>, CliError> {
+    use std::io::Read as _;
+    let raw = if from_stdin {
+        let mut buf = zeroize::Zeroizing::new(String::new());
+        std::io::stdin()
+            .take(8 * 1024)
+            .read_to_string(&mut buf)
+            .map_err(|e| CliError::usage(format!("reading stdin: {e}")))?;
+        buf
+    } else {
+        match std::env::var(SEAT_ENV) {
+            Ok(v) => zeroize::Zeroizing::new(v),
+            Err(_) => {
+                return Err(CliError::usage(format!(
+                    "pass --token-stdin (and pipe the seat value) or set {SEAT_ENV}"
+                )))
+            }
+        }
+    };
+    let trimmed = zeroize::Zeroizing::new(raw.trim().to_owned());
+    if trimmed.is_empty() {
+        return Err(CliError::usage("the seat sign-in value is empty"));
+    }
+    Ok(trimmed)
+}
+
+fn run_rows(runs: &[Value]) -> String {
+    table_of(
+        runs,
+        &[
+            ("RUN", &["run_id"]),
+            ("PARENT", &["parent_run_id"]),
+            ("DEPTH", &["depth"]),
+            ("WORKFLOW", &["workflow_id"]),
+            ("STATUS", &["status"]),
+            ("STAGE", &["stage_id"]),
+            ("ERROR", &["last_error_code", "escalation_code"]),
+        ],
+        "no remote runs",
+    )
+}
+
+fn run_exit(status: &str) -> Exit {
+    match status {
+        "completed" | "running" | "awaiting_children" => Exit::Ok,
+        "escalated" => Exit::Governance,
+        "suspended" => Exit::Unavailable,
+        "cancelled" => Exit::Interrupted,
+        _ => Exit::ExecutionFailed,
+    }
+}
+
+pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
+    // Read local input before touching the daemon so a bad invocation fails fast.
+    let seat = match action {
+        AiAction::Login { token_stdin } => Some(read_seat_value(*token_stdin)?),
+        _ => None,
+    };
+    let mut s = ctx.session().await?;
+    require(&s, "brain", "`tamma ai`")?;
+    match action {
+        AiAction::Status => {
+            let v = s.client.call("brain.status", json!({})).await?;
+            let human = ai_mode_line(&v);
+            Ok(Outcome::ok("ai.status", v, human))
+        }
+        AiAction::Enable | AiAction::Disable => {
+            let on = matches!(action, AiAction::Enable);
+            let v = s
+                .client
+                .call("brain.configure", json!({"tamma_ai_enabled": on}))
+                .await?;
+            let human = ai_mode_line(&v);
+            Ok(Outcome::ok(
+                if on { "ai.enable" } else { "ai.disable" },
+                v,
+                human,
+            ))
+        }
+        AiAction::Login { .. } => {
+            let Some(seat) = seat else {
+                return Err(CliError::internal("seat value missing"));
+            };
+            let params = json!({"seat_jwt": seat.as_str(), "auto_register_device": true});
+            drop(seat);
+            let v = s.client.call("brain.auth.set_session", params).await?;
+            let mut human = String::from("signed in to Tamma AI");
+            if v["device_registered"] == true {
+                human.push_str(" · device registered");
+            } else if v["tamma_ai_enabled"] != true {
+                human.push_str(
+                    " · Tamma AI is off (`tamma ai enable`, then `tamma ai device register`)",
+                );
+            }
+            Ok(Outcome::ok("ai.login", v, human))
+        }
+        AiAction::Logout => {
+            let v = s.client.call("brain.auth.clear_session", json!({})).await?;
+            Ok(Outcome::ok("ai.logout", v, "signed out of Tamma AI".into()))
+        }
+        AiAction::Device { action } => match action {
+            AiDeviceAction::Register { label } => {
+                let mut p = json!({});
+                if let Some(l) = label {
+                    p["label"] = json!(l);
+                }
+                let v = s.client.call("brain.device.register", p).await?;
+                let human = format!(
+                    "registered device {} ({})",
+                    cell(&v, &["device_id"]),
+                    cell(&v, &["key_thumbprint"])
+                );
+                Ok(Outcome::ok("ai.device.register", v, human))
+            }
+            AiDeviceAction::Revoke { device_id } => {
+                let mut p = json!({});
+                if let Some(d) = device_id {
+                    p["device_id"] = json!(d);
+                }
+                let v = s.client.call("brain.device.revoke", p).await?;
+                let human = if v["revoked"] == true {
+                    format!("revoked device {}", cell(&v, &["device_id"]))
+                } else {
+                    format!("device {} was not active", cell(&v, &["device_id"]))
+                };
+                Ok(Outcome::ok("ai.device.revoke", v, human))
+            }
+        },
+        AiAction::Run { action } => match action {
+            AiRunAction::Start {
+                workflow_id,
+                title,
+                summary,
+                labels,
+                language,
+                wait,
+            } => {
+                let mut issue = json!({"title": title});
+                if let Some(sm) = summary {
+                    issue["summary"] = json!(sm);
+                }
+                if !labels.is_empty() {
+                    issue["labels"] = json!(labels);
+                }
+                if let Some(l) = language {
+                    issue["language"] = json!(l);
+                }
+                let v = s
+                    .client
+                    .call(
+                        "brain.run.start",
+                        json!({
+                            "workflow_id": workflow_id,
+                            "issue": issue,
+                            "client_request_id": CommandId::generate().to_string(),
+                            "wait": wait,
+                        }),
+                    )
+                    .await?;
+                let st = cell(&v, &["status"]);
+                let mut human = format!("run {} · {st}", cell(&v, &["run_id"]));
+                let children = array(&v, "children");
+                if !children.is_empty() {
+                    let _ = write!(human, "\n{}", run_rows(&children));
+                }
+                Ok(Outcome::with_exit("ai.run.start", v, human, run_exit(&st)))
+            }
+            AiRunAction::Status { run_id } => {
+                let v = s
+                    .client
+                    .call("brain.run.status", json!({"run_id": run_id}))
+                    .await?;
+                let mut rows = vec![v.clone()];
+                rows.extend(array(&v, "children"));
+                let human = run_rows(&rows);
+                Ok(Outcome::ok("ai.run.status", v, human))
+            }
+            AiRunAction::List { limit } => {
+                let mut p = json!({});
+                if let Some(l) = limit {
+                    p["limit"] = json!(l);
+                }
+                let v = s.client.call("brain.run.list", p).await?;
+                let human = run_rows(&array(&v, "runs"));
+                Ok(Outcome::ok("ai.run.list", v, human))
+            }
+            AiRunAction::Cancel { run_id } => {
+                let v = s
+                    .client
+                    .call("brain.run.cancel", json!({"run_id": run_id}))
+                    .await?;
+                let human = if v["cancelled"] == true {
+                    format!("cancelling {}", format::clean(run_id))
+                } else {
+                    format!("{} is not running", format::clean(run_id))
+                };
+                Ok(Outcome::ok("ai.run.cancel", v, human))
+            }
+        },
     }
 }
 

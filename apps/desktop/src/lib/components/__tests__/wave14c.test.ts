@@ -1,0 +1,123 @@
+/**
+ * Wave 14C against the demo daemon: the Tamma AI panel switches between Free (Basic Local
+ * Orchestrator) and Tamma AI, shows device identity, registers / revokes the device, and
+ * surfaces ENTITLEMENT.TAMMA_AI_REQUIRED / WORKFLOW.VERSION_RETIRED guidance. No credential
+ * and no workflow definition ever crosses the WebView, which the op spy asserts.
+ */
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tammaAi } from "../../brain/brain.svelte";
+import { guidanceFor, normalizeBrainRun, normalizeBrainStatus, normalizeRunList, shortThumb } from "../../brain/tamma-ai";
+import { i18n } from "../../i18n/i18n.svelte";
+import { DemoTransport } from "../../ipc/demo-transport";
+import { daemon } from "../../stores/daemon.svelte";
+import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
+import StatusBar from "../status/StatusBar.svelte";
+
+function opsSent(spy: ReturnType<typeof vi.spyOn>): Record<string, unknown>[] {
+  return spy.mock.calls.filter((c: unknown[]) => c[0] === "daemon_call").map((c: unknown[]) => (c[1] as { op: Record<string, unknown> }).op);
+}
+
+describe("Wave 14C Tamma AI normalizers", () => {
+  it("reads status defensively and never invents paid mode", () => {
+    const st = normalizeBrainStatus({ mode: "paid_tamma_ai", tamma_ai_enabled: "yes", seat_tier: "<b>", active_runs: -3 });
+    expect(st.enabled).toBe(false);
+    expect(st.mode).toBe("free_basic_local");
+    expect(st.seatTier).toBe("free");
+    expect(st.activeRuns).toBe(0);
+    expect(normalizeBrainStatus(null).deviceId).toBe("");
+  });
+
+  it("normalizes runs one level deep and maps guidance codes", () => {
+    const run = normalizeBrainRun({
+      run_id: "r1",
+      status: "retired",
+      last_error_code: "WORKFLOW.VERSION_RETIRED",
+      children: [{ run_id: "c1", depth: 1, parent_run_id: "r1", children: [{ run_id: "deep" }] }],
+    });
+    expect(run.errorCode).toBe("WORKFLOW.VERSION_RETIRED");
+    expect(run.children[0]?.children).toEqual([]);
+    expect(normalizeRunList({ runs: [{ run_id: "a" }, 5] })).toHaveLength(2);
+    expect(guidanceFor("ENTITLEMENT.TAMMA_AI_REQUIRED")).toBe("entitlement");
+    expect(guidanceFor("WORKFLOW.VERSION_RETIRED")).toBe("retired");
+    expect(guidanceFor("CELL.UNAVAILABLE")).toBe("cell");
+    expect(guidanceFor("DAEMON.RPC_ERROR")).toBeNull();
+    expect(shortThumb("abcdefghijklmnop")).toBe("abcdef…mnop");
+  });
+});
+
+describe("Wave 14C Tamma AI panel", () => {
+  beforeEach(async () => {
+    i18n.setLocale("en");
+    tammaAi.reset();
+    await daemon.start(new DemoTransport({ replyDelayMs: 0 }));
+  });
+  afterEach(() => {
+    cleanup();
+    daemon.stop();
+    tammaAi.reset();
+    vi.restoreAllMocks();
+  });
+
+  it("starts Free, switches to Tamma AI, registers and revokes the device", async () => {
+    const spy = vi.spyOn(daemon, "request");
+    render(TammaAiPanel);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "free_basic_local"));
+    expect(screen.getByRole("radio", { name: "Free — Basic Local Orchestrator" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("$0 cloud usage");
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not connected (Free mode)");
+    expect(screen.getByTestId("tamma-ai-device")).toHaveTextContent("dev-demo0c0ffee");
+    expect(screen.queryByTestId("tamma-ai-register")).toBeNull();
+
+    await userEvent.click(screen.getByRole("radio", { name: "Tamma AI" }));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "paid_tamma_ai"));
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in · device not registered");
+
+    await userEvent.click(screen.getByRole("button", { name: "Register this device" }));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Yes"));
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to the Workflow Brain");
+
+    await userEvent.click(screen.getByRole("button", { name: "Revoke device" }));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("No"));
+
+    const allowed = new Set(["op", "tamma_ai_enabled", "label", "device_id"]);
+    const sent = opsSent(spy);
+    expect(sent.map((o) => o["op"])).toEqual(expect.arrayContaining(["brain_status", "brain_configure", "brain_device_register", "brain_device_revoke"]));
+    for (const op of sent) for (const k of Object.keys(op)) expect(allowed.has(k), `${String(op["op"])}.${k}`).toBe(true);
+  });
+
+  it("shows entitlement guidance in Free mode and retirement guidance for a retired playbook", async () => {
+    render(TammaAiPanel);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toBeInTheDocument());
+    await tammaAi.startRun("feature.v1", "Fix retry loop");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveAttribute("data-code", "ENTITLEMENT.TAMMA_AI_REQUIRED"));
+    expect(screen.getByRole("alert")).toHaveTextContent("This needs Tamma AI");
+
+    await tammaAi.setEnabled(true);
+    await tammaAi.register();
+    await tammaAi.startRun("legacy.v0", "Old flow");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveAttribute("data-code", "WORKFLOW.VERSION_RETIRED"));
+    expect(screen.getByRole("alert")).toHaveTextContent("workflow version was retired");
+
+    await tammaAi.startRun("feature.v1", "Fix retry loop");
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(tammaAi.lastRun?.status).toBe("completed");
+    expect(tammaAi.lastRun?.children).toHaveLength(2);
+  });
+
+  it("renders in Arabic (RTL) with translated mode labels", async () => {
+    i18n.setLocale("ar");
+    render(TammaAiPanel);
+    await waitFor(() => expect(screen.getByRole("radio", { name: "مجاني — المنسّق المحلي الأساسي" })).toBeInTheDocument());
+    expect(document.documentElement.dir).toBe("rtl");
+    i18n.setLocale("en");
+  });
+
+  it("shows the mode pill in the status bar and opens preferences", async () => {
+    render(StatusBar);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-pill")).toHaveAttribute("data-mode", "free_basic_local"));
+    expect(screen.getByTestId("tamma-ai-pill")).toHaveTextContent("Free");
+    expect(screen.getByRole("button", { name: /Orchestration mode: Free/ })).toBeInTheDocument();
+  });
+});

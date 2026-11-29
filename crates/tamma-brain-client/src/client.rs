@@ -1,0 +1,452 @@
+//! `RemoteWorkflowBrain`: the pooled HTTP client for `tamma-brain`.
+//!
+//! * One `reqwest::Client` (rustls, HTTP/2 via ALPN, connection pool) is shared by every call.
+//! * Non-loopback Brain URLs must be `https://`; plain `http://` is accepted only for
+//!   `127.0.0.1`, `localhost` and `[::1]` (local development and tests) unless the caller
+//!   explicitly opts in. Redirects are never followed, so a server cannot downgrade us.
+//! * Every authenticated request carries `Authorization: Bearer …` plus a fresh DPoP proof
+//!   bound to the method, path and bearer hash. Neither value is ever logged.
+//! * Non-2xx responses are decoded into [`BrainClientError::Api`] with the server's
+//!   structured `ErrorCode`, HTTP status and `retry_after_ms` preserved.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use crate::device::{now_ms, AuthorizeClaim, DeviceIdentity};
+use crate::error::{BrainClientError, BrainResult};
+use crate::protocol::{
+    limits, paths, ApiErrorBody, EvaluateRequest, EvaluateResponse, NextStepRequest,
+    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RegisterDeviceRequest,
+    RegisterDeviceResponse, RevokeDeviceRequest, RevokeDeviceResponse, StartRunRequest,
+    StartRunResponse, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+};
+
+/// Largest response body accepted from the Brain.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// HTTP client settings.
+#[derive(Debug, Clone)]
+pub struct HttpSettings {
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    /// Accept plain `http://` for non-loopback hosts (never set in production).
+    pub allow_insecure_http: bool,
+}
+
+impl Default for HttpSettings {
+    fn default() -> Self {
+        HttpSettings {
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(60),
+            allow_insecure_http: false,
+        }
+    }
+}
+
+/// Builds the shared pooled client.
+pub fn build_http(settings: &HttpSettings) -> BrainResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(settings.connect_timeout)
+        .timeout(settings.request_timeout)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("tamma-desktop/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| BrainClientError::Transport(e.to_string()))
+}
+
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+/// Validates and normalizes a Brain base URL (`scheme://host[:port]`, no path, query,
+/// fragment or userinfo).
+pub fn validate_brain_url(raw: &str, allow_insecure_http: bool) -> BrainResult<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err(BrainClientError::InvalidUrl(
+            "must be 1-2048 characters".into(),
+        ));
+    }
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| BrainClientError::InvalidUrl(format!("not a URL ({e})")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(BrainClientError::InvalidUrl(
+            "must not embed credentials".into(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(BrainClientError::InvalidUrl(
+            "must not carry a query or fragment".into(),
+        ));
+    }
+    if !(url.path().is_empty() || url.path() == "/") {
+        return Err(BrainClientError::InvalidUrl(
+            "must be a bare origin without a path".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| BrainClientError::InvalidUrl("must name a host".into()))?;
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback(host) || allow_insecure_http => {}
+        "http" => {
+            return Err(BrainClientError::InvalidUrl(
+                "must use https:// (plain http is allowed only for 127.0.0.1, localhost or [::1])"
+                    .into(),
+            ))
+        }
+        _ => {
+            return Err(BrainClientError::InvalidUrl(
+                "scheme must be https://".into(),
+            ))
+        }
+    }
+    let mut origin = format!("{}://{}", url.scheme(), host);
+    if let Some(port) = url.port() {
+        origin.push(':');
+        origin.push_str(&port.to_string());
+    }
+    Ok(origin)
+}
+
+/// One authenticated view of the Brain: base URL + device key + (optional) seat bearer.
+#[derive(Clone)]
+pub struct RemoteWorkflowBrain {
+    http: reqwest::Client,
+    base_url: String,
+    device: Arc<DeviceIdentity>,
+    bearer: Option<Arc<Zeroizing<String>>>,
+}
+
+impl std::fmt::Debug for RemoteWorkflowBrain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteWorkflowBrain")
+            .field("base_url", &self.base_url)
+            .field("device_id", &self.device.device_id())
+            .field("signed_in", &self.bearer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteWorkflowBrain {
+    /// `base_url` must already be validated with [`validate_brain_url`].
+    pub fn new(
+        http: reqwest::Client,
+        base_url: String,
+        device: Arc<DeviceIdentity>,
+        bearer: Option<Zeroizing<String>>,
+    ) -> Self {
+        RemoteWorkflowBrain {
+            http,
+            base_url,
+            device,
+            bearer: bearer.map(Arc::new),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn device(&self) -> &DeviceIdentity {
+        &self.device
+    }
+
+    /// `GET /healthz` (unauthenticated).
+    pub async fn healthz(&self) -> BrainResult<bool> {
+        let url = format!("{}{}", self.base_url, paths::HEALTHZ);
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        Ok(resp.status().is_success())
+    }
+
+    /// `POST /v1/devices/register` with a proof signed by this device's key (possession).
+    /// `authorizer` is an optional `x-tamma-dpop-authorizer` proof from an already-registered
+    /// device of the same seat.
+    pub async fn register_device(
+        &self,
+        label: Option<String>,
+        authorizer: Option<String>,
+    ) -> BrainResult<RegisterDeviceResponse> {
+        let req = RegisterDeviceRequest {
+            device_id: self.device.device_id().to_owned(),
+            public_key: self.device.public_key_b64(),
+            label,
+        };
+        self.post(paths::REGISTER_DEVICE, &req, authorizer).await
+    }
+
+    /// Builds an authorizer proof approving `new_device_id` with `new_thumbprint` (sent by the
+    /// *new* device as `x-tamma-dpop-authorizer`).
+    pub fn authorize_device(
+        &self,
+        new_device_id: &str,
+        new_thumbprint: &str,
+    ) -> BrainResult<String> {
+        let bearer = self.bearer()?;
+        self.device.sign_dpop(
+            "POST",
+            paths::REGISTER_DEVICE,
+            bearer.as_str(),
+            now_ms(),
+            Some(AuthorizeClaim {
+                device_id: new_device_id.to_owned(),
+                jkt: new_thumbprint.to_owned(),
+            }),
+        )
+    }
+
+    /// `POST /v1/devices/revoke`.
+    pub async fn revoke_device(&self, device_id: &str) -> BrainResult<RevokeDeviceResponse> {
+        let req = RevokeDeviceRequest {
+            device_id: device_id.to_owned(),
+            tenant_id: None,
+            seat_id: None,
+        };
+        self.post(paths::REVOKE_DEVICE, &req, None).await
+    }
+
+    /// `POST /v1/workflows/start` (server-side playbooks only).
+    pub async fn start_run(&self, req: &StartRunRequest) -> BrainResult<StartRunResponse> {
+        validate_start(req)?;
+        self.post(paths::START, req, None).await
+    }
+
+    /// `POST /v1/workflows/next-step`.
+    pub async fn next_step(&self, req: &NextStepRequest) -> BrainResult<NextStepResponse> {
+        self.post(paths::NEXT_STEP, req, None).await
+    }
+
+    /// `POST /v1/workflows/evaluate`.
+    pub async fn evaluate(&self, req: &EvaluateRequest) -> BrainResult<EvaluateResponse> {
+        self.post(paths::EVALUATE, req, None).await
+    }
+
+    /// `POST /v1/orc/decide`.
+    pub async fn orc_decide(&self, req: &OrcDecideRequest) -> BrainResult<OrcDecideResponse> {
+        self.post(paths::ORC_DECIDE, req, None).await
+    }
+
+    fn bearer(&self) -> BrainResult<&Zeroizing<String>> {
+        self.bearer.as_deref().ok_or(BrainClientError::NotSignedIn)
+    }
+
+    async fn post<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        body: &Req,
+        authorizer: Option<String>,
+    ) -> BrainResult<Resp> {
+        let bearer = self.bearer()?;
+        let payload =
+            serde_json::to_vec(body).map_err(|e| BrainClientError::Invalid(e.to_string()))?;
+        if payload.len() > limits::MAX_BODY_BYTES {
+            return Err(BrainClientError::Invalid(format!(
+                "request body exceeds {} bytes",
+                limits::MAX_BODY_BYTES
+            )));
+        }
+        let proof = self
+            .device
+            .sign_dpop("POST", path, bearer.as_str(), now_ms(), None)?;
+        let auth_line = zeroize::Zeroizing::new(["Bearer ", bearer.as_str()].concat());
+        let mut auth = HeaderValue::from_str(auth_line.as_str()).map_err(|_| {
+            BrainClientError::Invalid("seat sign-in value is not a valid header".into())
+        })?;
+        auth.set_sensitive(true);
+        let mut dpop = HeaderValue::from_str(&proof)
+            .map_err(|_| BrainClientError::Protocol("proof is not a valid header".into()))?;
+        dpop.set_sensitive(true);
+        let mut req = self
+            .http
+            .post(format!("{}{}", self.base_url, path))
+            .header(AUTHORIZATION, auth)
+            .header(DPOP_HEADER, dpop)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(payload);
+        if let Some(a) = authorizer {
+            let mut v = HeaderValue::from_str(&a).map_err(|_| {
+                BrainClientError::Invalid("authorizer proof is not a valid header".into())
+            })?;
+            v.set_sensitive(true);
+            req = req.header(DPOP_AUTHORIZER_HEADER, v);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        let status = resp.status();
+        let bytes = read_bounded(resp).await?;
+        if status.is_success() {
+            return serde_json::from_slice(&bytes)
+                .map_err(|e| BrainClientError::Protocol(format!("{path}: {e}")));
+        }
+        Err(api_error(status.as_u16(), &bytes))
+    }
+}
+
+fn transport_reason(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "request timed out".into()
+    } else if e.is_connect() {
+        "connection failed".into()
+    } else {
+        // `without_url` keeps hosts/paths out of the message; no headers are ever included.
+        let mut msg = String::from("request failed");
+        if let Some(status) = e.status() {
+            msg.push_str(&format!(" ({status})"));
+        }
+        msg
+    }
+}
+
+async fn read_bounded(mut resp: reqwest::Response) -> BrainResult<Vec<u8>> {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(BrainClientError::Protocol("response too large".into()));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?
+    {
+        if out.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(BrainClientError::Protocol("response too large".into()));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn api_error(status: u16, bytes: &[u8]) -> BrainClientError {
+    match serde_json::from_slice::<ApiErrorBody>(bytes) {
+        Ok(body) => BrainClientError::Api {
+            status,
+            code: Some(body.code),
+            message: clip(&body.message, 300),
+            retry_after_ms: body.retry_after_ms,
+        },
+        Err(_) => BrainClientError::Api {
+            status,
+            code: None,
+            message: format!("HTTP {status}"),
+            retry_after_ms: None,
+        },
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+/// Client-side pre-validation mirroring the server's bounds.
+pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
+    let id_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= limits::MAX_ID_CHARS
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    };
+    if !id_ok(&req.workflow_id) {
+        return Err(BrainClientError::Invalid(
+            "workflow_id must be a server-side playbook id (1-128 of A-Z a-z 0-9 - _ . :)".into(),
+        ));
+    }
+    let t = req.issue.title.trim();
+    if t.is_empty() || t.chars().count() > limits::MAX_TITLE_CHARS {
+        return Err(BrainClientError::Invalid(format!(
+            "issue title must be 1-{} characters",
+            limits::MAX_TITLE_CHARS
+        )));
+    }
+    if req.issue.summary.chars().count() > limits::MAX_SUMMARY_CHARS {
+        return Err(BrainClientError::Invalid(format!(
+            "issue summary must be at most {} characters",
+            limits::MAX_SUMMARY_CHARS
+        )));
+    }
+    if req.issue.labels.len() > limits::MAX_LABELS
+        || req
+            .issue
+            .labels
+            .iter()
+            .any(|l| l.is_empty() || l.chars().count() > limits::MAX_LABEL_CHARS)
+    {
+        return Err(BrainClientError::Invalid(format!(
+            "at most {} labels of 1-{} characters",
+            limits::MAX_LABELS,
+            limits::MAX_LABEL_CHARS
+        )));
+    }
+    if let Some(lang) = &req.issue.language {
+        if lang.is_empty() || lang.len() > 32 {
+            return Err(BrainClientError::Invalid(
+                "language must be 1-32 characters".into(),
+            ));
+        }
+    }
+    if let Some(cid) = &req.client_request_id {
+        if cid.is_empty() || cid.len() > 128 {
+            return Err(BrainClientError::Invalid(
+                "client_request_id must be 1-128 characters".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brain_urls_require_tls_except_loopback() {
+        assert_eq!(
+            validate_brain_url("https://brain.tamma.dev/", false).unwrap(),
+            "https://brain.tamma.dev"
+        );
+        assert_eq!(
+            validate_brain_url("http://127.0.0.1:8080", false).unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert!(validate_brain_url("http://localhost:9", false).is_ok());
+        assert!(validate_brain_url("http://[::1]:9", false).is_ok());
+        assert!(validate_brain_url("http://brain.example.com", false).is_err());
+        assert!(validate_brain_url("http://brain.example.com", true).is_ok());
+        assert!(validate_brain_url("ftp://brain.example.com", false).is_err());
+        assert!(validate_brain_url("https://u:p@brain.example.com", false).is_err());
+        assert!(validate_brain_url("https://brain.example.com/x", false).is_err());
+        assert!(validate_brain_url("https://brain.example.com/?q=1", false).is_err());
+        assert!(validate_brain_url("", false).is_err());
+    }
+
+    #[test]
+    fn api_errors_preserve_code_status_and_retry() {
+        let e = api_error(
+            503,
+            br#"{"code":"CELL.UNAVAILABLE","message":"cell offline","retry_after_ms":250}"#,
+        );
+        assert_eq!(e.stable_code(), "CELL.UNAVAILABLE");
+        assert_eq!(e.http_status(), Some(503));
+        assert_eq!(e.retry_after_ms(), Some(250));
+        assert!(e.is_transient());
+        let e = api_error(401, b"not json");
+        assert_eq!(e.stable_code(), "BRAIN.UNAUTHORIZED");
+        assert!(e.is_unauthorized());
+    }
+}

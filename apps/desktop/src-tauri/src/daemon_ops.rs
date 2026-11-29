@@ -403,6 +403,45 @@ pub enum DaemonOp {
         #[serde(default)]
         human_confirmed: bool,
     },
+    // -- Wave 14C Tamma AI (remote workflow Brain) -------------------------------
+    // Deliberately no session / sign-in op: the seat credential never crosses the WebView.
+    // Sign-in happens through `tamma ai login --token-stdin` (or another host flow).
+    // Nor can the WebView re-point the Brain origin (that would aim the daemon's stored seat
+    // value at a host of the page's choosing): the URL is set via the CLI or TAMMA_BRAIN_URL.
+    BrainStatus {},
+    BrainConfigure {
+        #[serde(default)]
+        tamma_ai_enabled: Option<bool>,
+    },
+    BrainDeviceRegister {
+        #[serde(default)]
+        label: Option<String>,
+    },
+    BrainDeviceRevoke {
+        #[serde(default)]
+        device_id: Option<String>,
+    },
+    /// A server-side playbook id plus issue context — never a workflow definition.
+    BrainRunStart {
+        workflow_id: String,
+        title: String,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        labels: Option<Vec<String>>,
+        #[serde(default)]
+        language: Option<String>,
+    },
+    BrainRunStatus {
+        run_id: String,
+    },
+    BrainRunList {
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    BrainRunCancel {
+        run_id: String,
+    },
 }
 
 /// Human / environment signals the Desktop observes (`tamma_computer_use::HumanSignal`).
@@ -1275,6 +1314,87 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("profile_id".into(), json!(id("profile_id", profile_id)?));
             "browser.profile.delete"
         }
+        DaemonOp::BrainStatus {} => "brain.status",
+        DaemonOp::BrainConfigure { tamma_ai_enabled } => {
+            put(&mut m, "tamma_ai_enabled", *tamma_ai_enabled);
+            "brain.configure"
+        }
+        DaemonOp::BrainDeviceRegister { label } => {
+            if let Some(l) = label {
+                let l = l.trim();
+                if l.is_empty() || l.chars().count() > 64 || l.chars().any(char::is_control) {
+                    return Err(bad("label must be 1-64 printable characters"));
+                }
+                m.insert("label".into(), json!(l));
+            }
+            "brain.device.register"
+        }
+        DaemonOp::BrainDeviceRevoke { device_id } => {
+            put(&mut m, "device_id", opt_id("device_id", device_id)?);
+            "brain.device.revoke"
+        }
+        DaemonOp::BrainRunStart {
+            workflow_id,
+            title,
+            summary,
+            labels,
+            language,
+        } => {
+            let wf = id("workflow_id", workflow_id)?;
+            if !wf
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+            {
+                return Err(bad("workflow_id must be a server-side playbook id"));
+            }
+            let t = title.trim();
+            if t.is_empty() || t.chars().count() > 256 {
+                return Err(bad("title must be 1-256 characters"));
+            }
+            let mut issue = Map::new();
+            issue.insert("title".into(), json!(text("title", t, 1024)?));
+            if let Some(sm) = summary {
+                if sm.chars().count() > 4000 {
+                    return Err(bad("summary must be at most 4000 characters"));
+                }
+                issue.insert("summary".into(), json!(text("summary", sm, MAX_BODY)?));
+            }
+            if let Some(ls) = labels {
+                if ls.len() > 16
+                    || ls
+                        .iter()
+                        .any(|l| l.trim().is_empty() || l.chars().count() > 64)
+                {
+                    return Err(bad("at most 16 labels of 1-64 characters"));
+                }
+                let ls: Vec<&str> = ls.iter().map(|l| l.trim()).collect();
+                issue.insert("labels".into(), json!(ls));
+            }
+            if let Some(lang) = language {
+                let lang = lang.trim();
+                if lang.is_empty() || lang.len() > 32 {
+                    return Err(bad("language must be 1-32 characters"));
+                }
+                issue.insert("language".into(), json!(lang));
+            }
+            m.insert("workflow_id".into(), json!(wf));
+            m.insert("issue".into(), Value::Object(issue));
+            m.insert("client_request_id".into(), json!(new_command_id()));
+            m.insert("wait".into(), json!(false));
+            "brain.run.start"
+        }
+        DaemonOp::BrainRunStatus { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "brain.run.status"
+        }
+        DaemonOp::BrainRunList { limit } => {
+            put(&mut m, "limit", limit.map(|l| l.clamp(1, 200)));
+            "brain.run.list"
+        }
+        DaemonOp::BrainRunCancel { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "brain.run.cancel"
+        }
     };
     Ok((method, Value::Object(m)))
 }
@@ -1307,9 +1427,27 @@ where
     Ok((method, params))
 }
 
+/// Machine-code families tammad's Tamma AI methods report in `data.code`; these are surfaced
+/// verbatim so the UI can show entitlement / retirement guidance. Everything else keeps the
+/// transport-level code.
+const BRAIN_CODE_FAMILIES: [&str; 4] = ["ENTITLEMENT.", "WORKFLOW.", "CELL.", "BRAIN."];
+
+fn brain_code(e: &ClientError) -> Option<String> {
+    let ClientError::Rpc(rpc) = e else {
+        return None;
+    };
+    let code = rpc.data.as_ref()?.get("code")?.as_str()?;
+    let well_formed = code.len() <= 64
+        && code
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c == '.' || c == '_');
+    (well_formed && BRAIN_CODE_FAMILIES.iter().any(|f| code.starts_with(f)))
+        .then(|| code.to_owned())
+}
+
 fn client_error(e: ClientError) -> CommandError {
     CommandError {
-        code: e.code().to_owned(),
+        code: brain_code(&e).unwrap_or_else(|| e.code().to_owned()),
         message: e.to_string(),
     }
 }
@@ -1530,6 +1668,101 @@ mod tests {
             json!({"turn_id": "t", "after_seq": 0, "limit": 1000})
         );
         assert_eq!(consent_of(&events), Consent::NotRequired);
+    }
+
+    #[test]
+    fn brain_ops_are_closed_and_carry_no_credentials() {
+        let cases = [
+            (json!({"op": "brain_status"}), "brain.status"),
+            (
+                json!({"op": "brain_configure", "tamma_ai_enabled": true}),
+                "brain.configure",
+            ),
+            (
+                json!({"op": "brain_device_register", "label": "Laptop"}),
+                "brain.device.register",
+            ),
+            (json!({"op": "brain_device_revoke"}), "brain.device.revoke"),
+            (
+                json!({"op": "brain_run_start", "workflow_id": "feature.v1", "title": "Fix", "labels": ["bug"]}),
+                "brain.run.start",
+            ),
+            (
+                json!({"op": "brain_run_status", "run_id": "run-1"}),
+                "brain.run.status",
+            ),
+            (
+                json!({"op": "brain_run_list", "limit": 9999}),
+                "brain.run.list",
+            ),
+            (
+                json!({"op": "brain_run_cancel", "run_id": "run-1"}),
+                "brain.run.cancel",
+            ),
+        ];
+        for (raw, method) in cases {
+            let parsed = op(raw.clone()).unwrap();
+            assert_eq!(consent_of(&parsed), Consent::NotRequired);
+            let (m, params) = plan(&parsed).unwrap();
+            assert_eq!(m, method, "{raw}");
+            if method == "brain.run.list" {
+                assert_eq!(params["limit"], json!(200));
+            }
+            if method == "brain.run.start" {
+                assert_eq!(params["issue"]["title"], json!("Fix"));
+                assert_eq!(params["wait"], json!(false));
+                assert!(params.get("definition").is_none());
+            }
+        }
+        // No sign-in op exists, and credentials / custom workflows are refused by shape.
+        assert!(op(json!({"op": "brain_auth_set_session", "seat_jwt": "x"})).is_err());
+        assert!(op(json!({"op": "brain_configure", "seat_jwt": "x"})).is_err());
+        assert!(op(
+            json!({"op": "brain_run_start", "workflow_id": "w", "title": "t", "definition": {}})
+        )
+        .is_err());
+        assert!(op(
+            json!({"op": "brain_run_start", "workflow_id": "w", "title": "t", "steps": []})
+        )
+        .is_err());
+        // The WebView cannot re-point the Brain origin.
+        assert!(
+            op(json!({"op": "brain_configure", "brain_url": "https://elsewhere.example"})).is_err()
+        );
+        let bad_wf =
+            op(json!({"op": "brain_run_start", "workflow_id": "a b", "title": "t"})).unwrap();
+        assert!(plan(&bad_wf).is_err());
+        let empty_title =
+            op(json!({"op": "brain_run_start", "workflow_id": "w", "title": "  "})).unwrap();
+        assert!(plan(&empty_title).is_err());
+    }
+
+    #[test]
+    fn brain_error_codes_surface_verbatim_and_others_stay_generic() {
+        use crate::daemon_client::RpcError;
+        let rpc = |data: Value| {
+            ClientError::Rpc(RpcError {
+                code: -32600,
+                message: "x".into(),
+                data: Some(data),
+            })
+        };
+        assert_eq!(
+            client_error(rpc(json!({"code": "ENTITLEMENT.TAMMA_AI_REQUIRED"}))).code,
+            "ENTITLEMENT.TAMMA_AI_REQUIRED"
+        );
+        assert_eq!(
+            client_error(rpc(json!({"code": "WORKFLOW.VERSION_RETIRED"}))).code,
+            "WORKFLOW.VERSION_RETIRED"
+        );
+        assert_eq!(
+            client_error(rpc(json!({"code": "LAWH.NOT_FOUND"}))).code,
+            "DAEMON.RPC_ERROR"
+        );
+        assert_eq!(
+            client_error(rpc(json!({"code": "BRAIN.<script>"}))).code,
+            "DAEMON.RPC_ERROR"
+        );
     }
 
     #[test]

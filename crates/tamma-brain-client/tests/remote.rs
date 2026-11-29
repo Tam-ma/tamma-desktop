@@ -1,0 +1,533 @@
+//! Loopback integration suite for the Tamma AI Brain client: Free-mode zero network I/O, the
+//! full paid flow (device registration → start → orc/decide → all four ExactCall kinds →
+//! recursive sub-workflows with completion-proof fan-in → complete), disk forensics for the
+//! compiled brief, and structured error handling.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::json;
+use tamma_brain_client::mock::MockBrain;
+use tamma_brain_client::protocol::{
+    DocumentKind, ErrorCode, ExactCall, ModelOffer, ModelTier, ProviderOffer,
+};
+use tamma_brain_client::{
+    Artifact, BrainClientError, BrainConfig, BrainService, CallOutcome, CallStatus,
+    ConfigureParams, ExactCallExecutor, RegisterParams, RetryPolicy, RevokeParams, RunIdParams,
+    RunListParams, RunStartParams, SetSessionParams, StepContext,
+};
+use zeroize::Zeroizing;
+
+const MARKER: &str = "SENTINEL-7f3c9a1e-BRIEF-IP";
+
+/// Records which calls ran and echoes the brief into its artifacts (as a model might), so the
+/// suite proves that even artifact bytes never reach the wire or the disk.
+#[derive(Default)]
+struct Recorder {
+    calls: Mutex<Vec<String>>,
+    selections: Mutex<Vec<Option<String>>>,
+}
+
+impl ExactCallExecutor for Recorder {
+    fn provider_offers(&self) -> Vec<ProviderOffer> {
+        vec![ProviderOffer {
+            provider: "claude-work".into(),
+            healthy: true,
+            models: vec![ModelOffer {
+                model_id: "sonnet".into(),
+                tier: ModelTier::Balanced,
+                cost_weight: None,
+            }],
+        }]
+    }
+
+    fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        self.calls.lock().unwrap().push(call.kind().to_owned());
+        match call {
+            ExactCall::ProviderTurn { .. } => {
+                self.selections
+                    .lock()
+                    .unwrap()
+                    .push(ctx.selection.map(|s| s.provider.clone()));
+                CallOutcome {
+                    artifacts: vec![Artifact {
+                        kind: DocumentKind::Plan,
+                        bytes: Zeroizing::new(ctx.directive.compiled_brief.as_bytes().to_vec()),
+                        summary: "plan drafted".into(),
+                    }],
+                    provider: ctx.selection.map(|s| s.provider.clone()),
+                    ..Default::default()
+                }
+            }
+            ExactCall::VerifyGate { .. } => CallOutcome {
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                ..Default::default()
+            },
+            ExactCall::GitAction { .. } => CallOutcome::default(),
+            ExactCall::McpTool { .. } => CallOutcome {
+                status: CallStatus::Succeeded,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+fn config(dir: &std::path::Path) -> BrainConfig {
+    let mut cfg = BrainConfig::new(dir.join("brain"));
+    cfg.retry = RetryPolicy {
+        attempts: 3,
+        base: Duration::from_millis(5),
+        max: Duration::from_millis(20),
+    };
+    cfg
+}
+
+fn start_params(workflow: &str, wait: bool) -> RunStartParams {
+    serde_json::from_value(json!({
+        "workflow_id": workflow,
+        "issue": {"title": "Fix retry loop", "summary": "Backoff never resets", "labels": ["bug"], "language": "rust"},
+        "wait": wait,
+    }))
+    .unwrap()
+}
+
+fn session(fixture: &str) -> SetSessionParams {
+    serde_json::from_value(json!({"seat_jwt": fixture})).unwrap()
+}
+
+async fn paid(
+    dir: &std::path::Path,
+    mock: &MockBrain,
+    fixture: &str,
+    exec: Arc<Recorder>,
+) -> BrainService {
+    let svc = BrainService::open(config(dir), exec).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+    })
+    .unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams {
+        label: Some("CI laptop".into()),
+    })
+    .await
+    .unwrap();
+    svc
+}
+
+#[tokio::test]
+async fn free_mode_makes_zero_network_requests() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(Recorder::default())).unwrap();
+    // The URL points at the mock, the user is signed in — but Tamma AI is OFF.
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: None,
+        brain_url: Some(mock.url()),
+    })
+    .unwrap();
+    svc.set_session(
+        serde_json::from_value(json!({"seat_jwt": fixture, "auto_register_device": true})).unwrap(),
+    )
+    .await
+    .unwrap();
+    let status = svc.status().unwrap();
+    assert_eq!(status["mode"], "free_basic_local");
+    assert_eq!(status["tamma_ai_enabled"], false);
+
+    let e = svc
+        .run_start(start_params("feature.v1", true))
+        .await
+        .unwrap_err();
+    assert_eq!(e, BrainClientError::TammaAiDisabled);
+    assert_eq!(e.stable_code(), "ENTITLEMENT.TAMMA_AI_REQUIRED");
+    assert_eq!(e.code(), Some(ErrorCode::EntitlementTammaAiRequired));
+    let e = svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "ENTITLEMENT.TAMMA_AI_REQUIRED");
+    let e = svc
+        .revoke_device(RevokeParams::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "ENTITLEMENT.TAMMA_AI_REQUIRED");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        mock.request_count(),
+        0,
+        "Free mode must not reach the Brain"
+    );
+}
+
+#[tokio::test]
+async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let fixture = ["h.", claims.as_str(), ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(Recorder::default());
+    let svc = paid(dir.path(), &mock, &fixture, exec.clone()).await;
+    let st = svc.status().unwrap();
+    assert_eq!(st["mode"], "paid_tamma_ai");
+    assert_eq!(st["device_registered"], true);
+    assert_eq!(
+        st["seat_tier"], "pro",
+        "unverified display tier from the claim"
+    );
+
+    let v = svc
+        .run_start(start_params("feature.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(v["outcome"], "completed");
+    assert_eq!(v["depth"], 0);
+    assert_eq!(v["children"].as_array().unwrap().len(), 2);
+    assert_eq!(v["children_completed"], 2);
+    for c in v["children"].as_array().unwrap() {
+        assert_eq!(c["depth"], 1);
+        assert_eq!(c["parent_run_id"], v["run_id"]);
+        assert_eq!(c["status"], "completed");
+    }
+    assert!(v.get("run_token").is_none());
+    assert!(
+        mock.fan_in_verified(),
+        "children's completion proofs reached the parent"
+    );
+
+    let kinds = exec.calls.lock().unwrap().clone();
+    for k in ["provider_turn", "verify_gate", "git_action", "mcp_tool"] {
+        assert!(kinds.iter().any(|x| x == k), "{k} not executed: {kinds:?}");
+    }
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "provider_turn").count(),
+        3,
+        "parent + 2 children"
+    );
+    assert!(mock.orc_calls() >= 1);
+    assert!(exec
+        .selections
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|s| s.as_deref() == Some("claude-work")));
+    assert_eq!(mock.count("/v1/devices/register"), 1);
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    // 1 parent step + 2 child steps + 1 fan-in.
+    assert_eq!(mock.count("/v1/workflows/next-step"), 4);
+
+    // Receipts are compact: digests and flags, never the brief or artifact bytes.
+    for r in mock.receipts() {
+        assert!(!r.to_string().contains(MARKER), "{r}");
+    }
+    let first = &mock.receipts()[0];
+    assert_eq!(first["status"], "succeeded");
+    assert_eq!(first["tests_passed"], true);
+    assert_eq!(first["documents"][0]["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        mock.receipts()[3]["child_summaries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let listed = svc.run_list(RunListParams::default()).unwrap();
+    assert_eq!(listed["count"], 3);
+    let kids = svc
+        .run_list(RunListParams {
+            limit: None,
+            parent_run_id: v["run_id"].as_str().map(str::to_owned),
+        })
+        .unwrap();
+    assert_eq!(kids["count"], 2);
+}
+
+/// Disk forensics: the compiled brief (and everything else from the directive) never lands in
+/// `TAMMA_HOME/brain`, raw bytes included (DB, WAL, SHM, device and session files).
+#[tokio::test]
+async fn compiled_brief_never_touches_disk() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let v = svc
+        .run_start(start_params("feature.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed");
+    let rendered = v.to_string();
+    assert!(!rendered.contains(MARKER));
+    assert!(!rendered.contains("compiled_brief"));
+
+    let brain_dir = dir.path().join("brain");
+    let mut scanned = 0;
+    for entry in std::fs::read_dir(&brain_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        scanned += 1;
+        let hits = bytes
+            .windows(MARKER.len())
+            .filter(|w| *w == MARKER.as_bytes())
+            .count();
+        assert_eq!(hits, 0, "sentinel found in {}", path.display());
+    }
+    assert!(scanned >= 3, "db, device files and session were scanned");
+    drop(svc);
+    // Every text cell of every table, after the WAL is checkpointed.
+    let conn = rusqlite::Connection::open(brain_dir.join("brain.sqlite")).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for t in tables {
+        let mut st = conn.prepare(&format!("SELECT * FROM {t}")).unwrap();
+        let cols = st.column_count();
+        let mut rows = st.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..cols {
+                if let Ok(Some(s)) = row.get::<_, Option<String>>(i) {
+                    assert!(!s.contains(MARKER), "{t}");
+                    assert!(!s.contains("Confidential brief"), "{t}");
+                }
+            }
+        }
+    }
+    let bytes = std::fs::read(brain_dir.join("brain.sqlite")).unwrap();
+    assert_eq!(
+        bytes
+            .windows(MARKER.len())
+            .filter(|w| *w == MARKER.as_bytes())
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn structured_brain_errors_map_to_run_states() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+
+    // 403: the seat is not entitled (server-side), surfaced verbatim.
+    mock.inject(
+        "/v1/workflows/start",
+        403,
+        ErrorCode::EntitlementTammaAiRequired,
+    );
+    let e = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "ENTITLEMENT.TAMMA_AI_REQUIRED");
+    assert_eq!(e.http_status(), Some(403));
+
+    // 410: the pinned workflow version was retired mid-run.
+    mock.inject(
+        "/v1/workflows/next-step",
+        410,
+        ErrorCode::WorkflowVersionRetired,
+    );
+    let v = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "retired");
+    assert_eq!(v["last_error_code"], "WORKFLOW.VERSION_RETIRED");
+
+    // 503: the cell stays unavailable through every retry → suspended (resumable later).
+    for _ in 0..3 {
+        mock.inject("/v1/workflows/next-step", 503, ErrorCode::CellUnavailable);
+    }
+    let v = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "suspended");
+    assert_eq!(v["last_error_code"], "CELL.UNAVAILABLE");
+
+    // One transient 503 is retried transparently.
+    mock.inject("/v1/workflows/next-step", 503, ErrorCode::CellUnavailable);
+    let v = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed");
+
+    // Revoking this device makes every later call 401.
+    let r = svc.revoke_device(RevokeParams::default()).await.unwrap();
+    assert_eq!(r["revoked"], true);
+    assert_eq!(r["this_device"], true);
+    assert_eq!(svc.status().unwrap()["device_registered"], false);
+    let e = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "BRAIN.DEVICE_NOT_REGISTERED");
+    let e = svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.http_status(),
+        Some(403),
+        "a revoked device can never re-register"
+    );
+    // Even with local state forced back, the Brain rejects the revoked key with 401.
+    svc.store().set_device_registered(true).unwrap();
+    let e = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap_err();
+    assert!(e.is_unauthorized(), "{e:?}");
+    assert_eq!(e.stable_code(), "BRAIN.UNAUTHORIZED");
+}
+
+#[tokio::test]
+async fn cancellation_and_status_lookups() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let e = svc
+        .run_status(RunIdParams {
+            run_id: "missing".into(),
+        })
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "BRAIN.NOT_FOUND");
+    let v = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap();
+    let c = svc
+        .run_cancel(RunIdParams {
+            run_id: v["run_id"].as_str().unwrap().into(),
+        })
+        .unwrap();
+    assert_eq!(c["cancelled"], false, "terminal runs are not cancelled");
+    // Disabling Tamma AI returns to Free mode immediately.
+    let st = svc
+        .configure(ConfigureParams {
+            tamma_ai_enabled: Some(false),
+            brain_url: None,
+        })
+        .unwrap();
+    assert_eq!(st["mode"], "free_basic_local");
+    let before = mock.request_count();
+    assert!(svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .is_err());
+    assert_eq!(mock.request_count(), before);
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+#[test]
+fn run_start_rejects_custom_workflow_fields() {
+    for extra in ["definition", "graph", "steps", "workflow_yaml", "brief"] {
+        let mut v = json!({"workflow_id": "feature.v1", "issue": {"title": "t"}});
+        v[extra] = json!("anything");
+        assert!(
+            serde_json::from_value::<RunStartParams>(v).is_err(),
+            "{extra}"
+        );
+    }
+    let nested = json!({"workflow_id": "feature.v1", "issue": {"title": "t", "steps": []}});
+    assert!(serde_json::from_value::<RunStartParams>(nested).is_err());
+    let unknown = json!({"tamma_ai_enabled": true, "bogus": 1});
+    assert!(serde_json::from_value::<ConfigureParams>(unknown).is_err());
+}
+
+#[test]
+fn urls_are_validated_on_configure() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(Recorder::default())).unwrap();
+    for bad in [
+        "http://brain.example.com",
+        "ftp://x",
+        "https://u:p@x.dev",
+        "https://x.dev/path",
+    ] {
+        let e = svc
+            .configure(ConfigureParams {
+                tamma_ai_enabled: None,
+                brain_url: Some(bad.into()),
+            })
+            .unwrap_err();
+        assert_eq!(e.stable_code(), "BRAIN.INVALID_URL", "{bad}");
+    }
+    let st = svc
+        .configure(ConfigureParams {
+            tamma_ai_enabled: None,
+            brain_url: Some("http://[::1]:8443".into()),
+        })
+        .unwrap();
+    assert_eq!(st["brain_url"], "http://[::1]:8443");
+    // Status never carries credentials or private material.
+    let shown = st.to_string();
+    for banned in ["seat_jwt", "private", "device.key"] {
+        assert!(!shown.contains(banned), "{banned}");
+    }
+}
+
+#[tokio::test]
+async fn repointing_the_brain_url_signs_out_and_never_forwards_the_session() {
+    let fixture = "h.e30.s";
+    let trusted = MockBrain::start(fixture, MARKER).await.unwrap();
+    // A second origin that would accept the same seat value if it were ever offered.
+    let other = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &trusted, fixture, Arc::new(Recorder::default())).await;
+    assert_eq!(svc.status().unwrap()["signed_in"], true);
+
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: None,
+        brain_url: Some(other.url()),
+    })
+    .unwrap();
+    let st = svc.status().unwrap();
+    assert_eq!(st["signed_in"], false);
+    assert_eq!(st["device_registered"], false);
+    let err = svc
+        .run_start(start_params("feature.v1", false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.stable_code(), "BRAIN.NOT_SIGNED_IN");
+    assert!(svc
+        .register_device(RegisterParams::default())
+        .await
+        .is_err());
+    assert_eq!(
+        other.request_count(),
+        0,
+        "no request reached the new origin"
+    );
+
+    // Re-pointing back does not resurrect the old session either.
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: None,
+        brain_url: Some(trusted.url()),
+    })
+    .unwrap();
+    assert_eq!(svc.status().unwrap()["signed_in"], false);
+    trusted.stop();
+    other.stop();
+}
+
+#[test]
+fn a_session_bound_to_one_origin_is_invisible_to_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tamma_brain_client::SessionStore::new(dir.path());
+    store.save("https://brain.example.test", "a.b.c").unwrap();
+    assert!(store.load("https://brain.example.test").unwrap().is_some());
+    assert!(store.load("http://127.0.0.1:9").unwrap().is_none());
+}
