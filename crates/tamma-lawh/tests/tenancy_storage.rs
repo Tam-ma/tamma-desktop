@@ -47,23 +47,25 @@ fn workspace_authority() {
     // Admins cannot touch the owner, peers or themselves; only the owner can.
     h.member("alice", &a, "ann", "admin");
     h.member("alice", &a, "abe", "admin");
-    for (account, role) in [
+    for (case, (target, role)) in [
         ("alice", "viewer"),
         ("alice", "none"),
         ("abe", "viewer"),
         ("abe", "none"),
         ("ann", "owner"),
         ("ann", "viewer"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let e = h.err(
             "ann",
             "lawh.member_set",
-            json!({"workspace": a, "account": account, "role": role}),
+            json!({"workspace": a, "account": target, "role": role}),
         );
         assert!(
             matches!(e.kind, ErrorKind::Forbidden | ErrorKind::Invalid),
-            "{account}/{role}: {}",
-            e.code
+            "admin case {case} was not refused"
         );
     }
     assert_eq!(

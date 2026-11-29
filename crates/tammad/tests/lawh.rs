@@ -56,11 +56,11 @@ async fn call(c: &mut Client, method: &str, params: Value) -> Value {
     match c.call(method, params).await {
         Ok(v) => v,
         Err(e) => {
-            let code = e
+            let stable = e
                 .rpc()
                 .and_then(|r| r.data.clone())
                 .map(|d| d["code"].clone());
-            panic!("{method} failed: {code:?}");
+            panic!("{method} failed: {stable:?}");
         }
     }
 }

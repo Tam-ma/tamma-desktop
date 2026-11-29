@@ -33,17 +33,17 @@ fn typed_renderer_contract_for_all_seventeen() {
         registry,
         "publisher registry matches the D4 registry"
     );
-    for key in DocumentTypeKey::ALL {
-        let d = doc(*key, valid_example(*key));
+    for doc_type in DocumentTypeKey::ALL {
+        let d = doc(*doc_type, valid_example(*doc_type));
         let a = render(&d).unwrap();
         let b = render(&d).unwrap();
-        assert_eq!(a.html, b.html, "{key}: deterministic bytes");
-        assert_eq!(a.sections, b.sections, "{key}: stable anchors");
-        assert!(a.sections.len() >= 2, "{key}: typed sections");
+        assert_eq!(a.html, b.html, "{doc_type}: deterministic bytes");
+        assert_eq!(a.sections, b.sections, "{doc_type}: stable anchors");
+        assert!(a.sections.len() >= 2, "{doc_type}: typed sections");
         for (id, _) in &a.sections {
             assert!(
                 a.html.contains(&format!("id=\"{id}\"")),
-                "{key}: anchor {id}"
+                "{doc_type}: anchor {id}"
             );
         }
         for lineage in [
@@ -53,16 +53,16 @@ fn typed_renderer_contract_for_all_seventeen() {
             "lawh:checkpoint",
             "lawh:schemaVersion",
         ] {
-            assert!(a.html.contains(lineage), "{key}: {lineage}");
+            assert!(a.html.contains(lineage), "{doc_type}: {lineage}");
         }
         assert!(
             !a.html.to_ascii_lowercase().contains("<script"),
-            "{key}: no script"
+            "{doc_type}: no script"
         );
         assert!(a.decisions.iter().any(|d| d.key == "acceptance"));
         // Invalid revisions (wrong shape) are rejected.
-        let e = render(&doc(*key, json!({"unrelated": true}))).unwrap_err();
-        assert_eq!(e.code, "LAWH.DOCUMENT.INVALID", "{key}");
+        let e = render(&doc(*doc_type, json!({"unrelated": true}))).unwrap_err();
+        assert_eq!(e.code, "LAWH.DOCUMENT.INVALID", "{doc_type}");
     }
     // Design carries the selection decision with the recommendation first.
     let design = render(&doc(

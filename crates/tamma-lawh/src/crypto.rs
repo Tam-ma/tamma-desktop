@@ -81,11 +81,13 @@ pub fn derive_tenant_keys(seed: &Key, tenant_id: &str, epoch: u32) -> TenantKeys
     let salt = format!("tamma-lawh/tenant/v1|{tenant_id}|{epoch}");
     let hk = Hkdf::<Sha256>::new(Some(salt.as_bytes()), &seed.0);
     let expand = |purpose: &str| {
-        let mut okm = [0u8; KEY_LEN];
         let info = format!("{purpose}|{tenant_id}|{epoch}");
-        // 32 bytes is far below the HKDF-SHA256 output limit, so expand cannot fail.
+        // 32 bytes is far below the HKDF-SHA256 output limit, so expand cannot fail. The
+        // buffer starts as CSPRNG output, never a constant: should expand ever fail, the key
+        // is unpredictable and every MAC / unwrap under it fails closed.
+        let mut okm = crate::ids::random_bytes::<KEY_LEN>();
         if hk.expand(info.as_bytes(), &mut okm).is_err() {
-            okm = [0u8; KEY_LEN];
+            tracing::error!("hkdf expand failed; derived key is unusable");
         }
         Key(okm)
     };
@@ -102,7 +104,9 @@ pub fn derive_tenant_keys(seed: &Key, tenant_id: &str, epoch: u32) -> TenantKeys
 pub fn mac(key: &Key, parts: &[&[u8]]) -> [u8; 32] {
     let mut m = match <Hmac<Sha256> as Mac>::new_from_slice(&key.0) {
         Ok(m) => m,
-        Err(_) => return [0u8; 32],
+        // HMAC accepts any key length, so this is unreachable; fail closed with an
+        // unpredictable tag that can never verify.
+        Err(_) => return crate::ids::random_bytes::<32>(),
     };
     for p in parts {
         m.update(&u64::try_from(p.len()).unwrap_or(u64::MAX).to_be_bytes());
