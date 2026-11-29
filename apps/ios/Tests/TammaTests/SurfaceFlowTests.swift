@@ -1,0 +1,235 @@
+import Foundation
+import Testing
+@testable import TammaCore
+
+@MainActor
+@Suite("Inbox")
+struct InboxFlowTests {
+    @Test func alwaysEscalateFloorRequiresAcknowledgement() throws {
+        let outbox = makeOutbox()
+        let inbox = InboxModel(outbox: outbox, decisions: [decision("d1", escalate: true)])
+        #expect(throws: InboxModel.InboxError.floorNotAcknowledged) { try inbox.respond("d1", verdict: .approve) }
+        inbox.acknowledgeFloor("d1")
+        let item = try inbox.respond("d1", verdict: .approve)
+        #expect(item.kind == "decision.respond")
+        #expect(item.expectedRevision == 1)
+        #expect(item.payload.contains("\"expectedRevision\":1"))
+        // No optimistic outcome: still pending until the host decides.
+        #expect(inbox.decision("d1")?.isPending == true)
+    }
+
+    @Test func bulkApproveSkipsFloorsAndVotes() {
+        let inbox = InboxModel(outbox: makeOutbox(), decisions: [
+            decision("ok1"), decision("floor", escalate: true), decision("vote", required: 2), decision("ok2"),
+        ])
+        let r = inbox.bulkApprove(["ok1", "floor", "vote", "ok2", "missing"])
+        #expect(r.approved == ["ok1", "ok2"])
+        #expect(r.skipped == ["floor": .alwaysEscalate, "vote": .multiDecider, "missing": .notPending])
+    }
+
+    @Test func multiDeciderProgress() {
+        let inbox = InboxModel(outbox: makeOutbox(), decisions: [decision("v", required: 3, approvals: ["a", "b", "a"])])
+        #expect(inbox.agreement("v") == (2, 3))
+    }
+
+    @Test func casConflictFailsQueuedVerdictAndExplains() throws {
+        let outbox = makeOutbox()
+        let inbox = InboxModel(outbox: outbox, decisions: [decision("d1", revision: 4)])
+        let item = try inbox.respond("d1", verdict: .reject)
+        var decided = decision("d1", revision: 5)
+        decided.outcome = DecisionOutcome(verdict: .approve, decidedBy: "desktop", decidedAt: Date(timeIntervalSince1970: 1_800_000_000 + 3_900))
+        inbox.apply(remote: decided)
+        let failed = try #require(outbox.queue.item(item.commandId))
+        #expect(failed.state == .failed)
+        #expect(failed.failure?.code == .conflict)
+        #expect(failed.failure?.conflictBy == "desktop")
+        #expect(inbox.conflict?.message(calendar: utc) == "Already decided by desktop at 09:05")
+        // Stale rows never move backwards.
+        inbox.apply(remote: decision("d1", revision: 3))
+        #expect(inbox.decision("d1")?.revision == 5)
+    }
+}
+
+@MainActor
+@Suite("Threads")
+struct ThreadsFlowTests {
+    @Test func oneResidentThreadPerProjectAndSilentCardsCollapse() {
+        let m = ThreadsModel(outbox: makeOutbox(), threads: [thread("t1", project: "p1")])
+        #expect(m.threads[0].steerCards[0].isExpanded == false)
+        m.toggleSteerCard(threadId: "t1", cardId: "s1")
+        m.upsert(thread("t1-new", project: "p1"))
+        #expect(m.threads.count == 1)
+        #expect(m.residentThread(projectId: "p1")?.id == "t1-new")
+        #expect(m.threads[0].steerCards[0].isExpanded == true, "expansion survives a refresh")
+    }
+
+    @Test func promptsAreLatestWinsAndClearTheDraft() throws {
+        let outbox = makeOutbox(live: false)
+        let m = ThreadsModel(outbox: outbox, threads: [thread("t1", project: "p1")])
+        #expect(throws: ThreadsModel.ThreadsError.emptyPrompt) { try m.send(threadId: "t1") }
+        m.setDraft("t1", "first")
+        let a = try m.send(threadId: "t1")
+        #expect(m.draft("t1").isEmpty)
+        m.setDraft("t1", "second")
+        _ = try m.send(threadId: "t1")
+        #expect(outbox.queue.item(a.commandId)?.state == .superseded)
+        #expect(outbox.queue.pending(targetKey: "thread:t1").count == 1)
+    }
+
+    @Test func voiceDictationIsEditableAndNeverAutoSent() {
+        let outbox = makeOutbox()
+        let m = ThreadsModel(outbox: outbox, threads: [thread("t1", project: "p1")])
+        m.setDraft("t1", "Please")
+        m.startListening()
+        m.finishDictation("ship the fix", into: "t1")
+        #expect(m.voice == .review("Please ship the fix"))
+        #expect(m.draft("t1") == "Please ship the fix")
+        #expect(outbox.queue.items.isEmpty)
+    }
+
+    @Test func autonomyDialHasNoOptimisticUpdate() throws {
+        let m = ThreadsModel(outbox: makeOutbox(), autonomy: AutonomyDial(confirmed: 85))
+        try m.requestAutonomy(120)
+        #expect(m.autonomy.confirmed == 85)
+        #expect(m.autonomy.requested == 100)
+        #expect(m.autonomy.isPending)
+        m.applyPolicyChanged(95)
+        #expect(m.autonomy.confirmed == 95)
+        #expect(!m.autonomy.isPending)
+        #expect(AutonomyDial.clamp(10) == 70)
+
+        let offline = ThreadsModel(outbox: makeOutbox(live: false))
+        #expect(throws: SaqrError.self) { try offline.requestAutonomy(90) }
+    }
+}
+
+@MainActor
+@Suite("Workflows & diffs")
+struct WorkflowFlowTests {
+    func diff(hunkBytes: Int, count: Int) -> TurnDiff {
+        let line = "+" + String(repeating: "x", count: 99)
+        let lines = Array(repeating: line, count: hunkBytes / 101)
+        return TurnDiff(workflowId: "w1", turnId: "t", files: [
+            DiffFile(path: "a.swift", hunks: (0..<count).map { DiffHunk(id: "h\($0)", header: "@@", lines: lines) }),
+        ])
+    }
+
+    @Test func pagesStayWithin256KiB() {
+        let pages = DiffPager.pages(diff(hunkBytes: 100_000, count: 7))
+        #expect(pages.count == 4)
+        #expect(pages.allSatisfy { $0.byteCount <= DiffPager.maxPageBytes })
+        #expect(pages.flatMap(\.entries).count == 7)
+        let s = DiffPager.summary(diff(hunkBytes: 1_010, count: 2))
+        #expect(s.files == 1 && s.additions == 20 && s.deletions == 0)
+    }
+
+    @Test func oversizedHunkIsTruncatedNotShippedWhole() {
+        let pages = DiffPager.pages(diff(hunkBytes: 600_000, count: 1))
+        #expect(pages.count == 1)
+        #expect(pages[0].entries[0].truncated)
+        #expect(pages[0].byteCount <= DiffPager.maxPageBytes)
+    }
+
+    @Test func stopIsLiveOnlyAndConfirmed() throws {
+        let running = Workflow(id: "w1", title: "W", state: .running, stages: [], providerChain: ["a", "b"])
+        let done = Workflow(id: "w2", title: "D", state: .succeeded, stages: [], providerChain: [])
+        let outbox = makeOutbox()
+        let m = WorkflowsModel(outbox: outbox, workflows: [running, done])
+        #expect(throws: WorkflowsModel.WorkflowsError.notLive) { try m.requestStop("w2") }
+        try m.requestStop("w1")
+        #expect(m.stopConfirmation == "w1")
+        m.cancelStop()
+        #expect(try m.confirmStop() == nil, "nothing is sent without confirmation")
+        try m.requestStop("w1")
+        #expect(try m.confirmStop() != nil)
+        #expect(outbox.liveLog.map(\.method) == ["orc.stop"])
+        #expect(outbox.queue.items.isEmpty, "Stop is never queued")
+
+        let offline = WorkflowsModel(outbox: makeOutbox(live: false), workflows: [running])
+        #expect(throws: SaqrError.self) { try offline.requestStop("w1") }
+    }
+}
+
+@MainActor
+@Suite("Quotas & cost")
+struct QuotaFlowTests {
+    @Test func pooledLimitsUnknownIsNeverZero() {
+        let accounts = [
+            ProviderAccount(id: "a", displayName: "A", provider: "x", limits: [AccountLimit(window: .fiveHour, used: 30, limit: 100, refillAtReset: 10), AccountLimit(window: .monthly, used: nil, limit: nil)]),
+            ProviderAccount(id: "b", displayName: "B", provider: "x", limits: [AccountLimit(window: .fiveHour, used: 20, limit: 100), AccountLimit(window: .monthly, used: nil, limit: nil)]),
+            ProviderAccount(id: "c", displayName: "C", provider: "x", limits: [AccountLimit(window: .fiveHour, used: nil, limit: nil)]),
+        ]
+        let five = QuotasModel.pooled(.fiveHour, accounts: accounts)
+        #expect(five.fill == .known(0.25))
+        #expect(five.refillPreview == 0.05)
+        #expect(five.isPartial)
+        let monthly = QuotasModel.pooled(.monthly, accounts: accounts)
+        #expect(monthly.fill == .unknown)
+        #expect(monthly.fill.fraction == nil, "unknown is not 0%")
+        #expect(QuotasModel.pooled(.sevenDay, accounts: []).fill == .unknown)
+    }
+
+    @Test func recoveredBadgeAndThreeCostBuckets() {
+        let m = QuotasModel(
+            accounts: [
+                ProviderAccount(id: "a", displayName: "A", provider: "x", limits: [], recoveredAt: t0.addingTimeInterval(-3_600)),
+                ProviderAccount(id: "b", displayName: "B", provider: "x", limits: [], recoveredAt: t0.addingTimeInterval(-86_400)),
+            ],
+            costLines: [CostLine(bucket: .actual, amountUSD: 10), CostLine(bucket: .imputed, amountUSD: 2.5), CostLine(bucket: .actual, amountUSD: 5)]
+        )
+        #expect(m.recoveredAccounts(now: t0).map(\.id) == ["a"])
+        #expect(QuotasModel.recoveredBadgeCode == "PROVIDER.QUOTA.RECOVERED")
+        #expect(m.costBreakdown.map(\.bucket) == [.actual, .estimated, .imputed])
+        #expect(m.costBreakdown.map(\.amountUSD) == [15, 0, 2.5])
+        #expect(m.totalCostUSD == 17.5)
+    }
+}
+
+@MainActor
+@Suite("Settings & pairing")
+struct SettingsFlowTests {
+    @Test func typedNameRevocation() throws {
+        let s = SettingsModel(outbox: makeOutbox(), bridge: ReferenceSaqrBridge(), devices: [
+            PairedDevice(id: "dev1", name: "Maya's iPad", platform: "ios", pairedAt: t0),
+        ])
+        #expect(throws: SettingsModel.SettingsError.nameMismatch) { try s.revoke(deviceId: "dev1", typedName: "maya's ipad") }
+        try s.revoke(deviceId: "dev1", typedName: "  Maya's iPad ")
+        #expect(s.devices.isEmpty)
+    }
+
+    @Test func defaultsQuietHoursAndPrivacy() {
+        let s = SettingsModel(outbox: makeOutbox(), bridge: ReferenceSaqrBridge())
+        #expect(s.speech == .onDeviceApple)
+        let q = QuietHours(enabled: true, startMinute: 22 * 60, endMinute: 7 * 60)
+        func at(_ h: Int, _ m: Int) -> Date { utc.date(bySettingHour: h, minute: m, second: 0, of: t0)! }
+        #expect(q.contains(at(23, 0), calendar: utc))
+        #expect(q.contains(at(6, 59), calendar: utc))
+        #expect(!q.contains(at(7, 0), calendar: utc))
+        #expect(!QuietHours.off.contains(at(23, 0), calendar: utc))
+        #expect(s.privacyNeedsAcknowledgement)
+        s.acknowledgePrivacy()
+        #expect(!s.privacyNeedsAcknowledgement)
+        #expect(RelayPrivacyStatement.current.points.contains { $0.contains("no terminal") })
+    }
+
+    @Test func pairingFlowWithSasComparison() throws {
+        let bridge = ReferenceSaqrBridge()
+        var p = PairingController(bridge: bridge)
+        let nowMs: UInt64 = 1_800_000_000_000
+        let uri = "tamma://pair?v=1&host=host_vector_0000000001&hfp=\(String(repeating: "A", count: 43))&nfp=\(String(repeating: "B", count: 43))&inv=inv_0123456789abcdefghij&exp=\(nowMs + 300_000)&r=lan%3A192.168.1.20%3A7443%2Crelay%3Awss%3A%2F%2Frelay.example.invalid"
+        p.scan(uri, nowMs: nowMs)
+        guard case .scanned(let invite) = p.phase else { Issue.record("not scanned: \(p.phase)"); return }
+        #expect(invite.routes.map(\.kind) == [.lan, .relay])
+        p.bundleVerified(transcript: SasTranscript(hostSigningFingerprint: invite.hostSigningFingerprint, hostNoiseFingerprint: invite.hostNoiseFingerprint, deviceJkt: "j", deviceNoiseFingerprint: "n", invitation: invite.invitation, nonce: "x"))
+        guard case .comparing(_, let sas) = p.phase else { Issue.record("not comparing"); return }
+        #expect(sas.count == 4)
+        p.confirmMatch(typed: sas.lowercased())
+        p.hostApproved()
+        #expect(p.phase == .paired(hostId: "host_vector_0000000001"))
+
+        var expired = PairingController(bridge: bridge)
+        expired.scan(uri, nowMs: nowMs + 300_000)
+        #expect(expired.phase == .failed(code: "PAIRING.INVITATION_EXPIRED", message: "the pairing code expired"))
+        #expect(PairingController.spoken("2SGQ") == "2 S G Q")
+    }
+}
