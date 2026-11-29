@@ -1,0 +1,173 @@
+//! Epic D11 JSON-RPC methods: `browser.*`, `device.session.*`, `computer_use.*` and `xcode.*`.
+//!
+//! The daemon is a thin host around the standalone [`tamma_computer_use::NativeRuntime`]. Its
+//! audit sink appends each broker event to the DCB store **synchronously**: admission events
+//! must be durable before a broker touches a backend, so a store failure refuses the effect.
+//! Device sessions use `device.session.*` because `device.*` names Saqr's paired devices.
+//!
+//! `computer_use.replay` folds recorded `COMPUTER_USE.*` history read-only (it never reaches a
+//! desktop adapter, so replay can never inject input), and startup reconciliation flags any
+//! action admitted without an outcome as `COMPUTER_USE.EFFECT.UNCERTAIN`, blocking new GUI
+//! control until a person reconciles it.
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tamma_computer_use::computer::HistoryEvent;
+use tamma_computer_use::{AuditEvent, AuditSink, CallContext, CuError, ErrorKind, NativeRuntime};
+use tamma_core::{ErrorCode, EventFilter, EventType, NewEvent, Seq};
+use tamma_store::{AppendRequest, EventQuery, Store};
+
+use super::router::ServerState;
+use super::rpc::RpcError;
+use super::transport::Peer;
+
+pub(crate) fn handles(method: &str) -> bool {
+    tamma_computer_use::handles(method)
+}
+
+fn error_code(kind: ErrorKind) -> ErrorCode {
+    match kind {
+        ErrorKind::Invalid => ErrorCode::InvalidParams,
+        ErrorKind::NotFound => ErrorCode::NotFound,
+        ErrorKind::Conflict => ErrorCode::Conflict,
+        ErrorKind::Forbidden
+        | ErrorKind::Unsupported
+        | ErrorKind::Unavailable
+        | ErrorKind::Expired
+        | ErrorKind::Paused
+        | ErrorKind::Escalated => ErrorCode::InvalidRequest,
+        ErrorKind::Internal => ErrorCode::Internal,
+    }
+}
+
+pub(crate) fn rpc_error(e: CuError) -> RpcError {
+    let mut data = json!({"code": e.code, "kind": e.kind});
+    if let Some(extra) = e.data {
+        data["details"] = extra;
+    }
+    RpcError::new(error_code(e.kind), e.message).with_data(data)
+}
+
+fn to_new_event(e: &AuditEvent) -> Result<NewEvent, String> {
+    let ty = EventType::parse(&e.event_type).map_err(|err| err.to_string())?;
+    let mut event = NewEvent::new(ty, e.payload.clone());
+    for (k, v) in &e.tags {
+        let value: String = v.chars().take(256).collect();
+        event = event.with_tag(k, &value).map_err(|err| err.to_string())?;
+    }
+    Ok(event)
+}
+
+/// The synchronous DCB sink: returns only once the event is committed.
+pub(crate) fn store_sink(store: Store) -> AuditSink {
+    Arc::new(move |e: &AuditEvent| {
+        let event = to_new_event(e)?;
+        store
+            .append(AppendRequest::events(vec![event]))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    })
+}
+
+/// All `COMPUTER_USE.*` events in seq order (read-only).
+pub(crate) fn computer_use_history(store: &Store) -> Result<Vec<HistoryEvent>, String> {
+    let types = tamma_computer_use::EVENT_TYPES
+        .iter()
+        .filter(|t| t.starts_with("COMPUTER_USE."))
+        .map(|t| EventType::parse(t).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    let mut after = Seq::ZERO;
+    loop {
+        let mut q = EventQuery::after(after);
+        q.filter = EventFilter {
+            types: types.clone(),
+            tags: Vec::new(),
+        };
+        let page = store.read_page(&q).map_err(|e| e.to_string())?;
+        out.extend(page.events.iter().map(|e| HistoryEvent {
+            event_type: e.event_type.to_string(),
+            payload: e.payload.clone(),
+        }));
+        if !page.has_more || page.next_after_seq <= after {
+            break;
+        }
+        after = page.next_after_seq;
+    }
+    Ok(out)
+}
+
+/// Startup crash reconciliation: flags admitted-without-outcome GUI effects as uncertain.
+pub(crate) fn reconcile_at_start(runtime: &NativeRuntime, store: &Store) {
+    let history = match computer_use_history(store) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(error = %e, "computer-use history unavailable; GUI control stays blocked");
+            // Fail closed: an unreadable history is treated as uncertain.
+            runtime
+                .computer
+                .load_uncertain(vec![tamma_computer_use::computer::UncertainEffect {
+                    action_id: "history_unreadable".to_owned(),
+                    lease_id: String::new(),
+                    window_id: 0,
+                    kind: "unknown".to_owned(),
+                }]);
+            return;
+        }
+    };
+    let plan = runtime.reconcile_history(&history);
+    for effect in &plan.newly_uncertain {
+        let payload = serde_json::to_value(effect).unwrap_or_default();
+        let e = AuditEvent::new("COMPUTER_USE.EFFECT.UNCERTAIN", payload)
+            .tag("leaseId", &effect.lease_id);
+        match to_new_event(&e) {
+            Ok(ev) => {
+                if let Err(err) = store.append(AppendRequest::events(vec![ev])) {
+                    tracing::warn!(error = %err, "failed to record an uncertain GUI effect");
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "invalid uncertain-effect event"),
+        }
+    }
+    if !plan.outstanding.is_empty() {
+        tracing::warn!(
+            outstanding = plan.outstanding.len(),
+            "uncertain GUI effects need a person to reconcile them before computer-use resumes"
+        );
+    }
+}
+
+pub(crate) async fn dispatch(
+    state: &Arc<ServerState>,
+    peer: &Peer,
+    method: &str,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    let runtime = state
+        .native
+        .clone()
+        .ok_or_else(|| RpcError::new(ErrorCode::Internal, "the native runtime is not available"))?;
+    let params = raw.unwrap_or(Value::Null);
+    let ctx = CallContext {
+        principal: peer.principal.as_str().to_owned(),
+    };
+    let store = state.store.clone();
+    let method = method.to_owned();
+    let joined = tokio::task::spawn_blocking(move || {
+        if method == "computer_use.replay" {
+            let history = computer_use_history(&store).map_err(CuError::internal)?;
+            let report = runtime.replay_history(&history);
+            return Ok(json!({"mode": "replay_read_only", "report": report}));
+        }
+        runtime.dispatch(&method, &params, &ctx)
+    })
+    .await;
+    match joined {
+        Ok(result) => result.map_err(rpc_error),
+        Err(_) => Err(RpcError::new(
+            ErrorCode::Internal,
+            "native runtime task failed",
+        )),
+    }
+}

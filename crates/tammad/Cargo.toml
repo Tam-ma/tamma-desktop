@@ -19,6 +19,7 @@ tamma-connectors.workspace = true
 tamma-threads.workspace = true
 tamma-lawh.workspace = true
 tamma-saqr.workspace = true
+tamma-computer-use.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 serde.workspace = true

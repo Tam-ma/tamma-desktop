@@ -57,6 +57,8 @@ const EXTRA_FEATURES: &[&str] = &[
     "config",
     "lawh",
     "saqr",
+    "computer_use",
+    "telemetry",
 ];
 
 /// Daemon-wide state shared by every connection.
@@ -91,6 +93,11 @@ pub struct ServerState {
     /// Tamma Saqr secure remote access: pairing, devices, Noise sessions, offline envelopes,
     /// routes and recovery backups (Epic D7), opened on first use.
     pub saqr: Option<Arc<super::SaqrHost>>,
+    /// Native runtime (Epic D11): browser profiles, device sessions, governed computer-use
+    /// and Xcode; `None` if its state failed to open.
+    pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
+    /// D2-6 self-healing engine shared by the RPCs and the watchdog.
+    pub health: Arc<crate::telemetry::HealthEngine>,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -120,6 +127,10 @@ impl ServerState {
             threads: None,
             lawh: None,
             saqr: None,
+            native: None,
+            health: Arc::new(crate::telemetry::HealthEngine::new(
+                crate::telemetry::HealthConfig::default(),
+            )),
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
@@ -452,7 +463,9 @@ impl Conn {
                 || super::connectors::handles(m)
                 || super::threads::handles(m)
                 || super::lawh::handles(m)
-                || super::saqr::handles(m) =>
+                || super::saqr::handles(m)
+                || super::native::handles(m)
+                || super::health::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -801,6 +814,12 @@ async fn dispatch(
     }
     if super::lawh::handles(method) {
         return super::lawh::dispatch(state, peer, method, raw).await;
+    }
+    if super::health::handles(method) {
+        return super::health::dispatch(state, method, raw).await;
+    }
+    if super::native::handles(method) {
+        return super::native::dispatch(state, peer, method, raw).await;
     }
     if super::saqr::handles(method) {
         return super::saqr::dispatch(state, method, raw).await;

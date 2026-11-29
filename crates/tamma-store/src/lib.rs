@@ -8,6 +8,8 @@
 //!   historical replay ([`query`], [`Store::state_at`]).
 //! * A content-addressed blob store with size caps and LRU eviction of expendable artifacts
 //!   ([`blob`]).
+//! * Resource telemetry, explicit WAL checkpoints and append-throughput counters for the
+//!   daemon's self-healing engine ([`telemetry`]).
 
 pub mod append;
 pub mod blob;
@@ -16,6 +18,7 @@ pub mod migrations;
 pub mod projection;
 pub mod query;
 mod store;
+pub mod telemetry;
 
 pub use append::{AppendOutcome, AppendRequest, CommandIdentity, Receipt, ReceiptOutcome};
 pub use blob::{BlobLookup, BlobRef, Retention};
@@ -25,3 +28,4 @@ pub use store::{
     BackupManifest, PragmaReport, ReconcileReport, Store, StoreConfig, StoreDiagnostics,
     Synchronous,
 };
+pub use telemetry::{AppendStats, CheckpointMode, CheckpointReport, StoreTelemetry};

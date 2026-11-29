@@ -2,7 +2,9 @@
 
 pub mod codec;
 mod connectors;
+mod health;
 mod lawh;
+mod native;
 mod providers;
 pub mod router;
 pub mod rpc;
@@ -15,6 +17,9 @@ mod workspace;
 
 pub(crate) use connectors::{document_source as connector_document_source, WorkflowGovernance};
 pub(crate) use lawh::{drain_gates as lawh_drain_gates, store_sink as lawh_store_sink};
+pub(crate) use native::{
+    reconcile_at_start as native_reconcile_at_start, store_sink as native_store_sink,
+};
 pub(crate) use providers::event_sink as provider_event_sink;
 pub use saqr::SaqrHost;
 pub(crate) use terminal::event_sink as terminal_event_sink;

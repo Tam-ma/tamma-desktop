@@ -12,6 +12,7 @@ pub mod daemon;
 pub mod ipc;
 pub mod lock;
 pub mod logging;
+pub mod telemetry;
 
 pub use client::{Client, ClientError};
 pub use daemon::{start, DaemonConfig, RunningDaemon, StartError};

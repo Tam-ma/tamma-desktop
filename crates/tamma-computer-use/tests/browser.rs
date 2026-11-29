@@ -1,0 +1,433 @@
+//! D11-1 broker behavior: profile continuity and isolation, ref expiry, redaction, external
+//! grants and honest capability reporting.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use serde_json::json;
+use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+use tamma_computer_use::{
+    codes, memory_sink, Backends, CallContext, ManualClock, NativeRuntime, RuntimeConfig,
+};
+
+fn runtime(
+    dir: &std::path::Path,
+    clock: &ManualClock,
+    fakes: &[FakeBrowserBackend],
+) -> NativeRuntime {
+    let mut cfg = RuntimeConfig::new(dir.to_owned());
+    let mut b = Backends::platform_default();
+    b.browser = fakes.iter().map(|f| Arc::new(f.clone()) as _).collect();
+    cfg.backends = b;
+    cfg.clock = Arc::new(clock.clone());
+    NativeRuntime::open(cfg, memory_sink().0).unwrap()
+}
+
+fn call(
+    rt: &NativeRuntime,
+    m: &str,
+    p: serde_json::Value,
+) -> Result<serde_json::Value, tamma_computer_use::CuError> {
+    rt.dispatch(m, &p, &CallContext::default())
+}
+
+#[test]
+fn profiles_persist_isolate_and_ephemeral_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(0);
+    let wry = FakeBrowserBackend::new(BackendKind::WryChild);
+    let rt = runtime(dir.path(), &clock, std::slice::from_ref(&wry));
+    let t = json!("thread-a");
+    let open = |profile: &str| {
+        call(
+            &rt,
+            "browser.session.open",
+            json!({"thread_id": t, "profile": profile, "url": "https://app.test/login"}),
+        )
+        .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let d = open("default");
+    let w = open("work");
+    let snap = call(
+        &rt,
+        "browser.snapshot",
+        json!({"thread_id": t, "session_id": d}),
+    )
+    .unwrap();
+    let sign_in = snap["nodes"][0]["ref"].as_str().unwrap().to_owned();
+    call(
+        &rt,
+        "browser.click",
+        json!({"thread_id": t, "session_id": d, "ref": sign_in}),
+    )
+    .unwrap();
+    let cookies = |sid: &str| {
+        call(
+            &rt,
+            "browser.cookies",
+            json!({"thread_id": t, "session_id": sid}),
+        )
+        .unwrap()["cookies"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(cookies(&d), 1);
+    assert_eq!(cookies(&w), 0, "work never sees default's session");
+
+    // Ephemeral starts clean and its directory is removed on close.
+    let e = open("ephemeral");
+    assert_eq!(cookies(&e), 0);
+    let eph_root = dir.path().join("browser-profiles/.ephemeral");
+    assert_eq!(std::fs::read_dir(&eph_root).unwrap().count(), 1);
+    let closed = call(
+        &rt,
+        "browser.session.close",
+        json!({"thread_id": t, "session_id": e}),
+    )
+    .unwrap();
+    assert_eq!(closed["ephemeral_cleaned"], true);
+    assert_eq!(std::fs::read_dir(&eph_root).unwrap().count(), 0);
+
+    // Deleting an open profile is refused.
+    let err = call(
+        &rt,
+        "browser.profile.delete",
+        json!({"profile_id": "default"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, codes::PROFILE_IN_USE);
+    drop(rt);
+
+    // Restart: default keeps its session, work stays clean.
+    let rt = runtime(
+        dir.path(),
+        &clock,
+        &[FakeBrowserBackend::new(BackendKind::WryChild)],
+    );
+    let reopen = |profile: &str| {
+        call(
+            &rt,
+            "browser.session.open",
+            json!({"thread_id": t, "profile": profile, "url": "https://app.test/home"}),
+        )
+        .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let d2 = reopen("default");
+    let w2 = reopen("work");
+    let c = |sid: &str| {
+        call(
+            &rt,
+            "browser.cookies",
+            json!({"thread_id": t, "session_id": sid}),
+        )
+        .unwrap()["cookies"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(c(&d2), 1);
+    assert_eq!(c(&w2), 0);
+
+    // Reading Room: opaque origin, zero cookies, never a profile.
+    let reader = call(
+        &rt,
+        "browser.reading_room.open",
+        json!({"artifact_id": "art-1"}),
+    )
+    .unwrap();
+    assert_eq!(reader["origin"], "null");
+    assert_eq!(reader["persistent"], false);
+    let rid = reader["reader_id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &rt,
+            "browser.reading_room.cookies",
+            json!({"reader_id": rid})
+        )
+        .unwrap()["cookies"],
+        0
+    );
+    for op in [
+        "read_cookies",
+        "open_profile",
+        "privileged_ipc",
+        "native_bridge",
+    ] {
+        let e = call(
+            &rt,
+            "browser.reading_room.attempt",
+            json!({"reader_id": rid, "op": op}),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, codes::READING_ROOM_ISOLATED);
+    }
+    let e = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id": t, "profile": "reading-room"}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::READING_ROOM_ISOLATED);
+    let e = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id": t, "profile": "../escape"}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::PROFILE_INVALID);
+}
+
+#[test]
+fn refs_expire_on_navigation_and_replacement_and_telemetry_is_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(0);
+    let wry = FakeBrowserBackend::new(BackendKind::WryChild);
+    let rt = runtime(dir.path(), &clock, std::slice::from_ref(&wry));
+    let t = "thread-a";
+    let s = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id": t, "url": "https://user:pw@app.test/?code=1"}),
+    )
+    .unwrap();
+    assert_eq!(s["url"], "https://app.test/?code=[REDACTED]");
+    let sid = s["session_id"].as_str().unwrap().to_owned();
+    let snap = call(
+        &rt,
+        "browser.snapshot",
+        json!({"thread_id": t, "session_id": sid}),
+    )
+    .unwrap();
+    let masked = &snap["nodes"][2];
+    assert_eq!(masked["sensitive"], true);
+    let email_ref = snap["nodes"][1]["ref"].as_str().unwrap().to_owned();
+    let masked_ref = masked["ref"].as_str().unwrap().to_owned();
+    call(
+        &rt,
+        "browser.type",
+        json!({"thread_id": t, "session_id": sid, "ref": masked_ref, "text": "typed-value"}),
+    )
+    .unwrap();
+    let snap2 = call(
+        &rt,
+        "browser.snapshot",
+        json!({"thread_id": t, "session_id": sid}),
+    )
+    .unwrap();
+    assert_eq!(snap2["nodes"][2]["value"], "[REDACTED]");
+
+    // Document replacement expires the refs atomically.
+    let tab = "tab-1";
+    wry.replace_document(tab);
+    let e = call(
+        &rt,
+        "browser.click",
+        json!({"thread_id": t, "session_id": sid, "ref": email_ref}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::STALE_REF);
+    // Navigation too.
+    let snap3 = call(
+        &rt,
+        "browser.snapshot",
+        json!({"thread_id": t, "session_id": sid}),
+    )
+    .unwrap();
+    let r3 = snap3["nodes"][0]["ref"].as_str().unwrap().to_owned();
+    call(
+        &rt,
+        "browser.navigate",
+        json!({"thread_id": t, "session_id": sid, "url": "https://app.test/next"}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            &rt,
+            "browser.click",
+            json!({"thread_id": t, "session_id": sid, "ref": r3})
+        )
+        .unwrap_err()
+        .code,
+        codes::STALE_REF
+    );
+
+    // Filtered, redacted logs.
+    let net = call(
+        &rt,
+        "browser.network",
+        json!({"thread_id": t, "session_id": sid, "url_contains": "/api/"}),
+    )
+    .unwrap();
+    let entries = net["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0]["url"]
+        .as_str()
+        .unwrap()
+        .contains("access_token=[REDACTED]"));
+    assert_eq!(entries[0]["request_headers"][0][1], "[REDACTED]");
+    let errors = call(
+        &rt,
+        "browser.console",
+        json!({"thread_id": t, "session_id": sid, "level": "error"}),
+    )
+    .unwrap();
+    assert_eq!(errors["entries"].as_array().unwrap().len(), 1);
+    assert!(errors["entries"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Bearer [REDACTED]"));
+
+    // Presets, theme, opt-in visible recording.
+    call(
+        &rt,
+        "browser.viewport",
+        json!({"thread_id": t, "session_id": sid, "preset": "mobile"}),
+    )
+    .unwrap();
+    call(
+        &rt,
+        "browser.appearance",
+        json!({"thread_id": t, "session_id": sid, "appearance": "dark"}),
+    )
+    .unwrap();
+    let e = call(
+        &rt,
+        "browser.recording",
+        json!({"thread_id": t, "session_id": sid, "on": true}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::RECORDING_CONSENT);
+    call(&rt, "browser.recording", json!({"thread_id": t, "session_id": sid, "on": true, "consent": true, "visible_indicator": true})).unwrap();
+    assert!(wry.recording(tab));
+
+    // Another thread cannot use this session.
+    let e = call(
+        &rt,
+        "browser.snapshot",
+        json!({"thread_id": "child", "session_id": sid}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::NOT_CONTROLLER);
+}
+
+#[test]
+fn external_grant_is_single_tab_and_scope_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(0);
+    let cdp = FakeBrowserBackend::new(BackendKind::CdpChromium);
+    let safari = FakeBrowserBackend::new(BackendKind::SafariWebdriver);
+    let rt = runtime(dir.path(), &clock, &[cdp.clone(), safari]);
+    let t = "thread-a";
+    let caps = call(&rt, "browser.capabilities", json!({})).unwrap();
+    let ext = caps["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["backend"] == "extension_tab")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        ext["available"], false,
+        "unattached backends report honestly"
+    );
+
+    let e = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id": t, "backend": "cdp_chromium"}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::GRANT_REQUIRED);
+    let e = call(&rt, "browser.external.grant", json!({"thread_id": t, "backend": "cdp_chromium", "endpoint": "http://127.0.0.1:9222", "tab_id": "T1", "origin": "https://app.test", "browser_profile": "default", "approved_by_human": true})).unwrap_err();
+    assert_eq!(e.code, codes::DEBUG_PROFILE_REFUSED);
+    let g = call(&rt, "browser.external.grant", json!({"thread_id": t, "backend": "cdp_chromium", "endpoint": "http://127.0.0.1:9222", "tab_id": "T1", "origin": "https://app.test", "approved_by_human": true})).unwrap();
+    let gid = g["grant_id"].as_str().unwrap();
+    cdp.open_tab_external_for_test("T1", "https://app.test/dashboard");
+    let s = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id": t, "backend": "cdp_chromium", "grant_id": gid}),
+    )
+    .unwrap();
+    let sid = s["session_id"].as_str().unwrap().to_owned();
+    call(
+        &rt,
+        "browser.snapshot",
+        json!({"thread_id": t, "session_id": sid}),
+    )
+    .unwrap();
+    // Leaving the origin needs a fresh grant (refused before the tab is touched).
+    let e = call(
+        &rt,
+        "browser.navigate",
+        json!({"thread_id": t, "session_id": sid, "url": "https://other.test/"}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::GRANT_SCOPE_CHANGED);
+    let e = call(
+        &rt,
+        "browser.snapshot",
+        json!({"thread_id": t, "session_id": sid}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::GRANT_SCOPE_CHANGED);
+
+    // A person navigating the tab elsewhere also revokes the grant.
+    let g2 = call(&rt, "browser.external.grant", json!({"thread_id": t, "backend": "cdp_chromium", "endpoint": "http://localhost:9222", "tab_id": "T2", "origin": "https://app.test", "approved_by_human": true, "ttl_ms": 1000})).unwrap();
+    cdp.open_tab_external_for_test("T2", "https://app.test/a");
+    let s2 = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id": t, "backend": "cdp_chromium", "grant_id": g2["grant_id"]}),
+    )
+    .unwrap();
+    let sid2 = s2["session_id"].as_str().unwrap().to_owned();
+    cdp.external_navigate("T2", "https://evil.test/");
+    assert_eq!(
+        call(
+            &rt,
+            "browser.snapshot",
+            json!({"thread_id": t, "session_id": sid2})
+        )
+        .unwrap_err()
+        .code,
+        codes::GRANT_SCOPE_CHANGED
+    );
+
+    // Expiry sweep.
+    let g3 = call(&rt, "browser.external.grant", json!({"thread_id": t, "backend": "safari_webdriver", "tab_id": "S1", "origin": "https://app.test", "approved_by_human": true, "ttl_ms": 500})).unwrap();
+    assert!(g3["grant_id"].is_string());
+    clock.advance(1_000);
+    assert_eq!(rt.expired_pending(), 1);
+    assert_eq!(rt.sweep_expired().browser_grants_expired, 1);
+
+    // Safari reports its narrower subset honestly.
+    let g4 = call(&rt, "browser.external.grant", json!({"thread_id": t, "backend": "safari_webdriver", "tab_id": "S2", "origin": "https://app.test", "approved_by_human": true})).unwrap();
+    let s4 = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id": t, "backend": "safari_webdriver", "grant_id": g4["grant_id"]}),
+    )
+    .unwrap();
+    let e = call(
+        &rt,
+        "browser.console",
+        json!({"thread_id": t, "session_id": s4["session_id"]}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, codes::UNSUPPORTED);
+
+    let pop = call(
+        &rt,
+        "browser.external.open",
+        json!({"url": "https://app.test/x?token=1", "browser": "chrome"}),
+    )
+    .unwrap();
+    assert_eq!(pop["transfers"], "url_only");
+    assert_eq!(pop["telemetry_url"], "https://app.test/x?token=[REDACTED]");
+}
