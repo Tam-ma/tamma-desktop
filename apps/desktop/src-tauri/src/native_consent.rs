@@ -14,7 +14,6 @@
 //!   native-consent ops, and only when the UI's confirmation flow set `human_confirmed`.
 
 use serde_json::Value;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Sub-directory of the state root holding the native runtime (`RuntimeConfig` default).
@@ -24,6 +23,7 @@ pub const ATTESTATION_FILE: &str = "consent.attest";
 /// The JSON-RPC param `tammad` strips and verifies before the native runtime sees params.
 pub const ATTESTATION_PARAM: &str = "consent_attestation";
 /// `tammad` mints two simple UUIDs (64 hex chars); anything far larger is not an attestation.
+#[cfg(unix)]
 const MAX_ATTESTATION_BYTES: u64 = 256;
 
 /// The per-start attestation value. Deliberately not `Clone`, `Serialize` or `Display`: it
@@ -115,6 +115,7 @@ pub fn read_current() -> Result<Attestation, ConsentError> {
 /// Reads and validates `<state_root>/native/consent.attest`.
 #[cfg(unix)]
 pub fn read_attestation(state_root: &Path) -> Result<Attestation, ConsentError> {
+    use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let path = attestation_path(state_root);
