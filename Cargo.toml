@@ -10,6 +10,7 @@ members = [
     "crates/tamma-providers",
     "crates/tamma-pty",
     "crates/tamma-saqr",
+    "crates/tamma-saqr-ffi",
     "crates/tamma-store",
     "crates/tamma-threads",
     "crates/tamma-workflows",
@@ -33,6 +34,7 @@ tamma-lawh = { path = "crates/tamma-lawh" }
 tamma-providers = { path = "crates/tamma-providers" }
 tamma-pty = { path = "crates/tamma-pty" }
 tamma-saqr = { path = "crates/tamma-saqr" }
+tamma-saqr-ffi = { path = "crates/tamma-saqr-ffi" }
 tamma-store = { path = "crates/tamma-store" }
 tamma-threads = { path = "crates/tamma-threads" }
 tamma-workflows = { path = "crates/tamma-workflows" }
@@ -72,6 +74,7 @@ tokio-util = { version = "0.7", features = ["codec", "rt"] }
 tracing = "0.1"
 unicode-normalization = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+uniffi = "0.29"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize", "precomputed-tables"] }
 zeroize = "1"

@@ -1,0 +1,41 @@
+[package]
+name = "tamma-saqr-ffi"
+description = "UniFFI bridge over tamma-saqr for the native iOS/iPadOS and Android companions: pairing QR + SAS, the pairing and Noise IK session clients, XChaCha20-Poly1305 offline envelopes, RFC 9449 DPoP proofs, the six-state offline queue, the after_seq sync reconciler, the content-free wake validator and the zero-PTY guard."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "tamma_saqr_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tamma-saqr.workspace = true
+thiserror.workspace = true
+uniffi = { workspace = true, features = ["cli"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+x25519-dalek.workspace = true
+
+# UniFFI's proc-macro scaffolding emits `extern "C"` shims containing `unsafe`, which the
+# workspace-wide `forbid` would reject. Only this crate relaxes it, and every hand-written
+# module re-applies `#![deny(unsafe_code)]`: the crate contains zero hand-written `unsafe`.
+[lints.rust]
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

@@ -1,0 +1,83 @@
+# XcodeGen spec — `cd apps/ios && xcodegen generate && open TammaCompanion.xcodeproj`.
+# The pre-build step compiles crates/tamma-saqr-ffi into Frameworks/TammaSaqrFFI.xcframework
+# (scripts/build-xcframework.sh) and regenerates the UniFFI Swift bindings.
+name: TammaCompanion
+options:
+  bundleIdPrefix: app.tamma
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    GENERATE_INFOPLIST_FILE: YES
+    DEVELOPMENT_TEAM: ""
+    # The Rust xcframework ships arm64 device + arm64 simulator slices (Apple Silicon).
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+packages:
+  TammaCompanion:
+    path: .
+targets:
+  TammaSaqrFFI:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Bindings
+        includes: ["*.swift"]
+    dependencies:
+      - framework: Frameworks/TammaSaqrFFI.xcframework
+        embed: false
+      - package: TammaCompanion
+        product: TammaCore
+    preBuildScripts:
+      - name: Build Rust core (tamma-saqr-ffi)
+        script: |
+          if [ ! -d "${PROJECT_DIR}/Frameworks/TammaSaqrFFI.xcframework" ]; then
+            "${PROJECT_DIR}/scripts/build-xcframework.sh"
+          fi
+        basedOnDependencyAnalysis: false
+  TammaCompanion:
+    type: application
+    platform: iOS
+    sources:
+      - Sources/TammaApp
+    dependencies:
+      - target: TammaSaqrFFI
+      - package: TammaCompanion
+        product: TammaCore
+      - package: TammaCompanion
+        product: TammaUI
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: Tamma
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIApplicationSupportsMultipleScenes: true
+        NSSupportsLiveActivities: true
+        NSCameraUsageDescription: Scan the pairing code shown on your desktop.
+        NSMicrophoneUsageDescription: Dictate prompts with push-to-talk. Audio stays on this device.
+        NSSpeechRecognitionUsageDescription: Transcribe push-to-talk prompts on this device.
+        CFBundleLocalizations: [en, ar]
+        CFBundleURLTypes:
+          - CFBundleURLName: app.tamma.companion
+            CFBundleURLSchemes: [tamma]
+    entitlements:
+      path: Generated/TammaCompanion.entitlements
+      properties:
+        keychain-access-groups: ["$(AppIdentifierPrefix)app.tamma.companion"]
+        com.apple.security.application-groups: [group.app.tamma.companion]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.tamma.companion
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: false
+schemes:
+  TammaCompanion:
+    build:
+      targets:
+        TammaCompanion: all
+    test:
+      gatherCoverageData: true
