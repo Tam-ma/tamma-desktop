@@ -421,10 +421,13 @@ pub struct PairArgs {
 pub enum DevicesAction {
     /// Paired devices (non-secret metadata only).
     List,
-    /// Approve a pending pairing request.
+    /// Approve a pending pairing request (after comparing the code shown on the phone).
     Approve {
-        /// Device id.
+        /// Pairing request id or the requesting device id (see `tamma devices list`).
         id: String,
+        /// The 4-character code the phone shows; a mismatch rejects the request.
+        #[arg(long)]
+        sas: Option<String>,
     },
     /// Revoke a device and invalidate its remote sessions.
     Revoke {
@@ -675,6 +678,7 @@ mod tests {
             vec!["pair"],
             vec!["devices", "list"],
             vec!["devices", "revoke", "dev-1"],
+            vec!["devices", "approve", "req-1", "--sas", "AB12"],
             vec!["lawh", "pages"],
             vec!["lawh", "decisions", "--status", "open"],
             vec!["lawh", "answer", "dc-1", "--option", "a"],

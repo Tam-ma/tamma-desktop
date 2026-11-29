@@ -13,6 +13,10 @@ use std::process::Stdio;
 
 use common::*;
 use serde_json::{json, Value};
+use tamma_saqr::client::PairingClient;
+use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
+use tamma_saqr::qr::PairingQr;
+use tamma_saqr::util::{b64url, now_ms};
 
 fn ok(out: &std::process::Output) -> Value {
     assert_eq!(
@@ -183,15 +187,66 @@ async fn scripting_json_contracts_and_exit_codes() {
     let v = ok(&tamma_async(p, &["cost", "--json"]).await);
     assert_eq!(v["buckets"], json!(["actual", "estimated", "imputed"]));
 
-    // pair / devices: the daemon does not advertise `saqr` yet.
-    for args in [vec!["pair", "--json"], vec!["devices", "list", "--json"]] {
-        let out = tamma_async(p, &args).await;
-        assert_eq!(code(&out), 5, "{args:?}");
-        let e = stdout_json(&out);
-        assert_eq!(e["error"]["category"], "unsupported");
-        assert_eq!(e["error"]["feature"], "saqr");
-        assert_eq!(e["error"]["retryable"], false);
-    }
+    // pair / devices: real Saqr pairing against tammad. The phone side is the reference
+    // `tamma_saqr::client`; the CLI starts the invitation, lists the pending request with its
+    // 4-character code, approves it with the code the phone shows, then revokes.
+    let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
+    assert_eq!(
+        (v["count"].as_u64(), v["pending"].as_array().map(Vec::len)),
+        (Some(0), Some(0))
+    );
+    let v = ok(&tamma_async(p, &["pair", "--json"]).await);
+    assert_eq!(v["command"], "pair");
+    assert!(v["sessionId"].is_string());
+    assert!(
+        v.get("payload").is_none(),
+        "invitation URI only with --show-payload"
+    );
+    let v = ok(&tamma_async(p, &["pair", "--show-payload", "--json"]).await);
+    let qr = PairingQr::parse(v["payload"].as_str().unwrap(), now_ms()).unwrap();
+    let mut c = client(&daemon).await;
+    let bundle: HostKeyBundle =
+        serde_json::from_value(c.call("saqr.host.bundle", json!({})).await.unwrap()).unwrap();
+    let phone = DeviceKeys::generate();
+    let pairing = PairingClient::new(&phone, qr, &bundle, "CLI Phone", "android").unwrap();
+    let (m1, _init) = pairing.request(now_ms()).unwrap();
+    c.call("remote.pair.handshake", json!({"message": b64url(&m1)}))
+        .await
+        .unwrap();
+    let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
+    let pending = &v["pending"][0];
+    assert_eq!(pending["deviceId"], json!(phone.device_id));
+    assert_eq!(
+        pending["sas"],
+        json!(pairing.sas()),
+        "desktop and phone codes match"
+    );
+    let request = pending["requestId"].as_str().unwrap().to_owned();
+    let out = tamma_async(p, &["devices", "approve", "req-unknown", "--json"]).await;
+    assert_eq!(code(&out), 6);
+    let phone_code = pairing.sas();
+    let v = ok(&tamma_async(
+        p,
+        &[
+            "devices",
+            "approve",
+            &request,
+            "--sas",
+            &phone_code,
+            "--json",
+        ],
+    )
+    .await);
+    assert_eq!(v["state"], "approved");
+    assert_eq!(v["deviceId"], json!(phone.device_id));
+    let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["devices"][0]["status"], "active");
+    let v = ok(&tamma_async(p, &["devices", "revoke", &phone.device_id, "--json"]).await);
+    assert_eq!(v["state"], "revoked");
+    let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
+    assert_eq!(v["devices"][0]["status"], "revoked");
+    drop(c);
 
     // lawh: thin wrappers over the merged lawh.* RPCs.
     let v = ok(&tamma_async(p, &["lawh", "pages", "--json"]).await);

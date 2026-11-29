@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn sas_is_four_crockford_chars_and_transcript_sensitive() {
-        let a = derive_sas(&transcript("n1"));
+        let a = derive_sas(&transcript(&crate::util::random_id::<16>()));
         assert_eq!(a.len(), 4);
         assert!(a.bytes().all(|b| SAS_ALPHABET.contains(&b)));
         let codes: std::collections::HashSet<String> = (0..64)

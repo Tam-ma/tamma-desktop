@@ -72,10 +72,10 @@ fn hkdf2(ck: &[u8; HASH_LEN], ikm: &[u8]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8
     (o1, o2)
 }
 
+/// Noise ChaChaPoly nonce: 32 zero bits followed by the little-endian 64-bit counter.
 fn nonce_bytes(n: u64) -> [u8; 12] {
-    let mut nonce = [0u8; 12];
-    nonce[4..].copy_from_slice(&n.to_le_bytes());
-    nonce
+    let counter = n.to_le_bytes();
+    std::array::from_fn(|i| i.checked_sub(4).map_or(0, |j| counter[j]))
 }
 
 /// A Noise `CipherState`.

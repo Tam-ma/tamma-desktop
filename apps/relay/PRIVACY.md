@@ -2,7 +2,7 @@
 
 Version: 1.0.0 · Effective: 2026-11-28
 
-This is the human-readable twin of `PRIVACY_STATEMENT` in [`src/privacy.ts`](./src/privacy.ts), which the relay serves at `GET /v1/privacy` and mobile Settings renders. A test keeps the two in sync. The rule for this text is to never overstate the guarantee.
+This is the human-readable twin of `PRIVACY_STATEMENT` in [`packages/saqr-protocol/src/privacy.ts`](../../packages/saqr-protocol/src/privacy.ts), which the relay serves at `GET /v1/privacy` and mobile Settings renders. A test keeps the two in sync. The rule for this text is to never overstate the guarantee.
 
 The relay passes end-to-end encrypted frames between your devices and your host. It can see timing, sizes and counts, but not what you send.
 

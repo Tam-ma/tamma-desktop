@@ -1670,6 +1670,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tamma-core",
+ "tamma-saqr",
  "tamma-store",
  "tammad",
  "tempfile",
