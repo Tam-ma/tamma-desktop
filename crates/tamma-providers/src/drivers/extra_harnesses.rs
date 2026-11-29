@@ -271,6 +271,11 @@ trait Codec: Send {
     fn steer_frame(&mut self, _text: &str) -> Option<Value> {
         None
     }
+    /// The key an "allow for session" decision is remembered under, or `None` when the request
+    /// has no structured identity and a session grant must only cover this one request.
+    fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
+        Some(req.tool_name.clone())
+    }
     /// The verdict when stdout ends without an explicit terminal frame.
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
         None
@@ -580,6 +585,9 @@ struct PiCodec {
     awaiting_state: bool,
     seq: u64,
     tools_started: HashSet<String>,
+    /// Confirm dialogs whose title named a tool (`Allow <tool>?`); only these may be
+    /// remembered for the session.
+    structured_confirms: HashSet<String>,
 }
 
 impl PiCodec {
@@ -679,11 +687,14 @@ impl Codec for PiCodec {
                 let id = s_at(&v, "/id").unwrap_or_default().to_owned();
                 if s_at(&v, "/method") == Some("confirm") {
                     let title = s_at(&v, "/title").unwrap_or_default();
-                    let tool = title
+                    let named = title
                         .strip_prefix("Allow ")
                         .and_then(|t| t.strip_suffix('?'))
-                        .filter(|t| !t.contains(' '))
-                        .unwrap_or("confirm");
+                        .filter(|t| !t.is_empty() && !t.contains(' '));
+                    if named.is_some() {
+                        self.structured_confirms.insert(id.clone());
+                    }
+                    let tool = named.unwrap_or("confirm");
                     out.push(Inbound::Approval(ApprovalRequest {
                         request_id: id,
                         tool_name: tool.into(),
@@ -727,6 +738,13 @@ impl Codec for PiCodec {
             "id": req.request_id,
             "confirmed": decision.is_allow(),
         }))
+    }
+
+    /// Free-text dialogs never become session rules; named tools are keyed `pi-tool:<name>`.
+    fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
+        self.structured_confirms
+            .contains(&req.request_id)
+            .then(|| format!("pi-tool:{}", req.tool_name))
     }
 
     fn interrupt_frame(&mut self) -> Option<Value> {
@@ -1029,6 +1047,7 @@ fn drive(
                     exec.sink.on_event(e);
                 }
                 Inbound::Approval(req) => {
+                    let grant_key = codec.session_grant_key(&req);
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
                     let decision = if interrupted_at.is_some() {
@@ -1037,13 +1056,19 @@ fn drive(
                         ApprovalDecision::deny(
                             "this transport cannot answer approvals; the harness applies its own non-interactive policy",
                         )
-                    } else if session_allowed.contains(&req.tool_name) {
+                    } else if grant_key
+                        .as_ref()
+                        .is_some_and(|k| session_allowed.contains(k))
+                    {
                         ApprovalDecision::AllowOnce
                     } else {
                         exec.decide(&req)
                     };
                     if decision == ApprovalDecision::AllowSession {
-                        session_allowed.insert(req.tool_name.clone());
+                        // Without a structured key the grant covers only this request.
+                        if let Some(k) = grant_key {
+                            session_allowed.insert(k);
+                        }
                     }
                     if let Some(f) = codec.approval_frame(&req, &decision) {
                         peer.send(&f);

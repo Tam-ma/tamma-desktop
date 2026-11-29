@@ -1663,3 +1663,43 @@ fn unanswerable_transports_deny_approvals_fail_closed() {
         .any(|e| matches!(e, TurnEvent::ApprovalRequested(_))));
     let _: &dyn TurnEventSink = sink.as_ref();
 }
+
+#[test]
+fn pi_session_grants_never_cover_free_text_dialogs() {
+    let connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        let ask = |id: &str, title: &str| {
+            p.emit(json!({"type": "extension_ui_request", "id": id, "method": "confirm", "title": title}));
+            p.recv()
+        };
+        // Two unrelated free-text dialogs: a session grant on the first must not cover the second.
+        assert_eq!(ask("u1", "Proceed with deployment?")["confirmed"], true);
+        assert_eq!(
+            ask("u2", "Delete the production database?")["confirmed"],
+            false
+        );
+        // Named tools: the second `bash` ask reuses the session grant.
+        assert_eq!(ask("b1", "Allow bash?")["confirmed"], true);
+        assert_eq!(ask("b2", "Allow bash?")["confirmed"], true);
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t, ctx) = mk_ctx("pi", json!({}), None);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(move |r: &ApprovalRequest| {
+            log.lock().unwrap().push(r.request_id.clone());
+            match r.request_id.as_str() {
+                "u2" => ApprovalDecision::deny("not that"),
+                _ => ApprovalDecision::AllowSession,
+            }
+        }),
+    ));
+    harness(ExtraHarness::Pi, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec!["u1", "u2", "b1"]);
+}
