@@ -129,13 +129,17 @@ impl CallContext {
 }
 
 /// Methods that change policy and therefore always need the consent surface.
-const CONSENT_METHODS: &[&str] = &["computer_use.mode.set"];
+/// `computer_use.human_input` too: human signals are observed by the Desktop, never posted by
+/// an agent (the kill switch itself stays open to every caller because it only revokes).
+const CONSENT_METHODS: &[&str] = &["computer_use.mode.set", "computer_use.human_input"];
 
 /// Whether params assert a human decision.
 fn claims_human(params: &Value) -> bool {
     params.get("approved_by_human").and_then(Value::as_bool) == Some(true)
         || params.get("by_human").and_then(Value::as_bool) == Some(true)
         || params.get("entry_point").and_then(Value::as_str) == Some("desktop")
+        || params.get("consent").and_then(Value::as_bool) == Some(true)
+        || params.get("visible_indicator").and_then(Value::as_bool) == Some(true)
 }
 
 /// Rewrites `thread_id` into the principal-scoped form used by every broker.
@@ -856,6 +860,9 @@ mod tests {
         assert!(bind_thread(&json!({"thread_id": "x::t"}), &alice).is_err());
         assert!(claims_human(&json!({"approved_by_human": true})));
         assert!(claims_human(&json!({"entry_point": "desktop"})));
+        assert!(claims_human(
+            &json!({"consent": true, "visible_indicator": true})
+        ));
         assert!(!claims_human(&json!({"by_human": false})));
 
         let dir = std::env::temp_dir().join(format!("cu-rt-{}", uuid::Uuid::new_v4().simple()));

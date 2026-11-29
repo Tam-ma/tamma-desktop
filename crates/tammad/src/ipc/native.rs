@@ -22,6 +22,70 @@ use super::router::ServerState;
 use super::rpc::RpcError;
 use super::transport::Peer;
 
+/// Param carrying the consent surface's attestation; stripped before the runtime sees params.
+pub const ATTESTATION_PARAM: &str = "consent_attestation";
+/// File (under the native state root, `0600`) that holds the per-start attestation value.
+pub const ATTESTATION_FILE: &str = "consent.attest";
+
+/// Per-start proof that a call comes from the human consent surface (the Desktop UI).
+///
+/// Ordinary local peers are **agents**: they get `CallContext::agent` and cannot assert human
+/// approval. A call is human-attested only when it presents the value minted at daemon start
+/// into an owner-only file that the consent surface reads; agent sandboxes do not get that
+/// file. The value is never logged and `Debug` is redacted.
+#[derive(Clone, Default)]
+pub struct ConsentProof(Option<Arc<str>>);
+
+impl std::fmt::Debug for ConsentProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "ConsentProof(minted)"
+        } else {
+            "ConsentProof(none)"
+        })
+    }
+}
+
+impl ConsentProof {
+    /// Mints a fresh value (two v4 UUIDs from the OS RNG) into `dir/consent.attest`.
+    pub fn mint(dir: &std::path::Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(ATTESTATION_FILE);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let minted = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path)?;
+        std::io::Write::write_all(&mut f, minted.as_bytes())?;
+        Ok(ConsentProof(Some(Arc::from(minted))))
+    }
+
+    /// Constant-time comparison against a presented attestation.
+    pub fn verifies(&self, presented: &str) -> bool {
+        let Some(expected) = &self.0 else {
+            return false;
+        };
+        let (a, b) = (expected.as_bytes(), presented.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+}
+
 pub(crate) fn handles(method: &str) -> bool {
     tamma_computer_use::handles(method)
 }
@@ -148,7 +212,6 @@ pub(crate) async fn dispatch(
         .native
         .clone()
         .ok_or_else(|| RpcError::new(ErrorCode::Internal, "the native runtime is not available"))?;
-    let params = raw.unwrap_or(Value::Null);
     // Only local OS-account peers on the 0600 socket reach the consent surface; anything else
     // (for example a remote Saqr device principal) is refused before the runtime is touched.
     let principal = peer.principal.as_str();
@@ -159,7 +222,16 @@ pub(crate) async fn dispatch(
         )
         .with_data(json!({"code": "REMOTE_FORBIDDEN"})));
     }
-    let ctx = CallContext::human(principal);
+    let mut params = raw.unwrap_or(Value::Null);
+    let presented = params
+        .as_object_mut()
+        .and_then(|o| o.remove(ATTESTATION_PARAM))
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let ctx = if presented.is_some_and(|p| state.native_consent.verifies(&p)) {
+        CallContext::human(principal)
+    } else {
+        CallContext::agent(principal)
+    };
     let store = state.store.clone();
     let method = method.to_owned();
     let joined = tokio::task::spawn_blocking(move || {

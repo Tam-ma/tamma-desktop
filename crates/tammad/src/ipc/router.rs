@@ -98,6 +98,8 @@ pub struct ServerState {
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
     /// D2-6 self-healing engine shared by the RPCs and the watchdog.
     pub health: Arc<crate::telemetry::HealthEngine>,
+    /// Per-start consent-surface attestation for the native runtime (redacted `Debug`).
+    pub native_consent: super::ConsentProof,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -128,6 +130,7 @@ impl ServerState {
             lawh: None,
             saqr: None,
             native: None,
+            native_consent: super::ConsentProof::default(),
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),

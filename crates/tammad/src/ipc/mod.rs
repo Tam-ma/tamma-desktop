@@ -20,6 +20,7 @@ pub(crate) use lawh::{drain_gates as lawh_drain_gates, store_sink as lawh_store_
 pub(crate) use native::{
     reconcile_at_start as native_reconcile_at_start, store_sink as native_store_sink,
 };
+pub use native::{ConsentProof, ATTESTATION_FILE, ATTESTATION_PARAM};
 pub(crate) use providers::event_sink as provider_event_sink;
 pub use saqr::SaqrHost;
 pub(crate) use terminal::event_sink as terminal_event_sink;

@@ -374,9 +374,27 @@ async fn scenario_3_lease_action_exclusion_auto_pause_kill_switch_replay_and_rec
     cfg.native.backends = b;
     let daemon = start(cfg.clone()).await;
     let mut c = client(&daemon).await;
-    let acquire = |w: u64| json!({"thread_id": "t", "window_id": w, "allowed_actions": ["inspect", "press", "set_value"], "approved_by_human": true});
+    let attest_path = cfg.native.state_root.join(tammad::ipc::ATTESTATION_FILE);
+    let att = std::fs::read_to_string(&attest_path).unwrap();
+    let acquire = |w: u64, att: &str| json!({"thread_id": "t", "window_id": w, "allowed_actions": ["inspect", "press", "set_value"], "approved_by_human": true, "consent_attestation": att});
 
-    let lid = call(&mut c, "computer_use.lease.acquire", acquire(1)).await["lease_id"].clone();
+    // An ordinary local peer is an agent: asserting approval without the attestation fails.
+    let mut unattested = acquire(1, "");
+    unattested
+        .as_object_mut()
+        .unwrap()
+        .remove("consent_attestation");
+    assert_eq!(
+        code(&mut c, "computer_use.lease.acquire", unattested).await,
+        "CONSENT_REQUIRED"
+    );
+    assert_eq!(
+        code(&mut c, "computer_use.lease.acquire", acquire(1, "forged")).await,
+        "CONSENT_REQUIRED"
+    );
+
+    let lid =
+        call(&mut c, "computer_use.lease.acquire", acquire(1, &att)).await["lease_id"].clone();
     let snap = call(
         &mut c,
         "computer_use.snapshot",
@@ -395,7 +413,7 @@ async fn scenario_3_lease_action_exclusion_auto_pause_kill_switch_replay_and_rec
 
     // Password managers are a hard exclusion, approval or not.
     assert_eq!(
-        code(&mut c, "computer_use.lease.acquire", acquire(2)).await,
+        code(&mut c, "computer_use.lease.acquire", acquire(2, &att)).await,
         codes::EXCLUDED_TARGET
     );
 
@@ -469,10 +487,13 @@ async fn scenario_3_lease_action_exclusion_auto_pause_kill_switch_replay_and_rec
 
     let daemon = start(cfg).await;
     let mut c = client(&daemon).await;
+    let fresh = std::fs::read_to_string(&attest_path).unwrap();
+    assert!(fresh != att, "the attestation is re-minted on every start");
+    let att = fresh;
     let uncertain = call(&mut c, "computer_use.uncertain", json!({})).await;
     assert_eq!(uncertain["uncertain"][0]["action_id"], "ca_lost");
     assert_eq!(
-        code(&mut c, "computer_use.lease.acquire", acquire(1)).await,
+        code(&mut c, "computer_use.lease.acquire", acquire(1, &att)).await,
         codes::UNCERTAIN_EFFECT
     );
     assert!(store_types(&mut c)
@@ -491,10 +512,10 @@ async fn scenario_3_lease_action_exclusion_auto_pause_kill_switch_replay_and_rec
     call(
         &mut c,
         "computer_use.reconcile",
-        json!({"action_id": "ca_lost", "by_human": true}),
+        json!({"action_id": "ca_lost", "by_human": true, "consent_attestation": att}),
     )
     .await;
-    call(&mut c, "computer_use.lease.acquire", acquire(1)).await;
+    call(&mut c, "computer_use.lease.acquire", acquire(1, &att)).await;
     assert_eq!(
         desktop.effects().len(),
         effects,

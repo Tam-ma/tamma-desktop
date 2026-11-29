@@ -224,6 +224,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.lawh = open_lawh(&store, &config, server_state.workflows.clone()).await;
     server_state.saqr = open_saqr(&store, &config).await;
     server_state.native = open_native(&store, &config).await;
+    if server_state.native.is_some() {
+        match crate::ipc::ConsentProof::mint(&config.native.state_root) {
+            Ok(proof) => server_state.native_consent = proof,
+            Err(e) => {
+                tracing::warn!(error = %e.kind(), "consent attestation unavailable; native calls stay agent-only")
+            }
+        }
+    }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     server_state.workspace_roots = config
         .workspace_roots
