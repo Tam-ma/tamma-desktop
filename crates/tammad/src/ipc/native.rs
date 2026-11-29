@@ -119,7 +119,8 @@ pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Linux: refuses peers that are being traced or that run with loader-injection variables.
+/// Linux: refuses peers that are being traced or that run with any `LD_*` loader variable.
+/// A hint layered on the executable check, not authentication on its own.
 #[cfg(target_os = "linux")]
 fn peer_tampered(pid: u32) -> bool {
     let traced = std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -131,17 +132,30 @@ fn peer_tampered(pid: u32) -> bool {
         })
         .unwrap_or(true);
     let injected = std::fs::read(format!("/proc/{pid}/environ"))
-        .map(|env| {
-            env.split(|b| *b == 0)
-                .any(|kv| kv.starts_with(b"LD_PRELOAD=") || kv.starts_with(b"LD_AUDIT="))
-        })
+        .map(|env| env.split(|b| *b == 0).any(|kv| kv.starts_with(b"LD_")))
         .unwrap_or(true);
     traced || injected
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS / BSD: refuses peers the kernel marks as traced (`P_TRACED`, shown as `X` in the
+/// kernel-sourced `ps` state column). Unknown state fails closed.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn peer_tampered(pid: u32) -> bool {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .output()
+    else {
+        return true;
+    };
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !out.status.success() || stat.trim().is_empty() || stat.contains('X')
+}
+
+#[cfg(not(unix))]
 fn peer_tampered(_pid: u32) -> bool {
-    false
+    true
 }
 
 /// Verifies, once per connection, that the peer runs the configured consent-surface
@@ -305,7 +319,9 @@ pub(crate) async fn dispatch(
     // configured consent surface (checked from kernel-reported credentials), so a same-user
     // agent that reads the attestation file still cannot impersonate the Desktop.
     let attested = presented.is_some_and(|p| state.native_consent.verifies(&p));
-    let ctx = if attested && peer.consent_surface {
+    // The connect-time snapshot is necessary but not sufficient: identity and tamper checks
+    // are repeated for every consent-bearing call, so a positive result is never reused.
+    let ctx = if attested && peer.consent_surface && verify_consent_surface(state, peer).await {
         CallContext::human(principal)
     } else {
         CallContext::agent(principal)
