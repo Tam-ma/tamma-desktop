@@ -38,6 +38,30 @@ fn config(home: &Home) -> DaemonConfig {
     config
 }
 
+/// The daemon refuses a consent surface whose process started with any `LD_*` loader variable
+/// (Linux). `cargo test` itself injects `LD_LIBRARY_PATH`, so on Linux a scenario that plays
+/// the consent surface re-runs itself in a child process started without loader variables;
+/// the security check stays strict. Returns `true` in the parent after the child passed.
+fn rerun_without_loader_env(test_name: &str) -> bool {
+    const MARKER: &str = "TAMMA_NATIVE_TEST_CLEAN_ENV";
+    let has_loader_env = std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("LD_"));
+    if !cfg!(target_os = "linux") || !has_loader_env || std::env::var_os(MARKER).is_some() {
+        return false;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| !k.to_string_lossy().starts_with("LD_")))
+        .env(MARKER, "1")
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "{test_name} failed in the clean-environment child"
+    );
+    true
+}
+
 fn attestation(cfg: &DaemonConfig) -> String {
     std::fs::read_to_string(cfg.native.state_root.join(tammad::ipc::ATTESTATION_FILE)).unwrap()
 }
@@ -109,6 +133,9 @@ fn features(c: &Client) -> Vec<String> {
 
 #[tokio::test]
 async fn scenario_1_profiles_ephemeral_cleanup_and_reading_room() {
+    if rerun_without_loader_env("scenario_1_profiles_ephemeral_cleanup_and_reading_room") {
+        return;
+    }
     let home = Home::new();
     let mut cfg = config(&home);
     let mut b = Backends::platform_default();
@@ -235,6 +262,9 @@ async fn scenario_1_profiles_ephemeral_cleanup_and_reading_room() {
 
 #[tokio::test]
 async fn scenario_2_pinned_device_stale_frames_rotation_and_handoff() {
+    if rerun_without_loader_env("scenario_2_pinned_device_stale_frames_rotation_and_handoff") {
+        return;
+    }
     let home = Home::new();
     let mut cfg = config(&home);
     let clock = ManualClock::new(1_000);
@@ -382,6 +412,11 @@ fn el(id: &str, role: &str, label: &str, y: i32) -> AxElement {
 
 #[tokio::test]
 async fn scenario_3_lease_action_exclusion_auto_pause_kill_switch_replay_and_reconcile() {
+    if rerun_without_loader_env(
+        "scenario_3_lease_action_exclusion_auto_pause_kill_switch_replay_and_reconcile",
+    ) {
+        return;
+    }
     let home = Home::new();
     let mut cfg = config(&home);
     let desktop = FakeDesktop::new();
