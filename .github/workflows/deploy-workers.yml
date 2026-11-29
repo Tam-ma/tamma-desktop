@@ -1,0 +1,104 @@
+name: Deploy Cloudflare Workers (Relay & Lawh)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/relay/**"
+      - "packages/lawh-server/**"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Worker(s) to deploy"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - relay
+          - lawh
+      environment:
+        description: "Target GitHub Environment (staging or production)"
+        required: true
+        default: production
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions: {}
+
+concurrency:
+  group: deploy-desktop-workers-${{ inputs.environment || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Workers (${{ inputs.target || 'all' }})
+    environment: ${{ inputs.environment || 'production' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Cloudflare credentials
+        id: creds
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are required."
+              exit 1
+            fi
+            echo "::notice::Cloudflare credentials are not configured yet; skipping automatic worker deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: pnpm/action-setup@v4
+        if: steps.creds.outputs.ready == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.creds.outputs.ready == 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install and test Worker packages
+        if: steps.creds.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @tamma/relay test
+          pnpm --filter @tamma/lawh-server test
+
+      - name: Deploy tamma-relay Worker
+        if: steps.creds.outputs.ready == 'true' && (inputs.target == 'all' || inputs.target == 'relay' || github.event_name == 'push')
+        working-directory: apps/relay
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DEPLOY_ENV: ${{ inputs.environment || 'production' }}
+        run: |
+          set -euo pipefail
+          if [ "$DEPLOY_ENV" = "staging" ]; then
+            npx --yes wrangler deploy --env staging
+          else
+            npx --yes wrangler deploy
+          fi
+
+      - name: Deploy tamma-lawh-app Worker
+        if: steps.creds.outputs.ready == 'true' && (inputs.target == 'all' || inputs.target == 'lawh' || github.event_name == 'push')
+        working-directory: packages/lawh-server
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npx --yes wrangler deploy
