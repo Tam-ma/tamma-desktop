@@ -7,6 +7,15 @@
   import { ui } from "../../stores/ui.svelte";
   import StatusDot from "../primitives/StatusDot.svelte";
   import SubThreadView from "./SubThreadView.svelte";
+  import TerminalPane from "./TerminalPane.svelte";
+  import ThreadTreeInspector from "./ThreadTreeInspector.svelte";
+  import type { DockPanel } from "../../stores/ui.svelte";
+
+  const PANELS: { id: DockPanel; label: string; icon: "message" | "terminal" | "threads" }[] = [
+    { id: "threads", label: "Sub-threads", icon: "message" },
+    { id: "terminal", label: "Terminal", icon: "terminal" },
+    { id: "tree", label: "Tree", icon: "threads" },
+  ];
 
   const tabs = $derived(daemon.activeSubThreads);
   const done = $derived(daemon.doneSubThreads);
@@ -38,7 +47,14 @@
 </script>
 
 <section class="flex h-full min-h-0 flex-col bg-surface" aria-label="Sub-thread dock" data-testid="subthread-dock">
-  <div class="flex h-10 shrink-0 items-center gap-1 border-b border-border px-2" role="tablist" aria-label="Active sub-threads">
+  <div class="flex h-10 shrink-0 items-center gap-1 border-b border-border px-2">
+    <div class="seg mr-1.5" role="radiogroup" aria-label="Dock panel">
+      {#each PANELS as p (p.id)}
+        <button type="button" role="radio" aria-checked={ui.dockPanel === p.id} aria-label={p.label} title={p.label} onclick={() => ui.setDockPanel(p.id)}><Icon name={p.icon} size={13} /></button>
+      {/each}
+    </div>
+    {#if ui.dockPanel === "threads"}
+    <div class="flex min-w-0 items-center gap-1 overflow-x-auto" role="tablist" aria-label="Active sub-threads">
     {#each tabs as sub (sub.id)}
       <button
         type="button"
@@ -51,10 +67,14 @@
       </button>
     {/each}
     {#if tabs.length === 0}<span class="flex items-center gap-1.5 px-2 text-xs text-muted"><Icon name="terminal" size={14} />No active sub-threads</span>{/if}
+    </div>
+    {:else}
+      <span class="text-xs font-medium text-muted">{ui.dockPanel === "terminal" ? "Terminals · tammad PTYs" : "Thread tree"}</span>
+    {/if}
 
     <div class="ml-auto flex items-center gap-1">
       <DropdownMenu.Root>
-        <DropdownMenu.Trigger class="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-40" disabled={done.length === 0} aria-label="Done sub-threads ({done.length})">
+        <DropdownMenu.Trigger class="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-40" disabled={done.length === 0 || ui.dockPanel !== "threads"} aria-label="Done sub-threads ({done.length})">
           <Icon name="checkCircle" size={13} />Done {done.length}<Icon name="chevronDown" size={12} />
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
@@ -75,7 +95,11 @@
   </div>
 
   <div class="min-h-0 flex-1">
-    {#if !primary}
+    {#if ui.dockPanel === "terminal"}
+      <TerminalPane />
+    {:else if ui.dockPanel === "tree"}
+      <ThreadTreeInspector />
+    {:else if !primary}
       <div class="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted"><Icon name="terminal" size={22} class="text-faint" />Sub-threads spawned by orc appear here.</div>
     {:else if ui.dockSplit && secondary}
       <PaneGroup direction="horizontal">

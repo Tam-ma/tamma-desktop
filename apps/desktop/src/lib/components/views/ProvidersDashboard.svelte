@@ -39,7 +39,7 @@
   const tiersFor = (a: ProviderAccount) => daemon.state.tiers.filter((t) => t.models.some((m) => a.models.includes(m)));
 </script>
 
-<div class="mx-auto flex max-w-6xl flex-col gap-5 p-5" data-testid="providers-dashboard">
+<div class="flex flex-col gap-5" data-testid="providers-dashboard">
   <!-- Summary strip -->
   <div class="grid gap-3 sm:grid-cols-3">
     <div class="card p-3">

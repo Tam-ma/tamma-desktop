@@ -1,0 +1,469 @@
+/**
+ * The demo daemon's `daemon_call` server. Responses use tammad's exact wire
+ * shapes (`worktree.diff`, `pty.*`, `provider.quota.snapshot`, `thread.tree`,
+ * `config.*`, `import.*`, …) so the UI's normalizers run identically against
+ * demo and live data. Only used while tammad is not attached; always labelled.
+ */
+import type { DaemonOp } from "./daemon-ops";
+import { encodeB64 } from "./daemon-ops";
+import { TransportError } from "./transport";
+import type { DaemonSnapshot, DiffLine } from "./types";
+
+const HOUR = 3_600_000;
+/** The demo host connection id (stands in for the desktop's tammad connection). */
+export const DEMO_CONN = 7;
+const OTHER_CONN = 3;
+
+interface DemoTerminal {
+  id: string;
+  epoch: string;
+  program: string;
+  cwd: string;
+  worktreeId: string | null;
+  output: string;
+  leaseHolder: number | null;
+  leaseFence: number;
+  leaseAt: number;
+  rows: number;
+  cols: number;
+  frame: number;
+}
+
+const RETAIN = 64 * 1024;
+
+function lineToRow(l: DiffLine): Record<string, unknown> {
+  return { kind: l.kind === "add" ? "add" : l.kind === "del" ? "delete" : "context", old_line: l.oldNo, new_line: l.newNo, text: l.text };
+}
+
+export class DemoOps {
+  private terminals: DemoTerminal[] = [];
+  private nextTerm = 1;
+  private fence = 10;
+  private imports: { id: string; exportId: string; reauth: { requirement_id: string; integration_kind: string; display_name: string; status: string }[] }[] = [];
+  private cancelled = new Set<string>();
+  private merged = new Set<string>();
+  private forks: { parent: string; id: string; role: string; task: string }[] = [];
+  private redeemed = new Set<string>();
+  private reviews: { sha: string; body: string; comments: number }[] = [];
+  private generation = 4;
+
+  constructor(
+    private readonly state: () => DaemonSnapshot,
+    private readonly now: () => number,
+  ) {
+    this.terminals.push(this.makeTerminal("zsh", "/workspace/tamma-desktop", "wt-d5-1", null));
+    const agent = this.makeTerminal("pnpm dev", "/workspace/tamma-desktop/apps/desktop", "wt-d5-1", OTHER_CONN);
+    agent.output = "\u001b[32m  VITE v8.4.0\u001b[0m  ready in 412 ms\n\n  >  Local:   http://localhost:1420/\n";
+    this.terminals.push(agent);
+    this.terminals[0]!.output = "tamma-desktop on feat/d5-1 \n$ ";
+  }
+
+  private makeTerminal(program: string, cwd: string, worktreeId: string | null, holder: number | null): DemoTerminal {
+    const id = `term-${this.nextTerm++}`;
+    return { id, epoch: `ep-${id}`, program, cwd, worktreeId, output: "", leaseHolder: holder, leaseFence: holder ? ++this.fence : 0, leaseAt: this.now(), rows: 24, cols: 80, frame: 0 };
+  }
+
+  private term(id: string): DemoTerminal {
+    const t = this.terminals.find((x) => x.id === id);
+    if (!t) throw new TransportError("DAEMON.RPC_ERROR", `unknown terminal \`${id}\``);
+    return t;
+  }
+
+  private info(t: DemoTerminal): Record<string, unknown> {
+    const head = t.output.length;
+    return {
+      terminal_id: t.id,
+      epoch: t.epoch,
+      session_generation: 1,
+      pid: 4242,
+      cwd: t.cwd,
+      program: t.program,
+      workflow_id: "wf-d5-1",
+      worktree_id: t.worktreeId,
+      created_at: new Date(this.now() - HOUR).toISOString(),
+      size: { rows: t.rows, cols: t.cols },
+      head,
+      retained_from: Math.max(0, head - RETAIN),
+      lease_fence: t.leaseHolder ? t.leaseFence : null,
+      lease_holder: t.leaseHolder,
+      exit: null,
+    };
+  }
+
+  handle(op: DaemonOp): unknown {
+    switch (op.op) {
+      case "worktree_list":
+        return { worktrees: [{ worktree_id: "wt-d5-1", branch: "feat/d5-1-tauri2-svelte5-shell", generation: this.generation, ownership_state: "active", workflow_id: "wf-d5-1" }] };
+      case "diff_page":
+        return this.diffPage(op.checkpoint_id ?? "", op.cursor?.row ?? 0, op.max_rows ?? 400);
+      case "checkpoint_restore": {
+        if (op.expected_generation !== this.generation) throw new TransportError("DAEMON.CONFLICT", `worktree generation is ${this.generation}, expected ${op.expected_generation}`);
+        this.generation += 1;
+        return { restored: { checkpoint_id: op.checkpoint_id, generation: this.generation } };
+      }
+      case "pr_read":
+        return {
+          pr: { number: op.number, title: "D5-1 native shell & 4-zone layout", state: "open", draft: false, head_sha: "9ba5486c0ffee1234567", base_ref: "main", head_ref: "feat/d5-1-tauri2-svelte5-shell", url: "https://github.com/Tam-ma/tamma-desktop/pull/2" },
+          stale: false,
+          readiness: { blockers: ["checks pending", "1 review required"] },
+          capabilities: { ci_logs: true },
+        };
+      case "ci_checks":
+        return {
+          head_sha: "9ba5486c0ffee1234567",
+          stale: false,
+          checks: [],
+          latest: [
+            { check_id: "c1", name: "typecheck", status: "completed", conclusion: "success", attempt: 1, rerunnable: true },
+            { check_id: "c2", name: "vitest", status: "completed", conclusion: "success", attempt: 1, rerunnable: true },
+            { check_id: "c3", name: "cargo test (desktop)", status: "in_progress", conclusion: null, attempt: 1, rerunnable: false },
+            { check_id: "c4", name: "gitleaks", status: "completed", conclusion: "success", attempt: 2, rerunnable: true },
+          ],
+          readiness: { ready: false, blockers: ["checks pending"] },
+        };
+      case "pr_review": {
+        if (!op.confirmed) throw new TransportError("DAEMON.RPC_ERROR", "posting a review requires human confirmation (resend with confirmed: true)");
+        this.reviews.push({ sha: op.commit_sha, body: op.body, comments: op.comments.length });
+        return { review: { id: `rv-${this.reviews.length}`, commit_sha: op.commit_sha, comments: op.comments.length } };
+      }
+      case "stack_status":
+        return {
+          stack: { stack_id: op.stack_id, legs: [{ branch: "feat/d5-1-shell" }, { branch: "feat/d5-4-diff-inspector", pr_number: 3 }, { branch: "feat/d5-5-pty-dock" }] },
+          health: "needs_restack",
+          observed: [{ branch: "feat/d5-4-diff-inspector", needs_restack: true }],
+          prs: [
+            { branch: "feat/d5-1-shell", number: 2, state: "open" },
+            { branch: "feat/d5-4-diff-inspector", number: 3, state: "draft" },
+          ],
+        };
+      case "pty_list":
+        return { terminals: this.terminals.map((t) => this.info(t)) };
+      case "pty_spawn": {
+        const t = this.makeTerminal("zsh", op.cwd ?? "/workspace/tamma-desktop", op.worktree_id ?? null, null);
+        t.output = "$ ";
+        this.terminals.push(t);
+        return { terminal: this.info(t) };
+      }
+      case "pty_read": {
+        const t = this.term(op.terminal_id);
+        const from = op.cursor && op.cursor.epoch === t.epoch ? Math.min(op.cursor.offset, t.output.length) : 0;
+        const max = op.max_bytes ?? 64 * 1024;
+        const slice = t.output.slice(from, from + max);
+        return { terminal_id: t.id, epoch: t.epoch, from, next: from + slice.length, head: t.output.length, retained_from: Math.max(0, t.output.length - RETAIN), data: encodeB64(slice), more: from + slice.length < t.output.length, reset: null };
+      }
+      case "pty_write": {
+        const t = this.term(op.terminal_id);
+        if (t.leaseHolder !== DEMO_CONN || op.fence !== t.leaseFence) throw new TransportError("DAEMON.RPC_ERROR", "stale fence: the writer lease is held by another connection");
+        t.frame = op.frame;
+        t.output += op.data.replace(/\r/g, "\n");
+        if (op.data.includes("\r") || op.data.includes("\n")) {
+          const cmd = op.data.trim();
+          t.output += cmd === "ls" ? "README.md  apps  crates  docs  packages\n$ " : cmd ? `demo: ran \`${cmd}\` (no real shell in demo mode)\n$ ` : "$ ";
+        }
+        return { accepted: op.data.length, frame: op.frame };
+      }
+      case "pty_resize": {
+        const t = this.term(op.terminal_id);
+        if (t.leaseHolder !== DEMO_CONN || op.fence !== t.leaseFence) throw new TransportError("DAEMON.RPC_ERROR", "stale fence");
+        t.rows = op.rows;
+        t.cols = op.cols;
+        return { rows: op.rows, cols: op.cols, frame: op.frame };
+      }
+      case "pty_lease_acquire": {
+        const t = this.term(op.terminal_id);
+        if (t.leaseHolder !== null && t.leaseHolder !== DEMO_CONN && !op.takeover) {
+          throw new TransportError("DAEMON.RPC_ERROR", "the writer lease is held by another connection (expires in 24000 ms)");
+        }
+        const tookOver = t.leaseHolder !== null && t.leaseHolder !== DEMO_CONN;
+        if (t.leaseHolder !== DEMO_CONN) t.leaseFence = ++this.fence;
+        t.leaseHolder = DEMO_CONN;
+        t.leaseAt = this.now();
+        return { terminal_id: t.id, epoch: t.epoch, session_generation: 1, fence: t.leaseFence, holder: DEMO_CONN, principal: "desktop", ttl_ms: 30_000, took_over: tookOver };
+      }
+      case "pty_lease_release": {
+        const t = this.term(op.terminal_id);
+        const released = t.leaseHolder === DEMO_CONN;
+        if (released) t.leaseHolder = null;
+        return { released };
+      }
+      case "quota_snapshot":
+        return this.quotaSnapshot();
+      case "quota_probe":
+        return { account: (this.quotaSnapshot().accounts as Record<string, unknown>[]).find((a) => a["instance_id"] === op.instance_id) ?? null };
+      case "quota_redeem":
+        this.redeemed.add(op.credit_id);
+        return { status: "redeemed", credit_id: op.credit_id };
+      case "budget_status":
+        return {
+          currency: "USD",
+          totals: {
+            actual_usd: { micros: 18_420_000, usd: "18.42" },
+            estimated_usd: { micros: 6_310_000, usd: "6.31" },
+            imputed_subscription_value_usd: { micros: 412_750_000, usd: "412.75" },
+          },
+          budgets: [],
+          price_book_version: "demo-2026-11",
+          note: "imputed_subscription_value_usd is informational and never counts against cash budgets",
+        };
+      case "routing_simulate":
+        return this.simulate(op.role ?? "coder");
+      case "thread_list":
+        return { threads: [{ thread_id: "th-orc", parent_thread_id: null, title: "orc · TammaDesktop", project_id: "tamma-desktop" }] };
+      case "thread_tree":
+        return this.tree();
+      case "thread_fork": {
+        const id = `th-fork-${this.forks.length + 1}`;
+        this.forks.push({ parent: op.parent_thread_id, id, role: op.role, task: op.task });
+        return { thread: { thread_id: id, parent_thread_id: op.parent_thread_id, work_state: "working" }, decision: "automated" };
+      }
+      case "thread_cancel":
+        this.cancelled.add(op.thread_id);
+        return { thread_id: op.thread_id, work_state: "cancelled" };
+      case "thread_merge_back":
+        this.merged.add(op.thread_id);
+        return { thread_id: op.thread_id, merged: true };
+      case "config_resolve":
+        return {
+          digest: "sha256:demo",
+          generation: 3,
+          valid: true,
+          diagnostics: [],
+          layers: ["builtin", "global", "repo", "local"],
+          ...(op.toml ? { toml: DEMO_TOML } : { value: {} }),
+        };
+      case "config_layers":
+        return { layers: [{ layer: "builtin" }, { layer: "global" }, { layer: "repo" }, { layer: "local" }], order: ["builtin", "global", "repo", "local"] };
+      case "config_validate":
+        return validateDemoToml(op.content);
+      case "config_provenance":
+        return demoProvenance(op.path);
+      case "import_legacy":
+        return this.importLegacy(op.archive_path, op.dry_run ?? false);
+      case "import_status": {
+        const last = this.imports.at(-1);
+        return { imports: last ? [{ import_id: last.id, export_id: last.exportId, status: "committed", reauth: last.reauth }] : [] };
+      }
+      case "import_reauth_complete": {
+        for (const imp of this.imports) for (const r of imp.reauth) if (r.requirement_id === op.requirement_id) r.status = "completed";
+        return { requirement_id: op.requirement_id, status: "completed" };
+      }
+    }
+  }
+
+  private diffPage(checkpointId: string, startRow: number, maxRows: number): unknown {
+    const diff = this.state().diffs[0];
+    // Flatten every row with its file/hunk position, then serve one window of it.
+    type Flat = { fi: number; hi: number; row: Record<string, unknown> };
+    const hunkMeta = new Map<string, Record<string, unknown>>();
+    const flat: Flat[] = [];
+    diff?.files.forEach((f, fi) => {
+      let hi = -1;
+      for (const l of f.lines) {
+        if (l.kind === "hunk") {
+          hi += 1;
+          const m = /-(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))?/.exec(l.text);
+          hunkMeta.set(`${fi}:${hi}`, { index: hi, old_start: Number(m?.[1] ?? 0), old_lines: Number(m?.[2] ?? 0), new_start: Number(m?.[3] ?? 0), new_lines: Number(m?.[4] ?? 0), section: l.text.split("@@")[2]?.trim() ?? "", row_offset: 0 });
+        } else flat.push({ fi, hi: Math.max(0, hi), row: lineToRow(l) });
+      }
+    });
+    const window = flat.slice(startRow, startRow + maxRows);
+    const files = new Map<number, Record<string, unknown>>();
+    for (const { fi, hi, row } of window) {
+      const f = diff?.files[fi];
+      if (!f) continue;
+      let file = files.get(fi);
+      if (!file) {
+        file = { segment: 0, path: f.path, old_path: null, status: f.status, binary: false, too_large: false, truncated: false, hunks: [] as Record<string, unknown>[] };
+        files.set(fi, file);
+      }
+      const hunks = file["hunks"] as Record<string, unknown>[];
+      let hunk = hunks.find((h) => h["index"] === hi);
+      if (!hunk) {
+        hunk = { ...hunkMeta.get(`${fi}:${hi}`), complete: true, rows: [] as unknown[] };
+        hunks.push(hunk);
+      }
+      (hunk["rows"] as unknown[]).push(row);
+    }
+    const end = startRow + window.length;
+    const nextFlat = flat[end];
+    return {
+      checkpoint_id: checkpointId || "cp-turn-7",
+      layout: "unified",
+      attribution: checkpointId === "cp-turn-5" ? { status: "uncertain", reasons: ["a base transition during the turn was not observed"] } : { status: "clean", reasons: [] },
+      segments: [],
+      total_files: diff?.files.length ?? 0,
+      files: [...files.values()],
+      // The demo cursor's `row` is a global row offset; tammad's cursor is opaque to the UI.
+      next_cursor: nextFlat ? { file: nextFlat.fi, hunk: nextFlat.hi, row: end } : null,
+    };
+  }
+
+  private quotaSnapshot(): { accounts: unknown[] } {
+    const now = this.now();
+    const acct = (id: string, provider: string, account: string, plan: string, driver: string, env: string, status: string, windows: unknown[], credits: unknown[] = [], unavailable = false) => ({
+      instance_id: id,
+      status,
+      stale: false,
+      unavailable,
+      checked_at_ms: now - 4 * 60_000,
+      windows,
+      reset_credits: credits.filter((c) => !this.redeemed.has(String((c as { id: string }).id))),
+      projection: { provider, account, plan, driver, environment: env },
+    });
+    const w = (id: string, kind: string, label: string, used: number, resetsInH: number | null, scope: string | null = null) => ({
+      id,
+      kind,
+      label,
+      used_percent: used,
+      resets_at_ms: resetsInH === null ? null : now + resetsInH * HOUR,
+      model_scope: scope,
+      badge: "live",
+    });
+    return {
+      accounts: [
+        acct("claude:work", "claude", "Max · work", "Max 20×", "Claude Code OAuth", "MacBook Pro", "active", [w("s", "session", "5-hour session", 62, 2.4), w("wk", "weekly", "7-day weekly", 41, 98), w("opus", "weekly", "Opus weekly", 58, 98, "opus")], [{ id: "cr-1", label: "Weekly reset", window_id: "wk", expires_at_ms: now + 20 * 24 * HOUR }]),
+        acct("claude:personal", "claude", "Max · personal", "Max 5×", "Claude Code OAuth", "Build VPS", "standby", [w("s", "session", "5-hour session", 35, 0.8), w("wk", "weekly", "7-day weekly", 100, 30), w("opus", "weekly", "Opus weekly", 100, 30, "opus")]),
+        acct("codex:pro", "codex", "Pro", "Pro", "ChatGPT sign-in", "MacBook Pro", "standby", [w("s", "session", "5-hour session", 28, 1.1), w("wk", "weekly", "7-day weekly", 33, 140)], [{ id: "cr-2", label: "Session reset", window_id: "s", expires_at_ms: null }, { id: "cr-3", label: "Session reset", window_id: "s", expires_at_ms: null }]),
+        acct("codex:team", "codex", "Team", "Team", "API key", "Build VPS", "standby", [w("wk", "weekly", "7-day weekly", 12, 60)]),
+        acct("gemini:ultra", "gemini", "Ultra", "AI Ultra", "Google sign-in", "MacBook Pro", "cooldown", [w("s", "session", "Daily", 0, null)], [], true),
+        acct("kimi:team", "kimi", "Team", "Team", "API key", "Build VPS", "standby", [w("s", "session", "Daily requests", 12, 3), w("mo", "monthly", "Monthly", 46, 240)]),
+        acct("opencode:go", "opencode", "Go", "Go", "OpenCode API key", "Build VPS", "standby", [w("s", "session", "5-hour session", 8, 4.2), w("wk", "weekly", "7-day weekly", 21, 110), w("mo", "monthly", "Monthly", 30, 400)]),
+        acct("cursor:pro", "cursor", "Pro", "Pro", "Cursor sign-in", "MacBook Pro", "standby", [w("mo", "monthly", "Monthly (Auto + API)", 64, 300)]),
+      ],
+    };
+  }
+
+  private simulate(role: string): unknown {
+    const exhausted = role === "reviewer";
+    return {
+      workflow_id: "simulation",
+      status: exhausted ? "switched" : "selected",
+      selected: exhausted ? { instance_id: "codex:pro", model: "astra-codex-2", tier: "frontier", position: 2 } : { instance_id: "claude:work", model: "claude-opus-5-5", tier: "frontier", position: 1 },
+      switch: exhausted ? { from: "claude:work", reason: "quota_exhausted" } : null,
+      suspension: null,
+      chain_id: `chain-${role}`,
+      chain_revision: 3,
+      decisions: [
+        { position: 1, instance_id: "claude:work", model: "claude-opus-5-5", tier: "frontier", eligible: !exhausted, exclusions: exhausted ? [{ reason: "session window at 100%" }] : [] },
+        { position: 1, instance_id: "claude:personal", model: "claude-opus-5-5", tier: "frontier", eligible: false, exclusions: [{ reason: "weekly quota exhausted" }], next_eligible_at_ms: this.now() + 30 * HOUR },
+        { position: 2, instance_id: "codex:pro", model: "astra-codex-2", tier: "frontier", eligible: true, exclusions: [] },
+        { position: 3, instance_id: "gemini:ultra", model: "gemini-3-pro", tier: "frontier", eligible: false, exclusions: [{ reason: "circuit open (probe failed)" }] },
+      ],
+      dry_run: true,
+    };
+  }
+
+  private tree(): unknown {
+    const st = (id: string, fallback: string) => (this.cancelled.has(id) ? "cancelled" : this.merged.has(id) ? "completed" : fallback);
+    const node = (id: string, title: string, role: string, state: string, provider: string | null, model: string | null, mode: string, branch: string | null, depth: number, children: unknown[] = [], panel: string | null = null) => ({
+      thread_id: id,
+      title,
+      role_id: role,
+      work_state: st(id, state),
+      status: st(id, state) === "working" || st(id, state) === "idle" ? "running" : st(id, state).startsWith("waiting") ? "waiting" : st(id, state) === "failed" ? "error" : "done",
+      provider_instance_id: provider,
+      model_id: model,
+      workspace_mode: mode,
+      branch,
+      panel_id: panel,
+      depth,
+      children,
+    });
+    const forks = this.forks.map((f) => node(f.id, `Fork · ${f.task}`, f.role, "working", "claude:work", "claude-sonnet-5-5", "shared", null, 2));
+    return {
+      threads: 9 + forks.length,
+      root: node("th-orc", "orc · TammaDesktop", "orchestrator", "waiting_for_children", "claude:work", "claude-opus-5-5", "shared", null, 0, [
+        node("th-astra", "Rust shell & IPC", "coder", "working", "codex:pro", "astra-codex-2", "worktree", "tamma/th-astra", 1, [node("th-astra-tests", "Lifecycle tests", "tester", "completed", "codex:pro", "astra-codex-2", "worktree", "tamma/th-astra-tests", 2)]),
+        node("th-claude", "Svelte 4-zone layout", "coder", "working", "claude:work", "claude-sonnet-5-5", "worktree", "tamma/th-claude", 1, forks),
+        node("th-kimi", "IPC batching", "coder", "waiting_for_approval", "kimi:team", "kimi-k3", "shared", null, 1),
+        node("th-review-claude", "Review D5-1 (claude)", "reviewer", "completed", "claude:personal", "claude-opus-5-5", "shared", null, 1, [], "panel-d5-1"),
+        node("th-review-codex", "Review D5-1 (codex)", "reviewer", "working", "codex:pro", "astra-codex-2", "shared", null, 1, [], "panel-d5-1"),
+        node("th-review-gemini", "Review D5-1 (gemini)", "reviewer", "failed", "gemini:ultra", "gemini-3-pro", "shared", null, 1, [], "panel-d5-1"),
+      ]),
+    };
+  }
+
+  private importLegacy(path: string, dryRun: boolean): unknown {
+    if (!/\.(tar|tgz|tamma-export)$/.test(path)) throw new TransportError("DAEMON.RPC_ERROR", "IMPORT.SIGNATURE_INVALID: the archive is not a signed Legacy Export v1 bundle");
+    const counts = { roles: 6, prompt_overrides: 3, conventions: 4, documents: 12, workflows: 5, budgets: 2, action_policies: 9, settings: 1 };
+    const base = { verified: true, export_id: "exp-2026-10-31", key_id: "legacy-signing-key-1", manifest_sha256: "a1b2c3", archive_sha256: "d4e5f6", counts };
+    if (dryRun) return { ...base, dry_run: true };
+    const id = `imp-${this.imports.length + 1}`;
+    const reauth = [
+      { requirement_id: `${id}-claude`, integration_kind: "provider", display_name: "Claude · Max work", status: "pending" },
+      { requirement_id: `${id}-github`, integration_kind: "forge", display_name: "GitHub · Tam-ma", status: "pending" },
+      { requirement_id: `${id}-linear`, integration_kind: "tracker", display_name: "Linear · Tamma", status: "pending" },
+    ];
+    this.imports.push({ id, exportId: base.export_id, reauth });
+    return { ...base, dry_run: false, import_id: id, reauth, planned: [{ kind: "roles", id: "reviewer", action: "write" }, { kind: "settings", id: "global", action: "collision" }], materialized_files: 35 };
+  }
+}
+
+export const DEMO_TOML = `# Resolved Tamma config (builtin < global < repo < local)
+autonomy = 75
+
+[switching]
+failover_at_pct = 90
+auto_return_on_recovery = true
+
+[review]
+min_reviewers = 2
+
+[routing]
+default = "frontier"
+`;
+
+/** A tiny line-oriented TOML checker for the demo (tammad runs the real parser). */
+export function validateDemoToml(content: string): unknown {
+  const diagnostics: Record<string, unknown>[] = [];
+  let section = "";
+  content.split("\n").forEach((raw, i) => {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) return;
+    const sec = /^\[([A-Za-z0-9_.-]+)\]$/.exec(line);
+    if (sec) {
+      section = sec[1] ?? "";
+      return;
+    }
+    const kv = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(line);
+    if (!kv) {
+      diagnostics.push({ severity: "error", code: "CONFIG.PARSE_ERROR", path: "", message: `expected \`key = value\`, found \`${line.slice(0, 40)}\``, file: "candidate.toml", line: i + 1 });
+      return;
+    }
+    const key = section ? `${section}.${kv[1]}` : (kv[1] ?? "");
+    const value = (kv[2] ?? "").trim();
+    if (key === "autonomy" && !(Number(value) >= 70 && Number(value) <= 100)) {
+      diagnostics.push({ severity: "error", code: "CONFIG.OUT_OF_RANGE", path: key, message: "autonomy must be within 70-100", layer: "local", file: "candidate.toml", line: i + 1 });
+    }
+    if (key === "switching.failover_at_pct" && !(Number(value) >= 50 && Number(value) <= 100)) {
+      diagnostics.push({ severity: "error", code: "CONFIG.OUT_OF_RANGE", path: key, message: "failover_at_pct must be within 50-100", layer: "local", file: "candidate.toml", line: i + 1 });
+    }
+  });
+  return { valid: diagnostics.length === 0, digest: "sha256:candidate", diagnostics, round_trip: true };
+}
+
+const PROVENANCE: Record<string, { layer: string; value: unknown }[]> = {
+  autonomy: [
+    { layer: "builtin", value: 80 },
+    { layer: "global", value: 75 },
+  ],
+  "switching.failover_at_pct": [{ layer: "builtin", value: 90 }],
+  "switching.auto_return_on_recovery": [
+    { layer: "builtin", value: false },
+    { layer: "repo", value: true },
+  ],
+  "review.min_reviewers": [
+    { layer: "builtin", value: 1 },
+    { layer: "repo", value: 2 },
+    { layer: "local", value: 2 },
+  ],
+  "routing.default": [
+    { layer: "builtin", value: "balanced" },
+    { layer: "global", value: "frontier" },
+  ],
+};
+
+export function demoProvenance(path: string): unknown {
+  const chain = PROVENANCE[path] ?? [];
+  return { path, found: chain.length > 0, value: chain.at(-1)?.value ?? null, winning_layer: chain.at(-1)?.layer ?? null, leaves: {}, chain };
+}

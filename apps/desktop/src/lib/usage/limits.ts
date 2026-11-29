@@ -1,0 +1,299 @@
+/**
+ * Limits tab model: pools every subscription account per provider into one
+ * card per window (5-hour session, 7-day weekly, monthly, model-specific).
+ *
+ * Rules (mirrors the owner's UX spec):
+ * - One segment per account, kept in the **same column** across windows;
+ *   accounts are ordered by their next session refill, soonest first.
+ * - A window an account does not report is a **gap**, an unreadable window is
+ *   **unknown** (hatched) — neither is ever rendered as 0%.
+ * - Weekly exhaustion couples into the session window: an account with no
+ *   weekly quota left contributes 0% left to the session pool, and its next
+ *   refill depends on both resets.
+ * - The hatched part of a segment is what its next reset restores.
+ */
+import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+
+export type WindowKind = "session" | "weekly" | "monthly" | "model";
+
+export interface LimitWindow {
+  id: string;
+  kind: WindowKind;
+  label: string;
+  /** null = unknown (probe failed / not readable). */
+  usedPct: number | null;
+  resetsAt: number | null;
+  modelScope: string | null;
+  badge: string;
+}
+
+export interface ResetCredit {
+  id: string;
+  label: string;
+  windowId: string | null;
+  expiresAt: number | null;
+}
+
+export interface LimitAccount {
+  id: string;
+  provider: string;
+  label: string;
+  plan: string;
+  authProfile: string;
+  environment: string;
+  status: string;
+  windows: LimitWindow[];
+  credits: ResetCredit[];
+  stale: boolean;
+  unavailable: boolean;
+  checkedAt: number | null;
+}
+
+const KIND_ORDER: Record<WindowKind, number> = { session: 0, weekly: 1, monthly: 2, model: 3 };
+
+function kindOf(raw: string, modelScope: string | null): WindowKind {
+  if (modelScope) return "model";
+  if (raw === "session" || raw === "daily") return "session";
+  if (raw === "weekly") return "weekly";
+  if (raw === "monthly") return "monthly";
+  return "model";
+}
+
+const clampPct = (v: number | null): number | null => (v === null ? null : Math.max(0, Math.min(100, v)));
+
+/** `provider.quota.snapshot` → accounts (untrusted JSON, every field checked). */
+export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
+  return arr(obj(raw)["accounts"])
+    .map((a): LimitAccount | null => {
+      const o = obj(a);
+      const id = sOrNull(o["instance_id"]);
+      if (!id) return null;
+      const proj = obj(o["projection"]);
+      const unavailable = b(o["unavailable"]);
+      const windows = arr(o["windows"])
+        .map((w): LimitWindow | null => {
+          const x = obj(w);
+          const wid = sOrNull(x["id"]);
+          if (!wid) return null;
+          const modelScope = sOrNull(x["model_scope"]);
+          const kind = kindOf(s(x["kind"]), modelScope);
+          return {
+            id: wid,
+            kind,
+            label: s(x["label"]) || (modelScope ? `${modelScope} weekly` : kind),
+            usedPct: unavailable ? null : clampPct(nOrNull(x["used_percent"])),
+            resetsAt: nOrNull(x["resets_at_ms"]),
+            modelScope,
+            badge: s(x["badge"]),
+          };
+        })
+        .filter((w): w is LimitWindow => w !== null)
+        .sort((p, q) => KIND_ORDER[p.kind] - KIND_ORDER[q.kind]);
+      return {
+        id,
+        provider: s(proj["provider"]) || id.split(/[:/]/)[0] || "provider",
+        label: s(proj["account"]) || id,
+        plan: s(proj["plan"]) || "—",
+        authProfile: s(proj["driver"]) || s(proj["billing"]) || "—",
+        environment: s(proj["environment"]) || "local",
+        status: s(o["status"]) || s(proj["status"]) || "unknown",
+        windows,
+        credits: arr(o["reset_credits"])
+          .map((c): ResetCredit | null => {
+            const x = obj(c);
+            const cid = sOrNull(x["id"]);
+            return cid ? { id: cid, label: s(x["label"]) || "Reset credit", windowId: sOrNull(x["window_id"]), expiresAt: nOrNull(x["expires_at_ms"]) } : null;
+          })
+          .filter((c): c is ResetCredit => c !== null),
+        stale: b(o["stale"]),
+        unavailable,
+        checkedAt: nOrNull(o["checked_at_ms"]),
+      };
+    })
+    .filter((a): a is LimitAccount => a !== null);
+}
+
+function windowOf(a: LimitAccount, kind: WindowKind, scope: string | null = null): LimitWindow | undefined {
+  return a.windows.find((w) => w.kind === kind && (kind !== "model" || w.modelScope === scope));
+}
+
+export function weeklyExhausted(a: LimitAccount): boolean {
+  const w = windowOf(a, "weekly");
+  return w?.usedPct != null && w.usedPct >= 100;
+}
+
+/**
+ * When the account's session becomes usable / refills next. With no weekly
+ * quota left this waits for both resets (null when a reset time is missing).
+ */
+export function sessionRefillAt(a: LimitAccount): number | null {
+  const session = windowOf(a, "session") ?? a.windows[0];
+  if (!session) return null;
+  if (!weeklyExhausted(a)) return session.resetsAt;
+  const weekly = windowOf(a, "weekly");
+  if (weekly?.resetsAt == null) return null;
+  if (session.usedPct != null && session.usedPct >= 100) return session.resetsAt == null ? null : Math.max(session.resetsAt, weekly.resetsAt);
+  return weekly.resetsAt;
+}
+
+export interface Segment {
+  accountId: string;
+  /** Percent left; null = unknown (hatched). */
+  leftPct: number | null;
+  /** Percent this account's next reset hands back (hatched preview). */
+  restorePct: number;
+  restoreAt: number | null;
+  /** The account does not report this window. */
+  gap: boolean;
+  /** Weekly exhaustion forced this session segment to 0% left. */
+  coupled: boolean;
+}
+
+export interface PoolWindow {
+  key: string;
+  kind: WindowKind;
+  label: string;
+  /** Pooled percent left across accounts that report it (null = all unknown). */
+  leftPct: number | null;
+  segments: Segment[];
+  nextResetAt: number | null;
+  /** Pooled percent handed back at `nextResetAt`. */
+  nextRestorePct: number;
+}
+
+export interface ProviderPool {
+  provider: string;
+  accounts: LimitAccount[];
+  windows: PoolWindow[];
+  stale: boolean;
+}
+
+function segmentFor(a: LimitAccount, kind: WindowKind, scope: string | null): Segment {
+  const w = windowOf(a, kind, scope);
+  if (!w) return { accountId: a.id, leftPct: null, restorePct: 0, restoreAt: null, gap: true, coupled: false };
+  if (w.usedPct === null) return { accountId: a.id, leftPct: null, restorePct: 0, restoreAt: null, gap: false, coupled: false };
+  const used = w.usedPct;
+  if (kind === "session" && weeklyExhausted(a)) {
+    // 0% left until the week resets; then it regains either the whole session
+    // (if also exhausted, once both reset) or only its unused portion.
+    const at = sessionRefillAt(a);
+    const restore = at === null ? 0 : used >= 100 ? 100 : 100 - used;
+    return { accountId: a.id, leftPct: 0, restorePct: restore, restoreAt: at, gap: false, coupled: true };
+  }
+  return {
+    accountId: a.id,
+    leftPct: 100 - used,
+    restorePct: w.resetsAt === null ? 0 : used,
+    restoreAt: w.resetsAt,
+    gap: false,
+    coupled: false,
+  };
+}
+
+function poolWindow(accounts: LimitAccount[], kind: WindowKind, scope: string | null, label: string): PoolWindow {
+  const segments = accounts.map((a) => segmentFor(a, kind, scope));
+  const known = segments.filter((g) => g.leftPct !== null);
+  const leftPct = known.length === 0 ? null : known.reduce((t, g) => t + (g.leftPct ?? 0), 0) / known.length;
+  const pending = segments.filter((g) => g.restoreAt !== null && g.restorePct > 0);
+  const nextResetAt = pending.length ? Math.min(...pending.map((g) => g.restoreAt as number)) : null;
+  const nextRestorePct =
+    nextResetAt === null || known.length === 0
+      ? 0
+      : pending.filter((g) => g.restoreAt === nextResetAt).reduce((t, g) => t + g.restorePct, 0) / known.length;
+  return { key: scope ? `model:${scope}` : kind, kind, label, leftPct, segments, nextResetAt, nextRestorePct };
+}
+
+const KIND_LABEL: Record<Exclude<WindowKind, "model">, string> = { session: "5-hour session", weekly: "7-day weekly", monthly: "Monthly" };
+
+/** Pool accounts per provider, accounts ordered soonest session refill first. */
+export function poolLimits(accounts: readonly LimitAccount[]): ProviderPool[] {
+  const byProvider = new Map<string, LimitAccount[]>();
+  // The same account reported twice (another environment / a hub) counts once.
+  const seen = new Set<string>();
+  for (const a of accounts) {
+    const key = `${a.provider}:${a.label}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const list = byProvider.get(a.provider) ?? [];
+    list.push(a);
+    byProvider.set(a.provider, list);
+  }
+  return [...byProvider.entries()]
+    .map(([provider, list]) => {
+      const ordered = list.slice().sort((p, q) => {
+        const x = sessionRefillAt(p);
+        const y = sessionRefillAt(q);
+        if (x === y) return p.label.localeCompare(q.label);
+        if (x === null) return 1;
+        if (y === null) return -1;
+        return x - y;
+      });
+      const windows: PoolWindow[] = [];
+      for (const kind of ["session", "weekly", "monthly"] as const) {
+        if (ordered.some((a) => windowOf(a, kind))) windows.push(poolWindow(ordered, kind, null, KIND_LABEL[kind]));
+      }
+      const scopes = [...new Set(ordered.flatMap((a) => a.windows.filter((w) => w.kind === "model" && w.modelScope).map((w) => w.modelScope as string)))].sort();
+      for (const scope of scopes) {
+        const label = ordered.flatMap((a) => a.windows).find((w) => w.modelScope === scope)?.label ?? `${scope} weekly`;
+        windows.push(poolWindow(ordered, "model", scope, label));
+      }
+      return { provider, accounts: ordered, windows, stale: ordered.some((a) => a.stale) };
+    })
+    .sort((p, q) => p.provider.localeCompare(q.provider));
+}
+
+/** Snapshot for one provider (the `/usage-limits` card and the top-bar popover). */
+export function poolFor(pools: readonly ProviderPool[], provider: string): ProviderPool | null {
+  return pools.find((p) => p.provider === provider) ?? null;
+}
+
+export function formatCountdown(ms: number): string {
+  if (ms <= 0) return "now";
+  const mins = Math.round(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 48) return `${hours}h ${mins % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+export interface ContextWindow {
+  usedTokens: number;
+  limitTokens: number;
+  /** Where the provider auto-compacts, when reported. */
+  compactAtTokens: number | null;
+}
+
+export function contextBar(c: ContextWindow): { pct: number; tickPct: number | null } {
+  const limit = Math.max(1, c.limitTokens);
+  return {
+    pct: Math.max(0, Math.min(100, (c.usedTokens / limit) * 100)),
+    tickPct: c.compactAtTokens === null ? null : Math.max(0, Math.min(100, (c.compactAtTokens / limit) * 100)),
+  };
+}
+
+// -- tammad ledger (provider.budget.status) ----------------------------------
+
+export interface LedgerBuckets {
+  actualUsd: number;
+  estimatedUsd: number;
+  imputedUsd: number;
+  priceBookVersion: string;
+  note: string;
+}
+
+export function normalizeBudget(raw: unknown): LedgerBuckets {
+  const o = obj(raw);
+  const totals = obj(o["totals"]);
+  const usd = (k: string): number => {
+    const t = obj(totals[k]);
+    const micros = nOrNull(t["micros"]);
+    return micros !== null ? micros / 1e6 : n(Number.parseFloat(s(t["usd"], "0")));
+  };
+  return {
+    actualUsd: usd("actual_usd"),
+    estimatedUsd: usd("estimated_usd"),
+    imputedUsd: usd("imputed_subscription_value_usd"),
+    priceBookVersion: s(o["price_book_version"]) || "—",
+    note: s(o["note"]),
+  };
+}

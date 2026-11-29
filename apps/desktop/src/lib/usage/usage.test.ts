@@ -1,0 +1,250 @@
+// Usage & Limits domain: pricing (custom price, Map to, cache fallback,
+// fast premium), aggregation, trend buckets, model breakdown, override
+// persistence, quota normalisation, pooling, weekly-exhaustion coupling and
+// the tammad ledger buckets.
+import { describe, expect, it } from "vitest";
+import { demoUsageHistory } from "../ipc/demo-history";
+import { DemoOps } from "../ipc/demo-ops";
+import { demoSnapshot } from "../ipc/demo-data";
+import {
+  contextBar,
+  formatCountdown,
+  normalizeBudget,
+  normalizeQuotaSnapshot,
+  poolFor,
+  poolLimits,
+  sessionRefillAt,
+  weeklyExhausted,
+  type LimitAccount,
+} from "./limits";
+import {
+  costOf,
+  effectiveModel,
+  environmentsOf,
+  filterRecords,
+  fmtPct,
+  fmtTokens,
+  fmtUsd,
+  loadOverrides,
+  modelBreakdown,
+  PRICE_STORAGE_KEY,
+  recordsForModel,
+  resolvePrice,
+  sanitizeOverrides,
+  saveOverrides,
+  summarize,
+  trend,
+  type UsageRecord,
+} from "./model";
+
+const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
+const rec = (over: Partial<UsageRecord> = {}): UsageRecord => ({
+  id: over.id ?? "r1",
+  at: NOW - 60_000,
+  provider: "claude",
+  account: "work",
+  environment: "MacBook Pro",
+  model: "claude-sonnet-5-5",
+  input: 1_000_000,
+  output: 100_000,
+  cacheRead: 3_000_000,
+  cacheWrite: 0,
+  speed: "standard",
+  session: "s1",
+  ...over,
+});
+
+function memStorage(): Storage {
+  const m = new Map<string, string>();
+  return {
+    get length() {
+      return m.size;
+    },
+    clear: () => m.clear(),
+    getItem: (k) => m.get(k) ?? null,
+    key: (i) => [...m.keys()][i] ?? null,
+    removeItem: (k) => void m.delete(k),
+    setItem: (k, v) => void m.set(k, v),
+  };
+}
+
+describe("pricing", () => {
+  it("prices standard tokens and the fast premium separately", () => {
+    const p = resolvePrice("claude-sonnet-5-5", {}).price!;
+    const std = costOf(rec(), p);
+    // 1M in × $3 + 0.1M out × $15 + 3M cache read × $0.30
+    expect(std.standard).toBeCloseTo(3 + 1.5 + 0.9, 6);
+    expect(std.premium).toBe(0);
+    const fast = costOf(rec({ speed: "fast" }), p);
+    expect(fast.premium).toBeCloseTo(fast.standard, 6); // 2× multiplier
+  });
+
+  it("custom prices win, and blank cache rates use the input rate", () => {
+    const o = sanitizeOverrides({ "claude-sonnet-5-5": { inputPerM: 2, outputPerM: 10 } });
+    const { price, source } = resolvePrice("claude-sonnet-5-5", o);
+    expect(source).toBe("custom");
+    expect(costOf(rec({ output: 0 }), price!).standard).toBeCloseTo(2 + 3 * 2, 6);
+  });
+
+  it("free tokens (0) stay 0 and unknown models are unpriced", () => {
+    const o = sanitizeOverrides({ x: { inputPerM: 0, outputPerM: 0 } });
+    expect(costOf(rec(), resolvePrice("x", o).price!).standard).toBe(0);
+    expect(resolvePrice("antigravity-agent-1", {}).source).toBe("unpriced");
+  });
+
+  it("Map to follows chains, is cycle-safe and bounded", () => {
+    const o = sanitizeOverrides({ a: { mapTo: "b" }, b: { mapTo: "c" }, c: { mapTo: "a" } });
+    expect(effectiveModel("a", o)).toBe("c");
+    expect(effectiveModel("zzz", o)).toBe("zzz");
+    expect(sanitizeOverrides({ a: { mapTo: "a" } })).toEqual({});
+  });
+
+  it("sanitizes untrusted overrides and round-trips through storage", () => {
+    expect(sanitizeOverrides({ "bad id!": { inputPerM: 1 }, ok: { inputPerM: -1, outputPerM: "x" } })).toEqual({});
+    const st = memStorage();
+    saveOverrides(st, { m: { model: "m", inputPerM: 1, outputPerM: 2, mapTo: null } });
+    expect(JSON.parse(st.getItem(PRICE_STORAGE_KEY)!)).toHaveProperty("m");
+    expect(loadOverrides(st)["m"]?.outputPerM).toBe(2);
+    st.setItem(PRICE_STORAGE_KEY, "{not json");
+    expect(loadOverrides(st)).toEqual({});
+    expect(loadOverrides(null)).toEqual({});
+  });
+});
+
+describe("aggregation", () => {
+  it("summarizes tokens, cache hit rate, savings, sessions and unpriced models", () => {
+    const records = [rec(), rec({ id: "r2", session: "s2", model: "mystery", reportedUsd: 1.25, cacheRead: 0 })];
+    const s = summarize(records);
+    expect(s.tokens.input).toBe(2_000_000);
+    expect(s.cacheHitRate).toBeCloseTo(3 / 5, 6);
+    expect(s.cacheSavingsUsd).toBeCloseTo(3 * (3 - 0.3), 6);
+    expect(s.cost.other).toBe(1.25);
+    expect(s.sessions).toBe(2);
+    expect(s.turns).toBe(2);
+    expect(s.unpricedModels).toEqual(["mystery"]);
+    expect(summarize([]).cacheHitRate).toBeNull();
+  });
+
+  it("filters by range and environment", () => {
+    const records = [rec(), rec({ id: "old", at: NOW - 3 * 86_400_000 }), rec({ id: "vps", environment: "Build VPS" })];
+    expect(filterRecords(records, { range: "24h", environment: "all", now: NOW }).map((r) => r.id)).toEqual(["r1", "vps"]);
+    expect(filterRecords(records, { range: "7d", environment: "Build VPS", now: NOW }).map((r) => r.id)).toEqual(["vps"]);
+    expect(environmentsOf(records)).toEqual(["Build VPS", "MacBook Pro"]);
+  });
+
+  it("buckets the trend hourly for 24h and daily otherwise", () => {
+    expect(trend([rec()], "24h", NOW)).toHaveLength(24);
+    const d = trend([rec()], "7d", NOW);
+    expect(d).toHaveLength(7);
+    expect(d.at(-1)!.tokens).toBe(4_100_000);
+    expect(d.slice(0, -1).every((p) => p.tokens === 0)).toBe(true);
+  });
+
+  it("breaks down by model, folding mapped models into their target", () => {
+    const records = [rec(), rec({ id: "p", model: "claude-sonnet-5-5-preview" })];
+    expect(modelBreakdown(records)).toHaveLength(2);
+    const o = sanitizeOverrides({ "claude-sonnet-5-5-preview": { mapTo: "claude-sonnet-5-5" } });
+    const rows = modelBreakdown(records, o);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.mappedFrom).toEqual(["claude-sonnet-5-5-preview"]);
+    expect(rows[0]!.turns).toBe(2);
+    expect(rows[0]!.costPerM).toBeGreaterThan(0);
+    expect(recordsForModel(records, "claude-sonnet-5-5", o)).toHaveLength(2);
+  });
+
+  it("the 90-day demo history covers every provider and both environments", () => {
+    const h = demoUsageHistory(NOW, 90);
+    expect(new Set(h.map((r) => r.provider))).toEqual(new Set(["claude", "codex", "kimi", "antigravity", "gemini", "opencode", "cursor"]));
+    expect(environmentsOf(h)).toEqual(["Build VPS", "MacBook Pro"]);
+    expect(h.every((r) => r.at <= NOW)).toBe(true);
+  });
+
+  it("formats tokens, dollars and percentages", () => {
+    expect(fmtTokens(1_234)).toBe("1.2K");
+    expect(fmtTokens(12_500_000)).toBe("12.5M");
+    expect(fmtUsd(0.004)).toBe("<$0.01");
+    expect(fmtUsd(1234.5)).toBe("$1,234.50");
+    expect(fmtPct(null)).toBe("—");
+    expect(fmtPct(0.456)).toBe("46%");
+  });
+});
+
+const acct = (id: string, windows: LimitAccount["windows"], over: Partial<LimitAccount> = {}): LimitAccount => ({
+  id,
+  provider: "claude",
+  label: id,
+  plan: "Max",
+  authProfile: "oauth",
+  environment: "local",
+  status: "active",
+  windows,
+  credits: [],
+  stale: false,
+  unavailable: false,
+  checkedAt: NOW,
+  ...over,
+});
+const win = (kind: "session" | "weekly", usedPct: number | null, resetsAt: number | null) => ({ id: kind, kind, label: kind, usedPct, resetsAt, modelScope: null, badge: "" });
+
+describe("limits", () => {
+  it("normalizes tammad's quota snapshot; unavailable readings are unknown, never 0%", () => {
+    const ops = new DemoOps(() => demoSnapshot(), () => NOW);
+    const accounts = normalizeQuotaSnapshot(ops.handle({ op: "quota_snapshot" }));
+    expect(accounts.length).toBeGreaterThanOrEqual(7);
+    const gem = accounts.find((a) => a.id === "gemini:ultra")!;
+    expect(gem.unavailable).toBe(true);
+    expect(gem.windows.every((w) => w.usedPct === null)).toBe(true);
+    expect(normalizeQuotaSnapshot({ accounts: [{ windows: [] }, null, { instance_id: "x:1", windows: [{ id: "w", used_percent: 140 }] }] })[0]!.windows[0]!.usedPct).toBe(100);
+  });
+
+  it("pools accounts per provider, soonest refill first, unknown last", () => {
+    const a = acct("a", [win("session", 50, NOW + 3_600_000)]);
+    const b = acct("b", [win("session", 90, NOW + 600_000)]);
+    const c = acct("c", [win("session", null, null)]);
+    const [pool] = poolLimits([a, c, b]);
+    expect(pool!.accounts.map((x) => x.id)).toEqual(["b", "a", "c"]);
+    const session = pool!.windows[0]!;
+    expect(session.leftPct).toBeCloseTo((50 + 10) / 2, 6); // unknown excluded, not 0
+    expect(session.segments.map((g) => g.leftPct)).toEqual([10, 50, null]);
+    expect(session.nextResetAt).toBe(NOW + 600_000);
+    expect(session.nextRestorePct).toBeCloseTo(90 / 2, 6);
+  });
+
+  it("marks windows an account doesn't report as gaps and dedupes the same account", () => {
+    const a = acct("a", [win("session", 10, null), win("weekly", 20, null)]);
+    const b = acct("b", [win("session", 30, null)]);
+    const pool = poolLimits([a, b, { ...a, environment: "Build VPS" }])[0]!;
+    expect(pool.accounts).toHaveLength(2);
+    const weekly = pool.windows.find((w) => w.kind === "weekly")!;
+    expect(weekly.segments.find((g) => g.accountId === "b")!.gap).toBe(true);
+  });
+
+  it("couples an exhausted weekly window to 0% session left until the weekly reset", () => {
+    const weeklyAt = NOW + 30 * 3_600_000;
+    const partial = acct("p", [win("session", 40, NOW + 3_600_000), win("weekly", 100, weeklyAt)]);
+    expect(weeklyExhausted(partial)).toBe(true);
+    expect(sessionRefillAt(partial)).toBe(weeklyAt);
+    const seg = poolLimits([partial])[0]!.windows[0]!.segments[0]!;
+    expect(seg).toMatchObject({ leftPct: 0, coupled: true, restorePct: 60, restoreAt: weeklyAt });
+    const both = acct("x", [win("session", 100, weeklyAt + 1000), win("weekly", 100, weeklyAt)]);
+    expect(poolLimits([both])[0]!.windows[0]!.segments[0]).toMatchObject({ restorePct: 100, restoreAt: weeklyAt + 1000 });
+    const noReset = acct("n", [win("session", 40, null), win("weekly", 100, null)]);
+    expect(poolLimits([noReset])[0]!.windows[0]!.segments[0]).toMatchObject({ leftPct: 0, restorePct: 0, restoreAt: null });
+  });
+
+  it("finds one provider's pool, formats countdowns and the context bar", () => {
+    const pools = poolLimits([acct("a", [win("session", 1, null)]), acct("k", [win("session", 1, null)], { provider: "kimi" })]);
+    expect(poolFor(pools, "kimi")?.accounts[0]!.id).toBe("k");
+    expect(poolFor(pools, "nope")).toBeNull();
+    expect(formatCountdown(90_000)).toMatch(/1m|2m/);
+    expect(formatCountdown(50 * 3_600_000)).toBe("2d 2h");
+    expect(contextBar({ usedTokens: 100, limitTokens: 200, compactAtTokens: 160 })).toEqual({ pct: 50, tickPct: 80 });
+    expect(contextBar({ usedTokens: 500, limitTokens: 200, compactAtTokens: null })).toEqual({ pct: 100, tickPct: null });
+  });
+
+  it("reads the ledger's three buckets from micros or decimal strings", () => {
+    const b = normalizeBudget({ totals: { actual_usd: { micros: 1_500_000 }, estimated_usd: { usd: "2.25" }, imputed_subscription_value_usd: { micros: 400_000_000, usd: "400.00" } }, price_book_version: "pb-7" });
+    expect(b).toMatchObject({ actualUsd: 1.5, estimatedUsd: 2.25, imputedUsd: 400, priceBookVersion: "pb-7" });
+    expect(normalizeBudget(null)).toMatchObject({ actualUsd: 0, priceBookVersion: "—" });
+  });
+});

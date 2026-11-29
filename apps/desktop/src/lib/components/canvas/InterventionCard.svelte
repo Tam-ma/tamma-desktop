@@ -9,23 +9,24 @@
 
   let { card }: { card: InterventionItem } = $props();
   let expanded = $state(false);
-  const meta = $derived(card.silent ? "Silent · 0 orc tokens" : `@orc notified · ${card.orcTokens} orc tokens`);
+  const lead = $derived(card.silent ? "Silent · " : "@orc notified · ");
+  const tokens = $derived(card.silent ? 0 : card.orcTokens);
 </script>
 
-<div class="my-1 ml-10 rounded-r-md border-l-2 border-steer bg-steer/5 text-xs" data-testid="intervention-card">
+<div class="steer-stripes my-1.5 ml-10 overflow-hidden rounded-r-lg border-l-2 border-steer text-xs" data-testid="intervention-card" data-silent={card.silent || undefined}>
   <button
     type="button"
     class="flex w-full items-center gap-2 px-3 py-1.5 text-left"
     aria-expanded={expanded}
     onclick={() => (expanded = !expanded)}
   >
-    <Icon name="message" size={13} class="shrink-0 text-steer" />
-    <span class="shrink-0 font-medium text-steer">Direct → @{card.agent} · {meta}</span>
+    <Icon name="corner" size={13} class="shrink-0 text-steer" />
+    <span class="shrink-0 font-medium text-steer">Direct → @{card.agent} · {lead}<span class="ml-0.5 inline-flex h-4 items-center rounded bg-steer px-1.5 text-[10px] font-semibold text-on-steer tabular-nums" data-testid="orc-token-badge">{tokens} orc tokens</span></span>
     {#if !expanded}<span class="min-w-0 truncate text-muted">“{card.userText}”</span>{/if}
     <Icon name={expanded ? "chevronDown" : "chevronRight"} size={13} class="ml-auto shrink-0 text-muted" />
   </button>
   {#if expanded}
-    <div class="space-y-1 px-3 pb-2">
+    <div class="space-y-1 px-3 pb-2 pl-8">
       <p><span class="text-muted">you →</span> {card.userText}</p>
       <p><span class="text-muted">@{card.agent} →</span> {card.agentReply}</p>
     </div>

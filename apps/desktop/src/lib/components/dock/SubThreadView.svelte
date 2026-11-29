@@ -41,7 +41,7 @@
     {/snippet}
   </VirtualStream>
   <form
-    class="flex items-center gap-1.5 border-t border-border p-2"
+    class="steer-stripes flex items-center gap-1.5 border-t border-steer/30 p-2"
     onsubmit={(e) => {
       e.preventDefault();
       void steer();
@@ -53,6 +53,7 @@
       aria-label="Steer @{sub.agent}"
       bind:value={text}
     />
+    <span class="hidden shrink-0 text-[10px] font-medium text-steer sm:inline" title="Direct steers bypass orc">0 orc tokens</span>
     <button type="submit" class="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-steer/15 px-3 text-xs font-medium text-steer hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim()}><Icon name="send" size={13} />Steer</button>
   </form>
   {#if error}<p class="px-3 pb-1 text-[11px] text-danger" role="alert">{error}</p>{/if}

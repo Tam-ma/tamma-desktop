@@ -1,48 +1,102 @@
 @import "tailwindcss";
 
-/* Design tokens (DESIGN-SYSTEM-AND-COMPONENTS). Dark is the default theme. */
+/*
+ * Quiet Studio design tokens (Lawh UI Showdown winner). Restrained warm-grey
+ * dark mode by default, a crisp light mode, ONE purple `orc` accent and a teal
+ * reserved for silent direct-steer. Theme: system unless `data-theme` is set.
+ */
 @theme {
-  --color-bg: #0d1016;
-  --color-surface: #13171f;
-  --color-surface-2: #191e28;
-  --color-raised: #212836;
-  --color-border: #272f3d;
-  --color-border-strong: #364053;
-  --color-fg: #e7eaf0;
-  --color-muted: #94a0b4;
-  --color-faint: #66728a;
-  --color-accent: #2dd4bf;
-  --color-on-accent: #04201c;
-  --color-steer: #a78bfa;
-  --color-ok: #4ade80;
-  --color-warn: #f5b041;
-  --color-danger: #f26b73;
-  --color-info: #60a5fa;
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
-  --shadow-pop: 0 10px 30px -10px rgb(0 0 0 / 0.55), 0 2px 6px -2px rgb(0 0 0 / 0.4);
+  --color-chrome: #0e0f11;
+  --color-bg: #141518;
+  --color-surface: #111215;
+  --color-surface-2: #1b1c20;
+  --color-raised: #222328;
+  --color-pop: #1e1f24;
+  --color-border: rgb(255 255 255 / 0.065);
+  --color-border-strong: rgb(255 255 255 / 0.11);
+  --color-fg: #ececee;
+  --color-muted: #a4a4ac;
+  --color-faint: #6e6e77;
+  --color-dim: #4b4b53;
+  --color-accent: #8f7ff7;
+  --color-accent-2: #ab9fff;
+  --color-on-accent: #ffffff;
+  --color-steer: #3cc9b6;
+  --color-on-steer: #05221e;
+  --color-ok: #3fcf8e;
+  --color-warn: #f2a93b;
+  --color-danger: #f26371;
+  --color-info: #5aa7ff;
+  --color-meter: rgb(255 255 255 / 0.07);
+  --color-hover: rgb(255 255 255 / 0.045);
+  --color-active: rgb(255 255 255 / 0.075);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --shadow-pop: 0 16px 40px -10px rgb(0 0 0 / 0.65), 0 0 0 1px rgb(255 255 255 / 0.08);
+  --ease-quiet: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
-/* Light theme: every semantic color is re-tuned for ≥ 4.5:1 text contrast on white. */
-@media (prefers-color-scheme: light) {
-  :root:not(.dark) {
-    --color-bg: #f5f6f8;
-    --color-surface: #ffffff;
-    --color-surface-2: #f0f2f5;
-    --color-raised: #e6e9ee;
-    --color-border: #dadee6;
-    --color-border-strong: #c3c9d4;
-    --color-fg: #131722;
-    --color-muted: #545e70;
-    --color-faint: #7a8496;
-    --color-accent: #0f766e;
+@layer base {
+  :root[data-theme="light"] {
+    --color-chrome: #f3f3f5;
+    --color-bg: #ffffff;
+    --color-surface: #fafafb;
+    --color-surface-2: #f2f2f5;
+    --color-raised: #ebebef;
+    --color-pop: #ffffff;
+    --color-border: rgb(0 0 0 / 0.075);
+    --color-border-strong: rgb(0 0 0 / 0.12);
+    --color-fg: #17171a;
+    --color-muted: #53535c;
+    --color-faint: #8a8a93;
+    --color-dim: #b8b8bf;
+    --color-accent: #6a58e8;
+    --color-accent-2: #5a48d8;
     --color-on-accent: #ffffff;
-    --color-steer: #6d28d9;
-    --color-ok: #15803d;
-    --color-warn: #a35a00;
-    --color-danger: #c62f3a;
-    --color-info: #1d4ed8;
-    --shadow-pop: 0 10px 30px -12px rgb(15 23 42 / 0.25), 0 2px 6px -2px rgb(15 23 42 / 0.12);
+    --color-steer: #0d9488;
+    --color-on-steer: #ffffff;
+    --color-ok: #14995f;
+    --color-warn: #c27406;
+    --color-danger: #d9364a;
+    --color-info: #2f7de1;
+    --color-meter: rgb(0 0 0 / 0.06);
+    --color-hover: rgb(0 0 0 / 0.04);
+    --color-active: rgb(0 0 0 / 0.065);
+    --shadow-pop: 0 16px 40px -12px rgb(20 20 40 / 0.2), 0 0 0 1px rgb(0 0 0 / 0.08);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme]) {
+      --color-chrome: #f3f3f5;
+      --color-bg: #ffffff;
+      --color-surface: #fafafb;
+      --color-surface-2: #f2f2f5;
+      --color-raised: #ebebef;
+      --color-pop: #ffffff;
+      --color-border: rgb(0 0 0 / 0.075);
+      --color-border-strong: rgb(0 0 0 / 0.12);
+      --color-fg: #17171a;
+      --color-muted: #53535c;
+      --color-faint: #8a8a93;
+      --color-dim: #b8b8bf;
+      --color-accent: #6a58e8;
+      --color-accent-2: #5a48d8;
+      --color-on-accent: #ffffff;
+      --color-steer: #0d9488;
+      --color-on-steer: #ffffff;
+      --color-ok: #14995f;
+      --color-warn: #c27406;
+      --color-danger: #d9364a;
+      --color-info: #2f7de1;
+      --color-meter: rgb(0 0 0 / 0.06);
+      --color-hover: rgb(0 0 0 / 0.04);
+      --color-active: rgb(0 0 0 / 0.065);
+      --shadow-pop: 0 16px 40px -12px rgb(20 20 40 / 0.2), 0 0 0 1px rgb(0 0 0 / 0.08);
+      color-scheme: light;
+    }
+  }
+  :root {
+    color-scheme: dark;
   }
 }
 
@@ -54,6 +108,7 @@ body,
 
 body {
   margin: 0;
+  -moz-osx-font-smoothing: grayscale;
   overflow: hidden;
   background: var(--color-bg);
   color: var(--color-fg);
@@ -64,8 +119,22 @@ body {
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-accent);
+  outline: 2px solid color-mix(in srgb, var(--color-accent) 55%, transparent);
   outline-offset: 1px;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-border-strong);
+  border-radius: 10px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 button:not(:disabled),
@@ -85,7 +154,7 @@ button:not(:disabled),
 }
 [data-pane-resizer]:hover,
 [data-pane-resizer][data-active] {
-  background: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 60%, transparent);
 }
 
 /* Shared, consistent controls. Components compose these instead of ad-hoc styles. */
@@ -94,11 +163,11 @@ button:not(:disabled),
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 2rem;
-    height: 2rem;
+    width: 1.875rem;
+    height: 1.875rem;
     flex-shrink: 0;
-    border-radius: 0.5rem;
-    color: var(--color-muted);
+    border-radius: 7px;
+    color: var(--color-faint);
     transition:
       background 120ms ease,
       color 120ms ease,
@@ -106,13 +175,15 @@ button:not(:disabled),
   }
   .icon-btn:hover {
     color: var(--color-fg);
-    background: var(--color-surface-2);
+    background: var(--color-hover);
   }
-  .icon-btn[aria-pressed="true"],
-  .icon-btn[data-active="true"] {
+  /* Quiet Studio: a pressed toggle is lit by its (filled) glyph, not a box. */
+  .icon-btn[aria-pressed="true"] {
     color: var(--color-fg);
-    background: var(--color-raised);
-    box-shadow: inset 0 0 0 1px var(--color-border-strong);
+  }
+  .icon-btn[data-active="true"] {
+    color: var(--color-accent-2);
+    background: color-mix(in srgb, var(--color-accent) 14%, transparent);
   }
   .icon-btn:disabled {
     opacity: 0.4;
@@ -196,11 +267,10 @@ button:not(:disabled),
   }
 
   .eyebrow {
-    font-size: 0.6875rem;
+    font-size: 0.71875rem;
     font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--color-muted);
+    letter-spacing: 0.01em;
+    color: var(--color-faint);
   }
 
   .field {
@@ -221,6 +291,44 @@ button:not(:disabled),
     border-color: var(--color-accent);
   }
 
+  /* Quiet Studio: hatched = unknown / restoring (never a fake 0%). */
+  .hatch {
+    background-image: repeating-linear-gradient(-45deg, transparent 0 3px, color-mix(in srgb, var(--color-fg) 22%, transparent) 3px 4.5px);
+  }
+  .hatch-accent {
+    background-image: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--color-accent) 30%, transparent) 0 3px, transparent 3px 6px);
+  }
+  /* Teal diagonal stripes: silent direct-steer, visually apart from orc turns. */
+  .steer-stripes {
+    background-color: color-mix(in srgb, var(--color-steer) 6.5%, transparent);
+    background-image: repeating-linear-gradient(-45deg, transparent 0 7px, color-mix(in srgb, var(--color-steer) 5%, transparent) 7px 8px);
+  }
+  .seg {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-border);
+  }
+  .seg > button {
+    height: 1.5rem;
+    padding: 0 0.6rem;
+    border-radius: 6px;
+    font-size: 0.75rem;
+    color: var(--color-muted);
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .seg > button:hover {
+    color: var(--color-fg);
+  }
+  .seg > button[aria-pressed="true"],
+  .seg > button[aria-selected="true"],
+  .seg > button[aria-checked="true"] {
+    background: var(--color-raised);
+    color: var(--color-fg);
+    box-shadow: inset 0 0 0 1px var(--color-border);
+  }
   .kbd {
     display: inline-flex;
     align-items: center;

@@ -27,11 +27,17 @@ import type {
   TaskItem,
   TurnDiff,
 } from "../ipc/types";
+import type { Checkpoint } from "../inspect/pr";
+import type { ContextWindow } from "../usage/limits";
+import type { UsageRecord } from "../usage/model";
 import { applyStoredEvents, syncQuotaPill } from "./projection";
 
 /** Renderer-side caps; older history pages in from the daemon on demand. */
 export const MAX_THREAD_ITEMS = 10_000;
 export const MAX_SUBTHREAD_LINES = 5_000;
+/** Usage history rows kept in memory (~90 days of turns). */
+export const MAX_USAGE_RECORDS = 50_000;
+export const MAX_CHECKPOINTS = 500;
 
 export type RightTab = "lawh" | "browser" | "simulator" | "diff";
 
@@ -61,6 +67,9 @@ export interface DaemonState {
   tasks: TaskItem[];
   milestones: Milestone[];
   diffs: TurnDiff[];
+  usage: UsageRecord[];
+  checkpoints: Checkpoint[];
+  context: ContextWindow | null;
   /** Live tammad link (null in demo sessions). */
   live: { state: LiveConnectionState; daemon: DaemonInfo | null; reason: string | null } | null;
   /** Bounded raw DCB log + cursor (live sessions). */
@@ -90,6 +99,9 @@ export function initialDaemonState(): DaemonState {
     tasks: [],
     milestones: [],
     diffs: [],
+    usage: [],
+    checkpoints: [],
+    context: null,
     live: null,
     dcb: [],
     lastSeq: "0",
@@ -142,6 +154,9 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       state.tasks = s.tasks;
       state.milestones = s.milestones;
       state.diffs = s.diffs;
+      state.usage = s.usage ?? [];
+      state.checkpoints = s.checkpoints ?? [];
+      state.context = s.context ?? null;
       // Keep the user's current selection if it still exists.
       const keep = state.activeProjectId !== null && s.projects.some((p) => p.id === state.activeProjectId);
       if (!keep) state.activeProjectId = s.activeProjectId;
