@@ -47,7 +47,7 @@
       <p class="mt-1 text-sm font-semibold">{daemon.activeAccount ? name(daemon.activeAccount.id) : "None reported"}</p>
     </div>
     <div class="card p-3">
-      <p class="eyebrow">Failover policy</p>
+      <p class="eyebrow">When one runs out</p>
       <p class="mt-1 text-sm"><span class="font-semibold">at {threshold}%</span> · {autoReturn ? "auto switch-back on" : "manual switch-back"}</p>
     </div>
     <div class="card p-3" data-testid="recovery-indicator">
@@ -125,10 +125,10 @@
     </section>
 
     <!-- Failover trail -->
-    <section class="card p-4" aria-label="Failover trail" data-testid="failover-trail">
-      <h2 class="mb-3 flex items-center gap-2 text-sm font-semibold"><Icon name="swap" size={15} class="text-faint" />Failover trail</h2>
+    <section class="card p-4" aria-label="Account switches" data-testid="failover-trail">
+      <h2 class="mb-3 flex items-center gap-2 text-sm font-semibold"><Icon name="swap" size={15} class="text-faint" />Account switches</h2>
       {#if trail.length === 0}
-        <p class="text-xs text-muted">No failovers — every task ran on its primary account.</p>
+        <p class="text-xs text-muted">No account switches — every task ran on its first choice.</p>
       {:else}
         <ol class="relative ml-1.5 space-y-3 border-l border-line pl-4">
           {#each trail as f (f.id)}

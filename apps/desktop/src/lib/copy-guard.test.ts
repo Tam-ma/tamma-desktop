@@ -18,7 +18,7 @@ import { en } from "./i18n/catalog.en";
 const SRC = fileURLToPath(new URL("..", import.meta.url));
 
 /** Names of internal parts. The thing people talk to is "Tamma"; the optional cloud feature is "Tamma AI". */
-const BANNED = /tammad|daemon|orchestrat|brain|tammaai|lawh|saqr/i;
+const BANNED = /tammad|daemon|orchestrat|brain|tammaai|lawh|saqr|\bpool(?:ed|ing|s)?\b|fail ?over|rotation/i;
 /** The same names as they were rendered in Arabic. `لوح` is allowed inside `لوحة` (panel, keyboard). */
 const BANNED_AR = /لوح(?!ة)|صقر|منسّق|منسق|عقل|الخادم|محرّك|محرك/;
 
@@ -26,7 +26,8 @@ const BANNED_AR = /لوح(?!ة)|صقر|منسّق|منسق|عقل|الخادم|�
 const ALLOWED: readonly RegExp[] = [];
 
 const offends = (text: string, arabic = false): boolean => {
-  const cleaned = ALLOWED.reduce((s, allow) => s.replace(allow, " "), text);
+  // `{expr}` in markup is code (e.g. {lastFailover.to}), not text people read.
+  const cleaned = ALLOWED.reduce((s, allow) => s.replace(allow, " "), text.replace(/\{[^{}]*\}/g, " "));
   return BANNED.test(cleaned) || (arabic && BANNED_AR.test(cleaned));
 };
 
