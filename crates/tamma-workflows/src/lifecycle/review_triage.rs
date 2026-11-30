@@ -40,7 +40,7 @@ fn review_action(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
 
 pub(crate) fn needs_round(
     engine: &dyn DecisionEngine,
-    correlation: &str,
+    operation: impl FnOnce() -> Option<uuid::Uuid>,
     review: &mut Value,
     prior: Option<&Value>,
 ) -> bool {
@@ -60,7 +60,6 @@ pub(crate) fn needs_round(
         return mandatory || baseline;
     }
     let mut point = DecisionPoint::new("P5");
-    point.correlation_id = correlation.parse().ok();
     point.map_action = Some(review_action);
     let mut comments = BTreeMap::new();
     for (index, issue) in issues.iter().enumerate() {
@@ -94,6 +93,7 @@ pub(crate) fn needs_round(
     if point.mode == tamma_decide::DecisionMode::Off {
         return mandatory || baseline;
     }
+    point.correlation_id = operation();
     let state = StateBuilder {
         review_comment: Some(
             json!({"issues": comments,"subject":review["subject"],"summary":review["summary"]})
@@ -159,7 +159,7 @@ mod tests {
     fn unresolved_blocker_keeps_its_identity_in_the_next_revision_brief() {
         let prior = json!({"subject":{"revision":"a"},"issues":[{"id":"bug-7","severity":"blocking","description":"The fix loses pending work."}]});
         let mut review = json!({"subject":{"revision":"b"},"issues":[],"verdict":"approve"});
-        assert!(needs_round(&Unresolved, "", &mut review, Some(&prior)));
+        assert!(needs_round(&Unresolved, || None, &mut review, Some(&prior)));
         assert_eq!(review["issues"], prior["issues"]);
     }
 }

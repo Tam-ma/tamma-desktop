@@ -762,6 +762,7 @@ impl Workflows {
             }
         }
         let mut verdict = aggregate(&verdicts);
+        let mut triage_operations = Vec::new();
         if matches!(verdict, Verdict::Approve | Verdict::RequestChanges) {
             let prior = run
                 .last_review_id
@@ -792,7 +793,11 @@ impl Workflows {
                 });
                 repeat |= review_triage::needs_round(
                     self.cfg.ports.decisions.as_ref(),
-                    &ctx.correlation_id,
+                    || {
+                        let operation = uuid::Uuid::now_v7();
+                        triage_operations.push(operation);
+                        Some(operation)
+                    },
                     body,
                     prior.as_ref(),
                 );
@@ -873,12 +878,17 @@ impl Workflows {
                 None,
                 &now,
             )?;
+            let mut review_event =
+                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers});
+            if !triage_operations.is_empty() {
+                review_event["triage_operation_ids"] = json!(triage_operations);
+            }
             emit_doc(
                 tx,
                 "DOCUMENT.REVIEW.RECORDED",
                 &env,
                 DocumentState::Validated,
-                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers}),
+                review_event,
             )?;
             run.last_review_id = Some(env.document_id.clone());
             match verdict {

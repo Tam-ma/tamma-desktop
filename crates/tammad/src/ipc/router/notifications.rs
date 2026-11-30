@@ -63,11 +63,9 @@ pub(super) async fn dispatch(
     };
     let action = cell
         .get_or_init(|| async move {
-            tokio::task::spawn_blocking(move || {
-                evaluate(engine.as_ref(), event.correlation_id, class)
-            })
-            .await
-            .unwrap_or("baseline")
+            tokio::task::spawn_blocking(move || evaluate(engine.as_ref(), event.event_id, class))
+                .await
+                .unwrap_or("baseline")
         })
         .await;
     Ok(json!({"action": action}))
