@@ -34,6 +34,9 @@ public final class InboxModel {
     public private(set) var decisions: [Decision]
     public private(set) var acknowledgedFloors: Set<String> = []
     public private(set) var conflict: ConflictBanner?
+    public var canSubmit: Bool { outbox.routeStatus.isLive }
+    public var snoozed: Set<String> = []
+    public var settled: [Decision] = []
     public var selectedDecisionId: String?
     @ObservationIgnored private let outbox: CommandOutbox
 
@@ -60,13 +63,23 @@ public final class InboxModel {
     /// Queues a verdict with the decision's CAS revision. No optimistic outcome: the row
     /// changes only when the host's decision arrives through sync.
     @discardableResult
-    public func respond(_ id: String, verdict: Verdict) throws -> QueueItem {
+    public func respond(_ id: String, verdict: Verdict, feedback: String? = nil, expectedRevision: Int? = nil) throws -> QueueItem {
         guard let d = decision(id) else { throw InboxError.unknownDecision }
+        if let expectedRevision, expectedRevision != d.revision {
+            throw SaqrError(code: "TASK.REVISION_CONFLICT", message: "The decision changed. Review its latest revision.")
+        }
         guard d.isPending else { throw InboxError.alreadyDecided }
         if d.alwaysEscalate && !acknowledgedFloors.contains(id) { throw InboxError.floorNotAcknowledged }
+        guard outbox.routeStatus.isLive else {
+            throw SaqrError(code: "REMOTE.LIVE_REQUIRED", message: "Connect to the desktop to submit a decision.")
+        }
+        if verdict == .revise && (feedback ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw SaqrError(code: "TASK.FEEDBACK_REQUIRED", message: "Describe the requested changes.")
+        }
+        let note = feedback.map { ",\"feedback\":" + ReferenceSaqrBridge.jsonString($0) } ?? ""
         return try outbox.enqueue(
             kind: "decision.respond", targetKey: "decision:\(id)",
-            payload: "{\"decisionId\":\(ReferenceSaqrBridge.jsonString(id)),\"verdict\":\"\(verdict.rawValue)\",\"expectedRevision\":\(d.revision)}",
+            payload: "{\"decisionId\":\(ReferenceSaqrBridge.jsonString(id)),\"verdict\":\"\(verdict.rawValue)\",\"expectedRevision\":\(d.revision)\(note)}",
             expectedRevision: d.revision, supersede: .latestWins
         )
     }
@@ -108,6 +121,11 @@ public final class InboxModel {
             }
             conflict = ConflictBanner(decisionId: remote.id, decidedBy: outcome.decidedBy, decidedAt: outcome.decidedAt)
         }
+    }
+
+    public func replacePending(_ rows: [Decision]) {
+        decisions = rows
+        acknowledgedFloors.formIntersection(rows.map(\.id))
     }
 
     public func dismissConflict() { conflict = nil }

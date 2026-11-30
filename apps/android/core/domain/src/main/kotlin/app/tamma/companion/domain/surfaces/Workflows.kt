@@ -5,6 +5,7 @@ import app.tamma.companion.domain.contract.CommandKind
 import app.tamma.companion.domain.contract.CommandReceipt
 import app.tamma.companion.domain.contract.OutgoingCommand
 import app.tamma.companion.domain.contract.SendOutcome
+import kotlinx.coroutines.CancellationException
 
 /**
  * Workflows & turn diffs: stages, provider chain, PR/CI, a summary-first
@@ -85,9 +86,9 @@ public data class DiffHunk(val header: String, val lines: List<DiffLine>)
 
 public data class HunkPage(val hunks: List<DiffHunk>, val bytes: Int, val nextCursor: String?)
 
-/** Fetches one bounded page of hunks for one file. */
+/** Fetches one bounded page of hunks for one file asynchronously. */
 public fun interface HunkSource {
-    public fun fetch(workflowId: String, turnId: String, fileId: String, cursor: String?, maxBytes: Int): HunkPage
+    public suspend fun fetch(workflowId: String, turnId: String, fileId: String, cursor: String?, maxBytes: Int): HunkPage
 }
 
 public data class DiffFileState(
@@ -100,45 +101,75 @@ public data class DiffFileState(
     val hasMore: Boolean get() = pages.isNotEmpty() && pages.last().nextCursor != null
 }
 
-public class DiffPager(public val diff: TurnDiff, private val source: HunkSource) {
+public class DiffPager(
+    public val diff: TurnDiff,
+    private val onStateChanged: () -> Unit = {},
+    private val source: HunkSource,
+) {
     public companion object {
         public const val MAX_HUNK_PAGE_BYTES: Int = 256 * 1024
     }
 
+    private val lock = Any()
     private val state = linkedMapOf<String, DiffFileState>()
 
     /** Every page request issued (summary-first means none until a file is expanded). */
     public val requests: MutableList<Pair<String, String?>> = mutableListOf()
 
-    public fun file(fileId: String): DiffFileState = state[fileId] ?: DiffFileState()
+    public fun file(fileId: String): DiffFileState = synchronized(lock) { state[fileId] ?: DiffFileState() }
 
-    public fun toggle(fileId: String) {
-        val st = file(fileId)
-        if (st.expanded) {
-            state[fileId] = st.copy(expanded = false)
-            return
+    public suspend fun toggle(fileId: String) {
+        val shouldLoad = synchronized(lock) {
+            val st = state[fileId] ?: DiffFileState()
+            if (st.expanded) {
+                state[fileId] = st.copy(expanded = false)
+                false
+            } else {
+                state[fileId] = st.copy(expanded = true)
+                st.pages.isEmpty()
+            }
         }
-        state[fileId] = st.copy(expanded = true)
-        if (st.pages.isEmpty()) loadMore(fileId)
+        onStateChanged()
+        if (shouldLoad) loadMore(fileId)
     }
 
-    public fun loadMore(fileId: String) {
-        val st = file(fileId)
-        if (st.loading) return
-        val last = st.pages.lastOrNull()
-        if (last != null && last.nextCursor == null) return
-        val cursor = last?.nextCursor
-        requests += fileId to cursor
-        state[fileId] = st.copy(loading = true, error = null)
-        state[fileId] = try {
+    public suspend fun retry(fileId: String): Unit = loadMore(fileId)
+
+    public suspend fun loadMore(fileId: String) {
+        val cursor: String? = synchronized(lock) {
+            val st = state[fileId] ?: DiffFileState()
+            if (st.loading) return
+            val last = st.pages.lastOrNull()
+            if (last != null && last.nextCursor == null) return
+            val nextCursor = last?.nextCursor
+            requests += fileId to nextCursor
+            state[fileId] = st.copy(loading = true, error = null)
+            nextCursor
+        }
+        onStateChanged()
+        try {
             val page = source.fetch(diff.workflowId, diff.turnId, fileId, cursor, MAX_HUNK_PAGE_BYTES)
             check(page.bytes <= MAX_HUNK_PAGE_BYTES) {
                 "hunk page of ${page.bytes} bytes exceeds the $MAX_HUNK_PAGE_BYTES-byte bound"
             }
-            file(fileId).copy(loading = false, pages = file(fileId).pages + page)
-        } catch (e: RuntimeException) {
-            file(fileId).copy(loading = false, error = e.message ?: "could not load hunks")
+            synchronized(lock) {
+                val cur = state[fileId] ?: DiffFileState()
+                state[fileId] = cur.copy(loading = false, error = null, pages = cur.pages + page)
+            }
+        } catch (c: CancellationException) {
+            synchronized(lock) {
+                val cur = state[fileId] ?: DiffFileState()
+                state[fileId] = cur.copy(loading = false)
+            }
+            onStateChanged()
+            throw c
+        } catch (e: Exception) {
+            synchronized(lock) {
+                val cur = state[fileId] ?: DiffFileState()
+                state[fileId] = cur.copy(loading = false, error = e.message ?: "could not load hunks")
+            }
         }
+        onStateChanged()
     }
 }
 

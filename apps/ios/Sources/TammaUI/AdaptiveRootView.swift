@@ -1,10 +1,11 @@
 import SwiftUI
 import TammaCore
 
-/// Tab bar on compact iPhone; 2- or 3-column `NavigationSplitView` on iPad, Stage Manager and
+/// Tab bar on compact iPhone and adaptive columns on iPad, Stage Manager and
 /// foldables. All state lives in `CompanionStore`, so switching layouts keeps the `orc` draft,
 /// thread cursor, diff scroll and decision selection.
 public struct AdaptiveRootView: View {
+    @Environment(\.colorScheme) private var scheme
     @Bindable var store: CompanionStore
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var hSize
@@ -13,14 +14,19 @@ public struct AdaptiveRootView: View {
     public init(store: CompanionStore) { self.store = store }
 
     public var body: some View {
-        GeometryReader { geo in
-            content
-                .onAppear { update(geo.size) }
-                .onChange(of: geo.size) { _, size in update(size) }
-        }
+        content
+            .id(store.language)
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { update(geo.size) }
+                        .onChange(of: geo.size) { _, size in update(size) }
+                }
+                .ignoresSafeArea(.keyboard)
+            }
         .environment(\.layoutDirection, store.language.isRightToLeft ? .rightToLeft : .leftToRight)
         .environment(\.locale, Locale(identifier: store.language.rawValue))
-        .tint(Color.orc)
+        .tint(Color(QuietStudio.color(.input, .init(scheme))))
     }
 
     private func update(_ size: CGSize) {
@@ -49,12 +55,43 @@ public struct AdaptiveRootView: View {
                 NavigationStack { stackRoot(store.navigation.surface) }
             }
         case .threeColumn:
-            NavigationSplitView {
-                sidebar
-            } content: {
-                list(store.navigation.surface)
-            } detail: {
-                detail(store.navigation.surface)
+            GeometryReader { geometry in
+                HStack(spacing: 0) {
+                    NavigationStack {
+                        Group {
+                            if [.quotas, .settings].contains(store.navigation.surface) { sidebar }
+                            else { list(store.navigation.surface) }
+                        }
+                        .safeAreaInset(edge: .top) {
+                            Menu {
+                                ForEach(CompanionSurface.allCases, id: \.self) { surface in
+                                    Button { store.navigation.surface = surface } label: { L(surface.title) }
+                                }
+                            } label: {
+                                HStack { Image(systemName: "square.grid.2x2"); Text("Tamma"); Spacer(); Image(systemName: "chevron.down") }
+                                    .padding(.horizontal).frame(height: 44)
+                            }.accessibilityLabel(L("Navigate"))
+                        }
+                    }.frame(width: min(320, geometry.size.width * 0.27))
+                    Divider()
+                    NavigationStack {
+                        if [.quotas, .settings].contains(store.navigation.surface) { list(store.navigation.surface) }
+                        else { detail(store.navigation.surface) }
+                    }.frame(maxWidth: .infinity)
+                    Divider()
+                    NavigationStack {
+                        List {
+                            if let id = store.workflows.selectedWorkflowId, store.navigation.surface == .workflows,
+                               let diff = store.workflows.diffs[id] {
+                                Section { ForEach(diff.files) { Text($0.path).font(.caption.monospaced()) } } header: { L("Changed files") }
+                            }
+                            Section {
+                                RoutePill(status: store.outbox.routeStatus)
+                                if store.settings.machine != nil { computerLabel(store.settings).font(.subheadline) }
+                            } header: { L("Machine") }
+                        }.navigationTitle(L("Inspector"))
+                    }.frame(width: min(280, geometry.size.width * 0.22))
+                }
             }
         }
     }
@@ -75,12 +112,12 @@ public struct AdaptiveRootView: View {
         case .threads:
             ThreadListView(model: store.threads)
                 .navigationDestination(item: Binding(get: { store.threads.selectedThreadId }, set: { store.threads.selectedThreadId = $0 })) { id in
-                    ThreadDetailView(model: store.threads, threadId: id, queue: store.outbox.queue)
+                    ThreadDetailView(model: store.threads, threadId: id, queue: store.outbox.queue, voiceEnabled: store.settings.speech != .off)
                 }
         case .workflows:
             WorkflowListView(model: store.workflows)
                 .navigationDestination(item: Binding(get: { store.workflows.selectedWorkflowId }, set: { store.workflows.selectedWorkflowId = $0 })) { id in
-                    WorkflowDetailView(model: store.workflows, workflowId: id)
+                    WorkflowDetailView(model: store.workflows, workflowId: id, inbox: store.inbox)
                 }
         default:
             list(s)
@@ -89,7 +126,7 @@ public struct AdaptiveRootView: View {
 
     @ViewBuilder private func list(_ s: CompanionSurface) -> some View {
         switch s {
-        case .inbox: InboxView(model: store.inbox, queue: store.outbox.queue)
+        case .inbox: InboxView(store: store)
         case .threads: ThreadListView(model: store.threads)
         case .workflows: WorkflowListView(model: store.workflows)
         case .quotas: QuotasView(model: store.quotas, now: store.outbox.now)
@@ -101,11 +138,11 @@ public struct AdaptiveRootView: View {
         switch s {
         case .threads:
             if let id = store.threads.selectedThreadId {
-                ThreadDetailView(model: store.threads, threadId: id, queue: store.outbox.queue)
+                ThreadDetailView(model: store.threads, threadId: id, queue: store.outbox.queue, voiceEnabled: store.settings.speech != .off)
             } else { placeholder(s) }
         case .workflows:
             if let id = store.workflows.selectedWorkflowId {
-                WorkflowDetailView(model: store.workflows, workflowId: id)
+                WorkflowDetailView(model: store.workflows, workflowId: id, inbox: store.inbox)
             } else { placeholder(s) }
         case .inbox:
             if let id = store.inbox.selectedDecisionId, let d = store.inbox.decision(id) {

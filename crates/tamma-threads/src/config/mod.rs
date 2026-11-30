@@ -28,6 +28,7 @@ pub use workflow::validate_workflow;
 
 /// Config sections in resolution order.
 pub const SECTIONS: &[&str] = &[
+    "remote",
     "config",
     "agents",
     "providers",

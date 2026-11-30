@@ -773,31 +773,78 @@ impl Threads {
 
     // -------------------------------------------------------------- message modes
 
-    pub(crate) fn thread_queue(&self, raw: Value) -> Result<Value> {
-        self.deliver_message(parse(raw)?, Some("queue"))
-    }
-    pub(crate) fn thread_steer(&self, raw: Value) -> Result<Value> {
-        self.deliver_message(parse(raw)?, Some("steer"))
-    }
-    pub(crate) fn thread_send(&self, raw: Value) -> Result<Value> {
-        self.deliver_message(parse(raw)?, None)
+    /// Remote deliveries may be replayed after daemon restart. Commit the domain effect and
+    /// its device-scoped receipt in the same thread database transaction.
+    pub fn remote_delivery(
+        &self,
+        method: &str,
+        principal: &str,
+        command_id: &str,
+        raw: Value,
+    ) -> Result<Value> {
+        let scope = format!("{principal}/{method}");
+        let receipt = Some((scope.as_str(), command_id, &raw));
+        match method {
+            "thread.send" => self.deliver_message(parse(raw.clone())?, None, receipt),
+            "thread.steer" => self.deliver_message(parse(raw.clone())?, Some("steer"), receipt),
+            "thread.interrupt" => {
+                let params: InterruptParams = parse(raw.clone())?;
+                let text = params.text.as_deref().map(bounded_text).transpose()?;
+                self.interrupt(&params.thread_id, text, "interrupt", receipt)
+            }
+            _ => Err(ThreadsError::invalid("unknown delivery method")),
+        }
     }
 
-    fn deliver_message(&self, p: MessageParams, force: Option<&str>) -> Result<Value> {
+    fn delivery_tx(
+        &self,
+        receipt: Option<(&str, &str, &Value)>,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<Value>,
+    ) -> Result<Value> {
+        self.tx(|tx| {
+            let Some((scope, id, params)) = receipt else {
+                return apply(tx);
+            };
+            let (digest, prior) = receipt_lookup(tx, scope, id, params)?;
+            if let Some(value) = prior {
+                return Ok(value);
+            }
+            let value = apply(tx)?;
+            receipt_store(tx, scope, id, &digest, &value)?;
+            Ok(value)
+        })
+    }
+
+    pub(crate) fn thread_queue(&self, raw: Value) -> Result<Value> {
+        self.deliver_message(parse(raw)?, Some("queue"), None)
+    }
+    pub(crate) fn thread_steer(&self, raw: Value) -> Result<Value> {
+        self.deliver_message(parse(raw)?, Some("steer"), None)
+    }
+    pub(crate) fn thread_send(&self, raw: Value) -> Result<Value> {
+        self.deliver_message(parse(raw)?, None, None)
+    }
+
+    fn deliver_message(
+        &self,
+        p: MessageParams,
+        force: Option<&str>,
+        receipt: Option<(&str, &str, &Value)>,
+    ) -> Result<Value> {
         let text = bounded_text(&p.text)?;
         let requested = force.or(p.mode.as_deref()).unwrap_or("auto");
         if p.agent_token.is_some() && p.mode.as_deref() == Some("restart") {
             return Err(ThreadsError::invalid("agents cannot restart threads"));
         }
         if requested == "restart" {
-            return self.interrupt(&p.thread_id, Some(text), "restart");
+            return self.interrupt(&p.thread_id, Some(text), "restart", receipt);
         }
         let running = self
             .driving
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&p.thread_id);
-        let mut out = self.tx(|tx| {
+        let mut out = self.delivery_tx(receipt, |tx| {
             let mut row = load_thread(tx, &p.thread_id)?;
             let sender = self.message_sender(tx, p.agent_token.as_ref(), &row)?;
             guard_live(&row)?;
@@ -961,7 +1008,7 @@ impl Threads {
             Some(t) => Some(bounded_text(t)?),
             None => None,
         };
-        self.interrupt(&p.thread_id, text, "interrupt")
+        self.interrupt(&p.thread_id, text, "interrupt", None)
     }
 
     /// Seals the active attempt (`superseded`), bumps the generation so a late result is
@@ -971,8 +1018,9 @@ impl Threads {
         thread_id: &str,
         text: Option<String>,
         mode_reported: &str,
+        receipt: Option<(&str, &str, &Value)>,
     ) -> Result<Value> {
-        let out = self.tx(|tx| {
+        let out = self.delivery_tx(receipt,|tx| {
             let mut row = load_thread(tx, thread_id)?;
             guard_live(&row)?;
             row.generation += 1;

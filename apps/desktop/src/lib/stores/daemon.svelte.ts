@@ -12,6 +12,19 @@ import { i18n } from "../i18n/i18n.svelte";
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
 import type { StudioConfig } from "../config/studio";
+import {
+  extractRemoteTransportSettings,
+  normalizeDeviceList,
+  normalizePairingInvitation,
+  normalizePendingList,
+  normalizeRemoteStatus,
+  sortDevices,
+  type PairedDevice,
+  type PairingInvitation,
+  type PendingPairingRequest,
+  type RemoteStatus,
+  type RemoteTransportSettings,
+} from "../devices/model";
 import { obj } from "../ipc/daemon-ops";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
@@ -70,6 +83,9 @@ export class DaemonStore {
   );
   /** True when attached to a real tammad. */
   isLive = $derived(this.connection.phase === "connected" && this.state.live?.state === "connected");
+  activeDevices = $derived(sortDevices(this.state.pairedDevices).filter((d) => d.status !== "revoked"));
+  revokedDevices = $derived(sortDevices(this.state.pairedDevices).filter((d) => d.status === "revoked"));
+  pendingPairingCount = $derived(this.state.pendingPairings.length);
 
   chatProjectId = $derived(this.state.activeProjectId ?? (this.isLive ? "default" : null));
 
@@ -154,7 +170,17 @@ export class DaemonStore {
 
   private flush(batch: DaemonEvent[]): void {
     const effects = applyBatch(this.state, batch);
-    for (const effect of effects) for (const l of this.listeners) l(effect);
+    let hydratePending = false;
+    for (const effect of effects) {
+      if (effect.type === "device_pairing_requested") hydratePending = true;
+      for (const l of this.listeners) l(effect);
+    }
+    if (hydratePending && this.transport) {
+      // Event-triggered single RPC to obtain the 4-char SAS and expiry (omitted from content-free DCB events).
+      void this.loadPendingPairings().catch(() => {
+        // Keep the pending shell row if the RPC transiently fails.
+      });
+    }
   }
 
   // ---------------------------------------------------------------- commands
@@ -220,6 +246,127 @@ export class DaemonStore {
       ...this.state.agentMessaging,
       ...(key === "enabled" ? { enabled: value } : { crossProject: value }),
     };
+    return result;
+  }
+
+  // -- Epic D7 mobile companion pairing & device management -------------------
+
+  async loadRemoteSettings(): Promise<RemoteTransportSettings> {
+    let raw: unknown;
+    try {
+      raw = await this.request("daemon_call", { op: { op: "remote_config_get" } });
+    } catch {
+      raw = await this.request("daemon_call", { op: { op: "config_resolve" } });
+    }
+    const next = extractRemoteTransportSettings(raw);
+    this.state.remoteSettings = next;
+    return next;
+  }
+
+  async setRemoteSetting(
+    path: "remote.lan.enabled" | "remote.relay.enabled" | "remote.relay.url",
+    value: boolean | string,
+  ): Promise<unknown> {
+    const current = this.state.remoteSettings;
+    const next: RemoteTransportSettings = {
+      ...current,
+      ...(path === "remote.lan.enabled" && typeof value === "boolean" ? { lanEnabled: value } : {}),
+      ...(path === "remote.relay.enabled" && typeof value === "boolean" ? { relayEnabled: value } : {}),
+      ...(path === "remote.relay.url" && typeof value === "string" ? { relayUrl: value } : {}),
+    };
+    let result: unknown;
+    try {
+      const trimmedUrl = next.relayUrl.trim();
+      result = await this.request("daemon_call", {
+        op: {
+          op: "remote_config_set",
+          lan_enabled: next.lanEnabled,
+          ...(next.lanBind ? { lan_bind: next.lanBind } : {}),
+          ...(next.lanPort !== undefined ? { lan_port: next.lanPort } : {}),
+          relay_enabled: next.relayEnabled,
+          ...(trimmedUrl ? { relay_url: trimmedUrl } : {}),
+        },
+      });
+      const updated = extractRemoteTransportSettings(result);
+      this.state.remoteSettings = {
+        ...next,
+        ...updated,
+        relayUrl: path === "remote.relay.url" && trimmedUrl === "" ? "" : updated.relayUrl,
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!/unknown method|not found|unsupported/i.test(msg)) throw e;
+      result = await this.request("daemon_call", {
+        op: { op: "config_set_local", path, value },
+      });
+      this.state.remoteSettings = next;
+    }
+    void this.loadRemoteStatus().catch(() => {});
+    return result;
+  }
+
+  async loadDevices(): Promise<PairedDevice[]> {
+    const raw = await this.request("daemon_call", { op: { op: "device_list" } });
+    const list = normalizeDeviceList(raw);
+    this.state.pairedDevices = list;
+    return list;
+  }
+
+  async loadPendingPairings(): Promise<PendingPairingRequest[]> {
+    const raw = await this.request("daemon_call", { op: { op: "device_pair_pending" } });
+    const list = normalizePendingList(raw);
+    this.state.pendingPairings = list;
+    return list;
+  }
+
+  async loadRemoteStatus(): Promise<RemoteStatus | null> {
+    const raw = await this.request("daemon_call", { op: { op: "remote_status" } });
+    const status = normalizeRemoteStatus(raw);
+    this.state.remoteStatus = status;
+    return status;
+  }
+
+  async startDevicePairing(ttlMs?: number): Promise<PairingInvitation> {
+    const raw = await this.request("daemon_call", {
+      op: ttlMs === undefined ? { op: "device_pair_start" } : { op: "device_pair_start", ttl_ms: ttlMs },
+    });
+    const inv = normalizePairingInvitation(raw);
+    if (!inv) throw new Error("Daemon returned an invalid pairing invitation.");
+    return inv;
+  }
+
+  async approveDevicePairing(requestId: string, sas?: string): Promise<unknown> {
+    const result = await this.request("daemon_call", {
+      op: sas ? { op: "device_pair_approve", request_id: requestId, sas } : { op: "device_pair_approve", request_id: requestId },
+    });
+    this.state.pendingPairings = this.state.pendingPairings.filter((p) => p.requestId !== requestId);
+    await Promise.all([
+      this.loadDevices().catch(() => {}),
+      this.loadPendingPairings().catch(() => {}),
+    ]);
+    return result;
+  }
+
+  async rejectDevicePairing(requestId: string): Promise<unknown> {
+    const result = await this.request("daemon_call", {
+      op: { op: "device_pair_reject", request_id: requestId },
+    });
+    this.state.pendingPairings = this.state.pendingPairings.filter((p) => p.requestId !== requestId);
+    return result;
+  }
+
+  async revokeDevice(deviceId: string): Promise<unknown> {
+    const result = await this.request("daemon_call", {
+      op: { op: "device_revoke", device_id: deviceId },
+    });
+    const existing = this.state.pairedDevices.find((d) => d.deviceId === deviceId);
+    if (existing) {
+      existing.status = "revoked";
+      existing.revokedAt = Date.now();
+      existing.activeSessions = 0;
+      existing.pushEnabled = false;
+    }
+    await this.loadDevices().catch(() => {});
     return result;
   }
 

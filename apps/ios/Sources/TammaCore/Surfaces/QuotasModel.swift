@@ -40,14 +40,16 @@ public final class QuotasModel {
     nonisolated public static let recoveredBadgeCode = "PROVIDER.QUOTA.RECOVERED"
     nonisolated public static let recoveredBadgeWindow: TimeInterval = 6 * 60 * 60
 
+    public var reportsUsageTotals: Bool
     public var accounts: [ProviderAccount]
     public var kpis: UsageKPIs
     public var modelBreakdown: [ModelUsage]
     public var costLines: [CostLine]
 
-    public init(accounts: [ProviderAccount] = [], kpis: UsageKPIs = .init(tokens: 0, requests: 0, costUSD: 0), modelBreakdown: [ModelUsage] = [], costLines: [CostLine] = []) {
+    public init(accounts: [ProviderAccount] = [], kpis: UsageKPIs? = nil, modelBreakdown: [ModelUsage] = [], costLines: [CostLine] = []) {
         self.accounts = accounts
-        self.kpis = kpis
+        reportsUsageTotals = kpis != nil
+        self.kpis = kpis ?? .init(tokens: 0, requests: 0, costUSD: 0)
         self.modelBreakdown = modelBreakdown
         self.costLines = costLines
     }

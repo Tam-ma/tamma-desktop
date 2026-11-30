@@ -134,7 +134,19 @@ export type DaemonOp =
   | { op: "brain_login_start"; label?: string }
   | { op: "brain_login_status"; login_id?: string }
   | { op: "brain_login_cancel"; login_id?: string }
-  | { op: "brain_logout" };
+  | { op: "brain_logout" }
+  // Epic D7 mobile companion pairing & device management (tamma-saqr)
+  | { op: "saqr_status" }
+  | { op: "saqr_host_bundle" }
+  | { op: "remote_status" }
+  | { op: "remote_config_get" }
+  | { op: "remote_config_set"; lan_enabled: boolean; lan_bind?: string; lan_port?: number; relay_enabled: boolean; relay_url?: string }
+  | { op: "device_pair_start"; ttl_ms?: number }
+  | { op: "device_pair_pending" }
+  | { op: "device_pair_approve"; request_id: string; sas?: string }
+  | { op: "device_pair_reject"; request_id: string }
+  | { op: "device_list" }
+  | { op: "device_revoke"; device_id: string };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 

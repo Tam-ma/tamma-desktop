@@ -3,14 +3,18 @@ package app.tamma.companion.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.layout.AnimatedPane
 import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffold
@@ -34,11 +38,13 @@ import app.tamma.companion.ui.fold.BookFoldScaffold
 import app.tamma.companion.ui.fold.TabletopFoldScaffold
 import app.tamma.companion.ui.icons.TammaIcons
 import app.tamma.companion.ui.screens.AutonomyDialControl
+import app.tamma.companion.ui.screens.ChangedFilesInspector
 import app.tamma.companion.ui.screens.DecisionActions
 import app.tamma.companion.ui.screens.DecisionDetail
 import app.tamma.companion.ui.screens.DiffReader
 import app.tamma.companion.ui.screens.InboxList
 import app.tamma.companion.ui.screens.OrcComposer
+import app.tamma.companion.ui.screens.OrcInspector
 import app.tamma.companion.ui.screens.OrcThreadDetail
 import app.tamma.companion.ui.screens.OrcThreadList
 import app.tamma.companion.ui.screens.OrcTranscript
@@ -89,11 +95,11 @@ fun CompanionApp(vm: CompanionViewModel) {
             ) {
                 when (layout) {
                     is AdaptiveLayoutState.CompactSinglePane -> CompactContent(vm)
-                    is AdaptiveLayoutState.ExpandedDualPane -> ExpandedContent(vm)
+                    is AdaptiveLayoutState.ExpandedDualPane -> ExpandedContent(vm, layout)
                     is AdaptiveLayoutState.BookPosture -> BookFoldScaffold(
                         layout,
                         start = { ListPane(vm) },
-                        end = { DetailPane(vm) },
+                        end = { DetailWithInspector(vm, showInspector = layout.rightPaneWidthDp >= 520) },
                     )
                     is AdaptiveLayoutState.TabletopPosture -> TabletopFoldScaffold(
                         layout,
@@ -116,12 +122,14 @@ private fun CompactContent(vm: CompanionViewModel) {
 }
 
 /**
- * Unfolded flat / tablet: Material 3 Adaptive list-detail. Quotas use the
- * supporting-pane scaffold (limits main, usage & spend supporting).
+ * Unfolded flat / tablet: Material 3 Adaptive list-detail, adding a third
+ * Inspector column ("Changed files" for diffs, sub-threads for `orc`) on wide
+ * layouts (>= 900 dp) so wide screens show List + Detail + Inspector.
+ * Quotas use the supporting-pane scaffold (limits main, usage & spend supporting).
  */
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
-private fun ExpandedContent(vm: CompanionViewModel) {
+private fun ExpandedContent(vm: CompanionViewModel, layout: AdaptiveLayoutState.ExpandedDualPane) {
     if (vm.session.surface == CompanionSurface.Quotas) {
         val nav = rememberSupportingPaneScaffoldNavigator()
         SupportingPaneScaffold(
@@ -132,13 +140,36 @@ private fun ExpandedContent(vm: CompanionViewModel) {
         )
         return
     }
+    val showInspector = layout.detailPaneWidthDp >= 520
     val nav = rememberListDetailPaneScaffoldNavigator<Any>()
     ListDetailPaneScaffold(
         directive = nav.scaffoldDirective,
         value = nav.scaffoldValue,
         listPane = { AnimatedPane { ListPane(vm) } },
-        detailPane = { AnimatedPane { DetailPane(vm) } },
+        detailPane = { AnimatedPane { DetailWithInspector(vm, showInspector = showInspector) } },
     )
+}
+
+/** Detail pane with optional trailing Inspector column on wide / unfolded layouts. */
+@Composable
+private fun DetailWithInspector(vm: CompanionViewModel, showInspector: Boolean) {
+    val d = app.tamma.companion.domain.foldable.ContinuityController.detailFor(vm.session)
+    if (!showInspector || (d !is Destination.Diff && d !is Destination.Thread)) {
+        DetailPane(vm)
+        return
+    }
+    Row(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxHeight()) {
+            DetailPane(vm)
+        }
+        VerticalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+        Box(Modifier.width(240.dp).fillMaxHeight()) {
+            when (d) {
+                is Destination.Diff -> ChangedFilesInspector(vm)
+                is Destination.Thread -> OrcInspector(vm, d.threadId)
+            }
+        }
+    }
 }
 
 @Composable
