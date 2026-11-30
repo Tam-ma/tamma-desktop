@@ -30,6 +30,8 @@ export interface SettingsPageDef {
   summary: string;
   /** Extra words the settings search matches (lower case). */
   keywords: string;
+  /** Optional experimental launch flag required before this page is visible or reachable. */
+  experimentalFlag?: string;
 }
 
 export interface SettingsSectionDef {
@@ -150,6 +152,19 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
   },
 ];
 
+/** Experimental pages appended only when the host enabled their launch flag. */
+const EXPERIMENTAL_SECTION_PAGES: Readonly<Partial<Record<SettingsSectionId, readonly SettingsPageDef[]>>> = {
+  advanced: [
+    {
+      id: "fast-decisions",
+      label: "Fast decisions (TypeSafe Jev)",
+      summary: "Optional quick choices with your own TypeSafe key, off until you opt in.",
+      keywords: "fast decisions typesafe jev consent key api model size clarity intent triage notifications",
+      experimentalFlag: "jev",
+    },
+  ],
+};
+
 /** Section ids used before the two-level map; still accepted everywhere. */
 const LEGACY_TARGETS: Readonly<Record<string, { section: SettingsSectionId; page: string }>> = {
   general: { section: "appearance", page: "theme" },
@@ -164,16 +179,37 @@ export interface SettingsTarget {
   page: string;
 }
 
-export function settingsSection(id: SettingsSectionId): SettingsSectionDef {
-  const found = SETTINGS_SECTIONS.find((s) => s.id === id);
+function hasFlag(experimental: readonly string[], flag: string): boolean {
+  const wanted = flag.trim().toLowerCase();
+  return experimental.some((f) => f.trim().toLowerCase() === wanted);
+}
+
+/** Visible settings catalog for the active host experimental flags. */
+export function settingsSections(experimental: readonly string[] = []): readonly SettingsSectionDef[] {
+  if (experimental.length === 0) return SETTINGS_SECTIONS;
+  return SETTINGS_SECTIONS.map((section) => {
+    const extras = (EXPERIMENTAL_SECTION_PAGES[section.id] ?? []).filter(
+      (p) => !p.experimentalFlag || hasFlag(experimental, p.experimentalFlag),
+    );
+    return extras.length > 0 ? { ...section, pages: [...section.pages, ...extras] } : section;
+  });
+}
+
+export function settingsSection(id: SettingsSectionId, experimental: readonly string[] = []): SettingsSectionDef {
+  const found = settingsSections(experimental).find((s) => s.id === id);
   if (!found) throw new Error(`unknown settings section: ${id}`);
   return found;
 }
 
-/** Resolve a section (new or legacy id) and optional page to a real page. Unknown values fall back to the first page. */
-export function resolveSettingsTarget(section: string | undefined, page?: string | null): SettingsTarget {
+/** Resolve a section (new or legacy id) and optional page to a real visible page. Unknown or gated values fall back to the first visible page. */
+export function resolveSettingsTarget(
+  section: string | undefined,
+  page?: string | null,
+  experimental: readonly string[] = [],
+): SettingsTarget {
+  const sections = settingsSections(experimental);
   const legacy = section ? LEGACY_TARGETS[section] : undefined;
-  const def = SETTINGS_SECTIONS.find((s) => s.id === (legacy?.section ?? section)) ?? SETTINGS_SECTIONS[0]!;
+  const def = sections.find((s) => s.id === (legacy?.section ?? section)) ?? sections[0]!;
   const wanted = page ?? legacy?.page;
   const pageDef = def.pages.find((p) => p.id === wanted) ?? def.pages[0]!;
   return { section: def.id, page: pageDef.id };
@@ -184,12 +220,12 @@ export interface SettingsSearchHit extends SettingsTarget {
   pageLabel: string;
 }
 
-/** Every page whose section, label, summary or keywords contain all the words typed. */
-export function searchSettings(query: string): SettingsSearchHit[] {
+/** Every visible page whose section, label, summary or keywords contain all the words typed. */
+export function searchSettings(query: string, experimental: readonly string[] = []): SettingsSearchHit[] {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];
   const hits: SettingsSearchHit[] = [];
-  for (const s of SETTINGS_SECTIONS) {
+  for (const s of settingsSections(experimental)) {
     for (const p of s.pages) {
       const hay = `${s.label} ${p.label} ${p.summary} ${p.keywords}`.toLowerCase();
       if (words.every((w) => hay.includes(w))) hits.push({ section: s.id, page: p.id, sectionLabel: s.label, pageLabel: p.label });

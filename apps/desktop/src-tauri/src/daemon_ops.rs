@@ -694,6 +694,24 @@ pub enum DaemonOp {
     DeviceRevoke {
         device_id: String,
     },
+    // -- Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs) ---------
+    // Write/delete/presence only; there is deliberately no key readback op.
+    DecisionKeySet {
+        key: DecisionKeyInput,
+    },
+    DecisionKeyClear {},
+    DecisionKeyCheck {},
+}
+
+/// Redacted wrapper for a TypeSafe decision API key so Debug logs never leak it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct DecisionKeyInput(String);
+
+impl std::fmt::Debug for DecisionKeyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DecisionKey([REDACTED])")
+    }
 }
 
 /// Human / environment signals the Desktop observes (`tamma_computer_use::HumanSignal`).
@@ -2314,6 +2332,17 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("deviceId".into(), json!(id("device_id", device_id)?));
             "device.revoke"
         }
+        DaemonOp::DecisionKeySet { key } => {
+            let trimmed = key.0.trim();
+            if trimmed.is_empty() || trimmed.len() > 2_048 || trimmed.chars().any(char::is_control)
+            {
+                return Err(bad("decision key must be 1-2048 printable characters"));
+            }
+            m.insert("key".into(), json!(trimmed));
+            "decision.key.set"
+        }
+        DaemonOp::DecisionKeyClear {} => "decision.key.clear",
+        DaemonOp::DecisionKeyCheck {} => "decision.key.check",
     };
     Ok((method, Value::Object(m)))
 }
@@ -3540,6 +3569,74 @@ mod tests {
         assert_eq!(method, "provider.routing.chain.set");
         assert_eq!(params["chain"]["scope"]["role"], "researcher");
         assert_eq!(params["additional_chains"].as_array().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn decision_key_ops_map_validate_and_redact_secrets() {
+        let secret = "fixture-not-a-real-key-one";
+        let set_op = op(json!({ "op": "decision_key_set", "key": format!("  {secret}  ") }))
+            .expect("decision_key_set must parse");
+        let debug_repr = format!("{set_op:?}");
+        assert!(
+            !debug_repr.contains(secret),
+            "Debug formatting must never echo the decision key: {debug_repr}"
+        );
+        assert!(debug_repr.contains("[REDACTED]"));
+
+        let (method, params) = plan(&set_op).expect("valid key must plan");
+        assert_eq!(method, "decision.key.set");
+        assert_eq!(params["key"], secret);
+
+        for invalid in ["   ", "bad\nsecret_value_123", &"x".repeat(2_049)] {
+            let parsed = op(json!({ "op": "decision_key_set", "key": invalid })).unwrap();
+            let err = plan(&parsed).expect_err("invalid decision key must be rejected");
+            assert!(
+                !err.message.contains("secret_value_123") && !err.message.contains(invalid),
+                "validation error must never echo secret input"
+            );
+        }
+
+        let (check_method, check_params) =
+            plan(&op(json!({ "op": "decision_key_check" })).unwrap()).unwrap();
+        assert_eq!(check_method, "decision.key.check");
+        assert_eq!(check_params, json!({}));
+
+        let (clear_method, clear_params) =
+            plan(&op(json!({ "op": "decision_key_clear" })).unwrap()).unwrap();
+        assert_eq!(clear_method, "decision.key.clear");
+        assert_eq!(clear_params, json!({}));
+
+        let consent = op(json!({
+            "op": "config_set_local",
+            "path": "decisions.consent",
+            "value": true,
+        }))
+        .unwrap();
+        let (cm, cp) = plan(&consent).unwrap();
+        assert_eq!(cm, "config.set_local");
+        assert_eq!(cp["path"], "decisions.consent");
+        assert_eq!(cp["value"], json!(true));
+        assert!(cp.get("repo_path").is_none());
+
+        let policy = op(json!({
+            "op": "config_set_local",
+            "path": "decisions.P3",
+            "value": {
+                "mode": "observe",
+                "thresholds": {},
+                "deadline_ms": 1500,
+                "retry_budget": 1,
+                "role_models": {
+                    "implementer": { "small": "claude-haiku", "large": "claude-sonnet" }
+                }
+            },
+        }))
+        .unwrap();
+        let (pm, pp) = plan(&policy).unwrap();
+        assert_eq!(pm, "config.set_local");
+        assert_eq!(pp["path"], "decisions.P3");
+        assert_eq!(pp["value"]["mode"], "observe");
+        assert!(pp.get("repo_path").is_none());
     }
 }
 

@@ -47,6 +47,11 @@ import {
 } from "../devices/model";
 import type { ContextWindow } from "../usage/limits";
 import type { UsageRecord } from "../usage/model";
+import {
+  defaultFastDecisionSettings,
+  type DecisionEvaluationRecord,
+  type FastDecisionSettings,
+} from "../decisions/fast-decisions";
 import { applyStoredEvents, syncQuotaPill } from "./projection";
 
 /** Renderer-side caps; older history pages in from the daemon on demand. */
@@ -56,6 +61,7 @@ export const MAX_SUBTHREAD_LINES = 5_000;
 export const MAX_USAGE_RECORDS = 50_000;
 export const MAX_CHECKPOINTS = 500;
 export const MAX_POLICY_HISTORY = 200;
+export const MAX_DECISION_EVALUATIONS = 100;
 
 export type RightTab = "lawh" | "browser" | "simulator" | "diff";
 
@@ -110,6 +116,12 @@ export interface DaemonState {
   threadTitles: Record<string, string>;
   /** Local catalog settings under `agents.messaging` (`config.set_local`). */
   agentMessaging: AgentMessagingSettings;
+  /** Daemon-wide fast decision settings (`decisions.consent`, `decisions.P1`..`P7`). */
+  fastDecisions: FastDecisionSettings;
+  /** Whether a TypeSafe key is saved in the OS keychain (`null` until checked; never holds the key). */
+  fastDecisionKeyPresent: boolean | null;
+  /** Recent local decision evaluations (`DECISION.EVALUATE.COMPLETED`), chronological. */
+  decisionEvaluations: DecisionEvaluationRecord[];
   /** Epic D7 paired mobile devices projected from `device.list` and `DEVICE.*` events. */
   pairedDevices: PairedDevice[];
   /** Pending mobile pairing requests (`device.pair.pending` + `DEVICE.PAIRING.*`). */
@@ -159,6 +171,9 @@ export function initialDaemonState(): DaemonState {
     unreadAgentMessages: {},
     threadTitles: {},
     agentMessaging: { ...DEFAULT_AGENT_MESSAGING_SETTINGS },
+    fastDecisions: defaultFastDecisionSettings(),
+    fastDecisionKeyPresent: null,
+    decisionEvaluations: [],
     pairedDevices: [],
     pendingPairings: [],
     remoteStatus: null,

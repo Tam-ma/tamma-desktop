@@ -9,6 +9,7 @@ import type { PolicyChange } from "../ipc/types";
 import type { RightTab } from "./reducer";
 
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
+import { i18n } from "../i18n/i18n.svelte";
 
 export type DockMode = "open" | "collapsed" | "maximized";
 export type DockPanel = "threads" | "terminal" | "tree";
@@ -336,7 +337,7 @@ export class UiStore {
    * page that is already showing closes Settings, so launchers work as toggles.
    */
   openSettings(section: SettingsSection = "providers", page?: string): void {
-    const target = resolveSettingsTarget(section, page);
+    const target = resolveSettingsTarget(section, page, i18n.experimental);
     if (this.settingsOpen && this.settingsSection === target.section && (page === undefined || this.settingsPage === target.page)) {
       this.view = "orc";
       return;
@@ -346,14 +347,14 @@ export class UiStore {
 
   /** Go to a Settings page without the toggle behaviour (navigation inside Settings, deep links). */
   showSettings(section: SettingsSection, page?: string): void {
-    const target = resolveSettingsTarget(section, page);
+    const target = resolveSettingsTarget(section, page, i18n.experimental);
     this.settingsSection = target.section;
     this.settingsPage = target.page;
     this.view = "preferences";
   }
 
   setSettingsSection(section: SettingsSection, page?: string): void {
-    const target = resolveSettingsTarget(section, page);
+    const target = resolveSettingsTarget(section, page, i18n.experimental);
     this.settingsSection = target.section;
     this.settingsPage = target.page;
   }

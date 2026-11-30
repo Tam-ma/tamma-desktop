@@ -12,6 +12,14 @@ export interface DiffCursorWire {
 
 export interface SettingsEntry { instance_id: string; model: string }
 export interface SettingsOrder { role: string; entries: SettingsEntry[] }
+export interface DecisionRoleModelPairWire { small: string; large: string }
+export interface DecisionPointPolicyWire {
+  mode: "off" | "observe" | "recommend" | "act";
+  thresholds: Record<string, number>;
+  deadline_ms: number;
+  retry_budget: number;
+  role_models?: Record<string, DecisionRoleModelPairWire>;
+}
 export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
@@ -104,7 +112,7 @@ export type DaemonOp =
   | { op: "config_layers"; repo_path?: string }
   | { op: "config_validate"; content: string; json?: boolean; repo_path?: string }
   | { op: "config_provenance"; path: string; repo_path?: string }
-  | { op: "config_set_local"; path: string; value: boolean | number | string | import("../config/studio").StudioConfig; repo_path?: string; scope?: string; expected_generation?: number }
+  | { op: "config_set_local"; path: string; value: boolean | number | string | import("../config/studio").StudioConfig | DecisionPointPolicyWire; repo_path?: string; scope?: string; expected_generation?: number }
   | { op: "import_legacy"; archive_path: string; dry_run?: boolean }
   | { op: "import_status"; import_id?: string }
   | { op: "import_reauth_complete"; requirement_id: string }
@@ -163,7 +171,11 @@ export type DaemonOp =
   | { op: "device_pair_approve"; request_id: string; sas?: string }
   | { op: "device_pair_reject"; request_id: string }
   | { op: "device_list" }
-  | { op: "device_revoke"; device_id: string };
+  | { op: "device_revoke"; device_id: string }
+  // Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs; write/delete/check only)
+  | { op: "decision_key_set"; key: string }
+  | { op: "decision_key_clear" }
+  | { op: "decision_key_check" };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 

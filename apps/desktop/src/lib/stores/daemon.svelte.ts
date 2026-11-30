@@ -24,6 +24,13 @@ import {
   type RemoteStatus,
   type RemoteTransportSettings,
 } from "../devices/model";
+import {
+  extractFastDecisionSettings,
+  toPointPolicyWire,
+  type DecisionPointId,
+  type DecisionPointPolicy,
+  type FastDecisionSettings,
+} from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { asStudioConfig, plainDecisionSummary, pushThread } from "./projection";
 import { i18n } from "../i18n/i18n.svelte";
@@ -117,6 +124,7 @@ export class DaemonStore {
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;
   private starting: Promise<void> | null = null;
+  private fastDecisionWriteQueue: Promise<unknown> = Promise.resolve();
   private batcher: EventBatcher<DaemonEvent>;
   private listeners = new Set<EffectListener>();
   /** Number of live transport subscriptions; must never exceed 1. */
@@ -313,6 +321,93 @@ export class DaemonStore {
       ...(key === "enabled" ? { enabled: value } : { crossProject: value }),
     };
     return result;
+  }
+
+  // -- Epic D12 fast structured decisions (TypeSafe Jev) ----------------------
+
+  private enqueueFastDecisionWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.fastDecisionWriteQueue.then(task, task);
+    this.fastDecisionWriteQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async loadFastDecisionSettings(): Promise<FastDecisionSettings> {
+    const raw = await this.request("daemon_call", { op: { op: "config_resolve" } });
+    const next = extractFastDecisionSettings(raw);
+    this.state.fastDecisions = next;
+    return next;
+  }
+
+  async checkFastDecisionKey(): Promise<boolean> {
+    const raw = await this.request("daemon_call", { op: { op: "decision_key_check" } });
+    const present = b(obj(raw)["present"]);
+    this.state.fastDecisionKeyPresent = present;
+    return present;
+  }
+
+  async setFastDecisionKey(key: string): Promise<boolean> {
+    const raw = await this.request("daemon_call", { op: { op: "decision_key_set", key } });
+    const present = b(obj(raw)["present"]);
+    this.state.fastDecisionKeyPresent = present;
+    return present;
+  }
+
+  async clearFastDecisionKey(): Promise<boolean> {
+    const raw = await this.request("daemon_call", { op: { op: "decision_key_clear" } });
+    const present = b(obj(raw)["present"]);
+    this.state.fastDecisionKeyPresent = present;
+    return present;
+  }
+
+  async setFastDecisionConsent(consent: boolean): Promise<FastDecisionSettings> {
+    return this.enqueueFastDecisionWrite(async () => {
+      const result = await this.request("daemon_call", {
+        op: { op: "config_set_local", path: "decisions.consent", value: consent },
+      });
+      const gen = obj(result)["generation"];
+      const next: FastDecisionSettings = {
+        ...this.state.fastDecisions,
+        consent,
+        generation: typeof gen === "number" && Number.isFinite(gen) ? gen : this.state.fastDecisions.generation,
+      };
+      this.state.fastDecisions = next;
+      return next;
+    });
+  }
+
+  async setFastDecisionPoint(
+    pointId: DecisionPointId,
+    policy: DecisionPointPolicy,
+  ): Promise<FastDecisionSettings> {
+    return this.enqueueFastDecisionWrite(async () => {
+      if (policy.mode !== "off" && !this.state.fastDecisions.consent) {
+        throw new Error("Accept consent before enabling a decision point.");
+      }
+      const wire = toPointPolicyWire(pointId, policy);
+      const result = await this.request("daemon_call", {
+        op: { op: "config_set_local", path: `decisions.${pointId}`, value: wire },
+      });
+      const gen = obj(result)["generation"];
+      const next: FastDecisionSettings = {
+        ...this.state.fastDecisions,
+        points: {
+          ...this.state.fastDecisions.points,
+          [pointId]: {
+            mode: policy.mode,
+            thresholds: { ...policy.thresholds },
+            deadline_ms: wire.deadline_ms,
+            retry_budget: wire.retry_budget,
+            role_models: pointId === "P3" ? { ...policy.role_models } : {},
+          },
+        },
+        generation: typeof gen === "number" && Number.isFinite(gen) ? gen : this.state.fastDecisions.generation,
+      };
+      this.state.fastDecisions = next;
+      return next;
+    });
   }
 
   // -- Epic D7 mobile companion pairing & device management -------------------

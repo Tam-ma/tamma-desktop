@@ -32,7 +32,15 @@ import {
   type RemoteRouteKind,
 } from "../devices/model";
 import {
+  DECISION_MODES,
+  defaultFastDecisionSettings,
+  type DecisionAnswer,
+  type DecisionEvaluationRecord,
+  type DecisionMode,
+} from "../decisions/fast-decisions";
+import {
   MAX_CHECKPOINTS,
+  MAX_DECISION_EVALUATIONS,
   MAX_USAGE_RECORDS,
   recordAgentMessageInbound,
   recordAgentMessageSent,
@@ -102,6 +110,8 @@ export const PROJECTED_TYPES = [
   "DEVICE.ACCESS.RESTORED",
   "REMOTE.INVITATION.CREATED",
   "REMOTE.ROUTE.SELECTED",
+  "DECISION.EVALUATE.COMPLETED",
+  "PROVIDER_FAILOVER.SELECT.SUCCEEDED",
 ] as const;
 
 /** Raw events kept for the DCB log view; projections hold the real state. */
@@ -861,6 +871,18 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         reportedUsd: num(usage, "cost_usd"),
       });
       if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);
+      if (account !== "TypeSafe/Jev" && ev.correlation_id) {
+        const match = [...state.decisionEvaluations]
+          .reverse()
+          .find((d) => d.correlationId === ev.correlation_id && d.pointId === "P3");
+        if (match) {
+          match.outcome = {
+            ...match.outcome,
+            actualModel: match.outcome?.actualModel ?? model,
+            ...(str(p, "why_this_model") ? { whyThisModel: str(p, "why_this_model") } : {}),
+          };
+        }
+      }
       return;
     }
     case "WORKFLOW.EFFECT.COMPLETED": {
@@ -976,6 +998,81 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       state.deviceSyncVersion += 1;
       return;
     }
+    case "DECISION.EVALUATE.COMPLETED": {
+      const pointId = str(p, "point_id");
+      if (!pointId) return;
+      const id = ev.event_id || ev.seq;
+      if (state.decisionEvaluations.some((d) => d.id === id)) return;
+      const rawAnswers = obj(p["answers"]);
+      const answers: Record<string, DecisionAnswer> = {};
+      for (const [qName, rawAns] of Object.entries(rawAnswers)) {
+        const a = obj(rawAns);
+        const kind = str(a, "type");
+        if (kind === "noul") {
+          const noul = num(a, "noul");
+          if (noul !== null) answers[qName] = { type: "noul", noul };
+        } else if (kind === "choice") {
+          const choice = str(a, "choice");
+          const confidence = num(a, "confidence");
+          if (choice && confidence !== null) {
+            const probabilities: Record<string, number> = {};
+            for (const [k, v] of Object.entries(obj(a["probabilities"]))) {
+              if (typeof v === "number" && Number.isFinite(v)) probabilities[k] = v;
+            }
+            answers[qName] = { type: "choice", choice, confidence, probabilities };
+          }
+        } else if (kind === "score") {
+          const score = num(a, "score");
+          const confidence = num(a, "confidence");
+          if (score !== null && confidence !== null) {
+            const probabilities: Record<string, number> = {};
+            for (const [k, v] of Object.entries(obj(a["probabilities"]))) {
+              if (typeof v === "number" && Number.isFinite(v)) probabilities[k] = v;
+            }
+            answers[qName] = { type: "score", score, confidence, probabilities };
+          }
+        }
+      }
+      const mode: DecisionMode = oneOf(p["mode"], DECISION_MODES) ?? "off";
+      const record: DecisionEvaluationRecord = {
+        id,
+        at: at(ev),
+        correlationId: ev.correlation_id || str(p, "operation_id"),
+        pointId,
+        mode,
+        answers,
+        chosenAction: str(p, "chosen_action") ?? "baseline",
+        engine: str(p, "engine") ?? "rules",
+        fallbackReason: str(p, "fallback_reason"),
+        model: str(p, "model"),
+        latencyMs: num(p, "latency_ms") ?? 0,
+        inputTokens: num(p, "input_tokens") ?? 0,
+        costUsd: num(p, "cost_usd") ?? 0,
+      };
+      state.decisionEvaluations.push(record);
+      if (state.decisionEvaluations.length > MAX_DECISION_EVALUATIONS) {
+        state.decisionEvaluations.splice(0, state.decisionEvaluations.length - MAX_DECISION_EVALUATIONS);
+      }
+      return;
+    }
+    case "PROVIDER_FAILOVER.SELECT.SUCCEEDED": {
+      const opId = str(p, "operation_id") ?? ev.correlation_id;
+      if (!opId) return;
+      const model = str(p, "model") ?? str(p, "selected_model");
+      const why = str(p, "why_this_model");
+      if (!model && !why) return;
+      const match = [...state.decisionEvaluations]
+        .reverse()
+        .find((d) => d.correlationId === opId && d.pointId === "P3");
+      if (match) {
+        match.outcome = {
+          ...match.outcome,
+          ...(model ? { actualModel: model } : {}),
+          ...(why ? { whyThisModel: why } : {}),
+        };
+      }
+      return;
+    }
     default:
       // WORKSPACE.DIFF.CAPTURED carries blob refs resolved by D5-4's diff reader;
       // unrecognised types stay visible in the DCB log only.
@@ -1019,6 +1116,9 @@ export function resetLiveProjection(state: DaemonState): void {
   state.unreadAgentMessages = {};
   state.threadTitles = {};
   state.agentMessaging = { ...DEFAULT_AGENT_MESSAGING_SETTINGS };
+  state.fastDecisions = defaultFastDecisionSettings();
+  state.fastDecisionKeyPresent = null;
+  state.decisionEvaluations = [];
   state.pairedDevices = [];
   state.pendingPairings = [];
   state.remoteStatus = null;

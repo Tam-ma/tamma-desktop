@@ -7,7 +7,7 @@
   import { isHandoffId } from "../../shell/handoff";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
-  import { SETTINGS_SECTIONS } from "../../settings/pages";
+  import { settingsSections } from "../../settings/pages";
   import { VERBOSITIES, announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { reversible } from "../../reversible/actions.svelte";
@@ -32,7 +32,7 @@
     const out: PaletteItem[] = [
       { id: "check-updates", group: "Settings", label: i18n.t("updates.check"), run: () => { ui.showSettings("updates"); void updates.check(); } },
       // Every Settings page is reachable by name; the list comes from the same map as the Settings sidebar.
-      ...SETTINGS_SECTIONS.flatMap((s) => s.pages.map((p) => ({
+      ...settingsSections(i18n.experimental).flatMap((s) => s.pages.map((p) => ({
         id: `settings-${s.id}-${p.id}`,
         group: "Settings",
         label: s.pages.length > 1 ? `Settings · ${s.label} · ${p.label}` : `Settings · ${s.label}`,

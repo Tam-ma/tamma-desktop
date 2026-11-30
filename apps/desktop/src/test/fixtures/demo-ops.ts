@@ -51,6 +51,7 @@ export class DemoOps {
   private generation = 4;
   private answerSeqCounter = 0;
   private localConfig = new Map<string, unknown>();
+  private decisionKeyPresent = false;
   private orders: import("../../lib/ipc/daemon-ops").SettingsOrder[] = [];
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
@@ -258,6 +259,13 @@ export class DemoOps {
         this.merged.add(op.thread_id);
         return { thread_id: op.thread_id, merged: true };
       case "config_resolve": {
+        const defaultPoint = () => ({ mode: "off", thresholds: {}, deadline_ms: 1500, retry_budget: 1 });
+        const decisions: Record<string, unknown> = {
+          consent: this.localConfig.get("decisions.consent") ?? false,
+        };
+        for (const id of ["P1", "P2", "P3", "P4", "P5", "P6", "P7"]) {
+          decisions[id] = this.localConfig.get(`decisions.${id}`) ?? defaultPoint();
+        }
         const value: Record<string, unknown> = {
           agents: {
             messaging: {
@@ -265,6 +273,7 @@ export class DemoOps {
               cross_project: this.localConfig.get("agents.messaging.cross_project") ?? false,
             },
           },
+          decisions,
           remote: {
             lan: {
               enabled: this.localConfig.get("remote.lan.enabled") ?? false,
@@ -411,6 +420,15 @@ export class DemoOps {
         throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");
       case "device_list":
         return { devices: [] };
+      case "decision_key_set":
+        if (!op.key.trim()) throw new TransportError("DAEMON.INVALID_PARAMS", "decision key must not be empty");
+        this.decisionKeyPresent = true;
+        return { present: true };
+      case "decision_key_clear":
+        this.decisionKeyPresent = false;
+        return { present: false };
+      case "decision_key_check":
+        return { present: this.decisionKeyPresent };
     }
   }
 
