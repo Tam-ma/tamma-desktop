@@ -430,3 +430,246 @@ async fn local_pty_lease_semantics_are_unchanged() {
     drop(c);
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn lan_phone_pairs_executes_and_resumes_events() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let home = Home::new();
+    let daemon = start(&home).await;
+    let mut ipc = client(&daemon).await;
+    call(
+        &mut ipc,
+        "remote.config.set",
+        json!({"lan":{"enabled":true,"bind":"127.0.0.1","port":0}}),
+    )
+    .await;
+    let url = tokio::time::timeout(WAIT, async {
+        loop {
+            let status = call(&mut ipc, "remote.status", json!({})).await;
+            if let Some(url) = status["routes"][0]["address"].as_str() {
+                break url.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = connect_async(&url).await.unwrap();
+    macro_rules! exchange {
+        ($op:expr,$body:expr) => {{
+            ws.send(Message::binary([&[$op][..], $body].concat()))
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(WAIT, ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data();
+            assert_eq!(reply[0], $op, "{}", String::from_utf8_lossy(&reply[1..]));
+            reply[1..].to_vec()
+        }};
+    }
+    let bundle: HostKeyBundle = serde_json::from_slice(&exchange!(1, &[])).unwrap();
+    let start = call(&mut ipc, "device.pair.start", json!({})).await;
+    let qr = PairingQr::parse(start["uri"].as_str().unwrap(), now_ms()).unwrap();
+    assert!(qr.routes.iter().any(|r| r.address == url));
+    let phone = DeviceKeys::generate();
+    let pairing = PairingClient::new(&phone, qr, &bundle, "Gateway Phone", "android").unwrap();
+    let (m1, init) = pairing.request(now_ms()).unwrap();
+    let answer = PairingClient::read_response(init, &exchange!(2, &m1)).unwrap();
+    call(
+        &mut ipc,
+        "device.pair.approve",
+        json!({"requestId":answer["requestId"],"sas":pairing.sas()}),
+    )
+    .await;
+    let noise = bytes(&json!(bundle.noise_key)).try_into().unwrap();
+    let (m1, pending) = open_session(&phone, &bundle.host_id, noise, now_ms(), None).unwrap();
+    let mut session = pending.finish(&exchange!(3, &m1)).unwrap();
+    macro_rules! command {
+        ($method:expr,$params:expr) => {{
+            let req = session.command($method, $params, &cid(), now_ms()).unwrap();
+            session.read_reply(&exchange!(4, &req), now_ms()).unwrap()["result"].clone()
+        }};
+    }
+    assert_eq!(command!("remote.ping", json!({}))["ok"], true);
+    let cursor = command!("events.resume", json!({}));
+    let initial = command!(
+        "events.resume",
+        json!({"storeId":cursor["storeId"],"after_seq":cursor["seq"],"subscribe":true})
+    );
+    assert_eq!(initial["snapshot"], false);
+    call(&mut ipc, "device.pair.start", json!({})).await;
+    let push = tokio::time::timeout(WAIT, ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data();
+    assert_eq!(push[0], 5);
+    let update = session.read_reply(&push[1..], now_ms()).unwrap()["result"].clone();
+    assert!(update["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["type"] == "REMOTE.INVITATION.CREATED"));
+    call(&mut ipc, "remote.config.set", json!({})).await;
+    tokio::time::timeout(WAIT, ws.next()).await.unwrap();
+    assert!(connect_async(&url).await.is_err());
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_connects_with_host_proof_and_resyncs_after_disconnect() {
+    use futures_util::{SinkExt, StreamExt};
+    use tamma_saqr::dpop::{verify_proof, VerifyOptions};
+    use tamma_saqr::envelope::*;
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::{
+            handshake::server::{Request, Response},
+            Message,
+        },
+    };
+    let home = Home::new();
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    call(
+        &mut c,
+        "remote.config.set",
+        json!({"relay":{"enabled":true,"url":base}}),
+    )
+    .await;
+    let bundle: HostKeyBundle =
+        serde_json::from_value(call(&mut c, "saqr.host.bundle", json!({})).await).unwrap();
+    let host =
+        tamma_saqr::dpop::jwk_thumbprint(&bytes(&json!(bundle.signing_key)).try_into().unwrap());
+    for generation in 1..=2 {
+        let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        #[allow(clippy::result_large_err)]
+        let check = |req: &Request, res: Response| {
+            assert_eq!(req.uri().query(), Some("role=host"));
+            assert_eq!(req.uri().path(), format!("/v1/hosts/{host}/connect"));
+            let proof = req.headers()["dpop"].to_str().unwrap();
+            let opts = VerifyOptions {
+                method: "GET",
+                url: &format!("{base}{}", req.uri().path()),
+                now_ms: now_ms(),
+                max_age_ms: 60000,
+                max_future_skew_ms: 5000,
+                expected_jkt: Some(&host),
+                expected_nonce: None,
+                expected_ath: None,
+            };
+            verify_proof(proof, &opts).unwrap();
+            assert!(req.headers().contains_key("x-tamma-allowlist-generation"));
+            Ok(res)
+        };
+        let mut ws = accept_hdr_async(stream, check).await.unwrap();
+        ws.send(Message::text(
+            json!({"v":1,"role":"host","t":"hello","generation":generation}).to_string(),
+        ))
+        .await
+        .unwrap();
+        for expected in ["allowlist.sync", "hold.sync"] {
+            let msg = tokio::time::timeout(WAIT, ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap()["t"],
+                expected
+            );
+        }
+        let header = FrameHeader {
+            v: 1,
+            host_id: host.clone(),
+            device_id: "test-phone-id".into(),
+            frame_type: FrameType::Pairing,
+            holdable: false,
+            command_id: None,
+            dedupe_key: None,
+        };
+        ws.send(Message::binary(encode_envelope(&header, &[1]).unwrap()))
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let reply = decode_envelope(&msg).unwrap();
+        assert_eq!(reply.body[0], 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body[1..]).unwrap()["hostId"],
+            bundle.host_id
+        );
+        if generation == 2 {
+            let phone = DeviceKeys::generate();
+            let (request, sas) = pair(&mut c, &phone).await;
+            call(
+                &mut c,
+                "device.pair.approve",
+                json!({"requestId":request,"sas":sas}),
+            )
+            .await;
+            let session = session(&mut c, &phone).await.unwrap();
+            let id = cid();
+            let inner = session
+                .seal_offline(
+                    "orc.prompt",
+                    json!({"text":"queued via relay"}),
+                    &id,
+                    now_ms(),
+                    60_000,
+                )
+                .unwrap();
+            let held = FrameHeader {
+                device_id: phone.device_id.clone(),
+                frame_type: FrameType::Command,
+                holdable: true,
+                command_id: Some(id.clone()),
+                ..header.clone()
+            };
+            for duplicate in [false, true] {
+                ws.send(Message::binary(encode_envelope(&held, &inner).unwrap()))
+                    .await
+                    .unwrap();
+                let mut acknowledged = false;
+                tokio::time::timeout(WAIT, async {
+                    loop {
+                        let msg = ws.next().await.unwrap().unwrap();
+                        if let Message::Text(text) = &msg {
+                            let control: Value = serde_json::from_str(text).unwrap();
+                            if control["t"] == "ack" {
+                                assert_eq!(control["acks"][0]["dedupeKey"], id);
+                                acknowledged = true;
+                            }
+                        }
+                        if let Message::Binary(bytes) = msg {
+                            let outer = decode_envelope(&bytes).unwrap();
+                            let receipt = session.open_receipt(outer.body, now_ms()).unwrap();
+                            assert_eq!(receipt["commandId"], id);
+                            assert_eq!(receipt["duplicate"], duplicate);
+                            assert!(acknowledged);
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        }
+        ws.close(None).await.unwrap();
+    }
+    daemon.shutdown().await;
+}

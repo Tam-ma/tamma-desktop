@@ -437,6 +437,79 @@ impl Saqr {
         self.with_identity(|i| i.host_id().to_owned())
     }
 
+    pub fn gateway_route(&self, kind: RouteKind, address: Option<&str>) -> Result<()> {
+        let mut mem = self.mem()?;
+        if let Some(url) = address {
+            mem.routes.configure(kind, url);
+            mem.routes.report(kind, true, None, self.now())?;
+        } else {
+            mem.routes.remove(kind);
+        }
+        // No healthy candidate is expected when disabling the last transport.
+        let _ = mem.routes.select();
+        Ok(())
+    }
+
+    pub fn close_session(&self, id: &str) {
+        if let Ok(mut mem) = self.mem() {
+            mem.sessions.remove(id);
+        }
+    }
+
+    pub fn relay_handle(&self) -> Result<String> {
+        self.with_identity(|i| jwk_thumbprint(&i.signing_public()))
+    }
+
+    pub fn relay_auth(&self, htu: &str) -> Result<String> {
+        self.with_identity(|i| {
+            crate::dpop::build_proof(
+                i.signing_key(),
+                &crate::dpop::ProofClaims {
+                    htm: "GET",
+                    htu,
+                    now_ms: self.now(),
+                    jti: &random_id::<16>(),
+                    nonce: None,
+                    ath: None,
+                },
+            )
+        })
+    }
+
+    pub fn relay_state(&self) -> Result<(Value, Vec<Value>)> {
+        let conn = self.db()?;
+        let generation = meta_u64(&conn, "allowlist_generation")?;
+        let allowlist = allowlist_sync(&conn, generation)?;
+        let now = self.now();
+        let mut open = conn.prepare(
+            "SELECT token_hash, expires_at FROM invitations
+             WHERE consumed_at IS NULL AND expires_at > ?1 ORDER BY expires_at DESC LIMIT 32",
+        )?;
+        let mut intents = open
+            .query_map([i64_of(now)], |row| {
+                let handle: String = row.get(0)?;
+                let expiry: u64 = row.get(1)?;
+                Ok(json!({"t":"pairing.open","pairingHandle":handle,"expiresAt":expiry}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut approved = conn.prepare(
+            "SELECT i.token_hash,r.device_id,r.jkt FROM invitations i
+             JOIN pairing_requests r USING(invitation_id)
+             JOIN devices d ON d.device_id=r.device_id AND d.jkt=r.jkt
+             WHERE i.expires_at>?1 AND r.status='approved' AND d.status='active' LIMIT 32",
+        )?;
+        let rows = approved.query_map([i64_of(now)], |row| {
+            let handle: String = row.get(0)?;
+            let device: String = row.get(1)?;
+            let jkt: String = row.get(2)?;
+            Ok(json!({"t":"pairing.approve","pairingHandle":handle,"deviceId":device,"jkt":jkt}))
+        })?;
+        for row in rows {
+            intents.push(row?);
+        }
+        Ok((allowlist, intents))
+    }
+
     /// Dispatches one JSON call, then drains the outbox.
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let p = &params;
@@ -673,6 +746,7 @@ impl Saqr {
         Ok(json!({
             "invitationId": invitation_id,
             "uri": qr.encode(),
+            "routes": qr.routes.iter().map(|r| json!({"kind":r.kind,"address":r.address})).collect::<Vec<_>>(),
             "expiresAt": expires_at,
             "ttlMs": ttl,
             "hostId": qr.host_id,
@@ -1118,7 +1192,9 @@ impl Saqr {
     }
 
     fn device_list(&self) -> Result<Value> {
-        let conn = self.db()?;
+        self.device_list_locked(&*self.db()?)
+    }
+    fn device_list_locked(&self, conn: &Connection) -> Result<Value> {
         let devices: Vec<DeviceRow> = {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {DEVICE_COLUMNS} FROM devices ORDER BY approved_at"
@@ -1126,7 +1202,6 @@ impl Saqr {
             let rows = stmt.query_map([], device_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        drop(conn);
         let mem = self.mem()?;
         let items: Vec<Value> = devices
             .iter()
@@ -1390,7 +1465,63 @@ impl Saqr {
             &mut session.transport,
             &serde_json::to_vec(&receipt).unwrap_or_default(),
         )?;
-        Ok(json!({"records": b64url(&encode_records(&records))}))
+        let mut reply = json!({"records":b64url(&encode_records(&records))});
+        if command.method == "events.resume" {
+            reply["subscribed"] = json!(command.params["subscribe"] == true);
+            reply["storeId"] = receipt["result"]["storeId"].clone();
+            reply["seq"] = receipt["result"]["seq"].clone();
+        }
+        Ok(reply)
+    }
+
+    /// Seal the next incremental event page for a previously authenticated subscription.
+    pub fn event_update(
+        &self,
+        id: &str,
+        store_id: &str,
+        after: u64,
+    ) -> Result<Option<(Vec<u8>, String, u64)>> {
+        let executor = self
+            .executor
+            .read()
+            .map_err(|_| poisoned())?
+            .clone()
+            .ok_or_else(|| SaqrError::internal("no executor"))?;
+        if executor
+            .cursor()
+            .is_some_and(|(store, seq)| store == store_id && seq == after)
+        {
+            return Ok(None);
+        }
+        let command = {
+            let mem = self.mem()?;
+            let session = mem.sessions.get(id).ok_or_else(|| {
+                SaqrError::unauthenticated(codes::SESSION_UNKNOWN, "session closed")
+            })?;
+            RemoteCommand {
+                device_id: session.device_id.clone(),
+                generation: session.generation,
+                origin: Origin::Live,
+                method: "events.resume".into(),
+                params: json!({"storeId":store_id,"after_seq":after}),
+                command_id: uuid::Uuid::now_v7().to_string(),
+            }
+        };
+        let receipt = self.commit(&command, self.now())?;
+        let mut mem = self.mem()?;
+        let session = mem
+            .sessions
+            .get_mut(id)
+            .ok_or_else(|| SaqrError::unauthenticated(codes::SESSION_UNKNOWN, "session closed"))?;
+        let result = &receipt["result"];
+        let store = result["storeId"]
+            .as_str()
+            .ok_or_else(|| SaqrError::internal("missing store ID"))?;
+        let seq = result["seq"]
+            .as_u64()
+            .ok_or_else(|| SaqrError::internal("missing event cursor"))?;
+        let records = seal_frame(&mut session.transport, receipt.to_string().as_bytes())?;
+        Ok(Some((encode_records(&records), store.into(), seq)))
     }
 
     /// Generation fence, durable dedup and execution (shared by live and held commands).
@@ -1408,6 +1539,30 @@ impl Saqr {
                 codes::DEVICE_FENCED,
                 "the command targets a fenced device generation",
             ));
+        }
+        let read_result = match command.method.as_str() {
+            "device.list" => Some(self.device_list_locked(&conn)?),
+            "command.status" => {
+                let id = str_param(&command.params, "commandId")?;
+                let stored: Option<String> = conn
+                    .query_row(
+                        "SELECT receipt FROM receipts WHERE device_id=?1 AND command_id=?2",
+                        params![command.device_id, id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let result = stored
+                    .map(|text| serde_json::from_str::<Value>(&text))
+                    .transpose()
+                    .map_err(|_| SaqrError::internal("invalid stored receipt"))?;
+                Some(json!({"receipt":result}))
+            }
+            _ => None,
+        };
+        if let Some(result) = read_result {
+            return Ok(
+                json!({"commandId":command.command_id,"deviceId":command.device_id,"status":"committed","committedAt":now,"duplicate":false,"origin":command.origin,"result":result}),
+            );
         }
         let existing: Option<String> = conn
             .query_row(
@@ -1437,6 +1592,20 @@ impl Saqr {
             "result": result,
             "duplicate": false,
         });
+        if matches!(
+            command.method.as_str(),
+            "events.resume"
+                | "quota.read"
+                | "remote.ping"
+                | "thread.list"
+                | "thread.read"
+                | "workflow.list"
+                | "workflow.read"
+                | "inbox.list"
+                | "diff.read"
+        ) {
+            return Ok(receipt);
+        }
         conn.execute(
             "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now)],

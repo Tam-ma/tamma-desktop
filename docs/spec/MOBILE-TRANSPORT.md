@@ -40,3 +40,30 @@ Upgrade the advertised URL with query role=host (daemon), role=device&deviceId=<
 For live messages call encode_relay_envelope with v=1, hostId from relay URL, deviceId (device signing JWK thumbprint for provisional pairing), frameType=pairing for provisional op 01/02 or command for device op 03/04, holdable=false. Body is the op-prefixed packet above. Decode replies using decode_relay_envelope and consume its body. Response frameType is pairing or response. Envelope layout: ASCII TR, byte 01, u16be routing JSON length (1..2048), JSON, opaque body. Total <= 1 MiB.
 
 For offline orc.prompt/steer only, wrap the complete output of seal_offline in an outer relay envelope with frameType=command, holdable=true and matching commandId/deviceId. The inner sealed envelope addresses the logical host ID. A response envelope containing the sealed receipt is passed by body to open_receipt. Relay delivered means host acknowledgment. Use the authenticated receipt to confirm execution. Other methods require live delivery (REMOTE.LIVE_REQUIRED).
+
+## Desktop gateway settings
+
+Local IPC `remote.config.get {}` returns both sections. `remote.config.set` replaces the complete settings document. Defaults are `{"lan":{"enabled":false,"bind":"0.0.0.0","port":47321},"relay":{"enabled":false,"url":"https://tamma-relay.tamma.workers.dev"}}`. The source of truth is the daemon-wide config catalog. The desktop can use config.resolve and config.set_local with dotted paths such as remote.lan.enabled and no repo_path. Repository-scoped settings do not enable a listener. Settings apply live. Poll remote.status.routes for the active listener's actual address before generating the QR. Port zero chooses a free port. diff.read takes {checkpoint_id} or {worktree_id,turn_id} with optional cursor, layout and max_rows. orc.prompt also accepts {text,project_id?} for the resident orchestrator.
+
+For server-pushed updates, set `subscribe:true` in the encrypted events.resume params. Op 04 returns the initial page. Thereafter op 05 carries an unsolicited encrypted receipt whose result is the next events.resume page. Feed incoming records to read_reply in WebSocket order, including pushes interleaved with command replies. Relay pushes use frameType=event. A subsequent events.resume without subscribe cancels the subscription. Reconnect and resubscribe using the last applied result.storeId and result.seq. Polling clients receive only op 04 replies. quota.read adds the provider budget_status payload under cost.
+
+## Reading results
+
+- Inbox returns tasks and pending_count. Each task carries task_id, revision, state and actionable. Send the displayed revision when responding. Refresh the inbox on a command conflict.
+- thread.list returns threads. thread.read returns thread, messages, outputs, children, attempts and approvals. Messages include message_id, text, state and created_at. Outputs have output_id, kind and payload. Sending to a thread returns the thread_id, selected mode and outcome.
+- workflow.list returns workflows and definitions. workflow.read returns workflow fields, stages, open_bookmarks and pending_tasks. diff.read returns checkpoint_id, layout, files and next_cursor. Pass next_cursor back as cursor until null.
+- quota.read returns accounts and cost. cost contains currency, totals and budgets. device.list returns devices with deviceId, label, platform, status, generation, lastSeenAt, approvedAt and activeSessions.
+- command.status with {commandId} returns {receipt} for a mutation previously committed by this device, or null in the receipt field. This supports reconciliation if a sealed receipt was forwarded while the device was offline.
+
+## Failure handling
+
+| Code | Action |
+|---|---|
+| PAIRING.INVITATION_EXPIRED, PAIRING.INVITATION_USED | Request a fresh QR on the desktop. |
+| PAIRING.HOST_BUNDLE_INVALID, DEVICE.KEY_MISMATCH | Stop and verify the host through the desktop. |
+| SESSION.UNKNOWN, NOISE.DECRYPT_FAILED, FRAME.REASSEMBLY_TIMEOUT | Close the socket, dispose of its Noise state and reconnect with the last applied cursor. |
+| FRAME.TOO_LARGE | Reduce the result page or payload. |
+| DEVICE.REVOKED, DEVICE.GENERATION_FENCED, DEVICE.REPAIR_REQUIRED | End the session and return to the pairing flow. |
+| DPOP.STALE, DPOP.REPLAY | Check the device clock, then create a fresh session and proof. |
+| REMOTE.COMMAND_FAILED | Refresh domain data before deciding whether to retry the command. |
+| HOST_OFFLINE, ALLOWLIST_STALE, PAIRING_UNAVAILABLE (relay) | Retry with backoff and fresh ingress proof, bounded by the invitation deadline when pairing. |
