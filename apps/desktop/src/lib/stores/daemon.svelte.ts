@@ -32,7 +32,7 @@ import {
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
-import { asStudioConfig, pushThread } from "./projection";
+import { asStudioConfig, plainDecisionSummary, pushThread } from "./projection";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
@@ -749,8 +749,12 @@ export class DaemonStore {
       const acct = sOrNull(a["account"]);
       const base = display ?? (driver ? providerLabel(driver) : s(a["instance_id"]));
       const parts = [base];
-      if (acct && acct !== base) parts.push(acct);
-      else if (model) parts.push(model);
+      const baseLower = base.toLowerCase();
+      if (acct && acct.toLowerCase() !== baseLower && !baseLower.includes(acct.toLowerCase()) && !acct.toLowerCase().includes(baseLower)) {
+        parts.push(acct);
+      } else if (!acct && model) {
+        parts.push(model);
+      }
       return parts.join(" ").trim();
     };
     const entries = arr(obj(obj(orderRaw)["chain"])["entries"]).map(obj);
@@ -798,7 +802,7 @@ export class DaemonStore {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
       title: sOrNull(o["title"]) ?? existing?.title ?? id,
-      summary: sOrNull(o["summary"]) ?? existing?.summary ?? "",
+      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? ""),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
       at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,

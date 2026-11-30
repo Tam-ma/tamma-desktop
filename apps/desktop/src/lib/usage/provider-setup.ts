@@ -3,6 +3,7 @@
  * turn approvals. Daemon payloads are untrusted, so every reader is defensive and nothing
  * here ever holds a credential: sign-in happens in the provider's own flow inside tammad.
  */
+import { buildEditApprovalPreview } from "../approvals/edit-preview";
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
 
 export type AuthState = "authenticated" | "required" | "not_needed" | "unknown";
@@ -259,10 +260,12 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const req = obj(p["request"]);
       const requestId = s(req["request_id"]);
       if (!requestId) return [];
-      const summary = summarizeInput(req["input"]);
+      const toolName = s(req["tool_name"], "tool");
+      const editPreview = buildEditApprovalPreview(toolName, req["input"]);
+      const summary = editPreview ? editPreview.summaryPath : summarizeInput(req["input"]);
       const detail = formatApprovalInput(req["input"]) || summary;
       const hint = approvalHint(p["hint"]);
-      return [{ ...(hint ? { hint } : {}), turnId, requestId, toolName: s(req["tool_name"], "tool"), summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      return [{ ...(hint ? { hint } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }

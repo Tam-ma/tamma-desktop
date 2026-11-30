@@ -145,6 +145,30 @@ const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | null =>
   typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : null;
 
+/** Formats a command argv array (e.g. `["npm","run","test"]`) into a plain command string. */
+export function formatCommandArgv(v: unknown): string | null {
+  if (!Array.isArray(v)) return null;
+  const parts = v
+    .filter((x): x is string => typeof x === "string" && x.length > 0)
+    .map((arg) => (/\s/.test(arg) ? JSON.stringify(arg) : arg));
+  return parts.length > 0 ? parts.join(" ") : null;
+}
+
+/** Normalizes legacy persisted titles/summaries so replayed events also read plainly. */
+export function plainFlowTitle(title: string | null): string | null {
+  if (!title) return null;
+  return title === "Issue to merged PR" ? "Fix and merge" : title;
+}
+
+export function plainStageTitle(title: string | null): string | null {
+  if (!title) return null;
+  return title === "Assess ambiguity" ? "Clarity check" : title;
+}
+
+export function plainDecisionSummary(summary: string): string {
+  return summary.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+}
+
 function at(ev: StoredEvent): number {
   const t = Date.parse(ev.recorded_at);
   return Number.isNaN(t) ? Date.now() : t;
@@ -350,6 +374,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const proj = ensureProject(state, id, str(p, "name"));
       if (p["registered"] === true) proj.registered = true;
       proj.name = str(p, "name") ?? proj.name;
+      const repoPath = str(p, "repoPath") ?? str(p, "repo_path") ?? str(p, "path");
+      if (repoPath) proj.repoPath = repoPath;
       proj.branch = str(p, "branch") ?? proj.branch;
       proj.currentTask = str(p, "currentTask") ?? proj.currentTask;
       proj.scratch = bool(p, "scratch") ?? proj.scratch;
@@ -371,12 +397,18 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const proposalId = str(p, "proposalId");
       const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
       const proposal = (p["proposal"] ?? {}) as Payload;
-      const lint = (proposal["input"] as Payload | undefined)?.["lint_command"];
-      const details = [str(p, "flowTitle"), str(proposal, "title"), str(proposal, "brief"), str(proposal, "repo_path")].filter((v): v is string => v !== null);
-      if (Array.isArray(proposal["test_command"])) details.push("Test: " + JSON.stringify(proposal["test_command"]));
-      if (Array.isArray(lint)) details.push("Lint: " + JSON.stringify(lint));
+      const repoPath = str(proposal, "repo_path");
+      if (repoPath) ensureProject(state, projectId).repoPath = repoPath;
+      const lint = proposal["lint_command"] ?? (proposal["input"] as Payload | undefined)?.["lint_command"];
+      const details = [plainFlowTitle(str(p, "flowTitle")), str(proposal, "title"), str(proposal, "brief")].filter(
+        (v): v is string => v !== null,
+      );
+      const testCmd = formatCommandArgv(proposal["test_command"]);
+      if (testCmd) details.push(`Test: ${testCmd}`);
+      const lintCmd = formatCommandArgv(lint);
+      if (lintCmd) details.push(`Lint: ${lintCmd}`);
       const labels: Record<string, string> = {
-        "ORC.TOOL.APPROVAL_REQUIRED": "Approval needed",
+        "ORC.TOOL.APPROVAL_REQUIRED": "Ready to start",
         "ORC.TOOL.DENIED": "Action blocked by your settings",
         "ORC.TOOL.FAILED": "Tamma could not complete the action",
       };
@@ -430,13 +462,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const message = str(fields, "message");
       const failure = message ? { message, code: str(fields, "code") ?? "", details: fields["details"] } : undefined;
       const existing = state.subThreads.find((s) => s.id === id);
+      const stageTitle = plainStageTitle(str(p, "title"));
       if (existing) {
         if (status) existing.status = status;
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
         if (failure) existing.failure = failure;
         else if (status && status !== "error") delete existing.failure;
-        existing.title = str(p, "title") ?? existing.title;
+        existing.title = stageTitle ?? existing.title;
         return;
       }
       const projectId = str(p, "projectId");
@@ -449,7 +482,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(failure ? { failure } : {}),
         ...(str(p,"workflowId") ? {workflowId: String(p["workflowId"])} : {}),
         workflowStage: !!str(p, "workflowId") && !str(p, "parentThreadId"),
-        title: str(p, "title") ?? "",
+        title: stageTitle ?? "",
         status: status ?? "running",
         lines: [],
       });
@@ -649,7 +682,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         id,
         projectId,
         title,
-        summary: str(p, "summary") ?? "",
+        summary: plainDecisionSummary(str(p, "summary") ?? ""),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),

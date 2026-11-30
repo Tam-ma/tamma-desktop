@@ -685,6 +685,9 @@ export const ar: Record<MessageKey, string> = {
   "approval.copy": "نسخ",
   "approval.copied": "تم النسخ",
   "approval.showFull": "عرض الأمر كاملًا",
+  "approval.showFullDiff": "عرض الكل",
+  "approval.showLess": "عرض أقل",
+  "approval.details": "التفاصيل",
   "approval.collapse": "طيّ",
 
   "tasks.emptyTitle": "لا توجد مهام متصلة بعد",
@@ -696,6 +699,7 @@ export const ar: Record<MessageKey, string> = {
   "tasks.connectAction": "ربط متتبّع مهام",
 
   "chat.chooseProvider": "اختر مزوّدًا",
+  "chat.linkBody": "سيُفتح هذا الرابط في متصفحك:",
 
   "decision.feedbackLabel": "ما الذي ينبغي تغييره؟",
   "decision.feedbackPlaceholder": "صف التعديل المطلوب قبل الإرسال…",
@@ -706,4 +710,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.planTestIntent": "التحقق",
   "decision.planDependsOn": "بعد",
   "decision.notFound": "تعذّر العثور على هذا القرار.",
+  "decision.details": "التفاصيل",
+  "decision.confirmDestructive": "هل تؤكد {label}؟",
+  "decision.confirmAction": "تأكيد",
 };

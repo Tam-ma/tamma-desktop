@@ -557,4 +557,88 @@ button:not(:disabled),
     border-radius: var(--radius-card);
     box-shadow: var(--shadow-pop);
   }
+
+  /* Safe Markdown prose in chat replies and review panels. */
+  .md-prose > :first-child {
+    margin-top: 0;
+  }
+  .md-prose > :last-child {
+    margin-bottom: 0;
+  }
+  .md-prose p {
+    margin: 0.45em 0;
+  }
+  .md-prose strong {
+    font-weight: 600;
+  }
+  .md-prose em {
+    font-style: italic;
+  }
+  .md-prose code {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    padding: 0.1em 0.35em;
+    border-radius: 0.3rem;
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-line);
+  }
+  .md-prose pre {
+    margin: 0.6em 0;
+    padding: 0.65rem 0.85rem;
+    overflow-x: auto;
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    border: 1px solid var(--color-line);
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+  }
+  .md-prose pre code {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font-size: inherit;
+  }
+  .md-prose ul,
+  .md-prose ol {
+    margin: 0.45em 0;
+    padding-inline-start: 1.4rem;
+  }
+  .md-prose ul {
+    list-style-type: disc;
+  }
+  .md-prose ol {
+    list-style-type: decimal;
+  }
+  .md-prose li {
+    margin: 0.2em 0;
+  }
+  .md-prose blockquote {
+    margin: 0.5em 0;
+    padding-inline-start: 0.75rem;
+    border-inline-start: 2px solid var(--color-border);
+    color: var(--color-muted);
+  }
+  .md-prose a[href] {
+    color: var(--color-accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+  .md-prose a[href]:hover {
+    color: var(--color-accent-2);
+  }
+  .md-prose h1,
+  .md-prose h2,
+  .md-prose h3,
+  .md-prose h4 {
+    margin: 0.7em 0 0.35em;
+    font-weight: 600;
+    line-height: 1.35;
+  }
+  .md-prose hr {
+    margin: 0.75em 0;
+    border: 0;
+    border-top: 1px solid var(--color-line);
+  }
 }

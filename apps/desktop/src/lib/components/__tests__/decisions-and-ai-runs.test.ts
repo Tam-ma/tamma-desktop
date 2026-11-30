@@ -107,12 +107,7 @@ describe("DecisionCard + DaemonStore wired to lawh_decision_answer", () => {
     const spy = vi.spyOn(daemon, "request").mockRejectedValueOnce(new TransportError("DAEMON.RPC_ERROR", "engine busy"));
     render(DecisionCard, { props: { decision: daemon.state.decisions.find((d) => d.id === "dc-single")! } });
 
-    await userEvent.click(screen.getByRole("radio", { name: /Accept/ }));
-    // Draft selection never alters daemon vote counts or lockedOption.
-    expect(daemon.state.decisions.find((d) => d.id === "dc-single")?.options[0]?.votes).toBe(0);
-    expect(daemon.state.decisions.find((d) => d.id === "dc-single")?.myVote).toBeNull();
-
-    await userEvent.click(screen.getByRole("button", { name: /Lock decision/ }));
+    await userEvent.click(screen.getByRole("button", { name: /^Accept$/ }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("engine busy"));
 
     // Failed RPC left state untouched (no optimistic vote or lock).

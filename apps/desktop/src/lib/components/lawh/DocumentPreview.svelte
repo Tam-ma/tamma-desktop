@@ -9,7 +9,11 @@
   import { extractDocumentView } from "../../lawh/document-view";
   import { daemon } from "../../stores/daemon.svelte";
 
-  let { decision, maxHeight = "16rem" }: { decision: LawhDecision; maxHeight?: string } = $props();
+  let {
+    decision,
+    maxHeight = "16rem",
+    projectName = null,
+  }: { decision: LawhDecision; maxHeight?: string; projectName?: string | null } = $props();
 
   let loading = $state(false);
   let attemptedId = $state<string | null>(null);
@@ -28,7 +32,7 @@
       });
   });
 
-  const view = $derived(extractDocumentView(decision.documentBody));
+  const view = $derived(extractDocumentView(decision.documentBody, { projectName }));
 </script>
 
 {#if loading && !view}

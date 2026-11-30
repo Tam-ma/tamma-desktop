@@ -1,0 +1,395 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "../../i18n/i18n.svelte";
+import type { LawhDecision, StoredEvent } from "../../ipc/types";
+import { daemon } from "../../stores/daemon.svelte";
+import { applyStoredEvents } from "../../stores/projection";
+import { initialDaemonState } from "../../stores/reducer";
+import { ui } from "../../stores/ui.svelte";
+import { formatProviderAccountLabel } from "../../usage/model";
+import Composer from "../canvas/Composer.svelte";
+import DecisionCard from "../lawh/DecisionCard.svelte";
+import RightPane from "../right/RightPane.svelte";
+
+let seqNo = 0;
+function ev(type: string, payload: Record<string, unknown>): StoredEvent {
+  seqNo += 1;
+  return {
+    seq: String(seqNo),
+    event_id: `ev-${seqNo}`,
+    type,
+    schema_version: 1,
+    recorded_at: "2026-11-30T12:00:00Z",
+    correlation_id: `corr-${seqNo}`,
+    payload,
+    tags: [],
+  };
+}
+
+function resetStore(): void {
+  seqNo = 0;
+  daemon.stop();
+  Object.assign(daemon.state, initialDaemonState());
+  daemon.chatProvider = null;
+  daemon.connection.phase = "connected";
+  daemon.state.live = { state: "connected", daemon: null, reason: null };
+  i18n.setExperimental([]);
+  i18n.setLocale("en");
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetStore();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  resetStore();
+});
+
+describe("v0.1.7 copy polish", () => {
+  it("formats Composer provider label without repeating the provider prefix", () => {
+    expect(formatProviderAccountLabel("claude", "Claude Code")).toBe("Claude Code");
+    expect(formatProviderAccountLabel("codex", "Codex")).toBe("Codex");
+    expect(formatProviderAccountLabel("claude", "Work")).toBe("Claude Work");
+    expect(formatProviderAccountLabel("—", "—")).toBe("");
+
+    daemon.state.quota = {
+      provider: "claude",
+      account: "Claude Code",
+      sessionPct: 12,
+      weeklyPct: 5,
+      level: "ok",
+    };
+    render(Composer);
+    expect(screen.getByTestId("composer-provider")).toHaveTextContent("Claude Code");
+    expect(screen.getByTestId("composer-provider").textContent).not.toContain("claude Claude");
+  });
+
+  it("formats start card commands cleanly, uses plain copy, and maps legacy stage/review titles", () => {
+    const state = initialDaemonState();
+    applyStoredEvents(
+      state,
+      [
+        ev("PROJECT.REGISTRATION.RECORDED", { projectId: "shop", name: "shop-utils", registered: true }),
+        ev("ORC.TOOL.APPROVAL_REQUIRED", {
+          projectId: "shop",
+          proposalId: "prop-1",
+          flowTitle: "Issue to merged PR",
+          proposal: {
+            title: "Fix pageCount",
+            brief: "Round up partial pages",
+            repo_path: "/work/demo/shop-utils",
+            test_command: ["npm", "run", "test"],
+            input: { lint_command: ["npm", "run", "lint"] },
+          },
+        }),
+        ev("SUBTHREAD.SPAWN.RECORDED", {
+          subThreadId: "wf-1:ambiguity",
+          projectId: "shop",
+          agent: "analyst",
+          title: "Assess ambiguity",
+          status: "running",
+          workflowId: "wf-1",
+        }),
+        ev("LAWH.DECISION.PUBLISHED", {
+          decisionId: "task-6ad0cf4f1234",
+          projectId: "shop",
+          title: "Accept the review",
+          summary: "Review the review and decide whether work should continue.",
+          source: "task",
+          taskKind: "acceptance",
+          revision: 1,
+          workflowId: "wf-1",
+          options: [
+            { id: "accept", label: "Accept", votes: 0, recommended: true },
+            { id: "request_revision", label: "Request revision", votes: 0 },
+            { id: "reject", label: "Reject", votes: 0 },
+          ],
+        }),
+      ],
+      true,
+      [],
+    );
+
+    const startRow = state.threads["shop"]?.find((i) => i.kind === "activity");
+    expect(startRow?.kind).toBe("activity");
+    if (startRow?.kind === "activity") {
+      expect(startRow.label).toBe("Ready to start");
+      expect(startRow.details).toContain("Fix and merge");
+      expect(startRow.details).toContain("Test: npm run test");
+      expect(startRow.details).toContain("Lint: npm run lint");
+      expect(startRow.details.join(" ")).not.toContain('["npm"');
+      expect(startRow.details.join(" ")).not.toContain("/work/demo/shop-utils");
+    }
+    expect(state.projects.find((p) => p.id === "shop")?.repoPath).toBe("/work/demo/shop-utils");
+    expect(state.subThreads[0]?.title).toBe("Clarity check");
+    expect(state.decisions[0]?.summary).toBe("Check the reviewer's verdict and decide whether work should continue.");
+  });
+
+  it("shows project + plain subject on DecisionCard and hides raw task/worktree ids in Details", () => {
+    daemon.state.projects = [
+      {
+        id: "shop",
+        name: "shop-utils",
+        scratch: false,
+        branch: "main",
+        pr: null,
+        status: "running",
+        currentTask: "",
+        activeSubThreads: 0,
+        pendingDecisions: 1,
+        completed: false,
+      },
+    ];
+    const reviewDecision: LawhDecision = {
+      id: "task-6ad0cf4f9999",
+      projectId: "shop",
+      title: "Accept the review",
+      summary: "Review the review and decide whether work should continue.",
+      url: "",
+      status: "pending",
+      at: Date.now(),
+      severity: "normal",
+      source: "task",
+      taskKind: "acceptance",
+      taskRevision: 1,
+      workflowId: "wf-019abc",
+      documentId: "doc-review-1",
+      documentType: "review",
+      documentBody: {
+        summary: "Looks good — all pagination tests pass.",
+        verdict: "approve",
+        subject: { kind: "diff", id: "wt-01a22e01-deadbeef", revision: "abcdef1234567890" },
+      },
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0 },
+        { id: "reject", label: "Reject", votes: 0 },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+
+    render(DecisionCard, { props: { decision: reviewDecision } });
+
+    expect(screen.getByTestId("decision-header-meta")).toHaveTextContent("Change in shop-utils");
+    expect(screen.getByTestId("decision-header-meta").textContent).not.toContain("task-6ad0cf4f");
+    expect(screen.getByTestId("decision-document")).toHaveTextContent("Change in shop-utils");
+    expect(screen.getByTestId("decision-document").textContent).not.toContain("wt-01a22e01");
+    expect(screen.getByText("Check the reviewer's verdict and decide whether work should continue.")).toBeInTheDocument();
+
+    const details = screen.getByTestId("decision-details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain("task-6ad0cf4f9999");
+    expect(details.textContent).toContain("wt-01a22e01-deadbeef");
+  });
+});
+
+describe("one-click single-choice decisions", () => {
+  function taskDecision(overrides: Partial<LawhDecision> = {}): LawhDecision {
+    return {
+      id: "task-plan-1",
+      projectId: "shop",
+      title: "Accept the plan",
+      summary: "Review the plan and decide whether work should continue.",
+      url: "",
+      status: "pending",
+      at: Date.now(),
+      severity: "normal",
+      source: "task",
+      taskKind: "acceptance",
+      taskRevision: 1,
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0 },
+        { id: "reject", label: "Reject", votes: 0 },
+      ],
+      myVote: null,
+      lockedOption: null,
+      ...overrides,
+    };
+  }
+
+  it("commits Accept in one click with no Lock decision button", async () => {
+    daemon.state.activeProjectId = "shop";
+    daemon.state.decisions = [taskDecision()];
+    ui.setRightTab("lawh");
+    const req = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const op = (args as { op?: Record<string, unknown> })?.op;
+      if (op?.["op"] === "task_respond") {
+        return {
+          task: {
+            task_id: "task-plan-1",
+            kind: "acceptance",
+            workflow_id: "wf-1",
+            project_id: "shop",
+            title: "Accept the plan",
+            summary: "Review the plan and decide whether work should continue.",
+            state: "resolved",
+            revision: 2,
+            response: { decision: "accept" },
+            created_at: "2026-11-30T12:00:00Z",
+          },
+        } as never;
+      }
+      return { decisions: [] } as never;
+    });
+
+    render(RightPane);
+
+    expect(screen.queryByRole("button", { name: /Lock decision/ })).toBeNull();
+    await userEvent.click(screen.getByTestId("decision-option-accept"));
+
+    await waitFor(() => expect(screen.getByText("Locked")).toBeInTheDocument());
+    expect(req).toHaveBeenCalledWith("daemon_call", {
+      op: {
+        op: "task_respond",
+        task_id: "task-plan-1",
+        expected_revision: 1,
+        response: "accept",
+      },
+    });
+  });
+
+  it("requires inline confirmation before committing destructive Reject", async () => {
+    daemon.state.activeProjectId = "shop";
+    daemon.state.decisions = [taskDecision()];
+    ui.setRightTab("lawh");
+    const taskOps: Record<string, unknown>[] = [];
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const op = (args as { op?: Record<string, unknown> })?.op;
+      if (op?.["op"] === "task_respond") {
+        taskOps.push(op);
+        return {
+          task: {
+            task_id: "task-plan-1",
+            kind: "acceptance",
+            workflow_id: "wf-1",
+            project_id: "shop",
+            title: "Accept the plan",
+            summary: "Review the plan and decide whether work should continue.",
+            state: "resolved",
+            revision: 2,
+            response: { decision: "reject" },
+            created_at: "2026-11-30T12:00:00Z",
+          },
+        } as never;
+      }
+      return { decisions: [] } as never;
+    });
+
+    render(RightPane);
+
+    await userEvent.click(screen.getByTestId("decision-option-reject"));
+    expect(taskOps).toHaveLength(0);
+    expect(screen.getByTestId("decision-confirm")).toHaveTextContent("Confirm Reject?");
+
+    // Cancel dismisses without calling daemon.
+    await userEvent.click(screen.getByTestId("decision-confirm-cancel"));
+    expect(screen.queryByTestId("decision-confirm")).toBeNull();
+    expect(taskOps).toHaveLength(0);
+
+    // Re-click and confirm commits reject.
+    await userEvent.click(screen.getByTestId("decision-option-reject"));
+    await userEvent.click(screen.getByTestId("decision-confirm-submit"));
+    await waitFor(() => expect(screen.getByText("Locked")).toBeInTheDocument());
+    expect(taskOps).toEqual([
+      {
+        op: "task_respond",
+        task_id: "task-plan-1",
+        expected_revision: 1,
+        response: "reject",
+      },
+    ]);
+  });
+
+  it("requires feedback and confirmation for Request revision", async () => {
+    daemon.state.activeProjectId = "shop";
+    daemon.state.decisions = [taskDecision()];
+    ui.setRightTab("lawh");
+    const taskOps: Record<string, unknown>[] = [];
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const op = (args as { op?: Record<string, unknown> })?.op;
+      if (op?.["op"] === "task_respond") {
+        taskOps.push(op);
+        return {
+          task: {
+            task_id: "task-plan-1",
+            kind: "acceptance",
+            workflow_id: "wf-1",
+            project_id: "shop",
+            title: "Accept the plan",
+            summary: "Review the plan and decide whether work should continue.",
+            state: "resolved",
+            revision: 2,
+            response: { decision: "request_revision" },
+            created_at: "2026-11-30T12:00:00Z",
+          },
+        } as never;
+      }
+      return { decisions: [] } as never;
+    });
+
+    render(RightPane);
+
+    await userEvent.click(screen.getByTestId("decision-option-request_revision"));
+    expect(taskOps).toHaveLength(0);
+    expect(screen.getByTestId("decision-confirm-submit")).toBeDisabled();
+
+    await userEvent.type(screen.getByTestId("decision-feedback"), "Cover negative perPage values");
+    expect(screen.getByTestId("decision-confirm-submit")).toBeEnabled();
+
+    await userEvent.click(screen.getByTestId("decision-confirm-submit"));
+    await waitFor(() => expect(screen.getByText("Locked")).toBeInTheDocument());
+    expect(taskOps).toEqual([
+      {
+        op: "task_respond",
+        task_id: "task-plan-1",
+        expected_revision: 1,
+        response: "request_revision",
+        feedback: "Cover negative perPage values",
+      },
+    ]);
+  });
+
+  it("keeps explicit acknowledgement for always_escalate single-choice decisions and preserves multi-voter quorum flow", async () => {
+    daemon.state.decisions = [taskDecision({ id: "task-force-1", severity: "always_escalate" })];
+    ui.setRightTab("lawh");
+    vi.spyOn(daemon, "request").mockResolvedValue({ decisions: [] } as never);
+
+    render(RightPane);
+    expect(screen.getByTestId("decision-option-accept")).toBeDisabled();
+    await userEvent.click(screen.getByRole("checkbox"));
+    expect(screen.getByTestId("decision-option-accept")).toBeEnabled();
+    cleanup();
+
+    const multi: LawhDecision = {
+      id: "lawh-multi",
+      projectId: "shop",
+      title: "Choose release branch",
+      summary: "Needs two maintainers.",
+      url: "",
+      status: "pending",
+      at: Date.now(),
+      severity: "normal",
+      quorum: 2,
+      revision: 1,
+      answerSeq: 0,
+      lawhStatus: "open",
+      options: [
+        { id: "a", label: "Release now", votes: 0, recommended: true },
+        { id: "b", label: "Wait for Monday", votes: 0 },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+    render(DecisionCard, { props: { decision: multi } });
+    expect(screen.getByTestId("agreement")).toBeInTheDocument();
+    expect(screen.getByTestId("decision-submit")).toBeDisabled();
+    await userEvent.click(screen.getByRole("radio", { name: /Release now/ }));
+    expect(screen.getByTestId("decision-submit")).toBeEnabled();
+  });
+});
