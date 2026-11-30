@@ -40,6 +40,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes"] }
 
 [dev-dependencies]
+tamma-workflows = { path = "../../../crates/tamma-workflows" }
 tammad = { path = "../../../crates/tammad" }
 tamma-providers = { path = "../../../crates/tamma-providers" }
 tempfile = "3"

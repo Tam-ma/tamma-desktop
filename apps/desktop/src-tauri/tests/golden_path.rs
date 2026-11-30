@@ -1,0 +1,287 @@
+//! The socket-level contract used by Composer and Task View.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "../../../../crates/tammad/tests/common/mod.rs"]
+mod common;
+#[allow(dead_code)]
+#[path = "../../../../crates/tammad/tests/common/fake_provider.rs"]
+mod fake_provider;
+
+use common::{client, Home};
+use serde_json::{json, Value};
+use std::{path::Path, process::Command, time::Duration};
+use tamma_desktop_lib::{
+    daemon_client::{discover_endpoint, DaemonClient},
+    daemon_ops::execute_with_client,
+};
+use tammad::Client;
+
+async fn host(client: &DaemonClient, op: Value) -> Value {
+    execute_with_client(client, &serde_json::from_value(op).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn call(c: &mut Client, method: &str, params: Value) -> Value {
+    c.call(method, params)
+        .await
+        .unwrap_or_else(|e| panic!("{method}: {e}"))
+}
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_request_to_reviewed_local_merge() {
+    tokio::time::timeout(Duration::from_secs(59), golden_path())
+        .await
+        .expect("chat-to-merge timed out");
+}
+
+async fn golden_path() {
+    let home = Home::new();
+    let repo = home.dir.path().join("example");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        repo.join("page.js"),
+        "module.exports = (n,s) => Math.floor(n/s);",
+    )
+    .unwrap();
+    std::fs::write(repo.join("lint.js"), "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "baseline"],
+    );
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let (desktop, _events) = DaemonClient::connect(
+        &discover_endpoint(home.dir.path()).unwrap(),
+        "0.1.5",
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let request = "Fix pageCount(25,10) to return three pages.";
+    let comment = "Document rounding for partial pages.";
+    let corrected = "module.exports = (n,s) => Math.ceil(n/s);";
+    fake_provider::register_pair(&mut c, home.dir.path(), json!({"diff_review":{"file":"page.js","required_text":"// Round up partial pages.","issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
+        {"match":"Use the tool results above","reply":{"message":"Ready for approval."}},
+        {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","brief":request,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
+        {"match":"Write a failing regression test","approval":true,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
+        {"match":"Implement the plan and make","files":{"page.js":format!("// FIXME\n{corrected}")}},
+        {"match":comment,"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
+        {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
+    ]}),"codex").await;
+    // TODO(#56): register via the project registry when available on main.
+    call(
+        &mut c,
+        "thread.create",
+        json!({"project_id":"example","title":"Shop utils","repo_path":repo}),
+    )
+    .await;
+    call(
+        &mut c,
+        "governance.dial.set",
+        json!({"value":100,"document_overrides":[{"documentType":"plan","acceptor":"human"},{"documentType":"review","acceptor":"human"}]}),
+    )
+    .await;
+    let chat = host(
+        &desktop,
+        json!({"op":"orc_chat","project_id":"example","text":request}),
+    )
+    .await;
+    let proposal = &chat["tool_results"][0];
+    assert_eq!(proposal["status"], "approval_required", "{chat}");
+    let started = host(
+        &desktop,
+        json!({"op":"orc_approve_start","proposal_id":proposal["proposal_id"],"project_id":"example"}),
+    )
+    .await;
+    let id = &started["workflow_id"];
+    let task = pending_task(&mut c, id).await;
+    assert_eq!(task["action_key"], "document-type:plan", "{task}");
+    let mut operator = client(&daemon).await;
+    let approve = async {
+        loop {
+            let turns = call(&mut operator, "provider.turn.list", json!({})).await;
+            if let Some(t) = turns["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["pending_approvals"] == 1)
+            {
+                let tid = &t["turn_id"];
+                let events = call(
+                    &mut operator,
+                    "provider.turn.events",
+                    json!({"turn_id":tid}),
+                )
+                .await;
+                host(&desktop,json!({"op":"provider_approval_respond","turn_id":tid,"request_id":events["pending_approvals"][0]["request"]["request_id"],"decision":"allow_once"})).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::join!(
+        approve,
+        call(
+            &mut c,
+            "task.respond",
+            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-plan","response":"accept"})
+        )
+    );
+    for round in 0..2 {
+        let task = pending_task(&mut c, id).await;
+        assert_eq!(task["action_key"], "document-type:review");
+        let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
+        let state = &status["outputs"]["implement"];
+        let diff = host(
+            &desktop,
+            json!({"op":"diff_page","checkpoint_id":state["checkpoint_id"]}),
+        )
+        .await;
+        assert!(diff.to_string().contains("regression.test.js"), "{diff}");
+        assert_eq!(
+            diff.to_string().contains("Round up partial pages"),
+            round == 1
+        );
+        assert_eq!(git(&repo, &["rev-parse", "main"]), state["base_oid"]);
+        call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"})).await;
+    }
+
+    let result = loop {
+        let s = call(&mut c, "workflow.status", json!({"workflow_id":id})).await;
+        if s["status"] != "running" {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(result["status"], "completed", "{result}");
+    assert!(result["escalation"].is_null());
+    let state = &result["outputs"]["implement"];
+    assert_eq!(state["red"]["passed"], false);
+    assert!(state["red"]["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("2 !== 3"));
+    assert_eq!(state["green"]["test"]["exit_code"], 0);
+    assert!(state["green"]["lint"]["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("Remove FIXME"));
+    let fixes = state["fixes"].as_array().unwrap();
+    assert_eq!(fixes.len(), 2);
+    for fix in fixes {
+        assert_eq!(fix["verification"]["test"]["exit_code"], 0);
+        assert_eq!(fix["verification"]["lint"]["exit_code"], 0);
+    }
+    let trees = call(&mut c, "worktree.list", json!({})).await;
+    let wt = Path::new(trees["worktrees"][0]["worktree_path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    let calls = fake_provider::calls(home.dir.path());
+    let mut in_worktree = false;
+    let mut exchange = Vec::new();
+    for t in calls {
+        let prompt = t["prompt"].as_str().unwrap();
+        in_worktree |= prompt.contains("Write a failing regression test");
+        let cwd = Path::new(t["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            cwd,
+            if in_worktree {
+                wt.clone()
+            } else {
+                repo.canonicalize().unwrap()
+            }
+        );
+        let review = prompt.contains("Produce a `review`");
+        assert_eq!(
+            t["account"],
+            if review {
+                "fixture-reviewer"
+            } else {
+                "fixture"
+            }
+        );
+        if review && prompt.contains("Review subject: diff:") {
+            exchange.push("review");
+        }
+        if prompt.contains("Leave committing to Tamma") && prompt.contains(comment) {
+            exchange.push("revision");
+        }
+    }
+    assert_eq!(exchange, ["review", "revision", "review"]);
+    assert_eq!(git(&repo, &["rev-parse", "main"]), state["head"]);
+    assert!(Command::new("node")
+        .arg("regression.test.js")
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let mut after = json!("0");
+    let mut billed = std::collections::BTreeSet::new();
+    loop {
+        let page = call(
+            &mut c,
+            "events.replay",
+            json!({"after_seq":after,"limit":256}),
+        )
+        .await;
+        let events = page["events"].as_array().unwrap();
+        for e in events {
+            let p = &e["payload"];
+            if e["type"] == tamma_providers::events::TURN_COMPLETED
+                && p["workflowId"] == *id
+                && p["usage"]["output_tokens"].as_u64().unwrap_or(0) > 0
+            {
+                billed.insert(p["accountId"].as_str().unwrap().to_owned());
+            }
+        }
+        if page["has_more"] != true {
+            break;
+        }
+        after = page["next_after_seq"].clone();
+    }
+    assert_eq!(
+        billed.into_iter().collect::<Vec<_>>(),
+        ["fixture", "fixture-reviewer"]
+    );
+    daemon.shutdown().await;
+}
+
+async fn pending_task(c: &mut Client, id: &Value) -> Value {
+    loop {
+        let tasks = call(c, "task.inbox", json!({"workflow_id":id})).await;
+        if let Some(task) = tasks["tasks"].as_array().unwrap().first() {
+            break task.clone();
+        }
+        let status = call(c, "workflow.status", json!({"workflow_id":id})).await;
+        assert!(
+            matches!(status["status"].as_str(), Some("running" | "waiting")),
+            "{status}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}

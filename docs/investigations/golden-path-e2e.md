@@ -1,0 +1,15 @@
+# Chat to local merge
+
+Investigation against main at 640aa8d, before implementation. Line numbers below refer to that revision.
+
+1. The Composer store sends the typed orc_chat op (apps/desktop/src/lib/stores/daemon.svelte.ts:401). The host translates it to orc.chat and forwards the request (apps/desktop/src-tauri/src/daemon_ops.rs:1041,2292).
+2. thread.create records the folder used by the chat test (crates/tammad/tests/workflows.rs:465). The orchestrator resolves that folder, invokes HubChat, and proposes workflow.start (crates/tamma-workflows/src/orc.rs:725,729,776 and ports.rs:899). The host's start approval calls orc.approve_start (daemon_ops.rs:1028).
+3. The issue-to-PR graph orders research, ambiguity, plan, test specification, implementation, diff review and publication (crates/tamma-workflows/src/engine.rs:174). Lifecycle production and acceptance run in lifecycle.rs:474,914. task.respond resolves the acceptance bookmark. Interactive provider permissions use provider.turn.approval.respond (crates/tammad/tests/provider_turns.rs:162).
+4. engine.rs:1190 creates the managed worktree. ports.rs:471 starts the real implementer. engine.rs:1284,1310,1316,1365 runs project commands through red, green and repair. engine.rs:1377 seals the review subject.
+5. engine.rs:936 supplies implementation authors for independent review. Gap: this stage treats acceptance of the review document as acceptance of the code, regardless of its verdict. A blocking review can proceed directly to push. The reviewer's comment needs to reach the implementer and a fresh checkpoint needs its own review.
+6. workflow.status exposes outputs. worktree.diff accepts the implementation checkpoint (crates/tammad/src/ipc/workspace.rs:253). Local forge publication advances the implementation branch and fast-forwards the pinned base (crates/tammad/src/workflow_forge.rs:71,93).
+7. Existing fixture coverage starts at workflow.start, uses two Claude accounts, and lives in a Unix-only test target (crates/tammad/tests/workflows.rs:6,735). Hosted Linux and Windows CI have Node. A cross-platform test can run node directly and avoid npm shell shims.
+
+The first executable run also caught the debugger launching in the original checkout. The workflow loads its stage row before creating the worktree, so diagnosis now receives the active implementation root directly. Each accepted change request sends the review body to an implementation fix turn. The revised checkpoint retains the original baseline, and the next review is keyed by revision round. Rejecting the diff or exhausting the revision budget stops publication.
+
+The final test lives in apps/desktop/src-tauri/tests/golden_path.rs so it can call execute_with_client (daemon_ops.rs:2270) with typed Composer, start approval, provider approval, workflow status and diff operations. Both code review checkpoints are inspected before the human accepts the review document, while main still points at its baseline. The same target runs in both desktop-host CI jobs.

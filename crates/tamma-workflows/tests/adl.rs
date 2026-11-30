@@ -334,3 +334,37 @@ fn missing_test_command_explains_how_to_resume_work() {
         assert_eq!(h.events_of(event)[0]["failure"], *failure);
     }
 }
+
+#[test]
+fn rejected_and_exhausted_diff_reviews_block_publication() {
+    use tamma_workflows::ports::Scripted;
+    for (verdict, revisions) in [("reject", 0), ("request_changes", 2)] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value":100}), "local:test")
+            .unwrap();
+        // The plan receives the first review. All subsequent reviews target code.
+        for decision in
+            std::iter::once("approve").chain(std::iter::repeat_n(verdict, revisions + 1))
+        {
+            h.agent.push(
+                K::Review,
+                Scripted::Review {
+                    verdict: decision.into(),
+                    issues: vec![],
+                },
+            );
+        }
+        let run = adl(&wf, &repo, false);
+        assert_eq!(run["status"], "rejected", "{run}");
+        assert_eq!(
+            h.implementer
+                .calls()
+                .iter()
+                .filter(|r| r.phase == ImplementPhase::Fix)
+                .count(),
+            revisions
+        );
+        assert!(h.forge.performed().is_empty());
+    }
+}
