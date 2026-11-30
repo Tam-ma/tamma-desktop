@@ -200,6 +200,8 @@ pub enum StartError {
 /// A running daemon.
 #[derive(Debug)]
 pub struct RunningDaemon {
+    #[cfg(test)]
+    pub(crate) decision_port: Option<Arc<dyn tamma_decide::DecisionEngine>>,
     pub info: PidInfo,
     shutdown: CancellationToken,
     task: JoinHandle<()>,
@@ -395,8 +397,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         shutdown.clone(),
     );
     tracing::info!(pid = info.pid, endpoint = %info.endpoint.display(), store_id = %info.store_id, "tammad ready");
+    #[cfg(test)]
+    let decision_port = state.providers.as_ref().map(|hub| hub.decisions.clone());
     let task = tokio::spawn(serve(state, listener, lock, config));
     Ok(RunningDaemon {
+        #[cfg(test)]
+        decision_port,
         info,
         shutdown,
         task,
