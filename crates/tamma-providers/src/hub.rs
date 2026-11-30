@@ -1299,6 +1299,7 @@ fn instance_view(inst: &ProviderInstance) -> Value {
 
 /// The provider coordinator.
 pub struct ProviderHub {
+    pub decisions: Arc<dyn tamma_decide::DecisionEngine>,
     inner: Mutex<Inner>,
     layout: ProfileLayout,
     state_path: PathBuf,
@@ -1364,6 +1365,7 @@ impl ProviderHub {
         // Holds from before a restart belong to effects whose outcome is unknown.
         state.cost.holds_uncertain_after_restart();
         let hub = ProviderHub {
+            decisions: Arc::new(tamma_decide::RulesEngine),
             inner: Mutex::new(Inner {
                 state,
                 attempts: AttemptCoordinator::default(),

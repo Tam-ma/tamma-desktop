@@ -67,6 +67,7 @@ impl Fx {
             chat: self.chat.clone(),
             workspace: None,
             hub: None,
+            ..Ports::default()
         };
         config.workflow_ports_injected = true;
         config.workflows.faults = self.faults.clone();
