@@ -287,7 +287,7 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
   });
 
   it("masks and clears the TypeSafe key, never echoes it, handles remove and vault errors", async () => {
-    const secret = "ts_live_never_echo_this_secret_42";
+    const secret = "fixture-not-a-real-key-two";
     const { container, unmount } = render(FastDecisionsPanel);
 
     const input = (await screen.findByTestId("fast-decisions-key-input")) as HTMLInputElement;

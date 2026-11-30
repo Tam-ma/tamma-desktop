@@ -3573,7 +3573,7 @@ mod tests {
 
     #[test]
     fn decision_key_ops_map_validate_and_redact_secrets() {
-        let secret = "ts_live_super_secret_key_999";
+        let secret = "fixture-not-a-real-key-one";
         let set_op = op(json!({ "op": "decision_key_set", "key": format!("  {secret}  ") }))
             .expect("decision_key_set must parse");
         let debug_repr = format!("{set_op:?}");
