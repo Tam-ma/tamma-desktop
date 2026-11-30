@@ -204,16 +204,25 @@ const PLAIN_DOC_SUBJECTS: Record<string, string> = {
 
 function formatReviewCardTitle(subject: string, n: number): string {
   const num = Math.max(1, Math.trunc(n));
-  if (subject === "change") return i18n.t("decision.title.changeReview", { n: num });
   if (subject === "plan") return i18n.t("decision.title.planReview", { n: num });
-  return i18n.t("decision.title.documentReview", { n: num, subject });
+  return i18n.t("decision.title.changeReview", { n: num });
+}
+
+function formatDocumentAcceptanceTitle(subject: string, version: number): string {
+  const v = Math.max(1, Math.trunc(version));
+  if (subject === "plan") {
+    return v <= 1 ? i18n.t("decision.title.acceptPlan") : i18n.t("decision.title.acceptUpdatedPlan", { n: v });
+  }
+  return v <= 1
+    ? i18n.t("decision.title.acceptDocument", { subject })
+    : i18n.t("decision.title.acceptUpdatedDocument", { subject, n: v });
 }
 
 /**
- * Normalizes verbose or legacy acceptance card titles (such as
- * `"Accept the second review (revision 2)"` or `"Accept the plan"`) into plain
- * numbered titles from the string catalog (e.g. `"Review 2 of the change"`,
- * `"Review 1 of the plan"`).
+ * Normalizes verbose or legacy acceptance card titles:
+ * - Review cards: `"Accept the second review (revision 2)"` → `"Review 3 of the change"`.
+ * - Plan / other documents: `"Accept the plan"` stays unchanged; `"Accept the plan (revision 2)"`
+ *   → `"Accept the updated plan (version 2)"`.
  */
 export function plainDecisionTitle(
   title: string,
@@ -222,20 +231,24 @@ export function plainDecisionTitle(
   const trimmed = title.trim();
   if (!trimmed) return title;
 
-  const alreadyPlain = /^Review\s+(\d+)\s+of\s+the\s+(.+)$/i.exec(trimmed);
-  if (alreadyPlain) {
-    const n = Number(alreadyPlain[1]);
-    const subject = alreadyPlain[2]!.trim().toLowerCase();
-    return formatReviewCardTitle(subject, n);
+  const alreadyReview = /^Review\s+(\d+)\s+of\s+the\s+(change|plan)$/i.exec(trimmed);
+  if (alreadyReview) {
+    return formatReviewCardTitle(alreadyReview[2]!.toLowerCase(), Number(alreadyReview[1]));
+  }
+
+  const alreadyUpdated = /^Accept\s+the\s+updated\s+(.+?)\s*\(version\s+(\d+)\)$/i.exec(trimmed);
+  if (alreadyUpdated) {
+    const rawSubject = alreadyUpdated[1]!.trim().toLowerCase();
+    return formatDocumentAcceptanceTitle(PLAIN_DOC_SUBJECTS[rawSubject] ?? rawSubject, Number(alreadyUpdated[2]));
   }
 
   const shortPlan = /^Accept\s+Plan\s+r(\d+)$/i.exec(trimmed);
   if (shortPlan) {
-    return formatReviewCardTitle("plan", Number(shortPlan[1]));
+    return formatDocumentAcceptanceTitle("plan", Number(shortPlan[1]));
   }
 
   const legacy =
-    /^Accept\s+the\s+(?:(first|second|third|fourth|fifth|round\s+(\d+))\s+)?(.+?)(?:\s*\(revision\s+(\d+)\))?$/i.exec(
+    /^Accept\s+the\s+(?:(first|second|third|fourth|fifth|round\s+(\d+))\s+)?(.+?)(?:\s*\((?:revision|version)\s+(\d+)\))?$/i.exec(
       trimmed,
     );
   if (!legacy) return title;
@@ -258,7 +271,7 @@ export function plainDecisionTitle(
   }
 
   const subject = PLAIN_DOC_SUBJECTS[rawName] ?? rawName;
-  return formatReviewCardTitle(subject, n);
+  return formatDocumentAcceptanceTitle(subject, n);
 }
 
 function stringMap(v: unknown): Record<string, string> | null {

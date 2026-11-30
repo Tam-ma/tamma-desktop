@@ -135,7 +135,7 @@ describe("2. Step titles instead of internal step ids and field names", () => {
     const decision: LawhDecision = {
       id: "task-plan-1",
       projectId: "shop",
-      title: "Review 1 of the plan",
+      title: "Accept the plan",
       summary: "Review the plan and decide whether work should continue.",
       url: "",
       status: "pending",
@@ -302,8 +302,8 @@ describe("3. Plain card titles in long reviews", () => {
     );
 
     expect(state.decisions.map((d) => d.title)).toEqual([
-      "Review 1 of the plan",
-      "Review 2 of the plan",
+      "Accept the plan",
+      "Accept the updated plan (version 2)",
       "Review 1 of the change",
       "Review 2 of the change",
       "Review 3 of the change",
@@ -311,8 +311,8 @@ describe("3. Plain card titles in long reviews", () => {
 
     const threadTitles = (state.threads["shop"] ?? []).map((item) => (item.kind === "decision" ? item.title : ""));
     expect(threadTitles).toEqual([
-      "Review 1 of the plan",
-      "Review 2 of the plan",
+      "Accept the plan",
+      "Accept the updated plan (version 2)",
       "Review 1 of the change",
       "Review 2 of the change",
       "Review 3 of the change",

@@ -450,10 +450,10 @@ fn acceptance_card_titles_use_plain_review_numbering() {
 
     // 1. Plan acceptance (rev 1), then request revision -> Plan acceptance (rev 2).
     let plan1 = pending_task(&wf, id);
-    assert_eq!(plan1["title"], "Review 1 of the plan");
+    assert_eq!(plan1["title"], "Accept the plan");
     respond(&wf, &plan1, "request_revision", json!({"feedback": "Clarify tests."}));
     let plan2 = pending_task(&wf, id);
-    assert_eq!(plan2["title"], "Review 2 of the plan");
+    assert_eq!(plan2["title"], "Accept the updated plan (version 2)");
 
     // Accept plan2; advance through intermediate tasks (test_spec, implement) to diff_review.
     respond(&wf, &plan2, "accept", json!({}));

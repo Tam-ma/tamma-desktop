@@ -1474,8 +1474,16 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
     }
 }
 
-fn format_acceptance_title(subject: &str, number: u32) -> String {
+fn format_review_title(subject: &str, number: u32) -> String {
     format!("Review {} of the {subject}", number.max(1))
+}
+
+fn format_document_acceptance_title(subject: &str, version: u32) -> String {
+    if version <= 1 {
+        format!("Accept the {subject}")
+    } else {
+        format!("Accept the updated {subject} (version {version})")
+    }
 }
 
 fn acceptance_title(tx: &Connection, bm: &crate::tasks::Bookmark, doc: &StoredDocument) -> String {
@@ -1508,10 +1516,10 @@ fn acceptance_title(tx: &Connection, bm: &crate::tasks::Bookmark, doc: &StoredDo
             )
             .unwrap_or(0);
         let number = count.max(round.saturating_add(doc.envelope.revision));
-        return format_acceptance_title(subject, number);
+        return format_review_title(subject, number);
     }
-    let number = round.saturating_add(doc.envelope.revision).max(1);
-    format_acceptance_title(plain_document_subject(key), number)
+    let version = round.saturating_add(doc.envelope.revision).max(1);
+    format_document_acceptance_title(plain_document_subject(key), version)
 }
 
 fn acceptance_summary(key: DocumentTypeKey) -> String {
@@ -1536,14 +1544,16 @@ mod tests {
 
     #[test]
     fn acceptance_title_uses_plain_numbered_wording() {
-        assert_eq!(format_acceptance_title("plan", 1), "Review 1 of the plan");
+        assert_eq!(format_document_acceptance_title("plan", 1), "Accept the plan");
         assert_eq!(
-            format_acceptance_title("change", 2),
-            "Review 2 of the change"
+            format_document_acceptance_title("plan", 2),
+            "Accept the updated plan (version 2)"
         );
+        assert_eq!(format_review_title("change", 1), "Review 1 of the change");
+        assert_eq!(format_review_title("change", 2), "Review 2 of the change");
         assert_eq!(
-            plain_document_subject(DocumentTypeKey::TestSpec),
-            "test plan"
+            format_document_acceptance_title(plain_document_subject(DocumentTypeKey::TestSpec), 1),
+            "Accept the test plan"
         );
     }
 
