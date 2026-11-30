@@ -68,17 +68,62 @@ Every Resident Orchestrator thread receives the local `tamma-mcp` toolset (match
    - If `target` (`providerInstanceId` / `model`) is omitted, `tammad` resolves the **role's configured Provider Chain**, automatically picking the highest-priority healthy account with remaining weekly/session quota.
    - Supports `isolation: "worktree"` so parallel implementers never collide on disk.
    - Runs asynchronously by default; `tammad` moves the parent into `waiting_for_children` and delivers reactive wakeup events as each child finishes, asks a question, hits an approval gate, or triggers quota failover.
-3. **`thread_send(thread_id, message, mode: auto | queue | steer | restart)`**:
+3. **`thread.send` / `thread.queue` / `thread.steer` (`tamma_thread_send(thread_id, text, mode?)` for agents)**:
    - `steer`: injects mid-turn course corrections into a running sub-thread.
    - `queue`: queues a follow-up turn on the active provider session without cold-starting.
-   - `restart`: interrupts and retries with revised instructions or a switched provider.
+   - `auto`: steers a `working` thread and queues otherwise.
+   - `restart`: interrupts and retries with revised instructions or a switched provider. It is available to user clients such as the CLI, not to agent-token MCP sends.
 4. **`thread_transfer(action: fork | merge_back, source_point)`**:
    - `fork`: branches a thread/checkpoint onto another provider or experimental branch.
    - `merge_back`: distills a child or forked thread's typed documents, diffs, and summary back into the parent orchestrator thread.
 5. **`thread_switch_provider(thread_id, target_provider_instance_id, target_model, reason)`**: Lets `orc` itself proactively switch any sub-thread — or its own root thread — to another compatible-tier provider/model at a safe turn boundary via `ContextHandoff` whenever `orc` sees an account approaching/hitting its session or weekly limit (`PROVIDER.QUOTA.THRESHOLD` / `PROVIDER.QUOTA.EXHAUSTED`) or receives a live user routing preference, **and automatically switch back when the preferred primary recovers (`PROVIDER.QUOTA.RECOVERED`)** — resuming the primary's preserved native `ProviderThread` with only a delta `ContextHandoff` of the missed turns (subject to Compatible Model Tiers, ToS-safe cross-provider rules, and Action Catalog audit).
 6. **`thread_read` / `task_cancel` / `worktree_handoff`**: Full inspection, cancellation (cascading cleanly to grandchildren + cleaning up temporary worktrees), and seamless promotion of a thread into its own Git worktree.
 
-### 2.3 Automatic Cross-Provider Failover Across Threads & Sub-Threads
+### 2.3 Agent-to-Agent Messages, Transcripts, and Waits
+
+Agents in one durable thread can contact another through the `tamma` MCP server. `tamma_thread_send` routes to `thread.send`; `tamma_thread_messages` and `tamma_thread_wait` use the daemon methods below. The [user guide](../guides/AGENT-THREAD-MESSAGING.md) covers the complete tool and CLI surface.
+
+#### Sender provenance and hop depth
+
+`thread_messages` stores `sender_kind`, `sender_thread_id`, `sender_attempt_id`, and `hop`. Existing rows migrate to `sender_kind = 'user'` and `hop = 0`. Calls from Desktop or the CLI have no agent token and remain user messages. Agent-token calls record the sender thread and attempt resolved by the daemon; client-supplied sender fields are rejected as invalid parameters.
+
+Before queued input or a live steer reaches the receiving provider, `wrap_body` prefixes agent text with the sender title and thread ID and states that it is from a peer agent, not the user. User instructions and policies retain precedence.
+
+The token's current hop comes from the greatest hop consumed by its attempt. Consuming a live steer advances it before the provider reads that steer. Each agent send stores `sender hop + 1`; a value greater than 8 fails with `AGENT_HOP_LIMIT`. The sender thread is also limited to 30 sends in a rolling 10-minute window, with `retry_after_ms` on `AGENT_RATE_LIMITED`. Self-sends fail with `AGENT_SELF_SEND`.
+
+`THREAD.MESSAGE.QUEUED` and `THREAD.STEER.APPLIED` carry sender provenance. `THREAD.AGENT_MESSAGE.SENT` is tagged for both sender and target so their timelines can show the exchange.
+
+#### Attempt-scoped agent tokens
+
+When `begin_attempt` starts a turn with messaging enabled, it mints 32 random bytes (256 bits). Only the SHA-256 hash is stored in `agent_tokens(token_hash, thread_id, attempt_id, project_id, hop, expires_at)`. The expiry is 21,600 seconds (6 hours), and a trigger deletes the token when its attempt leaves `running`. Resolution therefore binds the sender to a live thread attempt rather than trusting model-provided identity.
+
+The turn-level `tamma` MCP server receives this token and the `agent` tool profile; a turn without a token receives `read_only`. The provider hub moves the token into a private `TAMMA_AGENT_CONFIG` file before driver dispatch, as detailed in [Streaming Provider Runtime and MCP §4](./STREAMING-PROVIDER-RUNTIME-AND-MCP.md#4-tamma-mcp-control-plane-server-cratestamma-mcp-tamma-mcp). Tokens are redacted from tool results and are not included in `thread.get`.
+
+#### `thread.messages`
+
+`thread.messages {thread_id, before_ordinal?, limit?}` returns `{"messages": [...]}` from the durable `thread_transcript`, newest first by descending transcript ordinal. `before_ordinal` is exclusive. The default limit is 50 and the valid range is 1–100.
+
+Message entries include body, mode, state, and sender fields. Attempt entries include state and output. Message bodies are clipped to 32,768 bytes, attempt outputs to 4,096 bytes, and the accumulated serialized page has a 192 KiB budget. The MCP layer applies its normal redaction and 256 KiB result bound.
+
+#### `thread.wait`
+
+`thread.wait {thread_id, timeout_ms?, after_message_id?, agent_token?}` waits on a condition variable rather than polling. `timeout_ms` defaults to 120,000 and must be 1,000–600,000. It finishes on a terminal state, any state beginning with `waiting_`, drained qualifying work, or timeout. With `after_message_id`, the work predicate includes that message and later entries; the ID must belong to the target thread.
+
+The result is `{timed_out, work_state, last_attempt}`, where `last_attempt` is `{state, output}` or `null`; output is clipped to 8,192 bytes. Agent self-waits fail with `AGENT_SELF_WAIT`. Agent waits emit `THREAD.AGENT_WAIT.STARTED` and `THREAD.AGENT_WAIT.FINISHED`, allowing the sender timeline to show waiting, done, and timed-out states.
+
+#### `agents.messaging` configuration
+
+The built-in catalog supplies this section, and Desktop writes changes through `config.set_local`:
+
+```toml
+[agents.messaging]
+enabled = true
+cross_project = false
+```
+
+Both values must be booleans. `enabled` controls token issuance for new attempts and is checked again for agent sends and waits. `cross_project` controls sends between different project IDs. A cross-project send also requires `Governance::decide("thread.agent_message.cross_project") == "automated"`; otherwise it fails with `AGENT_MESSAGE_NEEDS_APPROVAL`. Messaging-disabled and cross-project-disabled sends both use `AGENT_MESSAGING_DISABLED`.
+
+### 2.4 Automatic Cross-Provider Failover Across Threads & Sub-Threads
 When any running thread or sub-thread hits a **session or weekly quota limit** (or repeated 429/5xx errors):
 1. `tammad` intercepts the quota signal via `tamma-providers` (`UsageWindowExhausted`), marks that `ProviderInstanceId` in cooldown until `resetsAt`, and emits `PROVIDER.QUOTA.EXHAUSTED`.
 2. Without dropping work, `tammad` consults the thread's role chain (e.g., `claude_work → sol_6.2 → kimi_k3.1_pro → glm_5.3`), synthesizes a structured **`ContextHandoff`** (typed document lineage + turn diff summary + active checklist + remaining acceptance criteria), and resumes the exact thread on the next eligible account/provider — emitting `THREAD.PROVIDER.SWITCHED`.

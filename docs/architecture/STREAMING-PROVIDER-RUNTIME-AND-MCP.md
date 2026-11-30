@@ -51,19 +51,52 @@ When a session has MCP servers, the `stream_json` transport writes `{"mcpServers
 
 A pure-Rust MCP stdio server: JSON-RPC 2.0, one message per line, with `initialize` (negotiates `2025-06-18`, `2025-03-26` or `2024-11-05`), `notifications/initialized`, `tools/list`, `tools/call` and `ping`. Each tool call is bridged to the running `tammad` over its authenticated IPC socket for the selected `TAMMA_HOME`. The server attaches only and never bootstraps a daemon.
 
-| Tool | Daemon method |
-|---|---|
-| `tamma_workflow_status` | `workflow.status` (with `workflow_id`) / `workflow.list` |
-| `tamma_thread_list` | `thread.list` |
-| `tamma_thread_read` | `thread.get` |
-| `tamma_document_list` | `document.list` |
-| `tamma_provider_status` | `provider.account.status` (with `instance_id`) / `provider.account.list` |
-| `tamma_connector_list` | `connector.account.list` |
+| Tool | Daemon method | Access |
+|---|---|---|
+| `tamma_workflow_status` | `workflow.status` (with `workflow_id`) / `workflow.list` | Read |
+| `tamma_thread_list` | `thread.list` | Read |
+| `tamma_thread_read` | `thread.get` | Read |
+| `tamma_thread_messages` | `thread.messages` | Read; paged transcript with sender provenance |
+| `tamma_thread_send` | `thread.send` | Agent write; `auto`, `queue` or `steer` |
+| `tamma_thread_wait` | `thread.wait` | Agent long-poll; `readOnlyHint: true` |
+| `tamma_document_list` | `document.list` | Read |
+| `tamma_provider_status` | `provider.account.status` (with `instance_id`) / `provider.account.list` | Read |
+| `tamma_connector_list` | `connector.account.list` | Read |
 
-* **Read-only, capability-gated.** Every tool is a read (`readOnlyHint`). `--tools a,b` or `TAMMA_MCP_TOOLS` restricts the exposed set. Disabled tools are neither listed nor callable, and arguments are validated against a per-tool allowlist before anything reaches the daemon.
-* **No secret leakage.** Results are scrubbed: credential-shaped keys (`*token*`, `*secret*`, `*password*`, `*credential*`, `api_key`, …) are replaced, string values go through the shared redactor, and output is bounded.
-* **Injection helper.** `tamma_mcp::tamma_mcp_spec(tamma_exe, home, policy)` builds the `McpServerSpec` (`tamma --home <home> --no-bootstrap mcp [--tools …]`) to place on a `DriverContext` or `TurnRequest`.
-* **Daemon auto-injection (Wave 13D).** `HubConfig::default_mcp_servers` is copied onto every driver context. At start, `tammad` fills it with the same `tamma mcp` spec when the list is empty, `DaemonConfig::inject_tamma_mcp` is on (the default) and the CLI can be located: `TAMMA_CLI_BIN`, else a `tamma` executable next to the daemon binary. If no CLI is found, nothing is injected.
+### Tool profiles and turn injection
+
+`ToolPolicy::read_only()` exposes the seven tools that do not need an agent token, including `tamma_thread_messages`. `ToolPolicy::agent()` adds `tamma_thread_send` and `tamma_thread_wait`. Send has `readOnlyHint: false`; wait is a read-only long-poll with `readOnlyHint: true`. Every tool has `destructiveHint: false` and `openWorldHint: false`.
+
+The credential is a second gate. Even with the `agent` policy, `McpServer` narrows the effective set to `read_only` when no nonempty agent token is available. Send and wait are then neither listed nor callable. When present, the token is added only to those two daemon calls as `agent_token`; it is not an MCP argument exposed to the model.
+
+For a thread attempt, `begin_attempt` mints a token only when `agents.messaging.enabled` is true. The thread provider clones the default `tamma` server and adds that token when present. If the server has no explicit `--tools`, it adds `--tools agent` with a token and `--tools read_only` without one. A configured explicit tool list is preserved.
+
+`--tools` accepts `read_only`, `agent`, or a comma-separated tool allowlist. `all` is an alias for `read_only`. With no flag, `TAMMA_MCP_TOOLS` selects the policy and otherwise defaults to `read_only`. When both the flag and environment variable are present, their policies are intersected. Disabled tools are neither listed nor callable, and every argument is validated against a per-tool allowlist before the daemon call.
+
+Normal daemon calls have a 30-second IPC deadline. `tamma_thread_wait` uses its requested `timeout_ms` (default 120,000, capped at 600,000) plus 10 seconds. Send and wait are not retried after a dropped connection, because delivery or the wait may already have started.
+
+### Private agent-token transport
+
+The hub calls `private_agent_config` around each provider dispatch. When the turn's `tamma` server contains `TAMMA_AGENT_TOKEN`, it:
+
+1. writes a fresh `{"mcpServers": …}` document under the provider instance's private `<profile>/run/` directory, with mode `0600` on Unix;
+2. removes `TAMMA_AGENT_TOKEN` from the server specification passed to the driver;
+3. adds `TAMMA_AGENT_CONFIG=<private file path>` instead; and
+4. deletes the file when the dispatch guard drops, including error and failover paths.
+
+The MCP process reads the token from `mcpServers.tamma.env.TAMMA_AGENT_TOKEN` in that file. Direct `TAMMA_AGENT_TOKEN` remains a fallback when `TAMMA_AGENT_CONFIG` is absent.
+
+This file indirection prevents credential exposure in process arguments. Codex `exec` serializes each MCP environment map into `--config=mcp_servers.<name>.env={…}` argv entries. Putting the token directly in that map would expose it through the process command line. Only the private file path travels through that argv now.
+
+### Result safety and injection helper
+
+Results are scrubbed: credential-shaped keys (`*token*`, `*secret*`, `*password*`, `*credential*`, `api_key`, …) are replaced, and string values go through the shared redactor. Pretty-printed tool result text is bounded to 256 KiB. `tamma_thread_messages` additionally caps message bodies at 32,768 bytes, attempt outputs at 4,096 bytes, and its accumulated serialized page at 192 KiB; wait output is capped at 8,192 bytes. Daemon failures become tool errors formatted as `rpc error <number>: <message>`; the bridge does not forward the daemon error's `data` object, including stable `data.code` and rate-limit `retry_after_ms`.
+
+`tamma_mcp::tamma_mcp_spec(tamma_exe, home, policy)` builds the `McpServerSpec` (`tamma --home <home> --no-bootstrap mcp [--tools …]`) for a `DriverContext` or `TurnRequest`.
+
+`HubConfig::default_mcp_servers` is copied onto every driver context. At start, `tammad` fills it with the same `tamma mcp` spec when the list is empty, `DaemonConfig::inject_tamma_mcp` is on (the default) and the CLI can be located: `TAMMA_CLI_BIN`, else a `tamma` executable next to the daemon binary. If no CLI is found, nothing is injected.
+
+See the [agent thread messaging guide](../guides/AGENT-THREAD-MESSAGING.md) for arguments, result shapes, limits, CLI commands, and error handling.
 
 ## 5. Daemon consent executable
 
