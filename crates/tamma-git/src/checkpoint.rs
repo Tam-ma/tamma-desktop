@@ -142,6 +142,7 @@ impl TurnCheckpoint {
         if self.after.is_some() {
             refs.push(pin_ref(&self.checkpoint_id, "after"));
             refs.push(pin_ref(&self.checkpoint_id, "reviewed"));
+            refs.push(pin_ref(&self.checkpoint_id, "index"));
         }
         refs
     }

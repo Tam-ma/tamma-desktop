@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,14 +27,14 @@ def cli_model():
 def respond(prompt, model=None):
     prompt = prompt.rsplit("</tamma-context-handoff>", 1)[-1].lstrip()
     with (home / "calls.jsonl").open("a") as calls:
-        calls.write(json.dumps({"account": Path(__file__).stem, "model": model or "", "cwd": os.getcwd(), "pid": os.getpid(), "prompt": prompt}) + "\n")
+        calls.write(json.dumps({"account": Path(__file__).stem, "model": model or "", "cwd": os.getcwd(), "pid": os.getpid(), "resumed": "--resume=fixture" in sys.argv, "prompt": prompt}) + "\n")
     script = json.loads((home / "script.json").read_text())
     for rule in script["rules"]:
         if rule["match"] not in prompt:
             continue
         if rule.get("approval"):
             emit({"type":"control_request","request_id":"fixture-request","request":{
-                "subtype":"can_use_tool","tool_name":"Bash" if rule["approval"] == "Bash" else "Write","input":{"command":rule.get("command", "cat page.js")} if rule["approval"] == "Bash" else {"path":"regression.test.js"}}})
+                "subtype":"can_use_tool","tool_name":"Bash" if rule["approval"] == "Bash" else "Write","input":{"command":rule.get("command", "cat page.js")} if rule["approval"] == "Bash" else {"file_path":next(iter(rule.get("files", {})), "regression.test.js")}}})
             if rule.get("hang"):
                 while True:
                     time.sleep(1)
@@ -41,6 +42,7 @@ def respond(prompt, model=None):
             if decision != "allow":
                 sys.exit(1)
         if rule.get("wait_for_steer"):
+            (home / "ready-to-steer").touch()
             assert json.loads(sys.stdin.readline())["type"] == "user"
         for path, body in rule.get("files", {}).items():
             Path(path).write_text(body)
@@ -53,8 +55,14 @@ def respond(prompt, model=None):
             match = re.search(r"Review subject: (\w+):([^@]+)@(\S+)", prompt)
             result.update(subject=dict(zip(["kind","id","revision"],match.groups())), verdict="approve", issues=[])
     review = script.get("diff_review")
+    if isinstance(result, str):
+        return result
     if review and result.get("subject", {}).get("kind") == "diff":
-        if review["required_text"] not in Path(review["file"]).read_text():
+        head, base = re.search(r"Review the exact commit ([0-9a-f]+) against base ([0-9a-f]+)", prompt).groups()
+        assert result["subject"]["revision"] == head
+        assert subprocess.check_output(["git", "rev-parse", head + "^"], text=True).strip() == base
+        content = subprocess.check_output(["git", "show", head + ":" + review["file"]], text=True)
+        if review["required_text"] not in content:
             result.update(verdict="request_changes", issues=[review["issue"]])
     return result
 
@@ -90,5 +98,5 @@ prompt = json.loads(sys.stdin.readline())["message"]["content"][0]["text"]
 emit({"type": "system", "subtype": "init", "session_id": "fixture"})
 result = respond(prompt, model=model)
 emit({"type":"result","subtype":"success","is_error":False,"session_id":"fixture",
-      "result":json.dumps(result),"usage":{"input_tokens":12,"output_tokens":8},
+      "result":result if isinstance(result, str) else json.dumps(result),"usage":{"input_tokens":12,"output_tokens":8},
       "modelUsage":{model or "fixture-model":{"inputTokens":12,"outputTokens":8}}})

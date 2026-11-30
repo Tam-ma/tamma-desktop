@@ -760,6 +760,17 @@ impl Workflows {
             match wf.status.as_str() {
                 "running" | "waiting" => Ok(()),
                 "failed" => {
+                    if let (Some(ws), Some(error)) = (&self.cfg.ports.workspace, &wf.escalation) {
+                        if let Some(cp) = error["checkpoint_id"].as_str() {
+                            let row = serde_json::from_value(error["archived_worktree"].clone())?;
+                            ws.resume_archived(&row, cp).map_err(|e| WorkflowError::conflict(e.to_string()))?;
+                            if let Some(StageDef::Implement {stage_id,..}) = wf.graph.get(wf.stage_index) {
+                                let mut outputs = wf.outputs.clone();
+                                outputs.entry(stage_id.clone()).or_insert_with(|| json!({}))["failure_baseline"] = json!(cp);
+                                tx.execute("UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1", params![wf.workflow_id,serde_json::to_string(&outputs)?])?;
+                            }
+                        }
+                    }
                     tx.execute(
                         "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1",
                         params![wf.workflow_id, now],
@@ -902,7 +913,7 @@ impl Workflows {
                 rows.into_iter()
                     .find(|row| row.workflow_id == wf.workflow_id)
             });
-        let message = worktree.as_ref().map_or_else(
+        let mut message = worktree.as_ref().map_or_else(
             || e.message.clone(),
             |row| {
                 e.message.replace(
@@ -911,29 +922,80 @@ impl Workflows {
                 )
             },
         );
-        let error = json!({"message": message, "code": e.stable_code().map(str::to_owned).unwrap_or_else(|| e.code.code().to_string()), "details": e.data, "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
-        // The checkout location belongs in the local status response, not the event stream.
-        let mut local_error = error.clone();
-        if let Some(row) = worktree {
-            local_error["message"] = json!(format!(
-                "{message} Your worktree is at {}.",
-                row.worktree_path.display()
-            ));
-            local_error["worktree_path"] = json!(row.worktree_path);
+        let mut cleanup = None;
+        let mut capture = None;
+        let mut local_error = json!({});
+        if let (Some(ws), Some(row)) = (&self.cfg.ports.workspace, worktree) {
+            match ws.capture_failed(&row.worktree_id) {
+                Ok(cp) => {
+                    message.push_str(&format!(
+                        " Changes saved in checkpoint {}.",
+                        cp.checkpoint_id
+                    ));
+                    let mut payload = cp.event_payload();
+                    payload["label"] = json!("Failed run");
+                    payload["projectId"] = json!(wf.project_id);
+                    payload["thread_id"] = json!(format!("{}:implement", wf.workflow_id));
+                    capture = Some(payload);
+                    local_error["checkpoint_id"] = json!(cp.checkpoint_id);
+                    local_error["archived_worktree"] = json!(row);
+                    cleanup = Some((ws, cp, row.worktree_path));
+                }
+                Err(_) => {
+                    local_error["worktree_path"] = json!(row.worktree_path);
+                }
+            }
         }
+        let error = json!({"message": message, "code": e.stable_code().map(str::to_owned).unwrap_or_else(|| e.code.code().to_string()), "details": e.data, "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
+        if let (Some(local), Some(fields)) = (local_error.as_object_mut(), error.as_object()) {
+            local.extend(fields.clone());
+        }
+        if let Some(path) = local_error["worktree_path"].as_str() {
+            local_error["message"] = json!(format!("{message} Checkout retained at {path}."));
+        }
+        // Commit the recovery handle before removing anything. An interrupted
+        // cleanup can leave a checkout, but cannot strand a failed run.
         self.tx(|tx| {
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting')",
                 params![wf.workflow_id, serde_json::to_string(&local_error)?, now],
             )?;
             if changed == 0 { return Ok(()); }
+            if let Some(payload) = capture {
+                ev("CHECKPOINT.CAPTURE.SUCCEEDED", payload).tag("projectId", &wf.project_id).tag("workflowId", &wf.workflow_id).emit(tx)?;
+            }
             wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": error["code"], "message": message, "failure": error}))?;
             if let Some(stage) = wf.graph.get(wf.stage_index) {
                 wf_event(tx, "WORKFLOW.STAGE.FAILED", wf, "failed", json!({"stage_id": stage.id(), "failure": error}))?;
                 sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "error", Some(&error))?;
             }
             Ok(())
-        })
+        })?;
+        if let Some((ws, cp, path)) = cleanup {
+            self.tx(|tx| {
+                let current = load_workflow(tx, &wf.workflow_id)?;
+                if current.status == "failed"
+                    && current
+                        .escalation
+                        .as_ref()
+                        .is_some_and(|e| e["checkpoint_id"] == cp.checkpoint_id)
+                {
+                    if let Err(err) = ws.remove_failed(&cp) {
+                        local_error["message"] = json!(format!(
+                            "{message} Cleanup needs attention at {}: {err}",
+                            path.display()
+                        ));
+                        local_error["worktree_path"] = json!(path);
+                        tx.execute(
+                            "UPDATE workflows SET escalation = ?2 WHERE workflow_id = ?1",
+                            params![wf.workflow_id, serde_json::to_string(&local_error)?],
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     fn finish_occurrence(
@@ -1008,6 +1070,26 @@ impl Workflows {
                 }
                 let mut ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
                 if let Some(output) = review_of.as_ref().and_then(|src| wf.outputs.get(src)) {
+                    let id = output["worktree_id"]
+                        .as_str()
+                        .ok_or_else(|| WorkflowError::internal("Missing review worktree"))?;
+                    let ws = self
+                        .cfg
+                        .ports
+                        .workspace
+                        .as_ref()
+                        .ok_or_else(|| WorkflowError::internal("Missing review workspace"))?;
+                    ctx.cwd = Some(
+                        ws.active_path(id)
+                            .map_err(|e| WorkflowError::conflict(e.to_string()))?,
+                    );
+                    let head = output["head"]
+                        .as_str()
+                        .ok_or_else(|| WorkflowError::internal("Missing reviewed commit"))?;
+                    let base = output["base_oid"]
+                        .as_str()
+                        .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
+                    ctx.brief_extra.push(format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
                     ctx.review_authors =
                         serde_json::from_value(output["authors"].clone()).unwrap_or_default();
                 }
@@ -1173,6 +1255,7 @@ impl Workflows {
     fn approval_policy(&self, wf: &WorkflowRow) -> Result<tamma_providers::approvals::ReadPolicy> {
         Ok(tamma_providers::approvals::ReadPolicy {
             dial: self.read(crate::policy::load_policy)?.global_dial,
+            worktree_edits: false,
             commands: serde_json::from_value(wf.params["confirmed_commands"].clone())
                 .unwrap_or_default(),
         })
@@ -1413,7 +1496,9 @@ impl Workflows {
                     &worktree_id,
                     &wf.workflow_id,
                     &turn,
-                    state["checkpoint_id"].as_str(),
+                    state["checkpoint_id"]
+                        .as_str()
+                        .or_else(|| state["failure_baseline"].as_str()),
                 )
                 .map_err(git_err)?,
         };
@@ -1433,7 +1518,7 @@ impl Workflows {
                          diagnosis: Option<Value>,
                          attempt: u32|
          -> Result<Value> {
-            let report = self
+            let mut report = self
                 .cfg
                 .ports
                 .implementer
@@ -1481,12 +1566,47 @@ impl Workflows {
                         .run(&root, cmd, self.cfg.limits.test_timeout)
                 });
             let passed = outcome.passed() && lint_result.as_ref().is_none_or(|r| r.passed());
+            if report.derived {
+                let snapshot = ws.snapshot(&root).map_err(git_err)?;
+                let paths = ws
+                    .git()
+                    .cmd(&root)
+                    .args([
+                        "diff",
+                        "--name-only",
+                        "-z",
+                        "--no-renames",
+                        &checkpoint.before.tree,
+                        &snapshot.tree,
+                        "--",
+                    ])
+                    .run()
+                    .map_err(git_err)?;
+                report.changed_files = paths
+                    .stdout
+                    .split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect();
+                let tests = if outcome.passed() { "passed" } else { "failed" };
+                let lint = lint_result.as_ref().map_or("not run", |r| {
+                    if r.passed() {
+                        "passed"
+                    } else {
+                        "failed"
+                    }
+                });
+                report.summary = format!(
+                    "Derived from {} changed files. Tests {tests}. Lint {lint}.",
+                    report.changed_files.len()
+                );
+            }
             let output_tail = lint_result
                 .as_ref()
                 .filter(|r| !r.passed())
                 .map_or(&outcome.output_tail, |r| &r.output_tail);
             Ok(
-                json!({"provider": report.provider, "provider_instance_id": report.provider_instance_id, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
+                json!({"derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
             )
         };
         // 2. Red: failing tests first.
@@ -1587,14 +1707,27 @@ impl Workflows {
             .as_ref()
             .ok_or_else(|| WorkflowError::conflict("Missing reviewed tree"))?
             .tree;
-        let subject = wf.params["title"]
+        let title = plan
+            .pointer("/tasks/0/title")
+            .and_then(Value::as_str)
+            .unwrap_or("the reviewed plan");
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let subject = match title
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
             .as_str()
-            .or(wf.params["brief"].as_str())
-            .and_then(|s| s.lines().map(str::trim).find(|s| !s.is_empty()))
-            .unwrap_or("Implement the reviewed plan")
-            .chars()
-            .take(100)
-            .collect::<String>();
+        {
+            "add" | "fix" | "update" | "remove" | "implement" | "support" | "handle" | "use"
+            | "ensure" | "refactor" | "test" => title,
+            _ => format!("Implement {title}"),
+        };
+        let subject = subject.chars().take(72).collect::<String>();
+        let request = wf.params["brief"]
+            .as_str()
+            .or(wf.params["title"].as_str())
+            .unwrap_or_default();
         let summary = state["green"]["summary"]
             .as_str()
             .unwrap_or("Implemented the accepted plan.");
@@ -1621,7 +1754,7 @@ impl Workflows {
             .into_iter()
             .collect::<Vec<_>>()
             .join(", ");
-        let message = format!("{subject}\n\n{summary}\n\nVerified with {commands}.\n\nCo-authored-by: Tamma <tamma@tamma.invalid>\nTamma-tools: {tools}\n");
+        let message = format!("{subject}\n\n{request}\n\n{summary}\n\nVerified with {commands}.\n\nCo-authored-by: Tamma <tamma@tamma.invalid>\nTamma-tools: {tools}\n");
         let base = state["base_oid"]
             .as_str()
             .ok_or_else(|| WorkflowError::conflict("Missing implementation base"))?;

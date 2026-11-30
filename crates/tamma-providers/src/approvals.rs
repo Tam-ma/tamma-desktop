@@ -11,12 +11,14 @@ use tamma_decide::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPolicy {
     pub dial: u8,
+    #[serde(default)]
+    pub worktree_edits: bool,
     pub commands: Vec<Vec<String>>,
 }
 
 impl ReadPolicy {
     pub(crate) fn allows(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        if self.dial != 75 {
+        if self.dial < 75 {
             return false;
         }
         let Some(root) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
@@ -36,6 +38,24 @@ impl ReadPolicy {
             }
         };
         match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" if self.worktree_edits => req.input["file_path"]
+                .as_str()
+                .is_some_and(|p| writable(&root, &cwd, p)),
+            "apply_patch" if self.worktree_edits && req.input["grantRoot"].is_null() => {
+                req.input["changes"].as_array().is_some_and(|changes| {
+                    !changes.is_empty()
+                        && changes.iter().all(|change| {
+                            let valid = |p: &serde_json::Value| {
+                                p.as_str().is_some_and(|path| writable(&root, &cwd, path))
+                            };
+                            valid(&change["path"])
+                                && ["move_path", "movePath"].iter().all(|key| {
+                                    let target = &change["kind"][*key];
+                                    target.is_null() || valid(target)
+                                })
+                        })
+                })
+            }
             "Read" => req.input["file_path"]
                 .as_str()
                 .is_some_and(|s| contained(&root, &cwd, s)),
@@ -110,6 +130,42 @@ impl ReadPolicy {
             _ => false,
         }
     }
+}
+
+/// Walk from the canonical root so missing leaves can be created safely. Reject
+/// symlinks, including dangling ones, before treating any component as new.
+fn writable(root: &Path, cwd: &Path, arg: &str) -> bool {
+    let path = cwd.join(arg);
+    let Ok(relative) = tamma_core::paths::simplified(&path).strip_prefix(root) else {
+        return false;
+    };
+    if arg.is_empty() || relative.as_os_str().is_empty() {
+        return false;
+    }
+    let mut current = root.to_owned();
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            return false;
+        };
+        let name_text = name.to_string_lossy();
+        if name_text
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(".git")
+            || (cfg!(windows)
+                && (name_text.contains([':', '~']) || name_text.ends_with(['.', ' '])))
+        {
+            return false;
+        }
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta)
+                if !meta.is_symlink()
+                    && tamma_core::paths::canonicalize(&current).is_ok_and(|p| p == current) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn contained(root: &Path, cwd: &Path, arg: &str) -> bool {
@@ -368,6 +424,7 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path(), root.join("link")).unwrap();
         let mut policy = ReadPolicy {
             dial: 75,
+            worktree_edits: false,
             commands: vec![vec!["cargo".into(), "test".into()]],
         };
         let mut req = ApprovalRequest {
@@ -426,7 +483,7 @@ mod tests {
         req.tool_name = "Read".into();
         req.input = json!({"file_path":root.join("sample file")});
         assert!(policy.allows(Some(&root), &req));
-        for dial in [70, 74, 76, 100] {
+        for dial in [70, 74] {
             policy.dial = dial;
             assert!(!policy.allows(Some(&root), &req));
         }
@@ -436,6 +493,49 @@ mod tests {
         req.tool_name = "Write".into();
         req.input = json!({"file_path":root.join("sample file")});
         assert!(!policy.allows(Some(&root), &req));
+        policy.worktree_edits = true;
+        let canonical = tamma_core::paths::canonicalize(&root).unwrap();
+        for dial in [74, 75, 90, 100] {
+            policy.dial = dial;
+            for tool in ["Write", "Edit", "MultiEdit", "apply_patch"] {
+                req.tool_name = tool.into();
+                for (path, valid) in [
+                    ("sample file", true),
+                    ("new/sub/file", true),
+                    ("../outside", false),
+                    (".git/config", false),
+                    ("nested/.GiT/index", false),
+                    (tmp.path().to_str().unwrap(), false),
+                    (canonical.join("new").to_str().unwrap(), true),
+                ] {
+                    req.input = if tool == "apply_patch" {
+                        json!({"changes":[{"path":"sample file"},{"path":path}]})
+                    } else {
+                        json!({"file_path":path})
+                    };
+                    assert_eq!(
+                        policy.allows(Some(&root), &req),
+                        valid && dial >= 75,
+                        "{dial} {tool} {path}"
+                    );
+                }
+            }
+        }
+        req.tool_name = "apply_patch".into();
+        for input in [
+            json!({"changes":[]}),
+            json!({"changes":[{"path":"ok","kind":{"type":"update","movePath":"../outside"}}]}),
+            json!({"grantRoot":"..","changes":[{"path":"ok"}]}),
+        ] {
+            req.input = input;
+            assert!(!policy.allows(Some(&root), &req));
+        }
+        #[cfg(unix)]
+        {
+            req.tool_name = "Write".into();
+            req.input = json!({"file_path":"link/new"});
+            assert!(!policy.allows(Some(&root), &req));
+        }
     }
 
     #[test]

@@ -317,6 +317,10 @@ impl RouteSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnSpec {
+    /// A report-only follow-up belongs to the exact account and native session
+    /// that made the edits. Never replay it against a fallback account.
+    #[serde(skip)]
+    pub required_session: Option<(String, String)>,
     #[serde(skip)]
     pub approval_policy: crate::approvals::ReadPolicy,
     /// Canonical project or managed worktree root selected by the owning subsystem.
@@ -2494,6 +2498,20 @@ impl ProviderHub {
                     caps.native_resume && caps.handoff_injection,
                     now,
                 );
+                if spec
+                    .required_session
+                    .as_ref()
+                    .is_some_and(|(account, session)| {
+                        account != inst.instance_id.as_str()
+                            || handoff.target_native_thread_id.as_ref() != Some(session)
+                    })
+                {
+                    let _ = inner.attempts.finish(&fence);
+                    inner.state.cost.release(&fence.attempt_id);
+                    self.save(inner)?;
+                    return Err(HubError::conflict("The coding session is unavailable")
+                        .with_data(json!({"reason":"report_session_unavailable"})));
+                }
                 if handoff.strategy != HandoffStrategy::None {
                     events.push(
                         ProviderEvent::new(

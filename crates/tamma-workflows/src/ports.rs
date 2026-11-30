@@ -461,6 +461,8 @@ pub struct ImplementRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplementReport {
+    #[serde(skip)]
+    pub derived: bool,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -491,11 +493,37 @@ impl Implementer for HubAgent {
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
         let sub = format!("{}:implement", req.workflow_id);
-        let result = self.run_owned(spec, &sub)?;
-        let output = result["output"].as_str().unwrap_or_default();
-        let mut report: ImplementReport =
-            serde_json::from_value(extract_json_object(output).unwrap_or(Value::Null))
-                .map_err(|e| PortError::fatal(format!("invalid implementation report: {e}")))?;
+        spec.approval_policy.worktree_edits = true;
+        let result = self.run_owned(spec.clone(), &sub)?;
+        let parse = |r: &Value| -> Option<ImplementReport> {
+            serde_json::from_value(extract_json_object(r["output"].as_str()?)?).ok()
+        };
+        let mut report = match parse(&result) {
+            Some(report) => report,
+            None => {
+                spec.input = r#"Return ONLY the JSON report for your preceding edits: {"changed_files":["relative/path"],"summary":"short description"}. Do not edit files."#.into();
+                spec.required_session = result["selected"]["instance_id"]
+                    .as_str()
+                    .zip(result["native_thread_id"].as_str())
+                    .map(|(account, session)| (account.to_owned(), session.to_owned()));
+                let repaired = if spec.required_session.is_some() {
+                    match self.run_owned(spec, &sub) {
+                        Ok(repair) => parse(&repair),
+                        Err(e) if e.reason.as_deref() == Some("report_session_unavailable") => None,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                repaired.unwrap_or_else(|| ImplementReport {
+                    derived: true,
+                    changed_files: Vec::new(),
+                    summary: String::new(),
+                    provider: None,
+                    provider_instance_id: None,
+                })
+            }
+        };
         report.provider = result["provider"].as_str().map(str::to_owned);
         report.provider_instance_id = result["selected"]["instance_id"]
             .as_str()
@@ -575,6 +603,7 @@ impl Implementer for ScriptedImplementer {
             changed.push(rel);
         }
         Ok(ImplementReport {
+            derived: false,
             provider: Some("Scripted implementer".into()),
             provider_instance_id: Some("scripted-implementer".into()),
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),

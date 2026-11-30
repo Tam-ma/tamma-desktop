@@ -215,6 +215,7 @@ struct EscapingImplementer;
 impl Implementer for EscapingImplementer {
     fn implement(&self, _req: &ImplementRequest) -> Result<ImplementReport, PortError> {
         Ok(ImplementReport {
+            derived: false,
             provider: None,
             provider_instance_id: None,
             changed_files: vec!["../outside.rs".into()],

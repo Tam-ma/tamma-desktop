@@ -737,7 +737,21 @@ async fn ac6_schedule_at_most_once_recovery() {
 mod fake_provider;
 
 #[tokio::test]
-async fn project_workflow_edits_tests_commits_and_merges() {
+async fn project_workflow_repairs_report_and_merges() {
+    implementation_report("repair").await;
+}
+
+#[tokio::test]
+async fn project_workflow_derives_report_and_merges() {
+    implementation_report("derive").await;
+}
+
+#[tokio::test]
+async fn project_workflow_archives_failure_and_resumes() {
+    implementation_report("failure").await;
+}
+
+async fn implementation_report(scenario: &str) {
     let home = Home::new();
     let repo = home.dir.path().join("example");
     std::fs::create_dir(&repo).unwrap();
@@ -759,7 +773,9 @@ async fn project_workflow_edits_tests_commits_and_merges() {
     let mut c = client(&daemon).await;
     fake_provider::register(&mut c,home.dir.path(),json!([
         {"match":"Write a failing regression test","files":{"regression.test.js":"require('assert').equal(require('./sum')(3,4),7);"}},
-        {"match":"Implement the plan and make","files":{"sum.js":"module.exports = (a,b) => a + b;"}}
+        {"match":"Implement the plan and make","files":{"sum.js":"module.exports = (a,b) => a + b;"},"reply":if scenario == "failure" {json!({"changed_files":["../invalid"],"summary":"invalid path"})} else {json!("Updated the implementation.")}},
+        {"match":"Return ONLY the JSON report","reply":if scenario == "repair" {json!({"changed_files":["sum.js"],"summary":"Updated sum."})} else {json!("Done.")}}
+
     ])).await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     for (key, cmd) in [
@@ -780,7 +796,32 @@ async fn project_workflow_edits_tests_commits_and_merges() {
     );
     assert!(fake_provider::calls(home.dir.path()).is_empty());
     args["dry_run"] = json!(false);
-    let result = call(&mut c, "workflow.start", args).await;
+    let mut result = call(&mut c, "workflow.start", args).await;
+    if scenario == "failure" {
+        assert_eq!(result["status"], "failed", "{result}");
+        let failure = &result["escalation"];
+        let cp = failure["checkpoint_id"].as_str().unwrap();
+        assert!(failure["message"].as_str().unwrap().contains(cp));
+        let diff = call(&mut c, "worktree.diff", json!({"checkpoint_id":cp})).await;
+        assert!(diff
+            .to_string()
+            .contains("module.exports = (a,b) => a + b;"));
+        assert!(call(&mut c, "worktree.list", json!({})).await["worktrees"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+        let script = home.dir.path().join("script.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap();
+        config["rules"][1].as_object_mut().unwrap().remove("reply");
+        std::fs::write(script, config.to_string()).unwrap();
+        result = call(
+            &mut c,
+            "workflow.resume",
+            json!({"workflow_id":result["workflow_id"]}),
+        )
+        .await;
+    }
     assert_eq!(result["status"], "completed", "{result}");
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);
@@ -791,6 +832,27 @@ async fn project_workflow_edits_tests_commits_and_merges() {
     assert!(worktrees["worktrees"].as_array().unwrap().is_empty());
     let calls = fake_provider::calls(home.dir.path());
     assert_eq!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
+    let repairs: Vec<_> = calls
+        .iter()
+        .filter(|t| {
+            t["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("Return ONLY the JSON report")
+        })
+        .collect();
+    assert_eq!(repairs.len(), usize::from(scenario != "failure"));
+    if let Some(repair) = repairs.first() {
+        assert_eq!(repair["resumed"], true);
+        assert_eq!(repair["account"], "fixture");
+    }
+    assert_eq!(state["green"]["derived"], scenario == "derive");
+    if scenario == "derive" {
+        assert_eq!(
+            state["green"]["changed_files"],
+            json!(["regression.test.js", "sum.js"])
+        );
+    }
     let reviews: Vec<_> = calls
         .iter()
         .filter(|t| t["prompt"].as_str().unwrap().contains("Produce a `review`"))
