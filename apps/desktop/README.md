@@ -65,8 +65,6 @@ The following UI commands become validated DCB events. Each is submitted with a 
 |---|---|
 | `set_autonomy` | `POLICY.AUTONOMY.CHANGED` |
 | `set_project_completed` | `PROJECT.COMPLETION.FLAGGED` |
-| `lawh_vote` | `LAWH.DECISION.VOTED` |
-| `lawh_lock` | `LAWH.DECISION.LOCKED` |
 | `config_apply` | `CONFIG.CHANGE.APPLIED` |
 | `config_ask_orc` | `CONFIG.ASSIST.REQUESTED` |
 | `task_focus` | `ORC.FOCUS.REQUESTED` |

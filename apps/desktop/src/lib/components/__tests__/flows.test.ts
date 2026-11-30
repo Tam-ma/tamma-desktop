@@ -135,19 +135,32 @@ describe("Global views & interactive panes", () => {
     await waitFor(() => expect(daemon.activeThread.some((i) => i.kind === "divider" && /TAM-57/.test(i.label))).toBe(true));
   });
 
-  it("Lawh: vote, then lock — counts and lock render from daemon events", async () => {
+  it("Lawh: vote, then lock via lawh_decision_answer — counts and lock render strictly from daemon state", async () => {
     await renderShell();
     ui.openRight("lawh");
     const pane = await screen.findByTestId("right-pane");
     const card = within(pane).getByTestId("decision-lawh-14");
-    const lock = within(card).getByRole("button", { name: /Lock decision/ });
-    expect(lock).toBeDisabled();
-    await userEvent.click(within(card).getByRole("radio", { name: /Nonce every inline style/ }));
-    await waitFor(() => expect(within(card).getByRole("radio", { name: /Nonce every inline style/ })).toHaveAttribute("aria-checked", "true"));
+    const submit = within(card).getByTestId("decision-submit");
+    expect(submit).toBeDisabled();
+
+    // Selecting a radio option is draft-only (no optimistic vote count).
+    const nonceRadio = within(card).getByRole("radio", { name: /Nonce every inline style/ });
+    await userEvent.click(nonceRadio);
+    expect(nonceRadio).toHaveAttribute("aria-checked", "true");
+    expect(daemon.state.decisions.find((d) => d.id === "lawh-14")?.myVote).toBeNull();
+
+    // Submitting a non-quorum vote persists it via lawh_decision_answer without locking.
+    await userEvent.click(within(card).getByRole("button", { name: /Submit vote/ }));
+    await waitFor(() => expect(daemon.state.decisions.find((d) => d.id === "lawh-14")?.myVote).toBe("nonce"));
+    expect(within(card).getByTestId("confirmed-vote")).toBeInTheDocument();
+    expect(daemon.state.decisions.find((d) => d.id === "lawh-14")?.lockedOption).toBeNull();
+
+    // Switching to the quorum-reaching option and clicking Lock settles the decision.
+    await userEvent.click(within(card).getByRole("radio", { name: /Allow for style-src only/ }));
     await userEvent.click(within(card).getByRole("button", { name: /Lock decision/ }));
     await waitFor(() => expect(within(card).getByText("Locked")).toBeInTheDocument());
-    expect(within(card).queryByRole("button", { name: /Lock decision/ })).toBeNull();
-    expect(daemon.state.decisions.find((d) => d.id === "lawh-14")?.lockedOption).toBe("nonce");
+    expect(within(card).queryByTestId("decision-submit")).toBeNull();
+    expect(daemon.state.decisions.find((d) => d.id === "lawh-14")?.lockedOption).toBe("allow-style");
   });
 
   it("Lawh: always-escalate decisions need an explicit acknowledgement before locking", async () => {

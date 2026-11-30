@@ -23,6 +23,9 @@
     const id = setInterval(() => (now = Date.now()), 30_000);
     return () => clearInterval(id);
   });
+  $effect(() => {
+    if (daemon.connection.phase === "connected") void daemon.refreshDecisions().catch(() => {});
+  });
 
   const inFilter = $derived(daemon.state.decisions.filter((d) => filter === "all" || d.status === filter));
   const snoozed = $derived(inFilter.filter((d) => !reversible.flagsOf(d.id).archived && reversible.isSnoozed(d.id, now)));

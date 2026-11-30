@@ -128,10 +128,6 @@ export class DemoTransport implements Transport {
         return this.setAutonomy(args as CommandArgs<"set_autonomy">);
       case "set_project_completed":
         return this.setCompleted(args as CommandArgs<"set_project_completed">);
-      case "lawh_vote":
-        return this.lawhVote(args as CommandArgs<"lawh_vote">);
-      case "lawh_lock":
-        return this.lawhLock(args as CommandArgs<"lawh_lock">);
       case "config_apply":
         return this.configApply(args as CommandArgs<"config_apply">);
       case "config_ask_orc":
@@ -259,38 +255,6 @@ export class DemoTransport implements Transport {
     if (project.scratch) return this.receipt("denied", "scratch cannot be flagged completed");
     project.completed = completed;
     this.emit({ kind: "project.upsert", project: { ...project } });
-    return this.receipt();
-  }
-
-  private lawhVote({ decisionId, optionId }: CommandArgs<"lawh_vote">): Receipt {
-    const d = this.state.decisions.find((x) => x.id === decisionId);
-    if (!d) return this.receipt("denied", "unknown decision");
-    if (d.lockedOption) return this.receipt("denied", "decision is locked");
-    const opt = d.options.find((o) => o.id === optionId);
-    if (!opt) return this.receipt("denied", "unknown option");
-    if (d.myVote !== optionId) {
-      const prev = d.options.find((o) => o.id === d.myVote);
-      if (prev) prev.votes = Math.max(0, prev.votes - 1);
-      opt.votes += 1;
-      d.myVote = optionId;
-    }
-    this.emit({ kind: "lawh.decision", decision: structuredClone(d) });
-    return this.receipt();
-  }
-
-  private lawhLock({ decisionId, optionId }: CommandArgs<"lawh_lock">): Receipt {
-    const d = this.state.decisions.find((x) => x.id === decisionId);
-    if (!d) return this.receipt("denied", "unknown decision");
-    if (d.lockedOption) return this.receipt("denied", "decision is already locked");
-    if (!d.options.some((o) => o.id === optionId)) return this.receipt("denied", "unknown option");
-    d.lockedOption = optionId;
-    d.status = "decided";
-    this.emit({ kind: "lawh.decision", decision: structuredClone(d) });
-    const project = this.state.projects.find((p) => p.id === d.projectId);
-    if (project && project.pendingDecisions > 0) {
-      project.pendingDecisions -= 1;
-      this.emit({ kind: "project.upsert", project: { ...project } });
-    }
     return this.receipt();
   }
 

@@ -47,8 +47,6 @@ pub fn run() {
             daemon_link::daemon_attach,
             daemon_link::set_autonomy,
             daemon_link::set_project_completed,
-            daemon_link::lawh_vote,
-            daemon_link::lawh_lock,
             daemon_link::config_apply,
             daemon_link::config_ask_orc,
             daemon_link::task_focus,

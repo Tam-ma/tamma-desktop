@@ -7,7 +7,7 @@
 //! tammad routes through D4 governance (restore, thread cancel / merge-back, review post,
 //! credit redemption) still get the daemon's own confirmation semantics.
 
-use crate::daemon_client::{new_command_id, ClientError};
+use crate::daemon_client::{new_command_id, ClientError, DaemonClient};
 use crate::daemon_link::Link;
 use crate::ipc::CommandError;
 use crate::native_consent::{self, Attestation, ConsentError, ATTESTATION_PARAM};
@@ -470,6 +470,33 @@ pub enum DaemonOp {
         document: PublishedDocument,
         #[serde(default)]
         project: Option<String>,
+    },
+    LawhDecisions {
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        page: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+    },
+    LawhInbox {
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    LawhDecisionAnswer {
+        decision_id: String,
+        revision: i64,
+        #[serde(default)]
+        option_id: Option<String>,
+        #[serde(default)]
+        notes: Option<String>,
+        expected_seq: i64,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
     },
     // -- D11 native consent (kernel-verified; see `native_consent`) --------------
     // Each of these is consent-gated in tammad. The host attaches the consent attestation
@@ -1774,6 +1801,71 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "project", opt_id("project", project)?);
             "lawh.publish_document"
         }
+        DaemonOp::LawhDecisions {
+            workspace,
+            project,
+            page,
+            status,
+        } => {
+            put(&mut m, "workspace", opt_id("workspace", workspace)?);
+            put(&mut m, "project", opt_id("project", project)?);
+            put(&mut m, "page", opt_id("page", page)?);
+            if let Some(st) = status.as_deref().map(str::trim) {
+                if !["open", "answered", "stale", "withdrawn"].contains(&st) {
+                    return Err(bad(
+                        "status must be one of open, answered, stale, withdrawn",
+                    ));
+                }
+                m.insert("status".into(), json!(st));
+            }
+            "lawh.decisions"
+        }
+        DaemonOp::LawhInbox { workspace } => {
+            put(&mut m, "workspace", opt_id("workspace", workspace)?);
+            "lawh.inbox"
+        }
+        DaemonOp::LawhDecisionAnswer {
+            decision_id,
+            revision,
+            option_id,
+            notes,
+            expected_seq,
+            idempotency_key,
+            workspace,
+        } => {
+            if *revision < 1 {
+                return Err(bad("revision must be >= 1"));
+            }
+            if *expected_seq < 0 {
+                return Err(bad("expected_seq must be >= 0"));
+            }
+            let opt = opt_id("option_id", option_id)?;
+            let note = match notes {
+                Some(n) => {
+                    if n.chars().count() > 4000 {
+                        return Err(bad("notes must be at most 4000 characters"));
+                    }
+                    Some(text("notes", n, MAX_BODY)?)
+                }
+                None => None,
+            };
+            if opt.is_none() && !note.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+                return Err(bad(
+                    "decision answer requires an option_id or non-empty notes",
+                ));
+            }
+            m.insert("decision_id".into(), json!(id("decision_id", decision_id)?));
+            m.insert("revision".into(), json!(revision));
+            m.insert("expected_seq".into(), json!(expected_seq));
+            put(&mut m, "option_id", opt);
+            put(&mut m, "notes", note);
+            m.insert(
+                "idempotency_key".into(),
+                json!(opt_id("idempotency_key", idempotency_key)?.unwrap_or_else(new_command_id)),
+            );
+            put(&mut m, "workspace", opt_id("workspace", workspace)?);
+            "lawh.decision_answer"
+        }
         DaemonOp::ComputerUseLeaseAcquire {
             thread_id,
             window_id,
@@ -2060,6 +2152,19 @@ fn client_error(e: ClientError) -> CommandError {
         code: surfaced_code(&e).unwrap_or_else(|| e.code().to_owned()),
         message: e.to_string(),
     }
+}
+
+/// Executes one validated op over an open `DaemonClient` using the exact host path.
+pub async fn execute_with_client(
+    client: &DaemonClient,
+    op: &DaemonOp,
+) -> Result<Value, CommandError> {
+    let (method, params) = prepare(op, native_consent::read_current)?;
+    client
+        .call(method, params)
+        .await
+        .map(|v| scrub_brain_secrets(method, v))
+        .map_err(client_error)
 }
 
 /// Runs one typed op against the attached tammad.
@@ -2746,6 +2851,127 @@ mod tests {
             op(json!({"op": "computer_use_mode_set", "mode": "yolo", "human_confirmed": true}))
                 .unwrap();
         assert!(plan(&bad_mode).is_err());
+    }
+
+    #[test]
+    fn lawh_decision_ops_map_and_validate_inputs() {
+        let list = op(json!({
+            "op": "lawh_decisions",
+            "workspace": "acme",
+            "project": "default",
+            "page": "design",
+            "status": "open"
+        }))
+        .unwrap();
+        let (method, params) = plan(&list).unwrap();
+        assert_eq!(method, "lawh.decisions");
+        assert_eq!(params["workspace"], "acme");
+        assert_eq!(params["project"], "default");
+        assert_eq!(params["page"], "design");
+        assert_eq!(params["status"], "open");
+
+        let inbox = op(json!({"op": "lawh_inbox", "workspace": "acme"})).unwrap();
+        let (method, params) = plan(&inbox).unwrap();
+        assert_eq!(method, "lawh.inbox");
+        assert_eq!(params["workspace"], "acme");
+
+        let ans = op(json!({
+            "op": "lawh_decision_answer",
+            "decision_id": "dc_01",
+            "revision": 2,
+            "option_id": "accept",
+            "expected_seq": 3
+        }))
+        .unwrap();
+        let (method, params) = plan(&ans).unwrap();
+        assert_eq!(method, "lawh.decision_answer");
+        assert_eq!(params["decision_id"], "dc_01");
+        assert_eq!(params["revision"], 2);
+        assert_eq!(params["option_id"], "accept");
+        assert_eq!(params["expected_seq"], 3);
+        assert!(params["idempotency_key"]
+            .as_str()
+            .is_some_and(|k| !k.is_empty()));
+
+        // Notes-only answer is allowed; explicit idempotency_key is preserved.
+        let notes_only = op(json!({
+            "op": "lawh_decision_answer",
+            "decision_id": "dc_01",
+            "revision": 1,
+            "notes": "Looks good",
+            "expected_seq": 0,
+            "idempotency_key": "k-1"
+        }))
+        .unwrap();
+        let (method, params) = plan(&notes_only).unwrap();
+        assert_eq!(method, "lawh.decision_answer");
+        assert_eq!(params["idempotency_key"], "k-1");
+        assert_eq!(params["notes"], "Looks good");
+        assert!(params.get("option_id").is_none());
+
+        // Invalid inputs are rejected host-side.
+        for bad_case in [
+            json!({"op": "lawh_decisions", "status": "bogus"}),
+            json!({"op": "lawh_decision_answer", "decision_id": "dc_01", "revision": 0, "option_id": "accept", "expected_seq": 0}),
+            json!({"op": "lawh_decision_answer", "decision_id": "dc_01", "revision": 1, "option_id": "accept", "expected_seq": -1}),
+            json!({"op": "lawh_decision_answer", "decision_id": "dc_01", "revision": 1, "expected_seq": 0}),
+            json!({"op": "lawh_decision_answer", "decision_id": "dc_01", "revision": 1, "notes": "   ", "expected_seq": 0}),
+            json!({"op": "lawh_decision_answer", "decision_id": "dc_01", "revision": 1, "notes": "x".repeat(4001), "expected_seq": 0}),
+        ] {
+            let parsed = op(bad_case.clone()).unwrap();
+            assert!(plan(&parsed).is_err(), "must reject: {bad_case}");
+        }
+        // Unknown fields are denied by serde.
+        assert!(op(json!({"op": "lawh_decision_answer", "decision_id": "dc_01", "revision": 1, "option_id": "accept", "expected_seq": 0, "extra": true})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lawh_decision_ops_round_trip_through_host_execute_path() {
+        use std::time::Duration;
+        let daemon = crate::daemon_client::tests::mock::spawn("lawh-ops").await;
+        let endpoint = crate::daemon_client::discover_endpoint(&daemon.root).unwrap();
+        let (client, _notes) = DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let listed = execute_with_client(&client, &op(json!({"op": "lawh_decisions"})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(listed["decisions"][0]["decisionId"], "dc_mock_1");
+
+        let answered = execute_with_client(
+            &client,
+            &op(json!({
+                "op": "lawh_decision_answer",
+                "decision_id": "dc_mock_1",
+                "revision": 1,
+                "option_id": "accept",
+                "expected_seq": 0
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answered["settled"], true);
+        assert_eq!(answered["effectiveOption"], "accept");
+
+        let conflict = execute_with_client(
+            &client,
+            &op(json!({
+                "op": "lawh_decision_answer",
+                "decision_id": "dc_mock_1",
+                "revision": 1,
+                "option_id": "accept",
+                "expected_seq": 99
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict.code, "DAEMON.CONFLICT");
+
+        let _ = std::fs::remove_dir_all(&daemon.root);
     }
 
     #[test]

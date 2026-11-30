@@ -56,7 +56,63 @@ export interface BrainRun {
 }
 
 /** Guidance shown for structured Brain failures (i18n key suffixes). */
-export type BrainGuidance = "entitlement" | "retired" | "cell" | "signin" | "device" | "url" | null;
+export type BrainGuidance =
+  | "entitlement"
+  | "retired"
+  | "cell"
+  | "signin"
+  | "device"
+  | "url"
+  | "rateLimited"
+  | "forbidden"
+  | "badRequest"
+  | "offline"
+  | null;
+
+export const WORKFLOW_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+export const MAX_RUN_TITLE_CHARS = 256;
+export const MAX_RUN_SUMMARY_CHARS = 4000;
+export const MAX_RUN_LABELS = 16;
+export const MAX_RUN_LABEL_CHARS = 64;
+
+const TERMINAL_RUN_STATUSES = new Set(["completed", "escalated", "halted", "retired", "failed", "cancelled"]);
+const KNOWN_RUN_STATUSES = new Set([
+  "running",
+  "awaiting_children",
+  "completed",
+  "escalated",
+  "halted",
+  "retired",
+  "failed",
+  "cancelled",
+]);
+
+export function isTerminalRunStatus(status: string): boolean {
+  return TERMINAL_RUN_STATUSES.has(status);
+}
+
+export function runStatusKey(status: string): string {
+  return KNOWN_RUN_STATUSES.has(status) ? `tammaAi.run.status.${status}` : "tammaAi.run.status.unknown";
+}
+
+export type ParsedLabels =
+  | { ok: true; labels: string[] }
+  | { ok: false; reason: "tooMany" | "tooLong" };
+
+/** Parses comma-separated labels matching `tamma-brain-protocol` bounds (<=16, each <=64 chars). */
+export function parseLabels(raw: string): ParsedLabels {
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  for (const part of raw.split(",")) {
+    const t = part.trim();
+    if (!t || seen.has(t)) continue;
+    if ([...t].length > MAX_RUN_LABEL_CHARS) return { ok: false, reason: "tooLong" };
+    seen.add(t);
+    labels.push(t);
+    if (labels.length > MAX_RUN_LABELS) return { ok: false, reason: "tooMany" };
+  }
+  return { ok: true, labels };
+}
 
 const SEAT_TIERS = new Set<string>(["free", "pro", "team", "enterprise"]);
 const LOGIN_STATES = new Set<string>(["pending", "completed", "denied", "expired", "failed", "cancelled"]);
@@ -159,6 +215,9 @@ export function guidanceFor(code: string | null | undefined): BrainGuidance {
       return "retired";
     case "CELL.UNAVAILABLE":
     case "CELL.UPSTREAM_ERROR":
+    case "BRAIN.UNAVAILABLE":
+    case "BRAIN.NETWORK":
+    case "BRAIN.TIMEOUT":
       return "cell";
     case "BRAIN.NOT_SIGNED_IN":
     case "BRAIN.UNAUTHORIZED":
@@ -167,6 +226,16 @@ export function guidanceFor(code: string | null | undefined): BrainGuidance {
       return "device";
     case "BRAIN.INVALID_URL":
       return "url";
+    case "BRAIN.RATE_LIMITED":
+      return "rateLimited";
+    case "BRAIN.FORBIDDEN":
+      return "forbidden";
+    case "BRAIN.BAD_REQUEST":
+    case "DAEMON_OP.INVALID":
+      return "badRequest";
+    case "DAEMON.NOT_CONNECTED":
+    case "DAEMON.CLOSED":
+      return "offline";
     default:
       return null;
   }

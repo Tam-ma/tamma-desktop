@@ -836,26 +836,6 @@ pub fn completed_event(project_id: &str, completed: bool) -> Result<NewEvent, Co
     ))
 }
 
-pub fn lawh_vote_event(decision_id: &str, option_id: &str) -> Result<NewEvent, CommandError> {
-    check_id("decisionId", decision_id)?;
-    check_id("optionId", option_id)?;
-    Ok(event(
-        "LAWH.DECISION.VOTED",
-        json!({"decisionId": decision_id, "optionId": option_id, "voter": "you"}),
-        &[("decision", decision_id)],
-    ))
-}
-
-pub fn lawh_lock_event(decision_id: &str, option_id: &str) -> Result<NewEvent, CommandError> {
-    check_id("decisionId", decision_id)?;
-    check_id("optionId", option_id)?;
-    Ok(event(
-        "LAWH.DECISION.LOCKED",
-        json!({"decisionId": decision_id, "optionId": option_id, "lockedBy": "you"}),
-        &[("decision", decision_id)],
-    ))
-}
-
 /// Config Studio apply. The config is an object (schema-validated in the UI
 /// and again by the daemon's resolver); the host bounds its size and shape.
 pub fn config_apply_event(config: &Value, summary: &str) -> Result<NewEvent, CommandError> {
@@ -944,26 +924,6 @@ pub async fn set_project_completed(
 }
 
 #[tauri::command]
-pub async fn lawh_vote(
-    link: Link<'_>,
-    decision_id: String,
-    option_id: String,
-) -> Result<Receipt, CommandError> {
-    link.submit(lawh_vote_event(&decision_id, &option_id)?)
-        .await
-}
-
-#[tauri::command]
-pub async fn lawh_lock(
-    link: Link<'_>,
-    decision_id: String,
-    option_id: String,
-) -> Result<Receipt, CommandError> {
-    link.submit(lawh_lock_event(&decision_id, &option_id)?)
-        .await
-}
-
-#[tauri::command]
 pub async fn config_apply(
     link: Link<'_>,
     config: Value,
@@ -999,8 +959,6 @@ mod tests {
         for e in [
             autonomy_event(82).unwrap(),
             completed_event("p1", true).unwrap(),
-            lawh_vote_event("lawh-14", "opt-a").unwrap(),
-            lawh_lock_event("lawh-14", "opt-a").unwrap(),
             config_apply_event(&json!({"preset": "balanced-75"}), "").unwrap(),
             config_ask_event("never assign coding to glm").unwrap(),
             task_focus_event("TAM-66", "tamma-desktop").unwrap(),
@@ -1027,7 +985,6 @@ mod tests {
         assert!(config_apply_event(&json!([1, 2]), "").is_err());
         let huge = json!({"blob": "x".repeat(MAX_CONFIG_BYTES)});
         assert!(config_apply_event(&huge, "").is_err());
-        assert!(lawh_vote_event("lawh-1", "opt a").is_err());
         assert!(config_ask_event(&"x".repeat(MAX_PROMPT_CHARS + 1)).is_err());
     }
 

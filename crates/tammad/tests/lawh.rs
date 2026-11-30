@@ -252,3 +252,228 @@ async fn external_link_lifecycle_and_errors() {
     assert_eq!(r.data.as_ref().unwrap()["code"], "LAWH.NOT_FOUND");
     daemon.shutdown().await;
 }
+
+/// Real-daemon integration test (temp `TAMMA_HOME`):
+/// 1. Starts a workflow waiting on a human acceptance gate.
+/// 2. Publishes a typed document gating the workflow (`lawh.publish_document` + `lawh.gate_bind`).
+/// 3. Queries decisions (`lawh.decisions`) and records a non-settling answer followed by the
+///    deciding answer (`lawh.decision_answer`) using the exact host-op payload contract.
+/// 4. Asserts a stale CAS call fails with `LAWH.DECISION.SEQ_CONFLICT`.
+/// 5. Opens `TAMMA_HOME/lawh/lawh.sqlite` directly to verify persisted decision/answer/gate rows
+///    and asserts the gated workflow resumed to `completed`.
+#[tokio::test]
+async fn decision_vote_and_lock_through_host_op_path_resumes_gated_workflow() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+
+    // 1. Start a workflow that blocks on a human acceptance gate.
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "project_id": "proj"}),
+    )
+    .await;
+    let wf = started["workflow_id"].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pending_task = loop {
+        let t = task(&mut c, &wf, "pending").await;
+        if !t.is_null() || Instant::now() > deadline {
+            break t;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(pending_task["kind"], "acceptance");
+
+    // 2. Publish a typed Design document using the host-op (`LawhPublishDocument`) shape
+    //    and bind its `acceptance` decision to the waiting workflow gate.
+    let doc = json!({
+        "document_id": "doc-design-host-1",
+        "document_type": "design",
+        "schema_version": 1,
+        "revision": 1,
+        "digest": "sha256:0123456789abcdef",
+        "title": "Architecture Design",
+        "body": valid_example(DocumentTypeKey::Design),
+    });
+    let pub_out = call(
+        &mut c,
+        "lawh.publish_document",
+        json!({
+            "document": doc,
+            "destination": "local",
+            "idempotency_key": "desktop:doc-design-host-1:1",
+        }),
+    )
+    .await;
+    let page_id = pub_out["pageId"].as_str().unwrap().to_owned();
+    call(
+        &mut c,
+        "lawh.gate_bind",
+        json!({
+            "page": page_id,
+            "decision_key": "acceptance",
+            "workflow_id": wf,
+            "workflow_generation": 1,
+            "bookmark_id": pending_task["bookmark_id"],
+            "task_id": pending_task["task_id"],
+            "task_revision": pending_task["revision"],
+            "response_map": {
+                "accept": "accept",
+                "request_revision": "request_revision",
+                "reject": "reject",
+            },
+        }),
+    )
+    .await;
+
+    // 3. Query decisions through the host-op (`LawhDecisions` -> `lawh.decisions`) shape.
+    let listed = call(&mut c, "lawh.decisions", json!({"page": page_id})).await;
+    let acc = listed["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["key"] == "acceptance")
+        .unwrap()
+        .clone();
+    let decision_id = acc["decisionId"].as_str().unwrap().to_owned();
+    let revision = acc["revision"].as_i64().unwrap();
+    let initial_seq = acc["answerSeq"].as_i64().unwrap();
+    assert_eq!(acc["status"], "open");
+    assert_eq!(initial_seq, 0);
+
+    // 4. First answer (notes only, non-settling) through `lawh.decision_answer`: persists
+    //    without settling or resuming the workflow.
+    let note_ans = call(
+        &mut c,
+        "lawh.decision_answer",
+        json!({
+            "decision_id": decision_id,
+            "revision": revision,
+            "notes": "Reviewing options before locking",
+            "expected_seq": initial_seq,
+            "idempotency_key": "desktop-test-note-1",
+        }),
+    )
+    .await;
+    assert_eq!(note_ans["settled"], false, "{note_ans}");
+    assert_eq!(note_ans["answerSeq"], 1);
+    assert_eq!(note_ans["status"], "open");
+    assert!(
+        !task(&mut c, &wf, "pending").await.is_null(),
+        "workflow remains gated before deciding answer"
+    );
+
+    // 5. Stale CAS attempt (`expected_seq: 0`) must fail with Conflict (`LAWH.DECISION.SEQ_CONFLICT`).
+    let conflict = c
+        .call(
+            "lawh.decision_answer",
+            json!({
+                "decision_id": decision_id,
+                "revision": revision,
+                "option_id": "accept",
+                "expected_seq": 0,
+                "idempotency_key": "desktop-test-stale-1",
+            }),
+        )
+        .await
+        .unwrap_err();
+    let rpc = conflict.rpc().expect("rpc conflict error");
+    assert_eq!(rpc.code, tamma_core::ErrorCode::Conflict.code());
+    assert_eq!(
+        rpc.data.as_ref().unwrap()["code"],
+        "LAWH.DECISION.SEQ_CONFLICT"
+    );
+
+    // 6. Deciding answer through `lawh.decision_answer` with confirmed `expected_seq: 1`:
+    //    settles the decision, drains `WorkflowGateResumer`, and resumes the workflow.
+    let final_ans = call(
+        &mut c,
+        "lawh.decision_answer",
+        json!({
+            "decision_id": decision_id,
+            "revision": revision,
+            "option_id": "accept",
+            "expected_seq": 1,
+            "idempotency_key": "desktop-test-lock-1",
+        }),
+    )
+    .await;
+    assert_eq!(final_ans["settled"], true, "{final_ans}");
+    assert_eq!(final_ans["status"], "answered");
+    assert_eq!(final_ans["effectiveOption"], "accept");
+    assert_eq!(final_ans["answerSeq"], 2);
+    assert_eq!(final_ans["votes"]["accept"], 1);
+
+    // 7. Verify the gated workflow resumed and completed.
+    assert!(
+        task(&mut c, &wf, "pending").await.is_null(),
+        "acceptance gate task is no longer pending"
+    );
+    let resolved = task(&mut c, &wf, "resolved").await;
+    assert_eq!(resolved["task_id"], pending_task["task_id"]);
+    let wf_status = call(&mut c, "workflow.status", json!({"workflow_id": wf})).await;
+    assert_eq!(wf_status["status"], "completed", "{wf_status}");
+
+    // 8. Verify committed DCB store events came from real Lawh + Workflows (never journal-only).
+    let types = store_types(&mut c).await;
+    for expected in [
+        "READING_ROOM.ANSWER.RECORDED",
+        "READING_ROOM.DECISION.SETTLED",
+        "READING_ROOM.GATE.RESUMED",
+        "TASK.GATE.RESOLVED",
+    ] {
+        assert!(types.iter().any(|t| t == expected), "{expected} missing");
+    }
+    assert!(
+        !types.iter().any(|t| t == "LAWH.DECISION.VOTED"),
+        "journal-only LAWH.DECISION.VOTED must never be emitted"
+    );
+
+    // 9. Inspect `TAMMA_HOME/lawh/lawh.sqlite` directly to verify real DB persistence.
+    let db_path = fx.home.dir.path().join("lawh").join("lawh.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).expect("open lawh.sqlite");
+    let (db_status, db_eff, db_seq): (String, Option<String>, i64) = conn
+        .query_row(
+            "SELECT status, effective_option, answer_seq FROM decisions WHERE decision_id = ?1",
+            [&decision_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("decision row in lawh.sqlite");
+    assert_eq!(db_status, "answered");
+    assert_eq!(db_eff.as_deref(), Some("accept"));
+    assert_eq!(db_seq, 2);
+
+    let answer_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM decision_answers WHERE decision_id = ?1",
+            [&decision_id],
+            |r| r.get(0),
+        )
+        .expect("decision_answers count");
+    assert_eq!(answer_count, 2);
+
+    let gate_state: String = conn
+        .query_row(
+            "SELECT state FROM gate_bindings WHERE decision_id = ?1",
+            [&decision_id],
+            |r| r.get(0),
+        )
+        .expect("gate_bindings row");
+    assert_eq!(gate_state, "consumed");
+
+    let (outbox_state, outbox_opt, outbox_resp): (String, String, String) = conn
+        .query_row(
+            "SELECT o.state, o.option_id, o.response
+             FROM gate_outbox o JOIN gate_bindings b ON b.tenant_id = o.tenant_id AND b.binding_id = o.binding_id
+             WHERE b.decision_id = ?1",
+            [&decision_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("gate_outbox row");
+    assert_eq!(outbox_state, "consumed");
+    assert_eq!(outbox_opt, "accept");
+    assert_eq!(outbox_resp, "accept");
+
+    daemon.shutdown().await;
+}

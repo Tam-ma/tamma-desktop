@@ -7,7 +7,7 @@
 import type { DaemonOp } from "../../lib/ipc/daemon-ops";
 import { encodeB64 } from "../../lib/ipc/daemon-ops";
 import { TransportError } from "../../lib/ipc/transport";
-import type { DaemonSnapshot, DiffLine } from "../../lib/ipc/types";
+import type { DaemonSnapshot, DiffLine, LawhDecision } from "../../lib/ipc/types";
 import { DemoConnectors } from "./demo-connectors";
 import { DemoBrain } from "./demo-brain";
 import { DemoProviders } from "./demo-providers";
@@ -49,6 +49,7 @@ export class DemoOps {
   private redeemed = new Set<string>();
   private reviews: { sha: string; body: string; comments: number }[] = [];
   private generation = 4;
+  private answerSeqCounter = 0;
   private localConfig = new Map<string, boolean | number | string>();
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
@@ -323,6 +324,12 @@ export class DemoOps {
       case "linear_doc_reconcile":
       case "lawh_publish_document":
         return this.connectors.handle(op);
+      case "lawh_decisions":
+        return this.lawhDecisions(op);
+      case "lawh_inbox":
+        return this.lawhInbox();
+      case "lawh_decision_answer":
+        return this.lawhDecisionAnswer(op);
       case "brain_status":
       case "brain_configure":
       case "brain_device_register":
@@ -391,6 +398,115 @@ export class DemoOps {
       case "device_list":
         return { devices: [] };
     }
+  }
+
+  private decisionView(d: LawhDecision): Record<string, unknown> {
+    const threshold = Math.max(1, d.quorum ?? 1);
+    const votes = Object.fromEntries(d.options.filter((o) => o.votes > 0).map((o) => [o.id, o.votes]));
+    const status = d.lawhStatus ?? (d.lockedOption ? "answered" : "open");
+    const rev = d.revision ?? 1;
+    const out: Record<string, unknown> = {
+      decisionId: d.id,
+      pageId: d.pageId ?? `pg-${d.id}`,
+      projectId: d.projectId,
+      key: d.key ?? d.id,
+      status,
+      revision: rev,
+      digest: `sha256:demo-${d.id}-r${rev}`,
+      wording: {
+        question: d.title,
+        context: d.context ?? "",
+        options: d.options.map((o, i) => ({
+          id: o.id,
+          label: o.label,
+          detail: o.detail ?? "",
+          cost: "",
+          recommended: o.recommended ?? i === 0,
+        })),
+      },
+      threshold,
+      answerSeq: d.answerSeq ?? 0,
+      votes,
+      eligibleDeciders: Math.max(threshold, 3),
+      insufficientEligible: false,
+    };
+    if (d.lockedOption) {
+      out["effectiveOption"] = d.lockedOption;
+      out["effectiveRevision"] = rev;
+    }
+    if (d.myVote) out["myVote"] = d.myVote;
+    return out;
+  }
+
+  private lawhDecisions(op: Extract<DaemonOp, { op: "lawh_decisions" }>): unknown {
+    const list = this.state()
+      .decisions.filter((d) => {
+        if (op.project && d.projectId !== op.project) return false;
+        if (op.page && (d.pageId ?? `pg-${d.id}`) !== op.page) return false;
+        const st = d.lawhStatus ?? (d.lockedOption ? "answered" : "open");
+        if (op.status && st !== op.status) return false;
+        return true;
+      })
+      .map((d) => this.decisionView(d));
+    return { decisions: list };
+  }
+
+  private lawhInbox(): unknown {
+    const items = this.state()
+      .decisions.filter((d) => (d.lawhStatus ?? (d.lockedOption ? "answered" : "open")) !== "answered" && d.lawhStatus !== "withdrawn")
+      .map((d) => ({
+        ...this.decisionView(d),
+        inboxState: d.myVote ? "waiting_for_others" : "actionable",
+      }));
+    const actionable = items.filter((i) => i.inboxState === "actionable").length;
+    return { items, actionable, waiting: items.length - actionable };
+  }
+
+  private lawhDecisionAnswer(op: Extract<DaemonOp, { op: "lawh_decision_answer" }>): unknown {
+    const d = this.state().decisions.find((x) => x.id === op.decision_id);
+    if (!d) throw new TransportError("DAEMON.RPC_ERROR", "not found");
+    const rev = d.revision ?? 1;
+    const seq = d.answerSeq ?? 0;
+    const st = d.lawhStatus ?? (d.lockedOption ? "answered" : "open");
+    if (st === "withdrawn") throw new TransportError("DAEMON.CONFLICT", "decision was withdrawn");
+    if (op.revision !== rev) throw new TransportError("DAEMON.CONFLICT", "decision moved to a newer revision");
+    if (op.expected_seq !== seq) throw new TransportError("DAEMON.CONFLICT", "another answer was recorded first");
+
+    const threshold = Math.max(1, d.quorum ?? 1);
+    if (op.option_id !== undefined) {
+      const opt = d.options.find((o) => o.id === op.option_id);
+      if (!opt) throw new TransportError("DAEMON.RPC_ERROR", "unknown option for this revision");
+      if (d.myVote !== op.option_id) {
+        const prev = d.options.find((o) => o.id === d.myVote);
+        if (prev) prev.votes = Math.max(0, prev.votes - 1);
+        opt.votes += 1;
+        d.myVote = op.option_id;
+      }
+    } else if (threshold > 1) {
+      throw new TransportError("DAEMON.RPC_ERROR", "an option is required when agreement needs more than one decider");
+    }
+
+    d.answerSeq = seq + 1;
+    let settled = false;
+    if (op.option_id !== undefined) {
+      const chosen = d.options.find((o) => o.id === op.option_id);
+      const reaches = (chosen?.votes ?? 0) >= threshold;
+      const differs = st !== "answered" || d.lockedOption !== op.option_id;
+      if (reaches && differs) {
+        d.lockedOption = op.option_id;
+        d.status = "decided";
+        d.lawhStatus = "answered";
+        settled = true;
+        const proj = this.state().projects.find((p) => p.id === d.projectId);
+        if (proj) proj.pendingDecisions = this.state().decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      }
+    }
+    this.answerSeqCounter += 1;
+    return {
+      ...this.decisionView(d),
+      answerId: `an-demo-${this.answerSeqCounter}`,
+      settled,
+    };
   }
 
   private diffPage(checkpointId: string, startRow: number, maxRows: number): unknown {

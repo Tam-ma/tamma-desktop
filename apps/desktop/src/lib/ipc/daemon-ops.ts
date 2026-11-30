@@ -109,6 +109,9 @@ export type DaemonOp =
   | { op: "linear_doc_publish"; linear_project_id: string; document_id: string; account_id?: string; title?: string; confirmed?: boolean }
   | { op: "linear_doc_reconcile"; publication_id: string }
   | { op: "lawh_publish_document"; document: PublishedDocumentWire; project?: string }
+  | { op: "lawh_decisions"; workspace?: string; project?: string; page?: string; status?: "open" | "answered" | "stale" | "withdrawn" }
+  | { op: "lawh_inbox"; workspace?: string }
+  | { op: "lawh_decision_answer"; decision_id: string; revision: number; option_id?: string; notes?: string; expected_seq: number; idempotency_key?: string; workspace?: string }
   // D11 native consent. `human_confirmed` is set only by an explicit confirmation flow; the
   // host then attaches tammad's consent attestation itself. The attestation never reaches
   // the WebView, so there is deliberately no field for it here.

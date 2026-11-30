@@ -16,8 +16,6 @@ fn main() {
             "daemon_attach",
             "set_autonomy",
             "set_project_completed",
-            "lawh_vote",
-            "lawh_lock",
             "config_apply",
             "config_ask_orc",
             "task_focus",

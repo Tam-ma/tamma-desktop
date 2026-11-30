@@ -2773,6 +2773,7 @@ dependencies = [
  "futures-util",
  "if-addrs",
  "mdns-sd",
+ "rusqlite",
  "serde",
  "serde_json",
  "tamma-brain-client",
