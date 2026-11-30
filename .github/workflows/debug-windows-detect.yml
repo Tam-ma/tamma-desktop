@@ -1,0 +1,47 @@
+name: Debug Windows provider detection
+on:
+  push:
+    branches: [debug/windows-detect]
+permissions:
+  contents: read
+jobs:
+  detect:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install CLIs (npm)
+        shell: pwsh
+        run: |
+          npm i -g @anthropic-ai/claude-code opencode-ai
+          Get-Command claude, opencode -All | Format-Table -AutoSize Name, Source
+      - name: Install Claude native
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          irm https://claude.ai/install.ps1 | iex
+          Get-ChildItem "$env:USERPROFILE\.local\bin" -ErrorAction SilentlyContinue
+      - name: Fake agy and a .cmd shim in a path with spaces
+        shell: pwsh
+        run: |
+          $d = "C:\Tools With Space"; New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item "$env:APPDATA\npm\claude.cmd" "$d\claude.cmd" -ErrorAction SilentlyContinue
+          Get-Content "$env:APPDATA\npm\claude.cmd"
+      - name: Build example
+        run: cargo build -q -p tamma-providers --example detect_all
+      - name: Detect (normal env)
+        shell: pwsh
+        run: ./target/debug/examples/detect_all.exe
+      - name: Detect (only npm dir on PATH, native removed)
+        shell: pwsh
+        run: |
+          Rename-Item "$env:USERPROFILE\.local\bin\claude.exe" claude.exe.bak -ErrorAction SilentlyContinue
+          ./target/debug/examples/detect_all.exe
+      - name: Detect (shim in path with spaces first on PATH)
+        shell: pwsh
+        run: |
+          Rename-Item "$env:APPDATA\npm\claude.cmd" claude.cmd.bak
+          $env:PATH = "C:\Tools With Space;" + $env:PATH
+          ./target/debug/examples/detect_all.exe
