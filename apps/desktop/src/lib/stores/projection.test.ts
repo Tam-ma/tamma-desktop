@@ -37,6 +37,16 @@ describe("seqGreater", () => {
 });
 
 describe("live projection", () => {
+  it("projects the failed stage reason and clears it when the stage resumes", () => {
+    const s = live();
+    const stage = {subThreadId: "wf:implement", workflowId: "wf", projectId: "p", title: "Implement"};
+    const failure = {code: "IMPLEMENT.TEST_COMMAND.MISSING", message: "Set a test command for this project.", details: {}};
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", {...stage, status: "error", failure})], false, []);
+    expect(s.subThreads[0]?.failure).toEqual(failure);
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", {...stage, status: "running"})], false, []);
+    expect(s.subThreads[0]?.failure).toBeUndefined();
+  });
+
   it("starts from an empty projection (no demo rows) on reset", () => {
     const s = live();
     expect(s.projects).toEqual([]);

@@ -90,6 +90,7 @@ impl DaemonExecutor {
             estimated_input_tokens: None,
             max_output_tokens: None,
             checkpoint_id: None,
+            review_authors: Vec::new(),
             ephemeral: true,
             mcp_servers: Vec::new(),
             allowed_tools: Some(allowed_tools.to_vec()),

@@ -19,6 +19,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
+tamma-core = { path = "../../../crates/tamma-core" }
 tauri = { version = "~2.12", features = ["tray-icon"] }
 tauri-plugin-single-instance = { version = "2.5", features = ["deep-link"] }
 tauri-plugin-deep-link = "2.6"
@@ -40,7 +41,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 tammad = { path = "../../../crates/tammad" }
-tamma-core = { path = "../../../crates/tamma-core" }
 tamma-providers = { path = "../../../crates/tamma-providers" }
 tempfile = "3"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt", "rt-multi-thread"] }

@@ -79,6 +79,7 @@ function sanitizeStored(raw: unknown): PersistedProvidersSettings {
       accent_color: e["accentColor"] ?? e["accent_color"],
       binary_path: e["binaryPath"] ?? e["binary_path"],
       models: e["models"],
+      custom_models: e["customModels"],
       state: e["state"],
       generation: e["generation"],
     });
