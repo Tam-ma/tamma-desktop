@@ -619,7 +619,7 @@ impl CommandRunner for ProcessRunner {
         };
         let mut cmd = Command::new(program);
         cmd.args(args)
-            .current_dir(cwd)
+            .current_dir(tamma_core::paths::simplified(cwd))
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

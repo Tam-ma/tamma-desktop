@@ -332,7 +332,9 @@ impl Workspace {
             ));
         }
         let target = RepoIdentity::discover(&self.git, parent)?;
-        if target.common_dir != rec.repo_common_dir || target.toplevel != parent.canonicalize()? {
+        if target.common_dir != rec.repo_common_dir
+            || target.toplevel != tamma_core::paths::canonicalize(parent)?
+        {
             return Err(GitError::Conflict("Parent checkout changed".into()));
         }
         let branch = |path: &Path| {

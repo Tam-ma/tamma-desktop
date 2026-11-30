@@ -382,7 +382,7 @@ impl Threads {
                         .unwrap_or_default()
                 })
                 .filter_map(|v| v.as_str().map(PathBuf::from))
-                .any(|t| std::fs::canonicalize(&t).is_ok_and(|t| &t == repo))
+                .any(|t| tamma_core::paths::canonicalize(&t).is_ok_and(|t| &t == repo))
         });
         let mut out = config::context_mounts(&r, trusted, p.role.as_deref());
         out["repo_trusted"] = json!(trusted);

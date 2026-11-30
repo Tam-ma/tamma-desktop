@@ -56,6 +56,9 @@ impl Threads {
                     "Select the root folder of a Git working tree",
                 ));
             }
+            let legacy_path =
+                std::fs::canonicalize(&path).map_err(|e| ThreadsError::invalid(e.to_string()))?;
+            let legacy_path = legacy_path.to_string_lossy();
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -68,11 +71,11 @@ impl Threads {
                 let first = tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('default_project_bound','1')", [])? == 1;
                 let candidate = if first { "default".to_owned() } else { Uuid::now_v7().to_string() };
                 tx.execute(
-                    "INSERT INTO projects(id,name,path) VALUES (?1,?2,?3) ON CONFLICT(path) DO NOTHING",
-                    params![candidate, name, path],
+                    "INSERT INTO projects(id,name,path) SELECT ?1,?2,?3 WHERE NOT EXISTS (SELECT 1 FROM projects WHERE path IN (?3,?4))",
+                    params![candidate, name, path, legacy_path],
                 )?;
                 let (id, name): (String, String) = tx.query_row(
-                    "SELECT id,name FROM projects WHERE path=?1", [path],
+                    "SELECT id,name FROM projects WHERE path IN (?1,?2)", params![path, legacy_path],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 ev("PROJECT.REGISTRATION.RECORDED", json!({"project_id":id,"projectId":id,"name":name,"registered":true}))

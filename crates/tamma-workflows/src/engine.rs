@@ -524,8 +524,7 @@ impl Workflows {
             .repo_path
             .as_ref()
             .map(|raw| {
-                let path = PathBuf::from(raw)
-                    .canonicalize()
+                let path = tamma_core::paths::canonicalize(raw)
                     .map_err(|e| WorkflowError::invalid(format!("invalid repository: {e}")))?;
                 if !path.is_dir() {
                     return Err(WorkflowError::invalid("repository must be a directory"));

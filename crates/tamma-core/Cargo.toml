@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+dunce = "1"
 hex.workspace = true
 regex.workspace = true
 serde.workspace = true
