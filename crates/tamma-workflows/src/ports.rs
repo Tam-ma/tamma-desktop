@@ -91,6 +91,8 @@ impl Subject {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequest {
     #[serde(default)]
+    pub approval_policy: tamma_providers::approvals::ReadPolicy,
+    #[serde(default)]
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub review_authors: Vec<String>,
@@ -280,6 +282,7 @@ impl Agent for HubAgent {
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
+        spec.approval_policy = req.approval_policy.clone();
         let v = self.run_owned(spec, &req.sub_thread_id)?;
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         Ok(AgentOutput {
@@ -442,6 +445,8 @@ pub enum ImplementPhase {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImplementRequest {
+    #[serde(default)]
+    pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub project_id: String,
     pub workflow_id: String,
     pub worktree_path: PathBuf,
@@ -456,6 +461,8 @@ pub struct ImplementRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplementReport {
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub provider_instance_id: Option<String>,
     pub changed_files: Vec<String>,
@@ -482,12 +489,14 @@ impl Implementer for HubAgent {
             "input": format!("{instruction} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\nPlan: {}\nTest specification: {}\nDiagnosis: {}", req.plan, json!(req.test_spec), json!(req.diagnosis)),
         })).map_err(|e| PortError::fatal(e.to_string()))?;
         spec.cwd = Some(req.worktree_path.clone());
+        spec.approval_policy = req.approval_policy.clone();
         let sub = format!("{}:implement", req.workflow_id);
         let result = self.run_owned(spec, &sub)?;
         let output = result["output"].as_str().unwrap_or_default();
         let mut report: ImplementReport =
             serde_json::from_value(extract_json_object(output).unwrap_or(Value::Null))
                 .map_err(|e| PortError::fatal(format!("invalid implementation report: {e}")))?;
+        report.provider = result["provider"].as_str().map(str::to_owned);
         report.provider_instance_id = result["selected"]["instance_id"]
             .as_str()
             .map(str::to_owned);
@@ -566,6 +575,7 @@ impl Implementer for ScriptedImplementer {
             changed.push(rel);
         }
         Ok(ImplementReport {
+            provider: Some("Scripted implementer".into()),
             provider_instance_id: Some("scripted-implementer".into()),
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
             changed_files: changed,
@@ -778,6 +788,9 @@ pub struct EffectRequest {
 
 /// Remote forge (Git push, pull requests, merges).
 pub trait Forge: Send + Sync + Debug {
+    fn skip(&self, _req: &EffectRequest) -> Result<Option<Value>, PortError> {
+        Ok(None)
+    }
     fn perform(&self, req: &EffectRequest) -> Result<Value, PortError>;
     /// Looks the effect up remotely by its idempotency key after an ambiguous dispatch.
     fn reconcile(&self, effect_key: &str) -> Option<Value>;
@@ -846,6 +859,8 @@ impl Forge for RecordingForge {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
     #[serde(default)]
+    pub approval_policy: tamma_providers::approvals::ReadPolicy,
+    #[serde(default)]
     pub cwd: Option<PathBuf>,
     pub message_id: String,
     pub project_id: String,
@@ -910,6 +925,7 @@ impl ChatModel for HubChat {
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
+        spec.approval_policy = req.approval_policy.clone();
         let v = self
             .turns
             .run_owned(&self.hub, spec, None, None)

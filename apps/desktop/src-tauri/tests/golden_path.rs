@@ -50,12 +50,79 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn composer_request_to_reviewed_local_merge() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path())
+    tokio::time::timeout(Duration::from_secs(59), golden_path(true, false))
         .await
         .expect("chat-to-merge timed out");
 }
 
-async fn golden_path() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn four_decisions_for_a_local_change() {
+    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false))
+        .await
+        .expect("local workflow timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_account_publishes_the_reviewed_commit() {
+    tokio::time::timeout(Duration::from_secs(59), golden_path(false, true))
+        .await
+        .expect("publish timed out");
+}
+
+#[derive(Debug)]
+struct TestForge {
+    bare: std::path::PathBuf,
+    github: tamma_connectors::testing::FakeProviders,
+}
+
+impl tamma_connectors::http::HttpTransport for TestForge {
+    fn send(
+        &self,
+        req: &tamma_connectors::http::HttpRequest,
+    ) -> Result<tamma_connectors::http::HttpResponse, tamma_connectors::http::TransportError> {
+        use std::io::Write;
+        use std::process::Stdio;
+        if !req.url.starts_with("https://github.com/example/repo.git/") {
+            return self.github.send(req);
+        }
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.bare)
+            .args(["receive-pack", "--stateless-rpc"]);
+        if req.method == "GET" {
+            cmd.arg("--advertise-refs");
+        }
+        let mut child = cmd
+            .arg(".")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(bytes) = &req.body {
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        for line in git(
+            &self.bare,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short) %(objectname)",
+                "refs/heads",
+            ],
+        )
+        .lines()
+        {
+            let (branch, oid) = line.split_once(' ').unwrap();
+            self.github.gh_set_branch("example/repo", branch, oid);
+        }
+        Ok(tamma_connectors::http::HttpResponse::new(
+            200,
+            output.stdout,
+        ))
+    }
+}
+
+async fn golden_path(revise: bool, remote: bool) {
     let start = std::time::Instant::now();
     let progress = |step: &str| eprintln!("[{:?}] {step}", start.elapsed());
     let home = Home::new();
@@ -73,8 +140,32 @@ async fn golden_path() {
         &repo,
         &["-c", "commit.gpgsign=false", "commit", "-qm", "baseline"],
     );
+    git(&repo, &["config", "user.name", "Local Developer"]);
+    git(&repo, &["config", "user.email", "local@example.invalid"]);
     progress("starting daemon");
-    let daemon = home.start().await;
+    let forge = std::sync::Arc::new(TestForge {
+        bare: home.dir.path().join("remote.git"),
+        github: Default::default(),
+    });
+    let mut config = home.config();
+    if remote {
+        forge.github.add_token("fixture-token", "123", "fixture");
+        git(
+            &repo,
+            &["clone", "--bare", ".", forge.bare.to_str().unwrap()],
+        );
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/repo.git",
+            ],
+        );
+        config.connectors.transport = forge.clone();
+    }
+    let daemon = tammad::start(config).await.unwrap();
     let mut c = client(&daemon).await;
     let (desktop, _events) = DaemonClient::connect(
         &discover_endpoint(home.dir.path()).unwrap(),
@@ -88,22 +179,19 @@ async fn golden_path() {
     let corrected = "module.exports = (n,s) => Math.ceil(n/s);";
     let project = call(&mut c, "project.add", json!({"path":repo})).await;
     let project_id = project["project_id"].as_str().unwrap();
+    if remote {
+        call(&mut c,"connector.account.bind",json!({"account_id":"fixture","kind":"github","credential":{"secret":"fixture-token"},"scopes":["repo"],"bindings":[{"project_id":project_id,"purpose":"forge"}]})).await;
+    }
     progress("registering provider fixtures");
-    fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"diff_review":{"file":"page.js","required_text":"// Round up partial pages.","issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
+    fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
         {"match":"Use the tool results above","reply":{"message":"Ready for approval."}},
-        {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","brief":request,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
-        {"match":"Write a failing regression test","approval":true,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
+        {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
+        {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
         {"match":"Implement the plan and make","files":{"page.js":format!("// FIXME\n{corrected}")}},
         {"match":comment,"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
 
-    call(
-        &mut c,
-        "governance.dial.set",
-        json!({"value":100,"document_overrides":[{"documentType":"plan","acceptor":"human"},{"documentType":"review","acceptor":"human"}]}),
-    )
-    .await;
     progress("submitting Composer request");
     let chat = host(
         &desktop,
@@ -122,9 +210,13 @@ async fn golden_path() {
     progress("waiting for plan acceptance");
     let task = pending_task(&mut c, id).await;
     assert_eq!(task["action_key"], "document-type:plan", "{task}");
+    assert_eq!(task["title"], "Accept Plan r1");
     let mut operator = client(&daemon).await;
     progress("accepting plan and waiting for Write permission");
     let approve = async {
+        if !revise {
+            return;
+        }
         loop {
             let turns = call(&mut operator, "provider.turn.list", json!({})).await;
             if let Some(t) = turns["turns"]
@@ -161,11 +253,20 @@ async fn golden_path() {
         )
     );
     progress("waiting for independent reviews");
-    for round in 0..2 {
+    let mut wt = None;
+    for round in 0..if revise { 2 } else { 1 } {
         progress(&format!("waiting for review round {}", round + 1));
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["action_key"], "document-type:review");
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
+        assert_eq!(task["title"], "Accept Review r1");
+        let trees = call(&mut c, "worktree.list", json!({})).await;
+        wt = Some(
+            tamma_core::paths::canonicalize(
+                trees["worktrees"][0]["worktree_path"].as_str().unwrap(),
+            )
+            .unwrap(),
+        );
         let state = &status["outputs"]["implement"];
         let diff = host(
             &desktop,
@@ -182,7 +283,20 @@ async fn golden_path() {
         call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"})).await;
     }
 
+    if remote {
+        for (stage, title) in [
+            ("push", "Push the reviewed branch?"),
+            ("pr", "Open a pull request?"),
+        ] {
+            let task = pending_task(&mut c, id).await;
+            assert_eq!(task["title"], title);
+            call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-{stage}"),"response":"accept"})).await;
+        }
+    }
     progress("waiting for local merge");
+    let task = pending_task(&mut c, id).await;
+    assert_eq!(task["title"], "Merge the reviewed change into main?");
+    call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-merge","response":"accept"})).await;
     let result = loop {
         let s = call(&mut c, "workflow.status", json!({"workflow_id":id})).await;
         if s["status"] != "running" {
@@ -204,30 +318,44 @@ async fn golden_path() {
         .unwrap()
         .contains("Remove FIXME"));
     let fixes = state["fixes"].as_array().unwrap();
-    assert_eq!(fixes.len(), 2);
+    assert_eq!(fixes.len(), if revise { 2 } else { 1 });
     for fix in fixes {
         assert_eq!(fix["verification"]["test"]["exit_code"], 0);
         assert_eq!(fix["verification"]["lint"]["exit_code"], 0);
     }
     let trees = call(&mut c, "worktree.list", json!({})).await;
-    let wt = Path::new(trees["worktrees"][0]["worktree_path"].as_str().unwrap())
-        .canonicalize()
-        .unwrap();
+    assert!(trees["worktrees"].as_array().unwrap().is_empty());
+    let wt = wt.unwrap();
+    assert!(!wt.exists());
+    assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+    assert_eq!(git(&repo, &["rev-list", "--count", "main"]), "2");
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%an <%ae>%n%s"]),
+        format!("Local Developer <local@example.invalid>\n{request}")
+    );
+    assert!(git(&repo, &["log", "-1", "--format=%B"]).contains("Co-authored-by: Tamma"));
+    if remote {
+        let pr = forge.github.gh_pr("example/repo", 1).unwrap();
+        assert_eq!(pr.head_sha, state["head"]);
+        assert_eq!(pr.base_ref, "main");
+    } else {
+        for stage in ["push", "pr"] {
+            assert_eq!(result["outputs"][stage]["reason"], "skipped — no remote");
+        }
+    }
     let calls = fake_provider::calls(home.dir.path());
     let mut in_worktree = false;
     let mut exchange = Vec::new();
     for t in calls {
         let prompt = t["prompt"].as_str().unwrap();
         in_worktree |= prompt.contains("Write a failing regression test");
-        let cwd = Path::new(t["cwd"].as_str().unwrap())
-            .canonicalize()
-            .unwrap();
+        let cwd = Path::new(t["cwd"].as_str().unwrap()).to_path_buf();
         assert_eq!(
             cwd,
             if in_worktree {
                 wt.clone()
             } else {
-                repo.canonicalize().unwrap()
+                tamma_core::paths::canonicalize(&repo).unwrap()
             }
         );
         let review = prompt.contains("Produce a `review`");
@@ -246,7 +374,14 @@ async fn golden_path() {
             exchange.push("revision");
         }
     }
-    assert_eq!(exchange, ["review", "revision", "review"]);
+    assert_eq!(
+        exchange,
+        if revise {
+            vec!["review", "revision", "review"]
+        } else {
+            vec!["review"]
+        }
+    );
     assert_eq!(git(&repo, &["rev-parse", "main"]), state["head"]);
     assert!(Command::new("node")
         .arg("regression.test.js")

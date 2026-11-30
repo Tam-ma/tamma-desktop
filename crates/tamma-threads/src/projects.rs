@@ -33,6 +33,9 @@ impl Threads {
         let Some((name, path)) = registered else {
             return self.project_repository(id);
         };
+        if let Some(ws) = &self.cfg.workspace {
+            ws.prune_merged(Path::new(&path))?;
+        }
         let title = Path::new(&path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -55,6 +58,9 @@ impl Threads {
                 return Err(ThreadsError::invalid(
                     "Select the root folder of a Git working tree",
                 ));
+            }
+            if let Some(ws) = &self.cfg.workspace {
+                ws.prune_merged(&path)?;
             }
             let legacy_path =
                 std::fs::canonicalize(&path).map_err(|e| ThreadsError::invalid(e.to_string()))?;

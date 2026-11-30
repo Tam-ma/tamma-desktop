@@ -24,6 +24,10 @@ use crate::error::{GitError, Result};
 
 /// Inherited variables that could redirect Git at another repository, index or object store.
 const SCRUBBED_ENV: &[&str] = &[
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
