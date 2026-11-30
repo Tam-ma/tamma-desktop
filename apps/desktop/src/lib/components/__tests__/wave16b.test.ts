@@ -150,7 +150,7 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
     render(TammaAiPanel);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-signed-in")).toHaveTextContent("خطة احترافية"));
     expect(screen.getByRole("button", { name: "تسجيل الخروج" })).toBeInTheDocument();
-    expect(screen.getByTestId("tamma-ai-manage-plan")).toHaveTextContent("الترقية / إدارة الخطة");
+    expect(screen.getByTestId("tamma-ai-manage-plan")).toHaveTextContent("إدارة الخطة");
     await tammaAi.signOut();
     tammaAi.pollMs = 60_000;
     await userEvent.click(screen.getByRole("button", { name: "تسجيل الدخول إلى Tamma Desktop" }));
