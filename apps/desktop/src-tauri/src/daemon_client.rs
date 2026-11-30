@@ -1021,6 +1021,67 @@ pub(crate) mod tests {
                                         "params":{"subscription_id":7,"events":[stored],"high_water":seq.to_string()}})).await;
                                     continue;
                                 }
+                                "lawh.decisions" => json!({
+                                    "decisions": [{
+                                        "decisionId": "dc_mock_1",
+                                        "pageId": "pg_mock_1",
+                                        "projectId": "pj_default",
+                                        "key": "acceptance",
+                                        "status": "open",
+                                        "revision": 1,
+                                        "answerSeq": 0,
+                                        "threshold": 1,
+                                        "votes": {},
+                                        "wording": {
+                                            "question": "Accept design?",
+                                            "context": "",
+                                            "options": [
+                                                {"id": "accept", "label": "Accept", "detail": "", "cost": "", "recommended": true},
+                                                {"id": "reject", "label": "Reject", "detail": "", "cost": "", "recommended": false}
+                                            ]
+                                        }
+                                    }]
+                                }),
+                                "lawh.decision_answer" => {
+                                    let expected =
+                                        req["params"]["expected_seq"].as_i64().unwrap_or(-1);
+                                    if expected != 0 {
+                                        let _ = write(
+                                            &mut w,
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": RPC_CONFLICT,
+                                                    "message": "another answer was recorded first",
+                                                    "data": {"code": "LAWH.DECISION.SEQ_CONFLICT"}
+                                                }
+                                            }),
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                    let opt = req["params"]["option_id"]
+                                        .as_str()
+                                        .unwrap_or("accept")
+                                        .to_owned();
+                                    json!({
+                                        "decisionId": req["params"]["decision_id"],
+                                        "pageId": "pg_mock_1",
+                                        "projectId": "pj_default",
+                                        "key": "acceptance",
+                                        "status": "answered",
+                                        "revision": req["params"]["revision"],
+                                        "answerSeq": 1,
+                                        "threshold": 1,
+                                        "votes": { opt.clone(): 1 },
+                                        "myVote": opt,
+                                        "effectiveOption": opt,
+                                        "effectiveRevision": req["params"]["revision"],
+                                        "answerId": "an_mock_1",
+                                        "settled": true
+                                    })
+                                }
                                 other => {
                                     let _ = write(&mut w, json!({"jsonrpc":"2.0","id":id,
                                         "error":{"code":-32601,"message":format!("unknown method `{other}`")}})).await;

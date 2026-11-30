@@ -28,8 +28,6 @@
     "allow-set-close-behavior",
     "allow-daemon-attach",
     "allow-set-project-completed",
-    "allow-lawh-vote",
-    "allow-lawh-lock",
     "allow-task-focus",
     "allow-daemon-call"
   ]

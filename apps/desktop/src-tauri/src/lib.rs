@@ -46,8 +46,6 @@ pub fn run() {
             ipc::set_close_behavior,
             daemon_link::daemon_attach,
             daemon_link::set_project_completed,
-            daemon_link::lawh_vote,
-            daemon_link::lawh_lock,
             daemon_link::task_focus,
             daemon_ops::daemon_call,
             providers::detect_provider,

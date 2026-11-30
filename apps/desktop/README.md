@@ -64,8 +64,6 @@ The following UI commands become validated DCB events. Each is submitted with a 
 | Command | Event |
 |---|---|
 | `set_project_completed` | `PROJECT.COMPLETION.FLAGGED` |
-| `lawh_vote` | `LAWH.DECISION.VOTED` |
-| `lawh_lock` | `LAWH.DECISION.LOCKED` |
 | `task_focus` | `ORC.FOCUS.REQUESTED` |
 
 `src/lib/stores/projection.ts` projects committed events into UI state. The full list of types it understands is `PROJECTED_TYPES`. Payloads are type-checked field by field, events are de-duplicated by decimal `seq`, and unknown types appear only in the raw DCB log.

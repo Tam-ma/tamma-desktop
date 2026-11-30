@@ -33,6 +33,11 @@
   let externalError = $state<string | null>(null);
 
   // -- Lawh -------------------------------------------------------------------
+  $effect(() => {
+    if (daemon.connection.phase === "connected" && ui.rightTab === "lawh") {
+      void daemon.refreshDecisions().catch(() => {});
+    }
+  });
   const projectDecisions = $derived(
     daemon.state.decisions
       .filter((d) => d.projectId === daemon.state.activeProjectId || d.status === "pending" || d.id === ui.focusDecision)

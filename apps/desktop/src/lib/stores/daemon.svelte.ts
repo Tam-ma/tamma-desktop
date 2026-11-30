@@ -29,7 +29,8 @@ import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
-import { arr, obj, type DaemonOp } from "../ipc/daemon-ops";
+import { arr, b, obj, type DaemonOp } from "../ipc/daemon-ops";
+import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AgentMessagingSettings,
@@ -37,6 +38,7 @@ import {
   type CommandName,
   type CommandResult,
   type DaemonEvent,
+  type LawhDecision,
   type PolicySurface,
   type Receipt,
   type SubThread,
@@ -57,6 +59,14 @@ export interface ConnectionState {
 }
 
 export type EffectListener = (effect: Effect) => void;
+
+export interface DecisionAnswerResult {
+  state: "committed" | "conflict" | "denied" | "unknown";
+  settled?: boolean;
+  decision?: LawhDecision;
+  code?: string;
+  reason?: string;
+}
 
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
@@ -179,8 +189,10 @@ export class DaemonStore {
   private flush(batch: DaemonEvent[]): void {
     const effects = applyBatch(this.state, batch);
     let hydratePending = false;
+    let refreshLawh = false;
     for (const effect of effects) {
       if (effect.type === "device_pairing_requested") hydratePending = true;
+      if (effect.type === "lawh.refresh") refreshLawh = true;
       for (const l of this.listeners) l(effect);
     }
     if (hydratePending && this.transport) {
@@ -189,6 +201,7 @@ export class DaemonStore {
         // Keep the pending shell row if the RPC transiently fails.
       });
     }
+    if (refreshLawh && this.transport) void this.refreshDecisions().catch(() => {});
   }
 
   // ---------------------------------------------------------------- commands
@@ -462,12 +475,86 @@ export class DaemonStore {
     return this.request("set_project_completed", { projectId, completed });
   }
 
-  voteDecision(decisionId: string, optionId: string): Promise<Receipt> {
-    return this.request("lawh_vote", { decisionId, optionId });
+  private upsertConfirmedDecision(next: LawhDecision): void {
+    const idx = this.state.decisions.findIndex((d) => d.id === next.id);
+    if (idx >= 0) this.state.decisions[idx] = next;
+    else this.state.decisions.push(next);
+    const project = this.state.projects.find((p) => p.id === next.projectId);
+    if (project) {
+      project.pendingDecisions = this.state.decisions.filter((d) => d.projectId === project.id && d.status === "pending").length;
+    }
   }
 
-  lockDecision(decisionId: string, optionId: string): Promise<Receipt> {
-    return this.request("lawh_lock", { decisionId, optionId });
+  /** Loads confirmed Lawh decisions from `tammad` (`lawh.decisions`). */
+  async refreshDecisions(opts: { workspace?: string; project?: string; page?: string; status?: "open" | "answered" | "stale" | "withdrawn" } = {}): Promise<LawhDecision[]> {
+    const raw = await this.request("daemon_call", {
+      op: {
+        op: "lawh_decisions",
+        ...(opts.workspace ? { workspace: opts.workspace } : {}),
+        ...(opts.project ? { project: opts.project } : {}),
+        ...(opts.page ? { page: opts.page } : {}),
+        ...(opts.status ? { status: opts.status } : {}),
+      },
+    });
+    const list = normalizeLawhDecisionList(raw, this.state.decisions);
+    for (const d of list) this.upsertConfirmedDecision(d);
+    return list;
+  }
+
+  /**
+   * Submits a human answer to `tamma-lawh` via `lawh.decision_answer` (CAS on revision +
+   * expected_seq). Never updates UI state optimistically — counts, `myVote`, and settled
+   * status update strictly from the daemon's confirmed response or events.
+   */
+  async answerDecision(
+    decisionId: string,
+    optionId: string,
+    opts: { notes?: string; idempotencyKey?: string } = {},
+  ): Promise<DecisionAnswerResult> {
+    let current = this.state.decisions.find((d) => d.id === decisionId);
+    if (!current || current.revision === undefined || current.answerSeq === undefined) {
+      try {
+        await this.refreshDecisions();
+      } catch (e) {
+        const t = toTransportError(e);
+        return { state: t.code === "DAEMON.CLOSED" || t.code === "DAEMON.TIMEOUT" || t.code === "DAEMON.IO" ? "unknown" : "denied", code: t.code, reason: t.message };
+      }
+      current = this.state.decisions.find((d) => d.id === decisionId);
+    }
+    if (!current || current.revision === undefined || current.answerSeq === undefined) {
+      return { state: "denied", code: "LAWH.NOT_FOUND", reason: "This decision was not found in the local Reading Room." };
+    }
+    try {
+      const raw = await this.request("daemon_call", {
+        op: {
+          op: "lawh_decision_answer",
+          decision_id: decisionId,
+          revision: current.revision,
+          option_id: optionId,
+          expected_seq: current.answerSeq,
+          ...(opts.notes ? { notes: opts.notes } : {}),
+          ...(opts.idempotencyKey ? { idempotency_key: opts.idempotencyKey } : {}),
+          ...(current.workspace ? { workspace: current.workspace } : {}),
+        },
+      });
+      const confirmed = normalizeLawhDecision(raw, current);
+      if (confirmed) this.upsertConfirmedDecision(confirmed);
+      return {
+        state: "committed",
+        settled: b(obj(raw)["settled"]),
+        ...(confirmed ? { decision: confirmed } : {}),
+      };
+    } catch (e) {
+      const t = toTransportError(e);
+      if (t.code === "DAEMON.CONFLICT") {
+        await this.refreshDecisions().catch(() => {});
+        return { state: "conflict", code: t.code, reason: t.message };
+      }
+      if (t.code === "DAEMON.CLOSED" || t.code === "DAEMON.TIMEOUT" || t.code === "DAEMON.IO") {
+        return { state: "unknown", code: t.code, reason: t.message };
+      }
+      return { state: "denied", code: t.code, reason: t.message };
+    }
   }
 
   choices = $state<ModelChoice[]>([]);

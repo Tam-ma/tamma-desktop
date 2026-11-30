@@ -15,8 +15,6 @@ fn main() {
             "set_close_behavior",
             "daemon_attach",
             "set_project_completed",
-            "lawh_vote",
-            "lawh_lock",
             "task_focus",
             "daemon_call",
         ]),

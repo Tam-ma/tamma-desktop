@@ -788,26 +788,6 @@ pub fn completed_event(project_id: &str, completed: bool) -> Result<NewEvent, Co
     ))
 }
 
-pub fn lawh_vote_event(decision_id: &str, option_id: &str) -> Result<NewEvent, CommandError> {
-    check_id("decisionId", decision_id)?;
-    check_id("optionId", option_id)?;
-    Ok(event(
-        "LAWH.DECISION.VOTED",
-        json!({"decisionId": decision_id, "optionId": option_id, "voter": "you"}),
-        &[("decision", decision_id)],
-    ))
-}
-
-pub fn lawh_lock_event(decision_id: &str, option_id: &str) -> Result<NewEvent, CommandError> {
-    check_id("decisionId", decision_id)?;
-    check_id("optionId", option_id)?;
-    Ok(event(
-        "LAWH.DECISION.LOCKED",
-        json!({"decisionId": decision_id, "optionId": option_id, "lockedBy": "you"}),
-        &[("decision", decision_id)],
-    ))
-}
-
 pub fn task_focus_event(task_id: &str, project_id: &str) -> Result<NewEvent, CommandError> {
     check_id("taskId", task_id)?;
     check_id("projectId", project_id)?;
@@ -843,26 +823,6 @@ pub async fn set_project_completed(
 }
 
 #[tauri::command]
-pub async fn lawh_vote(
-    link: Link<'_>,
-    decision_id: String,
-    option_id: String,
-) -> Result<Receipt, CommandError> {
-    link.submit(lawh_vote_event(&decision_id, &option_id)?)
-        .await
-}
-
-#[tauri::command]
-pub async fn lawh_lock(
-    link: Link<'_>,
-    decision_id: String,
-    option_id: String,
-) -> Result<Receipt, CommandError> {
-    link.submit(lawh_lock_event(&decision_id, &option_id)?)
-        .await
-}
-
-#[tauri::command]
 pub async fn task_focus(
     link: Link<'_>,
     task_id: String,
@@ -879,8 +839,6 @@ mod tests {
     fn builders_produce_daemon_valid_events() {
         for e in [
             completed_event("p1", true).unwrap(),
-            lawh_vote_event("lawh-14", "opt-a").unwrap(),
-            lawh_lock_event("lawh-14", "opt-a").unwrap(),
             task_focus_event("TAM-66", "tamma-desktop").unwrap(),
         ] {
             assert!(
@@ -897,7 +855,9 @@ mod tests {
 
     #[test]
     fn builders_reject_bad_input_without_echoing_it() {
-        assert!(lawh_vote_event("lawh-1", "opt a").is_err());
+        let err = completed_event("bad secret id", true).unwrap_err();
+        assert!(!err.message.contains("secret"));
+        assert!(task_focus_event("TAM 66", "tamma-desktop").is_err());
     }
 
     #[test]

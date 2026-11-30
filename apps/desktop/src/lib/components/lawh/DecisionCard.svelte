@@ -1,9 +1,10 @@
 <!--
   DecisionCard (D5-3 + D6-3): one component for Inbox rows, the right pane and
-  the Reading Room. Vote (revisable) and lock (final) are receipted daemon
-  commands; counts, agreement and the locked state render only from daemon
-  events. Always-escalate decisions need an explicit acknowledgement. A lost
-  CAS race renders "already decided by …" (role=alert) — never silent loss.
+  the Reading Room. Answers go to `tamma-lawh` via `lawh.decision_answer` (CAS on
+  revision + answer sequence); vote counts, confirmed vote, agreement and locked
+  state render strictly from daemon-confirmed data (never optimistic).
+  Always-escalate decisions need an explicit acknowledgement. A lost CAS race
+  refreshes from the daemon and renders an honest conflict alert (role=alert).
   Pin / snooze / archive are reversible (8 s undo + history) and never touch
   the pending-decision badge.
 -->
@@ -20,35 +21,58 @@
   let { decision, compact = false, highlighted = false }: { decision: LawhDecision; compact?: boolean; highlighted?: boolean } = $props();
 
   let busy = $state(false);
+  let draft = $state<string | null>(null);
   let error = $state<string | null>(null);
   let conflict = $state<string | null>(null);
   let ack = $state(false);
   let askConflict = $state<number | null>(null);
   const total = $derived(decision.options.reduce((n, o) => n + o.votes, 0));
-  const locked = $derived(decision.lockedOption !== null);
-  const choice = $derived(decision.myVote);
+  const locked = $derived(decision.lockedOption !== null || decision.lawhStatus === "withdrawn");
+  const selected = $derived(draft ?? decision.myVote);
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
-  const canLock = $derived(!locked && choice !== null && (decision.severity !== "always_escalate" || ack) && !busy);
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
-  const quorum = $derived(decision.quorum ?? 0);
+  const quorum = $derived(decision.quorum ?? 1);
+  const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
+  const willSettle = $derived(
+    quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
+  );
+  const canSubmit = $derived(
+    !locked &&
+      selected !== null &&
+      (decision.severity !== "always_escalate" || ack) &&
+      !busy &&
+      !(decision.myVote !== null && selected === decision.myVote),
+  );
   const flags = $derived(reversible.flagsOf(decision.id));
   const snoozed = $derived(reversible.isSnoozed(decision.id));
 
-  async function run(fn: () => Promise<{ state: string; reason?: string }>, isLock = false): Promise<void> {
+  function choose(optionId: string): void {
+    if (locked || busy) return;
+    draft = optionId;
+    error = null;
+    conflict = null;
+  }
+
+  async function submit(optionId: string): Promise<void> {
     busy = true;
     error = null;
+    conflict = null;
     try {
-      const r = await fn();
-      if (r.state !== "committed") {
-        const reason = r.reason ?? i18n.t("decision.notRecorded", { state: r.state });
-        // CAS: someone else locked first. Render the honest conflict, not a generic error.
-        if (isLock && /already/i.test(reason)) {
-          const by = decision.decidedBy;
-          conflict = by ? i18n.t("decision.conflictBy", { who: by.who, surface: by.surface, time: i18n.time(by.at) }) : i18n.t("decision.conflict");
-          announcer.announce("error", { message: conflict });
-        } else error = reason;
-      } else if (isLock) {
-        announcer.announce("decision", { title: decision.title, state: i18n.t("decision.locked") });
+      const r = await daemon.answerDecision(decision.id, optionId);
+      if (r.state === "committed") {
+        draft = null;
+        if (r.settled) {
+          announcer.announce("decision", { title: decision.title, state: i18n.t("decision.locked") });
+        }
+      } else if (r.state === "conflict") {
+        draft = null;
+        const by = decision.decidedBy;
+        conflict = by
+          ? i18n.t("decision.conflictBy", { who: by.who, surface: by.surface, time: i18n.time(by.at) })
+          : i18n.t("decision.conflict");
+        announcer.announce("error", { message: conflict });
+      } else {
+        error = r.reason ?? i18n.t("decision.notRecorded", { state: r.state });
       }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -132,23 +156,25 @@
     <div class="mt-3 flex flex-col gap-1.5" role="radiogroup" aria-label={i18n.t("decision.options", { title: decision.title })}>
       {#each decision.options as o (o.id)}
         {@const share = total === 0 ? 0 : Math.round((o.votes / total) * 100)}
-        {@const mine = choice === o.id}
+        {@const picked = selected === o.id}
+        {@const confirmedVote = decision.myVote === o.id}
         {@const final = decision.lockedOption === o.id}
         <button
           type="button"
           role="radio"
-          aria-checked={mine}
+          aria-checked={picked}
           aria-label={i18n.t("decision.vote", { label: o.label })}
           disabled={locked || busy}
-          class="relative overflow-hidden rounded-lg border px-3 py-2 text-start transition-colors {final ? 'border-ok bg-ok/5' : mine ? 'border-accent' : 'border-line hover:border-border'} disabled:cursor-default"
-          onclick={() => void run(() => daemon.voteDecision(decision.id, o.id))}
+          class="relative overflow-hidden rounded-lg border px-3 py-2 text-start transition-colors {final ? 'border-ok bg-ok/5' : picked ? 'border-accent' : 'border-line hover:border-border'} disabled:cursor-default"
+          onclick={() => choose(o.id)}
         >
           <span class="absolute inset-y-0 start-0 bg-accent/10" style:width="{share}%" aria-hidden="true"></span>
           <span class="relative flex items-center gap-2">
-            <Icon name={final ? "lock" : mine ? "checkCircle" : "circleDashed"} size={14} class={final ? "text-ok" : mine ? "text-accent" : "text-faint"} />
+            <Icon name={final ? "lock" : picked ? "checkCircle" : "circleDashed"} size={14} class={final ? "text-ok" : picked ? "text-accent" : "text-faint"} />
             <span class="min-w-0 flex-1">
               <span class="font-medium">{o.label}</span>
               {#if o.recommended}<span class="ms-1 text-2xs text-accent">{i18n.t("decision.recommended")}</span>{/if}
+              {#if confirmedVote && !final}<span class="ms-1 text-2xs text-ok" data-testid="confirmed-vote">{i18n.t("decision.yourVote")}</span>{/if}
               {#if o.detail && !compact}<span class="block text-2xs text-muted">{o.detail}</span>{/if}
             </span>
             <span class="font-mono text-muted tabular-nums">{o.votes}</span>
@@ -170,9 +196,17 @@
       </label>
     {/if}
     <div class="mt-3 flex items-center gap-2">
-      <span class="text-2xs text-muted">{choice ? i18n.t("decision.voteIn") : i18n.t("decision.voteThenLock")}</span>
-      <button type="button" class="btn btn-sm btn-primary ms-auto" disabled={!canLock} onclick={() => choice && void run(() => daemon.lockDecision(decision.id, choice), true)}>
-        <Icon name="lock" size={13} />{i18n.t("decision.lock")}
+      <span class="text-2xs text-muted">
+        {#if decision.myVote && selected === decision.myVote}
+          {i18n.t("decision.voteRecorded")}
+        {:else if selected}
+          {i18n.t("decision.confirmToRecord")}
+        {:else}
+          {i18n.t("decision.voteThenLock")}
+        {/if}
+      </span>
+      <button type="button" class="btn btn-sm btn-primary ms-auto" disabled={!canSubmit} onclick={() => selected && void submit(selected)} data-testid="decision-submit">
+        <Icon name={willSettle ? "lock" : "checkCircle"} size={13} />{busy ? i18n.t("decision.recording") : willSettle ? i18n.t("decision.lock") : i18n.t("decision.submitVote")}
       </button>
     </div>
   {/if}

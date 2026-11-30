@@ -25,6 +25,8 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
     case "announce":
       announcer.announce(effect.family, effect.params);
       return;
+    case "lawh.refresh":
+      return;
     case "policy": {
       const running = affectedWorkflows(daemon.state.projects);
       announcer.announce("policy", { old: effect.change.old ?? "—", new: effect.change.new, surface: effect.change.surface });

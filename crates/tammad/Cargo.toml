@@ -42,6 +42,7 @@ tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-brain-client = { workspace = true, features = ["mock"] }
 ed25519-dalek.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [lints]

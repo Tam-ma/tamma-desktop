@@ -51,8 +51,10 @@ describe("NativeTransport", () => {
     expect(t.isLive).toBe(true);
     await t.subscribe(() => {});
     expect(calls).toEqual(["daemon_status", "subscribe", "daemon_attach"]);
-    await t.request("lawh_vote", { decisionId: "d", optionId: "o" });
-    expect(calls.at(-1)).toBe("lawh_vote");
+    await t.request("daemon_call", {
+      op: { op: "lawh_decision_answer", decision_id: "dc_1", revision: 1, option_id: "accept", expected_seq: 0 },
+    });
+    expect(calls.at(-1)).toBe("daemon_call");
   });
 
   it("stays honestly offline with zero demo projects when tammad is unavailable", async () => {

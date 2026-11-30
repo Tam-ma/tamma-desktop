@@ -64,7 +64,7 @@ describe("live projection", () => {
     expect(s.projects).toEqual([]);
   });
 
-  it("projects Lawh publish → votes → lock without double counting my vote", () => {
+  it("projects Lawh publish and real READING_ROOM answer/settled events without optimistic increments", () => {
     const s = live();
     const fx: Effect[] = [];
     applyStoredEvents(
@@ -75,27 +75,71 @@ describe("live projection", () => {
           projectId: "p1",
           title: "Pick",
           severity: "always_escalate",
-          options: [{ id: "a", label: "A", votes: 1 }, { id: "b", label: "B" }, { label: "no id" }],
+          options: [{ id: "a", label: "A", votes: 0 }, { id: "b", label: "B" }, { label: "no id" }],
         }),
-        ev("LAWH.DECISION.VOTED", { decisionId: "d1", optionId: "a", voter: "you" }),
+        ev("READING_ROOM.ANSWER.RECORDED", {
+          decisionId: "d1",
+          revision: 1,
+          seq: 1,
+          answerId: "an-1",
+          optionId: "a",
+          votes: { a: 1 },
+          threshold: 2,
+        }),
+        ev("READING_ROOM.ANSWER.RECORDED", {
+          decisionId: "d1",
+          revision: 1,
+          seq: 2,
+          answerId: "an-2",
+          optionId: "b",
+          votes: { a: 1, b: 1 },
+          threshold: 2,
+        }),
+        // Journal-only LAWH.DECISION.VOTED is ignored.
         ev("LAWH.DECISION.VOTED", { decisionId: "d1", optionId: "b", voter: "you" }),
-        ev("LAWH.DECISION.VOTED", { decisionId: "d1", optionId: "b", voter: "you" }),
-        ev("LAWH.DECISION.VOTED", { decisionId: "d1", optionId: "b", voter: "astra" }),
       ],
       false,
       fx,
     );
     const d = s.decisions[0]!;
     expect(d.severity).toBe("always_escalate");
-    expect(d.options.map((o) => [o.id, o.votes])).toEqual([["a", 1], ["b", 2]]);
-    expect(d.myVote).toBe("b");
+    expect(d.options.map((o) => [o.id, o.votes])).toEqual([["a", 1], ["b", 1]]);
+    expect(d.revision).toBe(1);
+    expect(d.answerSeq).toBe(2);
+    expect(d.quorum).toBe(2);
     expect(fx).toContainEqual({ type: "attention", tab: "lawh" });
     expect(s.threads["p1"]?.some((i) => i.kind === "decision")).toBe(true);
 
-    applyStoredEvents(s, [ev("LAWH.DECISION.LOCKED", { decisionId: "d1", optionId: "b" }), ev("LAWH.DECISION.VOTED", { decisionId: "d1", optionId: "a", voter: "x" })], false, []);
+    applyStoredEvents(
+      s,
+      [
+        ev("READING_ROOM.DECISION.SETTLED", {
+          decisionId: "d1",
+          pageId: "pg-1",
+          revision: 1,
+          optionId: "b",
+          agreeing: 2,
+          pageStatus: "decided",
+        }),
+      ],
+      false,
+      [],
+    );
     expect(d.lockedOption).toBe("b");
     expect(d.status).toBe("decided");
-    expect(d.options[0]!.votes).toBe(1); // votes after lock are ignored
+    expect(d.lawhStatus).toBe("answered");
+
+    const revFx: Effect[] = [];
+    applyStoredEvents(
+      s,
+      [ev("READING_ROOM.DECISION.REVISED", { decisionId: "d1", pageId: "pg-1", revision: 2, status: "stale", transition: "reworded" })],
+      false,
+      revFx,
+    );
+    expect(d.revision).toBe(2);
+    expect(d.lawhStatus).toBe("stale");
+    expect(d.status).toBe("pending");
+    expect(revFx).toContainEqual({ type: "lawh.refresh" });
   });
 
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {

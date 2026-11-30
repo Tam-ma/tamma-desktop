@@ -71,7 +71,9 @@ export type Effect =
   /** An engine-state transition for the 3-verbosity screen-reader announcer (D6-6). */
   | { type: "announce"; family: AnnounceFamily; params: Record<string, string | number> }
   /** A phone submitted a pairing request (`DEVICE.PAIRING.REQUESTED`); hydrate SAS via `device.pair.pending`. */
-  | { type: "device_pairing_requested"; requestId: string; deviceId: string };
+  | { type: "device_pairing_requested"; requestId: string; deviceId: string }
+  /** A Lawh Reading Room decision changed in the daemon; refresh from `lawh.decisions`. */
+  | { type: "lawh.refresh" };
 
 export interface DaemonState {
   lifecycle: LifecycleState;

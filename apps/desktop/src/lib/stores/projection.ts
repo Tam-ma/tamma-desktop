@@ -72,8 +72,10 @@ export const PROJECTED_TYPES = [
   "PROVIDER.FAILOVER.SWITCHED",
   "PROVIDER.QUOTA.RECOVERED",
   "LAWH.DECISION.PUBLISHED",
-  "LAWH.DECISION.VOTED",
   "LAWH.DECISION.LOCKED",
+  "READING_ROOM.DECISION.REVISED",
+  "READING_ROOM.ANSWER.RECORDED",
+  "READING_ROOM.DECISION.SETTLED",
   "CONFIG.CHANGE.APPLIED",
   "CONFIG.PROPOSAL.PUBLISHED",
   "TASK.ISSUE.SYNCED",
@@ -543,27 +545,74 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
       return;
     }
-    case "LAWH.DECISION.VOTED": {
-      const d = decision(state, str(p, "decisionId") ?? "");
-      const optionId = str(p, "optionId");
-      if (!d || !optionId || d.lockedOption) return;
-      const opt = d.options.find((o) => o.id === optionId);
-      if (!opt) return;
-      if (str(p, "voter") === "you") {
-        if (d.myVote === optionId) return;
-        const prev = d.options.find((o) => o.id === d.myVote);
-        if (prev) prev.votes = Math.max(0, prev.votes - 1);
-        d.myVote = optionId;
-      }
-      opt.votes += 1;
-      return;
-    }
     case "LAWH.DECISION.LOCKED": {
       const d = decision(state, str(p, "decisionId") ?? "");
       const optionId = str(p, "optionId");
       if (!d || !optionId || !d.options.some((o) => o.id === optionId)) return;
       d.lockedOption = optionId;
       d.status = "decided";
+      return;
+    }
+    case "READING_ROOM.DECISION.REVISED": {
+      const id = str(p, "decisionId");
+      if (!id) return;
+      const d = decision(state, id);
+      const rev = num(p, "revision");
+      const st = oneOf(p["status"], ["open", "answered", "stale", "withdrawn"] as const);
+      if (d) {
+        if (rev !== null && rev >= 1) d.revision = Math.trunc(rev);
+        if (st) {
+          d.lawhStatus = st;
+          if (st === "withdrawn") d.status = "decided";
+          else if (st === "open" || st === "stale") {
+            d.status = "pending";
+            d.lockedOption = null;
+          }
+        }
+      }
+      effects.push({ type: "lawh.refresh" });
+      return;
+    }
+    case "READING_ROOM.ANSWER.RECORDED": {
+      const id = str(p, "decisionId");
+      if (!id) return;
+      const d = decision(state, id);
+      if (!d) {
+        effects.push({ type: "lawh.refresh" });
+        return;
+      }
+      const rev = num(p, "revision");
+      const seq = num(p, "seq");
+      const threshold = num(p, "threshold");
+      if (rev !== null && rev >= 1) d.revision = Math.trunc(rev);
+      if (seq !== null && seq >= 0) d.answerSeq = Math.trunc(seq);
+      if (threshold !== null && threshold >= 1) d.quorum = Math.trunc(threshold);
+      const votes = p["votes"];
+      if (votes && typeof votes === "object" && !Array.isArray(votes)) {
+        const tally = votes as Payload;
+        for (const opt of d.options) {
+          const count = num(tally, opt.id);
+          opt.votes = count !== null && count >= 0 ? Math.trunc(count) : 0;
+        }
+      }
+      return;
+    }
+    case "READING_ROOM.DECISION.SETTLED": {
+      const id = str(p, "decisionId");
+      const optionId = str(p, "optionId");
+      if (!id || !optionId) return;
+      const d = decision(state, id);
+      if (!d) {
+        effects.push({ type: "lawh.refresh" });
+        return;
+      }
+      const rev = num(p, "revision");
+      if (rev !== null && rev >= 1) d.revision = Math.trunc(rev);
+      if (d.options.some((o) => o.id === optionId)) {
+        d.lockedOption = optionId;
+        d.status = "decided";
+        d.lawhStatus = "answered";
+      }
       return;
     }
     case "CONFIG.CHANGE.APPLIED": {

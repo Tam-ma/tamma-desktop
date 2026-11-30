@@ -361,6 +361,18 @@ export interface LawhDecision {
   decidedBy?: { who: string; surface: string; at: number } | null;
   /** Autonomy context ("why me") from the inbox projection — data, never client prose. */
   context?: string | null;
+  /** Lawh decision revision for compare-and-swap (`lawh.decision_answer`). */
+  revision?: number;
+  /** Last confirmed answer sequence for compare-and-swap (`lawh.decision_answer`). */
+  answerSeq?: number;
+  /** Lawh page id holding this decision. */
+  pageId?: string;
+  /** Manifest decision key within the page. */
+  key?: string;
+  /** Optional workspace id/slug when outside the personal workspace. */
+  workspace?: string;
+  /** Underlying Lawh decision lifecycle state. */
+  lawhStatus?: "open" | "answered" | "stale" | "withdrawn";
 }
 
 // -- Policy (D6-2) -------------------------------------------------------------
@@ -656,8 +668,6 @@ export interface CommandMap {
   daemon_attach: { args: NoArgs; result: DaemonInfo };
   // tammad commands: each submits ONE typed DCB event live
   set_project_completed: { args: { projectId: string; completed: boolean }; result: Receipt };
-  lawh_vote: { args: { decisionId: string; optionId: string }; result: Receipt };
-  lawh_lock: { args: { decisionId: string; optionId: string }; result: Receipt };
   task_focus: { args: { taskId: string; projectId: string }; result: Receipt };
   // Closed typed read/act ops (src-tauri/src/daemon_ops.rs): one fixed tammad method each
   daemon_call: { args: { op: DaemonOp }; result: unknown };
@@ -686,8 +696,6 @@ export function isShellCommand(name: CommandName): name is ShellCommand {
 /** Daemon-backed commands; routed to tammad when connected. */
 export const DAEMON_COMMANDS = [
   "set_project_completed",
-  "lawh_vote",
-  "lawh_lock",
   "task_focus",
   "daemon_call",
 ] as const satisfies readonly CommandName[];
