@@ -354,18 +354,45 @@ impl Api<'_> {
         body: Option<&Value>,
         mutation: bool,
     ) -> Result<HttpResponse> {
+        self.send_payload(
+            method,
+            path,
+            "application/json",
+            body.map(|_| "application/json"),
+            body.map(serde_json::to_vec).transpose()?,
+            mutation,
+        )
+    }
+
+    pub(crate) fn send_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        accept: &str,
+        content_type: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<HttpResponse> {
+        self.send_payload(method, path, accept, content_type, body, method != "GET")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_payload(
+        &self,
+        method: &str,
+        path: &str,
+        accept: &str,
+        content_type: Option<&str>,
+        body: Option<Vec<u8>>,
+        mutation: bool,
+    ) -> Result<HttpResponse> {
         self.budgets.admit(&self.budget_key)?;
         let mut headers = vec![
-            ("authorization".to_owned(), self.authorization()),
-            ("accept".to_owned(), "application/json".to_owned()),
+            ("authorization".into(), self.authorization()),
+            ("accept".into(), accept.into()),
         ];
-        let body = match body {
-            Some(v) => {
-                headers.push(("content-type".into(), "application/json".into()));
-                Some(serde_json::to_vec(v)?)
-            }
-            None => None,
-        };
+        if let Some(kind) = content_type {
+            headers.push(("content-type".into(), kind.into()));
+        }
         let req = HttpRequest {
             method: method.to_owned(),
             url: self.url(path),

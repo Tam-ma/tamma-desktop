@@ -7,3 +7,18 @@
 - Both turn entry points reached crates/tamma-providers/src/hub.rs:2353, which built a context with cwd unset at line 1417. Claude selected its account profile at drivers/claude.rs:225.
 - crates/tammad/src/daemon.rs:443–451 installed document and chat ports. The implementation and forge defaults in crates/tamma-workflows/src/service.rs:75 remained in place.
 - crates/tamma-workflows/src/engine.rs:1077 required a test argv, line 1154 invoked the implementer, and line 1405 invoked the forge. Line 813 let dry runs execute document stages. Cancellation at line 684 only updated durable state.
+
+## After
+
+- `crates/tamma-cli/src/ops.rs:92` sends the explicit repository and verification argv. For an interactive ADL run, it shows discovered commands for confirmation. Scripts can pass `--test-command cargo test --lint-command cargo clippy` or persist the argv with `tamma config set project.test_command '["cargo","test"]' --repo .`. Discoveries are available from `config.resolve` with `section: "project"` (`crates/tamma-threads/src/config/commands.rs:7`).
+- `crates/tamma-workflows/src/engine.rs:535` resolves missing commands from the project catalog, and line 1011 selects the stage's managed checkout or the selected repo. `crates/tamma-workflows/src/orc.rs:529` resolves the project folder from its root thread or its previous workflow.
+- `crates/tamma-providers/src/hub.rs:313` exposes `TurnSpec.cwd: Option<PathBuf>` to trusted in-process callers. Supply the canonical authorized project root or managed worktree path. Both streaming and synchronous dispatch validate it at line 2296 and set driver context and prompt. The field is excluded from IPC deserialization.
+- `crates/tammad/src/daemon.rs:485` binds the implementer. `crates/tamma-workflows/src/ports.rs:470` routes each editing phase through the live provider registry. `crates/tamma-workflows/src/engine.rs:1135` executes verification in the worktree and seals the checkpoint.
+- `crates/tammad/src/workflow_forge.rs:25` advances the managed branch to the reviewed checkpoint and fast-forwards the checked-out, pinned base. With a GitHub origin and a project forge account, `crates/tamma-connectors/src/service/git_push.rs:34` sends the reviewed commit using authenticated HTTPS, and the normal forge PR adapter opens the PR. Local-only workflow outputs record why push and PR were skipped.
+- `crates/tamma-workflows/src/engine.rs:891` computes the entire dry-run structure before dispatch. Line 737 cancels the drive's provider control, which covers current and subsequently registered turns until the driver releases its claim.
+
+Chat proposals retain the desktop confirmation format. After approval the engine pins the displayed lint argv as a workflow command, with explicit commands taking precedence over project settings. The chat integration test executes both approved commands in the managed checkout.
+
+## Shared daemon test fixture
+
+Unix integration tests can include `crates/tammad/tests/common/fake_provider.rs` and call `register(client, fixture_dir, rules)`. It installs a Python 3 executable speaking Claude stream-json, registers isolated author and reviewer accounts and routes project `example` to `fixture-model`. Each rule matches a prompt substring and writes its `files` relative to the process cwd. Set `approval: true` to wait for a permission response or include `hang: true` to exercise forced termination. Document turns use the canonical workflow fixtures. The executable returns model usage and records cwd, PID and prompt in the private temporary fixture directory. The end-to-end example is `project_workflow_edits_tests_commits_and_merges` in `crates/tammad/tests/workflows.rs:735`.

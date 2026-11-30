@@ -1,0 +1,238 @@
+//! Smart HTTP receive-pack for a single managed branch. Credentials stay in the
+//! connector transport. Git packs exactly the objects missing from the advertised base.
+use std::{collections::BTreeMap, path::Path};
+
+use super::Connectors;
+use crate::{
+    error::{ConnectorError, Result},
+    http::{status_error, Api, Auth},
+    ids::ConnectorKind,
+};
+use tamma_git::runner::{is_full_oid, Git};
+
+fn packets(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut lines = Vec::new();
+    while !bytes.is_empty() {
+        let size = bytes
+            .get(..4)
+            .and_then(|p| std::str::from_utf8(p).ok())
+            .and_then(|s| usize::from_str_radix(s, 16).ok())
+            .ok_or_else(|| ConnectorError::invalid("malformed git packet length"))?;
+        if size == 0 {
+            bytes = &bytes[4..];
+            continue;
+        }
+        let data = bytes
+            .get(4..size)
+            .ok_or_else(|| ConnectorError::invalid("truncated git packet"))?;
+        lines.push(data);
+        bytes = &bytes[size..];
+    }
+    Ok(lines)
+}
+
+fn publish(
+    api: &Api<'_>,
+    git: &Git,
+    wt: &Path,
+    branch: &str,
+    head: &str,
+    base: &str,
+) -> Result<()> {
+    let raw = api.send_bytes(
+        "GET",
+        "/info/refs?service=git-receive-pack",
+        "application/x-git-receive-pack-advertisement",
+        None,
+        None,
+    )?;
+    if !raw.is_success() {
+        return Err(status_error(&raw, false));
+    }
+    let mut refs = BTreeMap::new();
+    for line in packets(&raw.body)? {
+        let record = line.split(|b| *b == 0).next().unwrap_or_default();
+        if let Some((oid, name)) = std::str::from_utf8(record)
+            .ok()
+            .and_then(|v| v.trim_end().split_once(' '))
+        {
+            if is_full_oid(oid) {
+                refs.insert(name, oid);
+            }
+        }
+    }
+    let old = refs.get(branch).copied();
+    if old == Some(head) {
+        return Ok(());
+    }
+    if let Some(old) = old {
+        if !git.is_ancestor(wt, old, head)? {
+            return Err(ConnectorError::invalid("remote workflow branch diverged"));
+        }
+    }
+    let base = refs
+        .get(format!("refs/heads/{base}").as_str())
+        .ok_or_else(|| ConnectorError::invalid("remote base branch is missing"))?;
+    let exclude = old.unwrap_or(base);
+    // A missing remote base object requires fetching first. Never upload unrelated history.
+    if !git.is_ancestor(wt, exclude, head)? {
+        return Err(ConnectorError::invalid(
+            "fetch and integrate the remote base first",
+        ));
+    }
+    let pack = git
+        .cmd(wt)
+        .args(["pack-objects", "--stdout", "--revs"])
+        .stdin(format!("{head}\n^{exclude}\n").into_bytes())
+        .run()?;
+    let zero = "0".repeat(head.len());
+    let command = format!("{} {head} {branch}\0report-status\n", old.unwrap_or(&zero));
+    let mut body = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
+    body.extend(pack.stdout);
+    let raw = api.send_bytes(
+        "POST",
+        "/git-receive-pack",
+        "application/x-git-receive-pack-result",
+        Some("application/x-git-receive-pack-request"),
+        Some(body),
+    )?;
+    if !raw.is_success() {
+        return Err(status_error(&raw, true));
+    }
+    let status = packets(&raw.body)?;
+    if !status.contains(&b"unpack ok\n".as_slice())
+        || !status.contains(&format!("ok {branch}\n").as_bytes())
+    {
+        return Err(ConnectorError::invalid(
+            "remote did not accept the workflow branch",
+        ));
+    }
+    Ok(())
+}
+
+impl Connectors {
+    /// Publish a reviewed local commit through the bound GitHub account and HTTPS transport.
+    pub fn push_workflow_branch(
+        &self,
+        account: &str,
+        slug: &str,
+        wt: &Path,
+        branch: &str,
+        head: &str,
+        base: &str,
+    ) -> Result<()> {
+        crate::ids::validate_repo(slug)?;
+        if slug.split('/').count() != 2
+            || !slug.split('/').all(|p| {
+                p != "."
+                    && p != ".."
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            || !is_full_oid(head)
+            || !branch.starts_with("refs/heads/tamma/wf/")
+        {
+            return Err(ConnectorError::invalid("invalid workflow push target"));
+        }
+        tamma_git::runner::validate_user_ref(branch)?;
+        let account = self.require_account(account)?;
+        if account.kind != ConnectorKind::Github
+            || account.host != "github.com"
+            || account.status != "active"
+        {
+            return Err(ConnectorError::invalid(
+                "push requires an active github.com binding",
+            ));
+        }
+        let git = Git::system()?;
+        self.with_api(
+            &account,
+            Some(&format!("https://github.com/{slug}.git")),
+            |api| {
+                let api = Api {
+                    auth: Auth::Basic {
+                        username: "x-access-token".into(),
+                    },
+                    base: api.base.clone(),
+                    budget_key: api.budget_key.clone(),
+                    ..*api
+                };
+                publish(&api, &git, wt, branch, head, base)
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        http::{Budgets, HttpRequest, HttpResponse, HttpTransport, TransportError},
+        vault::Secret,
+    };
+    use std::path::PathBuf;
+
+    #[derive(Debug)]
+    struct ReceivePack(PathBuf);
+    impl HttpTransport for ReceivePack {
+        fn send(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError> {
+            assert!(req.header("authorization").unwrap().starts_with("Basic "));
+            let git = Git::system().unwrap();
+            let mut cmd = git.cmd(&self.0).args(["receive-pack", "--stateless-rpc"]);
+            if req.method == "GET" {
+                cmd = cmd.arg("--advertise-refs");
+            }
+            if let Some(body) = &req.body {
+                cmd = cmd.stdin(body.clone());
+            }
+            Ok(HttpResponse::new(200, cmd.arg(".").run().unwrap().stdout))
+        }
+    }
+
+    #[test]
+    fn receives_reviewed_commit_and_replays_without_force() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = Git::system().unwrap();
+        git.cmd(repo).args(["init", "-b", "main"]).run().unwrap();
+        let commit = |msg: &str| {
+            git.cmd(repo)
+                .checkpoint_identity()
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    msg,
+                ])
+                .run()
+                .unwrap()
+        };
+        commit("base");
+        git.cmd(repo)
+            .args(["clone", "--bare", ".", "remote.git"])
+            .run()
+            .unwrap();
+        commit("reviewed");
+        let head = git.head(repo).unwrap().unwrap();
+        let remote = ReceivePack(repo.join("remote.git"));
+        let api = Api {
+            transport: &remote,
+            base: "https://github.com/example/repo.git".into(),
+            auth: Auth::Basic {
+                username: "fixture".into(),
+            },
+            secret: &Secret::new("fixture").unwrap(),
+            budgets: &Budgets::new(),
+            budget_key: "fixture".into(),
+        };
+        let branch = "refs/heads/tamma/wf/example";
+        for _ in 0..2 {
+            publish(&api, &git, repo, branch, &head, "main").unwrap();
+        }
+        assert_eq!(git.resolve_commit(&remote.0, branch).unwrap().oid, head);
+        let base = git.resolve_commit(&remote.0, "main").unwrap().oid;
+        assert!(publish(&api, &git, repo, branch, &base, "main").is_err());
+    }
+}

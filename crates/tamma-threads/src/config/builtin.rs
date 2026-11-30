@@ -337,6 +337,7 @@ pub fn document() -> Value {
 
     json!({
         "agents": {"messaging":{"enabled":true,"cross_project":false}},
+        "project": {"test_command": [], "lint_command": []},
         "config": {
             "autonomy": 75,
             "max_depth": 4,

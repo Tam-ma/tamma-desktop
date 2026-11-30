@@ -2646,6 +2646,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "shell-words",
  "tamma-brain-client",
  "tamma-core",
  "tamma-mcp",

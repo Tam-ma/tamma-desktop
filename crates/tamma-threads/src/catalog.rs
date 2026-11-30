@@ -333,6 +333,11 @@ impl Threads {
             "layers": r.layers.iter().map(|l| l.layer.wire()).collect::<Vec<_>>(),
             "studio": r.studio(),
         });
+        if p.section.as_deref() == Some("project") {
+            if let Some(repo) = &repo {
+                out["suggested"] = config::commands::detect(repo);
+            }
+        }
         match p.format.as_deref().unwrap_or("json") {
             "json" => out["value"] = value,
             "toml" => {

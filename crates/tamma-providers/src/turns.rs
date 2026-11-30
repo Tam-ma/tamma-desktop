@@ -374,6 +374,8 @@ impl ApprovalHandler for RegistryApprovals {
 
 /// The per-daemon registry of live streaming turns.
 pub struct ActiveTurnRegistry {
+    // One control spans the short gaps between turns of an in-progress workflow drive.
+    drives: Mutex<HashMap<String, TurnControl>>,
     turns: Mutex<HashMap<String, Arc<LiveTurn>>>,
     store: EventSink,
 }
@@ -390,6 +392,7 @@ impl ActiveTurnRegistry {
     /// `store` receives the durable `PROVIDER_RUN.TURN.STREAMED` lifecycle events.
     pub fn new(store: EventSink) -> Self {
         ActiveTurnRegistry {
+            drives: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             store,
         }
@@ -507,6 +510,13 @@ impl ActiveTurnRegistry {
         let control = thread_execution
             .as_ref()
             .map(|e| e.cancel.clone())
+            .or_else(|| {
+                self.drives
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&spec.workflow_id)
+                    .cloned()
+            })
             .unwrap_or_default();
         let turn_id = uuid::Uuid::now_v7().to_string();
 
@@ -628,6 +638,32 @@ impl ActiveTurnRegistry {
         turn.push(json!({"type": "steer_queued", "bytes": input.len()}));
         let delivered = received.recv_timeout(Duration::from_millis(350)).is_ok();
         Ok(json!({"turn_id": turn_id, "queued": !delivered, "delivered":delivered}))
+    }
+
+    pub fn begin_drive(&self, workflow: &str) {
+        self.drives
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(workflow.to_owned(), TurnControl::new());
+    }
+    pub fn end_drive(&self, workflow: &str) {
+        self.drives
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(workflow);
+    }
+    pub fn cancel_workflow(&self, workflow: &str) {
+        if let Some(control) = self
+            .drives
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(workflow)
+        {
+            control.cancel();
+        }
+        for turn in self.lock().values().filter(|t| t.workflow_id == workflow) {
+            turn.control.cancel();
+        }
     }
 
     /// `provider.turn.cancel`.

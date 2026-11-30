@@ -287,12 +287,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.providers = open_providers(&store, provider_config).await;
+    let forge_connectors = Arc::new(std::sync::OnceLock::new());
     server_state.workflows = open_workflows(
         &store,
         &config,
         server_state.workspace.clone(),
         server_state.providers.clone(),
         server_state.turns.clone(),
+        forge_connectors.clone(),
     )
     .await;
     server_state.connectors = open_connectors(
@@ -302,6 +304,9 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.workflows.clone(),
     )
     .await;
+    if let Some(svc) = &server_state.connectors {
+        let _ = forge_connectors.set(Arc::downgrade(svc));
+    }
     server_state.threads = open_threads(
         &store,
         &config,
@@ -311,6 +316,26 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.workflows.clone(),
     )
     .await;
+    if let (Some(wf), Some(threads)) = (&server_state.workflows, &server_state.threads) {
+        let folder = threads.clone();
+        wf.set_project_folder(Arc::new(move |project| {
+            folder
+                .project_repository(project)
+                .map(|root| root.map(|(_, path)| std::path::PathBuf::from(path)))
+                .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
+        }));
+        let threads = threads.clone();
+        wf.set_project_config(Arc::new(move |repo| {
+            threads
+                .call(
+                    "config.resolve",
+                    "workflow",
+                    serde_json::json!({"repo_path": repo, "section": "project"}),
+                )
+                .map(|v| v["value"].clone())
+                .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
+        }));
+    }
     server_state.lawh = open_lawh(&store, &config, server_state.workflows.clone()).await;
     server_state.saqr = open_saqr(&store, &config).await;
     server_state.native = open_native(&store, &config).await;
@@ -438,15 +463,27 @@ async fn open_workflows(
     workspace: Option<Arc<tamma_git::Workspace>>,
     hub: Option<Arc<tamma_providers::ProviderHub>>,
     turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    connectors: Arc<std::sync::OnceLock<std::sync::Weak<tamma_connectors::Connectors>>>,
 ) -> Option<Arc<tamma_workflows::Workflows>> {
     let mut cfg = config.workflows.clone();
     if !config.workflow_ports_injected {
         cfg.ports = tamma_workflows::Ports::default();
+        cfg.ports.runner = Arc::new(tamma_workflows::ports::ProcessRunner {
+            terminate_tree: Some(tamma_pty::process::terminate_tree),
+        });
+        if let Some(ws) = &workspace {
+            cfg.ports.forge = Arc::new(crate::workflow_forge::WorkflowForge {
+                workspace: ws.clone(),
+                connectors,
+            });
+        }
         if let Some(hub) = &hub {
-            cfg.ports.agent = Arc::new(tamma_workflows::ports::HubAgent::new(
+            let agent = Arc::new(tamma_workflows::ports::HubAgent::new(
                 hub.clone(),
                 turns.clone(),
             ));
+            cfg.ports.implementer = agent.clone();
+            cfg.ports.agent = agent;
             cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
         }
     }
