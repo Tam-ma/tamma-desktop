@@ -1135,15 +1135,7 @@ impl Workflows {
                 workflow_id: bm.workflow_id.clone(),
                 issue_id: doc.issue_id.clone(),
                 project_id,
-                title: {
-                    let round = bm.request["stage_id"].as_str().and_then(|s| s.rsplit_once("-r"))
-                        .and_then(|(_, n)| n.parse::<u32>().ok()).unwrap_or(0);
-                    let name = key.name().to_lowercase();
-                    let qualifier = match round {0 => String::new(), 1 => "second ".into(), 2 => "third ".into(), _ => format!("round {} ", round + 1)};
-                    let mut title = format!("Accept the {qualifier}{name}");
-                    if doc.envelope.revision > 1 {title.push_str(&format!(" (revision {})", doc.envelope.revision));}
-                    title
-                },
+                title: acceptance_title(tx, &bm, &doc),
                 summary: acceptance_summary(key),
                 subject: json!({"kind": "document", "id": doc.envelope.document_id, "revision": doc.envelope.revision.to_string()}),
                 action_key: key.action_key(),
@@ -1461,6 +1453,67 @@ impl Workflows {
     }
 }
 
+fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
+    match key {
+        DocumentTypeKey::Plan => "plan",
+        DocumentTypeKey::Review => "change",
+        DocumentTypeKey::TestSpec | DocumentTypeKey::TestPlan => "test plan",
+        DocumentTypeKey::Findings => "research",
+        DocumentTypeKey::AmbiguityAssessment => "clarity check",
+        DocumentTypeKey::TriageDecision => "triage",
+        DocumentTypeKey::AcceptanceCriteria => "acceptance criteria",
+        DocumentTypeKey::BacklogOrdering => "backlog order",
+        DocumentTypeKey::SprintPlan => "sprint plan",
+        DocumentTypeKey::ThreatModel => "threat model",
+        DocumentTypeKey::UxSpec => "UX spec",
+        DocumentTypeKey::Clarification => "clarification",
+        DocumentTypeKey::Decomposition => "task breakdown",
+        DocumentTypeKey::Design => "design",
+        DocumentTypeKey::Diagnosis => "diagnosis",
+        DocumentTypeKey::Prose => "document",
+    }
+}
+
+fn format_acceptance_title(subject: &str, number: u32) -> String {
+    format!("Review {} of the {subject}", number.max(1))
+}
+
+fn acceptance_title(tx: &Connection, bm: &crate::tasks::Bookmark, doc: &StoredDocument) -> String {
+    let key = doc.envelope.document_type;
+    let stage_id = bm.request["stage_id"].as_str().unwrap_or_default();
+    let round = stage_id
+        .rsplit_once("-r")
+        .and_then(|(_, n)| n.parse::<u32>().ok())
+        .unwrap_or(0);
+    if key == DocumentTypeKey::Review {
+        let subject_kind = doc.envelope.body["subject"]["kind"]
+            .as_str()
+            .unwrap_or("diff");
+        let subject = if subject_kind == "diff" || stage_id.starts_with("diff_review") {
+            "change"
+        } else if subject_kind == "document" && stage_id.starts_with("plan") {
+            "plan"
+        } else {
+            "change"
+        };
+        let count: u32 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM documents
+                 WHERE workflow_id = ?1
+                   AND document_type = 'review'
+                   AND json_extract(envelope, '$.body.subject.kind') = ?2
+                   AND ord <= (SELECT ord FROM documents WHERE document_id = ?3)",
+                params![bm.workflow_id, subject_kind, doc.envelope.document_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let number = count.max(round.saturating_add(doc.envelope.revision));
+        return format_acceptance_title(subject, number);
+    }
+    let number = round.saturating_add(doc.envelope.revision).max(1);
+    format_acceptance_title(plain_document_subject(key), number)
+}
+
 fn acceptance_summary(key: DocumentTypeKey) -> String {
     match key {
         DocumentTypeKey::Review => {
@@ -1479,6 +1532,19 @@ mod tests {
 
     fn v(s: &str) -> Option<(String, bool)> {
         Some((s.to_owned(), false))
+    }
+
+    #[test]
+    fn acceptance_title_uses_plain_numbered_wording() {
+        assert_eq!(format_acceptance_title("plan", 1), "Review 1 of the plan");
+        assert_eq!(
+            format_acceptance_title("change", 2),
+            "Review 2 of the change"
+        );
+        assert_eq!(
+            plain_document_subject(DocumentTypeKey::TestSpec),
+            "test plan"
+        );
     }
 
     #[test]

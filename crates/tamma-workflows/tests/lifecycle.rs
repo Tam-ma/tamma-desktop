@@ -316,3 +316,175 @@ fn fault_injection_resumes_from_latest_committed_state() {
         assert_eq!(wf.outbox_pending().unwrap(), 0);
     }
 }
+
+#[test]
+fn review_history_maps_step_ids_and_field_names_to_titles() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push_body(
+        K::Plan,
+        json!({
+            "summary": "Fix pageCount and wire task-tests-pagecount.dependsOn.",
+            "tasks": [
+                {
+                    "id": "task-fix-pagecount",
+                    "title": "Fix pageCount rounding",
+                    "files": ["src/pagination.ts"],
+                    "testIntent": "Use Math.ceil for partial pages.",
+                    "dependsOn": []
+                },
+                {
+                    "id": "task-tests-pagecount",
+                    "title": "Add page-count tests",
+                    "files": ["test/pagination.test.ts"],
+                    "testIntent": "Cover boundary page counts.",
+                    "dependsOn": []
+                }
+            ]
+        }),
+    );
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![json!({
+                "id": "dep-order",
+                "severity": "major",
+                "category": "correctness",
+                "description": "task-tests-pagecount.dependsOn is missing task-fix-pagecount.",
+                "proposedAction": "Add task-fix-pagecount to task-tests-pagecount.dependsOn."
+            })],
+        },
+    );
+    h.agent.push_body(
+        K::Plan,
+        json!({
+            "summary": "Updated task-tests-pagecount.dependsOn to depend on task-fix-pagecount.",
+            "addressedComments": [
+                {
+                    "issueId": "dep-order",
+                    "response": "Updated task-tests-pagecount.dependsOn to include task-fix-pagecount."
+                }
+            ],
+            "tasks": [
+                {
+                    "id": "task-fix-pagecount",
+                    "title": "Fix pageCount rounding",
+                    "files": ["src/pagination.ts"],
+                    "testIntent": "Use Math.ceil for partial pages.",
+                    "dependsOn": []
+                },
+                {
+                    "id": "task-tests-pagecount",
+                    "title": "Add page-count tests",
+                    "files": ["test/pagination.test.ts"],
+                    "testIntent": "Cover boundary page counts.",
+                    "dependsOn": ["task-fix-pagecount"]
+                }
+            ]
+        }),
+    );
+    let s = start(&wf, "adl.plan");
+    let id = s["workflow_id"].as_str().unwrap();
+    let st = status(&wf, id);
+    let history = serde_json::to_string(&st["review_history"]).unwrap();
+    assert!(history.contains("Add page-count tests"), "{history}");
+    assert!(history.contains("Fix pageCount rounding"), "{history}");
+    assert!(!history.contains("task-tests-pagecount"), "{history}");
+    assert!(!history.contains("task-fix-pagecount"), "{history}");
+    assert!(!history.contains(".dependsOn"), "{history}");
+}
+
+#[test]
+fn acceptance_card_titles_use_plain_review_numbering() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    // Plan rev 1 approves, plan rev 2 (after human request_revision) approves,
+    // then diff review takes round 1 (request_changes), round 2 (approve),
+    // and round 2 revision (approve).
+    for _ in 0..2 {
+        h.agent.push(
+            K::Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+    }
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![json!({
+                "id": "c1",
+                "severity": "major",
+                "category": "test",
+                "description": "Add edge case.",
+                "proposedAction": "Test zero."
+            })],
+        },
+    );
+    for _ in 0..2 {
+        h.agent.push(
+            K::Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+    }
+    h.runner.outcomes(&[false, true, true]);
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-42",
+                "project_id": "proj",
+                "repo_path": repo,
+                "test_command": ["true"],
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap();
+
+    // 1. Plan acceptance (rev 1), then request revision -> Plan acceptance (rev 2).
+    let plan1 = pending_task(&wf, id);
+    assert_eq!(plan1["title"], "Review 1 of the plan");
+    respond(&wf, &plan1, "request_revision", json!({"feedback": "Clarify tests."}));
+    let plan2 = pending_task(&wf, id);
+    assert_eq!(plan2["title"], "Review 2 of the plan");
+
+    // Accept plan2; advance through intermediate tasks (test_spec, implement) to diff_review.
+    respond(&wf, &plan2, "accept", json!({}));
+
+    let mut review_titles = Vec::new();
+    let mut requested_rev_on_second = false;
+    for _ in 0..10 {
+        let st = status(&wf, id);
+        if st["status"] != "waiting" {
+            break;
+        }
+        let task = pending_task(&wf, id);
+        let action_key = task["action_key"].as_str().unwrap_or_default().to_owned();
+        if action_key == "document-type:review" {
+            let title = task["title"].as_str().unwrap_or_default().to_owned();
+            review_titles.push(title);
+            if review_titles.len() == 2 && !requested_rev_on_second {
+                requested_rev_on_second = true;
+                respond(&wf, &task, "request_revision", json!({"feedback": "Double check diff."}));
+                continue;
+            }
+        }
+        respond(&wf, &task, "accept", json!({}));
+    }
+
+    assert_eq!(
+        review_titles,
+        vec![
+            "Review 1 of the change",
+            "Review 2 of the change",
+            "Review 3 of the change",
+        ]
+    );
+}

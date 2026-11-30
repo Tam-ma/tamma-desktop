@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { daemon } from "../../stores/daemon.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
   import type { ReviewKind } from "../../ipc/types";
+  import { humanizePlanText } from "../../lawh/document-view";
+  import { formatReviewerLabel } from "../../review/format";
+  import { daemon } from "../../stores/daemon.svelte";
 
   interface Issue { id: string; severity: string; description: string; proposedAction?: string }
   interface Reviewer { provider?: string; account?: string; verdict: string; summary: string; issues: Issue[] }
@@ -12,6 +15,7 @@
     workflowId: string; kind: ReviewKind; version?: string; documentId?: string | null | undefined; expanded?: boolean
   } = $props();
   let rounds = $state<Round[]>([]);
+  let stepTitles = $state<Record<string, string>>({});
   let failed = $state(false);
   let retry = $state(0);
   $effect(() => {
@@ -23,9 +27,12 @@
     let active = true;
     failed = false;
     rounds = [];
+    stepTitles = {};
     daemon.call({ op: "workflow_status", workflow_id: id }).then(raw => {
       if (!active) return;
-      const history = (raw as {review_history?: Round[]}).review_history ?? [];
+      const payload = raw as { review_history?: Round[]; step_titles?: Record<string, string> };
+      const history = payload.review_history ?? [];
+      stepTitles = payload.step_titles ?? {};
       const selected = history.filter(r => r.kind === scope);
       const end = subject ? selected.findIndex(r => r.subject_id === subject || r.document_id === subject) + 1 : selected.length;
       rounds = selected.slice(0, end);
@@ -35,7 +42,7 @@
   const latest = $derived(rounds.at(-1));
   const count = $derived(rounds.reduce((total, r) => total + r.issues.length, 0));
   const verdict = (v: string) => v === "request_changes" ? "Request changes" : v === "approve" ? "Approve" : "Reject";
-  const toolName = (v?: string) => v === "codex" ? "Codex" : v === "claude" ? "Claude" : v;
+  const plain = (text: string) => humanizePlanText(text, stepTitles);
 </script>
 
 {#if latest}
@@ -44,12 +51,14 @@
     {#each rounds as round, n (round.document_id)}
       <section class="mt-3 border-t border-line pt-2" aria-label={'Review round ' + (n + 1)}>
         {#each round.reviewers.length ? round.reviewers : [{provider: null, account: null, ...round}] as reviewer, reviewerIndex (reviewerIndex)}
-          <h4 class="font-semibold">{toolName(reviewer.provider ?? undefined) || "Reviewer"}{reviewer.account ? ' · ' + reviewer.account : ''} · {verdict(reviewer.verdict)}</h4>
-          <p class="whitespace-pre-wrap">{reviewer.summary}</p>
+          <h4 class="font-semibold">{formatReviewerLabel(reviewer.provider, reviewer.account, i18n.t("review.reviewerFallback"))} · {verdict(reviewer.verdict)}</h4>
+          <p class="whitespace-pre-wrap">{plain(reviewer.summary)}</p>
           <ol class="list-decimal space-y-1 ps-5">
             {#each reviewer.issues as issue (issue.id)}
-              <li><strong class="capitalize">{issue.severity}</strong> · {issue.description}
-                {#if issue.proposedAction && issue.proposedAction !== issue.description}<p>{issue.proposedAction}</p>{/if}
+              {@const desc = plain(issue.description)}
+              {@const action = issue.proposedAction ? plain(issue.proposedAction) : ""}
+              <li><strong class="capitalize">{issue.severity}</strong> · {desc}
+                {#if action && action !== desc}<p>{action}</p>{/if}
               </li>
             {/each}
           </ol>
@@ -58,10 +67,10 @@
           <h4 class="mt-2 font-semibold">{kind === "plan" ? "Planner" : "Implementer"} response</h4>
           {#each round.responses ?? [] as answer, responseIndex (responseIndex)}
             {@const index = round.issues.findIndex(issue => issue.id === answer.issueId)}
-            <p>{index >= 0 ? 'Comment ' + (index + 1) + ' · ' : ''}{answer.response}</p>
+            <p>{index >= 0 ? 'Comment ' + (index + 1) + ' · ' : ''}{plain(answer.response)}</p>
           {/each}
           {#each round.changes as change, changeIndex (changeIndex)}
-            <p>{change}</p>
+            <p>{plain(change)}</p>
           {/each}
         {/if}
       </section>

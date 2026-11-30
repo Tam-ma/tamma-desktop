@@ -400,6 +400,8 @@ export interface LawhDecision {
   documentType?: string | null;
   /** Document body rendered directly inside the decision view. */
   documentBody?: Record<string, unknown> | null;
+  /** Map of internal plan step IDs to their human-readable titles. */
+  stepTitles?: Record<string, string>;
 }
 
 // -- Policy (D6-2) -------------------------------------------------------------

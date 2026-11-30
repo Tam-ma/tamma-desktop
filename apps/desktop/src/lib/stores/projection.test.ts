@@ -195,11 +195,14 @@ it("replays a late steer mirror with its correlated acknowledgement and reply", 
   expect(s.steerReceipts["two"]).toBeUndefined();
 });
 
-it("keeps both review rounds under their published conversation titles", () => {
+it("keeps both review rounds under plain numbered conversation titles", () => {
   const s = live();
   const titles = ["Accept the review", "Accept the second review"];
   applyStoredEvents(s, titles.map((title, round) => ev("LAWH.DECISION.PUBLISHED", {
     decisionId: `task-review-${round}`, title, projectId: "work", source: "task", taskKind: "acceptance", revision: 1,
   })), false, []);
-  expect(s.threads["work"]?.map(item => item.kind === "decision" && item.title)).toEqual(titles);
+  expect(s.threads["work"]?.map(item => item.kind === "decision" && item.title)).toEqual([
+    "Review 1 of the change",
+    "Review 2 of the change",
+  ]);
 });

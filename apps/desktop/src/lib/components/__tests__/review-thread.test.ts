@@ -24,6 +24,6 @@ it.each(["dock", "conversation", "decision"])("shows the ordered review in the %
   const details = summary.closest("details")!;
   expect(details.open).toBe(surface === "dock");
   if (!details.open) summary.click();
-  expect(details).toHaveTextContent(/major · Cover the boundary.*Planner response.*Comment 1 · Added the boundary test.*Codex · Team account · Approve/);
+  expect(details).toHaveTextContent(/major · Cover the boundary.*Planner response.*Comment 1 · Added the boundary test.*Codex \(Team account\) · Approve/);
   expect(document.body.textContent).not.toContain('{"verdict"');
 });

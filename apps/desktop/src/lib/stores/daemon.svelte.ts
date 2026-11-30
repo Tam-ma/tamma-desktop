@@ -32,7 +32,7 @@ import {
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
-import { asStudioConfig, plainDecisionSummary, pushThread } from "./projection";
+import { asStudioConfig, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
@@ -798,10 +798,11 @@ export class DaemonStore {
             { id: "escalate", label: "Escalate", votes: 0, recommended: false },
           ];
     const createdAt = Date.parse(s(o["created_at"]));
+    const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
-      title: sOrNull(o["title"]) ?? existing?.title ?? id,
+      title: plainDecisionTitle(rawTitle, existing),
       summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? ""),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
@@ -817,6 +818,7 @@ export class DaemonStore {
       ...(docId ? { documentId: docId } : existing?.documentId ? { documentId: existing.documentId } : {}),
       ...(existing?.documentType ? { documentType: existing.documentType } : {}),
       ...(existing?.documentBody ? { documentBody: existing.documentBody } : {}),
+      ...(existing?.stepTitles ? { stepTitles: existing.stepTitles } : {}),
     };
   }
 
