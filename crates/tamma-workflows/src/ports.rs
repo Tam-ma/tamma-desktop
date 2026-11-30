@@ -165,6 +165,14 @@ impl AgentRequest {
                 "In addressedComments give each issueId and a response explaining what changed.\n",
             );
         }
+        if matches!(
+            self.document_type,
+            DocumentTypeKey::Plan | DocumentTypeKey::Review
+        ) {
+            out.push_str(
+                "In human-readable text (summary, descriptions, proposed actions, responses), refer to plan steps by their titles, not internal step IDs or JSON field names like dependsOn.\n",
+            );
+        }
         for n in &self.review_notes {
             out.push_str(&format!("Review note: {n}\n"));
         }

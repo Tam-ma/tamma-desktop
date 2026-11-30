@@ -734,6 +734,7 @@ impl Workflows {
             let tasks: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let mut v = serde_json::to_value(&wf)?;
             v["review_history"] = crate::review_history::read(c, &wf)?;
+            v["step_titles"] = json!(crate::review_history::workflow_step_titles(c, &wf.workflow_id)?);
             v["stages"] = json!(stages);
             v["open_bookmarks"] = json!(open);
             v["pending_tasks"] = json!(tasks);

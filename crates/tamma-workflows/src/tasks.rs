@@ -428,6 +428,11 @@ pub(crate) fn create_task(
     if let Some(doc) = document {
         decision_payload["document"] = doc;
     }
+    if let Ok(step_titles) = crate::review_history::workflow_step_titles(conn, &t.workflow_id) {
+        if !step_titles.is_empty() {
+            decision_payload["stepTitles"] = json!(step_titles);
+        }
+    }
     ev("LAWH.DECISION.PUBLISHED", decision_payload)
         .tag("workflowId", &t.workflow_id)
         .tag("projectId", &t.project_id)

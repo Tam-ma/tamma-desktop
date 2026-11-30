@@ -238,9 +238,9 @@ async fn golden_path(revise: bool, remote: bool) {
         assert_eq!(
             task["title"],
             if round == 0 {
-                "Accept the review"
+                "Review 1 of the change"
             } else {
-                "Accept the second review"
+                "Review 2 of the change"
             }
         );
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;

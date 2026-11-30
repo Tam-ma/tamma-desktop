@@ -708,11 +708,19 @@ export const en = {
   "decision.planTasks": "Planned steps",
   "decision.planFiles": "Files",
   "decision.planTestIntent": "Checks",
-  "decision.planDependsOn": "After",
+  "decision.planDependsOn": "Depends on",
+  "decision.planDependsOnList": "Depends on {steps}",
+  "decision.title.changeReview": "Review {n} of the change",
+  "decision.title.planReview": "Review {n} of the plan",
+  "decision.title.acceptPlan": "Accept the plan",
+  "decision.title.acceptUpdatedPlan": "Accept the updated plan (version {n})",
+  "decision.title.acceptDocument": "Accept the {subject}",
+  "decision.title.acceptUpdatedDocument": "Accept the updated {subject} (version {n})",
   "decision.notFound": "This decision could not be found.",
   "decision.details": "Details",
   "decision.confirmDestructive": "Confirm {label}?",
   "decision.confirmAction": "Confirm",
+  "review.reviewerFallback": "Reviewer",
 } as const;
 
 export type MessageKey = keyof typeof en;

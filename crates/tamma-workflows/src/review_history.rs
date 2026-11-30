@@ -1,15 +1,314 @@
 //! Read committed reviews in document order, including runs created before review cards.
-use crate::documents::DocumentEnvelope;
-use crate::engine::WorkflowRow;
-use crate::error::Result;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use regex::Regex;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-fn plan_changes(before: &Value, after: &Value) -> Vec<String> {
+use crate::documents::{DocumentEnvelope, DocumentTypeKey};
+use crate::engine::WorkflowRow;
+use crate::error::Result;
+
+static DEPENDS_ON_LIST_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"`?\bdepends(?:On|_on)\b`?\s*[:=]?\s*\[\s*([^\]]+)\s*\]")
+        .expect("constant regex compiles")
+});
+static DEPENDS_ON_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"`?\bdepends(?:On|_on)\b`?\s*[:=]\s*('[^']+'|\x22[^\x22]+\x22)")
+        .expect("constant regex compiles")
+});
+static DOT_DEPENDS_ON_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`?\.depends(?:On|_on)\b`?").expect("constant regex compiles"));
+static BARE_DEPENDS_ON_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`?\bdepends(?:On|_on)\b`?").expect("constant regex compiles"));
+static DOT_TEST_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"`?\.test(?:Intent|_intent)\b`?").expect("constant regex compiles")
+});
+static BARE_TEST_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"`?\btest(?:Intent|_intent)\b`?").expect("constant regex compiles")
+});
+static ADDRESSED_COMMENTS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`?\.?addressedComments\b`?").expect("constant regex compiles"));
+
+const STEP_FIELDS: &[(&str, &str)] = &[
+    ("dependsOn", "what '{title}' depends on"),
+    ("depends_on", "what '{title}' depends on"),
+    ("testIntent", "checks for '{title}'"),
+    ("test_intent", "checks for '{title}'"),
+    ("files", "files for '{title}'"),
+    ("title", "title of '{title}'"),
+    ("description", "description of '{title}'"),
+    ("estimateHours", "estimate for '{title}'"),
+    ("estimate_hours", "estimate for '{title}'"),
+];
+
+fn collect_step_titles(docs: &[DocumentEnvelope]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for doc in docs {
+        if !matches!(
+            doc.document_type,
+            DocumentTypeKey::Plan | DocumentTypeKey::Decomposition
+        ) {
+            continue;
+        }
+        for task in doc.body["tasks"].as_array().into_iter().flatten() {
+            let Some(id) = task["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(title) = task["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            map.insert(id.to_owned(), title.to_owned());
+        }
+    }
+    map
+}
+
+/// Maps plan step IDs to their human-readable titles across all plan revisions in a workflow.
+pub(crate) fn workflow_step_titles(
+    conn: &Connection,
+    workflow_id: &str,
+) -> Result<BTreeMap<String, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT envelope FROM documents WHERE workflow_id=?1 AND document_type IN ('plan','decomposition') ORDER BY ord",
+    )?;
+    let rows = stmt.query_map([workflow_id], |r| r.get::<_, String>(0))?;
+    let mut docs = Vec::new();
+    for row in rows {
+        docs.push(serde_json::from_str::<DocumentEnvelope>(&row?)?);
+    }
+    Ok(collect_step_titles(&docs))
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/' | '\\')
+}
+
+fn is_step_id_like(id: &str) -> bool {
+    id.len() >= 2 && (id.contains(['-', '_', ':']) || id.chars().any(|c| c.is_ascii_digit()))
+}
+
+fn at_sentence_start(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    trimmed.is_empty() || trimmed.ends_with(['.', '!', '?', '\n'])
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn replace_step_refs(input: &str, id: &str, title: &str) -> String {
+    if id.is_empty() || !input.contains(id) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find(id) {
+        let start = cursor + rel;
+        let end = start + id.len();
+        let opener = input[..start]
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '`' | '"' | '\''));
+        let prefix_before_opener = match opener {
+            Some(ch) => &input[..start - ch.len_utf8()],
+            None => &input[..start],
+        };
+        let boundary_before = prefix_before_opener
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c) && c != '.');
+
+        if boundary_before {
+            // 1. Check `<id>.<field>` (with optional matching opener/closer).
+            if let Some(after_dot) = input[end..].strip_prefix('.') {
+                if let Some((field, template)) = STEP_FIELDS.iter().find(|(field, _)| {
+                    after_dot.strip_prefix(field).is_some_and(|rest| {
+                        rest.chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+                    })
+                }) {
+                    let after_field = end + 1 + field.len();
+                    let (replace_start, replace_end) = match opener {
+                        Some(op) if input[after_field..].starts_with(op) => {
+                            (start - op.len_utf8(), after_field + op.len_utf8())
+                        }
+                        _ => (start, after_field),
+                    };
+                    out.push_str(&input[cursor..replace_start]);
+                    let phrase = template.replace("{title}", title);
+                    if at_sentence_start(&out) {
+                        out.push_str(&capitalize_first(&phrase));
+                    } else {
+                        out.push_str(&phrase);
+                    }
+                    cursor = replace_end;
+                    continue;
+                }
+            }
+
+            // 2. Check standalone `<id>` (wrapped in matching quotes/backticks, or step-id-like).
+            let wrapped = opener.filter(|op| input[end..].starts_with(*op));
+            if let Some(op) = wrapped {
+                let after_close = end + op.len_utf8();
+                let boundary_after = input[after_close..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_ident_char(c));
+                if boundary_after {
+                    out.push_str(&input[cursor..start - op.len_utf8()]);
+                    out.push('\'');
+                    out.push_str(title);
+                    out.push('\'');
+                    cursor = after_close;
+                    continue;
+                }
+            } else if is_step_id_like(id) {
+                let next_char = input[end..].chars().next();
+                let looks_like_file_ext = next_char == Some('.')
+                    && input[end + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                let boundary_after =
+                    !looks_like_file_ext && next_char.is_none_or(|c| !is_ident_char(c));
+                if boundary_after {
+                    out.push_str(&input[cursor..start]);
+                    out.push('\'');
+                    out.push_str(title);
+                    out.push('\'');
+                    cursor = end;
+                    continue;
+                }
+            }
+        }
+
+        out.push_str(&input[cursor..end]);
+        cursor = end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// Replaces internal plan step IDs and schema field names (e.g. `task-x.dependsOn`) with
+/// human-readable step titles and plain English phrasing.
+pub(crate) fn humanize_plan_text(text: &str, step_titles: &BTreeMap<String, String>) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(&str, &str)> = step_titles
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+
+    let mut out = text.to_owned();
+    for (id, title) in pairs {
+        out = replace_step_refs(&out, id, title);
+    }
+
+    out = DEPENDS_ON_LIST_RE
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let items: Vec<String> = caps[1]
+                .split(',')
+                .map(|part| part.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')))
+                .filter(|part| !part.is_empty())
+                .map(|part| format!("'{part}'"))
+                .collect();
+            if items.is_empty() {
+                "depends on".to_owned()
+            } else {
+                format!("depends on {}", items.join(", "))
+            }
+        })
+        .into_owned();
+    out = DEPENDS_ON_SINGLE_RE
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let inner = caps[1].trim_matches(|c| matches!(c, '"' | '\''));
+            format!("depends on '{inner}'")
+        })
+        .into_owned();
+    out = DOT_DEPENDS_ON_RE
+        .replace_all(&out, " dependencies")
+        .into_owned();
+    out = BARE_DEPENDS_ON_RE
+        .replace_all(&out, "depends on")
+        .into_owned();
+    out = DOT_TEST_INTENT_RE.replace_all(&out, " checks").into_owned();
+    out = BARE_TEST_INTENT_RE.replace_all(&out, "checks").into_owned();
+    out = ADDRESSED_COMMENTS_RE
+        .replace_all(&out, "review replies")
+        .into_owned();
+    out
+}
+
+fn humanize_issues(issues: &Value, step_titles: &BTreeMap<String, String>) -> Value {
+    let Some(items) = issues.as_array() else {
+        return issues.clone();
+    };
+    Value::Array(
+        items
+            .iter()
+            .map(|issue| {
+                let mut cloned = issue.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    for field in ["description", "proposedAction"] {
+                        if let Some(text) = obj.get(field).and_then(Value::as_str) {
+                            obj.insert(
+                                field.to_owned(),
+                                json!(humanize_plan_text(text, step_titles)),
+                            );
+                        }
+                    }
+                }
+                cloned
+            })
+            .collect(),
+    )
+}
+
+fn humanize_responses(responses: &Value, step_titles: &BTreeMap<String, String>) -> Value {
+    let Some(items) = responses.as_array() else {
+        return responses.clone();
+    };
+    Value::Array(
+        items
+            .iter()
+            .map(|entry| {
+                let mut cloned = entry.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    if let Some(text) = obj.get("response").and_then(Value::as_str) {
+                        obj.insert(
+                            "response".to_owned(),
+                            json!(humanize_plan_text(text, step_titles)),
+                        );
+                    }
+                }
+                cloned
+            })
+            .collect(),
+    )
+}
+
+fn plan_changes(
+    before: &Value,
+    after: &Value,
+    step_titles: &BTreeMap<String, String>,
+) -> Vec<String> {
     let mut changes = Vec::new();
     if before["summary"] != after["summary"] {
         if let Some(summary) = after["summary"].as_str() {
-            changes.push(summary.to_owned());
+            changes.push(humanize_plan_text(summary, step_titles));
         }
     }
     for (source, target, removed) in [(after, before, false), (before, after, true)] {
@@ -59,6 +358,7 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
     for row in rows {
         docs.push(serde_json::from_str::<DocumentEnvelope>(&row?)?);
     }
+    let step_titles = collect_step_titles(&docs);
 
     let mut operations = conn.prepare("SELECT o.output FROM lifecycle_ops o JOIN lifecycle_runs r USING(run_id)
         WHERE r.workflow_id=?1 AND o.status='done' AND
@@ -74,12 +374,12 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         .filter(|f| f["diagnosis_id"].is_null() && f["review_id"].is_null());
     for review in docs
         .iter()
-        .filter(|d| d.document_type == crate::documents::DocumentTypeKey::Review)
+        .filter(|d| d.document_type == DocumentTypeKey::Review)
     {
         let subject = &review.body["subject"];
         let plan = docs.iter().find(|d| {
             Some(d.document_id.as_str()) == subject["id"].as_str()
-                && d.document_type == crate::documents::DocumentTypeKey::Plan
+                && d.document_type == DocumentTypeKey::Plan
         });
         if plan.is_none() && subject["kind"] != "diff" {
             continue;
@@ -91,7 +391,12 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         )?;
         for row in rows {
             let op: Value = serde_json::from_str(&row?)?;
-            reviewers.push(json!({"provider":op["provider"],"account":op["account_label"].as_str().or(op["provider_instance_id"].as_str()),"verdict":op["body"]["verdict"],"summary":op["body"]["summary"],"issues":op["body"]["issues"]}));
+            let summary = op["body"]["summary"]
+                .as_str()
+                .map(|s| json!(humanize_plan_text(s, &step_titles)))
+                .unwrap_or_else(|| op["body"]["summary"].clone());
+            let issues = humanize_issues(&op["body"]["issues"], &step_titles);
+            reviewers.push(json!({"provider":op["provider"],"account":op["account_label"].as_str().or(op["provider_instance_id"].as_str()),"verdict":op["body"]["verdict"],"summary":summary,"issues":issues}));
         }
         let mut responses = Value::Null;
         let mut changes = Vec::new();
@@ -99,9 +404,9 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
             if let Some(next) = docs.iter().find(|d| {
                 d.lineage_id == plan.lineage_id && d.input_ids.contains(&review.document_id)
             }) {
-                responses = next.body["addressedComments"].clone();
+                responses = humanize_responses(&next.body["addressedComments"], &step_titles);
                 if responses.as_array().is_none_or(Vec::is_empty) {
-                    changes = plan_changes(&plan.body, &next.body);
+                    changes = plan_changes(&plan.body, &next.body, &step_titles);
                     if changes.is_empty() {
                         changes.push("The plan text stayed the same.".into());
                     }
@@ -117,20 +422,66 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
                 .find(|f| f["review_id"] == review.document_id)
                 .or_else(|| legacy_fixes.next());
             if let Some(fix) = fix {
-                responses = fix["addressedComments"].clone();
+                responses = humanize_responses(&fix["addressedComments"], &step_titles);
                 if responses
                     .as_array()
                     .is_none_or(|r| r.len() < review.body["issues"].as_array().map_or(0, Vec::len))
                 {
                     if let Some(summary) = fix["verification"]["summary"].as_str() {
-                        changes.push(summary.into());
+                        changes.push(humanize_plan_text(summary, &step_titles));
                     }
                 }
             }
         }
+        let summary = review.body["summary"]
+            .as_str()
+            .map(|s| json!(humanize_plan_text(s, &step_titles)))
+            .unwrap_or_else(|| review.body["summary"].clone());
+        let issues = humanize_issues(&review.body["issues"], &step_titles);
         history.push(json!({"kind":if plan.is_some() {"plan"} else {"diff"}, "document_id":review.document_id,
-            "subject_id":subject["id"],"verdict":review.body["verdict"],"summary":review.body["summary"],"issues":review.body["issues"],
+            "subject_id":subject["id"],"verdict":review.body["verdict"],"summary":summary,"issues":issues,
             "reviewers":reviewers,"responses":responses,"changes":changes}));
     }
     Ok(json!(history))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn humanizes_step_ids_and_field_names_without_touching_file_paths() {
+        let mut titles = BTreeMap::new();
+        titles.insert(
+            "task-fix-pagecount".to_owned(),
+            "Fix pageCount rounding".to_owned(),
+        );
+        titles.insert(
+            "task-tests-pagecount".to_owned(),
+            "Add page-count tests".to_owned(),
+        );
+
+        assert_eq!(
+            humanize_plan_text(
+                "task-tests-pagecount.dependsOn is missing task-fix-pagecount.",
+                &titles
+            ),
+            "What 'Add page-count tests' depends on is missing 'Fix pageCount rounding'."
+        );
+        assert_eq!(
+            humanize_plan_text(
+                "Add `task-fix-pagecount` to `task-tests-pagecount.dependsOn`.",
+                &titles
+            ),
+            "Add 'Fix pageCount rounding' to what 'Add page-count tests' depends on."
+        );
+        assert_eq!(
+            humanize_plan_text("dependsOn: [\"task-tests-pagecount\"]", &titles),
+            "depends on 'Add page-count tests'"
+        );
+        assert_eq!(
+            humanize_plan_text("Edit src/task-tests-pagecount.ts carefully.", &titles),
+            "Edit src/task-tests-pagecount.ts carefully."
+        );
+    }
 }

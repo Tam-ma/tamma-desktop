@@ -6,6 +6,7 @@
   import MarkdownText from "../primitives/MarkdownText.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { plainDecisionTitle } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
   import AgentMessageRow from "./AgentMessageRow.svelte";
@@ -73,7 +74,7 @@
     <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">
       <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={15} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
       <div class="min-w-0 flex-1">
-        {item.title}
+        {plainDecisionTitle(item.title, decision)}
         {#if decision?.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
           <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
         {/if}

@@ -21,7 +21,7 @@
   import { decisionDetailRows, formatDecisionHeader } from "../../lawh/document-view";
   import { reversible, snoozePresets, type PerformOptions, type ReversibleKind } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
-  import { plainDecisionSummary } from "../../stores/projection";
+  import { plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
   import ReviewThread from "../review/ReviewThread.svelte";
@@ -48,6 +48,7 @@
   const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
   const headerLabel = $derived(formatDecisionHeader(decision, project));
+  const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const displaySummary = $derived(plainDecisionSummary(decision.summary));
   const detailRows = $derived(decisionDetailRows(decision));
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
@@ -131,7 +132,7 @@
         pendingOption = null;
         feedback = "";
         if (r.settled) {
-          announcer.announce("decision", { title: decision.title, state: i18n.t("decision.locked") });
+          announcer.announce("decision", { title: displayTitle, state: i18n.t("decision.locked") });
         }
       } else if (r.state === "conflict") {
         draft = null;
@@ -153,7 +154,7 @@
   }
 
   function act(kind: ReversibleKind, opts: PerformOptions = {}): void {
-    const r = reversible.perform(kind, decision.id, decision.title, opts);
+    const r = reversible.perform(kind, decision.id, displayTitle, opts);
     if (!r.ok && r.reason === "conflict_pinned") askConflict = opts.until ?? null;
     else askConflict = null;
   }
@@ -177,7 +178,7 @@
     {#if snoozed && flags.snoozedUntil}<span class="chip text-muted" data-testid="snoozed-chip"><Icon name="clock" size={11} />{i18n.t("decision.snoozedUntil", { time: i18n.time(flags.snoozedUntil) })}</span>{/if}
     <span class="ms-auto truncate text-muted" data-testid="decision-header-meta">{headerLabel}</span>
     <DropdownMenu.Root>
-      <DropdownMenu.Trigger class="icon-btn !size-6" aria-label={i18n.t("decision.more", { title: decision.title })}><Icon name="chevronDown" size={13} /></DropdownMenu.Trigger>
+      <DropdownMenu.Trigger class="icon-btn !size-6" aria-label={i18n.t("decision.more", { title: displayTitle })}><Icon name="chevronDown" size={13} /></DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content class="z-50 min-w-48 pop-surface p-1 text-xs" align="end">
           <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => act(flags.pinned ? "unpin" : "pin")}>
@@ -202,7 +203,7 @@
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
   </div>
-  <h3 id="decision-title-{decision.id}" class="mt-2 text-sm leading-snug font-semibold">{decision.title}</h3>
+  <h3 id="decision-title-{decision.id}" class="mt-2 text-sm leading-snug font-semibold">{displayTitle}</h3>
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
   {#if displaySummary && (!compact || isTask)}<p class="mt-1 text-muted">{displaySummary}</p>{/if}
   {#if decision.documentBody || decision.documentId}
@@ -229,7 +230,7 @@
     </div>
 
     {#if decision.options.length}
-      <div class="mt-3 flex flex-col gap-1.5" role="radiogroup" aria-label={i18n.t("decision.options", { title: decision.title })}>
+      <div class="mt-3 flex flex-col gap-1.5" role="radiogroup" aria-label={i18n.t("decision.options", { title: displayTitle })}>
         {#each decision.options as o (o.id)}
           {@const share = total === 0 ? 0 : Math.round((o.votes / total) * 100)}
           {@const picked = selected === o.id}
@@ -310,7 +311,7 @@
           {i18n.t("decision.ack")}
         </label>
       {/if}
-      <div class="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: decision.title })} data-testid="decision-actions">
+      <div class="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: displayTitle })} data-testid="decision-actions">
         {#each decision.options as o (o.id)}
           {@const primary = !needsTwoStep(o) && (o.recommended || o.id === "accept")}
           {@const activePending = pendingOption === o.id}

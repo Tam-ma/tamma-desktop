@@ -32,7 +32,7 @@
       });
   });
 
-  const view = $derived(extractDocumentView(decision.documentBody, { projectName }));
+  const view = $derived(extractDocumentView(decision.documentBody, { projectName, stepTitles: decision.stepTitles }));
 </script>
 
 {#if loading && !view}
@@ -61,7 +61,7 @@
           {#each view.tasks as task, idx (task.id || idx)}
             <li class="rounded-md border border-line bg-surface px-2.5 py-2">
               <p class="font-medium text-fg">
-                {#if task.id}<span class="me-1.5 font-mono text-2xs text-muted">{task.id}</span>{/if}{task.title}
+                <span class="me-1.5 text-2xs text-muted tabular-nums">{idx + 1}.</span>{task.title}
               </p>
               {#if task.files.length > 0}
                 <p class="mt-1 text-2xs text-muted">
@@ -77,8 +77,7 @@
               {/if}
               {#if task.dependsOn.length > 0}
                 <p class="mt-0.5 text-2xs text-muted">
-                  <span class="font-medium text-faint">{i18n.t("decision.planDependsOn")}:</span>
-                  <span class="ms-1 font-mono">{task.dependsOn.join(", ")}</span>
+                  {i18n.t("decision.planDependsOnList", { steps: task.dependsOn.map((step) => `'${step}'`).join(", ") })}
                 </p>
               {/if}
             </li>

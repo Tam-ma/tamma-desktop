@@ -7,6 +7,7 @@
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
+import { i18n } from "../i18n/i18n.svelte";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
@@ -167,6 +168,119 @@ export function plainStageTitle(title: string | null): string | null {
 
 export function plainDecisionSummary(summary: string): string {
   return summary.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+}
+
+const ORDINAL_ROUND: Record<string, number> = {
+  first: 1,
+  second: 2,
+  third: 3,
+  fourth: 4,
+  fifth: 5,
+};
+
+const PLAIN_DOC_SUBJECTS: Record<string, string> = {
+  plan: "plan",
+  review: "change",
+  testspec: "test plan",
+  "test spec": "test plan",
+  testplan: "test plan",
+  "test plan": "test plan",
+  findings: "research",
+  ambiguityassessment: "clarity check",
+  "ambiguity assessment": "clarity check",
+  triagedecision: "triage",
+  "triage decision": "triage",
+  acceptancecriteria: "acceptance criteria",
+  "acceptance criteria": "acceptance criteria",
+  backlogordering: "backlog order",
+  "backlog ordering": "backlog order",
+  sprintplan: "sprint plan",
+  "sprint plan": "sprint plan",
+  threatmodel: "threat model",
+  "threat model": "threat model",
+  uxspec: "UX spec",
+  "ux spec": "UX spec",
+};
+
+function formatReviewCardTitle(subject: string, n: number): string {
+  const num = Math.max(1, Math.trunc(n));
+  if (subject === "plan") return i18n.t("decision.title.planReview", { n: num });
+  return i18n.t("decision.title.changeReview", { n: num });
+}
+
+function formatDocumentAcceptanceTitle(subject: string, version: number): string {
+  const v = Math.max(1, Math.trunc(version));
+  if (subject === "plan") {
+    return v <= 1 ? i18n.t("decision.title.acceptPlan") : i18n.t("decision.title.acceptUpdatedPlan", { n: v });
+  }
+  return v <= 1
+    ? i18n.t("decision.title.acceptDocument", { subject })
+    : i18n.t("decision.title.acceptUpdatedDocument", { subject, n: v });
+}
+
+/**
+ * Normalizes verbose or legacy acceptance card titles:
+ * - Review cards: `"Accept the second review (revision 2)"` → `"Review 3 of the change"`.
+ * - Plan / other documents: `"Accept the plan"` stays unchanged; `"Accept the plan (revision 2)"`
+ *   → `"Accept the updated plan (version 2)"`.
+ */
+export function plainDecisionTitle(
+  title: string,
+  context?: { documentType?: string | null; documentBody?: Record<string, unknown> | null } | null,
+): string {
+  const trimmed = title.trim();
+  if (!trimmed) return title;
+
+  const alreadyReview = /^Review\s+(\d+)\s+of\s+the\s+(change|plan)$/i.exec(trimmed);
+  if (alreadyReview) {
+    return formatReviewCardTitle(alreadyReview[2]!.toLowerCase(), Number(alreadyReview[1]));
+  }
+
+  const alreadyUpdated = /^Accept\s+the\s+updated\s+(.+?)\s*\(version\s+(\d+)\)$/i.exec(trimmed);
+  if (alreadyUpdated) {
+    const rawSubject = alreadyUpdated[1]!.trim().toLowerCase();
+    return formatDocumentAcceptanceTitle(PLAIN_DOC_SUBJECTS[rawSubject] ?? rawSubject, Number(alreadyUpdated[2]));
+  }
+
+  const shortPlan = /^Accept\s+Plan\s+r(\d+)$/i.exec(trimmed);
+  if (shortPlan) {
+    return formatDocumentAcceptanceTitle("plan", Number(shortPlan[1]));
+  }
+
+  const legacy =
+    /^Accept\s+the\s+(?:(first|second|third|fourth|fifth|round\s+(\d+))\s+)?(.+?)(?:\s*\((?:revision|version)\s+(\d+)\))?$/i.exec(
+      trimmed,
+    );
+  if (!legacy) return title;
+
+  const qualifierRaw = legacy[1]?.toLowerCase() ?? "";
+  const round = legacy[2] ? Number(legacy[2]) : (ORDINAL_ROUND[qualifierRaw] ?? 1);
+  const rev = legacy[4] ? Number(legacy[4]) : 1;
+  const n = Math.max(1, round + rev - 1);
+  const rawName = legacy[3]!.trim().toLowerCase();
+
+  if (rawName === "review") {
+    const bodySubject = context?.documentBody?.["subject"];
+    const bodySubjectKind =
+      bodySubject && typeof bodySubject === "object" && !Array.isArray(bodySubject)
+        ? String((bodySubject as Record<string, unknown>)["kind"] ?? "").toLowerCase()
+        : "";
+    const subject =
+      bodySubjectKind === "document" && context?.documentType?.toLowerCase() === "plan" ? "plan" : "change";
+    return formatReviewCardTitle(subject, n);
+  }
+
+  const subject = PLAIN_DOC_SUBJECTS[rawName] ?? rawName;
+  return formatDocumentAcceptanceTitle(subject, n);
+}
+
+function stringMap(v: unknown): Record<string, string> | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof val === "string" && k.trim() && val.trim()) out[k.trim()] = val.trim();
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function at(ev: StoredEvent): number {
@@ -678,10 +792,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           ? (rawBody as Record<string, unknown>)
           : (existing?.documentBody ?? null);
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
+      const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
+      const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
       const d: LawhDecision = {
         id,
         projectId,
-        title,
+        title: normalizedTitle,
         summary: plainDecisionSummary(str(p, "summary") ?? ""),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
@@ -697,12 +813,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(docId ? { documentId: docId } : {}),
         ...(docType ? { documentType: docType } : {}),
         ...(docBody ? { documentBody: docBody } : {}),
+        ...(stepTitles ? { stepTitles } : {}),
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);
       const proj = ensureProject(state, projectId);
       proj.pendingDecisions = state.decisions.filter((x) => x.projectId === projectId && x.status === "pending").length;
-      pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title, severity: d.severity, at: d.at });
+      pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title: normalizedTitle, severity: d.severity, at: d.at });
       if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
       return;
     }
