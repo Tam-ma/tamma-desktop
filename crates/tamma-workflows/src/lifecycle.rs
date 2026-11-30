@@ -454,6 +454,7 @@ impl Workflows {
             brief.push_str(line);
         }
         let req = AgentRequest {
+            sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
             op_id: op_id.clone(),
             workflow_id: ctx.workflow_id.clone(),
             project_id: ctx.project_id.clone(),
@@ -654,6 +655,7 @@ impl Workflows {
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             let req = AgentRequest {
+                sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
                 op_id: op_id.clone(),
                 workflow_id: ctx.workflow_id.clone(),
                 project_id: ctx.project_id.clone(),

@@ -124,10 +124,6 @@ export class DemoTransport implements Transport {
 
   private handle(command: CommandName, args: never): unknown {
     switch (command) {
-      case "orc_send":
-        return this.orcSend(args as CommandArgs<"orc_send">);
-      case "subthread_steer":
-        return this.steer(args as CommandArgs<"subthread_steer">);
       case "set_autonomy":
         return this.setAutonomy(args as CommandArgs<"set_autonomy">);
       case "set_project_completed":
@@ -143,7 +139,14 @@ export class DemoTransport implements Transport {
       case "task_focus":
         return this.taskFocus(args as CommandArgs<"task_focus">);
       case "daemon_call":
-        return this.ops.handle((args as CommandArgs<"daemon_call">).op);
+        {
+          const { op } = args as CommandArgs<"daemon_call">;
+          if (op.op === "orc_chat") return this.orcSend({ projectId: op.project_id, text: op.text });
+          if (op.op === "thread_send") return { message_id: this.id("msg"), outcome: "queued" };
+          if (op.op === "orc_steer_mirror") return this.steer({ subThreadId: op.sub_thread_id, text: op.text });
+          if (op.op === "provider_turn_list") return { turns: [] };
+          return this.ops.handle(op);
+        }
       default:
         throw new TransportError(
           "DEMO.NATIVE_UNAVAILABLE",
@@ -173,7 +176,7 @@ export class DemoTransport implements Transport {
     this.timers.add(t);
   }
 
-  private orcSend({ projectId, text }: CommandArgs<"orc_send">): Receipt {
+  private orcSend({ projectId, text }: { projectId: string; text: string }): Receipt {
     const trimmed = text.trim();
     if (!trimmed) return this.receipt("denied", "empty message");
     if (!this.state.projects.some((p) => p.id === projectId)) return this.receipt("denied", "unknown project");
@@ -206,7 +209,7 @@ export class DemoTransport implements Transport {
     return this.receipt();
   }
 
-  private steer({ subThreadId, text }: CommandArgs<"subthread_steer">): Receipt {
+  private steer({ subThreadId, text }: { subThreadId: string; text: string }): Receipt {
     const sub = this.state.subThreads.find((s) => s.id === subThreadId);
     const trimmed = text.trim();
     if (!sub) return this.receipt("denied", "unknown sub-thread");

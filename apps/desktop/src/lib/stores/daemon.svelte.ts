@@ -7,6 +7,8 @@
  * 33 ms during bursts) and applied in one pass, so a burst of N events costs
  * one reactive update.
  */
+import { normalizeTurnPage, type PendingApproval } from "../usage/provider-setup";
+import { i18n } from "../i18n/i18n.svelte";
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
 import type { StudioConfig } from "../config/studio";
@@ -68,6 +70,8 @@ export class DaemonStore {
   );
   /** True when attached to a real tammad. */
   isLive = $derived(this.connection.phase === "connected" && this.state.live?.state === "connected");
+
+  chatProjectId = $derived(this.state.activeProjectId ?? (this.isLive ? "default" : null));
 
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;
@@ -220,14 +224,65 @@ export class DaemonStore {
   }
 
   /** Not optimistic: the message appears when the daemon's event arrives. */
-  sendOrc(text: string): Promise<Receipt> {
-    const projectId = this.state.activeProjectId;
-    if (!projectId) return Promise.resolve({ commandId: "local", state: "denied", reason: "no project selected" });
-    return this.request("orc_send", { projectId, text });
+  async sendOrc(text: string): Promise<void> {
+    const project_id = this.chatProjectId;
+    if (!project_id) throw new Error(i18n.t("chat.select"));
+    await this.request("daemon_call", { op: { op: "orc_chat", project_id, text } });
   }
 
-  steerSubThread(subThreadId: string, text: string): Promise<Receipt> {
-    return this.request("subthread_steer", { subThreadId, text });
+  private async liveTurns() {
+    const raw = obj(await this.request("daemon_call", { op: { op: "provider_turn_list" } }));
+    return Array.isArray(raw["turns"]) ? raw["turns"].map(obj).filter(t => t["status"] === "running" && typeof t["turn_id"] === "string") : [];
+  }
+
+  async steerSubThread(sub: SubThread, text: string) {
+    let source: string | undefined;
+    if (sub.workflowStage) {
+      const active = (await this.liveTurns()).find(t => t["sub_thread_id"] === sub.id && t["project_id"] === sub.projectId);
+      if (!active) throw new Error(i18n.t("chat.inactive"));
+      await this.request("daemon_call", { op: { op: "provider_turn_steer", turn_id: String(active["turn_id"]), input: text } });
+    } else {
+      const response = obj(await this.request("daemon_call", { op: { op: "thread_send", thread_id: sub.id, text } }));
+      if (typeof response["message_id"] !== "string") throw new Error(i18n.t("chat.uncertain"));
+      source = response["message_id"];
+    }
+    try {
+      await this.request("daemon_call", { op: { op: "orc_steer_mirror", project_id: sub.projectId, sub_thread_id: sub.id, text, ...(source ? { source_message_id: source } : {}) } });
+      return i18n.t("chat.queued");
+    } catch {
+      return i18n.t("chat.unmirrored");
+    }
+  }
+
+  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null })[]>([]);
+  chatSessions = $state<Record<string, string>>({});
+  approvalTime = $state(Date.now());
+
+  watchApprovals() {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const live = await this.liveTurns();
+        if (stopped) return;
+        this.chatSessions = Object.fromEntries(live.filter(t => typeof t["project_id"] === "string" && t["workflow_id"] === `orc-${t["project_id"]}` && !t["sub_thread_id"]).map(t => [String(t["project_id"]), String(t["turn_id"])]));
+        const turns = live.filter(t => Number(t["pending_approvals"]) > 0);
+        const pages = await Promise.all(turns.map(async t => {
+          const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: String(t["turn_id"]), limit: 1 } }));
+          return page.approvals.map(a => ({ ...a, projectId: String(t["project_id"] ?? ""), subThreadId: typeof t["sub_thread_id"] === "string" ? t["sub_thread_id"] : null }));
+        }));
+        if (!stopped) this.approvals = pages.flat();
+      } catch {
+        // The live snapshot is rebuilt on the next successful poll.
+      } finally {
+        if (!stopped) {
+          this.approvalTime = Date.now();
+          timer = setTimeout(() => void refresh(), 1000);
+        }
+      }
+    };
+    void refresh();
+    return () => { stopped = true; clearTimeout(timer); this.approvals = []; this.chatSessions = {}; };
   }
 
   /** One dial write path for every surface; `surface` tags the audit event. */

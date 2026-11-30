@@ -39,6 +39,10 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes"] }
 
 [dev-dependencies]
+tammad = { path = "../../../crates/tammad" }
+tamma-core = { path = "../../../crates/tamma-core" }
+tamma-providers = { path = "../../../crates/tamma-providers" }
+tempfile = "3"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt", "rt-multi-thread"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

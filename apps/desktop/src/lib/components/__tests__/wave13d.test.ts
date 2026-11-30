@@ -11,6 +11,7 @@ import { i18n } from "../../i18n/i18n.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import { normalizeLogin, normalizeSetup, normalizeTurnPage, oneLine, safeUserCode, safeVerificationUri, summarizeInput } from "../../usage/provider-setup";
+import Approvals from "../canvas/Approvals.svelte";
 import ApprovalCard from "../canvas/ApprovalCard.svelte";
 import ProviderSetup from "../usage/ProviderSetup.svelte";
 
@@ -117,10 +118,26 @@ describe("Wave 13D Account Connection and Approval Card", () => {
     expect(after.events.map((e) => e.type)).toContain("approval_resolved");
   });
 
+  it("discovers an outstanding dock request and sends its exact identifiers", async () => {
+    const request = vi.spyOn(daemon, "request")
+      .mockResolvedValueOnce({ turns: [{ turn_id: "live-1", project_id: "project", sub_thread_id: "child", status: "running", pending_approvals: 1 }] })
+      .mockResolvedValueOnce({ turn_id: "live-1", pending_approvals: [{ request: { request_id: "req", tool_name: "Write" }, expires_at_ms: Date.now() + 120_000 }] })
+      .mockResolvedValueOnce({ decision: "deny" });
+    const stop = daemon.watchApprovals();
+    try {
+      render(Approvals, { props: { projectId: "project", subThreadId: "child" } });
+      await userEvent.click(await screen.findByRole("button", { name: "Deny" }));
+      expect(request).toHaveBeenCalledWith("daemon_call", { op: { op: "provider_approval_respond", turn_id: "live-1", request_id: "req", decision: "deny" } });
+      await waitFor(() => expect(screen.queryByTestId("approval-card")).toBeNull());
+    } finally {
+      stop();
+    }
+  });
+
   it("states the fail-closed rule and surfaces a stale answer", async () => {
     render(ApprovalCard, { props: { approval: { turnId: "nope", requestId: "r", toolName: "Write", summary: "", expiresAt: null }, now: 0 } });
     expect(screen.getByTestId("approval-expiry")).toHaveTextContent("Unanswered requests are denied.");
     await userEvent.click(screen.getByRole("button", { name: "Deny" }));
-    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/unknown turn/));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/Could not confirm your answer/));
   });
 });

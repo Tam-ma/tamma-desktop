@@ -36,8 +36,8 @@ describe("DemoTransport", () => {
     const t = new DemoTransport({ replyDelayMs: 10 });
     const events: DaemonEvent[] = [];
     await t.subscribe((e) => events.push(e));
-    const receipt = await t.request("subthread_steer", { subThreadId: "st-kimi", text: "widen to 33 ms" });
-    expect(receipt.state).toBe("committed");
+    const receipt = await t.request("daemon_call", { op: { op: "orc_steer_mirror", project_id: "tamma-desktop", sub_thread_id: "st-kimi", text: "widen to 33 ms" } });
+    expect(receipt).toMatchObject({ state: "committed" });
     vi.advanceTimersByTime(10);
     const mirrored = events.find((e) => e.kind === "steer.mirrored");
     expect(mirrored).toMatchObject({ projectId: "tamma-desktop", card: { agent: "kimi", silent: true, orcTokens: 0 } });
@@ -47,7 +47,7 @@ describe("DemoTransport", () => {
     const t = new DemoTransport({ replyDelayMs: 10 });
     const events: DaemonEvent[] = [];
     await t.subscribe((e) => events.push(e));
-    await t.request("subthread_steer", { subThreadId: "st-kimi", text: "@orc please re-plan" });
+    await t.request("daemon_call", { op: { op: "orc_steer_mirror", project_id: "tamma-desktop", sub_thread_id: "st-kimi", text: "@orc please re-plan" } });
     vi.advanceTimersByTime(10);
     const mirrored = events.find((e) => e.kind === "steer.mirrored");
     expect(mirrored?.kind === "steer.mirrored" && mirrored.card.silent).toBe(false);

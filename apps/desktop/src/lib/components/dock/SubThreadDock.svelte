@@ -113,12 +113,12 @@
       <div class="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted"><Icon name="terminal" size={22} class="text-faint" />Work the orchestrator hands to other agents appears here.</div>
     {:else if ui.dockSplit && secondary}
       <PaneGroup direction="horizontal">
-        <Pane defaultSize={50} minSize={20}><SubThreadView sub={primary} /></Pane>
+        <Pane defaultSize={50} minSize={20}>{#key primary.id}<SubThreadView sub={primary} />{/key}</Pane>
         <PaneResizer />
-        <Pane defaultSize={50} minSize={20}><SubThreadView sub={secondary} /></Pane>
+        <Pane defaultSize={50} minSize={20}>{#key secondary.id}<SubThreadView sub={secondary} />{/key}</Pane>
       </PaneGroup>
     {:else}
-      <SubThreadView sub={primary} />
+      {#key primary.id}<SubThreadView sub={primary} />{/key}
     {/if}
   </div>
 </section>

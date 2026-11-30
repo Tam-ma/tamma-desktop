@@ -288,6 +288,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         &config,
         server_state.workspace.clone(),
         server_state.providers.clone(),
+        server_state.turns.clone(),
     )
     .await;
     server_state.connectors = open_connectors(
@@ -302,6 +303,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         &config,
         server_state.workspace.clone(),
         server_state.providers.clone(),
+        server_state.turns.clone(),
         server_state.workflows.clone(),
     )
     .await;
@@ -428,13 +430,17 @@ async fn open_workflows(
     config: &DaemonConfig,
     workspace: Option<Arc<tamma_git::Workspace>>,
     hub: Option<Arc<tamma_providers::ProviderHub>>,
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
 ) -> Option<Arc<tamma_workflows::Workflows>> {
     let mut cfg = config.workflows.clone();
     if !config.workflow_ports_injected {
         cfg.ports = tamma_workflows::Ports::default();
         if let Some(hub) = &hub {
-            cfg.ports.agent = Arc::new(tamma_workflows::ports::HubAgent::new(hub.clone()));
-            cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone()));
+            cfg.ports.agent = Arc::new(tamma_workflows::ports::HubAgent::new(
+                hub.clone(),
+                turns.clone(),
+            ));
+            cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
         }
     }
     if cfg.ports.workspace.is_none() {
@@ -576,6 +582,7 @@ async fn open_threads(
     config: &DaemonConfig,
     workspace: Option<Arc<tamma_git::Workspace>>,
     providers: Option<Arc<tamma_providers::ProviderHub>>,
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     workflows: Option<Arc<tamma_workflows::Workflows>>,
 ) -> Option<Arc<tamma_threads::Threads>> {
     let mut cfg = config.threads.clone();
@@ -583,7 +590,7 @@ async fn open_threads(
         cfg.workspace = workspace;
     }
     if let Some(hub) = providers {
-        cfg.providers = Arc::new(tamma_threads::HubProviders::new(hub));
+        cfg.providers = Arc::new(tamma_threads::HubProviders::new(hub).with_registry(turns));
     }
     if let Some(wf) = &workflows {
         cfg.governance = Arc::new(crate::ipc::ThreadGovernance(Arc::downgrade(wf)));

@@ -218,6 +218,7 @@ export function normalizeThreadMessage(raw: unknown): ThreadMessage | null {
 
 export interface MessageItem {
   kind: "message";
+  failure?: string | null;
   id: string;
   role: "user" | "orc" | "system";
   author: string;
@@ -309,6 +310,7 @@ export interface SubThreadLine {
 }
 
 export interface SubThreadMeta {
+  workflowStage?: boolean;
   id: string;
   projectId: string;
   agent: string;
@@ -652,8 +654,6 @@ export interface CommandMap {
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
   daemon_attach: { args: NoArgs; result: DaemonInfo };
   // tammad commands: each submits ONE typed DCB event live
-  orc_send: { args: { projectId: string; text: string }; result: Receipt };
-  subthread_steer: { args: { subThreadId: string; text: string }; result: Receipt };
   set_autonomy: { args: { value: number; surface?: PolicySurface }; result: Receipt };
   set_project_completed: { args: { projectId: string; completed: boolean }; result: Receipt };
   lawh_vote: { args: { decisionId: string; optionId: string }; result: Receipt };
@@ -687,8 +687,6 @@ export function isShellCommand(name: CommandName): name is ShellCommand {
 
 /** Daemon-backed commands; routed to tammad when connected. */
 export const DAEMON_COMMANDS = [
-  "orc_send",
-  "subthread_steer",
   "set_autonomy",
   "set_project_completed",
   "lawh_vote",
