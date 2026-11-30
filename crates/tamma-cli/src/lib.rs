@@ -15,6 +15,7 @@
 
 pub mod cli;
 pub mod commands;
+mod decision_export;
 pub mod desktop;
 pub mod exit;
 pub mod format;
@@ -114,6 +115,9 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 None | Some(ThreadsAction::List) => commands::threads(&ctx).await,
                 Some(action) => ops::threads_action(&ctx, &action).await,
             },
+            Some(Command::ExportDecisions { index, consent }) => {
+                decision_export::export(&ctx, &index, consent).await
+            }
             Some(Command::Replay(args)) => commands::replay(&ctx, &args).await,
             Some(Command::Run(args)) => ops::run(&ctx, &args).await,
             Some(Command::Stop(args)) => ops::stop(&ctx, &args, json_mode).await,

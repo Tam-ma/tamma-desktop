@@ -1,0 +1,235 @@
+{
+  "dataset": "v1",
+  "gates": {
+    "P1_heldout_agreement": "pending",
+    "P2_heldout_agreement": "pending",
+    "cost_under_cent_per_run": "pending",
+    "fallback_within_1500ms": "pending",
+    "outcome_quality": "pending",
+    "three_turns_saved": "pending",
+    "vendor_p95_under_1s": "pending"
+  },
+  "model": "jev-1.14.0",
+  "points": {
+    "P1": {
+      "abstentions": 0,
+      "action_flips": 0,
+      "agreement": null,
+      "confusion": {},
+      "cost_usd": 0.0,
+      "coverage": null,
+      "eligible": 0,
+      "fallbacks": {},
+      "first_position_rate": null,
+      "fitted_cutoffs": {},
+      "heldout_agreement": null,
+      "heldout_paired": 0,
+      "input_tokens": 0,
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      },
+      "missing_baselines": 0,
+      "missing_evaluations": 0,
+      "missing_outcomes": 0,
+      "observed": 0,
+      "paired": 0,
+      "permutations": 0,
+      "unmapped_predictions": 0,
+      "vendor_latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "P2": {
+      "abstentions": 0,
+      "action_flips": 0,
+      "agreement": null,
+      "confusion": {},
+      "cost_usd": 0.0,
+      "coverage": null,
+      "eligible": 0,
+      "fallbacks": {},
+      "first_position_rate": null,
+      "fitted_cutoffs": {},
+      "heldout_agreement": null,
+      "heldout_paired": 0,
+      "input_tokens": 0,
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      },
+      "missing_baselines": 0,
+      "missing_evaluations": 0,
+      "missing_outcomes": 0,
+      "observed": 0,
+      "paired": 0,
+      "permutations": 0,
+      "unmapped_predictions": 0,
+      "vendor_latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "P3": {
+      "abstentions": 0,
+      "action_flips": 0,
+      "agreement": null,
+      "confusion": {},
+      "cost_usd": 0.0,
+      "coverage": 0.0,
+      "eligible": 2,
+      "fallbacks": {},
+      "first_position_rate": null,
+      "fitted_cutoffs": {},
+      "heldout_agreement": null,
+      "heldout_paired": 0,
+      "input_tokens": 0,
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      },
+      "missing_baselines": 0,
+      "missing_evaluations": 2,
+      "missing_outcomes": 2,
+      "observed": 0,
+      "paired": 0,
+      "permutations": 0,
+      "unmapped_predictions": 0,
+      "vendor_latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "P4": {
+      "abstentions": 0,
+      "action_flips": 0,
+      "agreement": null,
+      "confusion": {},
+      "cost_usd": 0.0,
+      "coverage": null,
+      "eligible": 0,
+      "fallbacks": {},
+      "first_position_rate": null,
+      "fitted_cutoffs": {},
+      "heldout_agreement": null,
+      "heldout_paired": 0,
+      "input_tokens": 0,
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      },
+      "missing_baselines": 0,
+      "missing_evaluations": 0,
+      "missing_outcomes": 0,
+      "observed": 0,
+      "paired": 0,
+      "permutations": 0,
+      "unmapped_predictions": 0,
+      "vendor_latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "P5": {
+      "abstentions": 0,
+      "action_flips": 0,
+      "agreement": null,
+      "confusion": {},
+      "cost_usd": 0.0,
+      "coverage": null,
+      "eligible": 0,
+      "fallbacks": {},
+      "first_position_rate": null,
+      "fitted_cutoffs": {},
+      "heldout_agreement": null,
+      "heldout_paired": 0,
+      "input_tokens": 0,
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      },
+      "missing_baselines": 0,
+      "missing_evaluations": 0,
+      "missing_outcomes": 0,
+      "observed": 0,
+      "paired": 0,
+      "permutations": 0,
+      "unmapped_predictions": 0,
+      "vendor_latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "P6": {
+      "abstentions": 0,
+      "action_flips": 0,
+      "agreement": null,
+      "confusion": {},
+      "cost_usd": 0.0,
+      "coverage": null,
+      "eligible": 0,
+      "fallbacks": {},
+      "first_position_rate": null,
+      "fitted_cutoffs": {},
+      "heldout_agreement": null,
+      "heldout_paired": 0,
+      "input_tokens": 0,
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      },
+      "missing_baselines": 0,
+      "missing_evaluations": 0,
+      "missing_outcomes": 0,
+      "observed": 0,
+      "paired": 0,
+      "permutations": 0,
+      "unmapped_predictions": 0,
+      "vendor_latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "P7": {
+      "abstentions": 0,
+      "action_flips": 0,
+      "agreement": null,
+      "confusion": {},
+      "cost_usd": 0.0,
+      "coverage": null,
+      "eligible": 0,
+      "fallbacks": {},
+      "first_position_rate": null,
+      "fitted_cutoffs": {},
+      "heldout_agreement": null,
+      "heldout_paired": 0,
+      "input_tokens": 0,
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      },
+      "missing_baselines": 0,
+      "missing_evaluations": 0,
+      "missing_outcomes": 0,
+      "observed": 0,
+      "paired": 0,
+      "permutations": 0,
+      "unmapped_predictions": 0,
+      "vendor_latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    }
+  },
+  "runs": {
+    "historical-1": {
+      "cost_usd": 0.0,
+      "paired_demo": null,
+      "turns_saved": null
+    }
+  },
+  "schema": "d12-v1",
+  "source": "historical-baseline",
+  "unmatched_events": 0
+}
