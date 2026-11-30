@@ -30,8 +30,8 @@
         op: { op: "provider_approval_respond", turn_id: approval.turnId, request_id: approval.requestId, decision },
       });
       onResolved?.(decision);
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+    } catch {
+      error = i18n.t("approval.failed");
     } finally {
       sending = null;
     }
@@ -47,13 +47,13 @@
   </p>
   {#if approval.summary}<p class="mt-1 truncate font-mono text-muted" title={approval.summary}>{approval.summary}</p>{/if}
   <div class="mt-2 flex flex-wrap items-center gap-2">
-    <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null} onclick={() => void respond("allow_once")}>
+    <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
       {sending === "allow_once" ? i18n.t("approval.sending") : i18n.t("approval.allowOnce")}
     </button>
-    <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => void respond("allow_session")}>
+    <button type="button" class="btn btn-sm" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_session")}>
       {sending === "allow_session" ? i18n.t("approval.sending") : i18n.t("approval.allowSession")}
     </button>
-    <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => void respond("deny")}>
+    <button type="button" class="btn btn-sm" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("deny")}>
       {sending === "deny" ? i18n.t("approval.sending") : i18n.t("approval.deny")}
     </button>
     <span class="ml-auto text-[11px] text-faint" data-testid="approval-expiry">

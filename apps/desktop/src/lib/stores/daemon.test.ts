@@ -101,6 +101,29 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     store.stop();
   });
 
+  it("routes workflow input to the exact live session, then mirrors the accepted message", async () => {
+    const store = new DaemonStore();
+    const request = vi.spyOn(store, "request").mockResolvedValueOnce({ turns: [
+      { turn_id: "ended", project_id: "p", sub_thread_id: "wf:plan", status: "completed" },
+      { turn_id: "running", project_id: "p", sub_thread_id: "wf:plan", status: "running" },
+    ] }).mockResolvedValueOnce({ queued: true }).mockResolvedValueOnce({ mirrored: true });
+    const sub = { id: "wf:plan", projectId: "p", workflowStage: true, title: "Plan", agent: "planner", status: "running" as const, lines: [] };
+    await store.steerSubThread(sub, "hello");
+    expect(request.mock.calls).toEqual([
+      ["daemon_call", { op: { op: "provider_turn_list" } }],
+      ["daemon_call", { op: { op: "provider_turn_steer", turn_id: "running", input: "hello" } }],
+      ["daemon_call", { op: { op: "orc_steer_mirror", project_id: "p", sub_thread_id: "wf:plan", text: "hello" } }],
+    ]);
+  });
+
+  it("does not mirror a failed thread delivery", async () => {
+    const store = new DaemonStore();
+    const request = vi.spyOn(store, "request").mockRejectedValue(new Error("offline"));
+    const sub = { id: "child", projectId: "p", title: "Plan", agent: "planner", status: "running" as const, lines: [] };
+    await expect(store.steerSubThread(sub, "hello")).rejects.toThrow("offline");
+    expect(request.mock.calls).toEqual([["daemon_call", { op: { op: "thread_send", thread_id: "child", text: "hello" } }]]);
+  });
+
   it("sends orc messages as commands rather than optimistic rows", async () => {
     const store = new DaemonStore();
     const t = new FakeTransport();
@@ -108,8 +131,10 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     t.sink?.({ kind: "snapshot", snapshot: demoSnapshot(0) });
     store.flushNow();
     const before = store.activeThread.length;
+    const request = vi.spyOn(store, "request");
     await store.sendOrc("hello");
-    expect(t.requests).toEqual(["orc_send"]);
+    expect(request).toHaveBeenCalledWith("daemon_call", { op: { op: "orc_chat", project_id: store.state.activeProjectId, text: "hello" } });
+    expect(t.requests).toEqual(["daemon_call"]);
     expect(store.activeThread.length).toBe(before);
     store.stop();
   });

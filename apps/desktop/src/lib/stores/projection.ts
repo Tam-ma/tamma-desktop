@@ -302,6 +302,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       pushThread(state, projectId, {
         kind: "message",
         id: ev.event_id,
+        failure: str(p, "failure"),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "orc" : "you"),
         text,
@@ -343,6 +344,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         id,
         projectId,
         agent: str(p, "agent") ?? "agent",
+        workflowStage: !!str(p, "workflowId") && !str(p, "parentThreadId"),
         title: str(p, "title") ?? "",
         status: status ?? "running",
         lines: [],
@@ -357,14 +359,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const sub = id ? state.subThreads.find((s) => s.id === id) : undefined;
       if (!sub || !text) return;
       const who = ev.type === "SUBTHREAD.STEER.SUBMITTED" ? "user" : ev.type === "SUBTHREAD.STEER.REPLIED" ? "agent" : (oneOf(p["who"], ["agent", "tool"] as const) ?? "agent");
-      if (!sub.lines.some((l) => l.id === ev.event_id)) sub.lines.push({ id: ev.event_id, who, text, at: at(ev) });
+      const lineId = ev.type === "SUBTHREAD.STEER.SUBMITTED" ? str(p, "steerEventId") ?? ev.event_id : ev.event_id;
+      if (!sub.lines.some((l) => l.id === lineId)) sub.lines.push({ id: lineId, who, text, at: at(ev) });
       if (ev.type === "SUBTHREAD.STEER.SUBMITTED") {
         // Mirror into orc's thread without an orc turn unless @orc was named.
         // Not free: the sub-agent spends tokens and orc's context grows.
         const loud = bool(p, "mentionsOrc") ?? false;
         pushThread(state, sub.projectId, {
           kind: "intervention",
-          id: `iv-${ev.event_id}`,
+          id: `iv-${lineId}`,
           subThreadId: sub.id,
           agent: sub.agent,
           userText: text,
