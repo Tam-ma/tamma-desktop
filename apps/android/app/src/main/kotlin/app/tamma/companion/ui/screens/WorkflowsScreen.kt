@@ -83,7 +83,10 @@ private fun StopDialog(vm: CompanionViewModel) {
 @Composable
 fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = Modifier) {
     vm.version
-    val pager = vm.diffPager
+    val pager = vm.diffPager ?: run {
+        Text("No worktree diff available.")
+        return
+    }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = cursor.fileIndex, initialFirstVisibleItemScrollOffset = cursor.scrollOffsetPx)
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }

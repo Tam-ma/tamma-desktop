@@ -7,11 +7,11 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
 import { announcer } from "../../a11y/announcer.svelte";
 import { i18n } from "../../i18n/i18n.svelte";
-import { DemoTransport } from "../../ipc/demo-transport";
+import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { reversible } from "../../reversible/actions.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
@@ -34,6 +34,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
   });
   afterEach(() => {
     cleanup();
+    vi.unstubAllEnvs();
     i18n.setLocale("en");
   });
 
@@ -90,6 +91,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
 
   it("renders the selected Lawh decision in an allow-scripts sandbox with trusted controls outside", async () => {
     await renderShell();
+    vi.stubEnv("VITE_LAWH_CONTENT_ORIGIN", "https://content.lawh.example.invalid");
     ui.openView("inbox");
     const content = await screen.findByTestId("reading-content");
     const frame = await within(content).findByTestId("lawh-frame");
@@ -117,7 +119,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
 
   it("preferences change verbosity and preview every level", async () => {
     await renderShell();
-    ui.openView("preferences");
+    ui.openSettings("notifications");
     await userEvent.click(await screen.findByTestId("verbosity-quiet"));
     expect(announcer.verbosity).toBe("quiet");
     expect(within(screen.getByTestId("verbosity-preview")).getAllByText("(silent)").length).toBeGreaterThan(0);

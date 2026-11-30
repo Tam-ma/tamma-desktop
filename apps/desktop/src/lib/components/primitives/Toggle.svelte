@@ -23,6 +23,6 @@
     class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {checked ? 'bg-accent' : 'bg-raised ring-1 ring-border-strong'}"
     onclick={() => onchange(!checked)}
   >
-    <span class="block size-4 rounded-full bg-white shadow transition-transform {checked ? 'translate-x-[18px]' : 'translate-x-0.5'}"></span>
+    <span class="block size-4 rounded-full {checked ? 'bg-on-accent' : 'bg-fg'} shadow transition-transform {checked ? 'translate-x-[18px]' : 'translate-x-0.5'}"></span>
   </button>
 </label>

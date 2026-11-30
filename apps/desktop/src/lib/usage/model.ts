@@ -73,20 +73,6 @@ export interface PriceOverride {
 
 export type PriceSource = "custom" | "automatic" | "unpriced";
 
-/**
- * Automatic price book for the demo daemon and as a starting point. Real
- * sessions use tammad's price book (`provider.budget.status`) plus overrides.
- */
-export const AUTOMATIC_PRICES: Readonly<Record<string, ModelPrice>> = {
-  "claude-opus-5-5": { inputPerM: 15, outputPerM: 75, cacheReadPerM: 1.5, cacheWritePerM: 18.75, fastMultiplier: 2 },
-  "claude-sonnet-5-5": { inputPerM: 3, outputPerM: 15, cacheReadPerM: 0.3, cacheWritePerM: 3.75, fastMultiplier: 2 },
-  "claude-haiku-5-5": { inputPerM: 1, outputPerM: 5, cacheReadPerM: 0.1, cacheWritePerM: 1.25 },
-  "astra-codex-2": { inputPerM: 1.25, outputPerM: 10, cacheReadPerM: 0.125, fastMultiplier: 1.5 },
-  "gemini-3-pro": { inputPerM: 2, outputPerM: 12, cacheReadPerM: 0.5 },
-  "kimi-k3": { inputPerM: 0.6, outputPerM: 2.5, cacheReadPerM: 0.15 },
-  "cursor-auto": { inputPerM: 1.25, outputPerM: 6, cacheReadPerM: 0.25 },
-};
-
 export const PRICE_STORAGE_KEY = "tamma.desktop.usage.prices.v1";
 
 const MAX_MAP_HOPS = 4;
@@ -111,7 +97,7 @@ export function effectiveModel(model: string, overrides: Readonly<Record<string,
 export function resolvePrice(
   model: string,
   overrides: Readonly<Record<string, PriceOverride>>,
-  book: Readonly<Record<string, ModelPrice>> = AUTOMATIC_PRICES,
+  book: Readonly<Record<string, ModelPrice>> = {},
 ): { price: ModelPrice | null; source: PriceSource } {
   const o = overrides[model];
   const auto = book[model];
@@ -190,7 +176,7 @@ function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<st
 export function summarize(
   records: readonly UsageRecord[],
   overrides: Readonly<Record<string, PriceOverride>> = {},
-  book: Readonly<Record<string, ModelPrice>> = AUTOMATIC_PRICES,
+  book: Readonly<Record<string, ModelPrice>> = {},
 ): UsageSummary {
   const t = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   const cost = { standard: 0, premium: 0, other: 0, total: 0 };
@@ -241,7 +227,7 @@ export function trend(
   range: UsageRange,
   now: number,
   overrides: Readonly<Record<string, PriceOverride>> = {},
-  book: Readonly<Record<string, ModelPrice>> = AUTOMATIC_PRICES,
+  book: Readonly<Record<string, ModelPrice>> = {},
 ): TrendPoint[] {
   const step = range === "24h" ? HOUR : DAY;
   const count = Math.round(RANGE_MS[range] / step);
@@ -287,7 +273,7 @@ export interface ModelRow {
 export function modelBreakdown(
   records: readonly UsageRecord[],
   overrides: Readonly<Record<string, PriceOverride>> = {},
-  book: Readonly<Record<string, ModelPrice>> = AUTOMATIC_PRICES,
+  book: Readonly<Record<string, ModelPrice>> = {},
 ): ModelRow[] {
   const rows = new Map<string, ModelRow & { _providers: Set<string>; _from: Set<string> }>();
   for (const p of priceAll(records, overrides, book)) {

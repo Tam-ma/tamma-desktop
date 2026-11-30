@@ -20,7 +20,7 @@
 
   let { contentUrl, title, height = "18rem" }: { contentUrl: string | null | undefined; title: string; height?: string } = $props();
 
-  const origin = $derived(contentOrigin(daemon.connection.source));
+  const origin = $derived(contentOrigin());
   const plan = $derived(planFrame(contentUrl, origin, title));
   const uid = $props.id();
 

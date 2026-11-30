@@ -5,8 +5,8 @@
 import { describe, expect, it } from "vitest";
 import { normalizeImport, normalizeImportStatus, normalizeProvenance, normalizeResolved, normalizeSimulation, normalizeValidation, diagnosticsByLine, reauthProgress } from "../config/layers";
 import { decodeB64, encodeB64 } from "../ipc/daemon-ops";
-import { demoSnapshot } from "../ipc/demo-data";
-import { DEMO_TOML, DemoOps } from "../ipc/demo-ops";
+import { demoSnapshot } from "../../test/fixtures/demo-data";
+import { DEMO_TOML, DemoOps } from "../../test/fixtures/demo-ops";
 import { actionsFor, flatten, normalizeTree, panels, rootsOf } from "../threads/tree";
 import { cwdLabel, heldExpiresIn, leaseState, normalizeGrant, normalizeOutput, normalizeTerminals, ScrollbackRing, shouldRenew, stripAnsi } from "../terminal/session";
 import { diffTotals, emptyDiff, mergeDiffPage, readerRows } from "./diff";

@@ -1,6 +1,6 @@
 import { CONTRACTS_VERSION, ClientHello, IPC_PROTOCOL_VERSION } from "@tamma/document-contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildClientHello, DemoTransport } from "./demo-transport";
+import { buildClientHello, DemoTransport } from "../../test/fixtures/demo-transport";
 import type { DaemonEvent } from "./types";
 
 describe("DemoTransport", () => {
@@ -15,7 +15,7 @@ describe("DemoTransport", () => {
 
   it("negotiates the IPC handshake through @tamma/document-contracts", async () => {
     const info = await new DemoTransport().connect();
-    expect(info.source).toBe("demo");
+    expect(info.source).toBe("tammad");
     expect(info.handshake.outcome).toBe("accepted");
     if (info.handshake.outcome === "accepted") {
       expect(info.handshake.protocol.major).toBe(IPC_PROTOCOL_VERSION.major);

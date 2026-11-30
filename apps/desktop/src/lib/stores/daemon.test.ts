@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultServerProfile } from "@tamma/document-contracts";
 import type { ConnectionInfo, EventSink, Transport } from "../ipc/transport";
-import { demoSnapshot } from "../ipc/demo-data";
+import { demoSnapshot } from "../../test/fixtures/demo-data";
 import type { CommandName } from "../ipc/types";
 import { DaemonStore } from "./daemon.svelte";
 import { FRAME_MS } from "./batcher";
@@ -16,7 +16,7 @@ class FakeTransport implements Transport {
   async connect(): Promise<ConnectionInfo> {
     const p = defaultServerProfile({ capabilities: ["event.subscribe"] });
     return {
-      source: "demo",
+      source: "tammad",
       native: false,
       note: "fake",
       daemonStatus: null,

@@ -5,8 +5,8 @@ export type Unsubscribe = () => void;
 export type EventSink = (event: DaemonEvent) => void;
 
 export interface ConnectionInfo {
-  /** Where daemon data comes from. `demo` is always labelled as such in the UI. */
-  source: "tammad" | "demo";
+  /** Source of the projected state. */
+  source: "tammad";
   /** Whether native shell commands (tray, quit, deep links) are available. */
   native: boolean;
   handshake: ServerHello;

@@ -560,7 +560,7 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
   if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);
 }
 
-/** A live session starts from an empty, honest projection (no demo rows). */
+/** A live session starts from an empty, honest projection. */
 export function resetLiveProjection(state: DaemonState): void {
   state.projects = [];
   state.activeProjectId = null;

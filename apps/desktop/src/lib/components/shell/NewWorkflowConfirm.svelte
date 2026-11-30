@@ -30,7 +30,7 @@
       {/if}
       <div class="mt-5 flex justify-end gap-2">
         <AlertDialog.Cancel class="rounded-md border border-border px-3 py-1.5 text-sm">Ignore</AlertDialog.Cancel>
-        <AlertDialog.Action class="rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-bg" onclick={stage}>Stage in composer</AlertDialog.Action>
+        <AlertDialog.Action class="rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-on-accent" onclick={stage}>Stage in composer</AlertDialog.Action>
       </div>
     </AlertDialog.Content>
   </AlertDialog.Portal>

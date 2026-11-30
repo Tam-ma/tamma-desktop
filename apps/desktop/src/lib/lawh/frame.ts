@@ -13,20 +13,12 @@ import { safeHttpsLink, type FrameAttributes, type Lang, type Mode, frameAttribu
 import type { Locale } from "../i18n/i18n.svelte";
 import type { ResolvedTheme } from "../stores/ui.svelte";
 
-/** Content origin the demo daemon signs URLs for (never a real host). */
-export const DEMO_CONTENT_ORIGIN = "https://content.lawh.example.invalid";
-
-/**
- * The pinned Lawh content origin: build-time `VITE_LAWH_CONTENT_ORIGIN` for
- * live tammad, the demo origin for demo sessions, otherwise none (frames stay
- * unmounted with an honest reason).
- */
-export function contentOrigin(source: "tammad" | "demo" | null, configured: string | undefined = import.meta.env?.["VITE_LAWH_CONTENT_ORIGIN"] as string | undefined): string | null {
+export function contentOrigin(configured: string | undefined = import.meta.env?.["VITE_LAWH_CONTENT_ORIGIN"] as string | undefined): string | null {
   if (configured) {
     const href = safeHttpsLink(configured);
     if (href) return new URL(href).origin;
   }
-  return source === "demo" ? DEMO_CONTENT_ORIGIN : null;
+  return null;
 }
 
 export type FramePlan = { ok: true; attrs: FrameAttributes } | { ok: false; reason: "no_content" | "no_origin" | "origin_mismatch" };

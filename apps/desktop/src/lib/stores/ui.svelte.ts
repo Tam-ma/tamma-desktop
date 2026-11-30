@@ -14,7 +14,7 @@ export type ThemePref = "system" | "dark" | "light" | "high-contrast";
 export type ResolvedTheme = "dark" | "light" | "high-contrast";
 export type UsageTab = "usage" | "limits";
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
-export type SettingsSection = "providers" | "routing" | "general" | "keybindings" | "connectors" | "tamma-ai";
+export type SettingsSection = "projects" | "notifications" | "about" | "providers" | "routing" | "general" | "keybindings" | "connectors" | "tamma-ai";
 
 export const LAYOUT_STORAGE_KEY = "tamma.desktop.layout.v1";
 

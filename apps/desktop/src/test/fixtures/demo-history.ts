@@ -3,9 +3,9 @@
  * multi-provider / multi-account token usage, turn checkpoints and a context
  * window. Seeded so tests and screenshots are stable relative to `now`.
  */
-import type { Checkpoint } from "../inspect/pr";
-import type { ContextWindow } from "../usage/limits";
-import type { UsageRecord } from "../usage/model";
+import type { Checkpoint } from "../../lib/inspect/pr";
+import type { ContextWindow } from "../../lib/usage/limits";
+import type { UsageRecord } from "../../lib/usage/model";
 
 /** mulberry32: tiny seeded PRNG. */
 export function seeded(seed: number): () => number {

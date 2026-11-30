@@ -81,6 +81,11 @@ describe("comment stripper", () => {
 });
 
 describe("anti-leak architecture", () => {
+  it("keeps test fixtures outside application imports", () => {
+    const offenders = sources.filter((source) => /(?:from\s+|import\s*\(\s*)["'][^"']*(?:test\/fixtures|ipc\/demo-)/.test(code(source.text)));
+    expect(offenders.map((source) => source.path)).toEqual([]);
+  });
+
   it("scans the app sources", () => {
     expect(sources.length).toBeGreaterThan(20);
   });

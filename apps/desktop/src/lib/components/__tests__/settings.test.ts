@@ -2,7 +2,7 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/svelt
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "../../../App.svelte";
-import { DemoTransport } from "../../ipc/demo-transport";
+import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { ui } from "../../stores/ui.svelte";
 
 async function renderShell() {
@@ -20,25 +20,24 @@ describe("Unified Settings hub & AI Providers configuration", () => {
 
   afterEach(() => cleanup());
 
-  it("opens Providers from LeftNav, adds an API-key provider and a local Ollama provider, and navigates all sections", async () => {
+  it("opens local settings first and searches across groups", async () => {
     await renderShell();
-    const nav = screen.getByTestId("left-nav");
-    await userEvent.click(within(nav).getByRole("button", { name: /^Providers/ }));
-
+    ui.openSettings();
     const hub = await screen.findByTestId("settings-hub");
     expect(within(hub).getByTestId("providers-settings")).toBeInTheDocument();
-    await waitFor(() => expect(within(hub).getByTestId("provider-card-claude-max")).toBeInTheDocument());
-
-    // Open catalog and add a local Ollama provider (zero paid account needed).
-    await userEvent.click(within(hub).getByTestId("add-provider-toggle"));
-    await userEvent.click(await within(hub).findByTestId("catalog-ollama"));
-    const form = await within(hub).findByTestId("add-provider-form");
-    expect(within(form).getByTestId("provider-baseurl-input")).toHaveValue("http://127.0.0.1:11434");
-    await userEvent.click(within(form).getByTestId("provider-submit"));
-    await waitFor(() => expect(within(hub).getByTestId("provider-card-ollama-local")).toBeInTheDocument());
-
-    // Filter settings sidebar and switch to Tamma AI (clearly separated optional cloud section).
+    const providers = within(hub).getByTestId("settings-nav-providers");
+    providers.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(within(hub).getByTestId("settings-nav-general")).toHaveFocus();
+    expect(providers).toHaveAttribute("aria-current", "page");
+    await userEvent.keyboard("{Enter}");
+    expect(within(hub).getByTestId("settings-content")).toHaveAttribute("data-section", "general");
     const search = within(hub).getByTestId("settings-search");
+    await userEvent.type(search, "  BRANCH  ");
+    await userEvent.click(within(hub).getByTestId("settings-nav-projects"));
+    expect(within(hub).getByTestId("settings-content")).toHaveAttribute("data-section", "projects");
+    await userEvent.clear(search);
+
     await userEvent.type(search, "tamma");
     expect(within(hub).queryByTestId("settings-nav-keybindings")).toBeNull();
     await userEvent.click(within(hub).getByTestId("settings-nav-tamma-ai"));

@@ -428,7 +428,7 @@ export const en = {
   "tammaAi.mode": "Orchestration mode",
   "tammaAi.free": "Basic Local Orchestrator",
   "tammaAi.paid": "Tamma AI",
-  "tammaAi.freeBody": "Tamma AI is off · runs locally with your own provider accounts and API keys. Threads, worktrees, Lawh, Saqr and Usage & Limits stay on this device.",
+  "tammaAi.freeBody": "Tamma AI is off · runs locally with your own provider subscriptions. Threads, worktrees, Lawh, Saqr and Usage & Limits stay on this device.",
   "tammaAi.paidBody": "Tamma AI is on · the cloud Workflow Brain plans multi-stage workflows one step at a time. Your code and its outputs stay on this device.",
   "tammaAi.connection": "Connection",
   "tammaAi.conn.off": "Not connected (Local mode)",

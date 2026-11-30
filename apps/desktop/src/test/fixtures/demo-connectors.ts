@@ -8,8 +8,8 @@
  * exactly like tammad at dial 75.
  */
 import { DOCUMENT_TYPES } from "@tamma/document-contracts";
-import type { DaemonOp } from "./daemon-ops";
-import { TransportError } from "./transport";
+import type { DaemonOp } from "../../lib/ipc/daemon-ops";
+import { TransportError } from "../../lib/ipc/transport";
 
 type Op<K extends DaemonOp["op"]> = Extract<DaemonOp, { op: K }>;
 

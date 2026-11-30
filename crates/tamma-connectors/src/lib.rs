@@ -16,7 +16,7 @@
 //! Every effect runs through one governed, idempotent mutation protocol and every committed
 //! change is recorded in a transactional outbox drained to the DCB event store. Providers are
 //! reached through the [`http::HttpTransport`] port; tests use deterministic fakes from
-//! [`testing`].
+//! the test-fixtures feature.
 
 pub mod cache;
 pub mod db;
@@ -31,6 +31,7 @@ pub mod linear;
 pub mod publish;
 mod service;
 pub mod stack;
+#[cfg(feature = "test-fixtures")]
 pub mod testing;
 pub mod vault;
 

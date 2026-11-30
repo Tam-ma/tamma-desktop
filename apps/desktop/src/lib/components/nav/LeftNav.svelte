@@ -27,7 +27,7 @@
     {
       id: "providers-settings",
       label: "Providers",
-      title: "Configure AI providers, API keys & local models",
+      title: "Manage your local providers",
       icon: "cpu",
       badge: 0,
       active: inSettings && ui.settingsSection === "providers",
@@ -67,7 +67,7 @@
       icon: "settings",
       badge: daemon.pendingProposals.length,
       active: inSettings && ui.settingsSection !== "providers",
-      onClick: () => ui.openView("config"),
+      onClick: () => ui.openSettings("general"),
     },
   ]);
   const scratchActive = $derived(daemon.scratch !== null && daemon.state.activeProjectId === daemon.scratch.id && ui.view === "orc");

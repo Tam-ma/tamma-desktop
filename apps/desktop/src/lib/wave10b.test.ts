@@ -7,9 +7,9 @@
 import { describe, expect, it } from "vitest";
 import { DOCUMENT_TYPES } from "@tamma/document-contracts";
 import { CONNECTOR_KINDS, containsSecrets, destinationCapability, flowReduce, healthOf, INITIAL_FLOW, normalizeAccounts, normalizeDocuments, normalizeMerge, normalizeStacks, renderPreview, stackResumable } from "./connectors/model";
-import { DemoConnectors } from "./ipc/demo-connectors";
-import { demoSnapshot } from "./ipc/demo-data";
-import { contentOrigin, DEMO_CONTENT_ORIGIN, lawhLang, lawhMode, mediaUrl, planFrame } from "./lawh/frame";
+import { DemoConnectors } from "../test/fixtures/demo-connectors";
+import { demoSnapshot } from "../test/fixtures/demo-data";
+import { contentOrigin, lawhLang, lawhMode, mediaUrl, planFrame } from "./lawh/frame";
 import { exportMarkdown, generations, normalizeLineage, typeCoverage } from "./lineage/model";
 import { affectedWorkflows, effectSummary, nextUnlock, stepDial, ticksFor } from "./policy/dial";
 import { REDACTED, redactSecrets, redactValue } from "./redact";
@@ -76,6 +76,8 @@ describe("redaction (D6-1 AC4 / D6-4 AC7)", () => {
   });
 });
 
+const DEMO_CONTENT_ORIGIN = "https://content.lawh.example.invalid";
+
 describe("Lawh frame integration (@tamma/lawh-viewer)", () => {
   it("builds allow-scripts-only frames pinned to the exact content origin", () => {
     const plan = planFrame(`${DEMO_CONTENT_ORIGIN}/v/tamma/x/index.html`, DEMO_CONTENT_ORIGIN, "Decision");
@@ -90,11 +92,10 @@ describe("Lawh frame integration (@tamma/lawh-viewer)", () => {
     expect(planFrame("https://a.invalid/x", null, "t")).toEqual({ ok: false, reason: "no_origin" });
   });
 
-  it("only uses the demo origin for demo sessions and accepts https overrides only", () => {
-    expect(contentOrigin("demo", undefined)).toBe(DEMO_CONTENT_ORIGIN);
-    expect(contentOrigin("tammad", undefined)).toBeNull();
-    expect(contentOrigin("tammad", "https://content.example.invalid/path")).toBe("https://content.example.invalid");
-    expect(contentOrigin("tammad", "javascript:alert(1)")).toBeNull();
+  it("requires an explicitly configured HTTPS origin", () => {
+    expect(contentOrigin(undefined)).toBeNull();
+    expect(contentOrigin("https://content.example.invalid/path")).toBe("https://content.example.invalid");
+    expect(contentOrigin("javascript:alert(1)")).toBeNull();
   });
 
   it("maps theme and locale onto data-lawh-mode / data-lawh-lang and media URLs stay on origin", () => {

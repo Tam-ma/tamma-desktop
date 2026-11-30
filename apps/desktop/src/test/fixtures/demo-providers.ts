@@ -5,8 +5,8 @@
  * normalizers in `lib/usage/provider-setup` run identically against demo and live data. The
  * demo never asks for, stores or returns a credential.
  */
-import type { DaemonOp } from "./daemon-ops";
-import { TransportError } from "./transport";
+import type { DaemonOp } from "../../lib/ipc/daemon-ops";
+import { TransportError } from "../../lib/ipc/transport";
 
 type ProviderOp = Extract<
   DaemonOp,

@@ -2,7 +2,7 @@
  * Config Studio model (Story D9-4 AC3/AC5): batteries-included presets, a
  * two-way TOML projection for Power Mode, schema validation with line numbers,
  * a structural diff, and the "Simulate Routing" dry run. Pure — no IO — so the
- * Simple and Power editors, the demo daemon and tests all share one truth.
+ * Simple and Power editors, and tests all share one truth.
  */
 import type { FailoverReason, ModelTier, ProviderAccount } from "../ipc/types";
 
@@ -47,7 +47,7 @@ export interface ModelInfo {
   label: string;
 }
 
-/** Locally discovered model catalogue (demo; the daemon supplies it live). */
+/** Display labels for model identifiers used in routing presets. */
 export const MODEL_CATALOG: readonly ModelInfo[] = [
   { id: "anthropic/claude-opus", label: "Claude Opus" },
   { id: "anthropic/claude-sonnet", label: "Claude Sonnet" },

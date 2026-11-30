@@ -34,7 +34,7 @@ export const PROVIDER_CLIS = [
 export function daemonItem(conn: ConnectionState, live: { state: LiveConnectionState; reason: string | null } | null): DiscoveryItem {
   if (conn.phase === "idle" || conn.phase === "connecting") return { id: "daemon", label: "tammad", state: "checking", detail: "" };
   if (conn.phase === "error") return { id: "daemon", label: "tammad", state: "unavailable", detail: redactSecrets(conn.error ?? "") };
-  if (conn.source === "demo") return { id: "daemon", label: "tammad", state: "unavailable", detail: redactSecrets(conn.note) };
+  if (!live) return { id: "daemon", label: "tammad", state: "unavailable", detail: redactSecrets(conn.note) };
   if (live && live.state !== "connected") return { id: "daemon", label: "tammad", state: "unavailable", detail: redactSecrets(live.reason ?? live.state) };
   return { id: "daemon", label: "tammad", state: "ready", detail: conn.daemonVersion ?? "" };
 }

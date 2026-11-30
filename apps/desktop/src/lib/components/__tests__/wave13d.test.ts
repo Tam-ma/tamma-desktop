@@ -8,7 +8,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
-import { DemoTransport } from "../../ipc/demo-transport";
+import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import { normalizeLogin, normalizeSetup, normalizeTurnPage, oneLine, safeUserCode, safeVerificationUri, summarizeInput } from "../../usage/provider-setup";
 import ApprovalCard from "../canvas/ApprovalCard.svelte";

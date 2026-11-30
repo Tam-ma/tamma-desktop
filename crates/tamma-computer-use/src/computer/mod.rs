@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod broker;
 pub mod exclusions;
+#[cfg(feature = "test-fixtures")]
 pub mod fake;
 pub mod reconcile;
 
@@ -15,5 +16,6 @@ pub use broker::{
     EntryPoint, KillReport, LeaseRequest, LeaseState, SafetyLease, SafetyMode,
 };
 pub use exclusions::{classify, Exclusion};
+#[cfg(feature = "test-fixtures")]
 pub use fake::{FakeDesktop, FakeEffect};
 pub use reconcile::{HistoryEvent, ReconcilePlan, ReplayReport, UncertainEffect};

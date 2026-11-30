@@ -4,10 +4,10 @@
  * `config.*`, `import.*`, …) so the UI's normalizers run identically against
  * demo and live data. Only used while tammad is not attached; always labelled.
  */
-import type { DaemonOp } from "./daemon-ops";
-import { encodeB64 } from "./daemon-ops";
-import { TransportError } from "./transport";
-import type { DaemonSnapshot, DiffLine } from "./types";
+import type { DaemonOp } from "../../lib/ipc/daemon-ops";
+import { encodeB64 } from "../../lib/ipc/daemon-ops";
+import { TransportError } from "../../lib/ipc/transport";
+import type { DaemonSnapshot, DiffLine } from "../../lib/ipc/types";
 import { DemoConnectors } from "./demo-connectors";
 import { DemoBrain } from "./demo-brain";
 import { DemoProviders } from "./demo-providers";

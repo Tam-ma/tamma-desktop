@@ -31,10 +31,7 @@ export function liveHandshake(info: DaemonInfo): ServerHello {
  * Native shell + daemon transport. Shell commands (quit, stop, open externally,
  * deep links, tray/menu events) and daemon RPCs always go to the Tauri host.
  *
- * Native desktop builds NEVER silently fall back to fake demo projects when
- * `tammad` is offline: if the bundled daemon has not connected yet, the UI
- * stays cleanly in `source: "tammad"` with an honest disconnected badge and a
- * Reconnect action (and zero fabricated projects).
+ * A disconnected host exposes the reason and can reconnect in place.
  */
 export class NativeTransport implements Transport {
   readonly name = "native";

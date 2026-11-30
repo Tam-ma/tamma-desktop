@@ -1,9 +1,7 @@
 /**
  * `daemon_call`: the closed set of typed tammad read/act operations (mirrors
  * `src-tauri/src/daemon_ops.rs`). Each op is pinned host-side to exactly one
- * tammad JSON-RPC method; there is no generic passthrough. When tammad is not
- * attached, the labelled demo daemon serves the same response shapes, so the
- * normalizers below run on both paths.
+ * tammad JSON-RPC method; there is no generic passthrough.
  */
 
 export interface DiffCursorWire {

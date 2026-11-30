@@ -158,7 +158,7 @@
     {#if comments.length}
       <ul class="mt-2 flex flex-col gap-1" data-testid="review-comments">
         {#each comments as c (c.id)}
-          <li class="rounded-md border border-border px-2 py-1 {isStale(c, headSha) ? 'opacity-60' : ''}" data-testid="review-comment" data-stale={isStale(c, headSha) || undefined}>
+          <li class="rounded-md border border-border px-2 py-1 {isStale(c, headSha) ? 'text-muted' : ''}" data-testid="review-comment" data-stale={isStale(c, headSha) || undefined}>
             <p class="flex items-center gap-2 font-mono text-[10.5px] text-faint">{c.path}:{c.line} · {c.sha.slice(0, 7)}{#if isStale(c, headSha)}<span class="text-warn">stale — head moved</span>{/if}</p>
             <p>{c.body}</p>
           </li>

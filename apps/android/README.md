@@ -63,6 +63,5 @@ Without `TAMMA_SAQR_FFI_LIB_DIR` (or `-Djna.library.path`), the live test is ski
 
 ## Status and next steps
 
-- The UI currently runs against an in-process **demo host** (`DemoGateway`). It implements the same `CommandGateway` contract, so every receipt, queue and conflict path is real.
-- Pairing, the Noise IK session and the sync reconciler are available from the generated `uniffi.tamma_saqr_ffi` API. The demo host does not call them yet.
+- The companion starts offline with empty workstation projections until a transport supplies real data. Pairing and synchronization primitives are available through the generated UniFFI API.
 - Versions are pinned to the newest Compose BOM (`2026.06.01`) and Material 3 Adaptive (`1.2.0`) releases that compile against API 36, which is preinstalled on GitHub's `ubuntu-latest` image. Compose 1.12+ and Adaptive 1.3 need compileSdk 37.x.
