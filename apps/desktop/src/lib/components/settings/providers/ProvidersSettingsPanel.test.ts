@@ -7,6 +7,7 @@ import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.sv
 
 interface FakeDaemonInstance {
   instance_id: string;
+  account_home?: string;
   driver: string;
   display_name: string;
   enabled: boolean;
@@ -73,6 +74,7 @@ describe("ProvidersSettingsPanel", () => {
         case "provider_account_register": {
           const created: FakeDaemonInstance = {
             instance_id: String(op["instance_id"]),
+            account_home: String(op["account_home"]),
             driver: String(op["driver"]),
             display_name: String(op["display_name"] ?? op["instance_id"]),
             enabled: op["enabled"] !== false,
@@ -225,11 +227,14 @@ describe("ProvidersSettingsPanel", () => {
     // Master/detail renders the newly created instance.
     expect(await screen.findByTestId("provider-list-item-claude-work")).toBeInTheDocument();
     expect(screen.getByTestId("provider-editor-claude-work")).toBeInTheDocument();
-    expect(screen.getByTestId("provider-status-headline")).toHaveTextContent("Signed in · dev@example.com");
+    expect(screen.getByTestId("provider-status-headline")).toHaveTextContent("Signed in as dev@example.com");
+
+    expect(screen.getByText("Uses your normal Claude Code sign-in")).toBeInTheDocument();
 
     // Add a second Claude instance (multiple instances of the same driver).
     await userEvent.click(screen.getByTestId("list-add-provider-btn"));
     const dialog2 = await screen.findByTestId("add-provider-dialog");
+    await userEvent.click(within(dialog2).getByRole("checkbox", { name: /separate sign-in/i }));
     await userEvent.click(within(dialog2).getByTestId("wizard-next-btn"));
     const nameInput2 = within(dialog2).getByTestId("wizard-display-name");
     await userEvent.clear(nameInput2);
@@ -241,6 +246,8 @@ describe("ProvidersSettingsPanel", () => {
 
     expect(await screen.findByTestId("provider-list-item-claude-personal")).toBeInTheDocument();
     expect(screen.getByTestId("provider-list-item-claude-work")).toBeInTheDocument();
+
+    expect(screen.getByText("Separate account")).toBeInTheDocument();
 
     // Persisted under localStorage without secrets.
     const saved = JSON.parse(localStorage.getItem(PROVIDERS_STORAGE_KEY) ?? "{}");

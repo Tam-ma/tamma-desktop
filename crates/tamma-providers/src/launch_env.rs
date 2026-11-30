@@ -16,6 +16,7 @@ use crate::registry::ProviderInstance;
 /// Base OS values a provider may inherit.
 pub const BASE_ALLOWLIST: &[&str] = &[
     "PATH",
+    "NPM_CONFIG_PREFIX",
     "LANG",
     "LANGUAGE",
     "LC_ALL",
@@ -201,29 +202,39 @@ impl LaunchEnv {
         secret: Option<&str>,
     ) -> LaunchEnv {
         let mut vars = BTreeMap::new();
+        let system = instance.account_home == crate::registry::AccountHome::System;
         for (k, v) in ambient {
             let ku = upper(k);
-            if BASE_ALLOWLIST.contains(&ku.as_str()) && !v.contains('\0') {
+            let account_path = ISOLATION_VARS.contains(&ku.as_str())
+                && (!["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME"].contains(&ku.as_str())
+                    || Some(ku.as_str()) == instance.driver.profile_env_var());
+            if (BASE_ALLOWLIST.contains(&ku.as_str()) || system && account_path)
+                && !v.contains('\0')
+            {
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
                 vars.insert(ku, v.clone());
             }
         }
-        let p = |path: &std::path::Path| path.to_string_lossy().into_owned();
-        vars.insert("HOME".into(), p(&profile.home));
-        vars.insert("XDG_CONFIG_HOME".into(), p(&profile.config));
-        vars.insert("XDG_DATA_HOME".into(), p(&profile.data));
-        vars.insert("XDG_CACHE_HOME".into(), p(&profile.cache));
-        vars.insert("XDG_STATE_HOME".into(), p(&profile.state));
-        vars.insert("TMPDIR".into(), p(&profile.tmp));
-        if cfg!(windows) {
-            vars.insert("USERPROFILE".into(), p(&profile.home));
-            vars.insert("APPDATA".into(), p(&profile.config));
-            vars.insert("LOCALAPPDATA".into(), p(&profile.data));
-            vars.insert("TEMP".into(), p(&profile.tmp));
-            vars.insert("TMP".into(), p(&profile.tmp));
-        }
-        if let (Some(var), Some(dir)) = (instance.driver.profile_env_var(), &profile.driver_home) {
-            vars.insert(var.into(), p(dir));
+        if !system {
+            let p = |path: &std::path::Path| path.to_string_lossy().into_owned();
+            vars.insert("HOME".into(), p(&profile.home));
+            vars.insert("XDG_CONFIG_HOME".into(), p(&profile.config));
+            vars.insert("XDG_DATA_HOME".into(), p(&profile.data));
+            vars.insert("XDG_CACHE_HOME".into(), p(&profile.cache));
+            vars.insert("XDG_STATE_HOME".into(), p(&profile.state));
+            vars.insert("TMPDIR".into(), p(&profile.tmp));
+            if cfg!(windows) {
+                vars.insert("USERPROFILE".into(), p(&profile.home));
+                vars.insert("APPDATA".into(), p(&profile.config));
+                vars.insert("LOCALAPPDATA".into(), p(&profile.data));
+                vars.insert("TEMP".into(), p(&profile.tmp));
+                vars.insert("TMP".into(), p(&profile.tmp));
+            }
+            if let (Some(var), Some(dir)) =
+                (instance.driver.profile_env_var(), &profile.driver_home)
+            {
+                vars.insert(var.into(), p(dir));
+            }
         }
         for (k, v) in &instance.env {
             // Defense in depth: overrides were validated at registration.
@@ -286,9 +297,24 @@ mod tests {
         assert!(reg.create(spec.clone(), 1).is_err());
         spec.env.clear();
         spec.env.insert("MY_FEATURE_FLAG".into(), "on".into());
+        spec.account_home = crate::registry::AccountHome::Isolated;
         let inst = reg.create(spec, 1).unwrap().clone();
         let id = ProviderInstanceId::parse("claude-work").unwrap();
         let profile = layout.ensure(&id, &inst.driver).unwrap();
+        let mut normal = inst.clone();
+        normal.account_home = crate::registry::AccountHome::System;
+        let mut host = canaries();
+        host.retain(|(k, _)| k != "CLAUDE_CONFIG_DIR");
+        host.extend(["USERPROFILE", "APPDATA"].map(|k| (k.to_owned(), "/host".into())));
+        let system = LaunchEnv::build(&normal, &profile, &host, None);
+        assert_eq!(system.get("HOME"), Some("/real/home"));
+        assert_eq!(system.get("USERPROFILE"), Some("/host"));
+        assert_eq!(system.get("APPDATA"), Some("/host"));
+        assert_eq!(system.get("CLAUDE_CONFIG_DIR"), None);
+        assert!(system
+            .vars()
+            .values()
+            .all(|v| !v.contains("canary") && !v.contains("evil")));
         let env = LaunchEnv::build(&inst, &profile, &canaries(), None);
         let vars = env.vars();
         for (k, v) in vars {

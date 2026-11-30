@@ -95,7 +95,7 @@ pub fn binary_candidates(driver: &str) -> &'static [&'static str] {
         "cursor" => &["cursor-agent", "agent"],
         "opencode" => &["opencode"],
         "pi" => &["pi"],
-        "antigravity" => &["antigravity-acp"],
+        "antigravity" => &["agy", "antigravity-acp"],
         _ => &[],
     }
 }
@@ -108,7 +108,7 @@ pub fn login_args(driver: &str) -> Option<&'static [&'static str]> {
         "cursor" => Some(&["login"]),
         "opencode" => Some(&["auth", "login"]),
         "pi" => Some(&[]),
-        "antigravity" => Some(&[]),
+        "antigravity" => Some(&["acp", "--login"]),
         _ => None,
     }
 }
@@ -119,6 +119,7 @@ fn status_args(driver: &str) -> Option<&'static [&'static str]> {
         "codex" => Some(&["login", "status"]),
         "cursor" => Some(&["status"]),
         "opencode" => Some(&["auth", "list"]),
+        "antigravity" => Some(&["models"]),
         _ => None,
     }
 }
@@ -189,12 +190,30 @@ pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> 
 
 fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(prefix) = env_lookup(env, "NPM_CONFIG_PREFIX") {
+        let prefix = PathBuf::from(prefix);
+        dirs.push(if is_windows {
+            prefix
+        } else {
+            prefix.join("bin")
+        });
+    }
+    if let Some(home) = home_from_env(env, is_windows) {
+        dirs.push(home.join(".opencode").join("bin"));
+    }
     if is_windows {
         if let Some(app_data) = env_lookup(env, "APPDATA") {
             dirs.push(PathBuf::from(app_data).join("npm"));
         }
         if let Some(local_app_data) = env_lookup(env, "LOCALAPPDATA") {
             let base = PathBuf::from(local_app_data);
+            dirs.push(
+                base.join("Programs")
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin"),
+            );
+            dirs.push(base.join("Programs"));
             dirs.push(base.join("Programs").join("nodejs"));
             dirs.push(base.join("pnpm"));
             dirs.push(base.join("Volta").join("bin"));
@@ -313,33 +332,14 @@ pub fn is_windows_batch_shim(path: &Path) -> bool {
 }
 
 fn build_command_no_window(program: &Path, args: &[&str], env: &[(String, String)]) -> Command {
+    let _ = env;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
     #[cfg(windows)]
-    let cmd = {
+    {
         use std::os::windows::process::CommandExt;
-        let mut c = if is_windows_batch_shim(program) {
-            let comspec = env_lookup(env, "COMSPEC").unwrap_or("cmd.exe");
-            let mut sh = Command::new(comspec);
-            sh.args(["/D", "/S", "/C"]);
-            sh.arg(program);
-            sh.args(args);
-            sh
-        } else {
-            let mut direct = Command::new(program);
-            direct.args(args);
-            direct
-        };
-        c.creation_flags(WINDOWS_CREATE_NO_WINDOW);
-        c
-    };
-
-    #[cfg(not(windows))]
-    let cmd = {
-        let _ = env;
-        let mut direct = Command::new(program);
-        direct.args(args);
-        direct
-    };
-
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
     cmd
 }
 

@@ -186,6 +186,9 @@ pub fn antigravity_launch_env(
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    if ctx.instance.account_home == crate::registry::AccountHome::System {
+        return Ok(ctx.env.vars().clone());
+    }
     let acp_dir = gemini_home.join("antigravity-acp");
     private_dir(&gemini_home)?;
     private_dir(&acp_dir)?;
@@ -574,12 +577,18 @@ impl AcpDriver {
             _ => ctx.env.vars().clone(),
         };
         Ok(RpcLaunch {
-            program,
-            args: if self.kind == DriverKind::Cursor {
+            args: if self.kind == DriverKind::Cursor
+                || (self.kind == DriverKind::Antigravity
+                    && Path::new(&program)
+                        .file_stem()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("agy"))
+                    && ctx.instance.config.get("args").is_none())
+            {
                 vec!["acp".into()]
             } else {
                 Self::args(ctx)?
             },
+            program,
             env,
             cwd: ctx.profile_root.clone(),
         })

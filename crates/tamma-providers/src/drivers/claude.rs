@@ -907,7 +907,7 @@ impl ClaudeDriver {
         req: &TurnRequest,
     ) -> Result<Launch, ProviderError> {
         let transport = ClaudeTransport::from_config(&ctx.instance.config)?;
-        let model = safe_token("model", &req.model)?;
+        let model = super::harness::optional_model(&req.model)?;
         let resume = req
             .native_thread_id
             .as_deref()
@@ -931,8 +931,10 @@ impl ClaudeDriver {
                     "--verbose".into(),
                     "--include-partial-messages".into(),
                     "--permission-prompt-tool=stdio".into(),
-                    format!("--model={model}"),
                 ];
+                if let Some(model) = model {
+                    args.push(format!("--model={model}"));
+                }
                 if let Some(id) = resume {
                     args.push(format!("--resume={id}"));
                     if req.fork_session {

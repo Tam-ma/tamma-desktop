@@ -233,6 +233,7 @@ fn fixture(driver: &str, config: Value) -> Fixture {
     let inst = reg
         .create(
             InstanceSpec {
+                account_home: tamma_providers::registry::AccountHome::Isolated,
                 instance_id: "acct-work".into(),
                 driver: driver.into(),
                 config: Some(config),

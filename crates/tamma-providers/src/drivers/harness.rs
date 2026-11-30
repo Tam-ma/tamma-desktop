@@ -424,6 +424,12 @@ impl HarnessDriver {
 }
 
 /// Accepts an identifier only if it is a plain token (`[A-Za-z0-9][A-Za-z0-9._:/@-]*`, ≤256).
+pub(crate) fn optional_model(value: &str) -> Result<Option<&str>, ProviderError> {
+    (!value.is_empty())
+        .then(|| safe_token("model", value))
+        .transpose()
+}
+
 pub(crate) fn safe_token<'a>(what: &str, v: &'a str) -> Result<&'a str, ProviderError> {
     let mut chars = v.chars();
     let ok = v.len() <= 256

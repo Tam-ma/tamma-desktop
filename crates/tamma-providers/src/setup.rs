@@ -111,12 +111,7 @@ fn default_login_args(kind: &DriverKind) -> Option<&'static [&'static str]> {
 
 /// The official quiet sign-in status subcommand of each harness.
 fn default_status_args(kind: &DriverKind) -> Option<&'static [&'static str]> {
-    match kind {
-        DriverKind::ClaudeAgent => Some(&["auth", "status"]),
-        DriverKind::Codex => Some(&["login", "status"]),
-        DriverKind::Cursor => Some(&["status"]),
-        _ => None,
-    }
+    crate::detect::driver_status_args(kind)
 }
 
 /// Accepts one configured argv element: a plain flag or token, never shell syntax.
@@ -245,6 +240,15 @@ pub fn interpret_status(success: bool, timed_out: bool, stdout: &str, stderr: &s
 /// Runs the official quiet status command (bounded; no session, no browser, no spend).
 pub fn run_status_command(ctx: &DriverContext, program: &str, args: &[String]) -> AuthStatus {
     match run_bounded(program, args, ctx, STATUS_TIMEOUT) {
+        Ok(c) if ctx.instance.driver == DriverKind::OpenCode && args == ["auth", "list"] => {
+            crate::detect::interpret_opencode_auth_list(&crate::detect::ProbeOutput {
+                success: c.success,
+                code: c.code,
+                stdout: c.stdout,
+                stderr: c.stderr,
+                timed_out: c.timed_out,
+            })
+        }
         Ok(c) => interpret_status(c.success, c.timed_out, &c.stdout, &c.stderr),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => AuthStatus::new(
             AuthState::Unknown,
@@ -395,7 +399,7 @@ pub fn setup_report(ctx: &DriverContext, health: &HealthReport, auth: AuthStatus
     let family = kind.family();
     let method = login_method(kind);
     let profile = ProfileCheck {
-        isolated: true,
+        isolated: inst.account_home == crate::registry::AccountHome::Isolated,
         exists: ctx.profile_root.is_dir(),
         dir: ctx.profile_root.to_string_lossy().into_owned(),
         profile_env: kind.profile_env_var().map(str::to_owned),
@@ -497,9 +501,9 @@ pub fn setup_report(ctx: &DriverContext, health: &HealthReport, auth: AuthStatus
                 "sign_in",
                 "Sign in with the official login",
                 match method {
-                    LoginMethod::AcpAuthenticate => "Start sign-in to run the agent's own authentication flow inside this account's private profile.".to_owned(),
-                    LoginMethod::OfficialCli => "Start sign-in to run the vendor's official login inside this account's private profile. Tamma never reads or copies the resulting tokens.".to_owned(),
-                    _ => "Sign in interactively with the harness inside this account's private profile (see its documentation).".to_owned(),
+                    LoginMethod::AcpAuthenticate => "Start sign-in to run the agent's own authentication flow with the selected CLI account.".to_owned(),
+                    LoginMethod::OfficialCli => "Start sign-in to run the vendor's official login with the selected CLI account. Tamma never reads or copies the resulting tokens.".to_owned(),
+                    _ => "Sign in interactively with the harness with the selected CLI account (see its documentation).".to_owned(),
                 },
                 signed_in,
             );

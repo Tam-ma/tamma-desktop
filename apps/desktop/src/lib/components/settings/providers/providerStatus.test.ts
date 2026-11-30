@@ -51,6 +51,7 @@ describe("providerStatus", () => {
       instanceId: "claude-work",
       driver: "claudeAgent",
       displayName: "Claude Work",
+      accountHome: "system",
       account: "",
       plan: "",
       enabled: true,
@@ -117,7 +118,7 @@ describe("providerStatus", () => {
     const ready = makeDetection();
     expect(getProviderStatusKey({ enabled: true, driver: "claudeAgent" }, ready)).toBe("ready");
     expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, ready).headline).toBe(
-      "Signed in · dev@example.com",
+      "Signed in as dev@example.com",
     );
   });
 
