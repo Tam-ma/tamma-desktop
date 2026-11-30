@@ -918,9 +918,24 @@ fn digest(v: &str) -> Result<String, CommandError> {
     Ok(v.trim().to_ascii_lowercase())
 }
 
-/// Sync resources are `linear`, `jira:<key>` or `github_project:<id>` style selectors.
+/// Forge resources carry a slash-delimited repository path, including GitLab subgroups.
 fn resource(v: &str) -> Result<String, CommandError> {
     let t = v.trim();
+    if let Some(path) = t.strip_prefix("repo:") {
+        let valid = path.len() <= 256
+            && path.contains('/')
+            && path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            });
+        return if valid {
+            Ok(t.to_owned())
+        } else {
+            Err(bad("invalid repository sync selector"))
+        };
+    }
     let ok = !t.is_empty()
         && t.len() <= MAX_ID
         && t.chars()
@@ -2028,14 +2043,13 @@ where
     Ok((method, params))
 }
 
-/// Machine-code families tammad's Tamma AI and Saqr methods report in `data.code`; these are
-/// surfaced verbatim so the UI can show entitlement / retirement / pairing guidance. Everything
-/// else keeps the transport-level code.
-const SURFACED_CODE_FAMILIES: [&str; 8] = [
+/// Daemon error families surfaced to the UI for account, connector and pairing guidance.
+const SURFACED_CODE_FAMILIES: [&str; 9] = [
     "ENTITLEMENT.",
     "WORKFLOW.",
     "CELL.",
     "BRAIN.",
+    "CONNECTOR.",
     "PAIRING.",
     "DEVICE.",
     "REMOTE.",
@@ -2539,6 +2553,11 @@ mod tests {
         assert!(plan(&none).is_err());
         let kind = op(json!({"op": "document_list", "document_type": "novel"})).unwrap();
         assert!(plan(&kind).is_err(), "only the 17 typed kinds");
+        assert_eq!(
+            resource("repo:group/sub/repo").unwrap(),
+            "repo:group/sub/repo"
+        );
+        assert!(resource("repo:group/../repo").is_err());
         let sel = op(json!({"op": "connector_sync_run", "resource": "linear; rm -rf"})).unwrap();
         assert!(plan(&sel).is_err());
         let conn = op(json!({"op": "connector_account_list", "kind": "svn"})).unwrap();

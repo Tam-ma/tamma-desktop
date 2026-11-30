@@ -324,6 +324,12 @@ export const ar: Record<MessageKey, string> = {
   "handoff.generator": "المولّد",
   "handoff.summary": "الملخص المسلَّم",
 
+  "connectors.unreachable": "تعذّر الاتصال بـ {provider}. تحقق من اتصالك.",
+  "connectors.reconnect": "رفض {provider} الرمز. أعد ربط الحساب.",
+  "connectors.throttled": "بلغت حد الطلبات في {provider}. حاول مجددًا بعد إعادة تعيين الحد.",
+  "connectors.partial": "تعذرت مزامنة بعض بيانات {resource}.",
+  "connectors.changed": "تمت مزامنة {resource}. عدد العناصر المتغيرة: {count}.",
+  "connectors.resource": "المورد المراد مزامنته",
   "connectors.synced": "تمت مزامنة {resource}",
   "connectors.stack.merged": "تم دمج الحزمة (تمت مطابقة {count} أجزاء)",
   "connectors.stack.paused": "توقف دمج الحزمة: {reason}",

@@ -27,7 +27,7 @@ export interface ConnectorAccount {
 }
 
 export interface AccountStatus {
-  probe: { ok: boolean; reason: string | null } | null;
+  probe: { ok: boolean; code?: string; reason: string | null } | null;
   sync: { resource: string; syncedAt: number | null; stale: boolean }[];
   budget: { remaining: number; limit: number } | null;
   mutations: Record<string, number>;
@@ -62,13 +62,22 @@ export function normalizeStatus(raw: unknown): AccountStatus {
   const budget = obj(o["budget"]);
   const mutations: Record<string, number> = {};
   for (const [k, v] of Object.entries(obj(o["mutations"]))) if (typeof v === "number") mutations[k] = v;
+  const resources = new Map<string, AccountStatus["sync"][number]>();
+  for (const cursor of arr(o["sync"])) {
+    const x = obj(cursor);
+    const resource = s(x["resource"]);
+    const parsed = Date.parse(s(x["last_success_at"] ?? x["synced_at"]));
+    const at = Number.isFinite(parsed) ? parsed : null;
+    const previous = resources.get(resource);
+    resources.set(resource, {
+      resource,
+      syncedAt: previous ? (previous.syncedAt === null || at === null ? null : Math.min(previous.syncedAt, at)) : at,
+      stale: !!previous?.stale || b(x["stale"]) || !!x["last_error"] || x["bootstrap_state"] === "in_progress",
+    });
+  }
   return {
-    probe: probe ? { ok: b(probe["ok"]), reason: sOrNull(probe["reason"]) ? redactSecrets(s(probe["reason"])) : null } : null,
-    sync: arr(o["sync"]).map((c) => {
-      const x = obj(c);
-      const at = Date.parse(s(x["synced_at"]));
-      return { resource: s(x["resource"]), syncedAt: Number.isFinite(at) ? at : null, stale: b(x["stale"]) };
-    }),
+    probe: probe ? { ok: b(probe["ok"]), code: s(probe["code"]), reason: sOrNull(probe["reason"]) ? redactSecrets(s(probe["reason"])) : null } : null,
+    sync: [...resources.values()],
     budget: typeof budget["limit"] === "number" ? { remaining: n(budget["remaining"]), limit: n(budget["limit"]) } : null,
     mutations,
   };
@@ -76,7 +85,8 @@ export function normalizeStatus(raw: unknown): AccountStatus {
 
 /** One honest health word per account (never "healthy" without evidence). */
 export function healthOf(a: ConnectorAccount, st: AccountStatus | null): SyncHealth {
-  if (a.authStatus === "expired" || st?.probe?.ok === false) return "expired";
+  if (a.authStatus === "expired" || st?.probe?.code === "CONNECTOR.AUTH.EXPIRED") return "expired";
+  if (st?.probe?.ok === false) return "degraded";
   if (!st) return a.authStatus === "ok" ? "unknown" : "degraded";
   if ((st.mutations["quarantined"] ?? 0) > 0) return "degraded";
   if (st.sync.some((c) => c.stale)) return "stale";
