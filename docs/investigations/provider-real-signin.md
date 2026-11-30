@@ -13,3 +13,5 @@ Line references are against d03eaec0.
 Legacy registries record the driver, creation time and removal time. For rows without an explicit mode, retain the private login if another instance of that driver already existed when this one was added. At equal creation times, registry ID breaks ties. An explicit mode always wins.
 
 When no routing chain matches, the hub checks active, enabled subscription instances in case-insensitive instance ID order. It checks sign-in before dispatch and applies the normal admission policies. The first configured model on the selected account wins. With an empty catalog the official CLI selects its default model. This version of Settings has per-instance model favorites and ordering stored locally, but no global default provider/model setting. Explicit routing chains retain precedence.
+
+On macOS, the same Claude executable and home reported signed out when launched with only the base environment. Adding USER alone restored the CLI's signed-in response and account email. System mode therefore includes the operating system account name as well as account directories.

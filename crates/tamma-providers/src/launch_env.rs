@@ -205,14 +205,21 @@ impl LaunchEnv {
         let system = instance.account_home == crate::registry::AccountHome::System;
         for (k, v) in ambient {
             let ku = upper(k);
-            let session_path = matches!(
+            let account_session = matches!(
                 ku.as_str(),
-                "DISPLAY" | "WAYLAND_DISPLAY" | "DBUS_SESSION_BUS_ADDRESS"
+                "USER"
+                    | "USERNAME"
+                    | "LOGNAME"
+                    | "USERDOMAIN"
+                    | "DISPLAY"
+                    | "WAYLAND_DISPLAY"
+                    | "DBUS_SESSION_BUS_ADDRESS"
             );
             let account_path = ISOLATION_VARS.contains(&ku.as_str())
                 && (!["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME"].contains(&ku.as_str())
                     || Some(ku.as_str()) == instance.driver.profile_env_var());
-            if (BASE_ALLOWLIST.contains(&ku.as_str()) || system && (account_path || session_path))
+            if (BASE_ALLOWLIST.contains(&ku.as_str())
+                || system && (account_path || account_session))
                 && !v.contains('\0')
             {
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
@@ -267,6 +274,7 @@ mod tests {
             ("PATH", "/usr/bin:/bin"),
             ("LANG", "en_US.UTF-8"),
             ("HOME", "/real/home"),
+            ("USER", "local-user"),
             ("ANTHROPIC_API_KEY", "canary-anthropic"),
             ("Anthropic_Api_Key", "canary-mixed"),
             ("OPENAI_API_KEY", "canary-openai"),
@@ -311,6 +319,7 @@ mod tests {
         host.retain(|(k, _)| k != "CLAUDE_CONFIG_DIR");
         host.extend(["USERPROFILE", "APPDATA"].map(|k| (k.to_owned(), "/host".into())));
         let system = LaunchEnv::build(&normal, &profile, &host, None);
+        assert_eq!(system.get("USER"), Some("local-user"));
         assert_eq!(system.get("HOME"), Some("/real/home"));
         assert_eq!(system.get("USERPROFILE"), Some("/host"));
         assert_eq!(system.get("APPDATA"), Some("/host"));
@@ -320,6 +329,7 @@ mod tests {
             .values()
             .all(|v| !v.contains("canary") && !v.contains("evil")));
         let env = LaunchEnv::build(&inst, &profile, &canaries(), None);
+        assert_eq!(env.get("USER"), None);
         let vars = env.vars();
         for (k, v) in vars {
             assert!(!v.contains("canary"), "{k} leaked a canary");
