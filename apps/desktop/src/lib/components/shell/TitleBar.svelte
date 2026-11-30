@@ -57,7 +57,8 @@
     <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Show sidebar · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>
   {/if}
 
-  <div class="flex min-w-0 items-center gap-2.5 overflow-hidden" data-tauri-drag-region>
+  <!-- "deep": the title, branch and icons all drag the window; the Reconnect button still clicks. -->
+  <div class="flex min-w-0 items-center gap-2.5 overflow-hidden" data-tauri-drag-region="deep">
     <span class="max-w-56 shrink-0 truncate text-[13px] font-semibold" title={project?.name} data-tauri-drag-region>{project?.name ?? "No project"}</span>
     {#if project?.branch}
       <span class="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-mono text-xs text-faint" data-testid="branch-pill" title={project.branch} data-tauri-drag-region>
