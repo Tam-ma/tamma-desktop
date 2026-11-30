@@ -68,8 +68,13 @@ describe("ARIA live announcer (D6-6)", () => {
   });
 
   it("announces in Arabic after a locale switch", () => {
-    i18n.setLocale("ar");
-    expect(a.render("decision", { title: "دمج", state: "pending" })).toContain("دمج");
-    i18n.setLocale("en");
+    i18n.setExperimental(["arabic"]);
+    try {
+      i18n.setLocale("ar");
+      expect(a.render("decision", { title: "دمج", state: "pending" })).toContain("دمج");
+    } finally {
+      i18n.setExperimental([]);
+      i18n.setLocale("en");
+    }
   });
 });

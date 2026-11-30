@@ -50,7 +50,7 @@ describe("NativeTransport", () => {
     expect(c.source).toBe("tammad");
     expect(t.isLive).toBe(true);
     await t.subscribe(() => {});
-    expect(calls).toEqual(["daemon_status", "subscribe", "daemon_attach"]);
+    expect(calls).toEqual(["daemon_status", "shell_info", "subscribe", "daemon_attach"]);
     await t.request("daemon_call", {
       op: { op: "lawh_decision_answer", decision_id: "dc_1", revision: 1, option_id: "accept", expected_seq: 0 },
     });

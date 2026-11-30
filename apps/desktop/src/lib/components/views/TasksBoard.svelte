@@ -39,6 +39,11 @@
       .slice()
       .sort((a, b) => RANK[a.priority] - RANK[b.priority]),
   );
+  const SOURCE_LABEL: Record<TaskItem["source"], string> = { linear: "Linear", github: "GitHub", jira: "Jira" };
+  const sourcesLabel = $derived(
+    [...new Set(tasks.map((t) => SOURCE_LABEL[t.source] ?? t.source))].join(", "),
+  );
+  const issueUnit = $derived(tasks.length === 1 ? i18n.t("tasks.issueSingular") : i18n.t("tasks.issuePlural"));
   const milestones = $derived(daemon.state.milestones.filter((m) => scope === "all" || m.projectId === daemon.state.activeProjectId));
   const projectName = (id: string | null) => daemon.state.projects.find((p) => p.id === id)?.name ?? null;
 
@@ -77,7 +82,11 @@
       <button type="button" class="h-7 rounded-md px-3 text-xs font-medium {scope === 'all' ? 'bg-raised' : 'text-muted hover:text-fg'}" aria-pressed={scope === "all"} onclick={() => (scope = "all")}>All projects</button>
       <button type="button" class="h-7 rounded-md px-3 text-xs font-medium {scope === 'project' ? 'bg-raised' : 'text-muted hover:text-fg'}" aria-pressed={scope === "project"} onclick={() => (scope = "project")}>{daemon.activeProject?.name ?? "This project"}</button>
     </div>
-    <span class="text-xs text-muted">{tasks.length} issue{tasks.length === 1 ? "" : "s"} · synced from Linear</span>
+    <span class="text-xs text-muted" data-testid="tasks-summary">
+      {sourcesLabel
+        ? i18n.t("tasks.syncedFrom", { count: tasks.length, unit: issueUnit, sources: sourcesLabel })
+        : i18n.t("tasks.countOnly", { count: tasks.length, unit: issueUnit })}
+    </span>
     <button type="button" class="btn btn-sm ms-auto" onclick={() => ui.showSettings("connectors")} data-testid="open-connectors"><Icon name="branch" size={13} />{i18n.t("palette.connectors")}</button>
   </div>
 
@@ -96,8 +105,12 @@
   {#if error}<p class="rounded-lg bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">{error}</p>{/if}
 
   {#if daemon.state.tasks.length === 0}
-    <div class="card p-8 text-center text-sm text-muted">
-      {daemon.isLive ? "No issues have been synced yet." : "No tasks."}
+    <div class="card flex flex-col items-center gap-2 p-8 text-center text-sm text-muted" data-testid="tasks-empty">
+      <p class="font-semibold text-fg">{i18n.t("tasks.emptyTitle")}</p>
+      <p class="max-w-sm text-xs text-muted">{i18n.t("tasks.emptyBody")}</p>
+      <button type="button" class="btn btn-sm mt-1" onclick={() => ui.showSettings("connectors")} data-testid="tasks-connect">
+        <Icon name="branch" size={13} />{i18n.t("tasks.connectAction")}
+      </button>
     </div>
   {:else}
     <div class="grid min-w-0 grid-cols-[repeat(5,minmax(13rem,1fr))] gap-3 overflow-x-auto pb-2">

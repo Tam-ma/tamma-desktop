@@ -141,6 +141,108 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     expect(request.mock.calls).toEqual([["daemon_call", { op: { op: "thread_send", thread_id: "child", text: "hello" } }]]);
   });
 
+  it("preserves the first and subsequent messages of a new conversation through the real reactive $state store", async () => {
+    const store = new DaemonStore();
+    const t = new FakeTransport();
+    await store.start(t);
+    t.sink?.({ kind: "tammad.events", reset: true, highWater: "0", events: [] });
+    store.flushNow();
+
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "1",
+      events: [
+        {
+          seq: "1",
+          event_id: "e-1",
+          type: "ORC.MESSAGE.SUBMITTED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:00Z",
+          correlation_id: "c-1",
+          payload: { projectId: "fresh", text: "Fix pageCount bug", author: "you" },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.state.activeProjectId).toBe("fresh");
+    expect(store.activeThread.map((m) => (m.kind === "message" ? `${m.role}:${m.text}` : m.kind))).toEqual([
+      "user:Fix pageCount bug",
+    ]);
+
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "2",
+      events: [
+        {
+          seq: "2",
+          event_id: "e-2",
+          type: "ORC.MESSAGE.APPENDED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:07Z",
+          correlation_id: "c-1",
+          payload: { projectId: "fresh", text: "I will inspect the test suite.", author: "Tamma" },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.activeThread.map((m) => (m.kind === "message" ? `${m.role}:${m.text}` : m.kind))).toEqual([
+      "user:Fix pageCount bug",
+      "orc:I will inspect the test suite.",
+    ]);
+    store.stop();
+  });
+
+  it("counts PROVIDER_RUN.FINISH.SUCCEEDED rows with empty model names in reactive usage state", async () => {
+    const store = new DaemonStore();
+    const t = new FakeTransport();
+    await store.start(t);
+    t.sink?.({ kind: "tammad.events", reset: true, highWater: "0", events: [] });
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "1",
+      events: [
+        {
+          seq: "1",
+          event_id: "u-1",
+          type: "PROVIDER_RUN.FINISH.SUCCEEDED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:00Z",
+          correlation_id: "c-u1",
+          payload: {
+            workflowId: "wf-1",
+            accountId: "claude:default",
+            model: "",
+            usage: {
+              input_tokens: 28,
+              output_tokens: 4520,
+              cached_input_tokens: 334000,
+              cache_write_input_tokens: 61000,
+              reasoning_tokens: 0,
+            },
+          },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.state.usage).toHaveLength(1);
+    expect(store.state.usage[0]).toMatchObject({
+      provider: "claude",
+      account: "claude:default",
+      model: "Default model",
+      input: 28,
+      output: 4520,
+      cacheRead: 334000,
+      cacheWrite: 61000,
+    });
+    store.stop();
+  });
+
   it("sends orc messages as commands rather than optimistic rows", async () => {
     const store = new DaemonStore();
     const t = new FakeTransport();

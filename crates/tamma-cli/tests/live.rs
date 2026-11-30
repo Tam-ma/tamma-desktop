@@ -37,7 +37,7 @@ async fn status_ping_and_daemon_status() {
     assert_eq!(v["inbox"]["pending"], 1);
     assert_eq!(v["workflows"]["total"], 2);
     assert_eq!(v["providers"]["total"], 1);
-    assert_eq!(v["autonomy"]["value"], 85);
+    assert_eq!(v["autonomy"]["value"], 75);
     assert_eq!(v["autonomy"]["source"], "default");
 
     let out = tamma_async(home.path(), &["status"]).await;
@@ -153,13 +153,22 @@ async fn dial_accounts_and_threads() {
     seed(&mut client(&daemon).await).await;
 
     let out = tamma_async(home.path(), &["dial", "--json"]).await;
-    assert_eq!(stdout_json(&out)["autonomy"]["value"], 85);
+    assert_eq!(stdout_json(&out)["autonomy"]["value"], 75);
+    assert_eq!(stdout_json(&out)["autonomy"]["source"], "default");
+    let st = tamma_async(home.path(), &["status", "--json"]).await;
+    assert_eq!(stdout_json(&st)["autonomy"]["value"], 75);
     let out = tamma_async(home.path(), &["dial", "92", "--json"]).await;
     assert_eq!(code(&out), 0);
     let v = stdout_json(&out);
     assert_eq!(v["updated"], true);
     assert_eq!(v["autonomy"]["value"], 92);
     assert_eq!(v["autonomy"]["source"], "daemon");
+    // governance.dial.get agrees with CLI dial and status.
+    let mut g = client(&daemon).await;
+    let gov = g.call("governance.dial.get", json!({})).await.unwrap();
+    assert_eq!(gov["value"], 92);
+    let st2 = tamma_async(home.path(), &["status", "--json"]).await;
+    assert_eq!(stdout_json(&st2)["autonomy"]["value"], 92);
     let out = tamma_async(
         home.path(),
         &["dial", "75", "--document-type", "prd", "--json"],
@@ -361,7 +370,7 @@ async fn subscription_streams_and_recovers() {
             NetEvent::Events { events, .. } => {
                 delta_seen |= events
                     .iter()
-                    .any(|e| e.event_type.as_str() == "ACTION.POLICY.UPDATED");
+                    .any(|e| e.event_type.as_str() == "POLICY.AUTONOMY.CHANGED");
             }
             _ => unreachable!(),
         }
@@ -550,6 +559,53 @@ async fn untrusted_payloads_are_redacted_and_escaped() {
     let out = tamma_async(home.path(), &["inbox", "approve", "nope\u{1b}[2J"]).await;
     assert_eq!(code(&out), 6);
     assert!(!out.stderr.contains(&0x1b));
+
+    // #7: `tamma logs --json` keeps valid JSON (string "[REDACTED]", never bare [REDACTED])
+    // even when events contain numeric `*_tokens` fields.
+    submit(
+        &mut c,
+        "PROVIDER_RUN.FINISH.SUCCEEDED",
+        json!({
+            "workflowId": "wf-x",
+            "accountId": "claude:default",
+            "model": "",
+            "usage": {
+                "input_tokens": 28,
+                "output_tokens": 4520,
+                "cached_input_tokens": 334000,
+                "cache_write_input_tokens": 61000
+            }
+        }),
+        json!([{"key": "workflowId", "value": "wf-x"}]),
+    )
+    .await;
+    let logs = tamma_async(home.path(), &["logs", "--json"]).await;
+    assert_eq!(code(&logs), 0);
+    let parsed_logs = stdout_json(&logs);
+    let finish = parsed_logs["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "PROVIDER_RUN.FINISH.SUCCEEDED")
+        .expect("finish event in logs");
+    assert!(
+        finish["payload"].is_object(),
+        "payload must remain a JSON object: {finish}"
+    );
+    assert_eq!(finish["payload"]["usage"]["input_tokens"], "[REDACTED]");
+    assert_eq!(finish["payload"]["usage"]["output_tokens"], "[REDACTED]");
+
+    // #3: `tamma cost` reads real budget totals instead of printing "unavailable".
+    let cost_out = tamma_async(home.path(), &["cost"]).await;
+    assert_eq!(code(&cost_out), 0);
+    let cost_human = String::from_utf8_lossy(&cost_out.stdout);
+    assert!(
+        !cost_human.contains("unavailable"),
+        "tamma cost printed unavailable:\n{cost_human}"
+    );
+    assert!(cost_human.contains("actual"), "{cost_human}");
+    assert!(cost_human.contains("estimated"), "{cost_human}");
+    assert!(cost_human.contains("imputed"), "{cost_human}");
 
     daemon.shutdown().await;
 }

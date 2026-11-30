@@ -136,7 +136,7 @@ function at(ev: StoredEvent): number {
 function ensureProject(state: DaemonState, id: string, name?: string | null): Project {
   let p = state.projects.find((x) => x.id === id);
   if (!p) {
-    p = {
+    state.projects.push({
       id,
       name: name ?? id,
       scratch: false,
@@ -147,16 +147,16 @@ function ensureProject(state: DaemonState, id: string, name?: string | null): Pr
       activeSubThreads: 0,
       pendingDecisions: 0,
       completed: false,
-    };
-    state.projects.push(p);
+    });
     if (state.activeProjectId === null) state.activeProjectId = id;
+    p = state.projects[state.projects.length - 1]!;
   }
   return p;
 }
 
 export function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
   ensureProject(state, projectId);
-  state.threads[projectId] ??= [];
+  if (!state.threads[projectId]) state.threads[projectId] = [];
   const thread = state.threads[projectId];
   const i = thread.findIndex((x) => x.id === item.id);
   if (i >= 0) thread[i] = item;
@@ -181,7 +181,7 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
   if (!id) return null;
   let a = state.accounts.find((x) => x.id === id);
   if (!a) {
-    a = {
+    state.accounts.push({
       id,
       provider: str(p, "provider") ?? id,
       account: str(p, "account") ?? "",
@@ -191,8 +191,8 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
       passive: { pct: null, resetsAt: null, observedAt: null },
       planCap: null,
       models: [],
-    };
-    state.accounts.push(a);
+    });
+    a = state.accounts[state.accounts.length - 1]!;
   }
   a.provider = str(p, "provider") ?? a.provider;
   if ("vendor" in p && "billing" in p) {
@@ -572,6 +572,23 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const title = str(p, "title");
       if (!id || !projectId || !title) return;
       const existing = decision(state, id);
+      const isTask = p["source"] === "task" || id.startsWith("task-");
+      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation"] as const);
+      const rev = num(p, "revision");
+      const subject = p["subject"] && typeof p["subject"] === "object" && !Array.isArray(p["subject"]) ? (p["subject"] as Payload) : null;
+      const doc = p["document"] && typeof p["document"] === "object" && !Array.isArray(p["document"]) ? (p["document"] as Payload) : null;
+      const docId =
+        (doc ? str(doc, "id") : null) ??
+        (subject && str(subject, "kind") === "document" ? str(subject, "id") : null) ??
+        existing?.documentId ??
+        null;
+      const docType = (doc ? str(doc, "type") : null) ?? existing?.documentType ?? null;
+      const rawBody = doc?.["body"];
+      const docBody =
+        rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+          ? (rawBody as Record<string, unknown>)
+          : (existing?.documentBody ?? null);
+      const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const d: LawhDecision = {
         id,
         projectId,
@@ -584,10 +601,18 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         options: options(p["options"]),
         myVote: existing?.myVote ?? null,
         lockedOption: existing?.lockedOption ?? null,
+        source: isTask ? "task" : (existing?.source ?? "lawh"),
+        ...(taskKind ? { taskKind } : existing?.taskKind ? { taskKind: existing.taskKind } : {}),
+        ...(isTask ? { taskRevision: rev !== null && rev >= 1 ? Math.trunc(rev) : (existing?.taskRevision ?? 1) } : {}),
+        ...(workflowId ? { workflowId } : {}),
+        ...(docId ? { documentId: docId } : {}),
+        ...(docType ? { documentType: docType } : {}),
+        ...(docBody ? { documentBody: docBody } : {}),
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);
-      ensureProject(state, projectId);
+      const proj = ensureProject(state, projectId);
+      proj.pendingDecisions = state.decisions.filter((x) => x.projectId === projectId && x.status === "pending").length;
       pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title, severity: d.severity, at: d.at });
       if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
       return;
@@ -598,6 +623,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d || !optionId || !d.options.some((o) => o.id === optionId)) return;
       d.lockedOption = optionId;
       d.status = "decided";
+      const proj = state.projects.find((x) => x.id === d.projectId);
+      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
       return;
     }
     case "READING_ROOM.DECISION.REVISED": {
@@ -734,9 +761,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Live Usage history: one row per completed provider turn.
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
-      const model = str(p, "model");
-      if (!usage || !account || !model) return;
+      if (!usage || !account) return;
+      const model = str(p, "model") ?? "Default model";
       const cached = num(usage, "cached_input_tokens") ?? 0;
+      const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
       state.usage.push({
         id: ev.event_id || ev.seq,
         at: at(ev),
@@ -748,7 +776,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         input: num(usage, "input_tokens") ?? 0,
         output: (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0),
         cacheRead: cached,
-        cacheWrite: 0,
+        cacheWrite,
         speed: "standard",
         session: str(p, "workflowId") ?? ev.correlation_id,
       });

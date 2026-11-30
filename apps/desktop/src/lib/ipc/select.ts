@@ -44,7 +44,11 @@ export class NativeTransport implements Transport {
   }
 
   async connect(): Promise<ConnectionInfo> {
-    const status = await this.shell.request("daemon_status", {});
+    const [status, shellInfo] = await Promise.all([
+      this.shell.request("daemon_status", {}),
+      this.shell.request("shell_info", {}).catch(() => null),
+    ]);
+    const experimental = Array.isArray(shellInfo?.experimental) ? shellInfo.experimental : [];
     if (status.connected && status.daemon) {
       this.live = true;
       return {
@@ -53,6 +57,7 @@ export class NativeTransport implements Transport {
         handshake: liveHandshake(status.daemon),
         daemonStatus: status,
         note: `Connected · Tamma ${status.daemon.version}`,
+        experimental,
       };
     }
     this.live = false;
@@ -69,6 +74,7 @@ export class NativeTransport implements Transport {
       },
       daemonStatus: status,
       note: status.reason ?? "Tamma is offline",
+      experimental,
     };
   }
 

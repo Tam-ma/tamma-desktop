@@ -116,8 +116,10 @@ export interface PendingApproval {
   turnId: string;
   requestId: string;
   toolName: string;
-  /** A short, single-line rendering of the tool input (never the raw object). */
+  /** A short, single-line summary used only when the prompt is collapsed. */
   summary: string;
+  /** The complete, untruncated command or tool arguments so the operator can inspect everything before approving. */
+  detail: string;
   expiresAt: number | null;
 }
 
@@ -166,6 +168,38 @@ export function summarizeInput(input: unknown): string {
   }
 }
 
+/** Full, untruncated rendering of tool input for operator inspection before approval. */
+export function formatApprovalInput(input: unknown): string {
+  if (input === null || input === undefined) return "";
+  if (typeof input === "string") return input;
+  if (typeof input === "object" && !Array.isArray(input)) {
+    const v = input as Record<string, unknown>;
+    const command = typeof v["command"] === "string" ? v["command"] : null;
+    if (command !== null && command.length > 0) {
+      const args = Array.isArray(v["args"])
+        ? v["args"].filter((a): a is string => typeof a === "string")
+        : [];
+      const fullCmd = args.length ? `${command} ${args.join(" ")}` : command;
+      const extras: string[] = [];
+      for (const [k, val] of Object.entries(v)) {
+        if (k === "command" || k === "args" || val === null || val === undefined || val === "") continue;
+        if (typeof val === "string") extras.push(`${k}: ${val}`);
+        else if (typeof val === "number" || typeof val === "boolean") extras.push(`${k}: ${val}`);
+      }
+      return extras.length ? `${fullCmd}\n\n${extras.join("\n")}` : fullCmd;
+    }
+    for (const key of ["file_path", "path", "url", "query", "pattern"]) {
+      const x = v[key];
+      if (typeof x === "string" && x.length > 0 && Object.keys(v).length === 1) return x;
+    }
+  }
+  try {
+    return JSON.stringify(input, null, 2);
+  } catch {
+    return String(input);
+  }
+}
+
 export function normalizeTurnPage(raw: unknown): TurnPage {
   const v = obj(raw);
   const turnId = s(v["turn_id"]);
@@ -186,7 +220,9 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const req = obj(p["request"]);
       const requestId = s(req["request_id"]);
       if (!requestId) return [];
-      return [{ turnId, requestId, toolName: s(req["tool_name"], "tool"), summary: summarizeInput(req["input"]), expiresAt: nOrNull(p["expires_at_ms"]) }];
+      const summary = summarizeInput(req["input"]);
+      const detail = formatApprovalInput(req["input"]) || summary;
+      return [{ turnId, requestId, toolName: s(req["tool_name"], "tool"), summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }

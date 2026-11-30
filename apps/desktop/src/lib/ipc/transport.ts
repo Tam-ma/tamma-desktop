@@ -12,6 +12,8 @@ export interface ConnectionInfo {
   handshake: ServerHello;
   daemonStatus: DaemonStatus | null;
   note: string;
+  /** Host-supplied read-only experimental launch flags (e.g. `["arabic"]`). */
+  experimental?: string[];
 }
 
 /**

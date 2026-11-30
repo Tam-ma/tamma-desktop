@@ -849,6 +849,81 @@ pub async fn quotas(ctx: &Ctx, args: &QuotasArgs) -> Result<Outcome, CliError> {
 /// Cost bucket names in the 3-bucket ledger.
 pub const COST_BUCKETS: [&str; 3] = ["actual", "estimated", "imputed"];
 
+const COST_BUCKET_KEYS: [(&str, &str); 3] = [
+    ("actual", "actual_usd"),
+    ("estimated", "estimated_usd"),
+    ("imputed", "imputed_subscription_value_usd"),
+];
+
+fn format_micros_usd(m: i64) -> String {
+    let sign = if m < 0 { "-" } else { "" };
+    let a = m.unsigned_abs();
+    format!("{sign}{}.{:06}", a / 1_000_000, a % 1_000_000)
+}
+
+pub(crate) fn format_cost_human(v: &Value) -> String {
+    let mut human = String::new();
+    for (label, wire) in COST_BUCKET_KEYS {
+        let amount = v
+            .pointer(&format!("/totals/{wire}/usd"))
+            .or_else(|| v.pointer(&format!("/spend/{label}/usd")))
+            .or_else(|| v.pointer(&format!("/{label}/usd")))
+            .and_then(Value::as_str)
+            .map(|s| {
+                if s.starts_with('$') {
+                    s.to_owned()
+                } else {
+                    format!("${s}")
+                }
+            })
+            .unwrap_or_else(|| "unavailable".to_owned());
+        let _ = writeln!(human, "{label:<10} {amount}");
+    }
+    let budgets = array(v, "budgets");
+    if !budgets.is_empty() {
+        let rows: Vec<Value> = budgets
+            .into_iter()
+            .map(|b| {
+                let inner = b.get("budget").unwrap_or(&b);
+                let cap = inner
+                    .get("hard_limit_micros")
+                    .and_then(Value::as_i64)
+                    .map(|m| format!("${}", format_micros_usd(m)))
+                    .or_else(|| {
+                        b.get("cap_usd")
+                            .or_else(|| b.get("limit_usd"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "-".to_owned());
+                let spent = b
+                    .get("spent_usd")
+                    .and_then(Value::as_str)
+                    .map(|s| format!("${s}"))
+                    .or_else(|| b.get("state").or_else(|| b.get("status")).and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| "-".to_owned());
+                json!({
+                    "scope": inner.get("scope").or_else(|| b.get("scope")),
+                    "period": inner.get("period").or_else(|| b.get("period")).or_else(|| b.get("window")),
+                    "cap": cap,
+                    "spent": spent,
+                })
+            })
+            .collect();
+        human.push_str(&table_of(
+            &rows,
+            &[
+                ("SCOPE", &["scope"]),
+                ("PERIOD", &["period"]),
+                ("CAP", &["cap"]),
+                ("SPENT", &["spent"]),
+            ],
+            "",
+        ));
+    }
+    human.trim_end().to_owned()
+}
+
 pub async fn cost(ctx: &Ctx, args: &CostArgs) -> Result<Outcome, CliError> {
     let mut s = ctx.session().await?;
     require(&s, "providers", "`tamma cost`")?;
@@ -857,32 +932,11 @@ pub async fn cost(ctx: &Ctx, args: &CostArgs) -> Result<Outcome, CliError> {
         p["scope"] = json!(sc);
     }
     let v = format::redacted(&s.client.call("provider.budget.status", p).await?);
-    let mut human = String::new();
-    for bucket in COST_BUCKETS {
-        let amount = v
-            .pointer(&format!("/spend/{bucket}/usd"))
-            .or_else(|| v.pointer(&format!("/{bucket}/usd")))
-            .and_then(Value::as_str)
-            .unwrap_or("unavailable");
-        let _ = writeln!(human, "{bucket:<10} {amount}");
-    }
-    let budgets = array(&v, "budgets");
-    if !budgets.is_empty() {
-        human.push_str(&table_of(
-            &budgets,
-            &[
-                ("SCOPE", &["scope"]),
-                ("PERIOD", &["period", "window"]),
-                ("CAP", &["cap_usd", "limit_usd"]),
-                ("STATE", &["state", "status"]),
-            ],
-            "",
-        ));
-    }
+    let human = format_cost_human(&v);
     Ok(Outcome::ok(
         "cost",
         json!({"buckets": COST_BUCKETS, "budget": v}),
-        human.trim_end().to_owned(),
+        human,
     ))
 }
 
@@ -1550,5 +1604,32 @@ mod tests {
         assert_eq!(RespondOption::Revise.wire(), "request_revision");
         assert_eq!(RespondOption::Reject.wire(), "reject");
         assert_eq!(RespondOption::Escalate.wire(), "escalate");
+    }
+
+    #[test]
+    fn format_cost_human_reads_budget_status_totals_and_budgets() {
+        let payload = json!({
+            "currency": "USD",
+            "totals": {
+                "actual_usd": { "micros": 1250000, "usd": "1.250000" },
+                "estimated_usd": { "micros": 0, "usd": "0.000000" },
+                "imputed_subscription_value_usd": { "micros": 420000, "usd": "0.420000" }
+            },
+            "budgets": [
+                {
+                    "budget": { "scope": "global", "period": "monthly", "hard_limit_micros": 50000000 },
+                    "spent_usd": "1.250000"
+                }
+            ]
+        });
+        let human = format_cost_human(&payload);
+        assert!(
+            !human.contains("unavailable"),
+            "unexpected unavailable:\n{human}"
+        );
+        assert!(human.contains("actual     $1.250000"), "{human}");
+        assert!(human.contains("estimated  $0.000000"), "{human}");
+        assert!(human.contains("imputed    $0.420000"), "{human}");
+        assert!(human.contains("$50.000000"), "{human}");
     }
 }

@@ -58,13 +58,27 @@ fn bearer_pattern() -> &'static Regex {
     })
 }
 
+/// Returns whether a field/key name matches the sensitive credential key pattern.
+pub fn is_sensitive_key(key: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)",
+        )
+        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    });
+    re.is_match(key)
+}
+
 fn sensitive_key_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         // "key": "value" (JSON) and key=value (logfmt / env) for sensitive key names. JSON
         // log lines escape inner quotes, so match both `"` and `\"` delimiters.
+        // Exclude `{`, `[`, `]` from the unquoted value branch so structured JSON containers
+        // are left intact for inner-field scrubbing.
         Regex::new(
-            r#"(?i)((?:\\?")?[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*(?:\\?")?\s*[:=]\s*)(\\?"(?:[^"\\]|\\[^"])*\\?"|[^\s,}&]+)"#,
+            r#"(?i)((?:\\?")?[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*(?:\\?")?\s*[:=]\s*)(\\?"(?:[^"\\]|\\[^"])*\\?"|[^\s,}&{\[\]]+)"#,
         )
         .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
     })
@@ -80,15 +94,22 @@ pub fn redact(input: &str) -> String {
         .into_owned();
     out = sensitive_key_pattern()
         .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
             let value = &caps[2];
             let quote = if value.starts_with("\\\"") {
                 "\\\""
             } else if value.starts_with('"') {
                 "\""
             } else {
-                ""
+                // Keep JSON valid when replacing an unquoted scalar (number/bool/null)
+                // under a quoted JSON key by emitting a quoted string `"[REDACTED]"`.
+                match prefix.trim_end().strip_suffix(':') {
+                    Some(key_part) if key_part.trim_end().ends_with("\\\"") => "\\\"",
+                    Some(key_part) if key_part.trim_end().ends_with('"') => "\"",
+                    _ => "",
+                }
             };
-            format!("{}{quote}{REDACTED}{quote}", &caps[1])
+            format!("{prefix}{quote}{REDACTED}{quote}")
         })
         .into_owned();
     for re in token_patterns() {
@@ -162,6 +183,30 @@ mod tests {
         let out = redact(env);
         assert!(!out.contains("xxxxxxxxxxxx"));
         assert!(out.contains("PATH=/bin"));
+    }
+
+    #[test]
+    fn keeps_json_valid_for_unquoted_sensitive_values_and_containers() {
+        let line = r#"{"usage":{"input_tokens":28,"output_tokens":4520,"cached_input_tokens":334000},"token":12345,"credentials":{"api_key":"secret123","ok":true}}"#;
+        let out = redact(line);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{out}"));
+        assert_eq!(parsed["usage"]["input_tokens"], REDACTED);
+        assert_eq!(parsed["usage"]["output_tokens"], REDACTED);
+        assert_eq!(parsed["usage"]["cached_input_tokens"], REDACTED);
+        assert_eq!(parsed["token"], REDACTED);
+        assert_eq!(parsed["credentials"]["api_key"], REDACTED);
+        assert_eq!(parsed["credentials"]["ok"], true);
+
+        let escaped = r#"{"msg":"{\"input_tokens\":28,\"api_key\":\"abc\"}"}"#;
+        let out_escaped = redact(escaped);
+        let parsed_outer: serde_json::Value = serde_json::from_str(&out_escaped)
+            .unwrap_or_else(|e| panic!("invalid outer JSON: {e}\n{out_escaped}"));
+        let inner = parsed_outer["msg"].as_str().unwrap();
+        let parsed_inner: serde_json::Value = serde_json::from_str(inner)
+            .unwrap_or_else(|e| panic!("invalid inner JSON: {e}\n{inner}"));
+        assert_eq!(parsed_inner["input_tokens"], REDACTED);
+        assert_eq!(parsed_inner["api_key"], REDACTED);
     }
 
     #[test]

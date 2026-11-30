@@ -256,6 +256,19 @@ export function formatCountdown(ms: number): string {
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
+/**
+ * Elapsed time since a past check, or `null` when under one minute ("just now").
+ * Avoids awkward phrases like "Checked now ago" or "Checked 0m ago".
+ */
+export function formatElapsed(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms < 60_000) return null;
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 48) return `${hours}h ${mins % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
 export interface ContextWindow {
   usedTokens: number;
   limitTokens: number;

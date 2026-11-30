@@ -321,6 +321,12 @@ export class DemoOps {
           status: "planned",
           created_at_ms: this.now(),
         };
+      case "document_get":
+        return { envelope: { documentId: op.document_id, documentType: "plan", revision: 1, body: {} } };
+      case "task_inbox":
+        return { tasks: [], pending_count: 0 };
+      case "task_respond":
+        return { task: { task_id: op.task_id, state: op.response === "escalate" ? "pending" : "resolved", revision: op.expected_revision + 1, response: { decision: op.response } }, resumed: op.response !== "escalate" };
       case "document_list":
       case "document_lineage":
       case "connector_account_list":

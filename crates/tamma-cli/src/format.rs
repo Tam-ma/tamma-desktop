@@ -49,14 +49,27 @@ pub fn clean(s: &str) -> String {
     sanitize(s, false)
 }
 
-/// Scrubs secrets from any JSON value before it leaves the process (design §11).
+/// Scrubs secrets from any JSON value structurally before it leaves the process (design §11),
+/// preserving valid JSON shape (redacted values are always JSON strings `"[REDACTED]"`).
 pub fn redacted(value: &serde_json::Value) -> serde_json::Value {
-    let raw = value.to_string();
-    let scrubbed = tamma_core::redact::redact(&raw);
-    if scrubbed == raw {
-        value.clone()
-    } else {
-        serde_json::from_str(&scrubbed).unwrap_or(serde_json::Value::String(scrubbed))
+    match value {
+        Value::String(s) => Value::String(tamma_core::redact::redact(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redacted).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let scrubbed = match v {
+                        Value::Object(_) | Value::Array(_) => redacted(v),
+                        _ if tamma_core::redact::is_sensitive_key(k) => {
+                            Value::String(tamma_core::redact::REDACTED.to_owned())
+                        }
+                        _ => redacted(v),
+                    };
+                    (k.clone(), scrubbed)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -211,6 +224,34 @@ mod tests {
         let v = redacted(&json!({"access_token": "abc123secretvalue", "ok": 1}));
         assert!(!v.to_string().contains("abc123secretvalue"));
         assert_eq!(v["ok"], 1);
+    }
+
+    #[test]
+    fn redacted_preserves_valid_json_structure_with_token_fields() {
+        let payload = json!({
+            "workflowId": "wf-1",
+            "accountId": "claude:default",
+            "model": "",
+            "usage": {
+                "input_tokens": 28,
+                "output_tokens": 4520,
+                "cached_input_tokens": 334000,
+                "cache_write_input_tokens": 61000
+            },
+            "credentials": {"api_key": "hunter2", "active": true}
+        });
+        let scrubbed = redacted(&payload);
+        assert!(
+            scrubbed.is_object(),
+            "must stay structured JSON: {scrubbed}"
+        );
+        let serialized = scrubbed.to_string();
+        let reparsed: Value = serde_json::from_str(&serialized).expect("must be valid JSON");
+        assert_eq!(reparsed["usage"]["input_tokens"], "[REDACTED]");
+        assert_eq!(reparsed["usage"]["output_tokens"], "[REDACTED]");
+        assert_eq!(reparsed["credentials"]["api_key"], "[REDACTED]");
+        assert_eq!(reparsed["credentials"]["active"], true);
+        assert_eq!(reparsed["workflowId"], "wf-1");
     }
 
     #[test]

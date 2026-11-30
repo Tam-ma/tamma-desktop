@@ -5,9 +5,10 @@
   requested when it mounts.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { usage } from "../../stores/usage.svelte";
-  import { formatCountdown } from "../../usage/limits";
+  import { formatElapsed } from "../../usage/limits";
   import ContextBar from "./ContextBar.svelte";
   import PoolCard from "./PoolCard.svelte";
 
@@ -30,7 +31,14 @@
     <div class="rounded-xl border border-line bg-surface-2 p-2.5"><ContextBar context={daemon.state.context} /></div>
   {/if}
   <p class="text-2xs text-faint">
-    {usage.loading ? "Checking limits…" : usage.checkedAt ? `Checked ${formatCountdown(now - usage.checkedAt)} ago` : "From the event stream (no snapshot yet)"}
+    {#if usage.loading}
+      Checking limits…
+    {:else if usage.checkedAt}
+      {@const elapsed = formatElapsed(now - usage.checkedAt)}
+      {elapsed ? i18n.t("usage.checkedAgo", { time: elapsed }) : i18n.t("usage.checkedJustNow")}
+    {:else}
+      Not checked yet
+    {/if}
     {#if usage.error}<span class="text-warn"> · {usage.error}</span>{/if}
   </p>
 </div>

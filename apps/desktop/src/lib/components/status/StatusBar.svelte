@@ -136,9 +136,11 @@
   <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" aria-label={i18n.t("history.title")} onclick={() => { ui.rememberFocus(); reversible.historyOpen = true; }} data-testid="history-button">
     <Icon name="rotateCcw" size={13} /><span class="font-mono tabular-nums">{reversible.history.length}</span>
   </button>
-  <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" aria-label={i18n.t("status.language", { lang: i18n.t(i18n.locale === "en" ? "prefs.lang.ar" : "prefs.lang.en") })} onclick={toggleLocale} data-testid="locale-toggle">
-    <Icon name="languages" size={13} />{i18n.locale === "en" ? "EN" : "AR"}
-  </button>
+  {#if i18n.availableLocales.length > 1}
+    <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" aria-label={i18n.t("status.language", { lang: i18n.t(i18n.locale === "en" ? "prefs.lang.ar" : "prefs.lang.en") })} onclick={toggleLocale} data-testid="locale-toggle">
+      <Icon name="languages" size={13} />{i18n.locale === "en" ? "EN" : "AR"}
+    </button>
+  {/if}
 </footer>
 
 {#if ui.policyToast}

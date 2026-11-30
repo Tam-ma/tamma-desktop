@@ -4736,6 +4736,7 @@ dependencies = [
  "serde_json",
  "tamma-core",
  "tamma-providers",
+ "tamma-workflows",
  "tammad",
  "tauri",
  "tauri-build",

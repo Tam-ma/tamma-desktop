@@ -67,16 +67,38 @@ function safeStorage(): Storage | null {
 
 export class I18nStore {
   locale = $state<Locale>("en");
+  experimental = $state<readonly string[]>([]);
+  arabicEnabled = $derived(this.experimental.includes("arabic"));
+  availableLocales = $derived<readonly Locale[]>(this.arabicEnabled ? LOCALES : ["en"]);
   dir = $derived<Direction>(directionOf(this.locale));
 
-  constructor(private readonly storage: Storage | null = safeStorage()) {
+  constructor(
+    private readonly storage: Storage | null = safeStorage(),
+    experimental: readonly string[] = [],
+  ) {
+    this.setExperimental(experimental);
+  }
+
+  /**
+   * Applies the host-supplied read-only experimental flag set.
+   * When `"arabic"` is disabled (the default), a saved `"ar"` locale is ignored
+   * and coerced to English/LTR.
+   */
+  setExperimental(flags: readonly string[]): void {
+    const next = [...new Set(flags.map((f) => f.trim().toLowerCase()).filter(Boolean))];
+    this.experimental = next;
+    const allowArabic = next.includes("arabic");
     let saved: string | null = null;
     try {
       saved = this.storage?.getItem(LOCALE_STORAGE_KEY) ?? null;
     } catch {
       saved = null;
     }
-    if (saved === "en" || saved === "ar") this.locale = saved;
+    if (!allowArabic) {
+      this.locale = "en";
+    } else if (saved === "ar" || saved === "en") {
+      this.locale = saved;
+    }
     this.apply();
   }
 
@@ -87,7 +109,7 @@ export class I18nStore {
   }
 
   setLocale(locale: Locale): void {
-    if (!LOCALES.includes(locale)) return;
+    if (!this.availableLocales.includes(locale)) return;
     this.locale = locale;
     try {
       this.storage?.setItem(LOCALE_STORAGE_KEY, locale);

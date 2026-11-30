@@ -42,6 +42,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 tammad = { path = "../../../crates/tammad" }
 tamma-providers = { path = "../../../crates/tamma-providers" }
+tamma-workflows = { path = "../../../crates/tamma-workflows" }
 tempfile = "3"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt", "rt-multi-thread"] }
 

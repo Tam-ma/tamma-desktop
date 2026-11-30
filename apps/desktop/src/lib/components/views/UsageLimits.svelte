@@ -6,11 +6,12 @@
   checks are throttled to one per five minutes).
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { isMacPlatform, resolveUsageShortcut } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
-  import { formatCountdown } from "../../usage/limits";
+  import { formatElapsed } from "../../usage/limits";
   import { environmentsOf, USAGE_RANGES } from "../../usage/model";
   import Icon from "../primitives/Icon.svelte";
   import AccountSwitcher from "../usage/AccountSwitcher.svelte";
@@ -68,7 +69,14 @@
       </div>
     {/if}
     <span class="ml-auto text-2xs text-faint" data-testid="checked-at">
-      {usage.loading ? "Checking…" : usage.checkedAt ? `Checked ${formatCountdown(now - usage.checkedAt)} ago` : "Not checked yet"}
+      {#if usage.loading}
+        Checking…
+      {:else if usage.checkedAt}
+        {@const elapsed = formatElapsed(now - usage.checkedAt)}
+        {elapsed ? i18n.t("usage.checkedAgo", { time: elapsed }) : i18n.t("usage.checkedJustNow")}
+      {:else}
+        Not checked yet
+      {/if}
     </span>
     <button type="button" class="btn btn-sm" onclick={() => void refresh()} disabled={usage.loading} aria-label="Refresh usage and limits"><Icon name="refresh" size={13} />Refresh</button>
   </div>

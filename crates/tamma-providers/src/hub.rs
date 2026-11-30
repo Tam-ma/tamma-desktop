@@ -2719,13 +2719,17 @@ impl ProviderHub {
                 }
             }
             Billing::Subscription => {
-                if let Some(v) = cost_estimate {
+                if let Some(v) = cost_estimate.or(outcome.reported_cost_micros) {
                     inner.state.cost.record(
                         &attr,
                         &usage_id,
                         Bucket::ImputedSubscriptionValueUsd,
                         v,
-                        price_version.clone(),
+                        if cost_estimate.is_some() {
+                            price_version.clone()
+                        } else {
+                            None
+                        },
                         now,
                     );
                     ledger = Some((Bucket::ImputedSubscriptionValueUsd, v));

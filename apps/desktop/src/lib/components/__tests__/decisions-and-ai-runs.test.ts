@@ -258,11 +258,17 @@ describe("Tamma AI workflow start UI", () => {
   });
 
   it("renders the workflow start form in Arabic (RTL)", async () => {
+    i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
-    render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-run-section")).toBeInTheDocument());
-    expect(screen.getByRole("heading", { name: "بدء مسار عمل Tamma AI" })).toBeInTheDocument();
-    expect(screen.getByTestId("tamma-ai-workflow-input")).toHaveAttribute("dir", "ltr");
-    expect(document.documentElement.dir).toBe("rtl");
+    try {
+      render(TammaAiPanel);
+      await waitFor(() => expect(screen.getByTestId("tamma-ai-run-section")).toBeInTheDocument());
+      expect(screen.getByRole("heading", { name: "بدء مسار عمل Tamma AI" })).toBeInTheDocument();
+      expect(screen.getByTestId("tamma-ai-workflow-input")).toHaveAttribute("dir", "ltr");
+      expect(document.documentElement.dir).toBe("rtl");
+    } finally {
+      i18n.setExperimental([]);
+      i18n.setLocale("en");
+    }
   });
 });
