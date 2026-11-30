@@ -498,7 +498,8 @@ pub(crate) fn interpret_opencode_auth_list(out: &ProbeOutput) -> AuthStatus {
     }
     let combined = format!("{}\n{}", out.stdout, out.stderr);
     let lc = combined.to_ascii_lowercase();
-    if lc.contains("no credentials")
+    if lc.contains("no authenticated integrations")
+        || lc.contains("no credentials")
         || lc.contains("0 credentials")
         || lc.contains("no providers")
         || lc.contains("not logged in")
@@ -721,6 +722,21 @@ mod tests {
         );
         // Non-zero exit code must never report a wrapper's version.
         assert_eq!(parse_cli_version("mise 2025.1.0\n", "", false), None);
+    }
+
+    #[test]
+    fn opencode_empty_integration_list_is_signed_out() {
+        let output = ProbeOutput {
+            success: true,
+            code: Some(0),
+            stdout: "No authenticated integrations".into(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        assert_eq!(
+            interpret_opencode_auth_list(&output).state,
+            AuthState::Required
+        );
     }
 
     #[test]

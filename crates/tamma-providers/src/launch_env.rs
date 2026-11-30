@@ -1,9 +1,9 @@
 //! Restricted provider launch environments (D3-1 AC3).
 //!
 //! A provider process starts from an **empty** environment. Only a documented allowlist of base
-//! OS values is copied from the daemon's ambient environment; isolation variables (`HOME`,
-//! `USERPROFILE`, XDG dirs, temp dirs, the harness config dir) point into the instance's private
-//! profile; and credentials arrive only through the instance's explicit binding. Inherited
+//! OS values is copied from the daemon's ambient environment. System accounts keep their CLI
+//! directories. Separate accounts point those directories at the private profile. API keys
+//! arrive through an explicit binding. Inherited
 //! provider/cloud tokens, agent sockets and loader/runtime injection variables never reach the
 //! child — matching is ASCII case-insensitive so mixed-case Windows names cannot slip through.
 

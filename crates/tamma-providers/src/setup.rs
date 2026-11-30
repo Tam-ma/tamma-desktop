@@ -143,6 +143,7 @@ pub fn official_login_command(ctx: &DriverContext) -> Option<(String, Vec<String
     let program = harness_program(ctx)?;
     let args = config_args(ctx, "login_args").or_else(|| {
         default_login_args(&ctx.instance.driver)
+            .map(|args| crate::detect::login_args_for_binary(&ctx.instance.driver, &program, args))
             .map(|a| a.iter().map(|s| (*s).to_owned()).collect())
     })?;
     Some((program, args))
@@ -252,7 +253,7 @@ pub fn run_status_command(ctx: &DriverContext, program: &str, args: &[String]) -
         Ok(c) => interpret_status(c.success, c.timed_out, &c.stdout, &c.stderr),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => AuthStatus::new(
             AuthState::Unknown,
-            format!("`{program}` is not installed on the isolated PATH"),
+            format!("`{program}` is not installed in the CLI search path"),
         ),
         Err(e) => AuthStatus::new(
             AuthState::Unknown,
@@ -402,7 +403,10 @@ pub fn setup_report(ctx: &DriverContext, health: &HealthReport, auth: AuthStatus
         isolated: inst.account_home == crate::registry::AccountHome::Isolated,
         exists: ctx.profile_root.is_dir(),
         dir: ctx.profile_root.to_string_lossy().into_owned(),
-        profile_env: kind.profile_env_var().map(str::to_owned),
+        profile_env: kind
+            .profile_env_var()
+            .filter(|key| ctx.env.get(key).is_some())
+            .map(str::to_owned),
     };
     let signed_in = matches!(auth.state, AuthState::Authenticated | AuthState::NotNeeded);
     let mut steps = Vec::new();
@@ -692,7 +696,7 @@ pub fn run_cli_login(
         if e.kind() == std::io::ErrorKind::NotFound {
             ProviderError::new(
                 ErrorKind::Unavailable,
-                format!("`{program}` is not installed on the isolated PATH"),
+                format!("`{program}` is not installed in the CLI search path"),
             )
         } else {
             ProviderError::new(

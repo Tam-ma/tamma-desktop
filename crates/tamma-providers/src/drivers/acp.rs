@@ -170,6 +170,9 @@ fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
 pub fn antigravity_launch_env(
     ctx: &DriverContext,
 ) -> Result<BTreeMap<String, String>, ProviderError> {
+    if ctx.instance.account_home == crate::registry::AccountHome::System {
+        return Ok(ctx.env.vars().clone());
+    }
     let gemini_home = ctx
         .env
         .get("GEMINI_HOME")
@@ -186,9 +189,6 @@ pub fn antigravity_launch_env(
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    if ctx.instance.account_home == crate::registry::AccountHome::System {
-        return Ok(ctx.env.vars().clone());
-    }
     let acp_dir = gemini_home.join("antigravity-acp");
     private_dir(&gemini_home)?;
     private_dir(&acp_dir)?;

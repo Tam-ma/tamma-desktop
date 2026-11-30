@@ -1,5 +1,6 @@
 //! Real CLI smoke test, run explicitly by the Windows provider detection job.
 #![cfg(windows)]
+#![allow(clippy::unwrap_used)]
 
 use serde_json::json;
 use std::sync::Arc;

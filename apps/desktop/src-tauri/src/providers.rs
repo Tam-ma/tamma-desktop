@@ -450,7 +450,8 @@ fn interpret_auth(
     }
     if driver == "opencode" {
         let lc = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
-        if lc.contains("no credentials")
+        if lc.contains("no authenticated integrations")
+            || lc.contains("no credentials")
             || lc.contains("0 credentials")
             || lc.contains("no providers")
             || lc.contains("not logged in")

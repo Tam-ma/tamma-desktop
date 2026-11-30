@@ -472,7 +472,7 @@
                 <span class="text-[11px] text-danger">{instanceIdError}</span>
               {:else}
                 <span class="text-[11px] text-faint">
-                  Used to isolate this provider's profile and settings on disk.
+                  Identifies this account in Tamma.
                 </span>
               {/if}
             </label>

@@ -247,7 +247,7 @@ describe("ProvidersSettingsPanel", () => {
     expect(await screen.findByTestId("provider-list-item-claude-personal")).toBeInTheDocument();
     expect(screen.getByTestId("provider-list-item-claude-work")).toBeInTheDocument();
 
-    expect(screen.getByText("Separate account")).toBeInTheDocument();
+    expect(within(screen.getByTestId("provider-editor-claude-personal")).getByText("Separate account")).toBeInTheDocument();
 
     // Persisted under localStorage without secrets.
     const saved = JSON.parse(localStorage.getItem(PROVIDERS_STORAGE_KEY) ?? "{}");

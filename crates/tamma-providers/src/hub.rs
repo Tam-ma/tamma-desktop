@@ -3116,6 +3116,39 @@ impl ProviderHub {
         Ok(view)
     }
 
+    /// Clear a previous authentication failure only for the exact configuration probed.
+    fn recover_cli_login(&self, observed: &ProviderInstance) -> Result<(), HubError> {
+        if observed.state != InstanceState::AuthRequired {
+            return Ok(());
+        }
+        let mut inner = self.lock();
+        let inst = inner
+            .state
+            .registry
+            .live_mut(observed.instance_id.as_str())?;
+        if inst.config_generation != observed.config_generation
+            || inst.credential_generation != observed.credential_generation
+            || inst.state != InstanceState::AuthRequired
+        {
+            return Ok(());
+        }
+        inst.state = InstanceState::Active;
+        inst.config_generation += 1;
+        let inst = inst.clone();
+        let usage = inner.state.usage_mut(&inst);
+        if usage.unavailable == Some(Unavailability::AuthRequired) {
+            usage.unavailable = None;
+        }
+        self.save(&inner)?;
+        self.emit(vec![inner.state.account_event(
+            ev::ACCOUNT_UPDATED,
+            &inst,
+            self.now(),
+            json!({"configGeneration":inst.config_generation}),
+        )]);
+        Ok(())
+    }
+
     /// `provider.detect`: real PATH/shim lookup, `--version`, and quiet auth check.
     ///
     /// When `instance_id` is provided, probes using that instance's isolated profile and
@@ -3144,6 +3177,13 @@ impl ProviderHub {
                 Some(&ctx.profile_root),
                 now,
             );
+            if result.auth_state == crate::setup::AuthState::Authenticated
+                && spec.binary.as_deref().is_none_or(|bin| {
+                    Some(bin) == ctx.instance.config.get("binary").and_then(Value::as_str)
+                })
+            {
+                self.recover_cli_login(&inst)?;
+            }
             let mut val = serde_json::to_value(&result)?;
             if let Some(o) = val.as_object_mut() {
                 o.insert("instance_id".into(), json!(inst.instance_id));
