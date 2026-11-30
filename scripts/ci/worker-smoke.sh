@@ -7,7 +7,13 @@ sub=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
   "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/subdomain" \
   | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).result.subdomain))')
 url="https://$name.$sub.workers.dev/healthz"
-code=$(curl -s -o /dev/null -w '%{http_code}' --retry 6 --retry-all-errors --retry-delay 5 "$url" || true)
+# A new workers.dev hostname can 404 for a minute after the first deploy: poll for up to ~3 min.
+code=000
+for _ in $(seq 1 36); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 "$url" || true)
+  [ "$code" = 200 ] && break
+  sleep 5
+done
 echo "GET $url -> $code"
 echo "### $name: \`$url\` → $code" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ "$code" = 200 ]
