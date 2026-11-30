@@ -575,4 +575,5 @@ empty inset at the top-left is where the native traffic lights sit.
 | Usage & Limits | `before-usage-{dark,light}.png` | `after-usage-{dark,light}-windows.png` |
 | Command palette | `before-palette-{dark,light}.png` | `after-palette-{dark,light}-windows.png` |
 | Quit dialog | `before-stop-{dark,light}.png` (the stop dialog it replaced on `main`) | `after-quit-{dark,light}-windows.png` |
+| First-run setup | — | `after-welcome-{dark,light}-windows.png` |
 | Arabic (right-to-left) | — | `after-{thread,settings-appearance-theme,welcome}-dark-windows-ar.png`, `after-thread-light-macos-ar.png` |
