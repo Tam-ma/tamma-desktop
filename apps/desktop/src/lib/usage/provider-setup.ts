@@ -112,7 +112,16 @@ export function normalizeSetup(raw: unknown): SetupReport {
 // Streaming turns: pending approvals and the cursor-paged event buffer.
 // ---------------------------------------------------------------------------
 
+function approvalHint(value: unknown): PendingApproval["hint"] {
+  const { run, ask, refuse } = obj(value);
+  const probability = (v: unknown): v is number => typeof v === "number" && v >= 0 && v <= 1;
+  if (probability(run) && probability(ask) && probability(refuse) && Math.abs(run + ask + refuse - 1) <= 1e-6) {
+    return { run, ask, refuse };
+  }
+}
+
 export interface PendingApproval {
+  hint?: { run: number; ask: number; refuse: number };
   turnId: string;
   requestId: string;
   toolName: string;
@@ -252,7 +261,8 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       if (!requestId) return [];
       const summary = summarizeInput(req["input"]);
       const detail = formatApprovalInput(req["input"]) || summary;
-      return [{ turnId, requestId, toolName: s(req["tool_name"], "tool"), summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      const hint = approvalHint(p["hint"]);
+      return [{ ...(hint ? { hint } : {}), turnId, requestId, toolName: s(req["tool_name"], "tool"), summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }

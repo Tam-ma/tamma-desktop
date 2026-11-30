@@ -17,11 +17,14 @@
 //!   no answer within the bound, cancellation, or the turn ending all deny.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::approvals::{ApprovalHint, ApprovalReview, Disposition};
+use tamma_decide::DecisionEngine;
 
 use crate::driver::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, TurnControl, TurnEvent, TurnEventSink,
@@ -167,6 +170,8 @@ struct PendingApproval {
     request: ApprovalRequest,
     requested_at_ms: i64,
     expires_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<ApprovalHint>,
 }
 
 struct Steer {
@@ -175,7 +180,15 @@ struct Steer {
     ack: mpsc::Sender<()>,
 }
 
+struct ReviewSlot {
+    fingerprint: [u8; 32],
+    review: Arc<OnceLock<ApprovalReview>>,
+    published: bool,
+    consumed: bool,
+}
+
 struct TurnState {
+    reviews: HashMap<String, ReviewSlot>,
     status: LiveTurnStatus,
     events: VecDeque<BufferedEvent>,
     next_seq: u64,
@@ -190,6 +203,7 @@ struct TurnState {
 }
 
 struct LiveTurn {
+    decisions: Arc<dyn DecisionEngine>,
     cwd: Option<std::path::PathBuf>,
     policy: crate::approvals::ReadPolicy,
     project_id: Option<String>,
@@ -222,34 +236,96 @@ impl LiveTurn {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Registers an answerable approval slot (idempotent per `request_id`). Called before the
-    /// `approval_requested` event is published, so an operator reacting to that event never
-    /// races the driver reaching [`ApprovalHandler::decide`].
-    fn park(&self, req: &ApprovalRequest, timeout: Duration) {
-        let mut st = self.lock();
-        // An operator can answer after the event is published but before decide takes
-        // the receiver. Keep that receiver and its already-delivered decision.
-        if st.parked.contains_key(&req.request_id)
-            || st.pending.contains_key(&req.request_id)
-            || st.status != LiveTurnStatus::Running
-        {
-            return;
+    /// The event sink and handler may arrive in either order. Evaluate once outside the
+    /// registry lock. Recheck local policy before dispatch in case a path has changed.
+    fn approval(
+        &self,
+        req: &ApprovalRequest,
+        timeout: Option<Duration>,
+        consume: bool,
+    ) -> Disposition {
+        // Remember identity without retaining a second copy of potentially large tool input.
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        if serde_json::to_writer(&mut digest, req).is_err() {
+            return Disposition::Refuse;
         }
-        let (tx, rx) = mpsc::channel();
-        let now = now_ms();
-        let expires = now.saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX));
-        st.pending.insert(
-            req.request_id.clone(),
-            (
-                PendingApproval {
-                    request: req.clone(),
-                    requested_at_ms: now,
-                    expires_at_ms: expires,
-                },
-                tx,
-            ),
-        );
-        st.parked.insert(req.request_id.clone(), rx);
+        let fingerprint: [u8; 32] = digest.finalize().into();
+        let entry = {
+            let mut state = self.lock();
+            if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
+                return Disposition::Refuse;
+            }
+            let slot = state
+                .reviews
+                .entry(req.request_id.clone())
+                .or_insert_with(|| ReviewSlot {
+                    fingerprint,
+                    review: Arc::default(),
+                    published: false,
+                    consumed: false,
+                });
+            if slot.fingerprint != fingerprint || (consume && slot.consumed) {
+                return Disposition::Refuse;
+            }
+            slot.consumed |= consume;
+            slot.review.clone()
+        };
+        let baseline = if timeout.is_none() {
+            Disposition::Refuse
+        } else if self.policy.allows(self.cwd.as_deref(), req) {
+            Disposition::Run
+        } else {
+            Disposition::Ask
+        };
+        let review = entry.get_or_init(|| {
+            ApprovalReview::evaluate(self.decisions.as_ref(), &self.turn_id, req, baseline)
+        });
+        let disposition = if review.disposition == Disposition::Run {
+            baseline
+        } else {
+            review.disposition
+        };
+        let mut state = self.lock();
+        if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
+            return Disposition::Refuse;
+        }
+        if disposition == Disposition::Run {
+            return disposition;
+        }
+        let Some(slot) = state.reviews.get_mut(&req.request_id) else {
+            return Disposition::Refuse;
+        };
+        if slot.published {
+            return disposition;
+        }
+        slot.published = true;
+        if let Some(timeout) = timeout.filter(|_| disposition == Disposition::Ask) {
+            let (tx, rx) = mpsc::channel();
+            let now = now_ms();
+            state.pending.insert(
+                req.request_id.clone(),
+                (
+                    PendingApproval {
+                        request: req.clone(),
+                        requested_at_ms: now,
+                        expires_at_ms: now
+                            .saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
+                        hint: review.hint,
+                    },
+                    tx,
+                ),
+            );
+            state.parked.insert(req.request_id.clone(), rx);
+        }
+        drop(state);
+        if let Ok(mut event) = serde_json::to_value(TurnEvent::ApprovalRequested(req.clone())) {
+            if let Some(hint) = review.hint {
+                event["hint"] = json!(hint);
+            }
+            self.push(event);
+        }
+        disposition
     }
 
     /// Buffers, stores and pushes one event.
@@ -323,12 +399,9 @@ struct RegistrySink {
 
 impl TurnEventSink for RegistrySink {
     fn on_event(&self, event: TurnEvent) {
-        if let (TurnEvent::ApprovalRequested(req), Some(timeout)) = (&event, self.approval_timeout)
-        {
-            if self.turn.policy.allows(self.turn.cwd.as_deref(), req) {
-                return;
-            }
-            self.turn.park(req, timeout);
+        if let TurnEvent::ApprovalRequested(req) = &event {
+            self.turn.approval(req, self.approval_timeout, false);
+            return;
         }
         if let Ok(v) = serde_json::to_value(&event) {
             self.turn.push(v);
@@ -344,10 +417,13 @@ struct RegistryApprovals {
 
 impl ApprovalHandler for RegistryApprovals {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
-        if self.turn.policy.allows(self.turn.cwd.as_deref(), req) {
-            return ApprovalDecision::AllowOnce;
+        match self.turn.approval(req, Some(self.timeout), true) {
+            Disposition::Run => return ApprovalDecision::AllowOnce,
+            Disposition::Refuse => {
+                return ApprovalDecision::deny("the request is no longer available")
+            }
+            Disposition::Ask => {}
         }
-        self.turn.park(req, self.timeout);
         let rx = self.turn.lock().parked.remove(&req.request_id);
         self.turn.changed.notify_all();
         let Some(rx) = rx else {
@@ -449,7 +525,15 @@ impl ActiveTurnRegistry {
         let timeout = spec.approval_timeout();
         let interactive = spec.interactive;
         let spec = spec.turn_spec();
-        let (turn, exec) = self.register(&spec, None, interactive, timeout, None, notify)?;
+        let (turn, exec) = self.register(
+            hub.decisions.clone(),
+            &spec,
+            None,
+            interactive,
+            timeout,
+            None,
+            notify,
+        )?;
         let worker = turn.clone();
         let spawned = std::thread::Builder::new()
             .name("tamma-provider-turn".into())
@@ -481,6 +565,7 @@ impl ActiveTurnRegistry {
         thread_execution: Option<Arc<TurnExecutionContext>>,
     ) -> Result<Value, HubError> {
         let (turn, exec) = self.register(
+            hub.decisions.clone(),
             &spec,
             sub_thread_id,
             true,
@@ -493,8 +578,10 @@ impl ActiveTurnRegistry {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &self,
+        decisions: Arc<dyn DecisionEngine>,
         spec: &TurnSpec,
         sub_thread_id: Option<&str>,
         interactive: bool,
@@ -537,6 +624,7 @@ impl ActiveTurnRegistry {
         let turn_id = uuid::Uuid::now_v7().to_string();
 
         let turn = Arc::new(LiveTurn {
+            decisions,
             cwd: spec.cwd.clone(),
             policy: spec.approval_policy.clone(),
             turn_id: turn_id.clone(),
@@ -546,6 +634,7 @@ impl ActiveTurnRegistry {
             started_at_ms: now_ms(),
             control: control.clone(),
             state: Mutex::new(TurnState {
+                reviews: HashMap::new(),
                 status: LiveTurnStatus::Running,
                 events: VecDeque::new(),
                 next_seq: 1,
@@ -625,6 +714,7 @@ impl ActiveTurnRegistry {
             let mut st = turn.lock();
             // Any approval still parked fails closed now.
             st.pending.clear();
+            st.reviews.clear();
             st.parked.clear();
             st.steer = None;
             // Final state first, so a reader woken by `turn_finished` sees it.
@@ -823,6 +913,85 @@ impl ActiveTurnRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_answer_is_consumed_once_in_either_callback_order() {
+        for event_first in [false, true] {
+            let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+            let weak = Arc::downgrade(&registry);
+            let notify: TurnNotifier = Arc::new(move |id, event| {
+                if kind_of(&event.event) == "approval_requested" {
+                    weak.upgrade()
+                        .unwrap()
+                        .respond(id, "1", ApprovalChoice::AllowOnce, None)
+                        .unwrap();
+                }
+            });
+            let spec: TurnStartSpec =
+                serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+            let (turn, exec) = registry
+                .register(
+                    Arc::new(tamma_decide::RulesEngine),
+                    &spec.turn_spec(),
+                    None,
+                    true,
+                    Duration::from_secs(1),
+                    None,
+                    Some(notify),
+                )
+                .unwrap();
+            let req: ApprovalRequest =
+                serde_json::from_value(json!({"tool_name":"Write","request_id":"1"})).unwrap();
+            if event_first {
+                exec.sink
+                    .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            }
+            assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            assert!(!exec.decide(&req).is_allow());
+            assert!(turn.lock().pending.is_empty());
+            assert_eq!(
+                turn.lock()
+                    .events
+                    .iter()
+                    .filter(|e| kind_of(&e.event) == "approval_requested")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_timeout_and_disabled_interaction_deny() {
+        for (interactive, cancel) in [(true, true), (true, false), (false, false)] {
+            let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+            let spec: TurnStartSpec =
+                serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+            let (turn, exec) = registry
+                .register(
+                    Arc::new(tamma_decide::RulesEngine),
+                    &spec.turn_spec(),
+                    None,
+                    interactive,
+                    Duration::from_millis(10),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let req: ApprovalRequest =
+                serde_json::from_value(json!({"tool_name":"Write","request_id":"1"})).unwrap();
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            if cancel {
+                turn.control.cancel();
+            }
+            assert!(!exec.decide(&req).is_allow());
+            if !cancel {
+                assert!(turn.lock().pending.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn approval_choices_and_stored_views() {

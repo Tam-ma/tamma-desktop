@@ -83,6 +83,12 @@
       <pre class="mt-1.5 max-h-48 overflow-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg select-text" data-testid="approval-detail">{fullText}</pre>
     {/if}
   {/if}
+  {#if approval.hint}
+    <p class="mt-2 text-muted" data-testid="approval-hint">
+      Tamma estimated how to handle this request. Run {Math.round(approval.hint.run * 100)}%,
+      ask you {Math.round(approval.hint.ask * 100)}%, refuse {Math.round(approval.hint.refuse * 100)}%.
+    </p>
+  {/if}
   <div class="mt-2 flex flex-wrap items-center gap-2">
     <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
       {sending === "allow_once" ? i18n.t("approval.sending") : i18n.t("approval.allowOnce")}
