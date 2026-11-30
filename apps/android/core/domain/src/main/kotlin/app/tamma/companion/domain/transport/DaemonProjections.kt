@@ -64,6 +64,12 @@ public data class QuotaProjection(
     val requests: Long,
 )
 
+/** Parsed `device.list` response including optional friendly `hostName` (`2f46a26`). */
+public data class DeviceListResult(
+    val devices: List<PairedDevice>,
+    val hostName: String?,
+)
+
 /** Parsed `diff.read` page containing both file summaries and hunks per file. */
 public data class ParsedDiffPage(
     val checkpointId: String,
@@ -584,10 +590,12 @@ public object DaemonProjections {
     // Settings / Devices (`device.list`)
     // -------------------------------------------------------------------------
 
-    public fun parseDevices(result: JsonElement, thisDeviceId: String?): List<PairedDevice> {
-        val obj = result.asObj() ?: return emptyList()
-        val arr = obj.arr("devices") ?: return emptyList()
-        return arr.mapNotNull { el ->
+    public fun parseDevices(result: JsonElement, thisDeviceId: String?): List<PairedDevice> =
+        parseDeviceList(result, thisDeviceId).devices
+
+    public fun parseDeviceList(result: JsonElement, thisDeviceId: String?): DeviceListResult {
+        val obj = result.asObj() ?: return DeviceListResult(emptyList(), null)
+        val devices = obj.arr("devices").orEmpty().mapNotNull { el ->
             val d = el.asObj() ?: return@mapNotNull null
             val id = d.str("deviceId") ?: d.str("device_id") ?: return@mapNotNull null
             if (d.str("status") == "revoked") return@mapNotNull null
@@ -595,6 +603,29 @@ public object DaemonProjections {
             val lastSeen = d.long("lastSeenAt") ?: d.long("approvedAt") ?: 0L
             PairedDevice(id, label, id == thisDeviceId, lastSeen)
         }
+        val rawHostName = obj.str("hostName")?.trim()?.takeIf { it.isNotEmpty() }
+        return DeviceListResult(devices, sanitizeHostName(rawHostName))
+    }
+
+    /**
+     * Filters out IP addresses, loopback literals (`127.0.0.1`, `::1`, `localhost`),
+     * and WebSocket URLs so the UI never displays a raw network address as a computer name.
+     */
+    public fun sanitizeHostName(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val lower = trimmed.lowercase()
+        if (lower == "localhost" || lower == "::1" || lower.startsWith("ws://") || lower.startsWith("wss://") || lower.startsWith("http://") || lower.startsWith("https://")) {
+            return null
+        }
+        val withoutPort = trimmed.substringBefore(':')
+        val ipv4Parts = withoutPort.split('.')
+        if (ipv4Parts.size == 4 && ipv4Parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }) {
+            return null
+        }
+        if (trimmed.contains(':') && trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '[' || it == ']' }) {
+            return null
+        }
+        return trimmed
     }
 
     // -------------------------------------------------------------------------

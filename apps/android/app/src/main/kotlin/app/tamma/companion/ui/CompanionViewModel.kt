@@ -52,6 +52,7 @@ import app.tamma.companion.domain.transport.RpcCallResult
 import app.tamma.companion.domain.transport.SyncCursor
 import app.tamma.companion.domain.transport.TransportState
 import app.tamma.companion.domain.transport.UniFFISaqrCryptoProvider
+import app.tamma.companion.R
 import app.tamma.companion.input.ShortcutAction
 import app.tamma.companion.notify.LiveUpdateNotifier
 import app.tamma.companion.platform.CompanionStorage
@@ -127,6 +128,8 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var pairedHostId by mutableStateOf<String?>(null)
         private set
+    var pairedHostName by mutableStateOf<String?>(null)
+        private set
     var connectionEnabled by mutableStateOf(true)
         private set
     var viewedDiffFiles by mutableStateOf<Set<String>>(emptySet())
@@ -134,8 +137,9 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
     var snoozedDecisionIds by mutableStateOf<Set<String>>(emptySet())
         private set
 
-    val pairedHostLabel: String
-        get() = pairedHostId?.let { id -> if (id.length > 14) "${id.take(12)}…" else id } ?: "workstation"
+    /** Friendly computer name from `device.list` (`hostName`), never an IP or raw host ID. */
+    fun computerDisplayName(fallback: String): String =
+        DaemonProjections.sanitizeHostName(pairedHostName) ?: fallback
 
     val pairedRouteHints: List<app.tamma.companion.domain.surfaces.RouteHint>
         get() = storage.loadPairedHost()?.routes.orEmpty()
@@ -173,6 +177,7 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         val identity = runCatching { crypto.restoreDeviceKeys(savedKeys) }.getOrNull() ?: return
         deviceIdentity = identity
         pairedHostId = savedHost.hostId
+        pairedHostName = DaemonProjections.sanitizeHostName(savedHost.hostName)
         mdns.start()
         supervisor.start(identity, savedHost, storage.loadSyncCursor())
     }
@@ -548,6 +553,7 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         storage.destroyAll()
         queuedCommands.clear()
         pairedHostId = null
+        pairedHostName = null
         pairingProgress = PairingProgress.Idle
         inbox.replaceCards(emptyList())
         orc.replaceThreads(emptyList())
@@ -669,11 +675,13 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
                 pendingDecisions.take(3).forEach { add(it.card.title to "Approval") }
                 activeWorkflows.take(3).forEach { add(it.title to "Working") }
             }
+            val app = getApplication<Application>()
             LiveUpdateNotifier.showSummary(
-                context = getApplication(),
+                context = app,
                 activeCount = activeWorkflows.size,
                 attentionCount = pendingDecisions.size,
                 statusLines = lines,
+                computerName = computerDisplayName(app.getString(R.string.your_computer)),
             )
         }
     }
@@ -784,9 +792,9 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
                                                 if (fileContinues) nextPage.nextCursorJson else null,
                                             )
                                         }
-                                        is RpcCallResult.SaqrError -> throw IllegalStateException("diff.read failed (${nextRes.code})")
+                                        is RpcCallResult.SaqrError -> throw IllegalStateException(nextRes.code)
                                         is RpcCallResult.TransportFailed -> throw IllegalStateException(nextRes.reason)
-                                        is RpcCallResult.HeldByRelay -> throw IllegalStateException("diff.read requires a live connection")
+                                        is RpcCallResult.HeldByRelay -> throw IllegalStateException("REMOTE.LIVE_ONLY")
                                     }
                                 }
                             },
@@ -815,7 +823,13 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
                     version++
                 }
             }
-            is RpcCallResult.HeldByRelay -> Unit
+            is RpcCallResult.HeldByRelay -> {
+                withContext(Dispatchers.Main) {
+                    diffLoading = false
+                    diffError = "REMOTE.LIVE_ONLY"
+                    version++
+                }
+            }
         }
     }
 
@@ -833,9 +847,18 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun refreshDevices() {
         val res = supervisor.call("device.list", "{}")
         if (res is RpcCallResult.Ok) {
-            val list = DaemonProjections.parseDevices(res.result, deviceIdentity?.deviceId)
+            val parsed = DaemonProjections.parseDeviceList(res.result, deviceIdentity?.deviceId)
+            val updatedHostName = parsed.hostName
+            if (updatedHostName != null) {
+                storage.loadPairedHost()?.let { existing ->
+                    if (existing.hostName != updatedHostName) {
+                        storage.savePairedHost(existing.copy(hostName = updatedHostName))
+                    }
+                }
+            }
             withContext(Dispatchers.Main) {
-                settings.replaceDevices(list)
+                if (updatedHostName != null) pairedHostName = updatedHostName
+                settings.replaceDevices(parsed.devices)
                 bump()
             }
         }

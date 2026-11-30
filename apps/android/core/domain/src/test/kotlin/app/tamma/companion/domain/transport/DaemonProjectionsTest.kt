@@ -15,6 +15,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DaemonProjectionsTest {
@@ -194,5 +195,53 @@ class DaemonProjectionsTest {
         assertEquals(99L, resumed.seq)
         assertFalse(resumed.snapshot)
         assertEquals(2, resumed.events.size)
+    }
+
+    @Test
+    fun parsesDeviceListHostNameAndRejectsRawIpOrLoopback() {
+        val withName = json.parseToJsonElement(
+            """{"hostName":"Studio MacBook Pro","devices":[{"deviceId":"d1","label":"Pixel","status":"approved","lastSeenAt":123}]}""",
+        )
+        val parsed = DaemonProjections.parseDeviceList(withName, "d1")
+        assertEquals("Studio MacBook Pro", parsed.hostName)
+        assertEquals(1, parsed.devices.size)
+
+        val withLoopback = json.parseToJsonElement(
+            """{"hostName":"127.0.0.1","devices":[]}""",
+        )
+        assertNull(DaemonProjections.parseDeviceList(withLoopback, null).hostName)
+
+        assertNull(DaemonProjections.sanitizeHostName("127.0.0.1"))
+        assertNull(DaemonProjections.sanitizeHostName("192.168.1.42"))
+        assertNull(DaemonProjections.sanitizeHostName("::1"))
+        assertNull(DaemonProjections.sanitizeHostName("localhost"))
+        assertNull(DaemonProjections.sanitizeHostName("ws://127.0.0.1:9443/saqr"))
+        assertNull(DaemonProjections.sanitizeHostName("   "))
+        assertEquals("Office Mac", DaemonProjections.sanitizeHostName("  Office Mac  "))
+    }
+
+    @Test
+    fun mapsKnownErrorsToFriendlyCopyWithNextStepAndUnknownToGenericWithDetails() {
+        val revoked = UserFacingErrors.fromCode("DEVICE.REVOKED", "revoked by host")
+        assertTrue(revoked.message.contains("no longer paired", ignoreCase = true))
+        assertTrue(revoked.nextStep.contains("QR", ignoreCase = true))
+        assertNotNull(revoked.details)
+
+        val expired = UserFacingErrors.fromCode("INVITATION.EXPIRED")
+        assertTrue(expired.message.contains("expired", ignoreCase = true))
+        assertTrue(expired.nextStep.isNotBlank())
+
+        val forbidden = UserFacingErrors.fromRaw("RPC failed: REMOTE.METHOD_FORBIDDEN")
+        assertTrue(forbidden.message.contains("only available directly on your computer", ignoreCase = true))
+        assertTrue(forbidden.nextStep.isNotBlank())
+
+        val offline = UserFacingErrors.fromRaw("HOST_OFFLINE")
+        assertTrue(offline.message.contains("offline", ignoreCase = true))
+        assertTrue(offline.nextStep.isNotBlank())
+
+        val unknown = UserFacingErrors.fromRaw("unexpected frame 0x99 from socket")
+        assertEquals("Something went wrong.", unknown.message)
+        assertTrue(unknown.nextStep.isNotBlank())
+        assertEquals("unexpected frame 0x99 from socket", unknown.details)
     }
 }

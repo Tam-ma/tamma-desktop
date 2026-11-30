@@ -26,11 +26,11 @@ fun QuotaLimits(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     val unknownLabel = stringResource(R.string.quotas_unknown)
 
     LazyColumn(modifier.fillMaxSize()) {
-        item { SectionHeader("${stringResource(R.string.quotas_limits)} · ${vm.route.label}") }
+        item { SectionHeader("${stringResource(R.string.quotas_limits)} · ${routeLabel(vm.route.route)}") }
         if (bars.isEmpty()) {
             item {
                 Text(
-                    text = if (vm.route.online) stringResource(R.string.quotas_empty) else "Connect a workstation to view provider limits.",
+                    text = stringResource(if (vm.route.online) R.string.quotas_empty else R.string.quotas_offline_limits),
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
@@ -44,7 +44,7 @@ fun QuotaLimits(vm: CompanionViewModel, modifier: Modifier = Modifier) {
                 if (recovered != null) {
                     Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(acct.displayName, style = MaterialTheme.typography.bodySmall)
-                        Chip(recovered, emphasis = true)
+                        Chip(stringResource(R.string.quota_recovered_badge), emphasis = true)
                     }
                 }
             }
@@ -65,7 +65,7 @@ fun UsageAndSpend(vm: CompanionViewModel, modifier: Modifier = Modifier) {
         if (proj.accounts.isEmpty() && proj.models.isEmpty() && proj.spendEntries.isEmpty()) {
             item {
                 Text(
-                    text = if (vm.route.online) stringResource(R.string.quotas_empty) else "Connect a workstation to view usage and spend.",
+                    text = stringResource(if (vm.route.online) R.string.quotas_empty else R.string.quotas_offline_usage),
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )

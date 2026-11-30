@@ -126,12 +126,15 @@ object LiveUpdateNotifier {
         activeCount: Int,
         attentionCount: Int,
         statusLines: List<Pair<String, String>>,
+        computerName: String? = null,
     ) {
         if (activeCount <= 0 && attentionCount <= 0) {
             end(context)
             return
         }
-        val title = context.getString(R.string.live_update_summary, activeCount, attentionCount)
+        val summary = context.getString(R.string.live_update_summary, activeCount, attentionCount)
+        val label = computerName?.takeIf { it.isNotBlank() } ?: context.getString(R.string.your_computer)
+        val title = "$label · $summary"
         val style = NotificationCompat.InboxStyle().setBigContentTitle(title)
         statusLines.take(5).forEach { (subject, status) ->
             style.addLine("$subject · $status")

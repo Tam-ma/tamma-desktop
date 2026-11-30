@@ -60,6 +60,7 @@ class CompanionStorage(
         val payload = buildJsonObject {
             put("hostId", config.hostId)
             config.relayHostHandle?.let { put("relayHostHandle", it) }
+            config.hostName?.let { put("hostName", it) }
             put(
                 "bundle",
                 buildJsonObject {
@@ -110,6 +111,7 @@ class CompanionStorage(
                 bundle = bundle,
                 routes = routes,
                 relayHostHandle = obj["relayHostHandle"]?.jsonPrimitive?.content,
+                hostName = obj["hostName"]?.jsonPrimitive?.content,
             )
         }.getOrNull()
     }

@@ -68,6 +68,7 @@ public data class PairedHostConfig(
     val bundle: HostKeyBundleData,
     val routes: List<RouteHint>,
     val relayHostHandle: String? = null,
+    val hostName: String? = null,
 ) {
     /** Decodes the 32-byte X25519 host static Noise public key from the verified bundle. */
     public fun hostNoisePublicBytes(): ByteArray = SaqrWire.decodeBase64Url(bundle.noiseKey)

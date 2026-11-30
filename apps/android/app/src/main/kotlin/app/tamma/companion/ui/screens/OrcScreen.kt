@@ -52,6 +52,7 @@ import app.tamma.companion.domain.surfaces.PromptSource
 import app.tamma.companion.domain.surfaces.Role
 import app.tamma.companion.domain.surfaces.SubThreadStatus
 import app.tamma.companion.domain.surfaces.VoicePromptState
+import app.tamma.companion.domain.transport.UserFacingErrors
 import app.tamma.companion.ui.CompanionViewModel
 import app.tamma.companion.ui.icons.TammaIcons
 import app.tamma.companion.ui.theme.QuietStudio
@@ -60,8 +61,10 @@ import app.tamma.companion.ui.theme.QuietStudio
 fun OrcThreadList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     vm.version
     val palette = QuietStudio.statusPalette()
+    val computerName = vm.computerDisplayName(stringResource(R.string.your_computer))
+    val assistantLabel = stringResource(R.string.chat_assistant_label)
     LazyColumn(modifier.fillMaxSize()) {
-        item { SectionHeader("orc · ${vm.route.label}") }
+        item { SectionHeader("${stringResource(R.string.nav_orc)} · ${routeLabel(vm.route.route)}") }
         if (vm.orc.threads.isEmpty()) {
             item {
                 SectionHeader(stringResource(if (vm.route.online) R.string.orc_empty else R.string.orc_offline))
@@ -80,7 +83,7 @@ fun OrcThreadList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
             ) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("orc", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        Text(assistantLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
                         when {
                             needs > 0 -> Text(stringResource(R.string.status_input), style = MaterialTheme.typography.labelMedium, color = palette.input)
                             t.activeTurnId != null -> Text(stringResource(R.string.status_working), style = MaterialTheme.typography.labelMedium, color = palette.working)
@@ -89,14 +92,14 @@ fun OrcThreadList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
                     }
                     Text(t.projectName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        t.messages.lastOrNull()?.text ?: "No messages yet",
+                        t.messages.lastOrNull()?.text ?: stringResource(R.string.chat_no_messages),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        "${t.projectId} · ${vm.pairedHostLabel}",
+                        if (t.projectId.isNotBlank() && t.projectId != t.projectName) "${t.projectId} · $computerName" else computerName,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -108,14 +111,15 @@ fun OrcThreadList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
 
 /**
  * Glanceable transcript (upper pane in tabletop):
- * - Header with `project · workstation` monospace subtitle + compact action capsule (Diff, Workflows; zero PTY).
- * - User messages in trailing rounded grey bubbles; agent (`orc`) replies as plain text on the canvas
- *   with a collapsible "Worked · N steps" disclosure when sub-threads are present.
+ * - Header with `project · computer` monospace subtitle + compact action capsule (Changes, Workflows; zero PTY).
+ * - User messages in trailing rounded grey bubbles; assistant replies as plain text on the canvas
+ *   with a collapsible "Worked · N steps" disclosure when background tasks are present.
  */
 @Composable
 fun OrcTranscript(vm: CompanionViewModel, threadId: String, modifier: Modifier = Modifier) {
     vm.version
     val thread = vm.orc.threads.firstOrNull { it.id == threadId } ?: return
+    val computerName = vm.computerDisplayName(stringResource(R.string.your_computer))
     var workedExpanded by rememberSaveable(threadId) { mutableStateOf(false) }
     val msgs = vm.orc.messages(thread)
     val firstOrcIndex = msgs.indexOfFirst { it.role == Role.Orc }
@@ -130,7 +134,7 @@ fun OrcTranscript(vm: CompanionViewModel, threadId: String, modifier: Modifier =
                 Column(Modifier.weight(1f)) {
                     Text(thread.projectName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        "${thread.projectId} · ${vm.pairedHostLabel}",
+                        if (thread.projectId.isNotBlank() && thread.projectId != thread.projectName) "${thread.projectId} · $computerName" else computerName,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -177,13 +181,27 @@ fun OrcTranscript(vm: CompanionViewModel, threadId: String, modifier: Modifier =
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         )
                     }
-                    m.delivery?.let {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 3.dp, end = 4.dp),
-                        )
+                    m.delivery?.let { rawDelivery ->
+                        if (rawDelivery.startsWith("Failed:")) {
+                            FriendlyErrorBanner(
+                                error = UserFacingErrors.fromRaw(rawDelivery.removePrefix("Failed:").trim()),
+                                modifier = Modifier.padding(top = 4.dp, end = 4.dp),
+                            )
+                        } else {
+                            val friendlyDelivery = when {
+                                rawDelivery.contains("workstation", ignoreCase = true) -> stringResource(R.string.delivery_delivered)
+                                rawDelivery.contains("Queued", ignoreCase = true) -> stringResource(R.string.inbox_sends_on_reconnect)
+                                rawDelivery.contains("Sending", ignoreCase = true) -> stringResource(R.string.delivery_sending)
+                                rawDelivery.contains("Applied", ignoreCase = true) -> stringResource(R.string.delivery_applied)
+                                else -> rawDelivery
+                            }
+                            Text(
+                                friendlyDelivery,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 3.dp, end = 4.dp),
+                            )
+                        }
                     }
                 }
             } else {
@@ -239,7 +257,7 @@ fun OrcInspector(vm: CompanionViewModel, threadId: String, modifier: Modifier = 
     LazyColumn(modifier.fillMaxSize().padding(vertical = 8.dp)) {
         item { SectionHeader(stringResource(R.string.subthreads_toggle)) }
         if (thread.subThreads.isEmpty()) {
-            item { Text(vm.orc.summaryLine(thread), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            item { Text(stringResource(R.string.chat_no_background_tasks), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         } else {
             items(thread.subThreads, key = { "insp-sub-${it.id}" }) { s ->
                 QuietCard(escalated = s.status == SubThreadStatus.NeedsIntervention) {
@@ -374,10 +392,11 @@ fun OrcComposer(vm: CompanionViewModel, threadId: String, onToggleTools: (() -> 
                     )
                 }
                 // Push-to-talk: press records, release transcribes; the transcript is reviewed, never auto-sent.
+                val holdToTalkDesc = stringResource(R.string.voice_hold)
                 Box(
                     Modifier
                         .sizeIn(minWidth = 44.dp, minHeight = 44.dp)
-                        .semantics { contentDescription = "Hold to talk" }
+                        .semantics { contentDescription = holdToTalkDesc }
                         .pointerInput(Unit) {
                             detectTapGestures(onPress = {
                                 vm.mutate { vm.voice.press() }
@@ -435,6 +454,11 @@ fun AutonomyDialControl(vm: CompanionViewModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             dial.ticks.forEach { t -> Chip(if (t.alwaysEscalate) "${t.label}: always you" else "${t.label} ≥ ${t.allowedFrom}", emphasis = t.alwaysEscalate) }
         }
-        Text(dial.disabledReason ?: dial.effectLine, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val footerText = when {
+            dial.disabledReason == null -> dial.effectLine
+            dial.pendingValue != null -> stringResource(R.string.dial_confirming_reason)
+            else -> stringResource(R.string.dial_offline_reason)
+        }
+        Text(footerText, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

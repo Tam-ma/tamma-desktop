@@ -3,6 +3,7 @@ package app.tamma.companion.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -49,6 +50,7 @@ import app.tamma.companion.domain.surfaces.StageStatus
 import app.tamma.companion.domain.surfaces.StopFlow
 import app.tamma.companion.domain.surfaces.WorkflowFormat
 import app.tamma.companion.domain.surfaces.WorkflowState
+import app.tamma.companion.domain.transport.UserFacingErrors
 import app.tamma.companion.ui.CompanionViewModel
 import app.tamma.companion.ui.icons.TammaIcons
 import app.tamma.companion.ui.theme.QuietStudio
@@ -58,7 +60,7 @@ fun WorkflowList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     vm.version
     val palette = QuietStudio.statusPalette()
     LazyColumn(modifier.fillMaxSize()) {
-        item { SectionHeader("${vm.workflows.workflows.size} workflows · ${vm.route.label}") }
+        item { SectionHeader("${stringResource(R.string.workflows_count, vm.workflows.workflows.size)} · ${routeLabel(vm.route.route)}") }
         if (vm.workflows.workflows.isEmpty()) {
             item {
                 SectionHeader(
@@ -81,8 +83,9 @@ fun WorkflowList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
                     Text(w.state.label, style = MaterialTheme.typography.labelMedium, color = statusColor)
                 }
                 Text("${w.phase} · ${WorkflowFormat.progress(w)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (w.providerChain.isNotEmpty()) {
-                    Text(WorkflowFormat.providerChain(w), style = MaterialTheme.typography.bodySmall)
+                w.providerChain.lastOrNull()?.let { activeModel ->
+                    val failoverSuffix = if (w.failovers > 0) " · ${stringResource(R.string.workflow_switched, w.failovers)}" else ""
+                    Text("$activeModel$failoverSuffix", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     w.stages.forEach { s -> Chip(s.name, emphasis = s.status == StageStatus.Active) }
@@ -108,14 +111,14 @@ private fun StopDialog(vm: CompanionViewModel) {
         is StopFlow.Confirming -> AlertDialog(
             onDismissRequest = { vm.mutate { vm.workflows.cancelStop() } },
             title = { Text(flow.title) },
-            text = { Text(flow.body) },
+            text = { Text(stringResource(R.string.workflow_stop_body)) },
             confirmButton = { TextButton(onClick = { vm.confirmWorkflowStop(target.id) }) { Text(stringResource(R.string.workflow_stop_confirm), color = QuietStudio.Danger) } },
             dismissButton = { TextButton(onClick = { vm.mutate { vm.workflows.cancelStop() } }) { Text(stringResource(R.string.workflow_keep_running)) } },
         )
         is StopFlow.Unreachable -> AlertDialog(
             onDismissRequest = { vm.mutate { vm.workflows.cancelStop() } },
             title = { Text(target.title) },
-            text = { Text(flow.reason) },
+            text = { FriendlyErrorBanner(UserFacingErrors.fromCode("REMOTE.LIVE_ONLY", flow.reason)) },
             confirmButton = { TextButton(onClick = { vm.mutate { vm.workflows.cancelStop() } }) { Text(stringResource(R.string.cancel)) } },
         )
         else -> Unit
@@ -135,12 +138,17 @@ fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = 
     val palette = QuietStudio.statusPalette()
     val pager = vm.diffPager
     if (pager == null) {
-        val message = when {
-            vm.diffLoading -> "Loading worktree diff…"
-            vm.diffError != null -> "Could not load worktree diff (${vm.diffError})."
-            else -> "No worktree diff available."
+        when {
+            vm.diffLoading -> SectionHeader(stringResource(R.string.diff_loading_initial), modifier)
+            vm.diffError != null -> Box(modifier.fillMaxWidth().padding(16.dp)) {
+                FriendlyErrorBanner(
+                    error = UserFacingErrors.fromRaw(vm.diffError),
+                    actionLabel = stringResource(R.string.diff_retry),
+                    onAction = { vm.openDiff(cursor.workflowId, cursor.turnId) },
+                )
+            }
+            else -> SectionHeader(stringResource(R.string.diff_empty), modifier)
         }
-        SectionHeader(message, modifier)
         return
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = cursor.fileIndex, initialFirstVisibleItemScrollOffset = cursor.scrollOffsetPx)
@@ -162,7 +170,7 @@ fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("+$totalAdds", style = MaterialTheme.typography.bodySmall, color = palette.done)
                 Text("−$totalDels", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                Text("· ${pager.diff.files.size} files", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("· ${stringResource(R.string.diff_files_count, pager.diff.files.size)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
@@ -267,21 +275,12 @@ fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = 
                                 }
                             }
                             st.error?.let { errMsg ->
-                                Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        errMsg,
-                                        color = MaterialTheme.colorScheme.error,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    TextButton(onClick = { vm.loadMoreDiffHunks(f.fileId) }) {
-                                        Text(stringResource(R.string.diff_retry))
-                                    }
-                                }
+                                FriendlyErrorBanner(
+                                    error = UserFacingErrors.fromRaw(errMsg),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    actionLabel = stringResource(R.string.diff_retry),
+                                    onAction = { vm.loadMoreDiffHunks(f.fileId) },
+                                )
                             }
                             if (!st.loading && st.error == null && st.hasMore) {
                                 TextButton(onClick = { vm.loadMoreDiffHunks(f.fileId) }, modifier = Modifier.padding(horizontal = 8.dp)) {
@@ -306,10 +305,10 @@ fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = 
                 val decisionTitle = pendingDecision?.card?.title ?: stringResource(R.string.diff_no_pending_decision)
                 Text(decisionTitle, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("${pager.diff.files.size} files", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(stringResource(R.string.diff_files_count, pager.diff.files.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("+$totalAdds", style = MaterialTheme.typography.bodySmall, color = palette.done)
                     Text("−$totalDels", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    Text("· ${vm.viewedDiffFiles.size}/${pager.diff.files.size} viewed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("· ${stringResource(R.string.diff_viewed_count, vm.viewedDiffFiles.size, pager.diff.files.size)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (pendingDecision != null) {
                     val actionable = pendingDecision.blockReason == null && vm.route.online

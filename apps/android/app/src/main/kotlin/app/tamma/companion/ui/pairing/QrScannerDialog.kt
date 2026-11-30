@@ -170,8 +170,8 @@ private fun CameraQrPreview(
                             }
                         provider.unbindAll()
                         provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-                    } catch (e: Exception) {
-                        onCameraError(e.message ?: "Camera unavailable — paste pairing URI below")
+                    } catch (_: Exception) {
+                        onCameraError(ctx.getString(R.string.pairing_camera_unavailable))
                     }
                 },
                 ContextCompat.getMainExecutor(ctx),

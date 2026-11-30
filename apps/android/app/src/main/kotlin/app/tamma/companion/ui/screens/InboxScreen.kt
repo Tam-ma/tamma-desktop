@@ -46,14 +46,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.tamma.companion.R
+import app.tamma.companion.domain.contract.CommandKind
 import app.tamma.companion.domain.contract.CompanionSurface
 import app.tamma.companion.domain.contract.RouteKind
 import app.tamma.companion.domain.queue.QueueItem
-import app.tamma.companion.domain.queue.QueueState
 import app.tamma.companion.domain.surfaces.CardStatus
 import app.tamma.companion.domain.surfaces.DecisionCardView
 import app.tamma.companion.domain.surfaces.DecisionResponse
 import app.tamma.companion.domain.surfaces.WorkflowState
+import app.tamma.companion.domain.transport.UserFacingErrors
 import app.tamma.companion.reading.ReadingRoom
 import app.tamma.companion.ui.CompanionViewModel
 import app.tamma.companion.ui.icons.TammaIcons
@@ -68,6 +69,7 @@ import app.tamma.companion.ui.theme.QuietStudio
 fun InboxList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     vm.version
     val palette = QuietStudio.statusPalette()
+    val computerName = vm.computerDisplayName(stringResource(R.string.your_computer))
     val allCards = vm.inbox.view()
     val snoozedIds = vm.snoozedDecisionIds
 
@@ -112,7 +114,7 @@ fun InboxList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
         if (pendingCards.isEmpty() && activeWorkflows.isEmpty() && unsentQueue.isEmpty()) {
             item {
                 SectionHeader(
-                    if (vm.route.online) stringResource(R.string.inbox_empty) else "${stringResource(R.string.inbox_empty)} · ${vm.route.label}",
+                    if (vm.route.online) stringResource(R.string.inbox_empty) else "${stringResource(R.string.inbox_empty)} · ${routeLabel(vm.route.route)}",
                 )
             }
         }
@@ -120,7 +122,7 @@ fun InboxList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
         items(pendingCards, key = { it.card.id }) { card ->
             InboxDecisionRow(
                 view = card,
-                machineLabel = vm.pairedHostLabel,
+                machineLabel = computerName,
                 selected = vm.session.selectedDecisionId == card.card.id,
                 approvalColor = palette.approval,
                 onOpen = { vm.selectDecision(card.card.id) },
@@ -146,7 +148,7 @@ fun InboxList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
                 }
                 Text(w.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "${w.id} · ${vm.pairedHostLabel}",
+                    "${w.phase} · $computerName",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -158,7 +160,7 @@ fun InboxList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
         if (unsentQueue.isNotEmpty()) {
             item { SectionHeader(stringResource(R.string.inbox_unsent_header)) }
             items(unsentQueue, key = { "unsent-${it.commandId}" }) { q ->
-                UnsentQueueRow(q, vm.pairedHostLabel)
+                UnsentQueueRow(q, computerName)
             }
         }
 
@@ -174,7 +176,7 @@ fun InboxList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
                 items(snoozedCards, key = { "snoozed-${it.card.id}" }) { card ->
                     InboxDecisionRow(
                         view = card,
-                        machineLabel = vm.pairedHostLabel,
+                        machineLabel = computerName,
                         selected = vm.session.selectedDecisionId == card.card.id,
                         approvalColor = MaterialTheme.colorScheme.onSurfaceVariant,
                         onOpen = { vm.selectDecision(card.card.id) },
@@ -195,7 +197,7 @@ fun InboxList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
                 items(settledCards, key = { "settled-${it.card.id}" }) { card ->
                     InboxDecisionRow(
                         view = card,
-                        machineLabel = vm.pairedHostLabel,
+                        machineLabel = computerName,
                         selected = vm.session.selectedDecisionId == card.card.id,
                         approvalColor = palette.done,
                         onOpen = { vm.selectDecision(card.card.id) },
@@ -227,10 +229,17 @@ private fun InboxHeader(
             Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                val subtitle = if (vm.pairedHostId != null) {
+                    "${vm.computerDisplayName(stringResource(R.string.your_computer))} · ${routeLabel(vm.route.route)}"
+                } else {
+                    routeLabel(vm.route.route)
+                }
                 Text(
-                    vm.route.label,
+                    subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -298,7 +307,8 @@ private fun InboxDecisionRow(
         CardStatus.Submitting -> stringResource(R.string.status_working)
         CardStatus.Queued -> stringResource(R.string.inbox_sends_on_reconnect)
         CardStatus.Applied, CardStatus.Resolved -> stringResource(R.string.status_done)
-        CardStatus.ResolvedElsewhere, CardStatus.Failed -> view.status.name
+        CardStatus.ResolvedElsewhere -> stringResource(R.string.status_resolved_elsewhere)
+        CardStatus.Failed -> stringResource(R.string.status_failed)
     }
     InboxRowSurface(selected = selected, escalated = escalated, onClick = onOpen) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -328,9 +338,14 @@ private fun InboxDecisionRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        view.notice?.let {
+        view.notice?.let { rawNotice ->
+            val displayNotice = if (view.noticeIsAlert && rawNotice.startsWith("Failed:")) {
+                UserFacingErrors.fromRaw(rawNotice.removePrefix("Failed:").trim()).message
+            } else {
+                rawNotice
+            }
             Text(
-                it,
+                displayNotice,
                 style = MaterialTheme.typography.labelMedium,
                 color = if (view.noticeIsAlert) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -340,11 +355,15 @@ private fun InboxDecisionRow(
 
 @Composable
 private fun UnsentQueueRow(item: QueueItem, machineLabel: String) {
-    val statusLabel = when {
-        item.heldByRelay -> "${item.state.copy} · Relay"
-        item.state == QueueState.QueuedLocal -> stringResource(R.string.inbox_sends_on_reconnect)
-        else -> item.state.copy
-    }
+    val kindLabel = stringResource(
+        when (item.kind) {
+            CommandKind.OrcPrompt -> R.string.kind_message
+            CommandKind.OrcSubThreadIntervene -> R.string.kind_reply
+            CommandKind.DecisionRespond -> R.string.kind_decision
+            else -> R.string.kind_update
+        },
+    )
+    val statusLabel = queueStateLabel(item.state, item.heldByRelay)
     Surface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
         shape = RoundedCornerShape(16.dp),
@@ -353,7 +372,7 @@ private fun UnsentQueueRow(item: QueueItem, machineLabel: String) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    item.kind.wire,
+                    kindLabel,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
@@ -362,7 +381,7 @@ private fun UnsentQueueRow(item: QueueItem, machineLabel: String) {
             }
             Text(item.text, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(
-                "${item.targetKey} · $machineLabel",
+                machineLabel,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -426,8 +445,19 @@ fun DecisionDetail(vm: CompanionViewModel, decisionId: String, modifier: Modifie
 @Composable
 fun DecisionActions(vm: CompanionViewModel, view: DecisionCardView) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        view.notice?.let {
-            Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = if (view.noticeIsAlert) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        view.notice?.let { rawNotice ->
+            if (view.noticeIsAlert && rawNotice.startsWith("Failed:")) {
+                FriendlyErrorBanner(
+                    error = UserFacingErrors.fromRaw(rawNotice.removePrefix("Failed:").trim()),
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            } else {
+                Text(
+                    rawNotice,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    color = if (view.noticeIsAlert) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
+            }
         }
         if (view.card.alwaysEscalateClass != null) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { vm.acknowledge(view.card.id) }) {
