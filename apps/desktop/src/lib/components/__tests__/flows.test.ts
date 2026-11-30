@@ -48,6 +48,28 @@ describe("Global views & interactive panes", () => {
     daemon.chatStreams = {};
   });
 
+  it("shows the project’s Git setup instructions and preserves the unsent draft", async () => {
+    await renderShell();
+    const fix = 'Set your name and email for git first: git config --global user.name "Your Name" and git config --global user.email you@example.com';
+    vi.spyOn(daemon, "sendOrc").mockRejectedValue({code: "PROJECT.GIT_IDENTITY_MISSING", message: fix});
+    const box = screen.getByRole("textbox", {name: "Message Tamma"});
+    await fireEvent.input(box, {target: {value: "Fix pageCount"}});
+    await fireEvent.click(screen.getByRole("button", {name: "Send"}));
+    expect(await screen.findByText(fix)).toBeVisible();
+    expect(box).toHaveValue("Fix pageCount");
+  });
+
+  it("shows a Git identity warning after adding a project in Settings", async () => {
+    await renderShell();
+    ui.openSettings();
+    ui.setSettingsSection("git", "projects");
+    const add = await screen.findByRole("button", {name: "Add project…"});
+    const warning = "Set your name and email for git first.";
+    vi.spyOn(daemon, "call").mockResolvedValueOnce({git_identity_warning: warning});
+    await userEvent.click(add);
+    expect(await screen.findByText(warning)).toBeVisible();
+  });
+
   it("left-nav utility buttons open each global view in the center zone and toggle back to orc", async () => {
     await renderShell();
     const cases = [

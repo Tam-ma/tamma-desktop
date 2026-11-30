@@ -2659,6 +2659,7 @@ dependencies = [
  "tamma-providers",
  "tamma-saqr",
  "tamma-store",
+ "tamma-workflows",
  "tammad",
  "tempfile",
  "tokio",

@@ -49,6 +49,9 @@ const SCRUBBED_ENV: &[&str] = &[
 /// Stderr kept in errors (bounded so a noisy failure cannot bloat logs or responses).
 const MAX_STDERR: usize = 4096;
 
+pub const IDENTITY_MISSING_CODE: &str = "PROJECT.GIT_IDENTITY_MISSING";
+pub const IDENTITY_FIX: &str = r#"Set your name and email for git first: git config --global user.name "Your Name" and git config --global user.email you@example.com"#;
+
 /// Identity used for daemon-authored snapshot commits (never pushed anywhere).
 pub const CHECKPOINT_IDENT_NAME: &str = "Tamma Checkpoint";
 pub const CHECKPOINT_IDENT_EMAIL: &str = "checkpoint@tamma.invalid";
@@ -250,6 +253,22 @@ impl Git {
         }
     }
 
+    /// Identity used for reviewed commits, including global, system, and repository settings.
+    pub fn configured_identity(&self, repo: &Path) -> Result<Option<(String, String)>> {
+        let setting = |key| {
+            let out = self
+                .cmd(repo)
+                .args(["config", "--get", key])
+                .run_allow_fail()?;
+            match out.code {
+                Some(0) => Ok((!out.text().is_empty()).then(|| out.text())),
+                Some(1) => Ok(None),
+                _ => Err(command_error(&["config", "--get", key], &out)),
+            }
+        };
+        Ok(setting("user.name")?.zip(setting("user.email")?))
+    }
+
     /// Fails unless the repository can create commits (used to supply a fallback identity).
     pub fn has_identity(&self, repo: &Path) -> Result<bool> {
         Ok(self
@@ -290,21 +309,10 @@ impl<'a> GitCmd<'a> {
     /// Set author and committer from the effective repository config, even if the
     /// daemon inherited identity variables from its parent process.
     pub fn repository_identity(self) -> Result<Self> {
-        let setting = |key: &str| -> Result<String> {
-            let value = self
-                .git
-                .cmd(&self.cwd)
-                .args(["config", "--get", key])
-                .run_allow_fail()?;
-            if !value.success() || value.text().is_empty() {
-                return Err(GitError::Conflict(format!(
-                    "Configure {key} for this repository to create the reviewed commit."
-                )));
-            }
-            Ok(value.text())
-        };
-        let name = setting("user.name")?;
-        let email = setting("user.email")?;
+        let (name, email) = self
+            .git
+            .configured_identity(&self.cwd)?
+            .ok_or_else(|| GitError::Conflict(IDENTITY_FIX.into()))?;
         Ok(self
             .env("GIT_AUTHOR_NAME", &name)
             .env("GIT_AUTHOR_EMAIL", &email)

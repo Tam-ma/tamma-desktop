@@ -351,6 +351,11 @@ impl Threads {
         if p.section.as_deref() == Some("project") {
             if let Some(repo) = &repo {
                 out["suggested"] = config::commands::detect(repo);
+                if let Ok(git) = tamma_git::Git::system() {
+                    if matches!(git.configured_identity(repo), Ok(None)) {
+                        out["git_identity_warning"] = json!(tamma_git::runner::IDENTITY_FIX);
+                    }
+                }
             }
         }
         match p.format.as_deref().unwrap_or("json") {

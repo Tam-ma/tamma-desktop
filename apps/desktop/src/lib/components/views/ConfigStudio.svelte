@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { startFailureMessage } from "../../ipc/transport";
   import {
     PRESET_IDS,
     PRESET_META,
@@ -181,8 +182,8 @@
     chatError = "";
     try {
       answer = await daemon.sendOrc(i18n.t("routing.askPrompt", { request })) ?? i18n.t("routing.sent");
-    } catch {
-      chatError = i18n.t("chat.uncertain");
+    } catch (cause) {
+      chatError = startFailureMessage(cause, i18n.t("chat.uncertain"));
     } finally {
       asking = false;
     }

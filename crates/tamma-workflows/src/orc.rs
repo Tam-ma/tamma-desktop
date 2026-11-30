@@ -693,6 +693,17 @@ impl Workflows {
         let text = bounded_text(&p.text)?;
         let project = p.project_id.clone().unwrap_or_else(|| "default".into());
         stable_id("project_id", &project)?;
+        let root = match root {
+            Some(root) => Some(root),
+            None => self
+                .known_project_folder(&project)?
+                .map(|path| (project.clone(), path.to_string_lossy().into_owned())),
+        };
+        // Project chat can propose a coding run on its first model turn. Check before
+        // recording the message, and let an existing receipt replay even if Git changed.
+        let identity_check = root.as_ref().map_or(Ok(()), |(_, path)| {
+            self.require_git_identity(Path::new(path))
+        });
         let now = self.now();
         let (orc_id, message_id, replay) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
@@ -706,6 +717,7 @@ impl Workflows {
                     [cid], |r| r.get(0))?;
                 if recorded { return Err(WorkflowError::conflict("This message has already been submitted.")); }
             }
+            identity_check?;
             let orc_id = ensure_orc(tx, &now)?;
             let id = record_message(
                 tx,
@@ -734,12 +746,6 @@ impl Workflows {
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
-        let root = match root {
-            Some(root) => Some(root),
-            None => self
-                .known_project_folder(&project)?
-                .map(|path| (project.clone(), path.to_string_lossy().into_owned())),
-        };
         let (prompt, approval_policy) = self.orc_prompt(&project, &text, root.as_ref())?;
         let mut req = ChatRequest {
             approval_policy,

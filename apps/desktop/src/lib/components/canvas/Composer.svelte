@@ -8,6 +8,7 @@
   the next send.
 -->
 <script lang="ts">
+  import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import LimitsSnapshot from "../usage/LimitsSnapshot.svelte";
@@ -98,9 +99,9 @@
     try {
       ui.setDraft(pid, "");
       await daemon.sendOrc(text, crypto.randomUUID());
-    } catch {
+    } catch (cause) {
       if (!ui.draftFor(pid)) ui.setDraft(pid, text);
-      error = i18n.t("chat.uncertain");
+      error = startFailureMessage(cause, i18n.t("chat.uncertain"));
     } finally {
       sending = false;
     }
