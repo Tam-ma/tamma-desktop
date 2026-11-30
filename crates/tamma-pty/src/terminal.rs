@@ -138,6 +138,7 @@ pub struct TerminalInfo {
 /// Validated spawn parameters.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
+    pub login: bool,
     pub cwd: PathBuf,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -212,6 +213,9 @@ impl Terminal {
         let mut cmd = portable_pty::CommandBuilder::from_argv(
             spec.argv.iter().map(std::ffi::OsString::from).collect(),
         );
+        if spec.login {
+            cmd.env_clear();
+        }
         cmd.cwd(&spec.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -219,6 +223,20 @@ impl Terminal {
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
+        // portable-pty enables PSEUDOCONSOLE_INHERIT_CURSOR. The text login view
+        // starts at row 1, column 1. Queue the initial report before CreateProcess.
+        #[cfg(windows)]
+        let login_writer = if spec.login {
+            let mut w = pair
+                .master
+                .take_writer()
+                .map_err(|e| PtyError::Spawn(e.to_string()))?;
+            w.write_all(b"\x1b[1;1R")?;
+            w.flush()?;
+            Some(w)
+        } else {
+            None
+        };
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -240,7 +258,11 @@ impl Terminal {
             Ok(r) => r,
             Err(e) => return Err(fail(&mut child, format!("reader: {e}"))),
         };
-        let writer = match master.take_writer() {
+        #[cfg(windows)]
+        let writer = login_writer.map(Ok).unwrap_or_else(|| master.take_writer());
+        #[cfg(not(windows))]
+        let writer = master.take_writer();
+        let writer = match writer {
             Ok(w) => w,
             Err(e) => return Err(fail(&mut child, format!("writer: {e}"))),
         };

@@ -122,7 +122,7 @@ export class UiStore {
   dialOpen = $state(false);
   /** Document selected in the Lineage inspector (D6-3). */
   lineageDocument = $state<string | null>(null);
-  stopDaemonOpen = $state(false);
+  quitCount = $state<number | null>(null);
   view = $state<GlobalView>("orc");
   settingsSection = $state<SettingsSection>("providers");
   /** Non-null when a `tamma://pair` deep link (or explicit action) asked to start/focus phone pairing. */

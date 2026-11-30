@@ -59,6 +59,7 @@
   let probingAll = $state(false);
   let probingBinary = $state(false);
   let probeResult = $state<ProviderDetection | null>(null);
+  let separateAccount = $state(false);
   let creating = $state(false);
   let error = $state<string | null>(null);
   let createdInstance = $state<ProviderInstance | null>(null);
@@ -90,6 +91,7 @@
 
   function resetWizard(): void {
     step = 0;
+    separateAccount = false;
     selectedDriver = "claudeAgent";
     showMore = false;
     drafts = {};
@@ -173,7 +175,7 @@
 
   async function createInstance(): Promise<void> {
     if (daemonOffline) {
-      error = "The local daemon (tammad) is offline. Reconnect tammad before adding a provider.";
+      error = "Reconnect to the background service before adding a provider.";
       return;
     }
     if (instanceIdError) {
@@ -191,6 +193,7 @@
         op: {
           op: "provider_account_register",
           instance_id: cleanId,
+          account_home: separateAccount ? "isolated" : "system",
           driver: selectedDriver,
           display_name: displayName,
           billing: "subscription",
@@ -375,7 +378,7 @@
             {/if}
 
             <p class="text-[11.5px] text-faint">
-              You can add multiple instances of the same provider (for example, separate personal and work accounts).
+              <label><input type="checkbox" bind:checked={separateAccount} /> Add another account with a separate sign-in</label>
             </p>
           </div>
         {:else if step === 1}
@@ -469,7 +472,7 @@
                 <span class="text-[11px] text-danger">{instanceIdError}</span>
               {:else}
                 <span class="text-[11px] text-faint">
-                  Used to isolate this provider's profile and settings on disk.
+                  Identifies this account in Tamma.
                 </span>
               {/if}
             </label>

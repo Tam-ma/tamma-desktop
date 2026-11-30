@@ -1,6 +1,7 @@
 <script lang="ts">
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
+  import UpdatesPanel from "./UpdatesPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type SettingsSection } from "../../stores/ui.svelte";
@@ -32,7 +33,7 @@
       heading: "Desktop",
       items: [
         { id: "providers", label: "Providers", icon: "cpu", keywords: "subscriptions claude code codex gemini cli local models" },
-        { id: "general", label: "Appearance", icon: "sun", keywords: "theme dark light high contrast language locale" },
+        { id: "general", label: "General & Appearance", icon: "sun", keywords: "updates appearance theme dark light high contrast language locale" },
         { id: "projects", label: "Projects & Worktrees", icon: "branch", keywords: "repositories git branches workspace" },
         { id: "devices", label: i18n.t("devices.nav"), icon: "smartphone", keywords: "mobile phone companion qr pair remote lan relay saqr" },
         { id: "notifications", label: "Notifications", icon: "message", keywords: "announcements screen reader verbosity accessibility" },
@@ -139,7 +140,7 @@
         <h2 class="text-lg font-semibold">About Tamma Desktop</h2>
         <dl class="grid grid-cols-[auto_1fr] gap-x-5 gap-y-2">
           <dt>Desktop version</dt><dd>{version}</dd>
-          <dt>Local daemon</dt><dd>{daemon.state.live?.daemon?.version ?? "Offline"}</dd>
+          <dt>Background service</dt><dd>{daemon.state.live?.daemon?.version ?? "Offline"}</dd>
         </dl>
       </section>
     {:else if ui.settingsSection === "routing"}
@@ -157,6 +158,7 @@
         <TammaAiPanel />
       </div>
     {:else}
+      <UpdatesPanel />
       <PreferencesView />
     {/if}
   </div>

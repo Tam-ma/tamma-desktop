@@ -107,6 +107,7 @@ pub struct ServerState {
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    instance_id: uuid::Uuid,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
 }
@@ -147,6 +148,7 @@ impl ServerState {
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),
+            instance_id: uuid::Uuid::now_v7(),
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
@@ -480,7 +482,8 @@ impl Conn {
                 });
                 self.out.respond(id, result).await;
             }
-            m if m == "daemon.status"
+            m if m == "daemon.activity"
+                || m == "daemon.status"
                 || m == "events.replay"
                 || m == "command.submit"
                 || m.starts_with("worktree.")
@@ -859,11 +862,34 @@ async fn dispatch(
         return super::brain::dispatch(state, method, raw).await;
     }
     match method {
+        "daemon.activity" => {
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let threads = state
+                    .threads
+                    .as_ref()
+                    .map(|s| s.running_attempts())
+                    .transpose()
+                    .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .unwrap_or(0);
+                let workflows = state
+                    .workflows
+                    .as_ref()
+                    .map(|s| s.running_workflow_count())
+                    .transpose()
+                    .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .unwrap_or(0);
+                Ok(json!(threads + workflows))
+            })
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?
+        }
         "daemon.status" => {
             let store = state.store.clone();
             let diag = blocking(move || store.diagnostics()).await?;
             Ok(json!({
                 "pid": std::process::id(),
+                "instance_id": state.instance_id,
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": PROTOCOL_VERSION,
                 "store_id": diag.store_id,

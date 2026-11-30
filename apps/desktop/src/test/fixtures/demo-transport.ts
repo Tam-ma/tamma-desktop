@@ -217,8 +217,7 @@ export class DemoTransport implements Transport {
     const mentionsOrc = /(^|\s)@orc\b/i.test(trimmed);
     this.later(this.opts.replyDelayMs, () => {
       this.emit({ kind: "subthread.line", subThreadId, line: { id: this.id("sl"), who: "agent", text: reply, at: this.opts.now() } });
-      // Silent mirror: absorbed into orc's context with zero orc turns/tokens
-      // unless the user explicitly addressed @orc.
+      // Mirror without an orc turn (unless @orc is named). Not free: the sub-agent spends tokens.
       this.emit({
         kind: "steer.mirrored",
         projectId: sub.projectId,

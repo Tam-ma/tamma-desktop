@@ -6,10 +6,10 @@
 //!   daemon, filesystem, shell or keychain.
 //! - Errors are structured `{ code, message }` and never echo secret input.
 
-use crate::daemon_link::{self, DaemonInfo, DaemonLink};
+use crate::daemon_link::{DaemonInfo, DaemonLink};
 use crate::deep_link::{self, DeepLinkRoute};
 use crate::external::{self, ExternalTarget};
-use crate::lifecycle::{self, CloseBehavior, DaemonEffect, LifecycleEvent, LifecycleState};
+use crate::lifecycle::{self, CloseBehavior, LifecycleEvent, LifecycleState};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,53 +23,37 @@ pub const EVENT_CHANNEL: &str = "tammad:events";
 pub enum MenuAction {
     Open,
     NewWorkflow,
-    Inbox,
-    CommandPalette,
     Settings,
-    OpenInTerminal,
-    StopDaemon,
+    CheckUpdates,
     QuitUi,
 }
 
 impl MenuAction {
-    pub const ALL: [MenuAction; 8] = [
-        MenuAction::Open,
-        MenuAction::NewWorkflow,
-        MenuAction::Inbox,
-        MenuAction::CommandPalette,
-        MenuAction::Settings,
-        MenuAction::OpenInTerminal,
-        MenuAction::StopDaemon,
-        MenuAction::QuitUi,
+    pub const ALL: [Self; 5] = [
+        Self::Open,
+        Self::NewWorkflow,
+        Self::Settings,
+        Self::CheckUpdates,
+        Self::QuitUi,
     ];
-
     pub fn id(self) -> &'static str {
         match self {
-            MenuAction::Open => "open",
-            MenuAction::NewWorkflow => "new_workflow",
-            MenuAction::Inbox => "inbox",
-            MenuAction::CommandPalette => "command_palette",
-            MenuAction::Settings => "settings",
-            MenuAction::OpenInTerminal => "open_in_terminal",
-            MenuAction::StopDaemon => "stop_daemon",
-            MenuAction::QuitUi => "quit_ui",
+            Self::Open => "open",
+            Self::NewWorkflow => "new_workflow",
+            Self::Settings => "settings",
+            Self::CheckUpdates => "check_updates",
+            Self::QuitUi => "quit_ui",
         }
     }
-
-    /// Labels make the UI-vs-daemon distinction explicit (D5-1 dev notes).
     pub fn label(self) -> &'static str {
         match self {
-            MenuAction::Open => "Open TammaDesktop",
-            MenuAction::NewWorkflow => "New Workflow…",
-            MenuAction::Inbox => "Inbox",
-            MenuAction::CommandPalette => "Command Palette…",
-            MenuAction::Settings => "Settings (Config Studio)…",
-            MenuAction::OpenInTerminal => "Open in Terminal",
-            MenuAction::StopDaemon => "Stop Tamma Daemon…",
-            MenuAction::QuitUi => "Quit TammaDesktop UI (daemon keeps running)",
+            Self::Open => "Open Tamma",
+            Self::NewWorkflow => "New workflow",
+            Self::Settings => "Settings",
+            Self::CheckUpdates => "Check for updates",
+            Self::QuitUi => "Quit Tamma",
         }
     }
-
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|a| a.id() == id)
     }
@@ -89,6 +73,10 @@ pub enum ShellEvent {
     },
     #[serde(rename = "shell.deep_link_rejected")]
     DeepLinkRejected { code: String, message: String },
+    #[serde(rename = "shell.quit_prompt")]
+    QuitPrompt { count: i64 },
+    #[serde(rename = "shell.thread")]
+    Thread { id: String },
     #[serde(rename = "shell.menu")]
     Menu { action: MenuAction },
 }
@@ -108,22 +96,9 @@ impl CommandError {
     }
 }
 
-impl From<lifecycle::LifecycleError> for CommandError {
-    fn from(e: lifecycle::LifecycleError) -> Self {
-        let msg = match e {
-            lifecycle::LifecycleError::ConfirmationRequired => {
-                "stopping the daemon pauses all autonomous work and must be confirmed".to_owned()
-            }
-            lifecycle::LifecycleError::Invalid { from, .. } => {
-                format!("not allowed while the desktop is {from:?}")
-            }
-        };
-        CommandError::new(e.code(), msg)
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct BridgeState {
+    pub(crate) check_requested: std::sync::atomic::AtomicBool,
     lifecycle: Mutex<Option<LifecycleState>>,
     close_behavior: Mutex<CloseBehavior>,
 }
@@ -136,29 +111,32 @@ impl BridgeState {
             .unwrap_or(LifecycleState::Failed)
     }
 
+    pub fn load_preferences<R: Runtime>(&self, app: &AppHandle<R>) {
+        let saved = app
+            .path()
+            .app_config_dir()
+            .ok()
+            .and_then(|dir| std::fs::read_to_string(dir.join("background-on-close")).ok());
+        *self.close_behavior.lock().expect("settings lock") = match saved.as_deref() {
+            Some("on") => CloseBehavior::Background,
+            Some("off") => CloseBehavior::Quit,
+            _ => CloseBehavior::Platform,
+        };
+    }
+
     pub fn close_behavior(&self) -> CloseBehavior {
         self.close_behavior.lock().map(|g| *g).unwrap_or_default()
     }
 
     /// Apply a lifecycle event; on success, broadcast the new state.
-    pub fn apply<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        event: LifecycleEvent,
-    ) -> Result<lifecycle::Transition, lifecycle::LifecycleError> {
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .map_err(|_| lifecycle::LifecycleError::Invalid {
-                from: LifecycleState::Failed,
-                event,
-            })?;
+    pub fn apply<R: Runtime>(&self, app: &AppHandle<R>, event: LifecycleEvent) -> Option<()> {
+        let mut guard = self.lifecycle.lock().ok()?;
         let from = guard.unwrap_or(LifecycleState::Starting);
-        let t = lifecycle::transition(from, event)?;
-        *guard = Some(t.next);
+        let next = lifecycle::transition(from, event)?;
+        *guard = Some(next);
         drop(guard);
-        emit(app, &ShellEvent::Lifecycle { state: t.next });
-        Ok(t)
+        emit(app, &ShellEvent::Lifecycle { state: next });
+        Some(())
     }
 }
 
@@ -288,34 +266,32 @@ pub fn validate_deep_link(url: String) -> Result<ShellEvent, CommandError> {
         .map_err(|e| CommandError::new(e.code(), e.to_string()))
 }
 
-/// Quit the desktop UI only. `tammad` and its workflows keep running.
-#[tauri::command]
-pub fn quit_ui<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, BridgeState>,
-) -> Result<(), CommandError> {
-    state.apply(&app, LifecycleEvent::QuitUiRequested)?;
-    app.exit(0);
-    Ok(())
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuitChoice {
+    Quit,
+    Background,
 }
 
-/// Governed, drain-aware daemon stop. Requires explicit confirmation and an
-/// attached daemon; succeeds only once `tammad` confirms `daemon.shutdown`.
+pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoice>) {
+    if matches!(choice, Some(QuitChoice::Background)) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.hide();
+        }
+        return;
+    }
+    let link = app.state::<Arc<DaemonLink>>();
+    if let Some(count) = link.quit(choice.is_some()).await {
+        show_main_window(&app);
+        emit(&app, &ShellEvent::QuitPrompt { count });
+    } else {
+        app.exit(0);
+    }
+}
+
 #[tauri::command]
-pub async fn stop_daemon<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, BridgeState>,
-    link: State<'_, Arc<DaemonLink>>,
-    confirmed: bool,
-) -> Result<(), CommandError> {
-    // Validate (confirmation + attached state) without committing: the state
-    // only moves to `daemon_draining` once the drain request is acknowledged.
-    let t = lifecycle::transition(
-        state.lifecycle(),
-        LifecycleEvent::StopDaemonRequested { confirmed },
-    )?;
-    debug_assert_eq!(t.daemon, DaemonEffect::RequestDrain);
-    daemon_link::request_shutdown(&app, &state, &link).await
+pub async fn quit_ui<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoice>) {
+    request_quit(app, choice).await;
 }
 
 #[tauri::command]
@@ -324,7 +300,8 @@ pub fn open_externally(target: ExternalTarget) -> Result<(), CommandError> {
 }
 
 #[tauri::command]
-pub fn set_close_behavior(
+pub fn set_close_behavior<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, BridgeState>,
     behavior: CloseBehavior,
 ) -> Result<CloseBehavior, CommandError> {
@@ -332,6 +309,22 @@ pub fn set_close_behavior(
         .close_behavior
         .lock()
         .map_err(|_| CommandError::new("SHELL.STATE_POISONED", "close behaviour unavailable"))?;
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|_| CommandError::new("SETTINGS.PATH", "Cannot find settings"))?;
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| {
+            std::fs::write(
+                dir.join("background-on-close"),
+                if behavior == CloseBehavior::Background {
+                    "on"
+                } else {
+                    "off"
+                },
+            )
+        })
+        .map_err(|_| CommandError::new("SETTINGS.WRITE", "Cannot save settings"))?;
     *g = behavior;
     Ok(behavior)
 }
@@ -370,9 +363,16 @@ mod tests {
 
     #[test]
     fn quit_and_stop_labels_are_unambiguous() {
-        assert!(MenuAction::QuitUi.label().contains("daemon keeps running"));
-        assert!(MenuAction::StopDaemon.label().contains("Daemon"));
-        assert!(!MenuAction::QuitUi.label().contains("Stop"));
+        assert_eq!(
+            MenuAction::ALL.map(MenuAction::label),
+            [
+                "Open Tamma",
+                "New workflow",
+                "Settings",
+                "Check for updates",
+                "Quit Tamma"
+            ]
+        );
     }
 
     #[test]
@@ -386,12 +386,12 @@ mod tests {
             serde_json::json!({ "kind": "shell.lifecycle", "state": "ready" })
         );
         let v = serde_json::to_value(ShellEvent::Menu {
-            action: MenuAction::StopDaemon,
+            action: MenuAction::Settings,
         })
         .unwrap();
         assert_eq!(
             v,
-            serde_json::json!({ "kind": "shell.menu", "action": "stop_daemon" })
+            serde_json::json!({ "kind": "shell.menu", "action": "settings" })
         );
         let route = deep_link::parse("tamma://new?prompt=hi").unwrap();
         let v = serde_json::to_value(ShellEvent::DeepLink {

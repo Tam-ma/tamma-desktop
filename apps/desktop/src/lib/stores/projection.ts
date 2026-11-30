@@ -354,7 +354,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const who = ev.type === "SUBTHREAD.STEER.SUBMITTED" ? "user" : ev.type === "SUBTHREAD.STEER.REPLIED" ? "agent" : (oneOf(p["who"], ["agent", "tool"] as const) ?? "agent");
       if (!sub.lines.some((l) => l.id === ev.event_id)) sub.lines.push({ id: ev.event_id, who, text, at: at(ev) });
       if (ev.type === "SUBTHREAD.STEER.SUBMITTED") {
-        // Silent mirror into orc's thread: 0 orc tokens unless @orc was named.
+        // Mirror into orc's thread without an orc turn unless @orc was named.
+        // Not free: the sub-agent spends tokens and orc's context grows.
         const loud = bool(p, "mentionsOrc") ?? false;
         pushThread(state, sub.projectId, {
           kind: "intervention",

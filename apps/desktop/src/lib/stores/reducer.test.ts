@@ -77,7 +77,7 @@ describe("projection reducer", () => {
   it("routes shell events to effects without touching daemon state", () => {
     const s = seeded();
     const effects = applyBatch(s, [
-      { kind: "shell.menu", action: "stop_daemon" },
+      { kind: "shell.menu", action: "settings" },
       { kind: "shell.deep_link", route: { route: "new", prefill: { prompt: "hi" } }, requiresConfirmation: true },
       { kind: "shell.deep_link_rejected", code: "DEEPLINK.UNKNOWN_ROUTE", message: "unknown route 'x'" },
       { kind: "shell.lifecycle", state: "background" },

@@ -3,7 +3,10 @@
  * deep links, notices) to the UI store. Kept separate from components so the
  * wiring is unit-testable and registered exactly once.
  */
+import { updates } from "./stores/updates.svelte";
 import type { DaemonStore } from "./stores/daemon.svelte";
+import { openThread } from "./threads/navigate";
+import { newWorkflow } from "./shell/quit";
 import type { Effect } from "./stores/reducer";
 import type { UiStore } from "./stores/ui.svelte";
 import { applyWorkflowRoute, openInTerminal } from "./shell/actions";
@@ -31,8 +34,18 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
     }
     case "device_pairing_requested":
       return;
+    case "quit_prompt":
+      ui.quitCount = effect.count;
+      return;
+    case "thread":
+      openThread(effect.id);
+      return;
     case "menu":
       switch (effect.action) {
+        case "check_updates":
+          ui.openSettings("general");
+          void updates.check();
+          return;
         case "command_palette":
           ui.openPalette();
           return;
@@ -42,11 +55,8 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
         case "inbox":
           ui.view = "inbox";
           return;
-        case "stop_daemon":
-          ui.stopDaemonOpen = true;
-          return;
         case "new_workflow":
-          ui.notice = { level: "info", message: "Type your request in the orc composer to start a workflow." };
+          newWorkflow();
           return;
         case "open_in_terminal": {
           const id = daemon.state.activeProjectId;

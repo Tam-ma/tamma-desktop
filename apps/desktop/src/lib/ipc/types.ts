@@ -25,16 +25,16 @@ export type LifecycleState =
   | "daemon_stopping"
   | "failed";
 
-export type CloseBehavior = "hide" | "destroy";
+export type CloseBehavior = "background" | "quit" | "platform";
 
 export type MenuAction =
   | "open"
   | "new_workflow"
   | "inbox"
   | "command_palette"
+  | "check_updates"
   | "settings"
   | "open_in_terminal"
-  | "stop_daemon"
   | "quit_ui";
 
 export interface NewWorkflowPrefill {
@@ -629,6 +629,8 @@ export type DaemonEvent =
   | { kind: "shell.lifecycle"; state: LifecycleState }
   | { kind: "shell.deep_link"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { kind: "shell.deep_link_rejected"; code: string; message: string }
+  | { kind: "shell.quit_prompt"; count: number }
+  | { kind: "shell.thread"; id: string }
   | { kind: "shell.menu"; action: MenuAction };
 
 export type DaemonEventKind = DaemonEvent["kind"];
@@ -644,8 +646,7 @@ export interface CommandMap {
   shell_info: { args: NoArgs; result: ShellInfo };
   daemon_status: { args: NoArgs; result: DaemonStatus };
   validate_deep_link: { args: { url: string }; result: DaemonEvent };
-  quit_ui: { args: NoArgs; result: null };
-  stop_daemon: { args: { confirmed: boolean }; result: null };
+  quit_ui: { args: { choice?: "quit" | "background" }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
   set_close_behavior: { args: { behavior: CloseBehavior }; result: CloseBehavior };
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
@@ -673,7 +674,6 @@ export const SHELL_COMMANDS = [
   "daemon_status",
   "validate_deep_link",
   "quit_ui",
-  "stop_daemon",
   "open_externally",
   "set_close_behavior",
   "daemon_attach",

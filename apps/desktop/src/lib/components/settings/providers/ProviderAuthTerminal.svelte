@@ -55,6 +55,7 @@
   let frame = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   let destroyed = false;
+  let polling = false;
 
   const SENSITIVE_URL_KEYS = new Set([
     "code",
@@ -125,8 +126,16 @@
 
   async function pollOnce(): Promise<void> {
     const id = terminalId;
-    if (!id || destroyed || phase !== "running") return;
+    if (!id || destroyed || polling || phase !== "running") return;
+    polling = true;
     try {
+      if (grant && Date.now() - grant.acquiredAt > grant.ttlMs / 2) {
+        const renewed = normalizeGrant(await daemon.request("daemon_call", {
+          op: { op: "pty_lease_acquire", terminal_id: id },
+        }), Date.now());
+        if (renewed && renewed.fence !== grant.fence) frame = 0;
+        grant = renewed;
+      }
       for (let i = 0; i < 4; i++) {
         const raw = await daemon.request("daemon_call", {
           op: cursor
@@ -157,6 +166,8 @@
       }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
+    } finally {
+      polling = false;
     }
   }
 
@@ -175,6 +186,10 @@
       const cmdArr = arr(o["command"]).filter((x): x is string => typeof x === "string");
       commandText = cmdArr.length > 0 ? cmdArr.join(" ") : loginCommandDisplay;
       terminalId = info.id;
+      if (destroyed) {
+        await daemon.request("daemon_call", { op: { op: "pty_kill", terminal_id: info.id } });
+        return;
+      }
 
       const leaseRaw = await daemon.request("daemon_call", {
         op: { op: "pty_lease_acquire", terminal_id: info.id, takeover: true },
@@ -244,7 +259,7 @@
     destroyed = true;
     stopPolling();
     const id = terminalId;
-    if (id && phase === "running") {
+    if (id && phase !== "exited") {
       void daemon.request("daemon_call", { op: { op: "pty_kill", terminal_id: id } }).catch(() => {});
     }
   });

@@ -47,12 +47,8 @@ fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<Menu
     Ok(vec![
         item(A::Open)?,
         item(A::NewWorkflow)?,
-        item(A::Inbox)?,
-        item(A::CommandPalette)?,
         item(A::Settings)?,
-        item(A::OpenInTerminal)?,
-        sep()?,
-        item(A::StopDaemon)?,
+        item(A::CheckUpdates)?,
         sep()?,
         item(A::QuitUi)?,
     ])
@@ -68,16 +64,15 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     };
     match action {
         MenuAction::QuitUi => {
-            if let Some(state) = app.try_state::<BridgeState>() {
-                if state.apply(app, LifecycleEvent::QuitUiRequested).is_ok() {
-                    app.exit(0);
-                }
-            }
+            tauri::async_runtime::spawn(ipc::request_quit(app.clone(), None));
         }
         MenuAction::Open => ipc::show_main_window(app),
-        // Everything else (including Stop daemon, which needs an in-app
-        // confirmation with busy-workflow reporting) is routed to the UI.
         other => {
+            if other == MenuAction::CheckUpdates {
+                app.state::<BridgeState>()
+                    .check_requested
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             ipc::show_main_window(app);
             ipc::emit(app, &ShellEvent::Menu { action: other });
         }
@@ -97,8 +92,18 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
         "Tamma",
         true,
         &[
+            &MenuItem::with_id(
+                app,
+                MenuAction::CheckUpdates.id(),
+                "Check for Updates…",
+                true,
+                None::<&str>,
+            )?,
             &PredefinedMenuItem::hide(app, None)?,
-            &PredefinedMenuItem::quit(app, None)?,
+            &MenuItem::with_id(app, "open", "Open Tamma", true, None::<&str>)?,
+            &MenuItem::with_id(app, "new_workflow", "New workflow", true, None::<&str>)?,
+            &MenuItem::with_id(app, "settings", "Settings", true, Some("Cmd+,"))?,
+            &MenuItem::with_id(app, "quit_ui", "Quit Tamma", true, Some("Cmd+Q"))?,
         ],
     )?;
     let edit = Submenu::with_items(
@@ -121,6 +126,8 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
 
 pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
+    app.state::<BridgeState>().load_preferences(&handle);
+    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
 
     // Attach to a running tammad in the background so the first paint never
     // waits on the socket; the UI's `daemon_status` joins this same attempt.
@@ -138,10 +145,9 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     let tray_items = tamma_items(app)?;
     let menu = Menu::with_items(app, &as_refs(&tray_items))?;
     let mut tray = TrayIconBuilder::with_id("tamma-tray")
-        .tooltip("TammaDesktop")
+        .tooltip("Tamma")
         .menu(&menu)
-        .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+        .show_menu_on_left_click(true);
     if let Some(icon) = app.default_window_icon().cloned() {
         tray = tray.icon(icon);
     }
@@ -179,29 +185,36 @@ pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, _c
     ipc::show_main_window(app);
 }
 
-/// Closing the window detaches: it hides or destroys the webview according to
-/// the validated setting, and never stops `tammad`.
+/// Intercept the native close button before the webview disappears.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event {
         let app = window.app_handle();
         let Some(state) = app.try_state::<BridgeState>() else {
             return;
         };
-        let _ = state.apply(app, LifecycleEvent::WindowCloseRequested);
-        if state.close_behavior() == CloseBehavior::Hide {
-            api.prevent_close();
+        api.prevent_close();
+        if background_on_close(cfg!(target_os = "macos"), state.close_behavior()) {
+            let _ = state.apply(app, LifecycleEvent::WindowCloseRequested);
             let _ = window.hide();
+        } else {
+            tauri::async_runtime::spawn(ipc::request_quit(app.clone(), None));
         }
     }
 }
 
+fn background_on_close(mac: bool, setting: CloseBehavior) -> bool {
+    setting == CloseBehavior::Background || (mac && setting == CloseBehavior::Platform)
+}
+
 pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
     match event {
-        // Last window destroyed without an explicit Quit UI: stay resident in
-        // the tray. An explicit `app.exit(code)` carries `Some(code)`.
+        // Platform quit requests pass through the same decision as the window.
         RunEvent::ExitRequested {
             code: None, api, ..
-        } => api.prevent_exit(),
+        } => {
+            api.prevent_exit();
+            tauri::async_runtime::spawn(ipc::request_quit(app.clone(), None));
+        }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => ipc::show_main_window(app),
         _ => {
@@ -213,6 +226,16 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_uses_platform_default_or_background_preference() {
+        assert!(background_on_close(true, CloseBehavior::default()));
+        assert!(!background_on_close(false, CloseBehavior::default()));
+        for mac in [false, true] {
+            assert!(background_on_close(mac, CloseBehavior::Background));
+            assert!(!background_on_close(mac, CloseBehavior::Quit));
+        }
+    }
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
@@ -258,6 +281,9 @@ mod tests {
             .map(|p| p.as_str().expect("permissions are plain identifiers"))
             .collect();
         for p in &perms {
+            if *p == "process:allow-restart" {
+                continue;
+            }
             for banned in [
                 "fs:",
                 "shell:",

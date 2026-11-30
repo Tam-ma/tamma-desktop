@@ -68,7 +68,7 @@ pub fn driver_binary_candidates(driver: &DriverKind) -> &'static [&'static str] 
         DriverKind::Cursor => &["cursor-agent", "agent"],
         DriverKind::OpenCode => &["opencode"],
         DriverKind::Pi => &["pi"],
-        DriverKind::Antigravity => &["antigravity-acp"],
+        DriverKind::Antigravity => &["agy", "antigravity-acp"],
         _ => &[],
     }
 }
@@ -82,8 +82,24 @@ pub fn driver_login_args(driver: &DriverKind) -> Option<&'static [&'static str]>
         DriverKind::Cursor => Some(&["login"]),
         DriverKind::OpenCode => Some(&["auth", "login"]),
         DriverKind::Pi => Some(&[]),
-        DriverKind::Antigravity => Some(&[]),
+        DriverKind::Antigravity => Some(&["acp", "--login"]),
         _ => None,
+    }
+}
+
+pub(crate) fn login_args_for_binary<'a>(
+    driver: &DriverKind,
+    path: &str,
+    args: &'a [&'a str],
+) -> &'a [&'a str] {
+    if *driver == DriverKind::Antigravity
+        && Path::new(path)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("antigravity-acp"))
+    {
+        &["--login"]
+    } else {
+        args
     }
 }
 
@@ -94,6 +110,7 @@ pub fn driver_status_args(driver: &DriverKind) -> Option<&'static [&'static str]
         DriverKind::Codex => Some(&["login", "status"]),
         DriverKind::Cursor => Some(&["status"]),
         DriverKind::OpenCode => Some(&["auth", "list"]),
+        DriverKind::Antigravity => Some(&["models"]),
         _ => None,
     }
 }
@@ -171,12 +188,30 @@ pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> 
 /// npm global shims, Volta, pnpm, Bun, Cargo, or Scoop.
 pub fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(prefix) = env_lookup(env, "NPM_CONFIG_PREFIX") {
+        let prefix = PathBuf::from(prefix);
+        dirs.push(if is_windows {
+            prefix
+        } else {
+            prefix.join("bin")
+        });
+    }
+    if let Some(home) = home_from_env(env, is_windows) {
+        dirs.push(home.join(".opencode").join("bin"));
+    }
     if is_windows {
         if let Some(app_data) = env_lookup(env, "APPDATA") {
             dirs.push(PathBuf::from(app_data).join("npm"));
         }
         if let Some(local_app_data) = env_lookup(env, "LOCALAPPDATA") {
             let base = PathBuf::from(local_app_data);
+            dirs.push(
+                base.join("Programs")
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin"),
+            );
+            dirs.push(base.join("Programs"));
             dirs.push(base.join("Programs").join("nodejs"));
             dirs.push(base.join("pnpm"));
             dirs.push(base.join("Volta").join("bin"));
@@ -307,31 +342,15 @@ pub fn build_command_no_window(
     let resolved = resolve_executable_in_env(program, env, cfg!(windows))
         .unwrap_or_else(|| expand_home_path(program, home_from_env(env, cfg!(windows)).as_deref()));
 
+    // Rust's Windows launcher wraps .cmd/.bat with cmd /d /c and escapes the
+    // entire command tail, including paths containing spaces.
+    let mut cmd = Command::new(resolved);
+    cmd.args(args);
     #[cfg(windows)]
-    let cmd = {
+    {
         use std::os::windows::process::CommandExt;
-        let mut c = if is_windows_batch_shim(&resolved) {
-            let comspec = env_lookup(env, "COMSPEC").unwrap_or("cmd.exe");
-            let mut sh = Command::new(comspec);
-            sh.args(["/D", "/S", "/C"]);
-            sh.arg(&resolved);
-            sh.args(args);
-            sh
-        } else {
-            let mut direct = Command::new(&resolved);
-            direct.args(args);
-            direct
-        };
-        c.creation_flags(WINDOWS_CREATE_NO_WINDOW);
-        c
-    };
-
-    #[cfg(not(windows))]
-    let cmd = {
-        let mut direct = Command::new(&resolved);
-        direct.args(args);
-        direct
-    };
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
 
     cmd
 }
@@ -473,13 +492,14 @@ fn extract_json_auth_fields(stdout: &str) -> (Option<String>, Option<String>) {
     (email, plan)
 }
 
-fn interpret_opencode_auth_list(out: &ProbeOutput) -> AuthStatus {
+pub(crate) fn interpret_opencode_auth_list(out: &ProbeOutput) -> AuthStatus {
     if out.timed_out {
         return AuthStatus::new(AuthState::Unknown, "OpenCode auth check timed out");
     }
     let combined = format!("{}\n{}", out.stdout, out.stderr);
     let lc = combined.to_ascii_lowercase();
-    if lc.contains("no credentials")
+    if lc.contains("no authenticated integrations")
+        || lc.contains("no credentials")
         || lc.contains("0 credentials")
         || lc.contains("no providers")
         || lc.contains("not logged in")
@@ -556,7 +576,11 @@ pub fn detect_driver(
             .or_else(|| (!binary_name.is_empty()).then_some(binary_name.clone()))?;
         let mut cmd = Vec::with_capacity(args.len() + 1);
         cmd.push(prog);
-        cmd.extend(args.iter().map(|s| (*s).to_owned()));
+        cmd.extend(
+            login_args_for_binary(driver, &cmd[0], args)
+                .iter()
+                .map(|s| (*s).to_owned()),
+        );
         Some(cmd)
     });
 
@@ -698,6 +722,52 @@ mod tests {
         );
         // Non-zero exit code must never report a wrapper's version.
         assert_eq!(parse_cli_version("mise 2025.1.0\n", "", false), None);
+    }
+
+    #[test]
+    fn opencode_empty_integration_list_is_signed_out() {
+        let output = ProbeOutput {
+            success: true,
+            code: Some(0),
+            stdout: "No authenticated integrations".into(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        assert_eq!(
+            interpret_opencode_auth_list(&output).state,
+            AuthState::Required
+        );
+    }
+
+    #[test]
+    fn installer_search_paths() {
+        let env = ["HOME", "USERPROFILE", "LOCALAPPDATA", "NPM_CONFIG_PREFIX"]
+            .map(|k| (k.to_owned(), k.to_owned()));
+        let windows = extra_search_dirs(&env, true);
+        assert!(windows.contains(&Path::new("LOCALAPPDATA").join("Programs/OpenAI/Codex/bin")));
+        assert!(windows.contains(&Path::new("USERPROFILE").join(".opencode/bin")));
+        assert!(windows.contains(&PathBuf::from("NPM_CONFIG_PREFIX")));
+        assert!(extra_search_dirs(&env, false).contains(&Path::new("HOME").join(".opencode/bin")));
+        assert_eq!(driver_binary_candidates(&DriverKind::Antigravity)[0], "agy");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_command_preserves_arguments_through_a_path_with_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("provider shim.cmd");
+        std::fs::write(&shim, "@echo off\r\necho [%~1][%~2]\r\n").unwrap();
+        let out = build_command_no_window(
+            shim.to_str().unwrap(),
+            &["one two".into(), "three".into()],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "[one two][three]"
+        );
     }
 
     #[test]

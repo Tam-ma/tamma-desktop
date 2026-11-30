@@ -36,6 +36,7 @@ export type DaemonOp =
   | { op: "provider_account_list"; include_removed?: boolean }
   | {
       op: "provider_account_register";
+      account_home?: "system" | "isolated";
       instance_id: string;
       driver: string;
       display_name?: string;

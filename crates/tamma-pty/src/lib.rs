@@ -156,7 +156,21 @@ impl PtySupervisor {
 
     /// Spawns a terminal in an already validated workspace directory (see [`validate_cwd`]).
     pub fn spawn(&self, cwd: PathBuf, req: SpawnRequest) -> Result<Arc<Terminal>> {
-        let result = self.spawn_inner(cwd, &req);
+        self.spawn_with_environment(cwd, req, false)
+    }
+
+    /// Starts a provider login with exactly the provider's restricted environment.
+    pub fn spawn_login(&self, cwd: PathBuf, req: SpawnRequest) -> Result<Arc<Terminal>> {
+        self.spawn_with_environment(cwd, req, true)
+    }
+
+    fn spawn_with_environment(
+        &self,
+        cwd: PathBuf,
+        req: SpawnRequest,
+        login: bool,
+    ) -> Result<Arc<Terminal>> {
+        let result = self.spawn_inner(cwd, &req, login);
         if let Some(sink) = self.sink() {
             match &result {
                 Ok(t) => sink(TerminalEvent::Spawned { info: t.info() }),
@@ -169,7 +183,7 @@ impl PtySupervisor {
         result
     }
 
-    fn spawn_inner(&self, cwd: PathBuf, req: &SpawnRequest) -> Result<Arc<Terminal>> {
+    fn spawn_inner(&self, cwd: PathBuf, req: &SpawnRequest, login: bool) -> Result<Arc<Terminal>> {
         let argv = match &req.argv {
             Some(argv) => argv.clone(),
             None => vec![default_shell()],
@@ -214,6 +228,7 @@ impl PtySupervisor {
             }
         }
         let spec = terminal::SpawnSpec {
+            login,
             cwd,
             argv,
             env: req.env.clone(),
