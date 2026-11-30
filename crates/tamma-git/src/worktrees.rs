@@ -218,7 +218,7 @@ impl Workspace {
     /// Removes a managed worktree. Dirty checkouts are refused unless `force`; unregistered
     /// paths (foreign content) are never deleted.
     pub fn remove(&self, worktree_id: &str, opts: &RemoveOptions) -> Result<RemoveOutcome> {
-        self.remove_inner(worktree_id, opts, None)
+        self.remove_inner(worktree_id, opts, None, None)
     }
 
     /// Older runs left their checkpoint commit checked out after local integration.
@@ -271,7 +271,96 @@ impl Workspace {
 
     /// Remove a clean checkout only while its exact reviewed tip is integrated.
     pub fn remove_merged(&self, id: &str, base: &str, head: &str) -> Result<RemoveOutcome> {
-        self.remove_inner(id, &RemoveOptions::default(), Some((base, head)))
+        self.remove_inner(id, &RemoveOptions::default(), Some((base, head)), None)
+    }
+
+    /// Capture the current checkout, retaining its pins after removal. Refuse
+    /// removal when the snapshot cannot represent all eligible working files.
+    pub fn capture_failed(&self, id: &str) -> Result<crate::TurnCheckpoint> {
+        let rec = self.active(id)?;
+        let last = self.checkpoints(id).pop();
+        let cp = match last {
+            Some(cp) if cp.after.is_none() => cp,
+            previous => self.begin_revision(
+                id,
+                &rec.workflow_id,
+                &format!("failure-{}", uuid::Uuid::now_v7()),
+                previous.as_ref().map(|p| p.checkpoint_id.as_str()),
+            )?,
+        };
+        self.checkpoint_end(&cp.checkpoint_id)
+    }
+
+    /// Remove only the checkout represented by the durable recovery record.
+    pub fn remove_failed(&self, cp: &crate::TurnCheckpoint) -> Result<RemoveOutcome> {
+        let opts = RemoveOptions {
+            force: true,
+            expected_generation: Some(cp.generation),
+        };
+        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp))
+    }
+
+    /// Recreate the same checkout and index when a failed workflow is resumed.
+    pub fn resume_archived(&self, rec: &WorktreeRecord, checkpoint: &str) -> Result<()> {
+        let _guard = self.lock_record(rec);
+        let cp = self.checkpoint(checkpoint)?;
+        if self.get(&rec.worktree_id).is_ok() {
+            return self.mutate(|m| {
+                if let Some(stored) = m.checkpoint_mut(checkpoint) {
+                    stored.turn_id = format!("failure-{checkpoint}");
+                }
+                Ok(())
+            });
+        }
+        let snap = cp
+            .after
+            .as_ref()
+            .ok_or_else(|| GitError::Conflict("Missing failure snapshot".into()))?;
+        let head = snap
+            .head
+            .as_deref()
+            .ok_or_else(|| GitError::Conflict("Missing failure HEAD".into()))?;
+        let index = snap
+            .index_tree
+            .as_deref()
+            .ok_or_else(|| GitError::Conflict("Missing failure index".into()))?;
+        let branch = rec
+            .branch
+            .as_deref()
+            .and_then(|b| b.strip_prefix("refs/heads/"))
+            .ok_or_else(|| GitError::Conflict("Missing run branch".into()))?;
+        self.git
+            .cmd(&rec.repo_common_dir)
+            .args([
+                "worktree",
+                "add",
+                "--lock",
+                "--reason",
+                &format!("tamma-op:{}", rec.operation_id),
+                "-b",
+                branch,
+                "--end-of-options",
+            ])
+            .arg(&rec.worktree_path)
+            .arg(head)
+            .run()?;
+        self.git
+            .cmd(&rec.worktree_path)
+            .args(["read-tree", "--reset", "-u", &snap.tree])
+            .run()?;
+        self.git
+            .cmd(&rec.worktree_path)
+            .args(["read-tree", index])
+            .run()?;
+        self.mutate(|m| {
+            m.worktrees.push(rec.clone());
+            // A resumed implementation must seal its new edits into a fresh
+            // checkpoint. Leave the failed attempt visible under its own id.
+            if let Some(stored) = m.checkpoint_mut(checkpoint) {
+                stored.turn_id = format!("failure-{checkpoint}");
+            }
+            Ok(())
+        })
     }
 
     fn remove_inner(
@@ -279,10 +368,45 @@ impl Workspace {
         worktree_id: &str,
         opts: &RemoveOptions,
         merged: Option<(&str, &str)>,
+        failure: Option<&crate::TurnCheckpoint>,
     ) -> Result<RemoveOutcome> {
         let rec = self.get(worktree_id)?;
         let _guard = self.lock_record(&rec);
         let rec = self.get(worktree_id)?;
+        if let Some(cp) = failure {
+            let snap = self.snapshot(&rec.worktree_path)?;
+            if !cp.after.as_ref().is_some_and(|after| {
+                after.tree == snap.tree
+                    && after.index_tree == snap.index_tree
+                    && after.head == snap.head
+            }) || snap.index_tree.is_none()
+                || snap.conflicted
+                || !snap.skipped.is_empty()
+                || rec.branch.as_deref()
+                    != Some(
+                        &self
+                            .git
+                            .cmd(&rec.worktree_path)
+                            .args(["symbolic-ref", "HEAD"])
+                            .run()?
+                            .text(),
+                    )
+            {
+                return Err(GitError::Conflict(
+                    "Checkout changed during failure capture".into(),
+                ));
+            }
+            if let Some(index) = snap.index_tree {
+                self.git
+                    .cmd(&rec.repo_common_dir)
+                    .args([
+                        "update-ref",
+                        &crate::checkpoint::pin_ref(&cp.checkpoint_id, "index"),
+                        &index,
+                    ])
+                    .run()?;
+            }
+        }
         if let Some((base, head)) = merged {
             let branch = rec
                 .branch
@@ -358,7 +482,10 @@ impl Workspace {
                 .run_allow_fail()?;
             if tip.success() {
                 let short = branch.trim_start_matches("refs/heads/");
-                if let Some((_, expected)) = merged {
+                if let Some(expected) = merged
+                    .map(|(_, head)| head)
+                    .or_else(|| failure.and_then(|cp| cp.after.as_ref()?.head.as_deref()))
+                {
                     self.git
                         .cmd(repo_dir)
                         .args(["update-ref", "-d", branch, expected])
@@ -374,7 +501,9 @@ impl Workspace {
             }
         }
 
-        let retain = |cp: &crate::TurnCheckpoint| merged.is_some() && cp.after.is_some();
+        let retain = |cp: &crate::TurnCheckpoint| {
+            (merged.is_some() || failure.is_some()) && cp.after.is_some()
+        };
         let pins: Vec<String> = self.read(|m| {
             m.checkpoints
                 .iter()

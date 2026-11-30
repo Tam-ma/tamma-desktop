@@ -22,3 +22,5 @@ Own approvals.rs, turns.rs approval paths, ApprovalCard.svelte and P4-specific t
 ## Risks
 
 The two policy checks can disagree if evaluated independently. Exercise both event-first and handler-first order, repeated IDs, cancellation and missing slots.
+
+P4 governs requests that reach the live turn approval handler. Each provider continues to enforce its tool allowlist and any explicit session permission the user already granted. A hint carries no permission. The existing approval controls handle the user's answer.

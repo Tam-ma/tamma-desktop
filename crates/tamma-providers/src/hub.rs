@@ -7,6 +7,8 @@
 //! fence, so a stale callback can never mutate a workflow that has moved on. Every state change
 //! emits `PROVIDER.*` events through the [`EventSink`] in commit order.
 
+mod model_size;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -128,6 +130,9 @@ pub struct WorkflowRoute {
     /// The current entry is a fallback (eligible for automatic return).
     #[serde(default)]
     pub via_failover: bool,
+    /// Preserve an explicit model switch until ordinary routing moves off that entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_model: bool,
     #[serde(default)]
     pub suspended: Option<Suspension>,
 }
@@ -171,6 +176,7 @@ struct HubState {
 struct Inner {
     state: HubState,
     attempts: AttemptCoordinator,
+    pending_model_hints: BTreeMap<String, model_size::Hint>,
 }
 
 /// Credential supplied at registration or replacement. Secret values are never echoed.
@@ -311,6 +317,10 @@ impl RouteSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnSpec {
+    /// A report-only follow-up belongs to the exact account and native session
+    /// that made the edits. Never replay it against a fallback account.
+    #[serde(skip)]
+    pub required_session: Option<(String, String)>,
     #[serde(skip)]
     pub approval_policy: crate::approvals::ReadPolicy,
     /// Canonical project or managed worktree root selected by the owning subsystem.
@@ -438,6 +448,23 @@ impl Episode {
             Outcome::Kept { selection, .. } => Some(selection),
             Outcome::Switched(s) => s.to.as_ref(),
             Outcome::Suspended { .. } => None,
+        }
+    }
+
+    fn explain_model(&self, events: &mut Vec<ProviderEvent>, payload: Value) {
+        if let Some(ev) = events
+            .iter_mut()
+            .find(|ev| ev.event_type == ev::ROUTING_SELECTED)
+        {
+            if let (Some(target), Value::Object(fields)) = (ev.payload.as_object_mut(), payload) {
+                target.extend(fields);
+            }
+        } else if let Some(selected) = self.selection() {
+            events.push(
+                ProviderEvent::new(ev::ROUTING_SELECTED, payload)
+                    .tag(ev::TAG_WORKFLOW, &self.workflow_id)
+                    .tag(ev::TAG_INSTANCE, &selected.instance_id),
+            );
         }
     }
 
@@ -1025,8 +1052,14 @@ impl HubState {
                 chain_revision: revision,
                 current: None,
                 via_failover: false,
+                manual_model: false,
                 suspended: None,
             });
+        if let Some((_, model)) = inp.manual {
+            route.manual_model = model.is_some();
+        } else if route.request != *inp.request || matches!(outcome, Outcome::Switched(_)) {
+            route.manual_model = false;
+        }
         route.review_authors = inp.review_authors.to_vec();
         route.request = inp.request.clone();
         route.task = inp.task.to_owned();
@@ -1325,6 +1358,7 @@ struct Dispatch {
     driver: Arc<dyn crate::driver::ProviderDriver>,
     request: TurnRequest,
     fence: crate::lease::AttemptFence,
+    model_explanation: Option<Value>,
     selection: Selection,
     credential_generation: u64,
 }
@@ -1369,6 +1403,7 @@ impl ProviderHub {
             inner: Mutex::new(Inner {
                 state,
                 attempts: AttemptCoordinator::default(),
+                pending_model_hints: BTreeMap::new(),
             }),
             layout,
             state_path,
@@ -1551,6 +1586,18 @@ impl ProviderHub {
         ];
         self.emit(events);
         Ok(view)
+    }
+
+    /// Tool and account names suitable for a stored review by this instance.
+    pub fn reviewer_identity(&self, id: &str) -> Option<(String, String)> {
+        let inner = self.lock();
+        let account = inner.state.registry.get(id)?;
+        let label = if account.account_label.is_empty() {
+            &account.display_name
+        } else {
+            &account.account_label
+        };
+        Some((account.driver.display_provider(), label.clone()))
     }
 
     /// `provider.account.list`.
@@ -2199,6 +2246,11 @@ impl ProviderHub {
             .ok_or_else(|| HubError::invalid("workflow_id is required"))?;
         let req = spec.request();
         let fallback = self.default_chain(&req);
+        let hint = if spec.target_instance_id.is_none() && spec.target_model.is_none() {
+            self.model_hint(&wf, &req, spec.task.as_deref().unwrap_or(""), true)
+        } else {
+            None
+        };
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;
@@ -2208,7 +2260,7 @@ impl ProviderHub {
             )));
         }
         let none = BTreeSet::new();
-        let e = inner.state.episode(
+        let mut e = inner.state.episode(
             now,
             &EpisodeInput {
                 review_authors: &[],
@@ -2227,10 +2279,24 @@ impl ProviderHub {
                 unenforcing: None,
             },
         )?;
+        inner.pending_model_hints.remove(&wf);
+        let explanation = hint.as_ref().and_then(|h| h.apply(&mut e, &inner.state));
         self.save(inner)?;
-        let events = inner.state.episode_events(&e, now, false);
+        if let Some(hint) = hint {
+            // Cache at most one selection per workflow and bound abandoned previews.
+            if inner.pending_model_hints.len() >= 256 {
+                inner.pending_model_hints.pop_first();
+            }
+            inner.pending_model_hints.insert(wf, hint);
+        }
+        let mut events = inner.state.episode_events(&e, now, false);
+        let mut view = e.view();
+        if let Some(payload) = explanation {
+            view["why_this_model"] = payload["why_this_model"].clone();
+            e.explain_model(&mut events, payload);
+        }
         self.emit(events);
-        Ok(e.view())
+        Ok(view)
     }
 
     // ----------------------------------------------------------------- handoff (D3-5)
@@ -2313,6 +2379,7 @@ impl ProviderHub {
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
         let fallback = self.default_chain(&req);
         let unenforcing = self.restriction_gate(&spec, &req)?;
+        let hint = self.model_hint(&spec.workflow_id, &req, &task, false);
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
         let max_rounds = {
@@ -2335,7 +2402,7 @@ impl ProviderHub {
                         spec.workflow_id
                     )));
                 }
-                let e = inner.state.episode(
+                let mut e = inner.state.episode(
                     now,
                     &EpisodeInput {
                         review_authors: &spec.review_authors,
@@ -2351,6 +2418,7 @@ impl ProviderHub {
                         unenforcing: unenforcing.as_ref(),
                     },
                 )?;
+                let explanation = hint.as_ref().and_then(|h| h.apply(&mut e, &inner.state));
                 let mut events = inner.state.episode_events(&e, now, false);
                 let Some(selection) = e.selection().cloned() else {
                     self.save(inner)?;
@@ -2442,6 +2510,20 @@ impl ProviderHub {
                     caps.native_resume && caps.handoff_injection,
                     now,
                 );
+                if spec
+                    .required_session
+                    .as_ref()
+                    .is_some_and(|(account, session)| {
+                        account != inst.instance_id.as_str()
+                            || handoff.target_native_thread_id.as_ref() != Some(session)
+                    })
+                {
+                    let _ = inner.attempts.finish(&fence);
+                    inner.state.cost.release(&fence.attempt_id);
+                    self.save(inner)?;
+                    return Err(HubError::conflict("The coding session is unavailable")
+                        .with_data(json!({"reason":"report_session_unavailable"})));
+                }
                 if handoff.strategy != HandoffStrategy::None {
                     events.push(
                         ProviderEvent::new(
@@ -2457,6 +2539,9 @@ impl ProviderHub {
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
                         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
                     );
+                }
+                if let Some(payload) = &explanation {
+                    e.explain_model(&mut events, payload.clone());
                 }
                 let request = TurnRequest {
                     workflow_id: spec.workflow_id.clone(),
@@ -2495,6 +2580,7 @@ impl ProviderHub {
                     fence,
                     selection,
                     credential_generation: inst.credential_generation,
+                    model_explanation: explanation,
                 }
             };
 
@@ -2523,6 +2609,9 @@ impl ProviderHub {
                 Ok(outcome) => {
                     let v = self.settle_success(inner, &spec, &dispatch, outcome, now)?;
                     let mut v = v;
+                    if let Some(payload) = dispatch.model_explanation {
+                        v["why_this_model"] = payload["why_this_model"].clone();
+                    }
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "completed"}));
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
@@ -2750,8 +2839,7 @@ impl ProviderHub {
             }
             Billing::Local => {}
         }
-        events.push(
-            ProviderEvent::new(
+        let mut completed = ProviderEvent::new(
                 ev::TURN_COMPLETED,
                 json!({
                     "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
@@ -2761,8 +2849,12 @@ impl ProviderHub {
                 }),
             )
             .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
-            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
-        );
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+        if let Some(payload) = &d.model_explanation {
+            completed.payload["why_this_model"] = payload["why_this_model"].clone();
+            completed.payload["operation_id"] = payload["operation_id"].clone();
+        }
+        events.push(completed);
         if let Some((bucket, amount)) = ledger {
             let mut e = ProviderEvent::new(
                 ev::COST_RECORDED,

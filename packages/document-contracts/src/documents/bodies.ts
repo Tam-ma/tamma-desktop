@@ -157,6 +157,7 @@ export const DecompositionBody = z
 
 export const PlanBody = z
   .strictObject({
+    addressedComments: z.array(z.strictObject({ issueId: StableId, response: ShortText })).max(256).optional(),
     summary: Text,
     tasks: z
       .array(

@@ -67,6 +67,15 @@ pub enum Command {
     Threads(ThreadsArgs),
     /// Read-only replay of a workflow's DCB event history.
     Replay(ReplayArgs),
+    /// Export selected decision batches as a local, anonymized evaluation corpus.
+    ExportDecisions {
+        /// Private JSON index of consenting operations and their labels.
+        #[arg(long)]
+        index: PathBuf,
+        /// Confirm permission to export these selected observations.
+        #[arg(long)]
+        consent: bool,
+    },
     /// Start or attach to the daemon-backed engine (interactive TUI by default).
     Start(StartArgs),
     /// Start a workflow headlessly (scripting parity with the TUI workflow selector).

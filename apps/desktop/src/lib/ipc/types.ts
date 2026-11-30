@@ -289,7 +289,13 @@ export interface DecisionItem {
   at: number;
 }
 
+export type ReviewKind = "plan" | "diff";
+export interface ReviewItem {
+  kind: "review"; id: string; workflowId: string; reviewKind: ReviewKind; version: string; at: number;
+}
+
 export type OrcItem =
+  | ReviewItem
   | { kind: "activity"; id: string; at: number; label: string; projectId: string; proposalId: string | null; details: string[]; runId: string | null }
   | MessageItem
   | DividerItem
@@ -313,6 +319,7 @@ export interface SubThreadLine {
 }
 
 export interface SubThreadMeta {
+  workflowId?: string;
   failure?: { code: string; message: string; details: unknown };
   workflowStage?: boolean;
   id: string;

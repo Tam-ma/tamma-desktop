@@ -996,6 +996,7 @@ struct CodexTurn {
     deltas: HashMap<String, String>,
     finals: HashMap<String, String>,
     tools_started: HashSet<String>,
+    file_changes: HashMap<String, Value>,
     tools_done: HashSet<String>,
     usage: TokenUsage,
     last_error: Option<String>,
@@ -1067,6 +1068,10 @@ impl CodexTurn {
                 let item = params.get("item").unwrap_or(&Value::Null);
                 let id = str_at(item, "id").unwrap_or_default().to_owned();
                 if let Some((name, input)) = tool_identity(item) {
+                    if name == "apply_patch" {
+                        self.file_changes
+                            .insert(id.clone(), input["changes"].clone());
+                    }
                     if self.tools_started.insert(id.clone()) {
                         exec.sink.on_event(TurnEvent::ToolCallStarted {
                             call_id: id,
@@ -1081,6 +1086,7 @@ impl CodexTurn {
             "item/completed" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
                 let id = str_at(item, "id").unwrap_or_default().to_owned();
+                self.file_changes.remove(&id);
                 match str_at(item, "type") {
                     Some("agentMessage") => {
                         let text = str_at(item, "text").unwrap_or_default().to_owned();
@@ -1443,11 +1449,14 @@ impl CodexDriver {
         exec.sink.on_event(TurnEvent::SessionStarted {
             native_thread_id: thread_id.clone(),
         });
-        let turn_params = json!({
+        let mut turn_params = json!({
             "threadId": thread_id,
             "model": model,
             "input": [{"type": "text", "text": prompt_text(req), "text_elements": []}],
         });
+        if let Some(cwd) = &ctx.cwd {
+            turn_params["cwd"] = json!(cwd);
+        }
         let turn = match conn.call(
             "turn/start",
             turn_params,
@@ -1573,13 +1582,24 @@ impl CodexDriver {
                     "item/fileChange/requestApproval" => "apply_patch",
                     _ => "permissions",
                 };
+                let mut input = params.clone();
+                if tool_name == "apply_patch"
+                    && !st.foreign(params)
+                    && input.get("changes").is_none()
+                {
+                    if let Some(changes) =
+                        str_at(params, "itemId").and_then(|id| st.file_changes.get(id))
+                    {
+                        input["changes"] = changes.clone();
+                    }
+                }
                 let req = ApprovalRequest {
                     request_id: match id {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     },
                     tool_name: tool_name.into(),
-                    input: params.clone(),
+                    input,
                     tool_use_id: str_at(params, "itemId").map(str::to_owned),
                     suggestions: None,
                 };

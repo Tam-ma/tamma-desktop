@@ -34,6 +34,7 @@ pub const SERVER_FEATURES: &[&str] = &[
     "daemon.status",
     "daemon.shutdown",
     "events.replay",
+    "notification.decide",
     "events.subscribe",
     "command.submit",
 ];

@@ -32,41 +32,68 @@ fn notice(event: &Value) -> Option<(String, String)> {
     Some((thread.to_owned(), body.to_owned()))
 }
 
-pub fn background_events<R: Runtime>(app: &AppHandle<R>, events: &[Value], after: u64) {
-    if app
-        .get_webview_window("main")
-        .and_then(|w| w.is_visible().ok())
-        != Some(false)
-    {
-        return;
+fn live_notice(event: &Value, after: u64, hidden: bool) -> Option<(String, String)> {
+    if hidden && crate::daemon_client::seq_of(event.get("seq")).unwrap_or(0) > after {
+        notice(event)
+    } else {
+        None
     }
+}
+
+fn hidden<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        == Some(false)
+}
+
+pub fn background_events<R: Runtime>(app: &AppHandle<R>, events: &[Value], after: u64) {
+    let background = hidden(app);
     for event in events {
-        if crate::daemon_client::seq_of(event.get("seq")).unwrap_or(0) <= after {
-            continue;
-        }
-        let Some((id, body)) = notice(event) else {
+        let Some((id, body)) = live_notice(event, after, background) else {
             continue;
         };
         let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut note = notify_rust::Notification::new();
-            note.summary("Tamma")
-                .body(&body)
-                .action("default", "Open Tamma");
-            #[cfg(windows)]
-            note.app_id(&app.config().identifier);
-            if let Ok(handle) = note.show() {
-                let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
-                    if matches!(
-                        response,
-                        notify_rust::NotificationResponse::Default
-                            | notify_rust::NotificationResponse::Action(_)
-                    ) {
-                        ipc::show_main_window(&app);
-                        ipc::emit(&app, &ShellEvent::Thread { id });
+        let optional = event["type"] == "THREAD.TURN.COMPLETED";
+        let params = serde_json::json!({"event_id":event["event_id"],"seq":event["seq"]});
+        tauri::async_runtime::spawn(async move {
+            if let Some(link) = app.try_state::<std::sync::Arc<crate::daemon_link::DaemonLink>>() {
+                if let Some(client) = link.client().await {
+                    let result = client
+                        .call_with_timeout(
+                            "notification.decide",
+                            params,
+                            std::time::Duration::from_millis(1600),
+                        )
+                        .await;
+                    if optional && matches!(result, Ok(ref reply) if reply["action"] == "quiet") {
+                        return;
                     }
-                });
+                }
             }
+            if !hidden(&app) {
+                return;
+            }
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut note = notify_rust::Notification::new();
+                note.summary("Tamma")
+                    .body(&body)
+                    .action("default", "Open Tamma");
+                #[cfg(windows)]
+                note.app_id(&app.config().identifier);
+                if let Ok(handle) = note.show() {
+                    let _ =
+                        handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
+                            if matches!(
+                                response,
+                                notify_rust::NotificationResponse::Default
+                                    | notify_rust::NotificationResponse::Action(_)
+                            ) {
+                                ipc::show_main_window(&app);
+                                ipc::emit(&app, &ShellEvent::Thread { id });
+                            }
+                        });
+                }
+            });
         });
     }
 }
@@ -75,6 +102,17 @@ pub fn background_events<R: Runtime>(app: &AppHandle<R>, events: &[Value], after
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn only_new_background_notices_are_candidates() {
+        let mut event =
+            json!({"type":"THREAD.TURN.COMPLETED","seq":"7","payload":{"threadId":"t"}});
+        assert!(live_notice(&event, 6, true).is_some());
+        assert!(live_notice(&event, 7, true).is_none());
+        assert!(live_notice(&event, 6, false).is_none());
+        event["type"] = json!("DECISION.EVALUATE.COMPLETED");
+        assert!(live_notice(&event, 6, true).is_none());
+    }
+
     #[test]
     fn failed_stage_opens_its_agent_details() {
         let event = json!({"type":"WORKFLOW.STAGE.FAILED","payload":{
