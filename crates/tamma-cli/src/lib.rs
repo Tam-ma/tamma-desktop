@@ -147,7 +147,12 @@ fn unreachable_run() -> Result<Outcome, CliError> {
 /// blocking daemon bridge, so it runs outside the CLI's async runtime.
 fn mcp_serve(root: StateRoot, tools: Option<&str>) -> Result<(), CliError> {
     let policy = match tools {
-        Some(list) => tamma_mcp::ToolPolicy::from_allowlist(list),
+        Some(list) => tamma_mcp::ToolPolicy::from_allowlist(list).and_then(|policy| {
+            match std::env::var("TAMMA_MCP_TOOLS") {
+                Ok(env) => Ok(policy.narrow(tamma_mcp::ToolPolicy::from_allowlist(&env)?)),
+                Err(_) => Ok(policy),
+            }
+        }),
         None => tamma_mcp::ToolPolicy::from_env(),
     }
     .map_err(CliError::usage)?;

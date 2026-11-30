@@ -271,7 +271,7 @@ pub struct DriverContext {
 }
 
 /// A stdio MCP server Tamma injects into a harness session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerSpec {
     /// Server name as the harness sees it (a plain token).
     pub name: String,
@@ -282,6 +282,16 @@ pub struct McpServerSpec {
     /// Extra environment for the server process. Never carries credentials.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for McpServerSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerSpec")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("env_keys", &self.env.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 impl McpServerSpec {
@@ -778,6 +788,7 @@ pub struct TurnExecutionContext {
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
     steer: Option<Mutex<mpsc::Receiver<String>>>,
+    durable_steer: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     pub approval_timeout: Duration,
 }
 
@@ -805,6 +816,7 @@ impl TurnExecutionContext {
             approvals: None,
             cancel: TurnControl::new(),
             steer: None,
+            durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         }
     }
@@ -831,8 +843,20 @@ impl TurnExecutionContext {
         tx
     }
 
+    /// Supplies committed thread steers at the point a driver consumes them.
+    pub fn with_durable_steers(
+        mut self,
+        next: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.durable_steer = Some(Box::new(next));
+        self
+    }
+
     /// Next pending steer message, if any (non-blocking).
     pub fn try_steer(&self) -> Option<String> {
+        if let Some(next) = &self.durable_steer {
+            return next();
+        }
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
     }
 

@@ -1470,6 +1470,14 @@ impl ExtraHarnessDriver {
                 (self.program(ctx), a, Vec::new(), CodecKind::Cursor)
             }
             ExtraHarness::Gemini => {
+                if !servers.is_empty() {
+                    let file = McpConfigFile::write(&ctx.profile_root, &servers)?;
+                    env.push((
+                        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(),
+                        file.path().to_string_lossy().into_owned(),
+                    ));
+                    mcp_file = Some(file);
+                }
                 let mut a: Vec<String> = vec![
                     "--output-format=stream-json".into(),
                     format!("--model={model}"),
@@ -1565,6 +1573,11 @@ impl ProviderDriver for ExtraHarnessDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
+        // Cursor accepts session-scoped stdio servers on its ACP transport.
+        if self.harness == ExtraHarness::Cursor && !req.mcp_servers.is_empty() {
+            return super::acp::AcpDriver::new(DriverKind::Cursor)
+                .run_turn_streaming(ctx, req, exec);
+        }
         let result = (|| {
             // None of OpenCode (`run` / `serve`), Pi RPC, Cursor CLI or Gemini CLI exposes a
             // per-turn tool allowlist plus agentic step budget through the transports Tamma

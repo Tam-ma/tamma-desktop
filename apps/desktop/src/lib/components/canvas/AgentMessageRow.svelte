@@ -1,0 +1,108 @@
+<!--
+  Sending-side compact timeline row for agent-to-agent messages and waits
+  (AGENT-THREAD-MESSAGING.md §3.3 / §4.5):
+  - `Sent to <thread title> · queued|steered` linking to the target thread.
+  - `Waiting on <thread title>…` while a wait runs (and resolved status once finished).
+-->
+<script lang="ts">
+  import type { AgentMessageSentItem, AgentWaitItem } from "../../ipc/types";
+  import { daemon } from "../../stores/daemon.svelte";
+  import { openThread } from "../../threads/navigate";
+  import Icon from "../primitives/Icon.svelte";
+
+  let {
+    item,
+    targetTitle = undefined,
+    onOpenThread = openThread,
+  }: {
+    item: AgentMessageSentItem | AgentWaitItem;
+    targetTitle?: string;
+    onOpenThread?: (threadId: string) => void;
+  } = $props();
+
+  const targetThreadId = $derived(item.kind === "agent_sent" ? item.toThreadId : item.targetThreadId);
+  const explicitTitle = $derived(item.kind === "agent_sent" ? item.toThreadTitle : item.targetThreadTitle);
+  const resolvedTitle = $derived(targetTitle?.trim() || daemon.threadTitle(targetThreadId, explicitTitle));
+  const outcomeLabel = $derived.by(() => {
+    if (item.kind !== "agent_sent") return "";
+    if (item.outcome === "steered" || item.outcome === "steer") return "steered";
+    if (item.outcome === "queued" || item.outcome === "queue") return "queued";
+    return item.outcome || (item.mode === "steer" ? "steered" : "queued");
+  });
+  const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+</script>
+
+{#if item.kind === "agent_sent"}
+  <div
+    class="mx-4 my-1 ml-14 flex items-center gap-2 rounded-md border border-agent-msg-border/80 bg-agent-msg-surface/60 px-2.5 py-1 text-xs"
+    data-testid="agent-message-row"
+    data-kind="agent_sent"
+    data-outcome={outcomeLabel}
+  >
+    <Icon name="send" size={12} class="text-agent-msg" />
+    <span class="min-w-0 flex-1 truncate text-muted">
+      Sent to
+      <button
+        type="button"
+        class="font-medium text-agent-msg underline-offset-2 hover:underline"
+        data-testid="agent-target-link"
+        title="Open thread {resolvedTitle}"
+        onclick={() => onOpenThread(targetThreadId)}
+      >{resolvedTitle}</button>
+      <span aria-hidden="true"> · </span>
+      <span class="font-medium text-fg" data-testid="agent-outcome">{outcomeLabel}</span>
+    </span>
+    <span class="shrink-0 text-[11px] text-faint tabular-nums">{time(item.at)}</span>
+  </div>
+{:else}
+  <div
+    class="mx-4 my-1 ml-14 flex items-center gap-2 rounded-md border border-agent-msg-border/80 bg-agent-msg-surface/60 px-2.5 py-1 text-xs"
+    data-testid="agent-message-row"
+    data-kind="agent_wait"
+    data-status={item.status}
+  >
+    {#if item.status === "waiting"}
+      <span class="size-1.5 shrink-0 animate-pulse rounded-full bg-agent-msg" aria-hidden="true"></span>
+      <Icon name="clock" size={12} class="text-agent-msg" />
+      <span class="min-w-0 flex-1 truncate text-muted">
+        Waiting on
+        <button
+          type="button"
+          class="font-medium text-agent-msg underline-offset-2 hover:underline"
+          data-testid="agent-target-link"
+          title="Open thread {resolvedTitle}"
+          onclick={() => onOpenThread(targetThreadId)}
+        >{resolvedTitle}</button>…
+      </span>
+    {:else if item.status === "timed_out"}
+      <Icon name="clock" size={12} class="text-warn" />
+      <span class="min-w-0 flex-1 truncate text-muted">
+        Waited on
+        <button
+          type="button"
+          class="font-medium text-agent-msg underline-offset-2 hover:underline"
+          data-testid="agent-target-link"
+          title="Open thread {resolvedTitle}"
+          onclick={() => onOpenThread(targetThreadId)}
+        >{resolvedTitle}</button>
+        <span aria-hidden="true"> · </span>
+        <span class="font-medium text-warn" data-testid="agent-wait-outcome">timed out</span>
+      </span>
+    {:else}
+      <Icon name="checkCircle" size={12} class="text-ok" />
+      <span class="min-w-0 flex-1 truncate text-muted">
+        Waited on
+        <button
+          type="button"
+          class="font-medium text-agent-msg underline-offset-2 hover:underline"
+          data-testid="agent-target-link"
+          title="Open thread {resolvedTitle}"
+          onclick={() => onOpenThread(targetThreadId)}
+        >{resolvedTitle}</button>
+        <span aria-hidden="true"> · </span>
+        <span class="font-medium text-ok" data-testid="agent-wait-outcome">done</span>
+      </span>
+    {/if}
+    <span class="shrink-0 text-[11px] text-faint tabular-nums">{time(item.finishedAt ?? item.at)}</span>
+  </div>
+{/if}

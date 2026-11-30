@@ -29,6 +29,7 @@ pub use workflow::validate_workflow;
 /// Config sections in resolution order.
 pub const SECTIONS: &[&str] = &[
     "config",
+    "agents",
     "providers",
     "chains",
     "governance",
@@ -1198,6 +1199,15 @@ pub fn render(template: &str, vars: &Map<String, Value>) -> Result<String, Strin
 /// Validates the full merged candidate.
 pub fn validate(v: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    for key in ["enabled", "cross_project"] {
+        if !v["agents"]["messaging"][key].is_boolean() {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_VALUE",
+                format!("agents.messaging.{key}"),
+                "messaging settings must be booleans",
+            ));
+        }
+    }
     let min = v["governance"]["min_autonomy"].as_u64().unwrap_or(70);
     let max = v["governance"]["max_autonomy"].as_u64().unwrap_or(100);
     match v["config"]["autonomy"].as_u64() {

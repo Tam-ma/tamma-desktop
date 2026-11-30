@@ -10,7 +10,18 @@
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
 import type { StudioConfig } from "../config/studio";
-import type { CommandArgs, CommandName, CommandResult, DaemonEvent, PolicySurface, Receipt, SubThread } from "../ipc/types";
+import { obj } from "../ipc/daemon-ops";
+import {
+  DEFAULT_AGENT_MESSAGING_SETTINGS,
+  type AgentMessagingSettings,
+  type CommandArgs,
+  type CommandName,
+  type CommandResult,
+  type DaemonEvent,
+  type PolicySurface,
+  type Receipt,
+  type SubThread,
+} from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
 import { applyBatch, initialDaemonState, type DaemonState, type Effect } from "./reducer";
 
@@ -150,7 +161,62 @@ export class DaemonStore {
   }
 
   selectProject(projectId: string): void {
-    if (this.state.projects.some((p) => p.id === projectId)) this.state.activeProjectId = projectId;
+    if (this.state.projects.some((p) => p.id === projectId)) {
+      this.state.activeProjectId = projectId;
+      this.markAgentMessagesRead(projectId);
+    }
+  }
+
+  markAgentMessagesRead(threadId: string): void {
+    if (threadId in this.state.unreadAgentMessages) {
+      delete this.state.unreadAgentMessages[threadId];
+    }
+  }
+
+  hasUnreadAgentMessages(threadId: string): boolean {
+    return (this.state.unreadAgentMessages[threadId]?.length ?? 0) > 0;
+  }
+
+  unreadAgentMessageCount(threadId: string): number {
+    return this.state.unreadAgentMessages[threadId]?.length ?? 0;
+  }
+
+  threadTitle(threadId: string | null | undefined, explicit?: string | null): string {
+    if (explicit && explicit.trim().length > 0) return explicit.trim();
+    if (!threadId) return "another thread";
+    const remembered = this.state.threadTitles[threadId];
+    if (remembered) return remembered;
+    const proj = this.state.projects.find((p) => p.id === threadId);
+    if (proj) return proj.name;
+    const sub = this.state.subThreads.find((s) => s.id === threadId);
+    if (sub) return sub.title || `@${sub.agent}`;
+    return threadId;
+  }
+
+  async loadAgentMessagingSettings(): Promise<AgentMessagingSettings> {
+    const raw = await this.request("daemon_call", { op: { op: "config_resolve" } });
+    const value = obj(obj(raw)["value"]);
+    const messaging = obj(obj(value["agents"])["messaging"]);
+    const next: AgentMessagingSettings = {
+      enabled: typeof messaging["enabled"] === "boolean" ? messaging["enabled"] : DEFAULT_AGENT_MESSAGING_SETTINGS.enabled,
+      crossProject:
+        typeof messaging["cross_project"] === "boolean"
+          ? messaging["cross_project"]
+          : DEFAULT_AGENT_MESSAGING_SETTINGS.crossProject,
+    };
+    this.state.agentMessaging = next;
+    return next;
+  }
+
+  async setAgentMessaging(key: "enabled" | "cross_project", value: boolean): Promise<unknown> {
+    const result = await this.request("daemon_call", {
+      op: { op: "config_set_local", path: `agents.messaging.${key}`, value },
+    });
+    this.state.agentMessaging = {
+      ...this.state.agentMessaging,
+      ...(key === "enabled" ? { enabled: value } : { crossProject: value }),
+    };
+    return result;
   }
 
   /** Not optimistic: the message appears when the daemon's event arrives. */

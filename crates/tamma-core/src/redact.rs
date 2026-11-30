@@ -23,6 +23,7 @@ fn token_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
+            r"tamma_agent_[0-9a-f]{64}",
             // Anthropic / OpenAI style keys: sk-<scope>-<body> and legacy sk-<body>.
             r"sk-(?:[a-z]{2,8}-)?[A-Za-z0-9_\-]{16,}",
             // GitHub tokens (classic, OAuth, user/server, refresh) and fine-grained PATs.

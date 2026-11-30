@@ -1,0 +1,354 @@
+//! Drive a real thread attempt while a channel-backed provider holds the turn open.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+mod common;
+use common::{ok, Fx};
+use serde_json::{json, Value};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+use tamma_threads::{Governance, ProviderPort, Result, Threads, TurnRequest, TurnResult};
+
+#[derive(Debug)]
+struct Provider {
+    started: mpsc::Sender<TurnRequest>,
+    finish: Mutex<mpsc::Receiver<()>>,
+}
+
+impl ProviderPort for Provider {
+    fn inventory(&self) -> Result<Vec<Value>> {
+        Ok(vec![])
+    }
+    fn pin(&self, _: &str, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<Value> {
+        unreachable!()
+    }
+    fn turn(&self, req: &TurnRequest) -> Result<TurnResult> {
+        self.started.send(req.clone()).unwrap();
+        self.finish
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        Ok(TurnResult {
+            status: "completed".into(),
+            output: "turn output".into(),
+            instance_id: None,
+            model: None,
+            handoff: None,
+            attempts: vec![],
+            output_tokens: 0,
+            reason: None,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Policy(&'static str);
+impl Governance for Policy {
+    fn decide(&self, key: &str) -> &'static str {
+        assert_eq!(key, "thread.agent_message.cross_project");
+        self.0
+    }
+}
+
+struct Harness {
+    fx: Fx,
+    t: Arc<Threads>,
+    started: mpsc::Receiver<TurnRequest>,
+    finish: mpsc::Sender<()>,
+}
+impl Harness {
+    fn new(decision: &'static str) -> Self {
+        let fx = Fx::new();
+        let (tx, started) = mpsc::channel();
+        let (finish, rx) = mpsc::channel();
+        let mut cfg = fx.config();
+        cfg.providers = Arc::new(Provider {
+            started: tx,
+            finish: Mutex::new(rx),
+        });
+        cfg.governance = Arc::new(Policy(decision));
+        let t = Arc::new(Threads::open(cfg, fx.sink()).unwrap());
+        Self {
+            fx,
+            t,
+            started,
+            finish,
+        }
+    }
+    fn root(&self, project: &str) -> String {
+        ok(
+            &self.t,
+            "thread.create",
+            json!({"title":"Sender","project_id":project,"repo_path":self.fx.repo_str()}),
+        )["thread_id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+    fn start(&self, id: &str) -> (std::thread::JoinHandle<()>, TurnRequest) {
+        let t = self.t.clone();
+        let id = id.to_owned();
+        let join = std::thread::spawn(move || t.drive(&id).unwrap());
+        (
+            join,
+            self.started.recv_timeout(Duration::from_secs(5)).unwrap(),
+        )
+    }
+    fn end(&self, join: std::thread::JoinHandle<()>) {
+        self.finish.send(()).unwrap();
+        join.join().unwrap();
+    }
+    fn agent(&self) -> (String, String, std::thread::JoinHandle<()>) {
+        let a = self.root("p");
+        ok(
+            &self.t,
+            "thread.queue",
+            json!({"thread_id":a,"text":"start"}),
+        );
+        let (join, req) = self.start(&a);
+        (a, req.agent_token.unwrap().expose().into(), join)
+    }
+}
+
+fn message(target: &str, token: &str) -> Value {
+    json!({"thread_id":target,"mode":"queue","text":"peer request","agent_token":token})
+}
+
+#[test]
+fn identity_wrapper_revocation_and_limits() {
+    let h = Harness::new("human");
+    let b = h.root("p");
+    let (a, token, join) = h.agent();
+    let p = message(&b, &token);
+    let receipt = ok(&h.t, "thread.send", p.clone());
+    let items = ok(&h.t, "thread.messages", json!({"thread_id":b}));
+    assert_eq!(items["messages"][0]["message_id"], receipt["message_id"]);
+    let m = &items["messages"][0];
+    assert_eq!(m["sender_thread_id"], a);
+    assert_eq!(m["sender_kind"], "agent");
+    assert_eq!(m["hop"], 1);
+    let detail = ok(&h.t, "thread.get", json!({"thread_id":a}));
+    assert_eq!(m["sender_attempt_id"], detail["attempts"][0]["attempt_id"]);
+    assert_eq!(detail["messages"][0]["sender_kind"], "user");
+    assert!(!detail.to_string().contains(&token));
+    assert_eq!(
+        common::err_code(&h.t, "thread.send", message(&a, &token)),
+        "AGENT_SELF_SEND"
+    );
+    assert_eq!(
+        common::err_code(
+            &h.t,
+            "thread.wait",
+            json!({"thread_id":a,"agent_token":token})
+        ),
+        "AGENT_SELF_WAIT"
+    );
+    for bad in [
+        json!({"thread_id":b,"text":"x","sender_thread_id":a}),
+        json!({"thread_id":b,"text":"x","mode":"restart","agent_token":token}),
+    ] {
+        assert_eq!(
+            h.t.call("thread.send", "test", bad).unwrap_err().code,
+            tamma_core::ErrorCode::InvalidParams
+        );
+    }
+    let c = h.root("p");
+    for _ in 1..30 {
+        ok(&h.t, "thread.send", message(&c, &token));
+    }
+    let err = h.t.call("thread.send", "test", p.clone()).unwrap_err();
+    assert_eq!(err.stable_code(), Some("AGENT_RATE_LIMITED"));
+    assert!(err.data.unwrap()["retry_after_ms"].as_i64().unwrap() > 0);
+    h.end(join);
+    assert_eq!(
+        common::err_code(&h.t, "thread.send", p),
+        "AGENT_TOKEN_INVALID"
+    );
+    let (join, req) = h.start(&b);
+    assert!(req
+        .input
+        .contains(&format!("thread \"Sender\" ({a}), not the user.")));
+    assert!(req.input.ends_with("peer request"));
+    h.end(join);
+    assert!(h.fx.rejected().is_empty());
+}
+
+#[test]
+fn hop_depth_follows_consumed_messages() {
+    let h = Harness::new("automated");
+    let a = h.root("p");
+    let b = h.root("p");
+    ok(&h.t, "thread.queue", json!({"thread_id":a,"text":"start"}));
+    for depth in 1..=9 {
+        let (source, target) = if depth % 2 == 1 { (&a, &b) } else { (&b, &a) };
+        let (join, req) = h.start(source);
+        let p = message(target, req.agent_token.unwrap().expose());
+        if depth <= 8 {
+            ok(&h.t, "thread.send", p);
+        } else {
+            assert_eq!(common::err_code(&h.t, "thread.send", p), "AGENT_HOP_LIMIT");
+        }
+        h.end(join);
+    }
+}
+
+#[test]
+fn settings_and_governance_gate_cross_project_delivery() {
+    for decision in ["human", "automated"] {
+        let h = Harness::new(decision);
+        let target = h.root("another-project");
+        let (_, token, join) = h.agent();
+        let p = message(&target, &token);
+        assert_eq!(
+            common::err_code(&h.t, "thread.send", p.clone()),
+            "AGENT_MESSAGING_DISABLED"
+        );
+        ok(
+            &h.t,
+            "config.set_local",
+            json!({"path":"agents.messaging.cross_project","value":true}),
+        );
+        if decision == "human" {
+            assert_eq!(
+                common::err_code(&h.t, "thread.send", p.clone()),
+                "AGENT_MESSAGE_NEEDS_APPROVAL"
+            );
+        } else {
+            ok(&h.t, "thread.send", p.clone());
+        }
+        ok(
+            &h.t,
+            "config.set_local",
+            json!({"path":"agents.messaging.enabled","value":false}),
+        );
+        assert_eq!(
+            common::err_code(&h.t, "thread.send", p.clone()),
+            "AGENT_MESSAGING_DISABLED"
+        );
+        let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+        db.execute("UPDATE agent_tokens SET expires_at=unixepoch()-1", [])
+            .unwrap();
+        assert_eq!(
+            common::err_code(&h.t, "thread.send", p),
+            "AGENT_TOKEN_INVALID"
+        );
+        h.end(join);
+    }
+}
+
+#[test]
+fn waits_expire_and_wake_on_commit() {
+    let h = Harness::new("human");
+    let a = h.root("p");
+    let id = ok(&h.t, "thread.queue", json!({"thread_id":a,"text":"work"}))["message_id"].clone();
+    let (join, _) = h.start(&a);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        ok(
+            &h.t,
+            "thread.wait",
+            json!({"thread_id":a,"timeout_ms":1000})
+        )["timed_out"],
+        true
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let t = h.t.clone();
+    let waiter = std::thread::spawn(move || {
+        ok(
+            &t,
+            "thread.wait",
+            json!({"thread_id":a,"timeout_ms":5000,"after_message_id":id}),
+        )
+    });
+    h.end(join);
+    let result = waiter.join().unwrap();
+    assert_eq!(result["timed_out"], false);
+    assert_eq!(result["last_attempt"]["output"], "turn output");
+}
+
+#[test]
+fn live_steer_advances_depth_before_the_provider_reads_it() {
+    let h = Harness::new("human");
+    let (source, token, source_join) = h.agent();
+    let target = h.root("p");
+    ok(
+        &h.t,
+        "thread.queue",
+        json!({"thread_id":target,"text":"first"}),
+    );
+    let (target_join, req) = h.start(&target);
+    let received = ok(
+        &h.t,
+        "thread.send",
+        json!({"thread_id":target,"text":"change course","agent_token":token}),
+    );
+    assert_eq!(received["outcome"], "steered");
+    let input = req.execution.try_steer().unwrap();
+    assert!(input.contains(&source));
+    assert!(input.ends_with("change course"));
+    assert!(req.execution.try_steer().is_none());
+    let third = h.root("p");
+    ok(
+        &h.t,
+        "thread.send",
+        message(&third, req.agent_token.unwrap().expose()),
+    );
+    assert_eq!(
+        ok(&h.t, "thread.messages", json!({"thread_id":third}))["messages"][0]["hop"],
+        2
+    );
+    h.finish.send(()).unwrap();
+    h.finish.send(()).unwrap();
+    source_join.join().unwrap();
+    target_join.join().unwrap();
+}
+
+#[test]
+fn a_transcript_cursor_survives_new_arrivals() {
+    let h = Harness::new("human");
+    let thread = h.root("p");
+    let queue = |body| {
+        ok(
+            &h.t,
+            "thread.queue",
+            json!({"thread_id":thread,"text":body}),
+        )
+    };
+    let first = queue("first")["message_id"].clone();
+    queue("second");
+    let page = ok(
+        &h.t,
+        "thread.messages",
+        json!({"thread_id":thread,"limit":1}),
+    );
+    queue("third");
+    let earlier = ok(
+        &h.t,
+        "thread.messages",
+        json!({"thread_id":thread,"before_ordinal":page["messages"][0]["ordinal"]}),
+    );
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(earlier["messages"][0]["message_id"], first);
+}
+
+#[test]
+fn migration_upgrades_existing_message() {
+    let h = Harness::new("human");
+    let a = h.root("p");
+    ok(
+        &h.t,
+        "thread.queue",
+        json!({"thread_id":a,"text":"legacy message"}),
+    );
+    drop(h.t);
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER index_message; DROP TRIGGER index_attempt; DROP TABLE thread_transcript; DROP TRIGGER revoke_attempt; DROP TABLE agent_tokens; DROP INDEX messages_sender_time;
+        ALTER TABLE thread_messages DROP COLUMN sender_kind; ALTER TABLE thread_messages DROP COLUMN sender_thread_id;
+        ALTER TABLE thread_messages DROP COLUMN sender_attempt_id; ALTER TABLE thread_messages DROP COLUMN hop;
+        UPDATE meta SET value='1' WHERE key='schema_version';").unwrap();
+    drop(db);
+    let t = h.fx.threads();
+    let m = &ok(&t, "thread.get", json!({"thread_id":a}))["messages"][0];
+    assert_eq!(m["sender_kind"], "user");
+    assert_eq!(m["hop"], 0);
+    assert!(m["sender_thread_id"].is_null());
+}

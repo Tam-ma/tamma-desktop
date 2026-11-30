@@ -88,6 +88,7 @@ export type DaemonOp =
   | { op: "config_layers"; repo_path?: string }
   | { op: "config_validate"; content: string; repo_path?: string }
   | { op: "config_provenance"; path: string; repo_path?: string }
+  | { op: "config_set_local"; path: string; value: boolean | number | string; repo_path?: string; scope?: string; expected_generation?: number }
   | { op: "import_legacy"; archive_path: string; dry_run?: boolean }
   | { op: "import_status"; import_id?: string }
   | { op: "import_reauth_complete"; requirement_id: string }

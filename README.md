@@ -191,6 +191,9 @@ pnpm install --frozen-lockfile && pnpm typecheck && pnpm test
 
 ## Documentation Index
 
+### Guides
+- [Agent-to-Agent Thread Messaging](docs/guides/AGENT-THREAD-MESSAGING.md)
+
 ### Product & System Specifications
 - [Product Specification](docs/spec/PRODUCT-SPEC.md)
 - [Master System Design](docs/architecture/SYSTEM-DESIGN.md)

@@ -49,6 +49,7 @@ export class DemoOps {
   private redeemed = new Set<string>();
   private reviews: { sha: string; body: string; comments: number }[] = [];
   private generation = 4;
+  private localConfig = new Map<string, boolean | number | string>();
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
@@ -248,21 +249,34 @@ export class DemoOps {
       case "thread_merge_back":
         this.merged.add(op.thread_id);
         return { thread_id: op.thread_id, merged: true };
-      case "config_resolve":
+      case "config_resolve": {
+        const value: Record<string, unknown> = {
+          agents: {
+            messaging: {
+              enabled: this.localConfig.get("agents.messaging.enabled") ?? true,
+              cross_project: this.localConfig.get("agents.messaging.cross_project") ?? false,
+            },
+          },
+        };
         return {
           digest: "sha256:demo",
           generation: 3,
           valid: true,
           diagnostics: [],
           layers: ["builtin", "global", "repo", "local"],
-          ...(op.toml ? { toml: DEMO_TOML } : { value: {} }),
+          ...(op.toml ? { toml: DEMO_TOML } : { value }),
         };
+      }
       case "config_layers":
         return { layers: [{ layer: "builtin" }, { layer: "global" }, { layer: "repo" }, { layer: "local" }], order: ["builtin", "global", "repo", "local"] };
       case "config_validate":
         return validateDemoToml(op.content);
       case "config_provenance":
         return demoProvenance(op.path);
+      case "config_set_local": {
+        this.localConfig.set(op.path, op.value);
+        return { applied: true, scope: op.scope ?? "local", generation: this.generation, digest: "sha256:demo", provenance: [], diagnostics: [] };
+      }
       case "import_legacy":
         return this.importLegacy(op.archive_path, op.dry_run ?? false);
       case "import_status": {

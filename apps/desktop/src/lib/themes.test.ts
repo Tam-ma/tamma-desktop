@@ -55,6 +55,17 @@ describe("theme contrast gates", () => {
     for (const [fg, bg] of [["on-accent", "accent"], ["on-accent", "accent-2"], ["on-accent", "danger"], ["on-steer", "steer"]] as const) {
       expect(contrast(t[fg]!, t[bg]!), `${name} ${fg}/${bg}`).toBeGreaterThanOrEqual(4.5);
     }
+    for (const [fg, bg, minimum] of [
+      ["agent-msg", "bg", 4.5],
+      ["agent-msg", "surface", 4.5],
+      ["agent-msg", "agent-msg-surface", 4.5],
+      ["fg", "agent-msg-surface", 4.5],
+      ["muted", "agent-msg-surface", 4.5],
+      ["agent-msg-border", "agent-msg-surface", 3],
+      ["agent-msg-border", "bg", 3],
+    ] as const) {
+      expect(contrast(t[fg]!, t[bg]!), `${name} ${fg}/${bg}`).toBeGreaterThanOrEqual(minimum);
+    }
     expect(css).toContain("outline: 2px solid var(--color-accent)");
   });
 
@@ -79,8 +90,16 @@ describe("theme contrast gates", () => {
 
   it("high-contrast mode meets AAA (7:1) for every text and state token", () => {
     const t = THEMES["high-contrast"];
-    for (const k of ["fg", "muted", "faint", "accent", "accent-2", "steer", "ok", "warn", "danger", "info"]) {
+    for (const k of ["fg", "muted", "faint", "accent", "accent-2", "steer", "agent-msg", "ok", "warn", "danger", "info"]) {
       expect(contrast(t[k] ?? "", t["bg"] ?? ""), k).toBeGreaterThanOrEqual(7);
+    }
+    for (const [fg, bg] of [
+      ["agent-msg", "agent-msg-surface"],
+      ["fg", "agent-msg-surface"],
+      ["muted", "agent-msg-surface"],
+      ["agent-msg-border", "bg"],
+    ] as const) {
+      expect(contrast(t[fg] ?? "", t[bg] ?? ""), `high-contrast ${fg}/${bg}`).toBeGreaterThanOrEqual(7);
     }
     expect(contrast(t["on-accent"] ?? "", t["accent"] ?? "")).toBeGreaterThanOrEqual(7);
     expect(contrast(t["on-steer"] ?? "", t["steer"] ?? "")).toBeGreaterThanOrEqual(7);

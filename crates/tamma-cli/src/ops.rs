@@ -381,6 +381,36 @@ pub async fn threads_action(ctx: &Ctx, action: &ThreadsAction) -> Result<Outcome
     let mut s = ctx.session().await?;
     require(&s, "threads", "`tamma threads`")?;
     match action {
+        ThreadsAction::Send {
+            thread_id,
+            text,
+            mode,
+        } => {
+            let v = format::redacted(
+                &s.client
+                    .call(
+                        "thread.send",
+                        json!({"thread_id":thread_id,"text":text,"mode":mode}),
+                    )
+                    .await?,
+            );
+            Ok(Outcome::ok(
+                "thread.send",
+                v.clone(),
+                cell(&v, &["outcome"]),
+            ))
+        }
+        ThreadsAction::Wait { thread_id, timeout } => {
+            let v = format::redacted(
+                &s.client
+                    .call(
+                        "thread.wait",
+                        json!({"thread_id":thread_id,"timeout_ms":timeout}),
+                    )
+                    .await?,
+            );
+            Ok(Outcome::ok("thread.wait", v.clone(), v.to_string()))
+        }
         ThreadsAction::List => unreachable_list(),
         ThreadsAction::Tree { thread_id } => {
             let v = format::redacted(

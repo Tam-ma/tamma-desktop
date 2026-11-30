@@ -40,6 +40,11 @@ impl tamma_threads::Governance for ThreadGovernance {
         let Some(wf) = self.0.upgrade() else {
             return "human";
         };
+        let action_key = if action_key == "thread.agent_message.cross_project" {
+            "agent-action:thread.agent_message.cross_project"
+        } else {
+            action_key
+        };
         match wf.governance_policy_check(json!({"action_key": action_key})) {
             Ok(v) => match v["decision"].as_str() {
                 Some("automated") => "automated",

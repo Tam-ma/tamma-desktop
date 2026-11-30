@@ -55,7 +55,11 @@ pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
             )));
         }
         for (k, v) in &s.env {
-            if crate::launch_env::is_forbidden_override(k) || k.is_empty() || bad(k) {
+            if (crate::launch_env::is_forbidden_override(k)
+                && !(s.name == "tamma" && k == "TAMMA_AGENT_TOKEN"))
+                || k.is_empty()
+                || bad(k)
+            {
                 return Err(ProviderError::unsupported(format!(
                     "MCP server `{}` may not set environment variable `{k}`",
                     s.name
@@ -87,6 +91,27 @@ pub fn mcp_servers_json(specs: &[McpServerSpec]) -> Value {
         );
     }
     Value::Object(servers)
+}
+
+/// Some harnesses encode server settings in process arguments. Pass only a private file
+/// path through those transports and let the Tamma MCP process read its credential.
+pub(crate) fn private_agent_config(
+    root: &Path,
+    servers: &mut [McpServerSpec],
+) -> Result<Option<McpConfigFile>, ProviderError> {
+    let Some(server) = servers
+        .iter_mut()
+        .find(|s| s.name == "tamma" && s.env.contains_key("TAMMA_AGENT_TOKEN"))
+    else {
+        return Ok(None);
+    };
+    let file = McpConfigFile::write(root, std::slice::from_ref(server))?;
+    server.env.remove("TAMMA_AGENT_TOKEN");
+    server.env.insert(
+        "TAMMA_AGENT_CONFIG".into(),
+        file.path().to_string_lossy().into_owned(),
+    );
+    Ok(Some(file))
 }
 
 /// A temporary MCP config file; removed on drop.
@@ -162,6 +187,26 @@ mod tests {
             }
         }
         assert!(!path.exists(), "config is removed when the session ends");
+    }
+
+    #[test]
+    fn agent_credential_lives_in_the_private_file_until_the_dispatch_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut servers =
+            [McpServerSpec::new("tamma", "tamma").env("TAMMA_AGENT_TOKEN", "fixture")];
+        let file = private_agent_config(dir.path(), &mut servers)
+            .unwrap()
+            .unwrap();
+        let path = file.path().to_owned();
+        let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["tamma"]["env"]["TAMMA_AGENT_TOKEN"],
+            "fixture"
+        );
+        assert!(!servers[0].env.contains_key("TAMMA_AGENT_TOKEN"));
+        assert_eq!(servers[0].env["TAMMA_AGENT_CONFIG"], path.to_string_lossy());
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -586,3 +586,42 @@ async fn auto_drive_runs_children_on_the_blocking_pool_and_wakes_the_parent() {
     drop(c);
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn messaging_daemon_routes_preserve_user_provenance() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let id = call(
+        &mut c,
+        "thread.create",
+        json!({"title":"Local thread","project_id":"test"}),
+    )
+    .await["thread_id"]
+        .clone();
+    let idle = call(
+        &mut c,
+        "thread.wait",
+        json!({"thread_id":id,"timeout_ms":1000}),
+    )
+    .await;
+    assert_eq!(idle["timed_out"], false);
+    call(
+        &mut c,
+        "thread.send",
+        json!({"thread_id":id,"text":"local message"}),
+    )
+    .await;
+    let transcript = call(&mut c, "thread.messages", json!({"thread_id":id})).await;
+    assert_eq!(transcript["messages"][0]["sender_kind"], "user");
+    assert_eq!(
+        stable_err(
+            &mut c,
+            "thread.send",
+            json!({"thread_id":id,"text":"invalid","agent_token":"bad"})
+        )
+        .await,
+        "AGENT_TOKEN_INVALID"
+    );
+    daemon.shutdown().await;
+}

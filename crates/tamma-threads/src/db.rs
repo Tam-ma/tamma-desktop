@@ -21,7 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -314,11 +314,54 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(MIGRATION_1)?;
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let version: i64 = tx.query_row(
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='schema_version'),1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if version == 1 {
+        tx.execute_batch("ALTER TABLE thread_messages ADD COLUMN sender_kind TEXT NOT NULL DEFAULT 'user';
+            ALTER TABLE thread_messages ADD COLUMN sender_thread_id TEXT;
+            ALTER TABLE thread_messages ADD COLUMN sender_attempt_id TEXT;
+            ALTER TABLE thread_messages ADD COLUMN hop INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX messages_sender_time ON thread_messages(sender_thread_id,created_at);
+            CREATE TABLE agent_tokens(token_hash TEXT PRIMARY KEY,thread_id TEXT NOT NULL,attempt_id TEXT UNIQUE NOT NULL,project_id TEXT NOT NULL,hop INTEGER NOT NULL,expires_at INTEGER NOT NULL);
+            CREATE TRIGGER revoke_attempt AFTER UPDATE OF state ON thread_attempts WHEN NEW.state != 'running' BEGIN DELETE FROM agent_tokens WHERE attempt_id=NEW.attempt_id; END;")?;
+    }
+    if (1..=2).contains(&version) {
+        // Commit sequence provides an immutable cursor even for simultaneous messages
+        // and attempt completions. The index keeps pagination independent of history size.
+        tx.execute_batch("
+            CREATE TABLE thread_transcript (
+                ordinal INTEGER PRIMARY KEY, thread_id TEXT NOT NULL,
+                kind TEXT NOT NULL, entry_id TEXT NOT NULL
+            );
+            CREATE INDEX transcript_page ON thread_transcript(thread_id,ordinal);
+            INSERT INTO thread_transcript(thread_id,kind,entry_id)
+              SELECT thread_id,kind,id FROM (
+                SELECT thread_id,'message' AS kind,message_id AS id,created_at AS ts FROM thread_messages
+                UNION ALL
+                SELECT thread_id,'attempt',attempt_id,finished_at FROM thread_attempts WHERE finished_at IS NOT NULL
+              ) ORDER BY julianday(ts),id;
+            CREATE TRIGGER index_message AFTER INSERT ON thread_messages BEGIN
+              INSERT INTO thread_transcript(thread_id,kind,entry_id) VALUES(NEW.thread_id,'message',NEW.message_id);
+            END;
+            CREATE TRIGGER index_attempt AFTER UPDATE OF finished_at ON thread_attempts
+            WHEN OLD.finished_at IS NULL AND NEW.finished_at IS NOT NULL BEGIN
+              INSERT INTO thread_transcript(thread_id,kind,entry_id) VALUES(NEW.thread_id,'attempt',NEW.attempt_id);
+            END;")?;
+    } else if version != SCHEMA_VERSION {
+        return Err(crate::error::ThreadsError::internal(
+            "unsupported thread schema version",
+        ));
+    }
+    tx.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
-         ON CONFLICT (key) DO NOTHING",
+         ON CONFLICT (key) DO UPDATE SET value=excluded.value",
         [SCHEMA_VERSION.to_string()],
     )?;
+    tx.commit()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

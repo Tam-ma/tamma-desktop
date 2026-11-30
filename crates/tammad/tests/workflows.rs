@@ -219,13 +219,27 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
     fx.faults.arm("lifecycle.accept.after_open", 1);
-    let err = call_err(
-        &mut c,
-        "workflow.start",
-        json!({"definition_id": "adl.plan", "issue_id": "ISSUE-2", "project_id": "proj"}),
-    )
-    .await;
-    assert_eq!(stable(&err), Some("FAULT.INJECTED"));
+    // The acceptance gate opens either inside `workflow.start` (the call fails with the injected
+    // fault) or on the background drive after it returns; both are valid. Wait until the fault
+    // has actually fired before "crashing" the daemon.
+    match c
+        .call(
+            "workflow.start",
+            json!({"definition_id": "adl.plan", "issue_id": "ISSUE-2", "project_id": "proj"}),
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(e) => {
+            let rpc = e.rpc().cloned().expect("workflow.start: not an RPC error");
+            assert_eq!(stable(&rpc), Some("FAULT.INJECTED"));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fx.faults.remaining("lifecycle.accept.after_open") > 0 {
+        assert!(Instant::now() < deadline, "acceptance fault never fired");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let id = call(&mut c, "workflow.list", json!({})).await["workflows"][0]["workflow_id"]
         .as_str()
         .unwrap()

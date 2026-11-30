@@ -7,6 +7,7 @@
 
   let { project }: { project: Project } = $props();
   const active = $derived(daemon.state.activeProjectId === project.id && ui.view === "orc");
+  const hasUnreadAgent = $derived(daemon.hasUnreadAgentMessages(project.id));
   const tone = $derived(
     project.status === "running" ? "running" : project.status === "waiting_decision" ? "waiting" : "idle",
   );
@@ -43,7 +44,18 @@
   >
     <span class="pt-1.5"><StatusDot {tone} label={statusLabel} /></span>
     <span class="min-w-0 flex-1">
-      <span class="block truncate text-[13px] font-[550] {project.completed ? 'font-medium text-muted' : ''}" title={project.name}>{project.name}</span>
+      <span class="flex items-center gap-1.5">
+        <span class="min-w-0 flex-1 truncate text-[13px] font-[550] {project.completed ? 'font-medium text-muted' : ''}" title={project.name}>{project.name}</span>
+        {#if hasUnreadAgent}
+          <span
+            class="inline-block size-2 shrink-0 rounded-full bg-agent-msg"
+            data-testid="unread-agent-dot"
+            role="img"
+            aria-label="Unread message from agent"
+            title="Unread message from agent"
+          ></span>
+        {/if}
+      </span>
       {#if project.currentTask || project.activeSubThreads > 0 || project.pendingDecisions > 0}
         <span class="mt-0.5 flex items-center gap-1.5">
           <span class="min-w-0 flex-1 truncate text-[11.5px] {active ? 'text-muted' : 'text-faint'}">{project.currentTask ?? ""}</span>

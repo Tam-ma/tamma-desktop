@@ -525,6 +525,8 @@ impl AcpDriver {
     /// existing file; Antigravity defaults to `antigravity-acp` on the isolated `PATH`.
     fn program(&self, ctx: &DriverContext) -> Result<String, ProviderError> {
         match &self.kind {
+            DriverKind::Cursor => Ok(absolute_config_path(&ctx.instance, "binary")
+                .unwrap_or_else(|| "cursor-agent".into())),
             DriverKind::Antigravity => Ok(absolute_config_path(&ctx.instance, "binary")
                 .unwrap_or_else(|| "antigravity-acp".to_owned())),
             DriverKind::AcpRegistry(_) => absolute_config_path(&ctx.instance, "binary")
@@ -573,7 +575,11 @@ impl AcpDriver {
         };
         Ok(RpcLaunch {
             program,
-            args: Self::args(ctx)?,
+            args: if self.kind == DriverKind::Cursor {
+                vec!["acp".into()]
+            } else {
+                Self::args(ctx)?
+            },
             env,
             cwd: ctx.profile_root.clone(),
         })
@@ -612,6 +618,15 @@ impl AcpDriver {
             return Err(ProviderError::unsupported(
                 "the ACP agent speaks an incompatible protocol version",
             ));
+        }
+        if self.kind == DriverKind::Cursor {
+            conn.call(
+                "authenticate",
+                json!({"methodId":"cursor_login"}),
+                self.limits.request_timeout,
+                &exec.cancel,
+            )
+            .map_err(|e| call_error("authenticate", e, &mut conn))?;
         }
         conn.agent = v;
         Ok((conn, slot))
@@ -659,7 +674,9 @@ impl AcpDriver {
             .and_then(Value::as_bool)
             == Some(true);
         let (session_id, models) = match resume {
-            Some(id) if conn.sessions.contains(id) => (id.to_owned(), Value::Null),
+            Some(id) if req.mcp_servers.is_empty() && conn.sessions.contains(id) => {
+                (id.to_owned(), Value::Null)
+            }
             Some(id) if can_load => {
                 let v = call(
                     conn,

@@ -7,7 +7,7 @@
 //!
 //! Guarantees:
 //!
-//! * **Read-only by default.** Every tool in this build is a read; the [`ToolPolicy`] decides
+//! * **Read-only by default.** The [`ToolPolicy`] decides
 //!   which of them are exposed (`TAMMA_MCP_TOOLS` / `--tools` allowlist). Disabled tools are not
 //!   listed and cannot be called.
 //! * **No secret leakage.** Daemon results pass through [`scrub`]: credential-shaped keys are
@@ -59,6 +59,14 @@ fn skip_line(reader: &mut impl BufRead) -> bool {
 
 /// The daemon side of the bridge. `Err` carries a client-safe message.
 pub trait ControlPlane {
+    fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        _timeout: u64,
+    ) -> Result<Value, String> {
+        self.call(method, params)
+    }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
 }
 
@@ -101,19 +109,60 @@ const LIMIT: Arg = Arg {
     description: "Maximum rows to return.",
 };
 
-/// One governed tool: a read-only daemon method behind an argument allowlist.
+/// A daemon method exposed through an argument allowlist.
 #[derive(Debug)]
 pub struct ToolDef {
     pub name: &'static str,
     pub description: &'static str,
+    pub read_only: bool,
+    needs_agent_token: bool,
+    wait_timeout: bool,
     args: &'static [Arg],
     /// Which daemon method serves a call (some tools pick by argument presence).
     route: fn(&Map<String, Value>) -> &'static str,
 }
 
-/// Every tool this build knows. All are read-only.
+/// Tools available across the read-only and agent profiles.
 pub static TOOLS: &[ToolDef] = &[
     ToolDef {
+        name: "tamma_thread_messages",
+        description: "Read the paged thread transcript, newest first.",
+        read_only: true,
+        needs_agent_token: false,
+        wait_timeout: false,
+        args: &[
+            req("thread_id", "Target thread."),
+            Arg {name:"before_ordinal",description:"Exclusive transcript cursor.",..LIMIT},
+            LIMIT,
+        ],
+        route: |_| "thread.messages",
+    },
+    ToolDef {
+        name: "tamma_thread_send",
+        description: "Send a peer message to another thread.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("thread_id","Target thread."),req("text","Message body."),s("mode","Delivery mode.")],
+        route: |_| "thread.send",
+    },
+    ToolDef {
+        name: "tamma_thread_wait",
+        description: "Wait for another thread to drain or reach a waiting state.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: true,
+        args: &[
+            req("thread_id","Target thread."),
+            Arg {name:"timeout_ms",description:"Deadline in milliseconds.",..LIMIT},
+            s("after_message_id","Wait for work from this message onward."),
+        ],
+        route: |_| "thread.wait",
+    },
+    ToolDef {
+        read_only: true,
+        needs_agent_token: false,
+        wait_timeout: false,
         name: "tamma_workflow_status",
         description: "Status of one Tamma workflow (stages, pending decisions) when `workflow_id` is given; otherwise the most recent workflows, optionally filtered by `status`.",
         args: &[
@@ -130,6 +179,9 @@ pub static TOOLS: &[ToolDef] = &[
         },
     },
     ToolDef {
+        read_only: true,
+        needs_agent_token: false,
+        wait_timeout: false,
         name: "tamma_thread_list",
         description: "List durable Tamma agent threads, optionally scoped to a project, a root thread or a work state.",
         args: &[
@@ -141,12 +193,18 @@ pub static TOOLS: &[ToolDef] = &[
         route: |_| "thread.list",
     },
     ToolDef {
+        read_only: true,
+        needs_agent_token: false,
+        wait_timeout: false,
         name: "tamma_thread_read",
         description: "Read one Tamma thread: its state, attempts and recent context.",
         args: &[req("thread_id", "Thread id to read.")],
         route: |_| "thread.get",
     },
     ToolDef {
+        read_only: true,
+        needs_agent_token: false,
+        wait_timeout: false,
         name: "tamma_document_list",
         description: "List Tamma workflow documents (specs, plans, reviews) by workflow, issue, type or state.",
         args: &[
@@ -159,6 +217,9 @@ pub static TOOLS: &[ToolDef] = &[
         route: |_| "document.list",
     },
     ToolDef {
+        read_only: true,
+        needs_agent_token: false,
+        wait_timeout: false,
         name: "tamma_provider_status",
         description: "Provider account health and quota state: one account when `instance_id` is given, otherwise every account. Never includes credentials.",
         args: &[s("instance_id", "Provider instance id.")],
@@ -171,6 +232,9 @@ pub static TOOLS: &[ToolDef] = &[
         },
     },
     ToolDef {
+        read_only: true,
+        needs_agent_token: false,
+        wait_timeout: false,
         name: "tamma_connector_list",
         description: "List connected forge / tracker accounts (GitHub, Linear, …) and their sync state. Never includes credentials.",
         args: &[s("kind", "Only connectors of this kind.")],
@@ -183,14 +247,25 @@ fn tool(name: &str) -> Option<&'static ToolDef> {
 }
 
 impl ToolDef {
+    fn bounds(&self, name: &str) -> (u64, u64) {
+        match name {
+            "timeout_ms" => (1000, 600000),
+            "before_ordinal" => (1, i64::MAX as u64),
+            "limit" if self.name == "tamma_thread_messages" => (1, 100),
+            _ => (1, 1000),
+        }
+    }
     fn input_schema(&self) -> Value {
         let mut props = Map::new();
         let mut required = Vec::new();
         for a in self.args {
             let ty = match a.ty {
+                ArgType::Str if a.name == "mode" => {
+                    json!({"type":"string","enum":["auto","queue","steer"]})
+                }
                 ArgType::Str => json!({"type": "string", "description": a.description}),
                 ArgType::Int => {
-                    json!({"type": "integer", "minimum": 1, "maximum": 1000, "description": a.description})
+                    json!({"type": "integer", "minimum": self.bounds(a.name).0, "maximum": self.bounds(a.name).1, "description": a.description})
                 }
             };
             props.insert(a.name.into(), ty);
@@ -211,7 +286,7 @@ impl ToolDef {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema(),
-            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
+            "annotations": {"readOnlyHint": self.read_only, "destructiveHint": false, "openWorldHint": false},
         })
     }
 
@@ -229,8 +304,15 @@ impl ToolDef {
                 return Err(format!("unknown argument `{k}`"));
             };
             let ok = match a.ty {
-                ArgType::Str => v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256),
-                ArgType::Int => v.as_u64().is_some_and(|n| (1..=1000).contains(&n)),
+                ArgType::Str if k == "mode" => {
+                    matches!(v.as_str(), Some("auto" | "steer" | "queue"))
+                }
+                ArgType::Str => v.as_str().is_some_and(|s| {
+                    !s.is_empty() && s.len() <= if k == "text" { 32768 } else { 256 }
+                }),
+                ArgType::Int => v
+                    .as_u64()
+                    .is_some_and(|n| (self.bounds(k).0..=self.bounds(k).1).contains(&n)),
             };
             if !ok {
                 return Err(format!("argument `{k}` has an invalid value"));
@@ -252,7 +334,7 @@ impl ToolDef {
     }
 }
 
-/// Which tools are exposed. Read-only tools only, in this build.
+/// The set of tools enabled by a profile or explicit allowlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicy {
     enabled: BTreeSet<&'static str>,
@@ -268,14 +350,31 @@ impl ToolPolicy {
     /// Every read-only tool.
     pub fn read_only() -> Self {
         ToolPolicy {
+            enabled: TOOLS
+                .iter()
+                .filter(|t| !t.needs_agent_token)
+                .map(|t| t.name)
+                .collect(),
+        }
+    }
+
+    pub fn agent() -> Self {
+        Self {
             enabled: TOOLS.iter().map(|t| t.name).collect(),
         }
+    }
+    pub fn narrow(mut self, other: Self) -> Self {
+        self.enabled.retain(|k| other.enabled.contains(k));
+        self
     }
 
     /// Parses a comma-separated allowlist (`all` = every read-only tool). Unknown names fail.
     pub fn from_allowlist(list: &str) -> Result<Self, String> {
         let list = list.trim();
-        if list.eq_ignore_ascii_case("all") {
+        if list == "agent" {
+            return Ok(Self::agent());
+        }
+        if list == "read_only" || list.eq_ignore_ascii_case("all") {
             return Ok(Self::read_only());
         }
         let mut enabled = BTreeSet::new();
@@ -345,11 +444,20 @@ pub fn scrub(v: Value) -> Value {
 }
 
 /// The MCP server state machine (transport-independent).
-#[derive(Debug)]
 pub struct McpServer<C> {
     plane: C,
     policy: ToolPolicy,
+    agent_token: Option<String>,
     initialized: bool,
+}
+
+impl<C> std::fmt::Debug for McpServer<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServer")
+            .field("policy", &self.policy)
+            .field("initialized", &self.initialized)
+            .finish_non_exhaustive()
+    }
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -366,7 +474,27 @@ fn tool_text(text: String, is_error: bool) -> Value {
 
 impl<C: ControlPlane> McpServer<C> {
     pub fn new(plane: C, policy: ToolPolicy) -> Self {
+        let token = if let Some(path) = std::env::var_os("TAMMA_AGENT_CONFIG") {
+            std::fs::read(path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| {
+                    v.pointer("/mcpServers/tamma/env/TAMMA_AGENT_TOKEN")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+        } else {
+            std::env::var("TAMMA_AGENT_TOKEN").ok()
+        };
+        Self::with_token(plane, policy, token)
+    }
+    pub fn with_token(plane: C, mut policy: ToolPolicy, token: Option<String>) -> Self {
+        let agent_token = token.filter(|s| !s.is_empty());
+        if agent_token.is_none() {
+            policy = policy.narrow(ToolPolicy::read_only());
+        }
         McpServer {
+            agent_token,
             plane,
             policy,
             initialized: false,
@@ -431,7 +559,7 @@ impl<C: ControlPlane> McpServer<C> {
                         "protocolVersion": version,
                         "capabilities": {"tools": {"listChanged": false}},
                         "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "Read-only access to the local Tamma control plane: workflows, agent threads, documents, provider accounts and connectors. Results never include credentials.",
+                        "instructions": "Governed access to the local Tamma control plane: workflows, agent threads, documents, provider accounts and connectors. Results never include credentials.",
                     }),
                 )
             }
@@ -450,11 +578,19 @@ impl<C: ControlPlane> McpServer<C> {
         let Some(def) = tool(name).filter(|t| self.policy.allows(t.name)) else {
             return rpc_error(id, INVALID_PARAMS, "unknown or disabled tool");
         };
-        let (method, args) = match def.plan(params.get("arguments").unwrap_or(&Value::Null)) {
+        let (method, mut args) = match def.plan(params.get("arguments").unwrap_or(&Value::Null)) {
             Ok(p) => p,
             Err(e) => return rpc_result(id, tool_text(e, true)),
         };
-        match self.plane.call(method, args) {
+        if def.needs_agent_token {
+            args["agent_token"] = json!(self.agent_token);
+        }
+        let timeout = if def.wait_timeout {
+            args["timeout_ms"].as_u64().unwrap_or(120000).min(600000) + 10000
+        } else {
+            30000
+        };
+        match self.plane.call_with_timeout(method, args, timeout) {
             Ok(v) => {
                 let clean = scrub(v);
                 let mut text = serde_json::to_string_pretty(&clean).unwrap_or_default();
@@ -536,9 +672,26 @@ impl DaemonControlPlane {
 
 impl ControlPlane for DaemonControlPlane {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_timeout(method, params, 30000)
+    }
+    fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: u64,
+    ) -> Result<Value, String> {
         for attempt in 0..2 {
             let mut client = self.take_client()?;
-            let result = self.runtime.block_on(client.call(method, params.clone()));
+            let result = self
+                .runtime
+                .block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(timeout),
+                        client.call(method, params.clone()),
+                    )
+                    .await
+                })
+                .map_err(|_| "tammad call timed out".to_owned())?;
             match result {
                 Ok(v) => {
                     self.client = Some(client);
@@ -546,15 +699,36 @@ impl ControlPlane for DaemonControlPlane {
                 }
                 Err(e) if e.rpc().is_some() => {
                     self.client = Some(client);
-                    return Err(e.to_string());
+                    let rpc = e.rpc().expect("checked above");
+                    return Err(rpc_error_text(&rpc.message, rpc.data.as_ref()));
                 }
-                Err(e) if attempt == 1 => return Err(format!("tammad connection failed: {e}")),
+                Err(e) if attempt == 1 || matches!(method, "thread.send" | "thread.wait") => {
+                    return Err(format!("tammad connection failed: {e}"))
+                }
                 // Dropped connection: reconnect once.
                 Err(_) => {}
             }
         }
         Err("tammad connection failed".into())
     }
+}
+
+/// Client-facing text for a daemon JSON-RPC error. Agents need the stable machine code
+/// (`data.code`, e.g. `AGENT_RATE_LIMITED`) and `retry_after_ms` to react correctly, so those
+/// two fields, and only those, are forwarded from `data` alongside the message.
+pub fn rpc_error_text(message: &str, data: Option<&Value>) -> String {
+    let mut err = Map::new();
+    if let Some(code) = data.and_then(|d| d.get("code")).and_then(Value::as_str) {
+        err.insert("code".into(), json!(code));
+    }
+    err.insert("message".into(), json!(message));
+    if let Some(ms) = data
+        .and_then(|d| d.get("retry_after_ms"))
+        .and_then(Value::as_u64)
+    {
+        err.insert("retry_after_ms".into(), json!(ms));
+    }
+    json!({ "error": err }).to_string()
 }
 
 /// Runs the server on this process's stdio against the daemon of `root`.
@@ -611,6 +785,18 @@ mod tests {
         );
         assert_eq!(v["nested"][0]["has_credential"], true, "booleans are kept");
         assert_eq!(v["nested"][0]["note"], "fine");
+    }
+
+    #[test]
+    fn rpc_errors_forward_only_code_message_and_retry() {
+        let data = json!({"code": "AGENT_RATE_LIMITED", "retry_after_ms": 1500, "internal": "x"});
+        let v: Value = serde_json::from_str(&rpc_error_text("slow down", Some(&data))).unwrap();
+        assert_eq!(
+            v,
+            json!({"error": {"code": "AGENT_RATE_LIMITED", "message": "slow down", "retry_after_ms": 1500}})
+        );
+        let bare: Value = serde_json::from_str(&rpc_error_text("nope", None)).unwrap();
+        assert_eq!(bare, json!({"error": {"message": "nope"}}));
     }
 
     #[test]

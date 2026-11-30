@@ -156,7 +156,7 @@ fn unknown_protocol_version_negotiates_latest() {
     let tools = server
         .handle(json!({"jsonrpc": "2.0", "id": "b", "method": "tools/list"}))
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
 }
 
 #[cfg(unix)]
@@ -245,4 +245,39 @@ fn oversized_request_is_rejected_and_the_stream_continues() {
         .collect();
     assert_eq!(lines[0]["error"]["code"], -32600);
     assert_eq!(lines[1]["result"], json!({}));
+}
+
+#[test]
+fn agent_tools_require_both_the_credential_and_policy() {
+    for (policy, token, enabled) in [
+        (ToolPolicy::agent(), Some("fixture"), true),
+        (ToolPolicy::agent(), None, false),
+        (ToolPolicy::read_only(), Some("fixture"), false),
+    ] {
+        let mut server =
+            McpServer::with_token(FakePlane::default(), policy, token.map(str::to_owned));
+        let frames = run(
+            &mut server,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tamma_thread_send","arguments":{"thread_id":"target","text":"hello"}}}),
+            ],
+        );
+        let tools = frames[1]["result"]["tools"].as_array().unwrap();
+        for (name, read_only) in [("tamma_thread_send", false), ("tamma_thread_wait", true)] {
+            let tool = tools.iter().find(|tool| tool["name"] == name);
+            assert_eq!(tool.is_some(), enabled);
+            if let Some(tool) = tool {
+                assert_eq!(tool["annotations"]["readOnlyHint"], read_only);
+            }
+        }
+        assert!(!json!(frames).to_string().contains("fixture"));
+        let plane = server.into_plane();
+        if enabled {
+            assert_eq!(plane.calls[0].1["agent_token"], "fixture");
+        } else {
+            assert!(plane.calls.is_empty());
+        }
+    }
 }

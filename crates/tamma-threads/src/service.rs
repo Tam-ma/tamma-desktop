@@ -5,7 +5,7 @@
 //! to the event store. Side effects (provider turns, worktree checkouts and removals, config
 //! file writes) always happen **after** the transaction recording the intent commits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -138,6 +138,8 @@ pub const METHODS: &[&str] = &[
     "thread.create",
     "thread.list",
     "thread.get",
+    "thread.messages",
+    "thread.wait",
     "thread.tree",
     "thread.delegate",
     "thread.panel",
@@ -163,10 +165,12 @@ pub const METHODS: &[&str] = &[
 /// The thread runtime.
 pub struct Threads {
     pub(crate) cfg: ThreadsConfig,
-    conn: Mutex<Connection>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) steer_channels: Mutex<HashMap<String, std::sync::mpsc::Sender<String>>>,
+    pub(crate) changed: std::sync::Condvar,
     sink: EventSink,
     flush_lock: Mutex<()>,
-    pub(crate) driving: Mutex<HashSet<String>>,
+    pub(crate) driving: Mutex<HashMap<String, bool>>,
     kicker: Mutex<Option<Kicker>>,
     /// Serializes config file writes (local.toml) per daemon.
     pub(crate) config_lock: Mutex<()>,
@@ -222,10 +226,12 @@ impl Threads {
         let conn = crate::db::open(&cfg.root.join("threads.sqlite"))?;
         Ok(Threads {
             cfg,
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            steer_channels: Mutex::default(),
+            changed: Default::default(),
             sink,
             flush_lock: Mutex::new(()),
-            driving: Mutex::new(HashSet::new()),
+            driving: Mutex::default(),
             kicker: Mutex::new(None),
             config_lock: Mutex::new(()),
         })
@@ -246,12 +252,20 @@ impl Threads {
 
     /// Dispatches one JSON-RPC method.
     pub fn call(&self, method: &str, principal: &str, raw: Value) -> Result<Value> {
+        if raw
+            .get("agent_token")
+            .is_some_and(|token| !token.is_string())
+        {
+            return Err(ThreadsError::invalid("agent_token must be a string"));
+        }
         match method {
             "import.legacy_v1" => self.import_legacy_v1(raw),
             "import.status" => self.import_status(raw),
             "import.reauth.complete" => self.import_reauth_complete(raw),
             "thread.create" => self.thread_create(raw, principal),
             "thread.list" => self.thread_list(raw),
+            "thread.wait" => self.thread_wait(raw),
+            "thread.messages" => self.thread_messages(raw),
             "thread.get" => self.thread_get(raw),
             "thread.tree" => self.thread_tree(raw),
             "thread.delegate" => self.thread_delegate(raw, principal),
@@ -304,6 +318,7 @@ impl Threads {
                     "UPDATE thread_messages SET state = 'queued', attempt_id = NULL WHERE message_id = ?1 AND state = 'active'",
                     [message],
                 )?;
+                tx.execute("UPDATE thread_messages SET state='pending',attempt_id=NULL WHERE attempt_id=?1 AND state='applied'",[attempt])?;
                 tx.execute(
                     "UPDATE threads SET generation = generation + 1, updated_at = ?2 WHERE thread_id = ?1",
                     params![thread, now],
@@ -380,6 +395,7 @@ impl Threads {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
+            self.changed.notify_all();
             out
         };
         self.flush();

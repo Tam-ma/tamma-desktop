@@ -105,7 +105,25 @@
             {:else}
               <span class="w-3"></span>
             {/if}
-            <button type="button" class="min-w-0 flex-1 truncate text-left" onclick={() => (ui.treeSelection = r.node.id)}>{r.node.title}</button>
+            <button
+              type="button"
+              class="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
+              onclick={() => {
+                ui.treeSelection = r.node.id;
+                daemon.markAgentMessagesRead(r.node.id);
+              }}
+            >
+              <span class="truncate">{r.node.title}</span>
+              {#if daemon.hasUnreadAgentMessages(r.node.id)}
+                <span
+                  class="inline-block size-2 shrink-0 rounded-full bg-agent-msg"
+                  data-testid="unread-agent-dot"
+                  role="img"
+                  aria-label="Unread message from agent"
+                  title="Unread message from agent"
+                ></span>
+              {/if}
+            </button>
             <span class="text-[10.5px] text-faint">{r.node.role}</span>
             {#if r.node.workspaceMode === "worktree"}<span class="chip !h-5 font-mono text-[10px]" title={r.node.branch ?? "worktree"}><Icon name="branch" size={10} />worktree</span>{/if}
             {#if r.node.provider}<span class="chip !h-5 text-[10px]" title={r.node.model ?? ""}>{r.node.provider}</span>{/if}

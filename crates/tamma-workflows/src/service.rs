@@ -114,6 +114,11 @@ impl Faults {
         lock(&self.armed).clear();
     }
 
+    /// How many armed passes through `point` have not fired yet.
+    pub fn remaining(&self, point: &str) -> u32 {
+        lock(&self.armed).get(point).copied().unwrap_or(0)
+    }
+
     pub(crate) fn hit(&self, point: &str) -> Result<()> {
         let mut armed = lock(&self.armed);
         match armed.get_mut(point) {

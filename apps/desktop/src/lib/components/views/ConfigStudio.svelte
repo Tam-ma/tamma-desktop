@@ -33,6 +33,7 @@
   import type { CloseBehavior, ConfigProposal } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import AgentsMessagingSection from "./AgentsMessagingSection.svelte";
   import ConfigLayersPanel from "./ConfigLayersPanel.svelte";
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
@@ -345,6 +346,8 @@
             {/each}
           </div>
         </section>
+
+        <AgentsMessagingSection />
 
         <section class="card p-4" aria-label="Desktop app">
           <h3 class="mb-2 text-sm font-semibold">Desktop app</h3>

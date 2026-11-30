@@ -20,6 +20,7 @@ pub mod delegation;
 pub mod error;
 pub mod events;
 pub mod import;
+mod messaging;
 pub mod providers;
 pub mod service;
 pub mod tree;
