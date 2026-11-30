@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { nativeWindowController, platformFromUserAgent, windowChrome, type ChromePlatform, type WindowController } from "../../shell/window-chrome.svelte";
+import { i18n } from "../../i18n/i18n.svelte";
 import { ui } from "../../stores/ui.svelte";
 import WindowControls from "../shell/WindowControls.svelte";
 
@@ -233,6 +234,21 @@ describe("title bar inside the app shell", () => {
     expect(within(bar).getByTestId("traffic-light-inset")).toBeInTheDocument();
     // The inset comes first, so nothing sits under the traffic lights.
     expect(bar.firstElementChild).toBe(within(bar).getByTestId("traffic-light-inset"));
+  });
+
+  it("macOS in a right-to-left language: the inset moves to the bar's end, the physical top-left", async () => {
+    i18n.setLocale("ar");
+    try {
+      await renderShell(fakeWindow("macos").controller);
+      expect(within(screen.getByTestId("sidebar-header")).queryByTestId("traffic-light-inset")).toBeNull();
+      const bar = screen.getByTestId("title-bar");
+      const inset = within(bar).getByTestId("traffic-light-inset");
+      // Last in a right-to-left row is the left edge, where the traffic lights are.
+      expect(bar.lastElementChild).toBe(inset);
+      expect(screen.getAllByTestId("traffic-light-inset")).toHaveLength(1);
+    } finally {
+      i18n.setLocale("en");
+    }
   });
 
   it("macOS full screen has no traffic lights, so no inset", async () => {

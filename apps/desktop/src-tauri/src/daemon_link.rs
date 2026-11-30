@@ -205,7 +205,7 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
 /// consent automatically.
 fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
     let bin = find_tammad_binary().ok_or_else(|| {
-        "bundled tammad binary not found next to TammaDesktop or on PATH".to_owned()
+        "Tamma's background service program was not found next to the app or on PATH".to_owned()
     })?;
     let _ = std::fs::create_dir_all(root);
 
@@ -400,9 +400,9 @@ impl DaemonLink {
                 let missing = matches!(&e, ClientError::Io(io)
                     if matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused));
                 g.last_error = Some(match spawn_err {
-                    Some(se) => format!("tammad is not running ({se})"),
-                    None if missing => "tammad is not running".into(),
-                    None => format!("could not attach to tammad ({e})"),
+                    Some(se) => format!("The background service is not running ({se})"),
+                    None if missing => "The background service is not running".into(),
+                    None => format!("Could not connect to the background service ({e})"),
                 });
                 drop(g);
             }
@@ -517,7 +517,7 @@ impl DaemonLink {
                 if g.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
                     g.client = None;
                     g.notes = None;
-                    g.last_error = Some("tammad closed the connection".into());
+                    g.last_error = Some("The background service closed the connection".into());
                 }
             }
             if let Some(state) = app.try_state::<BridgeState>() {
@@ -528,7 +528,7 @@ impl DaemonLink {
                 &BridgeEvent::Connection {
                     state: ConnectionState::Disconnected,
                     daemon: None,
-                    reason: Some("tammad closed the connection".into()),
+                    reason: Some("The background service closed the connection".into()),
                 },
             );
         });
@@ -538,13 +538,18 @@ impl DaemonLink {
     /// `listen()` is registered, so no event can be emitted into the void.
     pub async fn attach<R: Runtime>(&self, app: AppHandle<R>) -> Result<DaemonInfo, CommandError> {
         let mut g = self.inner.lock().await;
-        let client = g
-            .client
-            .clone()
-            .filter(|c| !c.is_closed())
-            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad is not connected"))?;
-        let info = info_for(&client, g.endpoint.as_ref())
-            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad handshake incomplete"))?;
+        let client = g.client.clone().filter(|c| !c.is_closed()).ok_or_else(|| {
+            err(
+                "DAEMON.NOT_CONNECTED",
+                "Not connected to the background service",
+            )
+        })?;
+        let info = info_for(&client, g.endpoint.as_ref()).ok_or_else(|| {
+            err(
+                "DAEMON.NOT_CONNECTED",
+                "Still connecting to the background service",
+            )
+        })?;
         let notes = g.notes.take();
         drop(g);
         match notes {
@@ -566,10 +571,12 @@ impl DaemonLink {
 
     /// Submit one validated event and translate the outcome into a receipt.
     pub async fn submit(&self, event: NewEvent) -> Result<Receipt, CommandError> {
-        let client = self
-            .client()
-            .await
-            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad is not connected"))?;
+        let client = self.client().await.ok_or_else(|| {
+            err(
+                "DAEMON.NOT_CONNECTED",
+                "Not connected to the background service",
+            )
+        })?;
         let (command_id, result) = client.submit(vec![event]).await;
         Ok(receipt_for(command_id, result))
     }

@@ -69,9 +69,9 @@
     </section>
   </div>
 
-  <section class="rounded-xl border border-line bg-surface-2 p-3" aria-label="tammad ledger" data-testid="ledger">
+  <section class="rounded-xl border border-line bg-surface-2 p-3" aria-label="Usage record" data-testid="ledger">
     <div class="mb-2 flex items-baseline gap-2">
-      <h3 class="text-[13px] font-semibold">tammad ledger</h3>
+      <h3 class="text-[13px] font-semibold">Usage record</h3>
       <span class="text-2xs text-faint">kept separate from the subscription bill{usage.ledger ? ` · price book ${usage.ledger.priceBookVersion}` : ""}</span>
     </div>
     {#if usage.ledger}

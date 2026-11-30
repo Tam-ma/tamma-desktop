@@ -277,7 +277,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         kind: "message",
         id: ev.event_id,
         role: orc ? "orc" : "user",
-        author: str(p, "author") ?? (orc ? "orc" : "you"),
+        author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         text,
         at: at(ev),
         streaming: false,
@@ -557,7 +557,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       state.proposals.push({
         id,
         prompt: str(p, "prompt") ?? "",
-        summary: str(p, "summary") ?? "orc proposed a config change",
+        summary: str(p, "summary") ?? "Tamma proposed a settings change",
         changes,
         config: c,
         notUnderstood: strList(p["notUnderstood"]),

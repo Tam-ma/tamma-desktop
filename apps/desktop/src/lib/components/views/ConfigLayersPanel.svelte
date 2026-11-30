@@ -83,10 +83,10 @@
     {/each}
   </ul>
   <div class="mt-3 border-t border-line pt-3">
-    <button type="button" class="btn btn-sm" disabled={validating || !toml} onclick={() => void validate()}><Icon name="shield" size={13} />Validate with tammad</button>
+    <button type="button" class="btn btn-sm" disabled={validating || !toml} onclick={() => void validate()}><Icon name="shield" size={13} />Check this configuration</button>
     {#if validation}
       {#if validation.valid && validation.diagnostics.length === 0}
-        <p class="mt-1.5 text-xs text-ok" data-testid="daemon-validation">tammad accepts this config</p>
+        <p class="mt-1.5 text-xs text-ok" data-testid="daemon-validation">This configuration is valid</p>
       {:else}
         <ul class="mt-1.5 space-y-0.5 text-xs" data-testid="daemon-validation">
           {#each validation.diagnostics as d, i (i)}

@@ -44,9 +44,15 @@ describe("Global views & interactive panes", () => {
       const view = await screen.findByTestId("global-view");
       expect(within(view).getByRole("heading", { level: 1 })).toHaveTextContent(title);
       expect(within(nav()).getByRole("button", { name: new RegExp(`^${button}`) })).toHaveAttribute("aria-pressed", "true");
-      // Shell stays intact around the view.
+      // Shell stays intact around the view. Settings is a full page, so the
+      // sub-agent panel (and its direct-message bar) steps aside there only.
       expect(screen.getByTestId("left-nav")).toBeInTheDocument();
-      expect(screen.getByTestId("subthread-dock")).toBeInTheDocument();
+      if (title === "Settings") {
+        expect(screen.queryByTestId("subthread-dock")).toBeNull();
+        expect(screen.queryByRole("textbox", { name: /^Message @/ })).toBeNull();
+      } else {
+        expect(screen.getByTestId("subthread-dock")).toBeInTheDocument();
+      }
     }
     await userEvent.click(within(nav()).getByRole("button", { name: /^Reading/ }));
     await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
@@ -124,12 +130,54 @@ describe("Global views & interactive panes", () => {
     expect(within(dash).getByLabelText("Compatible model tiers")).toBeInTheDocument();
   });
 
-  it("Tasks: 'Focus in orc' drops a divider into the project thread and returns to orc", async () => {
+  it("Settings hides the sub-agent panel and 'Back to chat' restores it as it was", async () => {
+    await renderShell();
+    await userEvent.click(screen.getByRole("tab", { name: /@kimi/ }));
+    expect(screen.getByRole("textbox", { name: "Message @kimi" })).toBeInTheDocument();
+
+    await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
+    await screen.findByTestId("settings-hub");
+    expect(screen.queryByTestId("subthread-dock")).toBeNull();
+    expect(screen.queryByTestId("dock-strip")).toBeNull();
+    expect(screen.getByRole("button", { name: /Toggle sub-agent panel/ })).toBeDisabled();
+    // The saved layout is untouched; only its display is suspended.
+    expect(ui.dockMode).toBe("open");
+
+    await userEvent.click(screen.getByRole("button", { name: /Back to chat/ }));
+    await waitFor(() => expect(screen.getByTestId("subthread-dock")).toBeInTheDocument());
+    expect(screen.getByRole("tab", { name: /@kimi/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("textbox", { name: "Message @kimi" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Toggle sub-agent panel/ })).toBeEnabled();
+  });
+
+  it("a collapsed sub-agent strip is also hidden in Settings and comes back collapsed", async () => {
+    await renderShell();
+    ui.setDockMode("collapsed");
+    await screen.findByTestId("dock-strip");
+    ui.openSettings("general");
+    await screen.findByTestId("settings-hub");
+    expect(screen.queryByTestId("dock-strip")).toBeNull();
+    ui.closeView();
+    await waitFor(() => expect(screen.getByTestId("dock-strip")).toBeInTheDocument());
+    expect(screen.queryByTestId("subthread-dock")).toBeNull();
+    ui.setDockMode("open");
+  });
+
+  it("the Autonomy control explains itself in plain words", async () => {
+    await renderShell();
+    const dial = screen.getByRole("button", { name: /Autonomy dial 75/ });
+    expect(dial).toHaveAttribute("title", expect.stringMatching(/How much Tamma does without asking you first/));
+    await userEvent.click(dial);
+    expect(await screen.findByTestId("dial-help")).toHaveTextContent(/A higher number means fewer questions/);
+    ui.dialOpen = false;
+  });
+
+  it("Tasks: 'Work on this in chat' drops a divider into the project thread and returns to orc", async () => {
     await renderShell();
     await userEvent.click(within(nav()).getByRole("button", { name: /^Tasks/ }));
     const board = await screen.findByTestId("tasks-board");
     expect(within(board).getByTestId("column-in_progress")).toHaveTextContent("TAM-57");
-    await userEvent.click(within(board).getByRole("button", { name: "Focus TAM-57 in orc" }));
+    await userEvent.click(within(board).getByRole("button", { name: "Work on TAM-57 in chat" }));
     await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
     expect(daemon.state.activeProjectId).toBe("tamma-saas");
     await waitFor(() => expect(daemon.activeThread.some((i) => i.kind === "divider" && /TAM-57/.test(i.label))).toBe(true));

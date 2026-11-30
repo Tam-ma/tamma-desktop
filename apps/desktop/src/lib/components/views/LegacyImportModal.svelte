@@ -86,7 +86,7 @@
           <li class={step === "reauth" ? "text-fg" : ""}>3 · Re-auth</li>
         </ol>
         {#if step === "pick"}
-          <Dialog.Description class="mb-2 text-muted">tammad verifies the export's signature before anything is written. A dry run changes nothing.</Dialog.Description>
+          <Dialog.Description class="mb-2 text-muted">Tamma verifies the export's signature before anything is written. A dry run changes nothing.</Dialog.Description>
           <input class="field font-mono text-xs" placeholder="/absolute/path/to/export.tamma-export" bind:value={path} aria-label="Export archive path" spellcheck="false" />
         {:else if step === "preview" && preview}
           <p class="flex items-center gap-1.5 {preview.verified ? 'text-ok' : 'text-danger'}"><Icon name="shield" size={14} />{preview.verified ? `Signature verified · key ${preview.keyId}` : "Signature NOT verified"}</p>

@@ -80,7 +80,9 @@ References are to `main` at `d03eaec`.
 6. **Honest.** No placeholder data and no controls that do nothing. Unknown is shown as
    unknown.
 7. **Plain words.** User-visible text avoids internal names ("orc", "daemon", "UI").
-   The assistant is "Tamma"; what runs the work is "the background service".
+   The assistant is "Tamma"; what runs the work is "the background service". This
+   holds in English and Arabic, and for the native error messages that surface in the
+   app. "Autonomy" carries a one-sentence explanation as a tooltip and in its popover.
 8. **Accessible by construction.** Every text/surface pair is checked in
    `apps/desktop/src/lib/themes.test.ts`; focus is always visible; motion respects
    `prefers-reduced-motion`.
@@ -359,6 +361,10 @@ is a single-line version of the composer. Teal marks direct steering only.
 
 Pattern C8.
 
+- Settings is a full page. While it is open the sub-agent panel (and its
+  direct-message bar) and the collapsed strip are not shown, and the panel toggle in
+  the title bar is disabled. The saved panel state is untouched, so "Back to chat"
+  brings it back exactly as it was.
 - Section list on the left (208 px, `chrome`), grouped under 12 px labels; selected
   item uses `active` fill. Filter field at the top.
 - Sections on `main`: Providers, Appearance, Projects, Notifications, Advanced, About,
@@ -453,6 +459,8 @@ inspector.
   screen the inset is removed.
 - The row is a drag region; double-click follows the system setting (zoom/minimize).
 - No custom window buttons are drawn.
+- In a right-to-left language the sidebar moves to the right but the traffic lights
+  stay at the physical top-left, so the inset moves to the end of the top bar.
 
 ### 6.4 In a plain browser (development, tests)
 
@@ -513,3 +521,4 @@ empty inset at the top-left is where the native traffic lights sit.
 | Usage & Limits | `before-usage-{dark,light}.png` | `after-usage-{dark,light}-windows.png` |
 | Command palette | `before-palette-{dark,light}.png` | `after-palette-{dark,light}-windows.png` |
 | Quit dialog | `before-stop-{dark,light}.png` (the stop dialog it replaced on `main`) | `after-quit-{dark,light}-windows.png` |
+| Arabic (right-to-left) | — | `after-{thread,settings-general,welcome}-dark-windows-ar.png`, `after-thread-light-macos-ar.png` |

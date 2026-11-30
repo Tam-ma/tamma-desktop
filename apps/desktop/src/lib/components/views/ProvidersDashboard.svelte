@@ -69,7 +69,7 @@
     </div>
     {#if accounts.length === 0}
       <div class="card p-6 text-center text-sm text-muted">
-        {daemon.isLive ? "tammad has not reported any provider accounts yet (PROVIDER.QUOTA.UPDATED)." : "No provider accounts configured."}
+        {daemon.isLive ? "No provider accounts have reported in yet." : "No provider accounts configured."}
       </div>
     {:else}
       <div class="grid gap-3 md:grid-cols-2">

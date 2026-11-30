@@ -160,7 +160,7 @@ export function readerRows(m: DiffModel, only: string | null): ReaderRow[] {
       out.push({ id: `h:${f.key}:${h.index}`, kind: "hunk", file: f, hunk: h });
       h.rows.forEach((r, i) => out.push({ id: `r:${f.key}:${h.index}:${i}`, kind: "row", row: r }));
     }
-    if (f.truncated) out.push({ id: `t:${f.key}`, kind: "note", text: "Diff truncated by tammad's per-file cap" });
+    if (f.truncated) out.push({ id: `t:${f.key}`, kind: "note", text: "Shortened: this file is over the size limit" });
   }
   return out;
 }

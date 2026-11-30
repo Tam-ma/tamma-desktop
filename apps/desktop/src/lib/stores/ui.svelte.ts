@@ -159,6 +159,8 @@ export class UiStore {
   showRight = $derived(this.rightOpen && !this.zen);
   showDock = $derived(!this.zen && this.dockMode !== "collapsed");
   showDockStrip = $derived(!this.zen && this.dockMode === "collapsed");
+  /** Settings is a full page: the sub-agent panel steps aside while it is open. */
+  settingsOpen = $derived(this.view === "config" || this.view === "preferences");
 
   constructor(private readonly storage: Storage | null = safeStorage()) {
     this.keys = new KeybindingRegistry(storage);

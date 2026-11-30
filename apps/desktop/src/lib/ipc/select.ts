@@ -52,7 +52,7 @@ export class NativeTransport implements Transport {
         native: true,
         handshake: liveHandshake(status.daemon),
         daemonStatus: status,
-        note: `Live — tammad ${status.daemon.version} · ${status.endpoint}`,
+        note: `Connected to the background service ${status.daemon.version} · ${status.endpoint}`,
       };
     }
     this.live = false;
@@ -63,12 +63,12 @@ export class NativeTransport implements Transport {
         outcome: "rejected",
         error: {
           code: "IPC.HELLO.MALFORMED",
-          message: status.reason ?? "tammad is not running",
+          message: status.reason ?? "The background service is not running",
           server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
         },
       },
       daemonStatus: status,
-      note: status.reason ?? "tammad is offline",
+      note: status.reason ?? "The background service is offline",
     };
   }
 
@@ -111,12 +111,12 @@ export class OfflineTransport implements Transport {
         outcome: "rejected",
         error: {
           code: "IPC.HELLO.MALFORMED",
-          message: "tammad requires the TammaDesktop native host",
+          message: "The background service is only available in the Tamma desktop app",
           server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
         },
       },
       daemonStatus: null,
-      note: "tammad is not connected",
+      note: "Not connected to the background service",
     };
   }
 
@@ -125,7 +125,7 @@ export class OfflineTransport implements Transport {
   }
 
   async request<K extends CommandName>(command: K, _args: CommandArgs<K>): Promise<CommandResult<K>> {
-    throw new TransportError("DAEMON.NOT_CONNECTED", `'${command}' requires a live tammad connection`);
+    throw new TransportError("DAEMON.NOT_CONNECTED", `'${command}' needs a connection to the background service`);
   }
 
   close(): void {}

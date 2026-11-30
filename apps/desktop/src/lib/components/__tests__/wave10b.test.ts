@@ -189,7 +189,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     const target = daemon.state.accounts.find((a) => a.status !== "active")!;
     await userEvent.click(await screen.findByTestId(`switch-${target.id}`));
     const drawer = await screen.findByTestId("handoff-drawer");
-    expect(within(drawer).getByTestId("handoff-thread")).toHaveTextContent(/retained by daemon/);
+    expect(within(drawer).getByTestId("handoff-thread")).toHaveTextContent(/kept private/);
     expect(document.body.innerHTML).not.toContain("native-thread-7f3a9c2e41b8");
   });
 

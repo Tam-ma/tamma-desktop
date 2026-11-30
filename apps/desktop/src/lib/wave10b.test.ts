@@ -72,7 +72,7 @@ describe("redaction (D6-1 AC4 / D6-4 AC7)", () => {
     expect(out).not.toContain("native-thread-123");
     expect(out).not.toContain("s-1");
     expect(out).not.toContain("abc");
-    expect(out).toContain("[native session retained by daemon]");
+    expect(out).toContain("[session kept private]");
   });
 });
 

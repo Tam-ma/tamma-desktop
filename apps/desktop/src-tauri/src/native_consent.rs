@@ -78,7 +78,7 @@ impl ConsentError {
                 "this native action needs explicit confirmation from a person in the Desktop"
             }
             ConsentError::Unavailable => {
-                "native consent is unavailable: tammad is not running with this Desktop as its consent surface"
+                "Approval is unavailable: the background service is not running with this app as its approval window"
             }
             ConsentError::Insecure => {
                 "native consent refused: the attestation file is not an owner-only regular file"

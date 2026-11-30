@@ -187,7 +187,7 @@
     </Tabs.List>
 
     <div class="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3 text-xs text-muted">
-      <label class="flex cursor-pointer items-center gap-2" title="Slide this pane in automatically when orc needs your attention">
+      <label class="flex cursor-pointer items-center gap-2" title="Open this panel automatically when Tamma needs your attention">
         <button
           type="button"
           role="switch"
@@ -254,7 +254,7 @@
             <p data-testid="browser-unavailable">{i18n.t("right.browserUnavailable")}</p>
             {#if !openable(browserUrl)}<p class="text-warn">Only https URLs (or http on localhost) can be previewed.</p>{/if}
           {:else}
-            <p>Enter a URL or start a dev server — orc will point the preview here automatically.</p>
+            <p>Enter a URL or start a dev server. Tamma will point the preview here automatically.</p>
           {/if}
         </div>
       </div>
@@ -329,7 +329,7 @@
         {:else}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="fileDiff" size={26} class="text-faint" />
-            {pr ? "No turn-scoped diff yet — orc posts one after each coding turn." : "No PR or diff for this project yet."}
+            {pr ? "No changes to show yet. Tamma posts them after each coding turn." : "No PR or diff for this project yet."}
           </div>
         {/if}
       {/if}

@@ -311,7 +311,7 @@
           <div class="flex flex-col divide-y divide-line">
             {#each ROLES as role (role)}
               <div class="grid grid-cols-[5rem_1fr] items-start gap-2 py-2.5" data-testid="role-{role}">
-                <span class="pt-1 text-xs font-medium text-muted capitalize">{role}</span>
+                <span class="pt-1 text-xs font-medium text-muted capitalize">{role === "orc" ? "lead" : role}</span>
                 <div class="flex flex-col gap-1.5">
                   {#each ["allow", "deny"] as const as list (list)}
                     <div class="flex flex-wrap items-center gap-1.5">

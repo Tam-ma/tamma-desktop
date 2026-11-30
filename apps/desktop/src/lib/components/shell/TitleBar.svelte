@@ -10,6 +10,7 @@
 <script lang="ts">
   import { selectTransport } from "../../ipc/select";
   import { SHORTCUT_LABELS } from "../../keybindings";
+  import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { attachCommand, isHandoffId } from "../../shell/handoff";
@@ -31,6 +32,11 @@
   const cursor = $derived(ui.handoff?.workflowId === project?.id ? (ui.handoff?.cursor ?? undefined) : undefined);
   const attachTitle = $derived(project && isHandoffId(project.id) ? `Copy "${attachCommand(project.id, cursor)}" to continue this work in a terminal` : "");
   let reconnecting = $state(false);
+  // The traffic lights are always at the window's physical top-left. Left-to-right
+  // that is the sidebar header (or this bar's start when the sidebar is hidden);
+  // right-to-left the sidebar moves to the right, so it is this bar's end.
+  const insetAtStart = $derived(windowChrome.trafficLights && i18n.dir === "ltr" && !ui.showLeft);
+  const insetAtEnd = $derived(windowChrome.trafficLights && i18n.dir === "rtl");
 
   async function reconnect(): Promise<void> {
     reconnecting = true;
@@ -50,10 +56,10 @@
   data-platform={windowChrome.platform}
   data-tauri-drag-region
 >
+  {#if insetAtStart}
+    <span class="-ms-3 shrink-0 self-stretch" style:width="var(--traffic-light-inset)" data-testid="traffic-light-inset" data-tauri-drag-region></span>
+  {/if}
   {#if !ui.showLeft}
-    {#if windowChrome.trafficLights}
-      <span class="-ms-3 shrink-0 self-stretch" style:width="var(--traffic-light-inset)" data-testid="traffic-light-inset" data-tauri-drag-region></span>
-    {/if}
     <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Show sidebar · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>
   {/if}
 
@@ -101,12 +107,15 @@
     {/if}
     <QuotaPill />
     <div class="flex shrink-0 items-center gap-0.5" role="group" aria-label="Panels">
-      <button type="button" class="icon-btn" aria-pressed={ui.showDock} aria-label="Toggle sub-agent panel ({SHORTCUT_LABELS.toggleDock})" title="Sub-agents · {SHORTCUT_LABELS.toggleDock}" onclick={() => ui.toggleDock()}><Icon name="sbBottom" size={17} filled={ui.showDock} /></button>
+      <button type="button" class="icon-btn" aria-pressed={ui.showDock && !ui.settingsOpen} aria-label="Toggle sub-agent panel ({SHORTCUT_LABELS.toggleDock})" title={ui.settingsOpen ? "The sub-agent panel is hidden while Settings is open" : `Sub-agents · ${SHORTCUT_LABELS.toggleDock}`} disabled={ui.settingsOpen} onclick={() => ui.toggleDock()}><Icon name="sbBottom" size={17} filled={ui.showDock && !ui.settingsOpen} /></button>
       <button type="button" class="icon-btn" aria-pressed={ui.showRight} aria-label="Toggle side panel ({SHORTCUT_LABELS.toggleRight})" title="Side panel · {SHORTCUT_LABELS.toggleRight}" onclick={() => ui.toggleRight()}><Icon name="sbRight" size={17} filled={ui.showRight} /></button>
       <button type="button" class="icon-btn" aria-pressed={ui.zen} aria-label="Focus mode ({SHORTCUT_LABELS.toggleZen})" title="Focus mode · {SHORTCUT_LABELS.toggleZen}" onclick={() => ui.toggleZen()}><Icon name="zen" size={17} filled={ui.zen} /></button>
       <button type="button" class="icon-btn" aria-label="Switch to {ui.resolvedTheme === 'light' ? 'dark' : 'light'} theme" title="Switch to {ui.resolvedTheme === 'light' ? 'dark' : 'light'} theme" data-testid="theme-toggle" onclick={() => ui.toggleTheme()}><Icon name={ui.resolvedTheme === "light" ? "moon" : "sun"} size={16} /></button>
     </div>
   </div>
 
+  {#if insetAtEnd}
+    <span class="-me-2 shrink-0 self-stretch" style:width="var(--traffic-light-inset)" data-testid="traffic-light-inset" data-tauri-drag-region></span>
+  {/if}
   <WindowControls />
 </header>

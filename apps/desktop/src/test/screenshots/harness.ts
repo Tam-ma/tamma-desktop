@@ -5,6 +5,7 @@
 import { mount } from "svelte";
 import App from "../../App.svelte";
 import "../../app.css";
+import { i18n } from "../../lib/i18n/i18n.svelte";
 import { daemon } from "../../lib/stores/daemon.svelte";
 import type { ChromePlatform, WindowController } from "../../lib/shell/window-chrome.svelte";
 import { ui, type SettingsSection, type ThemePref } from "../../lib/stores/ui.svelte";
@@ -17,6 +18,7 @@ const theme = (query.get("theme") ?? "dark") as ThemePref;
 localStorage.clear();
 ui.load();
 ui.setTheme(theme);
+if (query.get("lang") === "ar") i18n.setLocale("ar");
 
 const target = document.getElementById("app");
 if (!target) throw new Error("#app mount point missing");

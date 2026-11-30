@@ -109,7 +109,7 @@
         </button>
       </li>
     {:else}
-      <li class="px-2 py-4 text-center text-xs text-faint">No checkpoints yet — tammad seals one after each coding turn.</li>
+      <li class="px-2 py-4 text-center text-xs text-faint">No checkpoints yet. Tamma saves one after each coding turn.</li>
     {/each}
   </ol>
 
@@ -158,9 +158,9 @@
   <AlertDialog.Portal>
     <AlertDialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <AlertDialog.Content class="fixed top-1/2 left-1/2 z-50 w-[420px] max-w-[92vw] -translate-x-1/2 -translate-y-1/2 dialog-surface p-4">
-      <AlertDialog.Title class="text-sm font-semibold">Restore worktree to this checkpoint?</AlertDialog.Title>
+      <AlertDialog.Title class="text-sm font-semibold">Restore the files to this checkpoint?</AlertDialog.Title>
       <AlertDialog.Description class="mt-2 text-[13px] text-muted">
-        {selected?.label ?? ""} will replace the worktree's files{worktree ? ` on ${worktree.branch}` : ""}. tammad refuses if the worktree moved past generation {guard.expectedGeneration ?? "?"}.
+        {selected?.label ?? ""} will replace the project files{worktree ? ` on ${worktree.branch}` : ""}. Tamma will refuse if the files have changed since this was checked (version {guard.expectedGeneration ?? "?"}).
       </AlertDialog.Description>
       <div class="mt-4 flex justify-end gap-2">
         <AlertDialog.Cancel class="btn btn-sm">Cancel</AlertDialog.Cancel>

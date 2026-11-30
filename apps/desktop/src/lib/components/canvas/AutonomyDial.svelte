@@ -98,6 +98,7 @@
   <Popover.Trigger
     class="flex h-6 items-center gap-1.5 rounded-control px-2 text-xs transition-colors hover:bg-hover data-[state=open]:bg-active"
     aria-label={i18n.t("dial.trigger", { value: committed })}
+    title={i18n.t("dial.help")}
     data-testid="dial-trigger"
   >
     <Icon name="sliders" size={13} class="text-muted" />
@@ -110,10 +111,11 @@
   </Popover.Trigger>
   <Popover.Portal>
     <Popover.Content side="top" sideOffset={8} align="start" class="z-50 w-[22rem] pop-surface p-4 text-xs" data-testid="dial-popover">
-      <div class="mb-3 flex items-baseline justify-between">
+      <div class="flex items-baseline justify-between">
         <span class="text-sm font-semibold">{i18n.t("dial.title")}</span>
         <span class="font-mono text-2xl font-semibold tabular-nums">{shown}</span>
       </div>
+      <p class="mt-1 mb-3 text-xs leading-relaxed text-muted" data-testid="dial-help">{i18n.t("dial.help")}</p>
       <Slider.Root
         type="single"
         min={AUTONOMY_MIN}

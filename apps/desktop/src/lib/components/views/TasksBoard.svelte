@@ -97,7 +97,7 @@
 
   {#if daemon.state.tasks.length === 0}
     <div class="card p-8 text-center text-sm text-muted">
-      {daemon.isLive ? "No issues synced into tammad yet (TASK.ISSUE.SYNCED)." : "No tasks."}
+      {daemon.isLive ? "No issues have been synced yet." : "No tasks."}
     </div>
   {:else}
     <div class="grid min-w-0 grid-cols-[repeat(5,minmax(13rem,1fr))] gap-3 overflow-x-auto pb-2">
@@ -125,8 +125,8 @@
                 </div>
               {/if}
               {#if t.projectId && t.status !== "done"}
-                <button type="button" class="btn btn-sm w-full" disabled={busy === t.id} onclick={() => void focus(t)} aria-label="Focus {t.id} in orc">
-                  <Icon name="target" size={13} />{busy === t.id ? "Focusing…" : "Focus in orc"}
+                <button type="button" class="btn btn-sm w-full" disabled={busy === t.id} onclick={() => void focus(t)} aria-label="Work on {t.id} in chat">
+                  <Icon name="target" size={13} />{busy === t.id ? "Opening…" : "Work on this in chat"}
                 </button>
               {/if}
             </article>

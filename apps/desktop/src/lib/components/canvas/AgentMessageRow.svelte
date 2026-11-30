@@ -23,12 +23,14 @@
   const targetThreadId = $derived(item.kind === "agent_sent" ? item.toThreadId : item.targetThreadId);
   const explicitTitle = $derived(item.kind === "agent_sent" ? item.toThreadTitle : item.targetThreadTitle);
   const resolvedTitle = $derived(targetTitle?.trim() || daemon.threadTitle(targetThreadId, explicitTitle));
+  /** Wire value kept for `data-outcome`; `outcomeText` is what people read. */
   const outcomeLabel = $derived.by(() => {
     if (item.kind !== "agent_sent") return "";
     if (item.outcome === "steered" || item.outcome === "steer") return "steered";
     if (item.outcome === "queued" || item.outcome === "queue") return "queued";
     return item.outcome || (item.mode === "steer" ? "steered" : "queued");
   });
+  const outcomeText = $derived(outcomeLabel === "steered" ? "delivered right away" : outcomeLabel);
   const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 </script>
 
@@ -50,7 +52,7 @@
         onclick={() => onOpenThread(targetThreadId)}
       >{resolvedTitle}</button>
       <span aria-hidden="true"> · </span>
-      <span class="font-medium text-fg" data-testid="agent-outcome">{outcomeLabel}</span>
+      <span class="font-medium text-fg" data-testid="agent-outcome">{outcomeText}</span>
     </span>
     <span class="shrink-0 text-2xs text-faint tabular-nums">{time(item.at)}</span>
   </div>

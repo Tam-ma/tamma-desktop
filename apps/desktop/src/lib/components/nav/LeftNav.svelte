@@ -11,6 +11,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { windowChrome } from "../../shell/window-chrome.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import ProjectRow from "./ProjectRow.svelte";
 
@@ -72,12 +73,15 @@
       onClick: () => ui.openSettings("general"),
     },
   ]);
+  // Traffic lights sit at the physical top-left: over this header only when the
+  // sidebar is on the left (left-to-right languages). See TitleBar for the rest.
+  const lightsHere = $derived(windowChrome.trafficLights && i18n.dir === "ltr");
   const scratchActive = $derived(daemon.scratch !== null && daemon.state.activeProjectId === daemon.scratch.id && ui.view === "orc");
 </script>
 
 <nav class="flex h-full min-h-0 flex-col bg-chrome" aria-label="Projects" data-testid="left-nav">
-  <div class="flex shrink-0 items-center gap-2 pe-1.5 {windowChrome.trafficLights ? '' : 'ps-3.5'}" style:height="var(--titlebar-height)" data-testid="sidebar-header" data-tauri-drag-region>
-    {#if windowChrome.trafficLights}
+  <div class="flex shrink-0 items-center gap-2 pe-1.5 {lightsHere ? '' : 'ps-3.5'}" style:height="var(--titlebar-height)" data-testid="sidebar-header" data-tauri-drag-region>
+    {#if lightsHere}
       <span class="shrink-0 self-stretch" style:width="var(--traffic-light-inset)" data-testid="traffic-light-inset" data-tauri-drag-region></span>
     {:else}
       <span class="text-[13px] font-semibold tracking-tight" data-tauri-drag-region>Tamma</span>
