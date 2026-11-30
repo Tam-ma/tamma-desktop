@@ -67,6 +67,18 @@ public struct QueueFailure: Sendable, Equatable, Codable {
         self.conflictAt = conflictAt
     }
 
+    public var displayIssue: CompanionIssue {
+        let diagnostic = CompanionIssue(code: reason)
+        if diagnostic.code != "APP.UNKNOWN" { return diagnostic }
+        switch code {
+        case .conflict: return .init(code: "QUEUE.CONFLICT")
+        case .expiredNotDelivered: return .init(code: "QUEUE.EXPIRED")
+        case .tooLarge: return .init(code: "QUEUE.TOO_LARGE")
+        case .refused, .rejected: return .init(code: "REMOTE.COMMAND_FAILED")
+        case .deliveryUnconfirmed: return .init(code: "QUEUE.DELIVERY_UNCONFIRMED")
+        }
+    }
+
     public static let expiredNotDelivered = QueueFailure(code: .expiredNotDelivered, reason: "expired — not delivered", retryable: false)
 }
 

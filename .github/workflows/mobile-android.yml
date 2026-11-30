@@ -1,10 +1,10 @@
 name: Mobile Android (Compose + Foldables)
 
-# Path-filtered: only runs when the native Android companion, the Saqr crates it
-# binds, the cross-language vectors its parity tests read, or this file change.
+# Path-filtered on branch pushes/PRs; runs on every v* release tag and manual dispatch.
 on:
   push:
     branches: [main]
+    tags: ["v*"]
     paths:
       - "apps/android/**"
       - "crates/tamma-saqr/**"
@@ -20,6 +20,12 @@ on:
       - "packages/saqr-protocol/fixtures/**"
       - ".github/workflows/mobile-android.yml"
   workflow_dispatch:
+    inputs:
+      build_release:
+        description: "Also run the release native jniLibs + AAB/APK packaging job"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -51,7 +57,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Foldable postures, continuity, 5 surfaces, zero-PTY, push, Saqr vectors (no native lib → reference fallback)
+      - name: Foldable postures, continuity, 5 surfaces, zero-PTY, push, transport, Saqr vectors (no native lib → reference fallback)
         run: ./gradlew -PjvmOnly=true :core:domain:test --console=plain
 
       - uses: dtolnay/rust-toolchain@stable
@@ -119,3 +125,122 @@ jobs:
           name: app-test-reports
           path: apps/android/app/build/reports/tests/
           retention-days: 7
+
+  android-release:
+    name: Android release (native jniLibs, AAB/APK, Play internal, GitHub Release)
+    needs: [domain-jvm, android-app]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.build_release == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-jni-release
+
+      - name: Build native Rust jniLibs (arm64-v8a, armeabi-v7a, x86_64)
+        run: |
+          set -euo pipefail
+          ./scripts/build-jni-libs.sh --android --release
+          ls -lh app/src/main/jniLibs/*/libtamma_saqr_ffi.so
+
+      - name: Prepare signing keystore if secrets exist
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            keystore_path="${RUNNER_TEMP}/tamma-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+            chmod 600 "$keystore_path"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$keystore_path" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) not all configured; building unsigned APK and skipping signed AAB / Play upload."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$PLAY_SERVICE_ACCOUNT_JSON" ]; then
+            echo "has_play=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_play=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release APK (and signed AAB when signing secrets exist)
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            ./gradlew :app:bundleRelease :app:assembleRelease --console=plain
+          else
+            ./gradlew :app:assembleRelease --console=plain
+          fi
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Upload signed release AAB to Google Play (internal track)
+        if: steps.signing.outputs.signed == 'true' && steps.signing.outputs.has_play == 'true'
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: app.tamma.companion
+          releaseFiles: apps/android/app/build/outputs/bundle/release/app-release.aab
+          track: internal
+          status: draft
+
+      - name: Notice when Google Play upload is skipped
+        if: steps.signing.outputs.signed != 'true' || steps.signing.outputs.has_play != 'true'
+        run: |
+          echo "::notice::Skipping Google Play internal track upload because one or more required secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD, PLAY_SERVICE_ACCOUNT_JSON) are missing."
+
+      - name: Attach release APK to GitHub Release on v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          apk_dir="app/build/outputs/apk/release"
+          if [ "$SIGNED" = "true" ] && [ -f "$apk_dir/app-release.apk" ]; then
+            src="$apk_dir/app-release.apk"
+            asset="${RUNNER_TEMP}/tamma-android-${TAG}.apk"
+          else
+            src="$(find "$apk_dir" -maxdepth 1 -name '*.apk' | head -n 1)"
+            test -n "$src"
+            asset="${RUNNER_TEMP}/tamma-android-${TAG}-unsigned.apk"
+          fi
+          cp "$src" "$asset"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$asset" --clobber
+          else
+            gh release create "$TAG" "$asset" \
+              --title "Tamma Desktop $TAG" \
+              --generate-notes
+          fi
+
+      - name: Scrub temporary signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/tamma-release.keystore"

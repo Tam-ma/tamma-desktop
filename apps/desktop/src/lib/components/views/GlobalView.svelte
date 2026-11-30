@@ -19,7 +19,7 @@
 
   const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = $derived({
     config: { title: "Settings", subtitle: "AI providers, models & routing, appearance, keybindings, connectors and optional cloud.", icon: "settings" },
-    providers: { title: "Usage & Limits", subtitle: "Tokens and API-equivalent cost, pooled subscription windows and the failover chain.", icon: "usage" },
+    providers: { title: "Usage & Limits", subtitle: "Tokens and API-equivalent cost, subscription limits and account order.", icon: "usage" },
     tasks: { title: "Tasks", subtitle: "Synced issues and milestones — focus orc on any of them in one click.", icon: "kanban" },
     inbox: { title: "Reading Room", subtitle: "Every Lawh decision waiting on a human, across projects.", icon: "book" },
     keybindings: { title: "Keybindings", subtitle: "Rebind any shortcut; conflicts are refused and every change can be reset.", icon: "command" },

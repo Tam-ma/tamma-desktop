@@ -7,6 +7,7 @@
   import { normalizeSimulation, type RouteSimulation } from "../../config/layers";
   import { daemon } from "../../stores/daemon.svelte";
   import { formatCountdown } from "../../usage/limits";
+  import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
 
   let { now }: { now: number } = $props();
@@ -30,9 +31,9 @@
   });
 </script>
 
-<section class="rounded-xl border border-border bg-surface-2 p-3.5" aria-label="Failover chain" data-testid="failover-chain">
+<section class="rounded-xl border border-border bg-surface-2 p-3.5" aria-label={i18n.t("switcher.accountOrder")} data-testid="failover-chain">
   <div class="mb-2 flex flex-wrap items-center gap-2">
-    <h3 class="flex items-center gap-1.5 text-[13px] font-semibold"><Icon name="route" size={14} class="text-accent" />Failover chain</h3>
+    <h3 class="flex items-center gap-1.5 text-[13px] font-semibold"><Icon name="route" size={14} class="text-accent" />{i18n.t("switcher.accountOrder")}</h3>
     <span class="text-[11px] text-faint">dry run · nothing is dispatched</span>
     <div class="seg ml-auto" role="radiogroup" aria-label="Role to route">
       {#each ROLES as r (r)}

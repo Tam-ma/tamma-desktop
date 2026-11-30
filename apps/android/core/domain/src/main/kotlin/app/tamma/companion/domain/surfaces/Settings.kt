@@ -240,6 +240,10 @@ public class SettingsViewModel(
     public var voice: VoicePrefs = VoicePrefs()
         private set
 
+    public fun replaceDevices(next: List<PairedDevice>) {
+        devices = next
+    }
+
     public fun setQuietHours(q: QuietHours?) {
         notifications = notifications.copy(quietHours = q)
     }

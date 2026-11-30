@@ -2,7 +2,7 @@
 
 > **Single-machine autonomous development workstation — CLI Mode, Native Desktop Mode, and Mobile Remote Companion.**
 
-TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-ma/tamma`)](https://github.com/Tam-ma/tamma) so that **Tamma** operates as a pure multi-tenant SaaS platform while **TammaDesktop** delivers Tamma's complete autonomous engineering engine locally on a single machine — unlocking **personal AI subscriptions & multi-account provider rotation** (Claude Max/Pro, ChatGPT Plus/Pro Codex, Antigravity, Kimi Code, GLM Agent, Cursor CLI, OpenCode, Gemini CLI, Pi, plus BYOK API keys) that cannot run in a multi-tenant cloud SaaS.
+TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-ma/tamma`)](https://github.com/Tam-ma/tamma) so that **Tamma** operates as a pure multi-tenant SaaS platform while **TammaDesktop** delivers Tamma's complete autonomous engineering engine locally on a single machine — unlocking **personal AI subscriptions & ordered provider accounts** (Claude Max/Pro, ChatGPT Plus/Pro Codex, Antigravity, Kimi Code, GLM Agent, Cursor CLI, OpenCode, Gemini CLI, Pi, plus BYOK API keys) that cannot run in a multi-tenant cloud SaaS.
 
 ![Tamma Desktop Quiet Studio 4-zone workspace](docs/media/workspace-dark.png)
 
@@ -114,8 +114,15 @@ pnpm --filter @tamma/desktop tauri build
 3. **Two Local Modes Sharing One Native Daemon (`tammad`)**:
    - **CLI Mode** — Pure-Rust native CLI & `ratatui` TUI (`<15 ms` startup, `~10 MiB` RAM, zero Node runtime required) preserving and extending the `tamma` CLI (`init`, `start`, `status`, `inbox`, `dial`, `cost`, `pair`, `accounts`, `threads`, `desktop` & headless service mode).
    - **Desktop Mode** — Low-latency, low-memory, cross-platform **Tauri 2** native desktop app (macOS, Windows, Linux; target ≤40 MiB daemon idle, ≤180 MiB total desktop tree idle, ≤1s cold open, 120Hz/60fps UI) combining T3 Code/Claude Code/Codex control-plane UX (worktrees, turn-scoped diffs, PTY terminal, live app preview, PR/CI panel, command palette) with Tamma's autonomy drivetrain (Autonomy Dial, Task View, DAG board, Document Lineage, DCB Timeline Scrubber).
-4. **Mobile Remote Companion (iOS & Android)** — native SwiftUI ([`apps/ios`](apps/ios)) and Jetpack Compose ([`apps/android`](apps/android), with first-class foldables) companion apps sharing the Rust Saqr core through UniFFI ([`tamma-saqr-ffi`](crates/tamma-saqr-ffi)), paired via short-lived QR + DPoP host-approved device keys, connecting directly over LAN/mDNS or Tailscale with automatic fallback to a zero-knowledge **E2EE Cloudflare Workers + Durable Objects relay** (inspired by `Hamza-Labs-Core/saqr` and `T3 Connect` — Noise / XChaCha20-Poly1305, Argon2id key recovery, iOS Live Activities, Android Live Updates, push notifications, voice quick-prompt, offline prompt queue).
+4. **Mobile Remote Companion (iOS & Android)** — native SwiftUI and Jetpack Compose apps pair with your desktop through a short-lived QR code and 4-character approval, then use live LAN or end-to-end encrypted relay connections. See [Mobile companion](#mobile-companion) for the implemented scope.
 5. **Local Source Control, Multi-Forge PR/CI & Full Issue Tracker Connectors** — T3 Code-grade local source control (stacked PRs, PR watch, CI log tailing & reruns, inline review threads, AI review guides, merge readiness, branch/worktree stacks, multi-account Git/Forge identity) rebuilt natively on `tammad` + **full-fidelity issue tracker connectors** (not a limited flat bridge): full **Linear** connector (Teams, Initiatives, Projects, Milestones, Cycles, Parent/Sub-issue Epics, Priorities, Relations, Team Labels, Project Documents, Attachments, Webhooks), full **GitHub Issues & Projects v2**, and **Jira**, backed by OS keychain OAuth and an offline-capable local SQLite sync cache.
+
+## Mobile companion
+
+- Native [iOS/iPadOS](apps/ios) and [Android](apps/android) apps show Inbox decisions, threads/chat, workflows and diffs, usage, and settings from your paired computer; neither app exposes a terminal.
+- Enable **Allow phones on local network** and optionally **Use Tamma relay when away** in **Settings → Devices**, then scan the QR code and approve the matching 4-character code.
+- LAN/mDNS and Cloudflare relay connections are live, including event resume and encrypted offline holding for prompts and steering. Tailscale/Cloudflare Tunnel connectors and hosted push are not built yet.
+- Read the [Mobile Companion guide](docs/guides/MOBILE-COMPANION.md) for installation, pairing, offline behavior, revocation, and troubleshooting; the [architecture note](docs/architecture/MOBILE-REMOTE-AND-E2EE-RELAY.md) lists the remaining scope.
 
 ## Rust Workspace (Epic D2 foundation)
 

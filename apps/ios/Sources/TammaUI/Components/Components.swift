@@ -9,7 +9,7 @@ public struct RoutePill: View {
     public var body: some View {
         HStack(spacing: 6) {
             Image(systemName: symbol).imageScale(.small)
-            Text(status.label).font(.footnote.weight(.semibold))
+            L(status.label).font(.footnote.weight(.semibold))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -18,7 +18,7 @@ public struct RoutePill: View {
         .overlay(Capsule().strokeBorder(.token(.separator)))
         .tapTarget()
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Route: \(status.label)")
+        .accessibilityLabel(L("Route") + Text(verbatim: " · ") + L(status.label))
     }
 
     private var symbol: String {
@@ -100,7 +100,7 @@ public struct QueueStateBadge: View {
     let state: QueueState
     public init(state: QueueState) { self.state = state }
     public var body: some View {
-        Label(state.copy, systemImage: state.symbol)
+        Label { L(state.copy) } icon: { Image(systemName: state.symbol) }
             .font(.caption)
             .foregroundStyle(Token(state == .failed ? .danger : .textSecondary))
     }

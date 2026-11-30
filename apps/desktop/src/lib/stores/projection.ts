@@ -26,13 +26,25 @@ import {
 } from "../ipc/types";
 import { checkpointFromEvent } from "../inspect/pr";
 import {
+  DEFAULT_REMOTE_TRANSPORT_SETTINGS,
+  type DeviceStatus,
+  type RemoteRouteKind,
+} from "../devices/model";
+import {
   MAX_CHECKPOINTS,
   MAX_USAGE_RECORDS,
   recordAgentMessageInbound,
   recordAgentMessageSent,
   recordAgentWaitFinished,
   recordAgentWaitStarted,
+  recordDeviceAccessRestored,
+  recordDeviceAccessRevoked,
+  recordDevicePairingApproved,
+  recordDevicePairingRemoved,
+  recordDevicePairingRequested,
+  recordDeviceSessionStarted,
   recordPolicyChange,
+  recordRemoteRouteSelected,
   type DaemonState,
   type Effect,
 } from "./reducer";
@@ -71,6 +83,15 @@ export const PROJECTED_TYPES = [
   "PROVIDER_RUN.FINISH.SUCCEEDED",
   "CHECKPOINT.CAPTURE.SUCCEEDED",
   "CHECKPOINT.RESTORE.SUCCEEDED",
+  "DEVICE.PAIRING.REQUESTED",
+  "DEVICE.PAIRING.APPROVED",
+  "DEVICE.PAIRING.REJECTED",
+  "DEVICE.PAIRING.EXPIRED",
+  "DEVICE.SESSION.STARTED",
+  "DEVICE.ACCESS.REVOKED",
+  "DEVICE.ACCESS.RESTORED",
+  "REMOTE.INVITATION.CREATED",
+  "REMOTE.ROUTE.SELECTED",
 ] as const;
 
 /** Raw events kept for the DCB log view; projections hold the real state. */
@@ -157,6 +178,11 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
     state.accounts.push(a);
   }
   a.provider = str(p, "provider") ?? a.provider;
+  if ("vendor" in p && "billing" in p) {
+    const company = p["billing"] === "subscription" && str(p, "vendor");
+    if (company) a.subscriptionCompany = company;
+    else delete a.subscriptionCompany;
+  }
   a.account = str(p, "account") ?? a.account;
   a.plan = str(p, "plan") ?? a.plan;
   a.status = oneOf(p["status"], ACCOUNT_STATUSES) ?? a.status;
@@ -466,7 +492,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!from || !to) return;
       setStatus(state, from, "standby");
       setStatus(state, to, "active");
-      failover(state, ev, from, to, oneOf(p["reason"], ["exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
+      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
       syncQuotaPill(state);
       return;
     }
@@ -643,6 +669,76 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (cp) cp.state = "restored";
       return;
     }
+    case "DEVICE.PAIRING.REQUESTED": {
+      const requestId = str(p, "requestId") ?? str(p, "request_id");
+      const deviceId = str(p, "device_id") ?? str(p, "deviceId") ?? tag(ev, "deviceId");
+      if (!requestId || !deviceId) return;
+      recordDevicePairingRequested(
+        state,
+        {
+          requestId,
+          deviceId,
+          label: str(p, "label") ?? deviceId,
+          platform: str(p, "platform") ?? "unknown",
+          jktPrefix: str(p, "jktPrefix") ?? "",
+          sas: str(p, "sas"),
+          expiresAt: num(p, "expiresAt"),
+          requestedAt: num(p, "requestedAt") ?? at(ev),
+        },
+        effects,
+      );
+      return;
+    }
+    case "DEVICE.PAIRING.APPROVED": {
+      const deviceId = str(p, "device_id") ?? str(p, "deviceId") ?? tag(ev, "deviceId");
+      if (!deviceId) return;
+      recordDevicePairingApproved(state, {
+        deviceId,
+        label: str(p, "label") ?? deviceId,
+        platform: str(p, "platform") ?? "unknown",
+        jkt: str(p, "jkt") ?? "",
+        noiseFingerprint: str(p, "noiseFingerprint") ?? "",
+        generation: num(p, "generation") ?? 1,
+        approvedAt: num(p, "approvedAt") ?? at(ev),
+      });
+      return;
+    }
+    case "DEVICE.PAIRING.REJECTED":
+    case "DEVICE.PAIRING.EXPIRED": {
+      const requestId = str(p, "requestId") ?? str(p, "request_id");
+      const deviceId = str(p, "device_id") ?? str(p, "deviceId") ?? tag(ev, "deviceId");
+      if (!requestId && !deviceId) return;
+      recordDevicePairingRemoved(state, requestId, deviceId);
+      return;
+    }
+    case "DEVICE.SESSION.STARTED": {
+      const deviceId = str(p, "device_id") ?? str(p, "deviceId") ?? tag(ev, "deviceId");
+      if (!deviceId) return;
+      recordDeviceSessionStarted(state, deviceId, num(p, "lastSessionAt") ?? at(ev), num(p, "generation"));
+      return;
+    }
+    case "DEVICE.ACCESS.REVOKED": {
+      const deviceId = str(p, "device_id") ?? str(p, "deviceId") ?? tag(ev, "deviceId");
+      if (!deviceId) return;
+      recordDeviceAccessRevoked(state, deviceId, num(p, "revokedAt") ?? at(ev), num(p, "generation"));
+      return;
+    }
+    case "DEVICE.ACCESS.RESTORED": {
+      const deviceId = str(p, "device_id") ?? str(p, "deviceId") ?? tag(ev, "deviceId");
+      if (!deviceId) return;
+      const status = oneOf(p["status"], ["active", "revoked", "repair_required"] as const satisfies readonly DeviceStatus[]) ?? "repair_required";
+      recordDeviceAccessRestored(state, deviceId, status, num(p, "generation"));
+      return;
+    }
+    case "REMOTE.ROUTE.SELECTED": {
+      const kind = oneOf(p["kind"], ["lan", "tailscale", "tunnel", "relay"] as const satisfies readonly RemoteRouteKind[]);
+      recordRemoteRouteSelected(state, kind, num(p, "generation"));
+      return;
+    }
+    case "REMOTE.INVITATION.CREATED": {
+      state.deviceSyncVersion += 1;
+      return;
+    }
     default:
       // WORKSPACE.DIFF.CAPTURED carries blob refs resolved by D5-4's diff reader;
       // unrecognised types stay visible in the DCB log only.
@@ -684,6 +780,11 @@ export function resetLiveProjection(state: DaemonState): void {
   state.unreadAgentMessages = {};
   state.threadTitles = {};
   state.agentMessaging = { ...DEFAULT_AGENT_MESSAGING_SETTINGS };
+  state.pairedDevices = [];
+  state.pendingPairings = [];
+  state.remoteStatus = null;
+  state.remoteSettings = { ...DEFAULT_REMOTE_TRANSPORT_SETTINGS };
+  state.deviceSyncVersion = 0;
   state.preview = null;
   state.simulator = null;
   state.config = structuredClone(DEFAULT_CONFIG);

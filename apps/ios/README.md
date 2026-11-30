@@ -37,3 +37,11 @@ Both bridges are pinned to [`packages/saqr-protocol/fixtures/saqr-vectors.v1.jso
 - **Push.** The payload is exactly `{ wakeCode }`. In APNs `userInfo`, the only extra key allowed is `aps: {"content-available": 1}`. The app derives notifications locally, after an E2EE sync.
 - **Live Activities.** At most one update every 30 s per activity. Ends happen immediately. Always-escalate decisions and multi-decider votes get only an Open action.
 - **Zero PTY.** `pty.*`, `terminal.*`, `shell.*` and `tty.*` are refused (`REMOTE.PTY_FORBIDDEN`) by the guard, the outbox and the queue. No surface, route or allowlisted method is terminal-shaped.
+
+## Pair and reconnect
+
+Open Settings & Pairing, scan the desktop invitation or paste its link, compare the four characters, confirm on the phone and approve on the desktop. The signed bundle pins the host Noise key. The first authenticated session grant unlocks persistence in the device-only Secure Enclave Keychain. Physical devices wrap keys with the Secure Enclave. Simulator builds use the device-only Keychain directly. The QR supplies the LAN and relay endpoints. Bonjour can locate the paired desktop at a new LAN address. Both use the binary protocol in docs/spec/MOBILE-TRANSPORT.md. While connected the phone subscribes from its last applied sequence and refreshes the screen data when authenticated event pages arrive. Revocation and policy changes are desktop operations.
+
+## TestFlight
+
+Dispatch **Mobile — iOS companion** on main. Configure the testflight environment with APPLE_TEAM_ID, APP_STORE_CONNECT_API_KEY_ID, APP_STORE_CONNECT_ISSUER_ID and APP_STORE_CONNECT_API_KEY_P8 (the complete multiline PEM). Set IOS_DISTRIBUTION_P12_BASE64 to the base64 Apple Distribution certificate and private key, IOS_DISTRIBUTION_P12_PASSWORD to its export password and IOS_APP_STORE_PROFILE_BASE64 to the base64 App Store provisioning profile for app.tamma.companion. Set IOS_ACTIVITY_PROFILE_BASE64 to the App Store profile for the Live Activity extension (app.tamma.companion.activity). The main app profile must include the configured app group and keychain entitlements. Incomplete credentials produce a skip notice. Signing and upload run on an ephemeral macOS runner.

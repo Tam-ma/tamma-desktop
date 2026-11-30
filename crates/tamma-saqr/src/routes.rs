@@ -115,6 +115,14 @@ impl RouteManager {
         self.routes.sort_by_key(|r| r.kind);
     }
 
+    pub fn remove(&mut self, kind: RouteKind) {
+        self.routes.retain(|route| route.kind != kind);
+        if self.active == Some(kind) {
+            self.active = None;
+            self.generation += 1;
+        }
+    }
+
     pub fn routes(&self) -> &[RouteState] {
         &self.routes
     }

@@ -61,7 +61,26 @@ TAMMA_SAQR_FFI_LIB_DIR="$PWD/native/host" ./gradlew -PjvmOnly=true :core:domain:
 
 Without `TAMMA_SAQR_FFI_LIB_DIR` (or `-Djna.library.path`), the live test is skipped and `NativeUnavailableFallbackTest` checks the fallback instead. CI runs both modes.
 
-## Status and next steps
+## Live transport, pairing & discovery
 
-- The companion starts offline with empty workstation projections until a transport supplies real data. Pairing and synchronization primitives are available through the generated UniFFI API.
+The companion implements [`docs/spec/MOBILE-TRANSPORT.md`](../../docs/spec/MOBILE-TRANSPORT.md):
+
+- **QR pairing + SAS + desktop approval.** Settings → **Scan pairing QR** opens a CameraX + ZXing QR scanner (with a manual `tamma://pair?v=1…` URI paste fallback). The app fetches the host key bundle (`Op 0x01`), verifies its Ed25519/X25519 pins via `SaqrPairingSession`, displays the 4-character Crockford SAS, sends `Op 0x02` (`pair.request`), and polls `Op 0x03` (`SaqrNoiseSession.open`) with 1–5 s backoff until desktop approval. Device keys, verified host bundle, route hints, and `after_seq` cursor are stored encrypted in `AndroidKeystoreVault` under `noBackupFilesDir`.
+- **Routes & fallback.** `RouteSelector` ranks LAN (`NsdManager` discovery of `_tamma-saqr._tcp.` + QR hints) → Tailscale → Tunnel → Cloudflare Relay (`https://tamma-relay.tamma.workers.dev`). Active healthy routes stay stable; route loss falls back immediately, bumps route generation to fence stale replies, and resumes via `after_seq`. Live updates poll `events.resume` sequentially and refresh the five screens (Inbox, `orc`, Workflows/Diff, Quotas, Settings) with real daemon projections.
+- **Offline queue.** Locally queued commands replay oldest-first on reconnect preserving their RFC 9562 UUIDv7 `commandId`. Holdable commands (`orc.prompt`, `orc.steer`) can also be sealed via `seal_offline` for relay holding when the host is offline.
+
+## Release CI & Google Play secrets
+
+[`.github/workflows/mobile-android.yml`](../../.github/workflows/mobile-android.yml) builds native `jniLibs/` (`scripts/build-jni-libs.sh --android --release`) and packages release artifacts on `v*` tags (or manual `workflow_dispatch` with `build_release=true`):
+
+| Secret | Purpose |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded PKCS12/JKS upload keystore |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore store password |
+| `ANDROID_KEY_ALIAS` | Signing key alias inside the keystore |
+| `ANDROID_KEY_PASSWORD` | Signing key password |
+| `PLAY_SERVICE_ACCOUNT_JSON` | Google Play Developer API service-account JSON for internal track upload |
+
+- When all five secrets exist, CI builds a signed `app-release.aab` and uploads it to the Google Play `internal` track (`draft` status). When any secret is missing, the Play upload is skipped with a clear workflow notice.
+- On `v*` tags, CI attaches the release APK (`tamma-android-<tag>.apk` when signed, or `tamma-android-<tag>-unsigned.apk` when signing secrets are absent) to the GitHub Release.
 - Versions are pinned to the newest Compose BOM (`2026.06.01`) and Material 3 Adaptive (`1.2.0`) releases that compile against API 36, which is preinstalled on GitHub's `ubuntu-latest` image. Compose 1.12+ and Adaptive 1.3 need compileSdk 37.x.

@@ -17,7 +17,7 @@ public struct SaqrError: Error, Sendable, Equatable, CustomStringConvertible {
     )
 }
 
-public struct RouteHint: Sendable, Equatable {
+public struct RouteHint: Sendable, Equatable, Codable {
     public var kind: RouteKind
     public var address: String
     public init(kind: RouteKind, address: String) {

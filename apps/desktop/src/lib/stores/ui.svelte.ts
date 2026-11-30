@@ -14,7 +14,7 @@ export type ThemePref = "system" | "dark" | "light" | "high-contrast";
 export type ResolvedTheme = "dark" | "light" | "high-contrast";
 export type UsageTab = "usage" | "limits";
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
-export type SettingsSection = "projects" | "notifications" | "about" | "providers" | "routing" | "general" | "keybindings" | "connectors" | "tamma-ai";
+export type SettingsSection = "projects" | "devices" | "notifications" | "about" | "providers" | "routing" | "general" | "keybindings" | "connectors" | "tamma-ai";
 
 export const LAYOUT_STORAGE_KEY = "tamma.desktop.layout.v1";
 
@@ -125,6 +125,9 @@ export class UiStore {
   quitCount = $state<number | null>(null);
   view = $state<GlobalView>("orc");
   settingsSection = $state<SettingsSection>("providers");
+  /** Non-null when a `tamma://pair` deep link (or explicit action) asked to start/focus phone pairing. */
+  pairingLaunch = $state<{ sessionId: string | null; nonce: number } | null>(null);
+  private pairingNonce = 0;
   pendingNewWorkflow = $state<PendingRoute | null>(null);
   notice = $state<{ level: "info" | "error"; message: string } | null>(null);
 
@@ -328,6 +331,18 @@ export class UiStore {
 
   setSettingsSection(section: SettingsSection): void {
     this.settingsSection = section;
+  }
+
+  /** Navigate directly to Settings → Devices and trigger the phone-pairing flow (never toggles closed). */
+  openPairing(sessionId?: string | null): void {
+    this.settingsSection = "devices";
+    this.view = "preferences";
+    this.pairingNonce += 1;
+    this.pairingLaunch = { sessionId: sessionId ?? null, nonce: this.pairingNonce };
+  }
+
+  clearPairingLaunch(): void {
+    this.pairingLaunch = null;
   }
 
   closeView(): void {

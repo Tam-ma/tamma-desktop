@@ -332,6 +332,9 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
     let state = Arc::new(server_state);
+    if let Some(host) = &state.saqr {
+        let _ = host.state.set(Arc::downgrade(&state));
+    }
     if let Some(wf) = state.workflows.clone() {
         start_workflow_background(wf, config.schedule_tick, shutdown.clone());
     }
@@ -775,6 +778,7 @@ async fn serve(
     config: DaemonConfig,
 ) {
     let tracker = TaskTracker::new();
+    tracker.spawn(crate::ipc::gateway::supervise(state.clone()));
     let slots = Arc::new(Semaphore::new(config.max_connections));
     loop {
         tokio::select! {

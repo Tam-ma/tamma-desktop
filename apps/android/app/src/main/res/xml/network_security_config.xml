@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LAN WebSocket routes (ws://<lan-ip>:<port>/saqr) carry end-to-end Noise IK +
+  XChaCha20-Poly1305 ciphertext, so cleartext WS is required for direct LAN
+  connectivity on Android API 28+. Cloudflare Relay routes use wss:// (TLS).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

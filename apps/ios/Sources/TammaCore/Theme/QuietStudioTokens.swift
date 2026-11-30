@@ -51,12 +51,21 @@ public enum ColorScheme: String, Sendable, CaseIterable {
 public enum TokenRole: String, Sendable, CaseIterable {
     case canvas, surface, surfaceRaised, separator
     case textPrimary, textSecondary, textTertiary
+    case working, input, approval, completed
     case orcAccent, directSteer, success, warning, danger, hatch
 }
 
 public enum QuietStudio {
     public static func color(_ role: TokenRole, _ scheme: ColorScheme) -> RGBA {
         switch (role, scheme) {
+        case (.working, .light): RGBA(hex: 0x225696)
+        case (.working, .dark): RGBA(hex: 0x95BAFF)
+        case (.input, .light): RGBA(hex: 0x66449B)
+        case (.input, .dark): RGBA(hex: 0xC8A9FF)
+        case (.approval, .light): RGBA(hex: 0x884A12)
+        case (.approval, .dark): RGBA(hex: 0xF4BD80)
+        case (.completed, .light): RGBA(hex: 0x256740)
+        case (.completed, .dark): RGBA(hex: 0x83D6A2)
         case (.canvas, .dark): RGBA(hex: 0x0E0F11)
         case (.canvas, .light): RGBA(hex: 0xF3F3F5)
         case (.surface, .dark): RGBA(hex: 0x141518)

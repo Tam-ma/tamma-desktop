@@ -45,8 +45,7 @@ fn hub(dir: &std::path::Path, ids: &[&str]) -> (Arc<ScriptedFactory>, ProviderHu
         .map(|id| json!({"instance_id": id, "model": "m"}))
         .collect();
     hub.set_chain(spec(json!({"chain": {
-        "id": "brain", "scope": {"role": "implementer"}, "entries": entries,
-        "policy": {"allow_same_vendor_rotation": true}
+        "id": "brain", "scope": {"role": "implementer"}, "entries": entries
     }})))
     .unwrap();
     (factory, hub)
@@ -204,4 +203,27 @@ fn scripted_interactive_turns_enforce_the_allowlist_and_turn_budget() {
         .unwrap();
     assert_eq!(r["status"], "failed", "{r}");
     assert_eq!(acct.decisions().len(), 2, "no tool ran past the budget");
+}
+
+#[test]
+fn legacy_subscription_policy_loads_and_is_removed_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, initial) = hub(dir.path(), &["first", "second"]);
+    drop(initial);
+    let root = dir.path().join("providers");
+    let path = root.join("state.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for legacy in [true, false] {
+        saved["chains"]["chains"]["brain"]["policy"]["allow_same_vendor_rotation"] = json!(legacy);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut config = HubConfig::new(root.clone());
+        config.factory = ScriptedFactory::new();
+        let reopened = ProviderHub::open(config, Arc::new(|_| {})).unwrap();
+        let r = reopened
+            .run_turn(spec(turn("wf-migrate", None, None)))
+            .unwrap();
+        assert_eq!(r["selected"]["instance_id"], "first");
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(!rewritten.contains("allow_same_vendor_rotation"));
+    }
 }

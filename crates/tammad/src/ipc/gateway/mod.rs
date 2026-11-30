@@ -1,0 +1,371 @@
+//! Opt-in remote transports. Each socket owns its Noise session and accepts four binary operations.
+mod relay;
+
+use super::{router::ServerState, rpc::RpcError};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tamma_saqr::{
+    codes,
+    routes::RouteKind,
+    util::{b64url, b64url_decode},
+    Saqr, SaqrError,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{
+    accept_hdr_async_with_config,
+    tungstenite::{
+        handshake::server::{ErrorResponse, Request, Response},
+        protocol::WebSocketConfig,
+        Message,
+    },
+};
+type Error = Box<dyn std::error::Error + Send + Sync>;
+const LIMIT: usize = tamma_saqr::envelope::MAX_FRAME_BYTES;
+const SECOND: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Config {
+    lan: Lan,
+    relay: Relay,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Lan {
+    enabled: bool,
+    bind: std::net::IpAddr,
+    port: u16,
+}
+impl Default for Lan {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            port: 47321,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Relay {
+    enabled: bool,
+    url: String,
+}
+impl Default for Relay {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: "https://tamma-relay.tamma.workers.dev".into(),
+        }
+    }
+}
+
+async fn catalog(state: &ServerState, method: &'static str, params: Value) -> Result<Value, Error> {
+    let threads = state
+        .threads
+        .clone()
+        .ok_or("configuration service unavailable")?;
+    Ok(
+        tokio::task::spawn_blocking(move || threads.call(method, "tammad.gateway", params))
+            .await??,
+    )
+}
+
+async fn read_config(state: &ServerState) -> Result<Config, Error> {
+    let result = catalog(state, "config.resolve", json!({"section":"remote"})).await?;
+    if result["value"].is_null() {
+        return Ok(Config::default());
+    }
+    let mut cfg: Config = serde_json::from_value(result["value"].clone())?;
+    if cfg.relay.url.is_empty() {
+        cfg.relay.url = Relay::default().url;
+    }
+    Ok(cfg)
+}
+
+pub(super) async fn settings(
+    state: &ServerState,
+    method: &str,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    let invalid = |msg: String| RpcError::new(tamma_core::ErrorCode::InvalidParams, msg);
+    if method == "remote.config.set" {
+        let cfg: Config =
+            serde_json::from_value(raw.unwrap_or_default()).map_err(|e| invalid(e.to_string()))?;
+        relay::endpoint(&cfg.relay.url, "host").map_err(|e| invalid(e.to_string()))?;
+        catalog(
+            state,
+            "config.set_local",
+            json!({"path":"remote","value":cfg}),
+        )
+        .await
+        .map_err(|e| invalid(e.to_string()))?;
+        if let Some(host) = &state.saqr {
+            host.settings_changed.notify_one();
+        }
+        return Ok(json!(cfg));
+    }
+    Ok(json!(read_config(state)
+        .await
+        .map_err(|e| invalid(e.to_string()))?))
+}
+
+pub(crate) async fn supervise(state: Arc<ServerState>) {
+    let mut tasks = JoinSet::new();
+    let Some(host) = state.saqr.clone() else {
+        return;
+    };
+    let mut previous = None;
+    loop {
+        let cfg = read_config(&state).await.unwrap_or_default();
+        if previous.as_ref() != Some(&cfg) {
+            tasks.shutdown().await;
+            if cfg.lan.enabled || cfg.relay.enabled {
+                let Some(host) = state.saqr.clone() else {
+                    return;
+                };
+                if let Ok(Ok(svc)) = tokio::task::spawn_blocking(move || host.runtime()).await {
+                    if cfg.lan.enabled {
+                        let svc = svc.clone();
+                        let lan = cfg.lan.clone();
+                        tasks.spawn(async move {
+                            loop {
+                                if let Err(e) = listen(svc.clone(), &lan).await {
+                                    tracing::warn!(error=%e,"LAN gateway unavailable");
+                                }
+                                sleep(SECOND).await;
+                            }
+                        });
+                    }
+                    if cfg.relay.enabled {
+                        tasks.spawn(relay::run(svc, cfg.relay.url.clone()));
+                    }
+                    previous = Some(cfg);
+                }
+            } else {
+                previous = Some(cfg);
+            }
+        }
+        tokio::select! {()=state.shutdown.cancelled()=>break,()=host.settings_changed.notified()=>{},()=sleep(30*SECOND)=>{}}
+    }
+    tasks.shutdown().await;
+}
+
+struct Published(Arc<Saqr>, RouteKind);
+impl Drop for Published {
+    fn drop(&mut self) {
+        let _ = self.0.gateway_route(self.1, None);
+    }
+}
+struct Discovery(mdns_sd::ServiceDaemon, String);
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        let _ = self.0.unregister(&self.1);
+        let _ = self.0.shutdown();
+    }
+}
+fn announce(addr: SocketAddr, host: &str) -> Result<Discovery, Error> {
+    let info = mdns_sd::ServiceInfo::new(
+        "_tamma-saqr._tcp.local.",
+        host,
+        &format!("{host}.local."),
+        addr.ip(),
+        addr.port(),
+        &[("path", "/saqr")][..],
+    )?;
+    let daemon = Discovery(mdns_sd::ServiceDaemon::new()?, info.get_fullname().into());
+    daemon.0.register(info)?;
+    Ok(daemon)
+}
+async fn listen(svc: Arc<Saqr>, lan: &Lan) -> Result<(), Error> {
+    let listener = TcpListener::bind(SocketAddr::new(lan.bind, lan.port)).await?;
+    let mut addr = listener.local_addr()?;
+    if addr.ip().is_unspecified() {
+        let ip = if_addrs::get_if_addrs()?
+            .into_iter()
+            .map(|i| i.ip())
+            .find(|ip| ip.is_ipv4() == addr.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified())
+            .ok_or("no LAN address")?;
+        addr.set_ip(ip);
+    }
+    let _mdns = announce(addr, &svc.host_id()?)
+        .inspect_err(|e| tracing::warn!(error=%e,"mDNS unavailable"))
+        .ok();
+    svc.gateway_route(RouteKind::Lan, Some(&format!("ws://{addr}/saqr")))?;
+    let _published = Published(svc.clone(), RouteKind::Lan);
+    let mut peers = JoinSet::new();
+    loop {
+        tokio::select! {
+            conn=listener.accept()=>{let (stream,_)=conn?; if peers.len()<64 {peers.spawn(serve(stream,svc.clone()));}}
+            _=peers.join_next(),if !peers.is_empty()=>{}
+        }
+    }
+}
+fn limits() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(LIMIT))
+        .max_frame_size(Some(LIMIT))
+}
+async fn serve(stream: TcpStream, svc: Arc<Saqr>) -> Result<(), Error> {
+    #[allow(clippy::result_large_err)]
+    fn check(req: &Request, res: Response) -> Result<Response, ErrorResponse> {
+        if req.uri().path() == "/saqr" && req.headers().get("origin").is_none() {
+            Ok(res)
+        } else {
+            let mut err = ErrorResponse::new(None);
+            *err.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+            Err(err)
+        }
+    }
+    let mut ws = timeout(
+        10 * SECOND,
+        accept_hdr_async_with_config(stream, check, Some(limits())),
+    )
+    .await??;
+    let mut peer = Channel {
+        svc,
+        session: None,
+        cursor: None,
+    };
+    let mut tick = tokio::time::interval(Duration::from_millis(350));
+    loop {
+        let msg = tokio::select! {
+            _=tick.tick(),if peer.cursor.is_some()=>{
+                let (next,update)=tokio::task::spawn_blocking(move||{let update=peer.events();(peer,update)}).await?;
+                peer=next;
+                if let Some(bytes)=update? {timeout(10*SECOND,ws.send(Message::binary(bytes))).await??;}
+                continue;
+            }
+            msg=timeout(120*SECOND,ws.next())=>match msg? {Some(msg)=>msg,None=>break}
+        };
+        match msg? {
+            Message::Binary(data) => {
+                let (next, reply) = tokio::task::spawn_blocking(move || {
+                    let result = peer.packet(&data, None);
+                    (peer, result)
+                })
+                .await?;
+                peer = next;
+                timeout(10 * SECOND, ws.send(Message::binary(reply))).await??;
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+struct Channel {
+    svc: Arc<Saqr>,
+    session: Option<String>,
+    cursor: Option<(String, u64)>,
+}
+impl Drop for Channel {
+    fn drop(&mut self) {
+        if let Some(id) = self.session.take() {
+            self.svc.close_session(&id);
+        }
+    }
+}
+impl Channel {
+    fn events(&mut self) -> tamma_saqr::Result<Option<Vec<u8>>> {
+        let (Some((store, after)), Some(id)) = (&self.cursor, &self.session) else {
+            return Ok(None);
+        };
+        let Some((bytes, store, seq)) = self.svc.event_update(id, store, *after)? else {
+            return Ok(None);
+        };
+        self.cursor = Some((store, seq));
+        Ok(Some([&[5], bytes.as_slice()].concat()))
+    }
+    fn packet(&mut self, packet: &[u8], expected_device: Option<&str>) -> Vec<u8> {
+        let (op, body) = packet.split_first().unwrap_or((&0, &[]));
+        let result = self.process(*op, body, expected_device);
+        // Reserve enough room for the relay routing header before delivering records.
+        let overhead = if expected_device.is_some() {
+            tamma_saqr::envelope::MAX_HEADER_BYTES + tamma_saqr::envelope::PREFIX_LEN
+        } else {
+            0
+        };
+        match result {
+            Ok(bytes) if bytes.len() < LIMIT - overhead => [&[*op], bytes.as_slice()].concat(),
+            Ok(_) => {
+                // The peer never received these Noise nonces. Require a fresh handshake.
+                if let Some(id) = self.session.take() {
+                    self.svc.close_session(&id);
+                }
+                self.cursor = None;
+                [&[255], codes::FRAME_TOO_LARGE.as_bytes()].concat()
+            }
+            Err(e) => [&[255], e.code.as_bytes()].concat(),
+        }
+    }
+    fn process(
+        &mut self,
+        op: u8,
+        body: &[u8],
+        expected_device: Option<&str>,
+    ) -> tamma_saqr::Result<Vec<u8>> {
+        let bad = || SaqrError::invalid(codes::FRAME_MALFORMED, "invalid gateway packet");
+        let (result, key) = match op {
+            1 if body.is_empty() => {
+                return Ok(self
+                    .svc
+                    .call("saqr.host.bundle", json!({}))?
+                    .to_string()
+                    .into_bytes())
+            }
+            2 | 3 if body.len() <= 65535 => {
+                let method = if op == 2 {
+                    "remote.pair.handshake"
+                } else {
+                    "remote.session.open"
+                };
+                let v = self.svc.call(method, json!({"message":b64url(body)}))?;
+                if op == 3 {
+                    let id = v["sessionId"].as_str().ok_or_else(bad)?;
+                    if expected_device.is_some() && expected_device != v["deviceId"].as_str() {
+                        self.svc.close_session(id);
+                        return Err(bad());
+                    }
+                    self.cursor = None;
+                    if let Some(old) = self.session.replace(id.into()) {
+                        self.svc.close_session(&old);
+                    }
+                }
+                (v, "message")
+            }
+            4 => {
+                let id = self.session.as_ref().ok_or_else(|| {
+                    SaqrError::unauthenticated(codes::SESSION_UNKNOWN, "open a session first")
+                })?;
+                (
+                    self.svc.call(
+                        "remote.frame",
+                        json!({"sessionId":id,"records":b64url(body)}),
+                    )?,
+                    "records",
+                )
+            }
+            _ => return Err(bad()),
+        };
+        if let Some(subscribed) = result["subscribed"].as_bool() {
+            self.cursor = if subscribed {
+                result["storeId"]
+                    .as_str()
+                    .zip(result["seq"].as_u64())
+                    .map(|(s, n)| (s.into(), n))
+            } else {
+                None
+            };
+        }
+        result[key].as_str().and_then(b64url_decode).ok_or_else(bad)
+    }
+}

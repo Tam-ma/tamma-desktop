@@ -49,6 +49,7 @@ sourceSets.main {
 
 dependencies {
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.kotlinx.coroutines.core)
     // JNA is compile-only: the JVM test runtime adds the jar, :app adds the Android `@aar`
     // (which carries libjnidispatch.so per ABI). Exporting the jar would duplicate classes.
     "uniffiCompileOnly"(libs.jna)

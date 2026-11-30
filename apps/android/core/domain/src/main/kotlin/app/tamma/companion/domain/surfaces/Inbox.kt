@@ -120,6 +120,10 @@ public class InboxViewModel(
         cards = next
     }
 
+    public fun replaceQueue(next: OfflineQueue) {
+        queue = next
+    }
+
     public fun acknowledge(decisionId: String) {
         acknowledgedIds += decisionId
     }
