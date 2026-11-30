@@ -280,3 +280,17 @@ fn matches_question(question: &Question, answer: &Answer) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    #[test]
+    fn gated_requires_both_flag_and_key() {
+        let wire = Arc::new(tamma_connectors::testing::Scripted::new());
+        let key = Secret::new("fixture").expect("fixture key");
+        assert!(JevEngine::gated(false, Some(key.clone()), wire.clone()).is_none());
+        assert!(JevEngine::gated(true, None, wire.clone()).is_none());
+        assert!(JevEngine::gated(true, Some(key), wire.clone()).is_some());
+        assert!(wire.requests().is_empty());
+    }
+}
