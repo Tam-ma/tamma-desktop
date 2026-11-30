@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -180,7 +181,7 @@ fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = 
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clickable { vm.mutate { pager.toggle(f.fileId) } }
+                                .clickable { vm.toggleDiffFile(f.fileId) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -251,9 +252,39 @@ fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = 
                                     }
                                 }
                             }
-                            st.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp)) }
-                            if (st.hasMore) {
-                                TextButton(onClick = { vm.mutate { pager.loadMore(f.fileId) } }, modifier = Modifier.padding(horizontal = 8.dp)) {
+                            if (st.loading) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Text(
+                                        stringResource(R.string.diff_loading),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            st.error?.let { errMsg ->
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        errMsg,
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { vm.loadMoreDiffHunks(f.fileId) }) {
+                                        Text(stringResource(R.string.diff_retry))
+                                    }
+                                }
+                            }
+                            if (!st.loading && st.error == null && st.hasMore) {
+                                TextButton(onClick = { vm.loadMoreDiffHunks(f.fileId) }, modifier = Modifier.padding(horizontal = 8.dp)) {
                                     Text(stringResource(R.string.diff_load_more))
                                 }
                             }
@@ -354,7 +385,7 @@ fun ChangedFilesInspector(vm: CompanionViewModel, modifier: Modifier = Modifier)
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .clickable { vm.mutate { pager.toggle(f.fileId) } }
+                        .clickable { vm.toggleDiffFile(f.fileId) }
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {

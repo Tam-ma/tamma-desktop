@@ -36,6 +36,8 @@
     <string name="workflow_stop_confirm">تأكيد الإيقاف</string>
     <string name="workflow_keep_running">متابعة التشغيل</string>
     <string name="diff_load_more">تحميل المزيد</string>
+    <string name="diff_loading">جارٍ تحميل المقاطع…</string>
+    <string name="diff_retry">إعادة المحاولة</string>
 
     <string name="quotas_usage">الاستخدام</string>
     <string name="quotas_limits">الحدود</string>

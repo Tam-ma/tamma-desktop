@@ -36,6 +36,8 @@
     <string name="workflow_stop_confirm">Confirm stop</string>
     <string name="workflow_keep_running">Keep running</string>
     <string name="diff_load_more">Load more hunks</string>
+    <string name="diff_loading">Loading hunks…</string>
+    <string name="diff_retry">Retry</string>
 
     <string name="quotas_usage">Usage</string>
     <string name="quotas_limits">Limits</string>

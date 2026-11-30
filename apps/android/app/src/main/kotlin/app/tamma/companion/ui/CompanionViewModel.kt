@@ -33,7 +33,6 @@ import app.tamma.companion.domain.surfaces.AutonomyPolicy
 import app.tamma.companion.domain.surfaces.ComposerMode
 import app.tamma.companion.domain.surfaces.DecisionResponse
 import app.tamma.companion.domain.surfaces.DiffPager
-import app.tamma.companion.domain.surfaces.HunkPage
 import app.tamma.companion.domain.surfaces.InboxViewModel
 import app.tamma.companion.domain.surfaces.OrcThreadsViewModel
 import app.tamma.companion.domain.surfaces.PairingFlow
@@ -349,6 +348,22 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
             viewedDiffFiles + fileId
         }
         version++
+    }
+
+    /** Expands/collapses a diff file and loads its first hunk page off the main thread. */
+    fun toggleDiffFile(fileId: String) {
+        val pager = diffPager ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            pager.toggle(fileId)
+        }
+    }
+
+    /** Loads the next `diff.read` page (or retries a failed page) off the main thread. */
+    fun loadMoreDiffHunks(fileId: String) {
+        val pager = diffPager ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            pager.loadMore(fileId)
+        }
     }
 
     fun pendingDecisionForWorkflow(workflowId: String): app.tamma.companion.domain.surfaces.DecisionCardView? {
@@ -737,13 +752,48 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.Main) {
                     diffLoading = false
                     if (parsed != null) {
-                        diffPager = DiffPager(parsed.turnDiff) { _, _, fileId, cursor, _ ->
-                            if (cursor == null) {
-                                DaemonProjections.toHunkPage(parsed.hunksByFileId[fileId].orEmpty(), parsed.nextCursorJson)
-                            } else {
-                                HunkPage(emptyList(), 0, null)
-                            }
-                        }
+                        val pathByFileId = parsed.turnDiff.files.associate { it.fileId to it.path }
+                        diffPager = DiffPager(
+                            diff = parsed.turnDiff,
+                            source = { _, _, fileId, cursor, _ ->
+                                if (cursor == null) {
+                                    DaemonProjections.toHunkPage(
+                                        parsed.hunksByFileId[fileId].orEmpty(),
+                                        parsed.nextCursorJson,
+                                    )
+                                } else {
+                                    val targetPath = pathByFileId[fileId]
+                                    val nextRes = supervisor.call(
+                                        "diff.read",
+                                        DaemonProjections.diffReadParams(
+                                            checkpointId = parsed.checkpointId,
+                                            cursorJson = cursor,
+                                        ),
+                                    )
+                                    when (nextRes) {
+                                        is RpcCallResult.Ok -> {
+                                            val nextPage = DaemonProjections.parseDiffPage(workflowId, turnId, nextRes.result)
+                                                ?: throw IllegalStateException("malformed diff page response")
+                                            val matchingIds = nextPage.turnDiff.files
+                                                .filter { targetPath == null || it.path == targetPath }
+                                                .map { it.fileId }
+                                            val matchingHunks = matchingIds.flatMap { nextPage.hunksByFileId[it].orEmpty() }
+                                            val fileContinues = matchingIds.isNotEmpty() && nextPage.nextCursorJson != null
+                                            DaemonProjections.toHunkPage(
+                                                matchingHunks,
+                                                if (fileContinues) nextPage.nextCursorJson else null,
+                                            )
+                                        }
+                                        is RpcCallResult.SaqrError -> throw IllegalStateException("diff.read failed (${nextRes.code})")
+                                        is RpcCallResult.TransportFailed -> throw IllegalStateException(nextRes.reason)
+                                        is RpcCallResult.HeldByRelay -> throw IllegalStateException("diff.read requires a live connection")
+                                    }
+                                }
+                            },
+                            onStateChanged = {
+                                viewModelScope.launch(Dispatchers.Main) { version++ }
+                            },
+                        )
                         diffError = null
                     } else {
                         diffPager = null
