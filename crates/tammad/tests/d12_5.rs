@@ -174,6 +174,10 @@ async fn every_size_hint_sequence_preserves_company_admission() {
     }
 
     *script.mode.lock().unwrap() = DecisionMode::Act;
+    script.probabilities.lock().unwrap().push_back(0.99);
+    let preview = route(&mut c, "missing-model", "easy", true).await;
+    assert_eq!(preview["selected"]["model"], "mini");
+    // A chain edit invalidates the preview and admission sees the new model list.
     chain(&mut c, "implementer", &["max"]).await;
     script.probabilities.lock().unwrap().push_back(0.99);
     let denied = route(&mut c, "missing-model", "easy", false).await;
@@ -202,6 +206,48 @@ async fn every_size_hint_sequence_preserves_company_admission() {
     );
     assert_eq!(exhausted["selected"]["model"], "mini");
     assert_eq!(exhausted["attempts"].as_array().unwrap().len(), 2);
+    let mut after = json!("0");
+    let mut matching_events = Vec::new();
+    loop {
+        let page = c
+            .call("events.replay", json!({"after_seq":after,"limit":128}))
+            .await
+            .unwrap();
+        matching_events.extend(
+            page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    event["payload"]["workflowId"] == "exhaustion"
+                        && event["payload"]["why_this_model"].is_string()
+                        && event["payload"]["model"] == "mini"
+                })
+                .cloned(),
+        );
+        if page["has_more"] != true {
+            break;
+        }
+        after = page["next_after_seq"].clone();
+    }
+    let selected = matching_events
+        .iter()
+        .find(|event| event["type"] == tamma_providers::events::ROUTING_SELECTED)
+        .unwrap();
+    let completed = matching_events
+        .iter()
+        .find(|event| event["type"] == tamma_providers::events::TURN_COMPLETED)
+        .unwrap();
+    assert_eq!(selected["payload"]["instanceId"], "sibling");
+    assert_eq!(
+        completed["payload"]["why_this_model"],
+        exhausted["why_this_model"]
+    );
+    assert!(completed["payload"]["operation_id"].is_string());
+    assert_eq!(
+        completed["payload"]["operation_id"],
+        selected["payload"]["operation_id"]
+    );
     assert!(script.probabilities.lock().unwrap().is_empty());
     daemon.shutdown().await;
 }
