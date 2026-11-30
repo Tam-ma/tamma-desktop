@@ -325,6 +325,12 @@ impl Workspace {
         let rec = self.active(id)?;
         let _guard = self.lock_record(&rec);
         let child = rec.worktree_path.as_path();
+        let source = RepoIdentity::discover(&self.git, child)?;
+        if source.common_dir != rec.repo_common_dir || source.toplevel != child {
+            return Err(GitError::Conflict(
+                "Child checkout changed since the fork".into(),
+            ));
+        }
         let target = RepoIdentity::discover(&self.git, parent)?;
         if target.common_dir != rec.repo_common_dir || target.toplevel != parent.canonicalize()? {
             return Err(GitError::Conflict("Parent checkout changed".into()));
@@ -336,8 +342,9 @@ impl Workspace {
                 .run()
                 .map(|o| o.text())
         };
+        let parent_branch = branch(parent)?;
         if rec.branch.as_deref() != Some(branch(child)?.as_str())
-            || expected_branch.is_some_and(|b| branch(parent).ok().as_deref() != Some(b))
+            || expected_branch.is_some_and(|b| b != parent_branch)
         {
             return Err(GitError::Conflict(
                 "Checkout branch changed since the fork".into(),

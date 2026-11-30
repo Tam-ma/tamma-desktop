@@ -45,7 +45,10 @@
       return;
     }
     try {
-      root = normalizeTree(await daemon.request("daemon_call", { op: { op: "thread_tree", thread_id: rootId } })).root;
+      const requested = rootId;
+      const result = await daemon.call({ op: "thread_tree", thread_id: requested });
+      if (requested !== rootId) return;
+      root = normalizeTree(result).root;
       error = null;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -53,7 +56,7 @@
   }
   $effect(() => {
     void daemon.state.activeProjectId;
-    void daemon.projectSubThreads.length;
+    for (const thread of daemon.projectSubThreads) void thread.status;
     void daemon.activeThread.length;
     untrack(() => void loadRoots());
   });
