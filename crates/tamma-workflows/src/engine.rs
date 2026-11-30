@@ -334,6 +334,7 @@ impl From<StageOutcome> for Step {
 }
 
 struct DriveClaim<'a> {
+    active: bool,
     wf: &'a Workflows,
     id: String,
 }
@@ -350,24 +351,32 @@ impl<'a> DriveClaim<'a> {
         wf.cfg.ports.agent.begin_drive(id);
         driving.insert(id.to_owned(), false);
         Some(DriveClaim {
+            active: true,
             wf,
             id: id.to_owned(),
         })
     }
 
-    /// `true` if another drive was requested while this one ran (the flag is cleared).
-    fn rerun_requested(&self) -> bool {
-        lock(&self.wf.driving)
-            .get_mut(&self.id)
-            .is_some_and(|r| std::mem::replace(r, false))
+    /// At a gate, consume a pending drive or release the slot in the same critical section.
+    /// A concurrent decision then either wakes this driver or claims the vacant slot itself.
+    fn finish(&mut self, waiting: bool) -> bool {
+        let mut driving = lock(&self.wf.driving);
+        if waiting && driving.get_mut(&self.id).is_some_and(std::mem::take) {
+            return false;
+        }
+        self.wf.cfg.ports.agent.end_drive(&self.id);
+        driving.remove(&self.id);
+        self.active = false;
+        self.wf.drive_done.notify_all();
+        true
     }
 }
 
 impl Drop for DriveClaim<'_> {
     fn drop(&mut self) {
-        self.wf.cfg.ports.agent.end_drive(&self.id);
-        lock(&self.wf.driving).remove(&self.id);
-        self.wf.drive_done.notify_all();
+        if self.active {
+            self.finish(false);
+        }
     }
 }
 
@@ -866,9 +875,9 @@ impl Workflows {
     }
 
     /// Drives a workflow until it waits, finishes or fails. Single driver per workflow: a
-    /// concurrent call returns the current status immediately.
+    /// concurrent call requests another pass and waits for the active driver.
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
-        let Some(claim) = DriveClaim::take(self, workflow_id) else {
+        let Some(mut claim) = DriveClaim::take(self, workflow_id) else {
             // Another thread is driving and will look again (rerun flag); wait for it so the
             // caller observes the outcome of its own command, not a mid-drive snapshot.
             let deadline = std::time::Instant::now() + DRIVE_WAIT;
@@ -894,7 +903,7 @@ impl Workflows {
                 return Ok(wf.status);
             }
             match self.drive_step(&wf) {
-                Ok(Some(status)) if status == "waiting" && claim.rerun_requested() => {}
+                Ok(Some(status)) if status == "waiting" && !claim.finish(true) => {}
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
@@ -904,6 +913,7 @@ impl Workflows {
                             self.cfg.faults.hit("workflow.retry.after_marker")?;
                             continue;
                         }
+                        Some("waiting") if !claim.finish(true) => continue,
                         Some("waiting") => return Ok("waiting".into()),
                         _ => {}
                     }
@@ -2063,6 +2073,29 @@ mod tests {
         assert!(failure.retryable);
         turn["attempts"] = json!([{}, {}]);
         assert!(!provider_failure(&turn).retryable);
+    }
+
+    #[test]
+    fn waiting_driver_hands_off_before_its_guard_drops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wf = Workflows::open(
+            crate::WorkflowsConfig::new(dir.path().into()),
+            std::sync::Arc::new(|_| Ok(())),
+        )
+        .expect("open workflow store");
+        let mut first = DriveClaim::take(&wf, "workflow").expect("first driver");
+        assert!(DriveClaim::take(&wf, "workflow").is_none());
+        assert!(
+            !first.finish(true),
+            "a pending decision requires another pass"
+        );
+        assert!(first.finish(true));
+        let _next = DriveClaim::take(&wf, "workflow").expect("decision after final check");
+        drop(first);
+        assert!(
+            DriveClaim::take(&wf, "workflow").is_none(),
+            "successor still owns the slot"
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@
 //! Only contract-valid bodies become documents. Invalid attempts stay in the journal with
 //! their ordered violations, which feed the next repair turn.
 
+mod clarity;
 pub(crate) mod review_triage;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -524,7 +525,25 @@ impl Workflows {
             attempt: run.repair_attempt,
             round: run.round,
         };
-        let output = self.call_agent(&op_id, &run.run_id, "produce", &req)?;
+        let output = if spec.document_type == DocumentTypeKey::AmbiguityAssessment
+            && spec.action == "assess-ambiguity"
+            && run.round == 0
+            && run.repair_attempt == 0
+        {
+            if let Some(output) = self.read(|conn| op_output(conn, &op_id))? {
+                output
+            } else if let Some(output) = clarity::assess(self.cfg.ports.decisions.as_ref(), ctx) {
+                let now = self.now();
+                self.tx(|tx| {
+                    op_dispatch(tx, &op_id, &run.run_id, "produce", &now)?;
+                    op_complete(tx, &op_id, &output, &now)
+                })?
+            } else {
+                self.call_agent(&op_id, &run.run_id, "produce", &req)?
+            }
+        } else {
+            self.call_agent(&op_id, &run.run_id, "produce", &req)?
+        };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
         let now = self.now();
