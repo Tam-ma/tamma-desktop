@@ -16,7 +16,7 @@ public struct QuotasView: View {
                     LabeledContent("Tokens", value: model.kpis.tokens.formatted())
                     LabeledContent("Requests", value: model.kpis.requests.formatted())
                     LabeledContent("Cost", value: model.kpis.costUSD.formatted(.currency(code: "USD")))
-                } else { Text("Usage totals unavailable") }
+                } else { L("Usage totals unavailable") }
                 ForEach(model.modelBreakdown) { m in
                     LabeledContent(m.model, value: "\(m.tokens.formatted()) · \(m.costUSD.formatted(.currency(code: "USD")))")
                 }
@@ -32,7 +32,7 @@ public struct QuotasView: View {
                 }
             } header: { L("Limits") }
             Section {
-                if model.costLines.isEmpty { Text("Cost unavailable") } else {
+                if model.costLines.isEmpty { L("Cost unavailable") } else {
                     ForEach(model.costBreakdown, id: \.bucket) { line in
                         LabeledContent { Text(line.amountUSD, format: .currency(code: "USD")) } label: { L(line.bucket.rawValue.capitalized) }
                     }

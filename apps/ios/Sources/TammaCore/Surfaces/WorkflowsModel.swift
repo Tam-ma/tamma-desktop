@@ -75,6 +75,8 @@ public final class WorkflowsModel {
     public private(set) var diffs: [String: TurnDiff] = [:]
     public var selectedWorkflowId: String?
     /// Diff reader position, preserved across size-class changes.
+    public var collapsedFiles: Set<String> = []
+    public var viewedFiles: Set<String> = []
     public var pageIndex = 0
     public var scrollAnchor: String?
     /// Stop is live-only and always confirmed.

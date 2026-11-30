@@ -24,9 +24,17 @@ struct TammaApp: App {
         #endif
     }
 
+    #if os(iOS)
+    private var activityState: ThreadActivity.ContentState {
+        .init(threads: store.outbox.routeStatus.isLive ? store.threads.threads : [], arabic: store.language.isRightToLeft)
+    }
+    #endif
     var body: some Scene {
         WindowGroup {
             AdaptiveRootView(store: store)
+                #if os(iOS)
+                .task(id: activityState) { await ThreadActivityPresenter.synchronize(activityState) }
+                #endif
                 #if canImport(TammaSaqrFFI)
                 .task {
                     if connection == nil { connection = CompanionConnection(store: store) }

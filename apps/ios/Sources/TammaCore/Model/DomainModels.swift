@@ -66,6 +66,8 @@ public struct Decision: Identifiable, Sendable, Equatable, Codable {
     public var title: String
     public var summary: String
     public var source: DecisionSource
+    public var workflowId: String?
+    public var diffRevision: String?
     public var projectId: String
     /// CAS revision — rows never move backwards.
     public var revision: Int
@@ -104,6 +106,8 @@ public struct Decision: Identifiable, Sendable, Equatable, Codable {
 public struct ThreadMessage: Identifiable, Sendable, Equatable, Codable {
     public enum Author: String, Sendable, Codable { case user, orc, system }
     public var id: String
+    public var durationSeconds: Double?
+    public var provider: String?
     public var author: Author
     public var text: String
     public var at: Date
@@ -138,6 +142,9 @@ public struct OrcThread: Identifiable, Sendable, Equatable, Codable {
     public var id: String
     public var projectId: String
     public var projectName: String
+    public var workflowId: String?
+    public var branch: String?
+    public var workState: String?
     public var messages: [ThreadMessage]
     public var steerCards: [SteerCard]
     public init(id: String, projectId: String, projectName: String, messages: [ThreadMessage] = [], steerCards: [SteerCard] = []) {
@@ -196,6 +203,8 @@ public struct Workflow: Identifiable, Sendable, Equatable, Codable {
 
 public struct DiffHunk: Identifiable, Sendable, Equatable, Codable {
     public var id: String
+    public var oldStart: Int?
+    public var newStart: Int?
     public var header: String
     public var lines: [String]
     public init(id: String, header: String, lines: [String]) {
@@ -222,6 +231,7 @@ public struct DiffFile: Identifiable, Sendable, Equatable, Codable {
 public struct TurnDiff: Sendable, Equatable, Codable {
     public var workflowId: String
     public var turnId: String
+    public var revision: String?
     public var files: [DiffFile]
     public init(workflowId: String, turnId: String, files: [DiffFile]) {
         self.workflowId = workflowId

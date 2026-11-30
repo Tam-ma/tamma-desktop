@@ -19,7 +19,7 @@ struct ThemeTests {
     @Test(arguments: TammaCore.ColorScheme.allCases)
     func textMeetsWCAGAAOnCanvasAndSurface(scheme: TammaCore.ColorScheme) {
         for bg in [TokenRole.canvas, .surface] {
-            for fg in [TokenRole.textPrimary, .textSecondary, .textTertiary] {
+            for fg in [TokenRole.textPrimary, .textSecondary, .textTertiary, .working, .input, .approval, .completed] {
                 #expect(QuietStudio.color(fg, scheme).contrast(with: QuietStudio.color(bg, scheme)) >= 4.5, "\(fg) on \(bg) (\(scheme))")
             }
         }

@@ -56,6 +56,8 @@ public final class SettingsModel {
     public enum SettingsError: Error, Equatable { case unknownDevice, nameMismatch }
 
     @ObservationIgnored public var scan: ((String) -> Void)?
+    public var machine: String?
+    public var machineAddress: String?
     public var transportMessage: String?
     public var pairing: PairingController
     public var devices: [PairedDevice]

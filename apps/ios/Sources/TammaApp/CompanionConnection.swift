@@ -111,7 +111,13 @@ final class CompanionConnection {
         }
     }
 
+    private func identifyMachine(_ pair: SavedPair) {
+        store.settings.machine = pair.bundle.hostId
+        store.settings.machineAddress = pair.routes.first(where: { $0.kind == .lan }).flatMap { URL(string: $0.address)?.host }
+    }
+
     private func connect(_ pair: SavedPair, device: SaqrDeviceKeys, expires: UInt64?) async {
+        if expires == nil { identifyMachine(pair) }
         let discovery = DesktopDiscovery()
         if pair.routes.contains(where: { $0.kind == .lan }) { discovery.start(hostID: pair.bundle.hostId) }
         defer { discovery.stop() }
@@ -140,6 +146,7 @@ final class CompanionConnection {
                     store.settings.pairing.hostApproved()
                     deadline = nil
                 }
+                identifyMachine(pair)
                 socket = link
                 session = noise
                 store.outbox.routes.configure(route.kind, address: route.address)

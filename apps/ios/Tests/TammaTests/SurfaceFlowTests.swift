@@ -233,3 +233,16 @@ struct SettingsFlowTests {
         #expect(PairingController.spoken("2SGQ") == "2 S G Q")
     }
 }
+
+@Suite("Review requests")
+@MainActor
+struct ReviewRequestTests {
+    @Test func revisionIncludesFeedbackAndDisplayedRevision() throws {
+        let inbox = InboxModel(outbox: makeOutbox(), decisions: [decision("review", revision: 4)])
+        #expect(throws: SaqrError.self) { try inbox.respond("review", verdict: .revise) }
+        let item = try inbox.respond("review", verdict: .revise, feedback: "Check the second hunk.")
+        let payload = try JSONSerialization.jsonObject(with: Data(item.payload.utf8)) as? [String: Any]
+        #expect(payload?["feedback"] as? String == "Check the second hunk.")
+        #expect(payload?["expectedRevision"] as? Int == 4)
+    }
+}
