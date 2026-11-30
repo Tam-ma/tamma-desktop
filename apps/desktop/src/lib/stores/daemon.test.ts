@@ -148,6 +148,8 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     t.sink?.({ kind: "tammad.events", reset: true, highWater: "0", events: [] });
     store.flushNow();
 
+    // Path 1: live DCB stream (projection.ts:pushThread — ORC.MESSAGE.SUBMITTED -> ORC.MESSAGE.APPENDED)
+    expect(store.state.threads["fresh"]).toBeUndefined();
     t.sink?.({
       kind: "tammad.events",
       reset: false,
@@ -193,6 +195,130 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
       "user:Fix pageCount bug",
       "orc:I will inspect the test suite.",
     ]);
+
+    // Path 2: reducer.ts:threadFor (orc.item on a brand-new thread with no array yet)
+    t.sink?.({
+      kind: "project.upsert",
+      project: {
+        id: "fresh-direct",
+        name: "Fresh Direct",
+        scratch: false,
+        branch: null,
+        pr: null,
+        status: "idle",
+        currentTask: "",
+        activeSubThreads: 0,
+        pendingDecisions: 0,
+        completed: false,
+      },
+    });
+    store.flushNow();
+    store.selectProject("fresh-direct");
+    expect(store.state.threads["fresh-direct"]).toBeUndefined();
+    expect(store.activeThread).toEqual([]);
+
+    t.sink?.({
+      kind: "orc.item",
+      projectId: "fresh-direct",
+      item: {
+        kind: "message",
+        id: "m-1",
+        role: "user",
+        author: "you",
+        text: "First direct message",
+        at: 1000,
+        streaming: false,
+      },
+    });
+    store.flushNow();
+    expect(store.activeThread.map((m) => (m.kind === "message" ? `${m.role}:${m.text}` : m.kind))).toEqual([
+      "user:First direct message",
+    ]);
+
+    t.sink?.({
+      kind: "orc.item",
+      projectId: "fresh-direct",
+      item: {
+        kind: "message",
+        id: "m-2",
+        role: "orc",
+        author: "Tamma",
+        text: "Second direct reply",
+        at: 2000,
+        streaming: false,
+      },
+    });
+    store.flushNow();
+    expect(store.activeThread.map((m) => (m.kind === "message" ? `${m.role}:${m.text}` : m.kind))).toEqual([
+      "user:First direct message",
+      "orc:Second direct reply",
+    ]);
+
+    // Path 3: reducer.ts:threadFor + addUnread (first agent inbound message on a background project)
+    expect(store.state.threads["fresh-bg"]).toBeUndefined();
+    expect(store.state.unreadAgentMessages["fresh-bg"]).toBeUndefined();
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "3",
+      events: [
+        {
+          seq: "3",
+          event_id: "e-3",
+          type: "THREAD.MESSAGE.QUEUED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:10Z",
+          correlation_id: "c-2",
+          payload: {
+            threadId: "t-bg",
+            projectId: "fresh-bg",
+            messageId: "bg-1",
+            senderKind: "agent",
+            senderThreadId: "t-sender",
+            senderThreadTitle: "Planner",
+            text: "First background note",
+          },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.state.threads["fresh-bg"]?.map((m) => (m.kind === "message" ? m.text : m.kind))).toEqual([
+      "First background note",
+    ]);
+    expect(store.unreadAgentMessageCount("fresh-bg")).toBe(1);
+
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "4",
+      events: [
+        {
+          seq: "4",
+          event_id: "e-4",
+          type: "THREAD.MESSAGE.QUEUED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:11Z",
+          correlation_id: "c-2",
+          payload: {
+            threadId: "t-bg",
+            projectId: "fresh-bg",
+            messageId: "bg-2",
+            senderKind: "agent",
+            senderThreadId: "t-sender",
+            senderThreadTitle: "Planner",
+            text: "Second background note",
+          },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.state.threads["fresh-bg"]?.map((m) => (m.kind === "message" ? m.text : m.kind))).toEqual([
+      "First background note",
+      "Second background note",
+    ]);
+    expect(store.unreadAgentMessageCount("fresh-bg")).toBe(2);
     store.stop();
   });
 

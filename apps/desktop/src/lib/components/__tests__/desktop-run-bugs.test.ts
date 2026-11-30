@@ -232,7 +232,7 @@ describe("Desktop run bug regressions", () => {
 
   it("#4 carries and displays the full approval command, supports copy, and truncates only when collapsed", async () => {
     const longCommand =
-      'cd /Users/example/project && git status --short && grep -rn "pageCount" src/ test/ && npm test -- --reporter=verbose --grep "pagination edge cases for exact page boundaries" && ls -la src/utils';
+      'cd /work/acme/project && git status --short && grep -rn "pageCount" src/ test/ && npm test -- --reporter=verbose --grep "pagination edge cases for exact page boundaries" && ls -la src/utils';
     expect(longCommand.length).toBeGreaterThan(180);
 
     const page = normalizeTurnPage({
