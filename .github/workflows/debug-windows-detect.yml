@@ -23,25 +23,24 @@ jobs:
         run: |
           irm https://claude.ai/install.ps1 | iex
           Get-ChildItem "$env:USERPROFILE\.local\bin" -ErrorAction SilentlyContinue
-      - name: Fake agy and a .cmd shim in a path with spaces
+      - name: Show installed launchers
         shell: pwsh
         run: |
-          $d = "C:\Tools With Space"; New-Item -ItemType Directory -Force $d | Out-Null
-          Copy-Item "$env:APPDATA\npm\claude.cmd" "$d\claude.cmd" -ErrorAction SilentlyContinue
-          Get-Content "$env:APPDATA\npm\claude.cmd"
+          Get-ChildItem "$env:APPDATA\npm" | Select-Object Name
+          Get-Command claude, opencode -All -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Source
+          Write-Host "PATH=$env:PATH"
       - name: Build example
         run: cargo build -q -p tamma-providers --example detect_all
       - name: Detect (normal env)
         shell: pwsh
         run: ./target/debug/examples/detect_all.exe
-      - name: Detect (only npm dir on PATH, native removed)
+      - name: Detect (isolated profile, like a provider instance)
+        shell: pwsh
+        run: |
+          $env:SIMULATE_ISOLATION = "$env:RUNNER_TEMP\tamma-profile"
+          ./target/debug/examples/detect_all.exe
+      - name: Detect (npm only, native removed)
         shell: pwsh
         run: |
           Rename-Item "$env:USERPROFILE\.local\bin\claude.exe" claude.exe.bak -ErrorAction SilentlyContinue
-          ./target/debug/examples/detect_all.exe
-      - name: Detect (shim in path with spaces first on PATH)
-        shell: pwsh
-        run: |
-          Rename-Item "$env:APPDATA\npm\claude.cmd" claude.cmd.bak
-          $env:PATH = "C:\Tools With Space;" + $env:PATH
           ./target/debug/examples/detect_all.exe
