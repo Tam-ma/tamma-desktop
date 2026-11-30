@@ -77,6 +77,8 @@ pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThre
 #[serde(deny_unknown_fields)]
 struct DialSetParams {
     #[serde(default)]
+    surface: Option<String>,
+    #[serde(default)]
     value: Option<i64>,
     /// Replaces the per-document override set when present.
     #[serde(default)]
@@ -207,6 +209,7 @@ impl Workflows {
             ev("POLICY.AUTONOMY.CHANGED", json!({
                 "value": next.global_dial,
                 "previous": current.global_dial,
+                "surface": p.surface.as_deref().unwrap_or("desktop"),
                 "policyGeneration": next.policy_generation,
                 "documentOverrides": next.document_overrides.len(),
                 "changedBy": principal,

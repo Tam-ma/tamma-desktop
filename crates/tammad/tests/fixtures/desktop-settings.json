@@ -1,0 +1,121 @@
+{
+  "order": {
+    "op": {
+      "op": "routing_order_set",
+      "orders": [
+        {
+          "role": "implementer",
+          "entries": [
+            {
+              "instance_id": "codex-work",
+              "model": "gpt-test"
+            },
+            {
+              "instance_id": "claude-work",
+              "model": "claude-test"
+            }
+          ]
+        },
+        {
+          "role": "tester",
+          "entries": [
+            {
+              "instance_id": "codex-work",
+              "model": "gpt-test"
+            },
+            {
+              "instance_id": "claude-work",
+              "model": "claude-test"
+            }
+          ]
+        }
+      ],
+      "within_tier": true,
+      "switch_back": true,
+      "expected_revision": 0,
+      "threshold": 88
+    },
+    "method": "provider.routing.chain.set",
+    "params": {
+      "chain": {
+        "id": "desktop-implementer",
+        "scope": {
+          "role": "implementer"
+        },
+        "entries": [
+          {
+            "instance_id": "codex-work",
+            "model": "gpt-test"
+          },
+          {
+            "instance_id": "claude-work",
+            "model": "claude-test"
+          }
+        ],
+        "policy": {
+          "mode": "auto_within_tier",
+          "auto_return_on_recovery": true,
+          "preemptive_threshold_pct": 88
+        }
+      },
+      "additional_chains": [
+        {
+          "id": "desktop-tester",
+          "scope": {
+            "role": "tester"
+          },
+          "entries": [
+            {
+              "instance_id": "codex-work",
+              "model": "gpt-test"
+            },
+            {
+              "instance_id": "claude-work",
+              "model": "claude-test"
+            }
+          ],
+          "policy": {
+            "mode": "auto_within_tier",
+            "auto_return_on_recovery": true,
+            "preemptive_threshold_pct": 88
+          }
+        }
+      ],
+      "expected_revision": 0
+    }
+  },
+  "dial": {
+    "op": {
+      "op": "governance_dial_set",
+      "value": 87,
+      "surface": "settings"
+    },
+    "method": "governance.dial.set",
+    "params": {
+      "value": 87,
+      "surface": "settings"
+    }
+  },
+  "config": {
+    "op": {
+      "op": "config_set_local",
+      "path": "config.studio",
+      "value": {
+        "autonomy": 87,
+        "review": {
+          "minApprovals": 2
+        }
+      }
+    },
+    "method": "config.set_local",
+    "params": {
+      "path": "config.studio",
+      "value": {
+        "autonomy": 87,
+        "review": {
+          "minApprovals": 2
+        }
+      }
+    }
+  }
+}

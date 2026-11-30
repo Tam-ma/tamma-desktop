@@ -1,17 +1,10 @@
-<!--
-  Config Studio (D9-4 AC3/AC5). Simple Mode edits everything visually; Power
-  Mode is a two-way TOML projection with inline, line-numbered validation.
-  Edits are a local draft until Apply commits them through the daemon (one
-  `CONFIG.CHANGE.APPLIED` event live); the committed config always comes back
-  from the daemon's event stream.
--->
 <script lang="ts">
   import {
     PRESET_IDS,
     PRESET_META,
     ROLES,
     TASK_KINDS,
-    TASK_ROLE,
+
     cloneConfig,
     diffConfig,
     fromToml,
@@ -20,7 +13,7 @@
     presetConfig,
     providerOf,
     resetSection,
-    simulateRouting,
+
     toToml,
     validateConfig,
     type ConfigIssue,
@@ -30,7 +23,10 @@
     type StudioConfig,
     type TaskKind,
   } from "../../config/studio";
-  import type { ConfigProposal } from "../../ipc/types";
+  import { untrack } from "svelte";
+  import { arr, obj } from "../../ipc/daemon-ops";
+  import { adaptPreset, ROUTING_ROLE } from "../../config/settings-routing";
+  import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import AgentsMessagingSection from "./AgentsMessagingSection.svelte";
@@ -38,7 +34,7 @@
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
 
-  const committed = $derived(daemon.state.config);
+  const committed = $derived({...daemon.state.config, autonomy: daemon.state.autonomy});
   let draft = $state<StudioConfig>(cloneConfig(daemon.state.config));
   let mode = $state<"simple" | "power">("simple");
   let tomlText = $state("");
@@ -54,7 +50,10 @@
     if (next === lastCommitted) return;
     const wasClean = JSON.stringify(draft) === lastCommitted;
     lastCommitted = next;
-    if (wasClean) draft = cloneConfig(committed);
+    if (wasClean) {
+      draft = cloneConfig(committed);
+      if (mode === "power") syncToml();
+    }
   });
 
   const issues = $derived(validateConfig(draft));
@@ -70,13 +69,14 @@
   }
 
   function choosePreset(id: PresetId): void {
-    draft = presetConfig(id);
+    draft = adaptPreset(presetConfig(id), daemon.choices);
     message = null;
     if (mode === "power") syncToml();
   }
 
   function reset(section: ConfigSection): void {
     draft = resetSection(draft, section);
+    if (section === "tasks") draft = adaptPreset(draft, daemon.choices);
   }
 
   function syncToml(): void {
@@ -96,22 +96,20 @@
     if (r.config) draft = r.config;
   }
 
-  async function apply(config: StudioConfig, summary: string, opts: { undo?: boolean } = {}): Promise<boolean> {
+  async function apply(config: StudioConfig, opts: { undo?: boolean } = {}): Promise<boolean> {
     applying = true;
     message = null;
     const before = cloneConfig(committed);
     try {
-      const r = await daemon.applyConfig(cloneConfig(config), summary);
-      if (r.state === "committed") {
-        if (!opts.undo) history = [...history.slice(-19), before];
-        draft = cloneConfig(config);
-        message = { level: "ok", text: opts.undo ? "Reverted to the previous config." : "Applied — new runs pick it up at their next policy read." };
-        return true;
-      }
-      message = { level: "error", text: r.reason ?? `not applied (${r.state})` };
+      await daemon.applyConfig(cloneConfig(config), revision, mode === "power" ? tomlText : toToml(config));
+      if (!opts.undo) history = [...history.slice(-19), before];
+      draft = cloneConfig(committed);
+      message = { level: "ok", text: i18n.t(opts.undo ? "routing.reverted" : "routing.applied") };
+      return true;
     } catch (e) {
       message = { level: "error", text: e instanceof Error ? e.message : String(e) };
     } finally {
+      refresh++;
       applying = false;
     }
     return false;
@@ -120,7 +118,7 @@
   async function undo(): Promise<void> {
     const prev = history.at(-1);
     if (!prev) return;
-    if (await apply(prev, "Undo last Config Studio change", { undo: true })) history = history.slice(0, -1);
+    if (await apply(prev, { undo: true })) history = history.slice(0, -1);
   }
 
   // -- task priority & role chips ------------------------------------------
@@ -137,50 +135,72 @@
   }
   const removeModel = (kind: TaskKind, model: string) => edit((c) => (c.tasks[kind] = c.tasks[kind].filter((m) => m !== model)));
   const addModel = (kind: TaskKind, model: string) => model && edit((c) => c.tasks[kind].includes(model) || c.tasks[kind].push(model));
-  const models = $derived([...new Set(daemon.state.accounts.flatMap((account) => account.models))].map((id) => ({ id, label: modelLabel(id) })));
+  const models = $derived([...new Set(daemon.choices.map(c => c.key))].map((id) => ({ id, label: modelLabel(id) })));
   const roleEntries = $derived([...new Set(models.map((m) => providerOf(m.id)))].concat(models.map((m) => m.id)));
   const addRole = (role: Role, list: "allow" | "deny", entry: string) =>
     entry && edit((c) => c.roles[role][list].includes(entry) || c.roles[role][list].push(entry));
   const removeRole = (role: Role, list: "allow" | "deny", entry: string) =>
     edit((c) => (c.roles[role][list] = c.roles[role][list].filter((e) => e !== entry)));
 
-  // -- simulate routing -----------------------------------------------------
   let simTask = $state<TaskKind>("coding");
-  let simExhausted = $state<string[]>([]);
-  const sim = $derived(simulateRouting(draft, daemon.state.accounts, daemon.state.tiers, { task: simTask, exhausted: simExhausted }));
-  const accountName = (id: string | null) => {
-    const a = daemon.state.accounts.find((x) => x.id === id);
-    return a ? `${a.provider} ${a.account}` : (id ?? "—");
-  };
-  function toggleExhausted(id: string): void {
-    simExhausted = simExhausted.includes(id) ? simExhausted.filter((x) => x !== id) : [...simExhausted, id];
-  }
-
-  // -- ask orc ----------------------------------------------------------------
-  let prompt = $state("");
+  let refresh = $state(0);
+  let revision = $state(-1);
+  let ready = $state(false);
+  let entries = $state<string[]>([]);
+  let automatic = $state(false);
+  let selected = $state("");
+  let question = $state("");
+  let answer = $state("");
+  let chatError = $state("");
   let asking = $state(false);
-  let dismissed = $state<string[]>([]);
-  const proposals = $derived(daemon.pendingProposals.filter((p) => !dismissed.includes(p.id)).slice().reverse());
-
-  async function askOrc(): Promise<void> {
-    const text = prompt.trim();
-    if (!text) return;
+  async function askTamma() {
+    const request = question.trim();
+    if (!request || asking) return;
     asking = true;
-    message = null;
+    answer = "";
+    chatError = "";
     try {
-      const r = await daemon.askOrcToConfigure(text);
-      if (r.state === "committed") prompt = "";
-      else message = { level: "error", text: r.reason ?? "Tamma did not receive the request" };
-    } catch (e) {
-      message = { level: "error", text: e instanceof Error ? e.message : String(e) };
+      answer = await daemon.sendOrc(i18n.t("routing.askPrompt", { request })) ?? i18n.t("routing.sent");
+    } catch {
+      chatError = i18n.t("chat.uncertain");
     } finally {
       asking = false;
     }
   }
+  let previewError = $state("");
+  const providerEvent = $derived(daemon.state.dcb.slice().reverse().find(e => /^PROVIDER[._](ACCOUNT|AUTH|LOGIN|MODELS|FAILOVER)/.test(e.type))?.event_id);
 
-  async function applyProposal(p: ConfigProposal): Promise<void> {
-    if (await apply(p.config, `Tamma: ${p.prompt}`.slice(0, 200))) dismissed = [...dismissed, p.id];
-  }
+  $effect(() => {
+    if (daemon.connection.phase !== "connected") return;
+    void providerEvent;
+    let active = true;
+    untrack(() => void daemon.loadStudio().then(() => { if (active) ready = true; }).catch(e => {
+      if (active) message = {level:"error", text:String(e)};
+    }));
+    return () => { active = false; };
+  });
+  $effect(() => {
+    if (!ready) return;
+    const role = ROUTING_ROLE[simTask];
+    void refresh;
+    void providerEvent;
+    let active = true;
+    revision = -1;
+    entries = [];
+    selected = "";
+    previewError = "";
+    void (async () => {
+      const order = obj(await daemon.call({op:"routing_order_get", role}));
+      if (!active) return;
+      revision = Number(order["revision"]);
+      automatic = order["automatic"] === true;
+      entries = arr(obj(order["chain"])["entries"]).map(obj).map(e => [e["instance_id"], e["model"]].filter(Boolean).join(" · "));
+      if (!entries.length) return;
+      const sim = obj(await daemon.call({op:"routing_simulate", role}));
+      if (active) selected = String(obj(sim["selected"])["instance_id"] ?? i18n.t("routing.wait"));
+    })().catch(e => {if (active) previewError = String(e);});
+    return () => {active = false;};
+  });
 
   const TASK_LABEL: Record<TaskKind, string> = { planning: "Planning", coding: "Coding", review: "Review", testing: "Testing", docs: "Docs" };
 </script>
@@ -216,7 +236,7 @@
         <Icon name="undo" size={13} />Undo
       </button>
       <button type="button" class="btn btn-sm" disabled={!dirty} onclick={() => (draft = cloneConfig(committed))}>Discard</button>
-      <button type="button" class="btn btn-sm btn-primary" disabled={!dirty || issues.length > 0 || applying || (mode === "power" && tomlIssues.length > 0)} onclick={() => void apply(draft, draft.preset === "custom" ? "Custom Config Studio change" : `Preset ${PRESET_META[draft.preset].label}`)}>
+      <button type="button" class="btn btn-sm btn-primary" disabled={!ready || revision < 0 || !dirty || issues.length > 0 || applying || (mode === "power" && tomlIssues.length > 0)} onclick={() => void apply(draft)}>
         <Icon name="check" size={13} stroke={2.25} />{applying ? "Applying…" : "Apply"}
       </button>
     </div>
@@ -272,17 +292,17 @@
         </section>
 
         <section class="card p-4" aria-label="Model switching">
-          {@render sectionHead("Model switching", "These settings apply across companies and to paid API keys. Accounts from the same company switch only when the active subscription reaches its limit.", "switching")}
-          <Toggle label="Stay within the tier first" hint="auto_within_tier — try compatible models before the next priority." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
-          <Toggle label="Switch back on recovery" hint="Return to your preferred account when it recovers." checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
+          {@render sectionHead("Model switching", i18n.t("routing.switchingScope"), "switching")}
+          <Toggle label="Switch only between compatible models" hint="When switching providers, use models in the same group." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
+          <Toggle label={i18n.t("routing.return")} hint="" checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
           <label class="mt-1 block">
-            <span class="mb-1 flex items-center justify-between text-[13px]">Fail over at <span class="font-mono font-semibold tabular-nums">{draft.switching.failoverAtPct}%</span></span>
-            <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label="Failover threshold" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
+            <span class="mb-1 flex items-center justify-between text-[13px]">{i18n.t("routing.threshold")} <span class="font-mono font-semibold tabular-nums">{draft.switching.failoverAtPct}%</span></span>
+            <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label={i18n.t("routing.threshold")} class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
           </label>
         </section>
 
         <section class="card p-4" aria-label="Per-task model priority">
-          {@render sectionHead("Per-task model priority", "Ordered chains; the router takes the first eligible, available model.", "tasks")}
+          {@render sectionHead("Per-task model priority", "Try available models in this order.", "tasks")}
           <div class="flex flex-col divide-y divide-border">
             {#each TASK_KINDS as kind (kind)}
               <div class="flex flex-wrap items-center gap-1.5 py-2.5" data-testid="priority-{kind}">
@@ -383,91 +403,40 @@
       <section class="card p-4" aria-label="Simulate routing" data-testid="simulate-routing">
         <div class="mb-3 flex items-center gap-2">
           <Icon name="play" size={15} class="text-accent" />
-          <h3 class="text-sm font-semibold">Simulate Routing</h3>
+          <h3 class="text-sm font-semibold">{i18n.t("routing.order")}</h3>
           <span class="chip ml-auto text-[10px] text-muted">dry run · live</span>
         </div>
         <label class="mb-2 flex items-center gap-2 text-xs">
           <span class="w-12 text-muted">Task</span>
           <select class="field !h-7" aria-label="Simulated task" bind:value={simTask}>
             {#each TASK_KINDS as k (k)}
-              <option value={k}>{TASK_LABEL[k]} · {TASK_ROLE[k]}</option>
+              <option value={k}>{TASK_LABEL[k]} · {ROUTING_ROLE[k]}</option>
             {/each}
           </select>
         </label>
-        <p class="mb-1.5 text-xs text-muted">What if these hit 100%?</p>
-        <div class="mb-3 flex flex-wrap gap-1.5">
-          {#each daemon.state.accounts as a (a.id)}
-            <button type="button" class="chip {simExhausted.includes(a.id) ? 'border-danger/50 bg-danger/10 text-danger' : 'hover:bg-surface-2'}" aria-pressed={simExhausted.includes(a.id)} onclick={() => toggleExhausted(a.id)}>
-              {#if simExhausted.includes(a.id)}<Icon name="zap" size={11} />{/if}{a.provider} {a.account}
-            </button>
+        <p class="text-xs text-muted">{automatic ? i18n.t("routing.automatic") : i18n.t("routing.saved")}</p>
+        <ol class="list-decimal ps-5 text-xs">
+          {#each entries as entry, i (i)}
+            <li>{entry}</li>
           {:else}
-            <span class="text-xs text-muted">No provider accounts reported yet.</span>
-          {/each}
-        </div>
-        <ol class="space-y-1">
-          {#each sim.steps as step, i (i)}
-            <li class="flex items-start gap-2 rounded-md px-2 py-1.5 text-xs {step.outcome === 'selected' ? 'bg-ok/10' : ''}">
-              <Icon name={step.outcome === "selected" ? "checkCircle" : "slash"} size={14} class="mt-px {step.outcome === 'selected' ? 'text-ok' : 'text-faint'}" />
-              <span class="min-w-0 flex-1">
-                <span class="font-medium {step.outcome === 'selected' ? '' : 'text-muted'}">{modelLabel(step.model)}</span>
-                {#if step.account}<span class="text-muted"> · {accountName(step.account)}</span>{/if}
-                {#if step.viaTier}<span class="chip ml-1 !h-4 !px-1 text-[10px] text-muted">tier</span>{/if}
-                <span class="block text-[11px] text-muted">{step.reason}</span>
-              </span>
-            </li>
+            <li>{i18n.t("routing.empty")}</li>
           {/each}
         </ol>
-        <div class="mt-2 border-t border-border pt-2 text-xs" data-testid="sim-result">
-          {#if sim.selected}
-            <p><span class="text-muted">Routes to</span> <strong>{modelLabel(sim.selected.model)}</strong> on {accountName(sim.selected.account)}</p>
-          {:else}
-            <p class="text-danger">No eligible model is available — the task would wait or escalate.</p>
-          {/if}
-          {#if sim.switchBack}<p class="mt-1 flex items-start gap-1.5 text-accent"><Icon name="swap" size={13} class="mt-px" />{sim.switchBack}</p>{/if}
-        </div>
+        {#if selected}<p data-testid="sim-result">{i18n.t("routing.next", {name:selected})}</p>{/if}
+        {#if previewError}<p role="alert">{previewError}</p>{/if}
       </section>
 
-      <section class="card p-4" aria-label="Ask Tamma to configure">
-        <div class="mb-2 flex items-center gap-2">
-          <Icon name="sparkles" size={15} class="text-steer" />
-          <h3 class="text-sm font-semibold">Ask Tamma to configure</h3>
-        </div>
-        <form
-          class="flex flex-col gap-2"
-          onsubmit={(e) => {
-            e.preventDefault();
-            void askOrc();
-          }}
-        >
-          <textarea class="field !h-16 resize-none py-2" placeholder="e.g. use astra 6.2 instead of sol and never assign coding to glm" aria-label="Describe the config change" bind:value={prompt}></textarea>
-          <button type="submit" class="btn btn-sm self-end" disabled={!prompt.trim() || asking}><Icon name="send" size={13} />{asking ? "Asking…" : "Ask Tamma"}</button>
-        </form>
-        {#each proposals as p (p.id)}
-          <article class="mt-3 rounded-lg border border-steer/40 bg-steer/5 p-3 text-xs" data-testid="config-proposal">
-            <p class="font-medium">{p.summary}</p>
-            <p class="mt-0.5 text-muted">“{p.prompt}”</p>
-            {#if p.changes.length}
-              <ul class="mt-2 space-y-1 font-mono text-[11px]">
-                {#each p.changes as c (c.path)}
-                  <li class="rounded bg-bg px-2 py-1">
-                    <span class="text-muted">{c.path}</span>
-                    <span class="block text-danger line-through decoration-danger/50">{c.before}</span>
-                    <span class="block text-ok">{c.after}</span>
-                  </li>
-                {/each}
-              </ul>
-            {/if}
-            {#if p.notUnderstood.length}<p class="mt-2 text-warn">Not understood: {p.notUnderstood.join("; ")}</p>{/if}
-            <div class="mt-2 flex justify-end gap-1.5">
-              <button type="button" class="btn btn-sm btn-ghost" onclick={() => (dismissed = [...dismissed, p.id])}>Dismiss</button>
-              <button type="button" class="btn btn-sm" disabled={p.changes.length === 0} onclick={() => (draft = cloneConfig(p.config))}>Edit first</button>
-              <button type="button" class="btn btn-sm btn-primary" disabled={p.changes.length === 0 || applying} onclick={() => void applyProposal(p)}>Apply</button>
-            </div>
-          </article>
-        {/each}
-      </section>
+      <form class="card space-y-2 p-4" onsubmit={(event) => { event.preventDefault(); void askTamma(); }}>
+        <label class="block text-sm font-semibold" for="settings-question">{i18n.t("routing.ask")}</label>
+        <textarea id="settings-question" class="field min-h-16" bind:value={question} placeholder={i18n.t("routing.askHint")}></textarea>
+        <button type="submit" class="btn btn-sm" disabled={asking || !question.trim() || !daemon.chatProjectId}>
+          {i18n.t(asking ? "routing.asking" : "routing.ask")}
+        </button>
+        {#if answer}<p class="whitespace-pre-wrap text-sm" role="status">{answer}</p>{/if}
+        {#if chatError}<p class="text-sm text-danger" role="alert">{chatError}</p>{/if}
+      </form>
 
-      <ConfigLayersPanel toml={tomlText || toToml(draft)} />
+      <ConfigLayersPanel toml={mode === "power" ? tomlText : toToml(draft)} />
 
       <section class="card p-4" aria-label="Pending changes">
         <h3 class="mb-2 text-sm font-semibold">Unsaved changes</h3>

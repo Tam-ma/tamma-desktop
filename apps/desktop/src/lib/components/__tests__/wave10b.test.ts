@@ -151,6 +151,23 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     expect(await within(view).findByTestId("merge-note")).toHaveTextContent(/merged/i);
   });
 
+  it("reports a partial sync with a rejected Linear token", async () => {
+    await renderShell();
+    ui.openView("connectors");
+    const card = await screen.findByTestId("connector-linear");
+    const button = await within(card).findByRole("button", { name: "Sync now" });
+    const call = vi.spyOn(daemon, "request").mockResolvedValueOnce({
+      partial: true, errors: [{ code: "CONNECTOR.AUTH.EXPIRED" }],
+    });
+    try {
+      await userEvent.click(button);
+      expect(call).toHaveBeenCalledWith("daemon_call", { op: { op: "connector_sync_run", account_id: "linear", resource: "linear" } });
+      await waitFor(() => expect(ui.notice?.message).toMatch(/Linear rejected the token/));
+    } finally {
+      call.mockRestore();
+    }
+  });
+
   it("Connectors & Sync: publish requires preview + explicit confirmation and returns a receipt", async () => {
     await renderShell();
     ui.openView("connectors");

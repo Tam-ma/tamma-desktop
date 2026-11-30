@@ -17,7 +17,7 @@ use crate::daemon_client::{
 use crate::ipc::{self, BridgeState, CommandError, EVENT_CHANNEL};
 use crate::lifecycle::LifecycleEvent;
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,9 +33,6 @@ const AUTOSPAWN_POLL: Duration = Duration::from_millis(150);
 /// Upper bound on events hydrated into the UI on attach (older history pages
 /// in on demand; the renderer caps its own projections too).
 pub const HYDRATE_CAP: u64 = 5_000;
-
-const MAX_PROMPT_CHARS: usize = 4_000;
-const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Wire shapes for the UI
@@ -766,20 +763,6 @@ fn check_id(field: &str, value: &str) -> Result<(), CommandError> {
     }
 }
 
-fn check_text(field: &str, value: &str, max: usize) -> Result<String, CommandError> {
-    let t = value.trim();
-    if t.is_empty() {
-        return Err(err("COMMAND.INVALID_ARGUMENT", format!("{field} is empty")));
-    }
-    if t.chars().count() > max {
-        return Err(err(
-            "COMMAND.INVALID_ARGUMENT",
-            format!("{field} exceeds {max} characters"),
-        ));
-    }
-    Ok(t.to_owned())
-}
-
 fn event(event_type: &str, payload: Value, tags: &[(&str, &str)]) -> NewEvent {
     debug_assert!(daemon_client::valid_event_type(event_type));
     NewEvent {
@@ -796,86 +779,12 @@ fn event(event_type: &str, payload: Value, tags: &[(&str, &str)]) -> NewEvent {
     }
 }
 
-pub const AUTONOMY_MIN: u8 = 70;
-pub const AUTONOMY_MAX: u8 = 100;
-
-/// Surfaces allowed to write the dial: one write path, one audit family (D6-1 / D6-2).
-pub const POLICY_SURFACES: [&str; 4] = ["desktop", "status-bar", "welcome", "settings"];
-
-pub fn autonomy_event(value: i64) -> Result<NewEvent, CommandError> {
-    autonomy_event_on(value, "desktop")
-}
-
-/// `POLICY.AUTONOMY.CHANGED` tagged with the surface that made the change.
-pub fn autonomy_event_on(value: i64, surface: &str) -> Result<NewEvent, CommandError> {
-    if !POLICY_SURFACES.contains(&surface) {
-        return Err(err(
-            "COMMAND.INVALID_ARGUMENT",
-            "surface must be one of desktop, status-bar, welcome, settings",
-        ));
-    }
-    if !(i64::from(AUTONOMY_MIN)..=i64::from(AUTONOMY_MAX)).contains(&value) {
-        return Err(err(
-            "COMMAND.INVALID_ARGUMENT",
-            format!("autonomy must be an integer within {AUTONOMY_MIN}-{AUTONOMY_MAX}"),
-        ));
-    }
-    Ok(event(
-        "POLICY.AUTONOMY.CHANGED",
-        json!({"value": value, "surface": surface}),
-        &[("policy", "autonomy"), ("surface", surface)],
-    ))
-}
-
 pub fn completed_event(project_id: &str, completed: bool) -> Result<NewEvent, CommandError> {
     check_id("projectId", project_id)?;
     Ok(event(
         "PROJECT.COMPLETION.FLAGGED",
         json!({"projectId": project_id, "completed": completed}),
         &[("project", project_id)],
-    ))
-}
-
-/// Config Studio apply. The config is an object (schema-validated in the UI
-/// and again by the daemon's resolver); the host bounds its size and shape.
-pub fn config_apply_event(config: &Value, summary: &str) -> Result<NewEvent, CommandError> {
-    let Some(obj) = config.as_object() else {
-        return Err(err(
-            "COMMAND.INVALID_ARGUMENT",
-            "config must be a JSON object",
-        ));
-    };
-    let size = serde_json::to_vec(config)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX);
-    if size > MAX_CONFIG_BYTES {
-        return Err(err(
-            "COMMAND.INVALID_ARGUMENT",
-            format!("config exceeds {MAX_CONFIG_BYTES} bytes"),
-        ));
-    }
-    let summary = if summary.trim().is_empty() {
-        "Config Studio change".to_owned()
-    } else {
-        check_text("summary", summary, 200)?
-    };
-    let mut payload = Map::new();
-    payload.insert("config".into(), Value::Object(obj.clone()));
-    payload.insert("summary".into(), json!(summary));
-    payload.insert("surface".into(), json!("desktop"));
-    Ok(event(
-        "CONFIG.CHANGE.APPLIED",
-        Value::Object(payload),
-        &[("config", "studio")],
-    ))
-}
-
-pub fn config_ask_event(prompt: &str) -> Result<NewEvent, CommandError> {
-    let prompt = check_text("prompt", prompt, MAX_PROMPT_CHARS)?;
-    Ok(event(
-        "CONFIG.ASSIST.REQUESTED",
-        json!({"prompt": prompt, "surface": "desktop"}),
-        &[("config", "studio")],
     ))
 }
 
@@ -905,40 +814,12 @@ pub async fn daemon_attach<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn set_autonomy(
-    link: Link<'_>,
-    value: i64,
-    surface: Option<String>,
-) -> Result<Receipt, CommandError> {
-    let surface = surface.as_deref().unwrap_or("desktop");
-    link.submit(autonomy_event_on(value, surface)?).await
-}
-
-#[tauri::command]
 pub async fn set_project_completed(
     link: Link<'_>,
     project_id: String,
     completed: bool,
 ) -> Result<Receipt, CommandError> {
     link.submit(completed_event(&project_id, completed)?).await
-}
-
-#[tauri::command]
-pub async fn config_apply(
-    link: Link<'_>,
-    config: Value,
-    summary: Option<String>,
-) -> Result<Receipt, CommandError> {
-    link.submit(config_apply_event(
-        &config,
-        summary.as_deref().unwrap_or(""),
-    )?)
-    .await
-}
-
-#[tauri::command]
-pub async fn config_ask_orc(link: Link<'_>, prompt: String) -> Result<Receipt, CommandError> {
-    link.submit(config_ask_event(&prompt)?).await
 }
 
 #[tauri::command]
@@ -957,10 +838,7 @@ mod tests {
     #[test]
     fn builders_produce_daemon_valid_events() {
         for e in [
-            autonomy_event(82).unwrap(),
             completed_event("p1", true).unwrap(),
-            config_apply_event(&json!({"preset": "balanced-75"}), "").unwrap(),
-            config_ask_event("never assign coding to glm").unwrap(),
             task_focus_event("TAM-66", "tamma-desktop").unwrap(),
         ] {
             assert!(
@@ -977,15 +855,9 @@ mod tests {
 
     #[test]
     fn builders_reject_bad_input_without_echoing_it() {
-        assert!(autonomy_event(69).is_err());
-        assert!(autonomy_event(101).is_err());
-        assert!(autonomy_event(70).is_ok());
-        assert!(autonomy_event_on(80, "status-bar").is_ok());
-        assert!(autonomy_event_on(80, "mobile-backdoor").is_err());
-        assert!(config_apply_event(&json!([1, 2]), "").is_err());
-        let huge = json!({"blob": "x".repeat(MAX_CONFIG_BYTES)});
-        assert!(config_apply_event(&huge, "").is_err());
-        assert!(config_ask_event(&"x".repeat(MAX_PROMPT_CHARS + 1)).is_err());
+        let err = completed_event("bad secret id", true).unwrap_err();
+        assert!(!err.message.contains("secret"));
+        assert!(task_focus_event("TAM 66", "tamma-desktop").is_err());
     }
 
     #[test]
@@ -1116,22 +988,28 @@ mod tests {
         let link = DaemonLink::default();
         link.inner.lock().await.client = Some(client.clone());
 
-        let receipt = link.submit(autonomy_event(82).unwrap()).await.unwrap();
+        let receipt = link
+            .submit(completed_event("test", true).unwrap())
+            .await
+            .unwrap();
         assert_eq!(receipt.state, ReceiptState::Committed);
         let delta = tokio::time::timeout(Duration::from_secs(2), notes.recv())
             .await
             .unwrap()
             .unwrap();
         let ev = &delta.params["events"][0];
-        assert_eq!(ev["type"], "POLICY.AUTONOMY.CHANGED");
+        assert_eq!(ev["type"], "PROJECT.COMPLETION.FLAGGED");
         assert_eq!(ev["command_id"], receipt.command_id.as_str());
-        assert_eq!(ev["payload"]["value"], 82);
-        assert_eq!(ev["tags"][0]["key"], "policy");
+        assert_eq!(ev["payload"]["completed"], true);
+        assert_eq!(ev["tags"][0]["key"], "project");
 
         // After the daemon goes away, commands fail with a structured error.
         assert!(client.shutdown().await.unwrap());
         client.closed().await;
-        let e = link.submit(autonomy_event(82).unwrap()).await.unwrap_err();
+        let e = link
+            .submit(completed_event("test", true).unwrap())
+            .await
+            .unwrap_err();
         assert_eq!(e.code, "DAEMON.NOT_CONNECTED");
         let _ = std::fs::remove_dir_all(&daemon.root);
     }
@@ -1161,11 +1039,8 @@ mod tests {
         assert!(sub["subscription_id"].as_u64().is_some());
         let link = DaemonLink::default();
         link.inner.lock().await.client = Some(client.clone());
-        for e in [
-            autonomy_event(82).unwrap(),
-            autonomy_event(80).unwrap(),
-            config_apply_event(&json!({"preset": "balanced-75"}), "smoke").unwrap(),
-        ] {
+        {
+            let e = completed_event("smoke", true).unwrap();
             let r = link.submit(e).await.unwrap();
             assert_eq!(r.state, ReceiptState::Committed, "{r:?}");
         }
@@ -1174,9 +1049,12 @@ mod tests {
             .expect("delta in time")
             .expect("delta");
         assert_eq!(delta.method, "events.delta");
-        assert_eq!(delta.params["events"][0]["type"], "POLICY.AUTONOMY.CHANGED");
+        assert_eq!(
+            delta.params["events"][0]["type"],
+            "PROJECT.COMPLETION.FLAGGED"
+        );
         let page = client.replay(head, 128).await.unwrap();
-        assert!(page.events.len() >= 3);
+        assert!(!page.events.is_empty());
         if std::env::var_os("TAMMA_DESKTOP_LIVE_SHUTDOWN").is_some() {
             assert!(client.shutdown().await.unwrap());
             tokio::time::timeout(Duration::from_secs(10), client.closed())

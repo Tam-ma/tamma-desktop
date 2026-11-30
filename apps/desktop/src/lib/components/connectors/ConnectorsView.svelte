@@ -34,7 +34,7 @@
     type WorkDocument,
   } from "../../connectors/model";
   import { i18n } from "../../i18n/i18n.svelte";
-  import type { DaemonOp } from "../../ipc/daemon-ops";
+  import { arr, obj, type DaemonOp } from "../../ipc/daemon-ops";
   import { redactSecrets } from "../../redact";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -53,6 +53,13 @@
   let statuses = $state<Record<string, AccountStatus>>({});
   let probing = $state<string | null>(null);
   let syncing = $state<string | null>(null);
+  let initialResources = $state<Record<string, string>>({});
+
+  function resourceHint(account: ConnectorAccount): string {
+    if (account.kind === "jira") return "jira_project:KEY";
+    if (account.kind === "github_projects") return "github_project:PROJECT_ID";
+    return "repo:owner/repository";
+  }
 
   async function loadAccounts(): Promise<void> {
     accountsError = null;
@@ -74,14 +81,29 @@
       if (probe) probing = null;
     }
   }
-  async function syncNow(resource: string, accountId: string): Promise<void> {
-    syncing = resource;
+  function syncError(code: unknown, provider: string, fallback: string): string {
+    if (code === "CONNECTOR.OFFLINE") return i18n.t("connectors.unreachable", { provider });
+    if (code === "CONNECTOR.AUTH.EXPIRED") return i18n.t("connectors.reconnect", { provider });
+    if (code === "CONNECTOR.THROTTLED") return i18n.t("connectors.throttled", { provider });
+    return fallback;
+  }
+  async function syncNow(resource: string, account: ConnectorAccount): Promise<void> {
+    const provider = i18n.t(`connectors.kind.${account.kind}`);
+    syncing = account.id;
     try {
-      await call({ op: "connector_sync_run", resource, account_id: accountId });
-      await loadStatus(accountId, false);
-      announcer.announce("transport", { state: i18n.t("connectors.synced", { resource }) });
+      const report = obj(await call({ op: "connector_sync_run", resource, account_id: account.id }));
+      await loadStatus(account.id, false);
+      if (report["partial"] === true) {
+        const first = obj(arr(report["errors"])[0]);
+        ui.notice = { level: "error", message: syncError(first["code"], provider, i18n.t("connectors.partial", { resource })) };
+        return;
+      }
+      const count = report["changed"];
+      const result = typeof count === "number" ? i18n.t("connectors.changed", { resource, count }) : i18n.t("connectors.synced", { resource });
+      ui.notice = { level: "info", message: result };
+      announcer.announce("transport", { state: result });
     } catch (e) {
-      ui.notice = { level: "error", message: message(e) };
+      ui.notice = { level: "error", message: syncError(obj(e)["code"], provider, message(e)) };
     } finally {
       syncing = null;
     }
@@ -211,13 +233,19 @@
                 <span class="ms-auto flex items-center gap-1 {HEALTH[h].cls}"><Icon name={HEALTH[h].icon} size={13} />{i18n.t(`connectors.health.${h}`)}</span>
               </div>
               {#if !a.writable}<p class="text-[11px] text-muted">{i18n.t("connectors.readOnly", { reason: a.writeReason ?? "—" })}</p>{/if}
-              {#if st?.probe && !st.probe.ok}<p class="text-[11px] text-danger">{st.probe.reason}</p>{/if}
+              {#if st?.probe && !st.probe.ok}<p class="text-[11px] text-danger">{syncError(st.probe.code, i18n.t(`connectors.kind.${a.kind}`), st.probe.reason ?? "")}</p>{/if}
               {#if st}
                 <div class="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+                  {#if st.sync.length === 0}
+                    {#if a.kind !== "linear"}
+                      <input class="input input-sm" aria-label={i18n.t("connectors.resource")} placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
+                    {/if}
+                    <button type="button" class="btn btn-sm btn-ghost" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                  {/if}
                   {#each st.sync as c (c.resource)}
                     <span class="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 {c.stale ? 'text-warn' : ''}">
                       <span class="font-mono">{c.resource}</span>· {c.syncedAt ? i18n.t("connectors.syncedAt", { time: i18n.time(c.syncedAt) }) : i18n.t("connectors.neverSynced")}
-                      <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing === c.resource} onclick={() => void syncNow(c.resource, a.id)}>{syncing === c.resource ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                      <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing !== null} onclick={() => void syncNow(c.resource, a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
                     </span>
                   {/each}
                   {#if st.budget}<span>{i18n.t("connectors.budget", { remaining: st.budget.remaining, limit: st.budget.limit })}</span>{/if}

@@ -90,25 +90,21 @@ describe("Global views & interactive panes", () => {
     expect(within(studio).getByRole("button", { name: /^Apply$/ })).toBeDisabled();
     await userEvent.click(within(studio).getByRole("button", { name: "Discard" }));
 
-    // Simulate: exhaust the primary account → routing fails over.
     const sim = within(studio).getByTestId("simulate-routing");
-    const before = within(sim).getByTestId("sim-result").textContent;
-    await userEvent.click(within(sim).getByRole("button", { name: /Claude Max/ }));
-    await waitFor(() => expect(within(sim).getByTestId("sim-result").textContent).not.toBe(before));
-    expect(within(sim).getByRole("button", { name: /Claude Max/ })).toHaveAttribute("aria-pressed", "true");
+    expect(within(sim).getByText("Saved order")).toBeInTheDocument();
+    expect(within(sim).getAllByRole("listitem").length).toBeGreaterThan(0);
   });
 
-  it("Ask orc to configure returns a diff preview card that can be applied", async () => {
+  it("sends a configuration question through project chat and displays the reply", async () => {
     await renderShell();
     await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
     await userEvent.click(screen.getByTestId("settings-nav-routing"));
-    const studio = await screen.findByTestId("config-studio");
-    await userEvent.type(within(studio).getByRole("textbox", { name: "Describe the config change" }), "use astra 6.2 instead of sol and never assign coding to glm");
-    await userEvent.click(within(studio).getByRole("button", { name: /Ask Tamma/ }));
-    const card = await within(studio).findByTestId("config-proposal");
-    expect(card).toHaveTextContent(/Astra/i);
-    await userEvent.click(within(card).getByRole("button", { name: "Apply" }));
-    await waitFor(() => expect(within(studio).queryByTestId("config-proposal")).toBeNull());
+    const studio = within(await screen.findByTestId("config-studio"));
+    const chat = vi.spyOn(daemon, "request").mockResolvedValueOnce({reply:"Select a second provider in Settings."});
+    await userEvent.type(studio.getByLabelText("Ask Tamma to configure"), "How do I add a fallback?");
+    await userEvent.click(studio.getByRole("button", {name:"Ask Tamma to configure"}));
+    expect(chat).toHaveBeenCalledWith("daemon_call", {op:{op:"orc_chat", project_id:"tamma-desktop", text:"Help me configure my desktop settings. How do I add a fallback?"}});
+    expect(await studio.findByText("Select a second provider in Settings.")).toBeInTheDocument();
   });
 
   it("Limits tab keeps 3-tier meters, tiers and the failover trail with switch-back", async () => {

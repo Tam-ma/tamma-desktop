@@ -2,9 +2,12 @@
 //! mapping from provider responses to [`ConnectorError`]s.
 //!
 //! Adapters build plain [`HttpRequest`]s and parse [`HttpResponse`]s; the daemon injects the
-//! [`HttpTransport`]. Tests inject deterministic fakes (`crate::testing`), so no test ever
-//! reaches the network. Credentials only ever travel in the `Authorization` header built
+//! [`HttpTransport`]. Tests inject deterministic fakes (`crate::testing`) and replay fixtures on loopback TLS.
+//! Credentials only ever travel in the `Authorization` header built
 //! here: request `Debug` output redacts it and no URL or body carries a secret.
+
+mod https;
+pub use https::HttpsTransport;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -138,11 +141,29 @@ pub enum TransportError {
     /// The request was sent but no response arrived; the effect is unknown.
     #[error("connection lost after send: {0}")]
     LostAfterSend(String),
+    #[error("provider response exceeds the size budget")]
+    ResponseTooLarge,
+}
+
+fn retry_after_seconds(value: &str) -> Option<u64> {
+    value.trim().parse().ok().or_else(|| {
+        httpdate::parse_http_date(value).ok().map(|date| {
+            date.duration_since(SystemTime::now())
+                .unwrap_or_default()
+                .as_secs_f64()
+                .ceil() as u64
+        })
+    })
 }
 
 /// The network port.
 pub trait HttpTransport: Send + Sync + std::fmt::Debug {
     fn send(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError>;
+
+    /// Read-only operations, including GraphQL POST queries, may be replayed.
+    fn send_read(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError> {
+        self.send(req)
+    }
 }
 
 /// The default when no HTTPS client is wired into the daemon: every call reports offline,
@@ -231,7 +252,7 @@ impl Budgets {
         let reset = num(&["x-ratelimit-reset", "ratelimit-reset"])
             .or_else(|| num(&["x-ratelimit-requests-reset"]).map(|ms| ms / 1000))
             .and_then(|r| u64::try_from(r).ok());
-        let retry_after = num(&["retry-after"]).and_then(|s| u64::try_from(s).ok());
+        let retry_after = resp.header("retry-after").and_then(retry_after_seconds);
         let complexity = num(&["x-complexity"]).and_then(|c| u64::try_from(c).ok());
         self.with(key, |b| {
             if remaining.is_some() {
@@ -244,8 +265,8 @@ impl Budgets {
                 b.reset_epoch = reset;
             }
             if let Some(s) = retry_after {
-                if resp.status == 429 || resp.status == 403 {
-                    b.retry_after_until = Some(now_epoch_secs() + s);
+                if resp.status == 429 || resp.status == 403 || (500..600).contains(&resp.status) {
+                    b.retry_after_until = Some(now_epoch_secs().saturating_add(s));
                 }
             }
             if let Some(c) = complexity {
@@ -337,7 +358,6 @@ impl Api<'_> {
         let mut headers = vec![
             ("authorization".to_owned(), self.authorization()),
             ("accept".to_owned(), "application/json".to_owned()),
-            ("user-agent".to_owned(), "tammad-connectors".to_owned()),
         ];
         let body = match body {
             Some(v) => {
@@ -352,16 +372,28 @@ impl Api<'_> {
             headers,
             body,
         };
-        let resp = self.transport.send(&req).map_err(|e| match e {
+        let response = if mutation {
+            self.transport.send(&req)
+        } else {
+            self.transport.send_read(&req)
+        };
+        let resp = response.map_err(|e| match e {
             TransportError::Offline(_) => ConnectorError::coded(
                 ErrorCode::Internal,
                 codes::OFFLINE,
                 "provider is unreachable; serving cached data only",
             ),
-            TransportError::LostAfterSend(_) if mutation => ConnectorError::coded(
+            TransportError::ResponseTooLarge | TransportError::LostAfterSend(_) if mutation => {
+                ConnectorError::coded(
+                    ErrorCode::Internal,
+                    codes::UNCERTAIN,
+                    "could not read the provider response after sending the request; the outcome is unknown",
+                )
+            }
+            TransportError::ResponseTooLarge => ConnectorError::coded(
                 ErrorCode::Internal,
-                codes::UNCERTAIN,
-                "the provider connection dropped after the request was sent; the outcome is unknown",
+                codes::REMOTE,
+                "provider response exceeds the size budget",
             ),
             TransportError::LostAfterSend(_) => ConnectorError::coded(
                 ErrorCode::Internal,

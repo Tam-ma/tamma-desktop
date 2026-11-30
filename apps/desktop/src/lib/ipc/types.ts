@@ -667,10 +667,7 @@ export interface CommandMap {
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
   daemon_attach: { args: NoArgs; result: DaemonInfo };
   // tammad commands: each submits ONE typed DCB event live
-  set_autonomy: { args: { value: number; surface?: PolicySurface }; result: Receipt };
   set_project_completed: { args: { projectId: string; completed: boolean }; result: Receipt };
-  config_apply: { args: { config: StudioConfig; summary: string }; result: Receipt };
-  config_ask_orc: { args: { prompt: string }; result: Receipt };
   task_focus: { args: { taskId: string; projectId: string }; result: Receipt };
   // Closed typed read/act ops (src-tauri/src/daemon_ops.rs): one fixed tammad method each
   daemon_call: { args: { op: DaemonOp }; result: unknown };
@@ -698,10 +695,7 @@ export function isShellCommand(name: CommandName): name is ShellCommand {
 
 /** Daemon-backed commands; routed to tammad when connected. */
 export const DAEMON_COMMANDS = [
-  "set_autonomy",
   "set_project_completed",
-  "config_apply",
-  "config_ask_orc",
   "task_focus",
   "daemon_call",
 ] as const satisfies readonly CommandName[];

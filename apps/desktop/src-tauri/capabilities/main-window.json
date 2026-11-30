@@ -20,10 +20,7 @@
     "allow-open-externally",
     "allow-set-close-behavior",
     "allow-daemon-attach",
-    "allow-set-autonomy",
     "allow-set-project-completed",
-    "allow-config-apply",
-    "allow-config-ask-orc",
     "allow-task-focus",
     "allow-daemon-call"
   ]

@@ -8,7 +8,6 @@
  * one reactive update.
  */
 import { normalizeTurnPage, type PendingApproval } from "../usage/provider-setup";
-import { i18n } from "../i18n/i18n.svelte";
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
 import type { StudioConfig } from "../config/studio";
@@ -25,7 +24,12 @@ import {
   type RemoteStatus,
   type RemoteTransportSettings,
 } from "../devices/model";
-import { b, obj } from "../ipc/daemon-ops";
+import { asStudioConfig } from "./projection";
+import { i18n } from "../i18n/i18n.svelte";
+import { normalizeValidation } from "../config/layers";
+import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
+import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
+import { arr, b, obj, type DaemonOp } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
@@ -65,6 +69,7 @@ export interface DecisionAnswerResult {
 }
 
 export class DaemonStore {
+  policyReadError = $state<string | null>(null);
   state = $state<DaemonState>(initialDaemonState());
   connection = $state<ConnectionState>({
     phase: "idle",
@@ -140,6 +145,9 @@ export class DaemonStore {
         this.unsubscribe = await transport.subscribe((e) => this.batcher.push(e));
         this.subscriptionCount += 1;
         this.connection.phase = "connected";
+        if (info.daemonStatus?.connected && info.daemonStatus.daemon?.features.includes("workflows")) {
+          await this.readAutonomy().catch(e => { this.policyReadError = toTransportError(e).message; });
+        }
       } catch (e) {
         this.connection.phase = "error";
         this.connection.error = toTransportError(e).message;
@@ -384,10 +392,11 @@ export class DaemonStore {
   }
 
   /** Not optimistic: the message appears when the daemon's event arrives. */
-  async sendOrc(text: string): Promise<void> {
+  async sendOrc(text: string): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
-    await this.request("daemon_call", { op: { op: "orc_chat", project_id, text } });
+    const result = obj(await this.request("daemon_call", { op: { op: "orc_chat", project_id, text } }));
+    return typeof result["reply"] === "string" ? result["reply"] : null;
   }
 
   private async liveTurns() {
@@ -445,9 +454,21 @@ export class DaemonStore {
     return () => { stopped = true; clearTimeout(timer); this.approvals = []; this.chatSessions = {}; };
   }
 
-  /** One dial write path for every surface; `surface` tags the audit event. */
-  setAutonomy(value: number, surface?: PolicySurface): Promise<Receipt> {
-    return this.request("set_autonomy", surface ? { value, surface } : { value });
+  call(op: DaemonOp) {
+    return this.request("daemon_call", {op});
+  }
+
+  async readAutonomy(): Promise<number> {
+    const { value } = obj(await this.call({op: "governance_dial_get"}));
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 70 || value > 100) throw new Error("Invalid autonomy value from daemon.");
+    this.policyReadError = null;
+    this.state.autonomy = value;
+    return value;
+  }
+
+  async setAutonomy(value: number, surface: PolicySurface = "desktop"): Promise<number> {
+    await this.call({op: "governance_dial_set", value, surface});
+    return this.readAutonomy();
   }
 
   setProjectCompleted(projectId: string, completed: boolean): Promise<Receipt> {
@@ -536,12 +557,83 @@ export class DaemonStore {
     }
   }
 
-  applyConfig(config: StudioConfig, summary: string): Promise<Receipt> {
-    return this.request("config_apply", { config, summary });
+  choices = $state<ModelChoice[]>([]);
+  private configGeneration = 0;
+  private studioRead = 0;
+
+  async loadStudio(): Promise<void> {
+    const read = ++this.studioRead;
+    const [resolved, accounts, provenance] = await Promise.all([
+      this.call({op: "config_resolve"}), this.call({op: "provider_account_list"}), this.call({op:"config_provenance", path:"config.studio.preset"}), this.readAutonomy(),
+    ]);
+    const config = asStudioConfig(obj(resolved)["studio"]);
+    if (!config) throw new Error("Could not read saved settings.");
+    const choices = modelChoices(accounts);
+    if (obj(provenance)["winning_layer"] === "builtin") {
+      const effective = obj(await this.call({op:"routing_order_get", role:"implementer"}));
+      if (effective["automatic"] === true) {
+        const chain = obj(effective["chain"]);
+        const keys = arr(chain["entries"]).map(obj).flatMap(entry => {
+          const choice = choices.find(c => c.instance_id === entry["instance_id"] && c.model === entry["model"]);
+          return choice ? [choice.key] : [];
+        });
+        if (keys.length) {
+          config.preset = "custom";
+          for (const kind of TASK_KINDS) config.tasks[kind] = [...new Set(keys)];
+          config.switching.failoverAtPct = Number(obj(chain["policy"])["preemptive_threshold_pct"]);
+        }
+      }
+    }
+    if (read !== this.studioRead) return;
+    this.choices = choices;
+    this.configGeneration = Number(obj(resolved)["generation"]);
+    this.state.config = config;
   }
 
-  askOrcToConfigure(prompt: string): Promise<Receipt> {
-    return this.request("config_ask_orc", { prompt });
+  async applyConfig(config: StudioConfig, revision: number, editorText: string): Promise<void> {
+    const issues = validateConfig(config);
+    if (issues.length) throw new Error(issues.map(i => i.message).join("\n"));
+    const validation = normalizeValidation(await this.call({op: "config_validate", json: true,
+      content: JSON.stringify({config: {autonomy: config.autonomy, studio: config}}, null, 2)}));
+    if (!validation.valid) {
+      const { lines } = parseToml(editorText);
+      throw new Error(validation.diagnostics.map(d => {
+        const key = d.path.replace(/^config\.(studio\.)?/, "").replace(/[A-Z]/g, c => "_" + c.toLowerCase());
+        const line = lines[key] ?? d.line;
+        return `${line ? "L" + line + " " : ""}${key}: ${d.message}`;
+      }).join("\n"));
+    }
+    const before = obj(await this.call({op: "config_resolve"}));
+    const generation = this.configGeneration;
+    if (before["generation"] !== generation) throw new Error("Settings changed. Reopen Settings to review the latest values.");
+    const previous = this.state.config;
+    const changedRouting = config.preset !== previous.preset || ["switching", "tasks", "roles"].some(
+      key => JSON.stringify(config[key as keyof StudioConfig]) !== JSON.stringify(previous[key as keyof StudioConfig]),
+    );
+    const saved: string[] = [];
+    try {
+      if (changedRouting) {
+        await this.call({
+          op: "routing_order_set",
+          orders: settingsOrders(config, this.choices),
+          expected_revision: revision,
+          threshold: config.switching.failoverAtPct,
+          within_tier: config.switching.autoWithinTier,
+          switch_back: config.switching.autoReturnOnRecovery,
+        });
+        saved.push(i18n.t("routing.order"));
+      }
+      if (config.autonomy !== this.state.autonomy) {
+        await this.setAutonomy(config.autonomy, "settings");
+        saved.push(i18n.t("dial.title"));
+      }
+      await this.call({op: "config_set_local", path: "config.studio", value: config, expected_generation: generation});
+      saved.push(i18n.t("routing.preferences"));
+      await this.loadStudio();
+    } catch (e) {
+      if (!saved.length) throw e;
+      throw new Error(i18n.t("routing.partial", { saved: saved.join(", "), reason: toTransportError(e).message }));
+    }
   }
 
   focusTask(taskId: string, projectId: string): Promise<Receipt> {
