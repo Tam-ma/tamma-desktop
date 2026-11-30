@@ -12,6 +12,10 @@ import TammaSaqrFFI
 struct TammaApp: App {
     @State private var store = CompanionStore(bridge: TammaApp.bridge)
 
+    #if canImport(TammaSaqrFFI)
+    @State private var connection: CompanionConnection?
+    #endif
+
     static var bridge: any SaqrBridge {
         #if canImport(TammaSaqrFFI)
         UniFFISaqrBridge()
@@ -23,6 +27,12 @@ struct TammaApp: App {
     var body: some Scene {
         WindowGroup {
             AdaptiveRootView(store: store)
+                #if canImport(TammaSaqrFFI)
+                .task {
+                    if connection == nil { connection = CompanionConnection(store: store) }
+                    connection?.start()
+                }
+                #endif
         }
     }
 }

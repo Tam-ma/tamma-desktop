@@ -42,6 +42,7 @@ targets:
     platform: iOS
     sources:
       - Sources/TammaApp
+      - Assets.xcassets
     dependencies:
       - target: TammaSaqrFFI
       - package: TammaCompanion
@@ -51,12 +52,18 @@ targets:
     info:
       path: Generated/Info.plist
       properties:
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleDisplayName: Tamma
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UIApplicationSupportsMultipleScenes: true
         NSSupportsLiveActivities: true
+        NSBonjourServices: ["_tamma-saqr._tcp"]
+        NSLocalNetworkUsageDescription: Connect to your paired Tamma workstation over Wi-Fi.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         NSCameraUsageDescription: Scan the pairing code shown on your desktop.
         NSMicrophoneUsageDescription: Dictate prompts with push-to-talk. Audio stays on this device.
         NSSpeechRecognitionUsageDescription: Transcribe push-to-talk prompts on this device.
@@ -71,6 +78,9 @@ targets:
         com.apple.security.application-groups: [group.app.tamma.companion]
     settings:
       base:
+        PROVISIONING_PROFILE_SPECIFIER: "$(COMPANION_PROFILE)"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: 1
         PRODUCT_BUNDLE_IDENTIFIER: app.tamma.companion
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: false

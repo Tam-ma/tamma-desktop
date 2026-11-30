@@ -61,6 +61,14 @@ public struct PairingController: Sendable {
         phase = .failed(code: "PAIRING.REJECTED", message: "the desktop declined this device")
     }
 
+    public mutating func verified(code: String) {
+        guard case .scanned(let invite) = phase else { return }
+        phase = .comparing(invite: invite, sas: code)
+    }
+
+    public mutating func restored(host: String) { phase = .paired(hostId: host) }
+    public mutating func fail(_ message: String) { phase = .failed(code: "Connection", message: message) }
+
     public mutating func reset() { phase = .idle }
 
     /// Groups the SAS for display / VoiceOver ("2 S G Q").

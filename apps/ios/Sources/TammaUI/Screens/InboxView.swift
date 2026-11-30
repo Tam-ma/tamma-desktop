@@ -13,6 +13,7 @@ public struct InboxView: View {
 
     public var body: some View {
         List(selection: $model.selectedDecisionId) {
+            if let error { Text(error).foregroundStyle(.token(.danger)) }
             if let banner = model.conflict {
                 Label(banner.message(), systemImage: "exclamationmark.arrow.triangle.2.circlepath")
                     .foregroundStyle(.token(.warning))

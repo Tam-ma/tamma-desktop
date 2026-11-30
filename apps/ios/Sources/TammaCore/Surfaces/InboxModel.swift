@@ -64,6 +64,9 @@ public final class InboxModel {
         guard let d = decision(id) else { throw InboxError.unknownDecision }
         guard d.isPending else { throw InboxError.alreadyDecided }
         if d.alwaysEscalate && !acknowledgedFloors.contains(id) { throw InboxError.floorNotAcknowledged }
+        guard outbox.routeStatus.isLive else {
+            throw SaqrError(code: "REMOTE.LIVE_REQUIRED", message: "Connect to the desktop to submit a decision.")
+        }
         return try outbox.enqueue(
             kind: "decision.respond", targetKey: "decision:\(id)",
             payload: "{\"decisionId\":\(ReferenceSaqrBridge.jsonString(id)),\"verdict\":\"\(verdict.rawValue)\",\"expectedRevision\":\(d.revision)}",
@@ -108,6 +111,11 @@ public final class InboxModel {
             }
             conflict = ConflictBanner(decisionId: remote.id, decidedBy: outcome.decidedBy, decidedAt: outcome.decidedAt)
         }
+    }
+
+    public func replacePending(_ rows: [Decision]) {
+        decisions = rows
+        acknowledgedFloors.formIntersection(rows.map(\.id))
     }
 
     public func dismissConflict() { conflict = nil }

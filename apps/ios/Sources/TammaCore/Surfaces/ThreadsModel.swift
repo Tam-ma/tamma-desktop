@@ -44,6 +44,8 @@ public final class ThreadsModel {
     public private(set) var threads: [OrcThread] = []
     public var selectedThreadId: String?
     public private(set) var drafts: [String: String] = [:]
+    public var desktopControlsPolicy = false
+    public var reportedAutonomy: [String: Int] = [:]
     public private(set) var autonomy: AutonomyDial
     public private(set) var voice: VoicePromptState = .idle
     @ObservationIgnored private let outbox: CommandOutbox
@@ -56,7 +58,7 @@ public final class ThreadsModel {
 
     /// Upserts by project — a project has exactly one resident thread.
     public func upsert(_ thread: OrcThread) {
-        if let i = threads.firstIndex(where: { $0.projectId == thread.projectId }) {
+        if let i = threads.firstIndex(where: { $0.id == thread.id }) ?? threads.firstIndex(where: { $0.projectId == thread.projectId }) {
             let expanded = Set(threads[i].steerCards.filter(\.isExpanded).map(\.id))
             var t = thread
             for j in t.steerCards.indices { t.steerCards[j].isExpanded = expanded.contains(t.steerCards[j].id) }
@@ -67,6 +69,8 @@ public final class ThreadsModel {
             threads.append(t)
         }
     }
+
+    public func replace(_ rows: [OrcThread]) { threads = rows }
 
     public func residentThread(projectId: String) -> OrcThread? { threads.first { $0.projectId == projectId } }
 

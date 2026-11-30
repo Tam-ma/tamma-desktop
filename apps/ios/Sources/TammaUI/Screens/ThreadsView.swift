@@ -33,10 +33,16 @@ public struct ThreadDetailView: View {
         VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    AutonomyDialView(dial: model.autonomy) { v in
+                    if model.desktopControlsPolicy {
+                        if let level = model.reportedAutonomy[threadId] {
+                            LabeledContent("Autonomy", value: String(level)).quietCard()
+                        }
+                    } else {
+                        AutonomyDialView(dial: model.autonomy) { v in
                         do { try model.requestAutonomy(v) } catch { self.error = (error as? SaqrError)?.message ?? "\(error)" }
                     }
-                    .quietCard()
+                        .quietCard()
+                    }
                     if let t = model.threads.first(where: { $0.id == threadId }) {
                         ForEach(t.messages) { m in
                             Text(m.text)

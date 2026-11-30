@@ -12,14 +12,19 @@ public struct QuotasView: View {
     public var body: some View {
         List {
             Section {
-                LabeledContent("Tokens", value: model.kpis.tokens.formatted())
-                LabeledContent("Requests", value: model.kpis.requests.formatted())
-                LabeledContent("Cost", value: model.kpis.costUSD.formatted(.currency(code: "USD")))
+                if model.reportsUsageTotals {
+                    LabeledContent("Tokens", value: model.kpis.tokens.formatted())
+                    LabeledContent("Requests", value: model.kpis.requests.formatted())
+                    LabeledContent("Cost", value: model.kpis.costUSD.formatted(.currency(code: "USD")))
+                } else { Text("Usage totals unavailable") }
                 ForEach(model.modelBreakdown) { m in
                     LabeledContent(m.model, value: "\(m.tokens.formatted()) · \(m.costUSD.formatted(.currency(code: "USD")))")
                 }
             } header: { L("Usage") }
             Section {
+                ForEach(model.accounts) { account in
+                    LabeledContent(account.displayName, value: account.provider)
+                }
                 ForEach(LimitWindow.allCases, id: \.self) { w in LimitBar(limit: model.pooled(w)) }
                 ForEach(model.recoveredAccounts(now: now)) { a in
                     Label("\(a.displayName) · \(QuotasModel.recoveredBadgeCode)", systemImage: "arrow.counterclockwise.circle")
@@ -27,8 +32,10 @@ public struct QuotasView: View {
                 }
             } header: { L("Limits") }
             Section {
-                ForEach(model.costBreakdown, id: \.bucket) { line in
-                    LabeledContent { Text(line.amountUSD, format: .currency(code: "USD")) } label: { L(line.bucket.rawValue.capitalized) }
+                if model.costLines.isEmpty { Text("Cost unavailable") } else {
+                    ForEach(model.costBreakdown, id: \.bucket) { line in
+                        LabeledContent { Text(line.amountUSD, format: .currency(code: "USD")) } label: { L(line.bucket.rawValue.capitalized) }
+                    }
                 }
             } header: { L("Cost") }
         }

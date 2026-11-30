@@ -55,8 +55,10 @@ public struct RelayPrivacyStatement: Sendable, Equatable {
 public final class SettingsModel {
     public enum SettingsError: Error, Equatable { case unknownDevice, nameMismatch }
 
+    @ObservationIgnored public var scan: ((String) -> Void)?
+    public var transportMessage: String?
     public var pairing: PairingController
-    public private(set) var devices: [PairedDevice]
+    public var devices: [PairedDevice]
     public var quietHours: QuietHours = .off
     public var speech: SpeechEngine = .onDeviceApple
     public private(set) var acknowledgedPrivacyVersion: String?

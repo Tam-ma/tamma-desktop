@@ -14,14 +14,16 @@ public struct SettingsView: View {
 
     public var body: some View {
         Form {
-            Section { RoutePill(status: model.routeStatus) } header: { L("Route") }
+            Section { RoutePill(status: model.routeStatus); if let message = model.transportMessage { Text(message).font(.footnote) } } header: { L("Route") }
             Section { PairingPanel(model: model) } header: { L("Pair a workstation") }
             Section {
                 ForEach(model.devices) { d in
                     HStack {
                         Label(d.name, systemImage: d.platform == "ios" ? "iphone" : "laptopcomputer")
                         Spacer()
-                        Button(role: .destructive) { revoking = d; typedName = "" } label: { L("Revoke") }.tapTarget()
+                        if model.scan == nil {
+                            Button(role: .destructive) { revoking = d; typedName = "" } label: { L("Revoke") }.tapTarget()
+                        }
                     }
                 }
             } header: { L("Devices") }
@@ -69,10 +71,30 @@ public struct SettingsView: View {
 
 struct PairingPanel: View {
     @Bindable var model: SettingsModel
+    @State private var scanning = false
+    @State private var link = ""
+    var startPairing: some View {
+        VStack(alignment: .leading) {
+            #if os(iOS)
+            Button("Scan desktop QR code", systemImage: "qrcode.viewfinder") { scanning = true }
+                .sheet(isPresented: $scanning) {
+                    PairingScanner { value in
+                        scanning = false
+                        model.scan?(value)
+                    }
+                }
+            #endif
+            SecureField("Pairing link", text: $link)
+            Button("Use pairing link") {
+                model.scan?(link.trimmingCharacters(in: .whitespacesAndNewlines))
+                link = ""
+            }.disabled(link.isEmpty)
+        }
+    }
     var body: some View {
         switch model.pairing.phase {
         case .idle:
-            Label("Scan the QR shown on your desktop", systemImage: "qrcode.viewfinder")
+            startPairing
         case .scanned(let invite):
             Label("Verifying \(invite.hostId)…", systemImage: "checkmark.shield")
         case .comparing(_, let sas):
@@ -92,6 +114,7 @@ struct PairingPanel: View {
         case .failed(let code, let message):
             VStack(alignment: .leading) {
                 Text(message)
+                startPairing
                 Text(code).font(.caption.monospaced()).foregroundStyle(.token(.textSecondary))
             }
             .foregroundStyle(.token(.danger))

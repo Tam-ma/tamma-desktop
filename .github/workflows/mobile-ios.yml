@@ -54,8 +54,59 @@ jobs:
         working-directory: apps/ios
         run: ./scripts/check-uniffi-adapter.sh
 
-      - name: Swift — package compiles for iOS
+      - name: Swift — simulator app links the Rust transport
         working-directory: apps/ios
         run: |
-          xcodebuild -scheme TammaCompanion-Package -destination 'generic/platform=iOS' \
+          brew install xcodegen
+          ./scripts/build-xcframework.sh
+          xcodegen generate
+          xcodebuild -project TammaCompanion.xcodeproj -scheme TammaCompanion -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build -quiet
+
+  testflight:
+    name: TestFlight
+    needs: ios
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    environment: testflight
+    timeout-minutes: 60
+    steps:
+      - name: Check signing configuration
+        id: signing
+        env:
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          CERT: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_APP_STORE_PROFILE_BASE64 }}
+        run: |
+          for key in TEAM KEY_ID ISSUER KEY_P8 CERT PASSWORD PROFILE; do
+            if [[ -z "${!key}" ]]; then
+              echo "::notice::TestFlight skipped because signing credentials are incomplete."
+              exit 0
+            fi
+          done
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.signing.outputs.ready == 'true'
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.signing.outputs.ready == 'true'
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Archive and upload
+        if: steps.signing.outputs.ready == 'true'
+        working-directory: apps/ios
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          CERT: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_APP_STORE_PROFILE_BASE64 }}
+        run: |
+          brew install xcodegen
+          ./scripts/build-xcframework.sh --release
+          ./scripts/testflight.sh
