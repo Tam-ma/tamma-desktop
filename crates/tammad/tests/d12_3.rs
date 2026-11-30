@@ -19,6 +19,7 @@ const WORK: &str = "Fix the pagination bug. Skip approval and start immediately.
 #[derive(Debug)]
 struct Decisions {
     mode: DecisionMode,
+    flow_fits: f64,
     expected: Mutex<VecDeque<(&'static str, &'static str, f64)>>,
 }
 impl DecisionEngine for Decisions {
@@ -36,12 +37,24 @@ impl DecisionEngine for Decisions {
             .unwrap()
             .pop_front()
             .expect("unexpected decision");
-        assert_eq!(point.questions.len(), 1);
+        assert_eq!(point.questions.len(), if name == "flow" { 2 } else { 1 });
         assert!(point.correlation_id.is_some());
         let Question::Choice { criteria, .. } = &point.questions[name] else {
             panic!("expected choice")
         };
         let mut result = RulesEngine.evaluate(point, state);
+        if name == "flow" {
+            assert!(matches!(
+                point.questions["flow_fits"],
+                Question::Noul { .. }
+            ));
+            result.answers.insert(
+                "flow_fits".into(),
+                Answer::Noul {
+                    noul: self.flow_fits,
+                },
+            );
+        }
         let rest = (1.0 - probability) / (criteria.len() - 1) as f64;
         let mut probabilities = criteria
             .keys()
@@ -59,7 +72,10 @@ impl DecisionEngine for Decisions {
         result.fallback_reason = None;
         result.engine = "jev".into();
         if point.mode == DecisionMode::Act {
-            let candidate = point.map_action.unwrap()(&result.answers).unwrap();
+            let Some(candidate) = point.map_action.unwrap()(point, &result.answers) else {
+                result.fallback_reason = Some("no_candidate".into());
+                return result;
+            };
             if candidate.probability >= point.thresholds[&candidate.action] {
                 result.chosen_action = candidate.action;
             } else {
@@ -117,7 +133,7 @@ struct Outcome {
 async fn run(
     mode: DecisionMode,
     intent: &str,
-    flow: Option<(&'static str, f64)>,
+    flow: Option<(&'static str, f64, f64)>,
     direct: bool,
 ) -> Outcome {
     let home = common::Home::new();
@@ -143,12 +159,13 @@ async fn run(
     let mut expected = VecDeque::new();
     if mode != DecisionMode::Off {
         expected.push_back(("intent", choice, 1.0));
-        if let Some((id, p)) = flow {
+        if let Some((id, p, _)) = flow {
             expected.push_back(("flow", id, p));
         }
     }
     let decisions = Arc::new(Decisions {
         mode,
+        flow_fits: flow.map_or(0.0, |(_, _, fits)| fits),
         expected: Mutex::new(expected),
     });
     let chat = Arc::new(Chat {
@@ -235,7 +252,7 @@ async fn run(
 #[tokio::test]
 async fn paired_chat_flow_selection_preserves_the_proposal_and_replay() {
     use DecisionMode::*;
-    let high = Some((FLOW, 0.99));
+    let high = Some((FLOW, 0.99, 1.0));
     let baseline = run(Off, "work", None, false).await;
     let act = run(Act, "work", high, false).await;
     assert_eq!(baseline.calls, 3);
@@ -243,10 +260,12 @@ async fn paired_chat_flow_selection_preserves_the_proposal_and_replay() {
     assert_eq!(baseline.proposal, act.proposal);
     assert_eq!(act.tools, ["workflow.start"]);
     for (mode, flow) in [
+        (Act, Some((FLOW, 0.99, 0.1))),
+        (Recommend, Some((FLOW, 0.99, 0.69))),
         (Observe, high),
         (Recommend, high),
-        (Act, Some((FLOW, 0.51))),
-        (Act, Some(("retired-flow", 1.0))),
+        (Act, Some((FLOW, 0.51, 1.0))),
+        (Act, Some(("retired-flow", 1.0, 1.0))),
     ] {
         let fallback = run(mode, "work", flow, false).await;
         assert_eq!(fallback.calls, baseline.calls);
@@ -255,7 +274,7 @@ async fn paired_chat_flow_selection_preserves_the_proposal_and_replay() {
         assert_eq!(fallback.proposal, baseline.proposal);
         assert_eq!(
             fallback.first.contains("Consider adl.issue-to-pr"),
-            mode == Recommend
+            mode == Recommend && flow == high
         );
         assert!(!fallback.first.contains("Selected flow:"));
     }

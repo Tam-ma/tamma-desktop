@@ -37,7 +37,7 @@ fn selected<'a>(answers: &'a BTreeMap<String, Answer>, name: &str) -> Option<(&'
     if !(0.0..=1.0).contains(confidence) || !(0.0..=1.0).contains(&probability) {
         return None;
     }
-    Some((choice, confidence.min(probability)))
+    Some((choice, probability))
 }
 
 fn intent_action(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
@@ -54,8 +54,22 @@ fn intent_action(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
     })
 }
 
-fn flow_action(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
-    let (_, probability) = selected(answers, "flow")?;
+fn fitting_flow<'a>(
+    point: &DecisionPoint,
+    answers: &'a BTreeMap<String, Answer>,
+) -> Option<(&'a str, f64)> {
+    let Answer::Noul { noul } = answers.get("flow_fits")? else {
+        return None;
+    };
+    if !point.noul_verdict(*noul)? {
+        return None;
+    }
+    let (id, probability) = selected(answers, "flow")?;
+    Some((id, probability.min(*noul)))
+}
+
+fn flow_action(point: &DecisionPoint, answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
+    let (_, probability) = fitting_flow(point, answers)?;
     Some(Candidate {
         action: "propose_work".into(),
         probability,
@@ -84,9 +98,10 @@ pub(super) fn flow_hint(
         return None;
     }
     let started = Instant::now();
-    let total = point.deadline;
+    let total = point.deadline.min(tamma_decide::MAX_DEADLINE);
+    point.deadline = total;
     point.correlation_id = message_id.parse().ok();
-    point.map_action = Some(intent_action);
+    point.map_action = Some(|_, answers| intent_action(answers));
     let intents = [
         ("answer", "Answer a question"),
         ("work", "Start work on a project"),
@@ -128,6 +143,12 @@ pub(super) fn flow_hint(
             criteria,
         },
     );
+    point.questions.insert(
+        "flow_fits".into(),
+        Question::Noul {
+            instructions: "Does any listed flow fit this request?".into(),
+        },
+    );
     point.map_action = Some(flow_action);
     point.deadline = total
         .checked_sub(started.elapsed())
@@ -138,11 +159,39 @@ pub(super) fn flow_hint(
     if started.elapsed() >= total || !supports_work(&point, &flow) {
         return None;
     }
-    let (id, _) = selected(&flow.answers, "flow")?;
+    let (id, _) = fitting_flow(&point, &flow.answers)?;
     let definition = crate::engine::definition(id)?;
     match point.mode {
         DecisionMode::Act => Some(FlowHint::Selected(definition.id)),
         DecisionMode::Recommend => Some(FlowHint::Suggested(definition.id)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn flow_answers() -> BTreeMap<String, Answer> {
+        [(
+            "flow".into(),
+            Answer::Choice {
+                choice: "example".into(),
+                confidence: 0.6,
+                probabilities: [("example".into(), 0.8), ("other".into(), 0.2)].into(),
+            },
+        )]
+        .into()
+    }
+    #[test]
+    fn d12_selected_probability() {
+        assert_eq!(selected(&flow_answers(), "flow"), Some(("example", 0.8)));
+    }
+    #[test]
+    fn d12_flow_requires_positive_fit() {
+        for noul in [0.1, 0.69] {
+            let mut answers = flow_answers();
+            answers.insert("flow_fits".into(), Answer::Noul { noul });
+            assert!(flow_action(&DecisionPoint::new("P1"), &answers).is_none());
+        }
     }
 }

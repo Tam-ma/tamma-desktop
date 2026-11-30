@@ -330,6 +330,12 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
 
   it("toggles individual points without touching neighbors, gates act on calibrated thresholds, and saves P3 model pairs", async () => {
     transport.seedLocal("decisions.consent", true);
+    transport.seedLocal("decisions.P1", {
+      mode: "off",
+      thresholds: { noul_certainty: 0.8 },
+      deadline_ms: 1500,
+      retry_budget: 1,
+    });
     transport.seedLocal("decisions.P3", {
       mode: "off",
       thresholds: { small: 0.85, large: 0.85 },
@@ -356,7 +362,7 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
       payload: {
         op: "config_set_local",
         path: "decisions.P1",
-        value: { mode: "observe", thresholds: {}, deadline_ms: 1500, retry_budget: 1 },
+        value: { mode: "observe", thresholds: { noul_certainty: 0.8 }, deadline_ms: 1500, retry_budget: 1 },
       },
     });
 
@@ -379,7 +385,7 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
         payload: {
           op: "config_set_local",
           path: "decisions.P1",
-          value: { mode: "recommend", thresholds: {}, deadline_ms: 1500, retry_budget: 1 },
+          value: { mode: "recommend", thresholds: { noul_certainty: 0.8 }, deadline_ms: 1500, retry_budget: 1 },
         },
       }),
     );

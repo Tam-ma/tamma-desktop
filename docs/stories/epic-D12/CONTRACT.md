@@ -59,6 +59,8 @@ The evaluation service emits one local DECISION.EVALUATED per evaluated batch, i
 
 The daemon resolves decision settings from the existing layered configuration catalog. D12-8 calls `config.resolve` with `{}` and `config.set_local` with a leaf path and value, for example `{"path":"decisions.P2.mode","value":"observe"}`. Omit `repo_path` on both calls to target daemon-wide settings. D12-1 owns policy lookup and consent enforcement. `decisions.consent` defaults to false. Each policy object from `decisions.P1` through `decisions.P7` contains `mode` (off by default), `thresholds` keyed by action (finite 0–1), `deadline_ms` and `retry_budget`. Use the constructor retry default unless configured. Store keys only through the connector vault; `decision.key.set/clear/check` expose write/delete/presence, never secret readback. Thresholds have a versioned calibration artifact in D12-2. Keep point opt-in independent of key presence.
 
+P1 flow fit, P2 clarity and P5 blocker resolution also accept `thresholds.noul_certainty` (default 0.7, allowed values above 0.5 through 1). A yes requires that much support for yes, and a no requires that much support for no. Values between the cutoffs use the baseline. Act still requires a calibrated threshold for its action.
+
 Wire event type is `DECISION.EVALUATE.COMPLETED` (subscribe using `tamma_decide::DECISION_EVENT_TYPE`). The three-segment event grammar in `crates/tamma-core/src/event.rs:42` requires this spelling. The logical event name is retained in payload.kind. Exact payload for a successful Choice, including the daemon’s two additions to serialized Evaluation:
 
 ```json

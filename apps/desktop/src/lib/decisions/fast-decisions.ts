@@ -198,7 +198,7 @@ export function extractFastDecisionSettings(raw: unknown): FastDecisionSettings 
 export function hasCalibratedThresholds(policy: DecisionPointPolicy): boolean {
   const entries = Object.entries(policy.thresholds);
   return (
-    entries.length > 0 &&
+    entries.some(([key]) => key !== "noul_certainty") &&
     entries.every(([k, v]) => k.length > 0 && typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1)
   );
 }

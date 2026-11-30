@@ -82,7 +82,7 @@ fn evaluate(engine: &dyn DecisionEngine, correlation: uuid::Uuid, class: &str) -
                     .into(),
         },
     );
-    point.map_action = Some(|answers| {
+    point.map_action = Some(|_, answers| {
         let Answer::Noul { noul } = answers.get("notify_now")? else {
             return None;
         };

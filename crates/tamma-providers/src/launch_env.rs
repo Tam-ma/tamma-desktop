@@ -68,6 +68,8 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "RUBYLIB",
     "PERL5OPT",
     "PERL5LIB",
+    // Bare cd operands in approved command lists resolve against the checked cwd.
+    "CDPATH",
     "BASH_ENV",
     "ENV",
     "PROMPT_COMMAND",
@@ -393,6 +395,7 @@ mod tests {
         for k in [
             "ld_preload",
             "Node_Options",
+            "CdPath",
             "home",
             "my_api_key",
             "githubToken",

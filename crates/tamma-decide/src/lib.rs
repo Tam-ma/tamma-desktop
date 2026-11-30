@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, fmt::Debug, time::Duration};
 pub const DECISION_EVALUATED: &str = "DECISION.EVALUATED";
 /// Three-segment wire name required by the DCB envelope. The logical kind is DECISION_EVALUATED.
 pub const DECISION_EVENT_TYPE: &str = "DECISION.EVALUATE.COMPLETED";
+pub const DEFAULT_NOUL_CERTAINTY: f64 = 0.7;
+pub const MAX_DEADLINE: Duration = Duration::from_millis(1500);
 pub const MODEL: &str = "jev-1.14.0";
 pub const POINT_IDS: [&str; 7] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
 
@@ -76,12 +78,31 @@ impl DecisionPoint {
             questions: BTreeMap::new(),
             thresholds: BTreeMap::new(),
             mode: DecisionMode::Off,
-            deadline: Duration::from_millis(1500),
+            deadline: MAX_DEADLINE,
             correlation_id: None,
             map_action: None,
             retry_budget: 1,
         }
     }
+    /// Both sides require the configured certainty. The middle band uses the baseline.
+    pub fn noul_verdict(&self, probability: f64) -> Option<bool> {
+        let certainty = self
+            .thresholds
+            .get("noul_certainty")
+            .copied()
+            .unwrap_or(DEFAULT_NOUL_CERTAINTY);
+        if !(0.0..=1.0).contains(&probability) || !(0.5 < certainty && certainty <= 1.0) {
+            return None;
+        }
+        if probability >= certainty {
+            Some(true)
+        } else if 1.0 - probability >= certainty {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     pub fn registry() -> BTreeMap<String, Self> {
         POINT_IDS
             .into_iter()
@@ -225,7 +246,7 @@ mod jev;
 pub use jev::{Candidate, JevEngine};
 
 /// Caller-defined mapping from a complete batch to a governed action and its weakest supporting evidence.
-pub type ActionMapping = fn(&BTreeMap<String, Answer>) -> Option<Candidate>;
+pub type ActionMapping = fn(&DecisionPoint, &BTreeMap<String, Answer>) -> Option<Candidate>;
 
 #[cfg(feature = "test-fixtures")]
 pub mod test_support {
