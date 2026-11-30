@@ -96,7 +96,7 @@ impl JevEngine {
                     instructions,
                     criteria,
                 } => {
-                    if !(1..=10).contains(&criteria.len()) {
+                    if !(2..=10).contains(&criteria.len()) {
                         return Err("invalid_point");
                     }
                     WireQuestion::Score {
@@ -134,6 +134,7 @@ impl JevEngine {
         let remaining = || {
             point
                 .deadline
+                .min(MAX_DEADLINE)
                 .checked_sub(start.elapsed())
                 .filter(|d| !d.is_zero())
                 .ok_or("deadline")
@@ -149,21 +150,24 @@ impl JevEngine {
                     result.model = Some(parsed.model);
                     result.input_tokens = parsed.usage.input_tokens;
                     result.cost_usd = result.input_tokens as f64 * 0.042 / 1_000_000.;
-                    if parsed.answers.len() != point.questions.len()
-                        || !point.questions.iter().all(|(id, q)| {
-                            parsed
-                                .answers
-                                .get(id)
-                                .is_some_and(|a| matches_question(q, a))
-                        })
+                    if result.model.as_deref() != Some(MODEL) {
+                        return Err("model_mismatch");
+                    }
+                    let answers: BTreeMap<String, Answer> =
+                        serde_json::from_value(parsed.answers).map_err(|_| "invalid_response")?;
+                    if answers.len() != point.questions.len()
+                        || !point
+                            .questions
+                            .iter()
+                            .all(|(id, q)| answers.get(id).is_some_and(|a| matches_question(q, a)))
                     {
                         return Err("invalid_response");
                     }
-                    result.answers = parsed.answers;
+                    result.answers = answers;
                     if point.mode == DecisionMode::Act {
                         let candidate = point
                             .map_action
-                            .and_then(|map| map(&result.answers))
+                            .and_then(|map| map(point, &result.answers))
                             .ok_or("no_candidate")?;
                         let threshold = point
                             .thresholds
@@ -189,13 +193,24 @@ impl JevEngine {
                             "overloaded"
                         });
                     }
-                    let delay = Duration::from_millis(50 << attempt.min(4)).max(
-                        response
-                            .header("retry-after")
-                            .and_then(retry_after_seconds)
-                            .map(Duration::from_secs)
-                            .unwrap_or_default(),
-                    );
+                    let backoff_ms = 50_u64 << attempt.min(4);
+                    let server_delay = response
+                        .header("retry-after-ms")
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                        .map(|ms| Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX))
+                        .or_else(|| {
+                            response
+                                .header("retry-after")
+                                .and_then(retry_after_seconds)
+                                .map(Duration::from_secs)
+                        })
+                        .unwrap_or_default();
+                    let delay = server_delay
+                        .max(Duration::from_millis(backoff_ms))
+                        .saturating_add(Duration::from_millis(rand::random_range(
+                            0..=backoff_ms / 4,
+                        )));
                     if delay >= remaining()? {
                         return Err("deadline");
                     }
@@ -234,7 +249,7 @@ impl JevEngine {
 #[derive(Deserialize)]
 struct WireResponse {
     model: String,
-    answers: BTreeMap<String, Answer>,
+    answers: serde_json::Value,
     usage: Usage,
 }
 #[derive(Deserialize)]
@@ -262,6 +277,8 @@ fn matches_question(question: &Question, answer: &Answer) -> bool {
                 && prob(*confidence)
                 && criteria.keys().eq(probabilities.keys())
                 && distribution(probabilities)
+                // Allow half a percentage point for rounded wire probabilities.
+                && probabilities.values().all(|p| *p <= probabilities[choice] + 0.005)
         }
         (
             Question::Score { criteria, .. },

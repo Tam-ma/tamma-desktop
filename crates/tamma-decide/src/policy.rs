@@ -34,10 +34,9 @@ impl PointPolicy {
                 && !pair.small.trim().is_empty()
                 && !pair.large.trim().is_empty()
         }) && self.deadline_ms > 0
-            && self
-                .thresholds
-                .iter()
-                .all(|(k, v)| !k.is_empty() && (0.0..=1.0).contains(v))
+            && self.thresholds.iter().all(|(k, v)| {
+                !k.is_empty() && (0.0..=1.0).contains(v) && (k != "noul_certainty" || *v > 0.5)
+            })
     }
     pub fn apply(&self, point: &mut DecisionPoint) {
         point.mode = self.mode;

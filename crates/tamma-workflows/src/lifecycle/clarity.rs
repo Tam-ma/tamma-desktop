@@ -48,11 +48,15 @@ fn point() -> DecisionPoint {
             },
         );
     }
-    point.map_action = Some(|answers| assessment(answers).map(|(candidate, _)| candidate));
+    point.map_action =
+        Some(|point, answers| assessment(point, answers).map(|(candidate, _)| candidate));
     point
 }
 
-fn assessment(answers: &BTreeMap<String, Answer>) -> Option<(Candidate, Value)> {
+fn assessment(
+    point: &DecisionPoint,
+    answers: &BTreeMap<String, Answer>,
+) -> Option<(Candidate, Value)> {
     let Answer::Score {
         score,
         confidence,
@@ -70,10 +74,7 @@ fn assessment(answers: &BTreeMap<String, Answer>) -> Option<(Candidate, Value)> 
         let Answer::Noul { noul } = answers.get(id)? else {
             return None;
         };
-        if !(0.0..=1.0).contains(noul) || *noul == 0.5 {
-            return None;
-        }
-        if *noul < 0.5 {
+        if !point.noul_verdict(*noul)? {
             gaps.push(json!({"id": id, "kind":kind, "description":question, "impact":"medium"}));
             evidence = evidence.min(1.0 - noul);
         } else {
@@ -130,7 +131,7 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
     {
         return None;
     }
-    let (candidate, body) = assessment(&result.answers)?;
+    let (candidate, body) = assessment(&point, &result.answers)?;
     let threshold = point.thresholds.get(&candidate.action)?;
     (result.chosen_action == candidate.action
         && (0.0..=1.0).contains(threshold)
@@ -151,9 +152,17 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
 #[test]
 fn d12_uncertain_clarity_uses_baseline() {
     let answers = [
-        ("ambiguity".into(), Answer::Score { score: 0.0, confidence: 1.0, probabilities: [("0".into(), 1.0), ("1".into(), 0.0)].into() }),
+        (
+            "ambiguity".into(),
+            Answer::Score {
+                score: 0.0,
+                confidence: 1.0,
+                probabilities: [("0".into(), 1.0), ("1".into(), 0.0)].into(),
+            },
+        ),
         (GAPS[0].0.into(), Answer::Noul { noul: 0.51 }),
         (GAPS[1].0.into(), Answer::Noul { noul: 1.0 }),
-    ].into();
-    assert!(assessment(&answers).is_none());
+    ]
+    .into();
+    assert!(assessment(&point(), &answers).is_none());
 }

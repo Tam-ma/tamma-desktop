@@ -51,7 +51,7 @@ impl DecisionEngine for Script {
                 probabilities: [("0".into(), small), ("1".into(), 1.0 - small)].into(),
             },
         );
-        let candidate = point.map_action.unwrap()(&result.answers).unwrap();
+        let candidate = point.map_action.unwrap()(point, &result.answers).unwrap();
         result.engine = "jev".into();
         result.fallback_reason = None;
         if point.mode == DecisionMode::Act

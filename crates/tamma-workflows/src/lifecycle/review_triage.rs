@@ -6,7 +6,7 @@ use tamma_decide::{Answer, Candidate, DecisionEngine, DecisionPoint, Question, S
 
 const MAX_ISSUES: usize = 16;
 
-fn review_action(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
+fn review_action(point: &DecisionPoint, answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
     if answers.is_empty() {
         return None;
     }
@@ -19,7 +19,7 @@ fn review_action(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
                 probabilities,
                 ..
             } => (choice == "nit", *probabilities.get(choice)?),
-            Answer::Noul { noul } => (*noul >= 0.5, noul.max(1.0 - noul)),
+            Answer::Noul { noul } => (point.noul_verdict(*noul)?, noul.max(1.0 - noul)),
             _ => return None,
         };
         weakest = weakest.min(probability);
@@ -120,7 +120,8 @@ pub(crate) fn needs_round(
         for (index, prior_issue) in blockers.iter().enumerate() {
             if evaluation
                 .noul(&format!("addresses_comment_{index}"))
-                .is_some_and(|p| p < 0.5)
+                .and_then(|p| point.noul_verdict(p))
+                == Some(false)
             {
                 if let Some(current) = issues.iter_mut().find(|i| i["id"] == prior_issue["id"]) {
                     current["severity"] = json!("blocking");
@@ -150,7 +151,9 @@ mod tests {
             result
                 .answers
                 .insert("addresses_comment_0".into(), Answer::Noul { noul: 0.01 });
-            result.chosen_action = review_action(&result.answers).expect("candidate").action;
+            result.chosen_action = review_action(point, &result.answers)
+                .expect("candidate")
+                .action;
             result
         }
     }
@@ -168,6 +171,10 @@ mod tests {
 #[test]
 fn d12_uncertain_resolution_uses_baseline() {
     for noul in [0.49, 0.51] {
-        assert!(review_action(&[("addresses_comment_0".into(), Answer::Noul { noul })].into()).is_none());
+        assert!(review_action(
+            &DecisionPoint::new("P5"),
+            &[("addresses_comment_0".into(), Answer::Noul { noul })].into()
+        )
+        .is_none());
     }
 }
