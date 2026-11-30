@@ -619,7 +619,7 @@ impl Workflows {
             }
             out.push_str(&format!("User: {text}\n"));
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
-            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands }))
+            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false }))
         })
     }
 

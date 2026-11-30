@@ -52,6 +52,8 @@ import {
 
 /** Event types the desktop projects (documented contract for tammad producers). */
 export const PROJECTED_TYPES = [
+  "DOCUMENT.REVIEW.RECORDED",
+  "DOCUMENT.PRODUCE.RECORDED",
   "PROJECT.REGISTRATION.RECORDED",
   "PROJECT.REGISTRATION.REMOVED",
   "PROJECT.COMPLETION.FLAGGED",
@@ -336,6 +338,20 @@ function tag(ev: StoredEvent, key: string): string | null {
 export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects: Effect[]): void {
   const p: Payload = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
   switch (ev.type) {
+    case "DOCUMENT.REVIEW.RECORDED":
+    case "DOCUMENT.PRODUCE.RECORDED": {
+      const workflowId = str(p, "workflow_id");
+      if (!workflowId) return;
+      const projectId = str(p,"projectId") ?? state.subThreads.find(s => s.workflowId === workflowId)?.projectId;
+      if (!projectId) return;
+      const reviewKind = ev.type === "DOCUMENT.REVIEW.RECORDED" || p["document_type"] === "plan" ? "plan" : p["document_type"] === "review" ? "diff" : null;
+      if (!reviewKind) return;
+      const id = `review-${workflowId}-${reviewKind}`;
+      const previous = state.threads[projectId]?.find(item => item.id === id);
+      if (!previous && p["document_type"] === "plan") return;
+      pushThread(state, projectId, {kind:"review", id, workflowId, reviewKind, version:ev.event_id, at:previous?.at ?? at(ev)});
+      return;
+    }
     case "PROJECT.REGISTRATION.REMOVED": {
       const id = str(p,"projectId");
       state.projects = state.projects.filter(project => project.id !== id);
@@ -439,6 +455,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const stageTitle = plainStageTitle(str(p, "title"));
       if (existing) {
         if (status) existing.status = status;
+        const workflowId = str(p, "workflowId");
+        if (workflowId) existing.workflowId = workflowId;
         if (failure) existing.failure = failure;
         else if (status && status !== "error") delete existing.failure;
         existing.title = stageTitle ?? existing.title;
@@ -452,6 +470,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         projectId,
         agent: str(p, "agent") ?? "agent",
         ...(failure ? { failure } : {}),
+        ...(str(p,"workflowId") ? {workflowId: String(p["workflowId"])} : {}),
         workflowStage: !!str(p, "workflowId") && !str(p, "parentThreadId"),
         title: stageTitle ?? "",
         status: status ?? "running",

@@ -94,6 +94,7 @@ fn yes() -> bool {
 impl TurnStartSpec {
     fn turn_spec(&self) -> TurnSpec {
         TurnSpec {
+            required_session: None,
             approval_policy: Default::default(),
             cwd: None,
             workflow_id: self.workflow_id.clone(),
