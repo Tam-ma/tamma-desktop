@@ -111,7 +111,7 @@
           <Icon name={step.done ? "check" : "circleDashed"} size={13} class="mt-0.5 shrink-0 {step.done ? 'text-accent' : 'text-faint'}" />
           <span class="min-w-0 flex-1">
             <span class="block">{step.title}</span>
-            {#if step.detail}<span class="block text-[11px] text-faint">{step.detail}</span>{/if}
+            {#if step.detail}<span class="block text-2xs text-faint">{step.detail}</span>{/if}
           </span>
         </li>
       {/each}
@@ -122,11 +122,11 @@
       {/if}
       <button type="button" class="btn btn-sm" disabled={busy !== null} onclick={() => void refreshModels()}>{i18n.t("providerSetup.models")}</button>
     </div>
-    {#if canSignIn}<p class="text-[11px] text-faint">{i18n.t("providerSetup.signInNote")}</p>{/if}
+    {#if canSignIn}<p class="text-2xs text-faint">{i18n.t("providerSetup.signInNote")}</p>{/if}
   {/if}
 
   {#if login}
-    <div class="rounded-md border border-border px-2 py-1.5" role="status" data-testid="login-status" data-status={login.status}>
+    <div class="rounded-md border border-line px-2 py-1.5" role="status" data-testid="login-status" data-status={login.status}>
       {#if login.status === "pending"}
         <p class="font-medium">{i18n.t("providerSetup.signingIn")}</p>
         {#if login.verificationUri}

@@ -56,7 +56,7 @@
     <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => void respond("deny")}>
       {sending === "deny" ? i18n.t("approval.sending") : i18n.t("approval.deny")}
     </button>
-    <span class="ml-auto text-[11px] text-faint" data-testid="approval-expiry">
+    <span class="ml-auto text-2xs text-faint" data-testid="approval-expiry">
       {remaining === null ? i18n.t("approval.failClosed") : i18n.t("approval.expires", { time: formatCountdown(remaining) })}
     </span>
   </div>

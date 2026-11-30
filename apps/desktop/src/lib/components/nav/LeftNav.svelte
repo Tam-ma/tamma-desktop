@@ -77,7 +77,7 @@
   <div class="shrink-0 px-2.5 pt-2.5 pb-1">
     <button
       type="button"
-      class="flex h-[30px] w-full items-center gap-2 rounded-lg border border-border bg-surface-2 pr-1.5 pl-2.5 text-[12.5px] text-faint transition-colors hover:border-border-strong hover:text-muted"
+      class="flex h-[30px] w-full items-center gap-2 rounded-lg border border-line bg-surface-2 pr-1.5 pl-2.5 text-[13px] text-faint transition-colors hover:border-border hover:text-muted"
       onclick={() => (ui.paletteOpen = true)}
       aria-label="Jump to project, thread or command ({SHORTCUT_LABELS.openPalette})"
     >
@@ -100,7 +100,7 @@
       >
         <Icon name="circleDashed" size={15} />
         <span class="font-medium">Scratch</span>
-        <span class="ml-auto text-[11px] text-faint">no repo</span>
+        <span class="ml-auto text-2xs text-faint">no repo</span>
       </button>
     {/if}
 
@@ -111,7 +111,7 @@
       {#each daemon.activeProjects as project (project.id)}
         <ProjectRow {project} />
       {:else}
-        <li class="px-2 py-1.5 text-[11.5px] text-dim">
+        <li class="px-2 py-1.5 text-xs text-dim">
           {daemon.isLive ? "No projects in tammad yet — start one from the orc composer or the CLI." : "No active projects."}
         </li>
       {/each}
@@ -127,14 +127,14 @@
           {#each daemon.completedProjects as project (project.id)}
             <ProjectRow {project} />
           {:else}
-            <li class="px-2 py-1.5 text-[11.5px] text-dim">Flag a project as completed to file it here.</li>
+            <li class="px-2 py-1.5 text-xs text-dim">Flag a project as completed to file it here.</li>
           {/each}
         </ul>
       </Collapsible.Content>
     </Collapsible.Root>
   </div>
 
-  <div class="flex shrink-0 flex-col gap-0.5 border-t border-border px-2 py-2" role="toolbar" aria-label="Global views">
+  <div class="flex shrink-0 flex-col gap-0.5 border-t border-line px-2 py-2" role="toolbar" aria-label="Global views">
     {#each utilities as u (u.id)}
       <button
         type="button"

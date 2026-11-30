@@ -126,13 +126,13 @@
 
 <section class="flex flex-col gap-2" aria-label={i18n.t("lawh.frameRegion", { title })} data-testid="lawh-frame-host">
   {#if plan.ok}
-    <iframe bind:this={frame} id="lawh-frame-{uid}" class="w-full rounded-lg border border-border bg-bg" style:height title={title} data-testid="lawh-frame"></iframe>
-    <div class="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+    <iframe bind:this={frame} id="lawh-frame-{uid}" class="w-full rounded-lg border border-line bg-bg" style:height title={title} data-testid="lawh-frame"></iframe>
+    <div class="flex flex-wrap items-center gap-2 text-2xs text-muted">
       <Icon name="shield" size={12} /><span>{i18n.t("lawh.sandboxNote")}</span>
       {#if dropped > 0}<span class="text-warn" data-testid="lawh-dropped">{i18n.t("lawh.dropped", { count: dropped })}</span>{/if}
     </div>
     {#if outline.length}
-      <nav aria-label={i18n.t("lawh.outline")} class="rounded-lg border border-border p-2 text-xs" data-testid="lawh-outline">
+      <nav aria-label={i18n.t("lawh.outline")} class="rounded-lg border border-line p-2 text-xs" data-testid="lawh-outline">
         <ul>
           {#each outline as o (o.id)}
             <li style:padding-inline-start="{(o.level - 1) * 12}px" class="truncate py-0.5">{o.title}</li>
@@ -141,14 +141,14 @@
       </nav>
     {/if}
   {:else if reasonKey}
-    <p class="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11.5px] text-muted" data-testid="lawh-frame-unavailable">{i18n.t(reasonKey)}</p>
+    <p class="rounded-lg border border-dashed border-line px-3 py-4 text-center text-xs text-muted" data-testid="lawh-frame-unavailable">{i18n.t(reasonKey)}</p>
   {/if}
 </section>
 
 <AlertDialog.Root open={pendingLink !== null} onOpenChange={(o) => { if (!o) pendingLink = null; }}>
   <AlertDialog.Portal>
     <AlertDialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
-    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[460px] max-w-[90vw] -translate-x-1/2 rounded-xl border border-border bg-surface p-5 shadow-2xl" data-testid="lawh-link-dialog">
+    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[460px] max-w-[90vw] -translate-x-1/2 rounded-xl border border-line bg-surface p-5 shadow-2xl" data-testid="lawh-link-dialog">
       <AlertDialog.Title class="flex items-center gap-2 text-base font-semibold"><Icon name="link" size={16} />{i18n.t("lawh.linkTitle")}</AlertDialog.Title>
       <AlertDialog.Description class="mt-2 text-sm text-muted">{i18n.t("lawh.linkBody")}</AlertDialog.Description>
       <p class="mt-3 rounded-lg bg-surface-2 px-3 py-2 font-mono text-xs break-all" dir="ltr">{pendingLink}</p>
@@ -164,8 +164,8 @@
 <Dialog.Root open={lightbox.open} onOpenChange={(o) => { if (!o) lightbox = CLOSED; }}>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-black/80" />
-    <Dialog.Content class="fixed inset-6 z-50 flex flex-col rounded-xl border border-border bg-surface shadow-2xl" onkeydown={onLightboxKey} data-testid="lawh-lightbox">
-      <div class="flex items-center gap-2 border-b border-border px-3 py-2 text-xs">
+    <Dialog.Content class="fixed inset-6 z-50 flex flex-col rounded-xl border border-line bg-surface shadow-2xl" onkeydown={onLightboxKey} data-testid="lawh-lightbox">
+      <div class="flex items-center gap-2 border-b border-line px-3 py-2 text-xs">
         <Dialog.Title class="flex-1 truncate font-medium">{current?.alt ?? ""}</Dialog.Title>
         <button type="button" class="icon-btn" aria-label={i18n.t("lawh.zoomOut")} onclick={() => (lightbox = zoomBy(lightbox, -0.5))}><Icon name="minimize" size={14} /></button>
         <span class="w-10 text-center font-mono">{Math.round(lightbox.zoom * 100)}%</span>

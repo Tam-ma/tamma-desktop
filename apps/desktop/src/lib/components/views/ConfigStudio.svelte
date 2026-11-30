@@ -212,7 +212,7 @@
 <div class="mx-auto flex max-w-6xl flex-col gap-4 p-5" data-testid="config-studio">
   <!-- Toolbar -->
   <div class="flex flex-wrap items-center gap-2">
-    <div class="inline-flex rounded-lg border border-border bg-surface p-0.5" role="tablist" aria-label="Editor mode">
+    <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="tablist" aria-label="Editor mode">
       <button type="button" role="tab" aria-selected={mode === "simple"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'simple' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("simple")}>
         <Icon name="sliders" size={14} />Simple Mode
       </button>
@@ -245,12 +245,12 @@
         type="button"
         role="radio"
         aria-checked={selected}
-        class="card flex flex-col items-start gap-1 p-3 text-left transition-colors hover:border-border-strong {selected ? '!border-accent ring-1 ring-accent' : ''}"
+        class="card flex flex-col items-start gap-1 p-3 text-left transition-colors hover:border-border {selected ? '!border-accent ring-1 ring-accent' : ''}"
         onclick={() => choosePreset(id)}
       >
         <span class="flex w-full items-center justify-between gap-2 text-[13px] font-semibold">
           {PRESET_META[id].label}
-          {#if selected}<Icon name="checkCircle" size={16} class="text-accent" />{/if}
+          {#if selected}<Icon name="checkCircle" size={16} class="text-faint" />{/if}
         </span>
         <span class="text-xs leading-snug text-muted">{PRESET_META[id].blurb}</span>
       </button>
@@ -295,13 +295,13 @@
 
         <section class="card p-4" aria-label="Per-task model priority">
           {@render sectionHead("Per-task model priority", "Ordered chains; the router takes the first eligible, available model.", "tasks")}
-          <div class="flex flex-col divide-y divide-border">
+          <div class="flex flex-col divide-y divide-line">
             {#each TASK_KINDS as kind (kind)}
               <div class="flex flex-wrap items-center gap-1.5 py-2.5" data-testid="priority-{kind}">
                 <span class="w-20 shrink-0 text-xs font-medium text-muted">{TASK_LABEL[kind]}</span>
                 {#each draft.tasks[kind] as model, i (model)}
                   <span class="chip gap-0.5 bg-surface-2 pr-0.5">
-                    <span class="mr-0.5 font-mono text-[10px] text-faint">{i + 1}</span>{modelLabel(model)}
+                    <span class="mr-0.5 font-mono text-2xs text-faint">{i + 1}</span>{modelLabel(model)}
                     <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label="Move {modelLabel(model)} earlier for {kind}" disabled={i === 0} onclick={() => move(kind, i, -1)}><Icon name="chevronUp" size={12} /></button>
                     <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label="Move {modelLabel(model)} later for {kind}" disabled={i === draft.tasks[kind].length - 1} onclick={() => move(kind, i, 1)}><Icon name="chevronDown" size={12} /></button>
                     <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-danger" aria-label="Remove {modelLabel(model)} from {kind}" onclick={() => removeModel(kind, model)}><Icon name="x" size={12} /></button>
@@ -320,14 +320,14 @@
 
         <section class="card p-4" aria-label="Role policy">
           {@render sectionHead("Role allow / deny", "Chips name a provider (all its models) or one model.", "roles")}
-          <div class="flex flex-col divide-y divide-border">
+          <div class="flex flex-col divide-y divide-line">
             {#each ROLES as role (role)}
               <div class="grid grid-cols-[5rem_1fr] items-start gap-2 py-2.5" data-testid="role-{role}">
                 <span class="pt-1 text-xs font-medium text-muted capitalize">{role}</span>
                 <div class="flex flex-col gap-1.5">
                   {#each ["allow", "deny"] as const as list (list)}
                     <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="w-9 text-[11px] {list === 'allow' ? 'text-ok' : 'text-danger'}">{list}</span>
+                      <span class="w-9 text-2xs {list === 'allow' ? 'text-ok' : 'text-danger'}">{list}</span>
                       {#each draft.roles[role][list] as entry (entry)}
                         <button type="button" class="chip {list === 'allow' ? 'border-ok/40 bg-ok/10 text-ok' : 'border-danger/40 bg-danger/10 text-danger'} hover:line-through" aria-label="Remove {entry} from {role} {list}" onclick={() => removeRole(role, list, entry)}>
                           {entry.includes("/") ? modelLabel(entry) : entry}<Icon name="x" size={11} />
@@ -363,7 +363,7 @@
         </section>
       {:else}
         <section class="card flex min-h-[28rem] flex-col p-0" aria-label="Power TOML">
-          <div class="flex items-center gap-2 border-b border-border px-4 py-2 text-xs text-muted">
+          <div class="flex items-center gap-2 border-b border-line px-4 py-2 text-xs text-muted">
             <Icon name="code" size={14} />desktop layer · two-way synced with Simple Mode
             <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={syncToml}><Icon name="refresh" size={13} />Re-generate</button>
           </div>
@@ -375,7 +375,7 @@
             value={tomlText}
             oninput={(e) => onToml(e.currentTarget.value)}
           ></textarea>
-          <div class="border-t border-border px-4 py-2 text-xs" aria-live="polite">
+          <div class="border-t border-line px-4 py-2 text-xs" aria-live="polite">
             {#if tomlIssues.length === 0}
               <span class="flex items-center gap-1.5 text-ok"><Icon name="checkCircle" size={14} />Valid TOML · schema OK</span>
             {:else}
@@ -402,9 +402,9 @@
     <div class="flex min-w-0 flex-col gap-4">
       <section class="card p-4" aria-label="Simulate routing" data-testid="simulate-routing">
         <div class="mb-3 flex items-center gap-2">
-          <Icon name="play" size={15} class="text-accent" />
+          <Icon name="play" size={15} class="text-faint" />
           <h3 class="text-sm font-semibold">Simulate Routing</h3>
-          <span class="chip ml-auto text-[10px] text-muted">dry run · live</span>
+          <span class="chip ml-auto text-2xs text-muted">dry run · live</span>
         </div>
         <label class="mb-2 flex items-center gap-2 text-xs">
           <span class="w-12 text-muted">Task</span>
@@ -431,13 +431,13 @@
               <span class="min-w-0 flex-1">
                 <span class="font-medium {step.outcome === 'selected' ? '' : 'text-muted'}">{modelLabel(step.model)}</span>
                 {#if step.account}<span class="text-muted"> · {accountName(step.account)}</span>{/if}
-                {#if step.viaTier}<span class="chip ml-1 !h-4 !px-1 text-[10px] text-muted">tier</span>{/if}
-                <span class="block text-[11px] text-muted">{step.reason}</span>
+                {#if step.viaTier}<span class="chip ml-1 !h-4 !px-1 text-2xs text-muted">tier</span>{/if}
+                <span class="block text-2xs text-muted">{step.reason}</span>
               </span>
             </li>
           {/each}
         </ol>
-        <div class="mt-2 border-t border-border pt-2 text-xs" data-testid="sim-result">
+        <div class="mt-2 border-t border-line pt-2 text-xs" data-testid="sim-result">
           {#if sim.selected}
             <p><span class="text-muted">Routes to</span> <strong>{modelLabel(sim.selected.model)}</strong> on {accountName(sim.selected.account)}</p>
           {:else}
@@ -467,7 +467,7 @@
             <p class="font-medium">{p.summary}</p>
             <p class="mt-0.5 text-muted">“{p.prompt}”</p>
             {#if p.changes.length}
-              <ul class="mt-2 space-y-1 font-mono text-[11px]">
+              <ul class="mt-2 space-y-1 font-mono text-2xs">
                 {#each p.changes as c (c.path)}
                   <li class="rounded bg-bg px-2 py-1">
                     <span class="text-muted">{c.path}</span>
@@ -494,7 +494,7 @@
         {#if changes.length === 0}
           <p class="text-xs text-muted">Nothing to apply. Layers: Built-in → ~/.tamma → .tamma → <span class="text-fg">desktop (this)</span>.</p>
         {:else}
-          <ul class="space-y-1 font-mono text-[11px]">
+          <ul class="space-y-1 font-mono text-2xs">
             {#each changes as c (c.path)}
               <li><span class="text-muted">{c.path}:</span> <span class="text-danger">{c.before}</span> → <span class="text-ok">{c.after}</span></li>
             {/each}

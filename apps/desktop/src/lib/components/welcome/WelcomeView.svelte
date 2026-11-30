@@ -117,11 +117,11 @@
 
 {#snippet itemRow(item: DiscoveryItem)}
   {@const m = STATE_META[item.state]}
-  <li class="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs" data-testid="discovery-{item.id}" data-state={item.state}>
+  <li class="flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-xs" data-testid="discovery-{item.id}" data-state={item.state}>
     <Icon name={m.icon} size={14} class={m.cls} />
     <span class="min-w-0 flex-1 truncate font-medium">{item.label}</span>
     {#if item.detail}<span class="max-w-[50%] truncate text-muted" title={item.detail}>{item.detail}</span>{/if}
-    <span class="chip !h-5 text-[10px] {m.cls}">{i18n.t(`discovery.${item.state}`)}</span>
+    <span class="chip !h-5 text-2xs {m.cls}">{i18n.t(`discovery.${item.state}`)}</span>
   </li>
 {/snippet}
 
@@ -133,7 +133,7 @@
       {@const isSkipped = progress.skipped.includes(s)}
       <li>
         <button type="button" class="chip {step === s ? 'border-accent text-accent' : ''}" aria-current={step === s ? "step" : undefined} onclick={() => (step = s)}>
-          <span class="font-mono text-[10px]">{i + 1}</span>
+          <span class="font-mono text-2xs">{i + 1}</span>
           <Icon name={isDone ? "check" : STEP_META[s].icon} size={12} />{i18n.t(`welcome.step.${s}`)}
           {#if isSkipped}<span class="text-faint">· {i18n.t("welcome.skipped")}</span>{/if}
         </button>
@@ -142,7 +142,7 @@
   </ol>
 
   <section class="card flex flex-col gap-3 p-4" aria-labelledby="welcome-step-title" data-testid="welcome-step" data-step={step}>
-    <h2 id="welcome-step-title" class="flex items-center gap-2 text-sm font-semibold"><Icon name={STEP_META[step].icon} size={16} class="text-accent" />{i18n.t(`welcome.step.${step}`)}</h2>
+    <h2 id="welcome-step-title" class="flex items-center gap-2 text-sm font-semibold"><Icon name={STEP_META[step].icon} size={16} class="text-faint" />{i18n.t(`welcome.step.${step}`)}</h2>
 
     {#if step === "daemon"}
       <p class="text-xs text-muted">{i18n.t("welcome.daemonBody")}</p>
@@ -162,7 +162,7 @@
           </div>
         {/each}
       </ul>
-      <p class="text-[11px] text-faint">{i18n.t("welcome.scanNote")}</p>
+      <p class="text-2xs text-faint">{i18n.t("welcome.scanNote")}</p>
     {:else if step === "providers"}
       <p class="text-xs text-muted">{i18n.t("welcome.providersBody")}</p>
       <ul class="grid gap-1.5 sm:grid-cols-2">
@@ -174,7 +174,7 @@
         <ul class="flex flex-col gap-1.5">{#each accounts as a (a.id)}
 {@render itemRow(a)}{/each}</ul>
       {/if}
-      <p class="flex items-start gap-1.5 text-[11px] text-muted"><Icon name="key" size={12} class="mt-px shrink-0" />{i18n.t("welcome.credentials")}</p>
+      <p class="flex items-start gap-1.5 text-2xs text-muted"><Icon name="key" size={12} class="mt-px shrink-0" />{i18n.t("welcome.credentials")}</p>
       <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => ui.openSettings("providers")}>{i18n.t("welcome.signIn")}</button>
     {:else if step === "scratch"}
       <p class="text-xs text-muted">{i18n.t("welcome.scratchBody")}</p>
@@ -205,7 +205,7 @@
       </div>
     {/if}
 
-    <div class="mt-2 flex items-center gap-2 border-t border-border pt-3">
+    <div class="mt-2 flex items-center gap-2 border-t border-line pt-3">
       <button type="button" class="btn btn-sm btn-ghost" onclick={() => complete(step, "skipped")} data-testid="welcome-skip">{i18n.t("welcome.skip")}</button>
       <button type="button" class="btn btn-sm btn-ghost" onclick={finish}>{i18n.t("welcome.skipAll")}</button>
       {#if step !== "dial"}

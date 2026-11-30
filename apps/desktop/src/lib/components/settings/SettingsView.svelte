@@ -79,7 +79,7 @@
 </script>
 
 <div class="flex h-full min-h-0" data-testid="settings-hub">
-  <aside class="flex w-56 shrink-0 flex-col border-e border-border bg-chrome p-3" aria-label="Settings sections">
+  <aside class="flex w-56 shrink-0 flex-col border-e border-line bg-chrome p-3" aria-label="Settings sections">
     <div class="relative mb-3">
       <Icon name="search" size={13} class="pointer-events-none absolute top-1/2 start-2.5 -translate-y-1/2 text-faint" />
       <input
@@ -100,7 +100,7 @@
             {@const active = ui.settingsSection === item.id}
             <button
               type="button"
-              class="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-start text-[12.5px] font-medium transition-colors {active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'}"
+              class="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-start text-[13px] font-medium transition-colors {active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'}"
               onkeydown={moveFocus}
               aria-current={active ? "page" : undefined}
               data-testid="settings-nav-{item.id}"
@@ -140,7 +140,7 @@
       <KeybindingsEditor />
     {:else if ui.settingsSection === "tamma-ai"}
       <div class="mx-auto flex max-w-3xl flex-col gap-4 p-5">
-        <div class="rounded-lg border border-border bg-surface-2 px-3.5 py-2.5 text-xs text-muted">
+        <div class="rounded-lg border border-line bg-surface-2 px-3.5 py-2.5 text-xs text-muted">
           Tamma AI is the optional cloud Workflow Brain for orchestration playbooks. Every run still executes locally through your own provider subscriptions configured under
           <button type="button" class="font-medium text-accent-2 underline" onclick={() => ui.setSettingsSection("providers")}>Providers</button>.
         </div>

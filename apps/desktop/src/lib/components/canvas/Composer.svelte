@@ -86,7 +86,7 @@
 </script>
 
 <form
-  class="relative shrink-0 border-t border-border bg-bg px-3 py-2.5"
+  class="relative shrink-0 border-t border-line bg-bg px-3 py-2.5"
   onsubmit={(e) => {
     e.preventDefault();
     void send();
@@ -94,11 +94,11 @@
   aria-label="Main orc composer"
 >
   {#if ui.usageCard}
-    <section class="mb-2 rounded-xl border border-border bg-surface-2 p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
+    <section class="mb-2 rounded-xl border border-line bg-surface-2 p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
       <div class="mb-2 flex items-center gap-2">
-        <Icon name="usage" size={14} class="text-accent" />
-        <span class="text-[12.5px] font-semibold">Usage limits</span>
-        <span class="font-mono text-[11px] text-faint">/usage-limits</span>
+        <Icon name="usage" size={14} class="text-faint" />
+        <span class="text-[13px] font-semibold">Usage limits</span>
+        <span class="font-mono text-2xs text-faint">/usage-limits</span>
         <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={() => ui.openUsage("limits")}>Open full view</button>
         <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)}><Icon name="x" size={14} /></button>
       </div>
@@ -106,22 +106,22 @@
     </section>
   {/if}
   {#if matches.length}
-    <div class="absolute right-3 bottom-full left-3 mb-1 rounded-xl border border-border bg-pop p-1 shadow-[var(--shadow-pop)]" role="listbox" aria-label="Commands" data-testid="slash-menu">
+    <div class="absolute right-3 bottom-full left-3 mb-1 rounded-xl border border-line bg-pop p-1 shadow-[var(--shadow-pop)]" role="listbox" aria-label="Commands" data-testid="slash-menu">
       {#each matches as c, i (c.name)}
         <button
           type="button"
           role="option"
           aria-selected={i === menuIndex}
-          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] {i === menuIndex ? 'bg-active' : 'hover:bg-hover'}"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] {i === menuIndex ? 'bg-active' : 'hover:bg-hover'}"
           onclick={() => runLocal(c.name)}
         >
           <span class="font-mono text-accent-2">{c.name}</span>
-          <span class="truncate text-[11.5px] text-faint">{c.hint}</span>
+          <span class="truncate text-xs text-faint">{c.hint}</span>
         </button>
       {/each}
     </div>
   {/if}
-  <div class="rounded-xl border border-border bg-surface focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15">
+  <div class="rounded-xl border border-line bg-surface focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15">
   <textarea
     class="block max-h-40 min-h-14 w-full resize-none rounded-t-xl bg-transparent px-3 pt-2.5 pb-1 text-sm placeholder:text-faint focus:outline-none"
     {placeholder}
@@ -131,7 +131,7 @@
     onkeydown={onKeydown}
     disabled={!projectId}
   ></textarea>
-  <div class="flex items-center gap-1 px-1.5 pb-1.5 text-[11px] text-muted">
+  <div class="flex items-center gap-1 px-1.5 pb-1.5 text-2xs text-muted">
     <span class="flex size-7 items-center justify-center rounded-md text-faint" title="Attach files (coming with D5-6)" aria-hidden="true"><Icon name="paperclip" size={15} /></span>
     <span class="flex size-7 items-center justify-center rounded-md text-faint" title="Type @ to mention an agent" aria-hidden="true"><Icon name="at" size={15} /></span>
     <span class="flex size-7 items-center justify-center rounded-md text-faint" title="Type / for commands" aria-hidden="true"><Icon name="slash" size={15} /></span>

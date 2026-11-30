@@ -58,12 +58,12 @@
       </span>
       {#if project.currentTask || project.activeSubThreads > 0 || project.pendingDecisions > 0}
         <span class="mt-0.5 flex items-center gap-1.5">
-          <span class="min-w-0 flex-1 truncate text-[11.5px] {active ? 'text-muted' : 'text-faint'}">{project.currentTask ?? ""}</span>
+          <span class="min-w-0 flex-1 truncate text-xs {active ? 'text-muted' : 'text-faint'}">{project.currentTask ?? ""}</span>
           {#if project.activeSubThreads > 0}
-            <span class="shrink-0 rounded-md bg-surface-2 px-1.5 text-[10px] leading-4 font-medium text-muted" title="{project.activeSubThreads} active sub-threads">{project.activeSubThreads}</span>
+            <span class="shrink-0 rounded-md bg-surface-2 px-1.5 text-2xs leading-4 font-medium text-muted" title="{project.activeSubThreads} active sub-threads">{project.activeSubThreads}</span>
           {/if}
           {#if project.pendingDecisions > 0}
-            <span class="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent/15 px-1.5 text-[10px] leading-4 font-semibold text-accent-2" title="{project.pendingDecisions} pending decisions">
+            <span class="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent/15 px-1.5 text-2xs leading-4 font-semibold text-accent-2" title="{project.pendingDecisions} pending decisions">
               <Icon name="vote" size={10} stroke={2.25} />{project.pendingDecisions}
             </span>
           {/if}
@@ -81,5 +81,5 @@
       onclick={() => void toggleCompleted()}
     ><Icon name={project.completed ? "rotateCcw" : "checkCircle"} size={16} /></button>
   {/if}
-  {#if error}<p class="px-2.5 pb-1 text-[11px] text-danger" role="alert">{error}</p>{/if}
+  {#if error}<p class="px-2.5 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
 </li>

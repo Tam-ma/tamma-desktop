@@ -73,7 +73,7 @@
 
 <div class="flex flex-col gap-4 p-5" data-testid="tasks-board">
   <div class="flex flex-wrap items-center gap-2">
-    <div class="inline-flex rounded-lg border border-border bg-surface p-0.5" role="group" aria-label="Scope">
+    <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="group" aria-label="Scope">
       <button type="button" class="h-7 rounded-md px-3 text-xs font-medium {scope === 'all' ? 'bg-raised' : 'text-muted hover:text-fg'}" aria-pressed={scope === "all"} onclick={() => (scope = "all")}>All projects</button>
       <button type="button" class="h-7 rounded-md px-3 text-xs font-medium {scope === 'project' ? 'bg-raised' : 'text-muted hover:text-fg'}" aria-pressed={scope === "project"} onclick={() => (scope = "project")}>{daemon.activeProject?.name ?? "This project"}</button>
     </div>
@@ -85,10 +85,10 @@
     <div class="flex gap-2 overflow-x-auto pb-1" role="group" aria-label="Milestones">
       <button type="button" class="chip shrink-0 {milestone === null ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={milestone === null} onclick={() => (milestone = null)}>All milestones</button>
       {#each milestones as m (m.id)}
-        <button type="button" class="card flex min-w-52 shrink-0 flex-col gap-1.5 px-3 py-2 text-left hover:border-border-strong {milestone === m.id ? '!border-accent ring-1 ring-accent' : ''}" aria-pressed={milestone === m.id} onclick={() => (milestone = milestone === m.id ? null : m.id)}>
+        <button type="button" class="card flex min-w-52 shrink-0 flex-col gap-1.5 px-3 py-2 text-left hover:border-border {milestone === m.id ? '!border-accent ring-1 ring-accent' : ''}" aria-pressed={milestone === m.id} onclick={() => (milestone = milestone === m.id ? null : m.id)}>
           <span class="flex items-center justify-between gap-2 text-xs font-medium"><span class="truncate">{m.name}</span><span class="font-mono text-muted">{Math.round(m.progress * 100)}%</span></span>
           <span class="h-1.5 overflow-hidden rounded-full bg-raised"><span class="block h-full rounded-full bg-accent" style:width="{Math.round(m.progress * 100)}%"></span></span>
-          <span class="text-[11px] text-muted">{m.targetDate ? `Target ${m.targetDate}` : "No target date"}</span>
+          <span class="text-2xs text-muted">{m.targetDate ? `Target ${m.targetDate}` : "No target date"}</span>
         </button>
       {/each}
     </div>
@@ -107,10 +107,10 @@
           <h3 class="flex items-center justify-between px-1 text-xs font-semibold">{col.label}<span class="font-mono text-muted">{items.length}</span></h3>
           {#each items as t (t.id)}
             <article class="card flex flex-col gap-2 p-3" data-testid="task-{t.id}">
-              <div class="flex items-center gap-2 text-[11px] text-muted">
+              <div class="flex items-center gap-2 text-2xs text-muted">
                 <span class="flex items-end gap-px {PRIORITY[t.priority].cls}" role="img" aria-label="Priority {PRIORITY[t.priority].label}" title={PRIORITY[t.priority].label}>
                   {#each [1, 2, 3, 4] as bar (bar)}
-                    <span class="w-[3px] rounded-sm {bar <= PRIORITY[t.priority].bars ? 'bg-current' : 'bg-border-strong'}" style:height="{3 + bar * 2}px"></span>
+                    <span class="w-[3px] rounded-sm {bar <= PRIORITY[t.priority].bars ? 'bg-current' : 'bg-border'}" style:height="{3 + bar * 2}px"></span>
                   {/each}
                 </span>
                 <button type="button" class="font-mono hover:text-fg hover:underline" title="Open in {t.source}" onclick={() => void openIssue(t)}>{t.id}</button>
@@ -120,7 +120,7 @@
               {#if t.labels.length}
                 <div class="flex flex-wrap gap-1">
                   {#each t.labels as l (l)}
-                    <span class="chip !h-5 text-[10px] text-muted">{l}</span>
+                    <span class="chip !h-5 text-2xs text-muted">{l}</span>
                   {/each}
                 </div>
               {/if}
@@ -131,7 +131,7 @@
               {/if}
             </article>
           {:else}
-            <p class="px-1 py-3 text-center text-[11px] text-faint">Empty</p>
+            <p class="px-1 py-3 text-center text-2xs text-faint">Empty</p>
           {/each}
         </section>
       {/each}

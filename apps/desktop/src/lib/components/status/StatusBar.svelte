@@ -78,7 +78,7 @@
   }
 </script>
 
-<footer class="flex h-7 shrink-0 items-center gap-1 border-t border-border bg-chrome px-2 text-[11.5px]" aria-label={i18n.t("status.region")} data-testid="status-bar" data-focus-region="status" tabindex="-1">
+<footer class="flex h-7 shrink-0 items-center gap-1 border-t border-line bg-chrome px-2 text-xs" aria-label={i18n.t("status.region")} data-testid="status-bar" data-focus-region="status" tabindex="-1">
   <span class="flex items-center gap-1.5 px-1.5 {health === 'ok' ? 'text-ok' : health === 'offline' ? 'text-danger' : 'text-warn'}" data-testid="status-health" title={daemon.connection.note}>
     <span class="size-1.5 rounded-full bg-current" aria-hidden="true"></span>
     {i18n.t(`status.health.${health}`)}
@@ -90,7 +90,7 @@
     <button type="button" class="btn btn-sm btn-ghost !h-5" onclick={() => (ui.notice = { level: "info", message: i18n.t("status.diagnose", { ms: latency ?? 0 }) })}>{i18n.t("status.diagnoseAction")}</button>
   {/if}
 
-  <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
+  <span class="mx-1 h-4 w-px bg-line" aria-hidden="true"></span>
   <AutonomyDial />
 
   {#if tammaAi.status}
@@ -139,8 +139,8 @@
 
 {#if ui.policyToast}
   {@const toast = ui.policyToast}
-  <div class="fixed bottom-9 start-3 z-50 flex max-w-md items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2.5 text-xs shadow-xl" role="status" data-testid="policy-toast">
-    <Icon name="sliders" size={14} class="mt-px shrink-0 text-accent" />
+  <div class="fixed bottom-9 start-3 z-50 flex max-w-md items-start gap-2 rounded-lg border border-line bg-surface px-3 py-2.5 text-xs shadow-xl" role="status" data-testid="policy-toast">
+    <Icon name="sliders" size={14} class="mt-px shrink-0 text-faint" />
     <div class="min-w-0 flex-1">
       <p class="font-medium">{i18n.t("policy.toastTitle", { old: toast.change.old ?? "—", new: toast.change.new, surface: toast.change.surface })}</p>
       <p class="mt-0.5 text-muted">{i18n.t("policy.toastBody", { list: toast.workflows.join(", ") })}</p>

@@ -28,17 +28,17 @@
   }
 </script>
 
-<section class="rounded-xl border border-border bg-surface-2 {compact ? 'p-2.5' : 'p-3.5'}" data-testid="pool-card" data-provider={pool.provider} aria-label="{providerLabel(pool.provider)} limits">
+<section class="rounded-xl border border-line bg-surface-2 {compact ? 'p-2.5' : 'p-3.5'}" data-testid="pool-card" data-provider={pool.provider} aria-label="{providerLabel(pool.provider)} limits">
   <header class="flex items-center gap-2">
     <h3 class="text-[13px] font-semibold">{providerLabel(pool.provider)}</h3>
-    <span class="text-[11px] text-faint">{pool.accounts.length} account{pool.accounts.length === 1 ? "" : "s"}</span>
-    {#if pool.stale}<span class="chip !h-5 border-warn/40 text-[10px] text-warn">stale</span>{/if}
+    <span class="text-2xs text-faint">{pool.accounts.length} account{pool.accounts.length === 1 ? "" : "s"}</span>
+    {#if pool.stale}<span class="chip !h-5 border-warn/40 text-2xs text-warn">stale</span>{/if}
   </header>
 
   <div class="mt-2 flex flex-col {compact ? 'gap-2' : 'gap-3'}">
     {#each pool.windows as w (w.key)}
       <div data-testid="pool-window" data-window={w.key}>
-        <div class="flex items-baseline gap-2 text-[12px]">
+        <div class="flex items-baseline gap-2 text-xs">
           <span class="text-muted">{w.label}</span>
           <span class="ml-auto font-semibold tabular-nums" data-testid="pool-left">{w.leftPct === null ? "Unknown" : `${Math.round(w.leftPct)}% left`}</span>
         </div>
@@ -46,7 +46,7 @@
           {#each w.segments as g (g.accountId)}
             <button
               type="button"
-              class="relative h-full min-w-1 flex-1 overflow-hidden rounded-[3px] {g.gap ? 'border border-dashed border-border-strong bg-transparent' : g.leftPct === null ? 'hatch bg-meter' : 'bg-meter'}"
+              class="relative h-full min-w-1 flex-1 overflow-hidden rounded-[3px] {g.gap ? 'border border-dashed border-border bg-transparent' : g.leftPct === null ? 'hatch bg-meter' : 'bg-meter'}"
               title={segTitle(g)}
               aria-label={segTitle(g)}
               data-testid="segment"
@@ -63,7 +63,7 @@
           {/each}
         </div>
         {#if !compact || w.nextResetAt !== null}
-          <p class="mt-1 text-[11px] text-faint" data-testid="next-reset">
+          <p class="mt-1 text-2xs text-faint" data-testid="next-reset">
             {#if w.nextResetAt !== null}
               Next reset in {formatCountdown(w.nextResetAt - now)} · hands back {Math.round(w.nextRestorePct)}% of the pool
             {:else if w.leftPct === null}
@@ -78,15 +78,15 @@
   </div>
 
   {#if !compact}
-    <ol class="mt-3 flex flex-col gap-0.5 border-t border-border pt-2" aria-label="Accounts, soonest refill first">
+    <ol class="mt-3 flex flex-col gap-0.5 border-t border-line pt-2" aria-label="Accounts, soonest refill first">
       {#each pool.accounts as a, i (a.id)}
         <li>
-          <button type="button" class="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-[12px] hover:bg-hover" onclick={() => onAccount?.(a.id)} data-testid="account-row">
-            <span class="w-4 text-right font-mono text-[10.5px] text-faint">{i + 1}</span>
+          <button type="button" class="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs hover:bg-hover" onclick={() => onAccount?.(a.id)} data-testid="account-row">
+            <span class="w-4 text-right font-mono text-2xs text-faint">{i + 1}</span>
             <span class="min-w-0 flex-1 truncate">{a.label}</span>
-            <span class="text-[11px] text-faint">{a.plan}</span>
-            {#if a.credits.length}<span class="chip !h-5 text-[10px]" title="Banked reset credits">{a.credits.length} reset{a.credits.length === 1 ? "" : "s"}</span>{/if}
-            <span class="text-[11px] {a.status === 'active' ? 'text-ok' : a.status === 'exhausted' ? 'text-danger' : 'text-faint'}">{a.status}</span>
+            <span class="text-2xs text-faint">{a.plan}</span>
+            {#if a.credits.length}<span class="chip !h-5 text-2xs" title="Banked reset credits">{a.credits.length} reset{a.credits.length === 1 ? "" : "s"}</span>{/if}
+            <span class="text-2xs {a.status === 'active' ? 'text-ok' : a.status === 'exhausted' ? 'text-danger' : 'text-faint'}">{a.status}</span>
           </button>
         </li>
       {/each}

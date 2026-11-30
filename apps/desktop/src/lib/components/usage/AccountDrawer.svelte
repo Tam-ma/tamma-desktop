@@ -32,16 +32,16 @@
 <Dialog.Root open={account !== null} onOpenChange={(o) => !o && onClose()}>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-black/40" />
-    <Dialog.Content class="fixed top-0 right-0 z-50 flex h-full w-[360px] max-w-[92vw] flex-col border-l border-border bg-pop shadow-2xl" data-testid="account-drawer">
+    <Dialog.Content class="fixed top-0 right-0 z-50 flex h-full w-[360px] max-w-[92vw] flex-col border-l border-line bg-pop shadow-2xl" data-testid="account-drawer">
       {#if account}
-        <div class="flex items-center gap-2 border-b border-border px-4 py-3">
+        <div class="flex items-center gap-2 border-b border-line px-4 py-3">
           <Dialog.Title class="min-w-0 flex-1">
-            <span class="block text-[11px] text-faint">{providerLabel(account.provider)}</span>
-            <span class="block truncate text-[14px] font-semibold">{account.label}</span>
+            <span class="block text-2xs text-faint">{providerLabel(account.provider)}</span>
+            <span class="block truncate text-sm font-semibold">{account.label}</span>
           </Dialog.Title>
           <Dialog.Close class="icon-btn" aria-label="Close account details"><Icon name="x" size={15} /></Dialog.Close>
         </div>
-        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[12.5px]">
+        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13px]">
           <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
             <dt class="text-faint">Plan</dt><dd>{account.plan}</dd>
             <dt class="text-faint">Signed in via</dt><dd>{account.authProfile}</dd>
@@ -55,7 +55,7 @@
               <li class="flex items-center gap-2 rounded-md bg-surface-2 px-2 py-1.5">
                 <span class="min-w-0 flex-1 truncate">{w.label}</span>
                 <span class="tabular-nums">{w.usedPct === null ? "unknown" : `${Math.round(100 - w.usedPct)}% left`}</span>
-                <span class="w-24 text-right text-[11px] text-faint">{w.resetsAt ? `resets in ${formatCountdown(w.resetsAt - now)}` : "no reset time"}</span>
+                <span class="w-24 text-right text-2xs text-faint">{w.resetsAt ? `resets in ${formatCountdown(w.resetsAt - now)}` : "no reset time"}</span>
               </li>
             {/each}
           </ul>
@@ -65,7 +65,7 @@
           {:else}
             <ul class="flex flex-col gap-1">
               {#each account.credits as c (c.id)}
-                <li class="flex items-center gap-2 rounded-md border border-border px-2 py-1.5">
+                <li class="flex items-center gap-2 rounded-md border border-line px-2 py-1.5">
                   <span class="min-w-0 flex-1 truncate">{c.label}{c.expiresAt ? ` · expires in ${formatCountdown(c.expiresAt - now)}` : ""}</span>
                   <button type="button" class="btn btn-sm" disabled={busy !== null} onclick={() => void useReset(c.id, c.windowId)}>{busy === c.id ? "Using…" : "Use reset"}</button>
                 </li>

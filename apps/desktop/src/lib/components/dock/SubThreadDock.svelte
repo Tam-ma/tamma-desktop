@@ -48,7 +48,7 @@
 </script>
 
 <section class="flex h-full min-h-0 flex-col bg-surface" aria-label="Sub-thread dock" data-testid="subthread-dock" data-focus-region="dock" tabindex="-1">
-  <div class="flex h-10 shrink-0 items-center gap-1 border-b border-border px-2">
+  <div class="flex h-10 shrink-0 items-center gap-1 border-b border-line px-2">
     <div class="seg mr-1.5" role="radiogroup" aria-label="Dock panel">
       {#each PANELS as p (p.id)}
         <button type="button" role="radio" aria-checked={ui.dockPanel === p.id} aria-label={p.label} title={p.label} onclick={() => ui.setDockPanel(p.id)}><Icon name={p.icon} size={13} /></button>
@@ -84,11 +84,11 @@
 
     <div class="ml-auto flex items-center gap-1">
       <DropdownMenu.Root>
-        <DropdownMenu.Trigger class="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-40" disabled={done.length === 0 || ui.dockPanel !== "threads"} aria-label="Done sub-threads ({done.length})">
+        <DropdownMenu.Trigger class="flex h-7 items-center gap-1 rounded-md border border-line px-2 text-2xs font-medium text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-40" disabled={done.length === 0 || ui.dockPanel !== "threads"} aria-label="Done sub-threads ({done.length})">
           <Icon name="checkCircle" size={13} />Done {done.length}<Icon name="chevronDown" size={12} />
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
-          <DropdownMenu.Content class="z-50 min-w-56 rounded-lg border border-border bg-surface p-1 text-xs shadow-xl" sideOffset={4}>
+          <DropdownMenu.Content class="z-50 min-w-56 rounded-lg border border-line bg-surface p-1 text-xs shadow-xl" sideOffset={4}>
             {#each done as sub (sub.id)}
               <DropdownMenu.Item class="cursor-default rounded-md px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => (ui.dockTab = sub.id)}>
                 @{sub.agent} — {sub.title}
@@ -97,7 +97,7 @@
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
-      <span class="mx-0.5 h-5 w-px bg-border" aria-hidden="true"></span>
+      <span class="mx-0.5 h-5 w-px bg-line" aria-hidden="true"></span>
       <button type="button" class="icon-btn" aria-pressed={ui.dockSplit} aria-label="2-up split" title="2-up split (⌥-click a tab to fill the right side)" onclick={() => ui.toggleDockSplit()}><Icon name="split" size={16} /></button>
       <button type="button" class="icon-btn" aria-pressed={ui.dockMode === "maximized"} aria-label="Maximize dock" title={ui.dockMode === "maximized" ? "Restore" : "Maximize"} onclick={() => ui.toggleDockMaximize()}><Icon name={ui.dockMode === "maximized" ? "minimize" : "maximize"} size={16} /></button>
       <button type="button" class="icon-btn" aria-label="Collapse dock (⌘J)" title="Collapse · ⌘J" onclick={() => ui.setDockMode("collapsed")}><Icon name="chevronDown" size={16} /></button>

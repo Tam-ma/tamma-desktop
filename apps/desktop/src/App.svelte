@@ -95,7 +95,7 @@
 
   {#if ui.notice}
     <div
-      class="fixed end-4 bottom-10 z-50 flex max-w-sm items-start gap-2 rounded-lg border px-3 py-2.5 text-xs shadow-xl {ui.notice.level === 'error' ? 'border-danger/50 bg-surface text-danger' : 'border-border bg-surface'}"
+      class="fixed end-4 bottom-10 z-50 flex max-w-sm items-start gap-2 rounded-lg border px-3 py-2.5 text-xs shadow-xl {ui.notice.level === 'error' ? 'border-danger/50 bg-surface text-danger' : 'border-line bg-surface'}"
       role={ui.notice.level === "error" ? "alert" : "status"}
     >
       <span class="flex-1">{ui.notice.message}</span>

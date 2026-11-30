@@ -30,7 +30,7 @@
 <AlertDialog.Root bind:open={ui.stopDaemonOpen} onOpenChange={() => (result = null)}>
   <AlertDialog.Portal>
     <AlertDialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
-    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[440px] max-w-[90vw] -translate-x-1/2 rounded-xl border border-border bg-surface p-5 shadow-2xl">
+    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[440px] max-w-[90vw] -translate-x-1/2 rounded-xl border border-line bg-surface p-5 shadow-2xl">
       <AlertDialog.Title class="flex items-center gap-2 text-base font-semibold"><span class="flex size-8 items-center justify-center rounded-lg bg-danger/12 text-danger"><Icon name="power" size={17} /></span>Stop the Tamma daemon?</AlertDialog.Title>
       <AlertDialog.Description class="mt-2 space-y-2 text-sm text-muted">
         <span class="block">This pauses <strong class="text-fg">all autonomous work</strong>, including work started from the CLI or mobile.</span>

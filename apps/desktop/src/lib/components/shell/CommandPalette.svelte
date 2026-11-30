@@ -89,21 +89,21 @@
         // Escape / selection returns focus to exactly where it was before ⌘K.
         if (ui.restoreFocus()) e.preventDefault();
       }}
-      class="fixed top-[15%] left-1/2 z-50 w-[560px] max-w-[90vw] -translate-x-1/2 overflow-hidden rounded-lg border border-border bg-surface shadow-2xl">
+      class="fixed top-[15%] left-1/2 z-50 w-[560px] max-w-[90vw] -translate-x-1/2 overflow-hidden rounded-lg border border-line bg-surface shadow-2xl">
       <Dialog.Title class="sr-only">Command palette</Dialog.Title>
       <Command.Root class="flex flex-col" label="Command palette" filter={(value, search) => fuzzyScore(search, value)}>
-        <Command.Input class="h-11 border-b border-border bg-transparent px-4 text-sm outline-none placeholder:text-muted" placeholder="Type a command, workflow, view or theme…" />
+        <Command.Input class="h-11 border-b border-line bg-transparent px-4 text-sm outline-none placeholder:text-muted" placeholder="Type a command, workflow, view or theme…" />
         <Command.List class="max-h-80 overflow-y-auto p-1">
           <Command.Viewport>
             <Command.Empty class="px-3 py-6 text-center text-xs text-muted">No matches.</Command.Empty>
             {#each groups as group (group)}
               <Command.Group>
-                <Command.GroupHeading class="px-3 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-muted uppercase">{group}</Command.GroupHeading>
+                <Command.GroupHeading class="px-3 pt-2 pb-1 text-2xs font-semibold text-muted">{group}</Command.GroupHeading>
                 <Command.GroupItems>
                   {#each items.filter((i) => i.group === group) as item (item.id)}
                     <Command.Item value={`${group} ${item.label}`} onSelect={() => run(item)} class="flex cursor-default items-center rounded px-3 py-1.5 text-sm data-selected:bg-raised">
                       <span>{item.label}</span>
-                      {#if item.hint}<span class="ml-auto font-mono text-[11px] text-muted">{item.hint}</span>{/if}
+                      {#if item.hint}<span class="ml-auto font-mono text-2xs text-muted">{item.hint}</span>{/if}
                     </Command.Item>
                   {/each}
                 </Command.GroupItems>

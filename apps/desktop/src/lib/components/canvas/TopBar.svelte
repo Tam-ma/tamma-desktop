@@ -31,7 +31,7 @@
   }
 </script>
 
-<header class="@container flex h-11 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b border-border bg-chrome px-3" aria-label="Thread top bar">
+<header class="@container flex h-11 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b border-line bg-chrome px-3" aria-label="Thread top bar">
   <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
     <span class="max-w-44 shrink-0 truncate text-[13px] font-semibold" title={project?.name}>{project?.name ?? "No project"}</span>
     {#if project?.branch}
@@ -39,7 +39,7 @@
         <Icon name="branch" size={13} class="shrink-0" />
         <span class="hidden max-w-36 truncate @[64rem]:inline">{project.branch}</span>
         {#if project.pr}
-          <span class="flex shrink-0 items-center gap-1 border-l border-border pl-1.5">
+          <span class="flex shrink-0 items-center gap-1 border-l border-line pl-1.5">
             <Icon name="pr" size={13} />PR #{project.pr.number}
             <span class={checksTone} role="img" aria-label="checks {project.pr.checks}"><Icon name={checksGlyph} size={13} stroke={2.25} /></span>
           </span>
@@ -48,7 +48,7 @@
     {/if}
     {#if live}
       <span
-        class="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium {live.state === 'connected' ? 'bg-ok/12 text-ok' : live.state === 'draining' ? 'bg-warn/15 text-warn' : 'bg-danger/12 text-danger'}"
+        class="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-2xs font-medium {live.state === 'connected' ? 'bg-ok/12 text-ok' : live.state === 'draining' ? 'bg-warn/15 text-warn' : 'bg-danger/12 text-danger'}"
         title={daemon.connection.note}
         data-testid="live-badge"
       >
@@ -70,7 +70,7 @@
       </button>
     {/if}
     <QuotaPill />
-    <div class="ml-0.5 flex shrink-0 items-center gap-0.5 border-l border-border pl-1.5" role="group" aria-label="Pane toggles">
+    <div class="ml-0.5 flex shrink-0 items-center gap-0.5 border-l border-line pl-1.5" role="group" aria-label="Pane toggles">
       <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Left nav · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>
       <button type="button" class="icon-btn" aria-pressed={ui.showDock} aria-label="Toggle sub-thread dock ({SHORTCUT_LABELS.toggleDock})" title="Bottom dock · {SHORTCUT_LABELS.toggleDock}" onclick={() => ui.toggleDock()}><Icon name="sbBottom" size={17} filled={ui.showDock} /></button>
       <button type="button" class="icon-btn" aria-pressed={ui.showRight} aria-label="Toggle right pane ({SHORTCUT_LABELS.toggleRight})" title="Inspector · {SHORTCUT_LABELS.toggleRight}" onclick={() => ui.toggleRight()}><Icon name="sbRight" size={17} filled={ui.showRight} /></button>

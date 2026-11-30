@@ -234,7 +234,7 @@
 
     <div class="flex flex-wrap items-center gap-2">
       {#if checkedLabel}
-        <span class="text-[11px] text-faint" data-testid="providers-checked-at">{checkedLabel}</span>
+        <span class="text-2xs text-faint" data-testid="providers-checked-at">{checkedLabel}</span>
       {/if}
       <button
         type="button"
@@ -321,10 +321,10 @@
 
       {#if detectedOnMachine.length > 0}
         <div
-          class="mt-4 w-full max-w-lg rounded-lg border border-border/70 bg-surface-2/60 p-3 text-left"
+          class="mt-4 w-full max-w-lg rounded-lg border border-line bg-surface-2/60 p-3 text-left"
           data-testid="detected-clis-summary"
         >
-          <p class="text-[11px] font-medium uppercase tracking-wide text-faint">Detected on this machine</p>
+          <p class="text-2xs font-medium text-faint">Detected on this machine</p>
           <div class="mt-2 flex flex-wrap gap-2">
             {#each detectedOnMachine as entry (entry.meta.driverKind)}
               {@const ver = getProviderVersionLabel(entry.detection?.version)}
@@ -332,7 +332,7 @@
                 <span class="inline-block size-1.5 rounded-full bg-ok"></span>
                 <span>{entry.meta.label}</span>
                 {#if ver}
-                  <span class="font-mono text-[10.5px] text-muted">{ver}</span>
+                  <span class="font-mono text-2xs text-muted">{ver}</span>
                 {/if}
               </span>
             {/each}
@@ -366,7 +366,7 @@
 
         <button
           type="button"
-          class="btn btn-sm btn-ghost mt-1 justify-start border border-dashed border-border/80 text-xs text-muted hover:border-border-strong hover:text-fg"
+          class="btn btn-sm btn-ghost mt-1 justify-start border border-dashed border-line text-xs text-muted hover:border-border hover:text-fg"
           disabled={daemonOffline}
           data-testid="list-add-provider-btn"
           onclick={() => (addOpen = true)}

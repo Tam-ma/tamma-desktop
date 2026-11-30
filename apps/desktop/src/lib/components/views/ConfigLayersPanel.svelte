@@ -62,33 +62,33 @@
 
 <section class="card p-4" aria-label="Layers and provenance" data-testid="config-layers">
   <div class="mb-2 flex items-center gap-2">
-    <h3 class="flex items-center gap-1.5 text-sm font-semibold"><Icon name="layers" size={14} class="text-accent" />Layers &amp; provenance</h3>
+    <h3 class="flex items-center gap-1.5 text-sm font-semibold"><Icon name="layers" size={14} class="text-faint" />Layers &amp; provenance</h3>
     <button type="button" class="icon-btn ml-auto" aria-label="Reload resolved config" onclick={() => void load()}><Icon name="refresh" size={13} /></button>
   </div>
-  <ol class="mb-2 flex flex-wrap items-center gap-1 text-[11px]" aria-label="Layer order, lowest first">
+  <ol class="mb-2 flex flex-wrap items-center gap-1 text-2xs" aria-label="Layer order, lowest first">
     {#each LAYERS as l, i (l)}
       <li class="chip !h-5 {resolved?.layers.includes(l) ? '' : 'text-faint line-through'}">{LAYER_LABEL[l]}</li>
       {#if i < LAYERS.length - 1}<li aria-hidden="true" class="text-faint">→</li>{/if}
     {/each}
   </ol>
-  {#if resolved}<p class="mb-2 text-[11px] text-faint">Generation {resolved.generation} · {resolved.valid ? "valid" : "invalid"}</p>{/if}
+  {#if resolved}<p class="mb-2 text-2xs text-faint">Generation {resolved.generation} · {resolved.valid ? "valid" : "invalid"}</p>{/if}
   <ul class="flex flex-col gap-1 text-xs" data-testid="provenance-list">
     {#each PROVENANCE_FIELDS as f (f.path)}
       {@const p = prov[f.path]}
       <li class="flex items-center gap-2">
         <span class="min-w-0 flex-1 truncate text-muted">{f.label}</span>
-        <span class="max-w-24 truncate font-mono text-[11px]">{p?.chain.at(-1)?.value ?? "—"}</span>
-        <span class="chip !h-5 text-[10px] {p?.winning === 'builtin' || !p?.winning ? 'text-faint' : 'border-accent/40 text-accent-2'}" title={p ? p.chain.map((c) => `${LAYER_LABEL[c.layer]}: ${c.value}`).join(" → ") : ""} data-testid="provenance-badge">{p?.winning ? LAYER_LABEL[p.winning] : "unset"}</span>
+        <span class="max-w-24 truncate font-mono text-2xs">{p?.chain.at(-1)?.value ?? "—"}</span>
+        <span class="chip !h-5 text-2xs {p?.winning === 'builtin' || !p?.winning ? 'text-faint' : 'border-accent/40 text-accent-2'}" title={p ? p.chain.map((c) => `${LAYER_LABEL[c.layer]}: ${c.value}`).join(" → ") : ""} data-testid="provenance-badge">{p?.winning ? LAYER_LABEL[p.winning] : "unset"}</span>
       </li>
     {/each}
   </ul>
-  <div class="mt-3 border-t border-border pt-3">
+  <div class="mt-3 border-t border-line pt-3">
     <button type="button" class="btn btn-sm" disabled={validating || !toml} onclick={() => void validate()}><Icon name="shield" size={13} />Validate with tammad</button>
     {#if validation}
       {#if validation.valid && validation.diagnostics.length === 0}
-        <p class="mt-1.5 text-[11.5px] text-ok" data-testid="daemon-validation">tammad accepts this config</p>
+        <p class="mt-1.5 text-xs text-ok" data-testid="daemon-validation">tammad accepts this config</p>
       {:else}
-        <ul class="mt-1.5 space-y-0.5 text-[11.5px]" data-testid="daemon-validation">
+        <ul class="mt-1.5 space-y-0.5 text-xs" data-testid="daemon-validation">
           {#each validation.diagnostics as d, i (i)}
             <li class="flex gap-2 {d.severity === 'error' ? 'text-danger' : 'text-warn'}"><span class="font-mono text-faint">{d.line ? `L${d.line}` : "—"}</span><span>{d.path ? `${d.path}: ` : ""}{d.message}</span></li>
           {/each}
@@ -96,27 +96,27 @@
       {/if}
     {/if}
   </div>
-  {#if error}<p class="mt-2 text-[11.5px] text-warn" role="alert">{error}</p>{/if}
+  {#if error}<p class="mt-2 text-xs text-warn" role="alert">{error}</p>{/if}
 </section>
 
 <section class="card p-4" aria-label="Dry-run routing" data-testid="dry-run">
-  <h3 class="mb-2 flex items-center gap-1.5 text-sm font-semibold"><Icon name="route" size={14} class="text-accent" />Dry-run routing</h3>
+  <h3 class="mb-2 flex items-center gap-1.5 text-sm font-semibold"><Icon name="route" size={14} class="text-faint" />Dry-run routing</h3>
   <div class="flex items-center gap-2">
-    <select class="field !h-7 !w-auto !py-0 text-[12px]" bind:value={simRole} aria-label="Role to simulate">
+    <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={simRole} aria-label="Role to simulate">
       <option value="coder">coder</option><option value="reviewer">reviewer</option><option value="planner">planner</option>
     </select>
     <button type="button" class="btn btn-sm" onclick={() => void simulate()}>Simulate</button>
   </div>
   {#if sim && current}
     <div class="mt-2 rounded-lg bg-surface-2 p-2 text-xs" data-testid="dry-run-step">
-      <p class="text-[11px] text-faint">Step {simStep + 1} of {sim.steps.length} · position {current.position}</p>
-      <p class="font-medium">{current.account} <span class="font-mono text-[11px] text-muted">{current.model}</span></p>
+      <p class="text-2xs text-faint">Step {simStep + 1} of {sim.steps.length} · position {current.position}</p>
+      <p class="font-medium">{current.account} <span class="font-mono text-2xs text-muted">{current.model}</span></p>
       <p class={current.chosen ? "text-accent-2" : current.eligible ? "text-ok" : "text-faint"}>{current.chosen ? "Selected — routing stops here" : current.eligible ? "Eligible" : `Skipped: ${current.reasons.join(", ") || "excluded"}`}</p>
     </div>
     <div class="mt-2 flex gap-1.5">
       <button type="button" class="btn btn-sm" disabled={simStep === 0} onclick={() => (simStep -= 1)}>Back</button>
       <button type="button" class="btn btn-sm" disabled={simStep >= sim.steps.length - 1} onclick={() => (simStep += 1)}>Next step</button>
-      <span class="ml-auto self-center text-[11px] text-faint">{sim.status}</span>
+      <span class="ml-auto self-center text-2xs text-faint">{sim.status}</span>
     </div>
   {/if}
 </section>

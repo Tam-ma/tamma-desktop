@@ -98,7 +98,7 @@
   const glyph = (s: string): "check" | "x" | "circleDashed" => (s === "passing" ? "check" : s === "failing" ? "x" : "circleDashed");
 </script>
 
-<div class="min-h-0 flex-1 overflow-y-auto p-3 text-[12px]" data-testid="pr-panel">
+<div class="min-h-0 flex-1 overflow-y-auto p-3 text-xs" data-testid="pr-panel">
   {#if !repo}
     <p class="text-faint">This project's PR link doesn't name a forge repository, so live PR status is unavailable.</p>
   {:else}
@@ -108,11 +108,11 @@
     </div>
     {#if error}<p class="mt-1 text-danger" role="alert">{error}</p>{/if}
     {#if pr}
-      <p class="mt-0.5 font-mono text-[11px] text-faint">{pr.headRef} → {pr.baseRef} · {headSha.slice(0, 7)}{pr.stale ? " · stale" : ""}</p>
+      <p class="mt-0.5 font-mono text-2xs text-faint">{pr.headRef} → {pr.baseRef} · {headSha.slice(0, 7)}{pr.stale ? " · stale" : ""}</p>
       {#if pr.blockers.length}
         <ul class="mt-2 flex flex-wrap gap-1" aria-label="Merge blockers">
           {#each pr.blockers as bl (bl)}
-            <li class="chip !h-5 text-[10.5px] text-warn">{bl}</li>
+            <li class="chip !h-5 text-2xs text-warn">{bl}</li>
           {/each}
         </ul>
       {/if}
@@ -124,7 +124,7 @@
         <li class="flex items-center gap-2 rounded px-1.5 py-0.5">
           <span class={tone(c.state)}><Icon name={glyph(c.state)} size={13} stroke={2.25} /></span>
           <span class="min-w-0 flex-1 truncate">{c.name}</span>
-          {#if c.attempt > 1}<span class="text-[10.5px] text-faint">attempt {c.attempt}</span>{/if}
+          {#if c.attempt > 1}<span class="text-2xs text-faint">attempt {c.attempt}</span>{/if}
         </li>
       {:else}
         <li class="text-faint">No checks reported.</li>
@@ -136,36 +136,36 @@
       <ol class="flex flex-col gap-0.5" data-testid="stack-layers" aria-label="Stack layers, base first">
         {#each stack.layers as l, i (l.branch)}
           <li class="flex items-center gap-2 rounded px-1.5 py-0.5">
-            <span class="w-4 text-right font-mono text-[10.5px] text-faint">{i + 1}</span>
-            <span class="min-w-0 flex-1 truncate font-mono text-[11px]">{l.branch}</span>
-            {#if l.number !== null}<span class="text-[11px] text-muted">#{l.number} {l.state}</span>{/if}
-            {#if l.needsRestack}<span class="chip !h-5 text-[10px] text-warn">needs restack</span>{/if}
+            <span class="w-4 text-right font-mono text-2xs text-faint">{i + 1}</span>
+            <span class="min-w-0 flex-1 truncate font-mono text-2xs">{l.branch}</span>
+            {#if l.number !== null}<span class="text-2xs text-muted">#{l.number} {l.state}</span>{/if}
+            {#if l.needsRestack}<span class="chip !h-5 text-2xs text-warn">needs restack</span>{/if}
           </li>
         {/each}
       </ol>
-      <p class="mt-1 text-[11px] text-faint">Health: {stack.health.replace(/_/g, " ")}</p>
+      <p class="mt-1 text-2xs text-faint">Health: {stack.health.replace(/_/g, " ")}</p>
     {:else}
       <p class="text-faint">{stackError ? `No stack for this branch (${stackError}).` : "Reading stack…"}</p>
     {/if}
 
     <h4 class="eyebrow mt-3 mb-1">Review comments</h4>
     <form class="grid grid-cols-[1fr_4rem] gap-1.5" onsubmit={addComment} aria-label="Add review comment">
-      <input class="field font-mono text-[11.5px]" placeholder="path/to/file.ts" bind:value={path} aria-label="Comment file path" />
-      <input class="field text-[11.5px]" placeholder="line" inputmode="numeric" bind:value={line} aria-label="Comment line" />
-      <textarea class="field col-span-2 min-h-14 text-[12px]" placeholder="Comment" bind:value={body} aria-label="Comment body"></textarea>
+      <input class="field font-mono text-xs" placeholder="path/to/file.ts" bind:value={path} aria-label="Comment file path" />
+      <input class="field text-xs" placeholder="line" inputmode="numeric" bind:value={line} aria-label="Comment line" />
+      <textarea class="field col-span-2 min-h-14 text-xs" placeholder="Comment" bind:value={body} aria-label="Comment body"></textarea>
       <button type="submit" class="btn btn-sm col-span-2 justify-center" disabled={!headSha}>Add comment on {headSha ? headSha.slice(0, 7) : "…"}</button>
     </form>
     {#if comments.length}
       <ul class="mt-2 flex flex-col gap-1" data-testid="review-comments">
         {#each comments as c (c.id)}
-          <li class="rounded-md border border-border px-2 py-1 {isStale(c, headSha) ? 'text-muted' : ''}" data-testid="review-comment" data-stale={isStale(c, headSha) || undefined}>
-            <p class="flex items-center gap-2 font-mono text-[10.5px] text-faint">{c.path}:{c.line} · {c.sha.slice(0, 7)}{#if isStale(c, headSha)}<span class="text-warn">stale — head moved</span>{/if}</p>
+          <li class="rounded-md border border-line px-2 py-1 {isStale(c, headSha) ? 'text-muted' : ''}" data-testid="review-comment" data-stale={isStale(c, headSha) || undefined}>
+            <p class="flex items-center gap-2 font-mono text-2xs text-faint">{c.path}:{c.line} · {c.sha.slice(0, 7)}{#if isStale(c, headSha)}<span class="text-warn">stale — head moved</span>{/if}</p>
             <p>{c.body}</p>
           </li>
         {/each}
       </ul>
-      <textarea class="field mt-2 min-h-12 text-[12px]" placeholder="Review summary (optional)" bind:value={summary} aria-label="Review summary"></textarea>
-      <label class="mt-1.5 flex items-center gap-2 text-[11.5px] text-muted"><input type="checkbox" bind:checked={confirm} /> Post {ready.length} comment{ready.length === 1 ? "" : "s"} to the forge as me</label>
+      <textarea class="field mt-2 min-h-12 text-xs" placeholder="Review summary (optional)" bind:value={summary} aria-label="Review summary"></textarea>
+      <label class="mt-1.5 flex items-center gap-2 text-xs text-muted"><input type="checkbox" bind:checked={confirm} /> Post {ready.length} comment{ready.length === 1 ? "" : "s"} to the forge as me</label>
       <button type="button" class="btn btn-sm btn-primary mt-1.5" disabled={!confirm || posting || ready.length === 0} onclick={() => void post()}>{posting ? "Posting…" : "Post review"}</button>
     {/if}
     {#if postMsg}<p class="mt-1.5 {postMsg.ok ? 'text-ok' : 'text-danger'}" role={postMsg.ok ? "status" : "alert"}>{postMsg.text}</p>{/if}

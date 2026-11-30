@@ -242,10 +242,10 @@
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-black/55" />
     <Dialog.Content
-      class="fixed top-1/2 left-1/2 z-50 flex max-h-[88vh] w-[620px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-surface shadow-2xl"
+      class="fixed top-1/2 left-1/2 z-50 flex max-h-[88vh] w-[620px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-2xl"
       data-testid="add-provider-dialog"
     >
-      <div class="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+      <div class="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
         <div>
           <Dialog.Title class="text-base font-semibold text-fg">Add provider</Dialog.Title>
           <Dialog.Description class="mt-0.5 text-xs text-muted">
@@ -257,7 +257,7 @@
         </Dialog.Close>
       </div>
 
-      <div class="border-b border-border/70 px-5 py-3">
+      <div class="border-b border-line px-5 py-3">
         <AddProviderInstanceWizardSteps
           currentStep={step}
           summaries={stepSummaries}
@@ -288,7 +288,7 @@
                   data-testid="wizard-driver-{item.driverKind}"
                   class="flex flex-col items-start gap-1.5 rounded-lg border p-3 text-left transition-colors {isSelected
                     ? 'border-accent bg-surface-2 ring-1 ring-accent/40'
-                    : 'border-border bg-bg/40 hover:border-border-strong hover:bg-hover'}"
+                    : 'border-line bg-bg/40 hover:border-border hover:bg-hover'}"
                   onclick={() => {
                     selectedDriver = item.driverKind;
                     error = null;
@@ -296,13 +296,13 @@
                 >
                   <div class="flex w-full items-center gap-2">
                     <span
-                      class="flex size-6 shrink-0 items-center justify-center rounded text-[10.5px] font-semibold"
+                      class="flex size-6 shrink-0 items-center justify-center rounded text-2xs font-semibold"
                       style="background-color: {item.defaultAccent}22; color: {item.defaultAccent};"
                     >
                       {item.shortLabel.slice(0, 2).toUpperCase()}
                     </span>
                     <span class="text-xs font-semibold text-fg">{item.label}</span>
-                    <span class="ms-auto flex items-center gap-1 text-[10.5px]">
+                    <span class="ms-auto flex items-center gap-1 text-2xs">
                       {#if det?.installed}
                         <span class="inline-block size-1.5 rounded-full bg-ok"></span>
                         <span class="font-mono text-ok">{ver ?? "Installed"}</span>
@@ -314,7 +314,7 @@
                       {/if}
                     </span>
                   </div>
-                  <p class="text-[11.5px] leading-snug text-muted">{item.summary}</p>
+                  <p class="text-xs leading-snug text-muted">{item.summary}</p>
                 </button>
               {/each}
             </div>
@@ -343,7 +343,7 @@
                         data-testid="wizard-driver-{item.driverKind}"
                         class="flex flex-col items-start gap-1.5 rounded-lg border p-3 text-left transition-colors {isSelected
                           ? 'border-accent bg-surface-2 ring-1 ring-accent/40'
-                          : 'border-border bg-bg/40 hover:border-border-strong hover:bg-hover'}"
+                          : 'border-line bg-bg/40 hover:border-border hover:bg-hover'}"
                         onclick={() => {
                           selectedDriver = item.driverKind;
                           error = null;
@@ -351,13 +351,13 @@
                       >
                         <div class="flex w-full items-center gap-2">
                           <span
-                            class="flex size-6 shrink-0 items-center justify-center rounded text-[10.5px] font-semibold"
+                            class="flex size-6 shrink-0 items-center justify-center rounded text-2xs font-semibold"
                             style="background-color: {item.defaultAccent}22; color: {item.defaultAccent};"
                           >
                             {item.shortLabel.slice(0, 2).toUpperCase()}
                           </span>
                           <span class="text-xs font-semibold text-fg">{item.label}</span>
-                          <span class="ms-auto flex items-center gap-1 text-[10.5px]">
+                          <span class="ms-auto flex items-center gap-1 text-2xs">
                             {#if det?.installed}
                               <span class="inline-block size-1.5 rounded-full bg-ok"></span>
                               <span class="font-mono text-ok">{ver ?? "Installed"}</span>
@@ -366,7 +366,7 @@
                             {/if}
                           </span>
                         </div>
-                        <p class="text-[11.5px] leading-snug text-muted">{item.summary}</p>
+                        <p class="text-xs leading-snug text-muted">{item.summary}</p>
                       </button>
                     {/each}
                   </div>
@@ -374,14 +374,14 @@
               </div>
             {/if}
 
-            <p class="text-[11.5px] text-faint">
+            <p class="text-xs text-faint">
               You can add multiple instances of the same provider (for example, separate personal and work accounts).
             </p>
           </div>
         {:else if step === 1}
           <div class="flex flex-col gap-4" data-testid="wizard-panel-setup">
             <!-- Binary detection -->
-            <div class="flex flex-col gap-2 rounded-lg border border-border bg-surface-2 p-3">
+            <div class="flex flex-col gap-2 rounded-lg border border-line bg-surface-2 p-3">
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2 text-xs">
                   <span
@@ -401,7 +401,7 @@
                 </div>
                 <button
                   type="button"
-                  class="btn btn-sm btn-ghost !h-6 text-[11px]"
+                  class="btn btn-sm btn-ghost !h-6 text-2xs"
                   disabled={probingBinary}
                   data-testid="wizard-detect-btn"
                   onclick={() => void probeSelected(draft.binaryPath)}
@@ -410,15 +410,15 @@
                 </button>
               </div>
               {#if activeDetection?.binaryPath}
-                <p class="truncate font-mono text-[11px] text-muted">{activeDetection.binaryPath}</p>
+                <p class="truncate font-mono text-2xs text-muted">{activeDetection.binaryPath}</p>
               {:else if activeDetection && !activeDetection.installed}
-                <p class="text-[11.5px] text-muted">
+                <p class="text-xs text-muted">
                   Install <code class="font-mono text-fg">{selectedMeta.defaultBinary}</code> or enter its full path below. You can still finish adding this instance now.
                 </p>
               {/if}
 
               <label class="mt-1 flex flex-col gap-1 text-xs">
-                <span class="text-[11px] font-medium text-muted">CLI binary path (optional override)</span>
+                <span class="text-2xs font-medium text-muted">CLI binary path (optional override)</span>
                 <input
                   type="text"
                   class="field !h-8 font-mono text-xs"
@@ -434,7 +434,7 @@
             <!-- Identity -->
             <div class="flex flex-wrap items-end gap-3">
               <div class="flex flex-col gap-1">
-                <span class="text-[11px] font-medium text-muted">Accent</span>
+                <span class="text-2xs font-medium text-muted">Accent</span>
                 <ProviderAccentColorPicker
                   displayName={draft.label || selectedMeta.label}
                   value={draft.accentColor}
@@ -443,7 +443,7 @@
               </div>
 
               <label class="flex min-w-48 flex-1 flex-col gap-1 text-xs">
-                <span class="text-[11px] font-medium text-muted">Display name</span>
+                <span class="text-2xs font-medium text-muted">Display name</span>
                 <input
                   type="text"
                   class="field !h-8 text-xs"
@@ -456,7 +456,7 @@
             </div>
 
             <label class="flex flex-col gap-1 text-xs">
-              <span class="text-[11px] font-medium text-muted">Instance ID</span>
+              <span class="text-2xs font-medium text-muted">Instance ID</span>
               <input
                 type="text"
                 class="field !h-8 font-mono text-xs"
@@ -466,9 +466,9 @@
                 oninput={(e) => patchDraft({ instanceIdOverride: e.currentTarget.value })}
               />
               {#if instanceIdError}
-                <span class="text-[11px] text-danger">{instanceIdError}</span>
+                <span class="text-2xs text-danger">{instanceIdError}</span>
               {:else}
-                <span class="text-[11px] text-faint">
+                <span class="text-2xs text-faint">
                   Used to isolate this provider's profile and settings on disk.
                 </span>
               {/if}
@@ -491,7 +491,7 @@
         {/if}
       </div>
 
-      <div class="flex items-center justify-between gap-2 border-t border-border px-5 py-3">
+      <div class="flex items-center justify-between gap-2 border-t border-line px-5 py-3">
         {#if step === 0}
           <button type="button" class="btn btn-sm btn-ghost" onclick={() => (open = false)}>Cancel</button>
           <button
@@ -514,7 +514,7 @@
             {creating ? "Adding…" : "Add & sign in"}
           </button>
         {:else}
-          <span class="text-[11px] text-faint">You can also sign in or switch accounts later from Settings → Providers.</span>
+          <span class="text-2xs text-faint">You can also sign in or switch accounts later from Settings → Providers.</span>
           <button
             type="button"
             class="btn btn-sm btn-primary"

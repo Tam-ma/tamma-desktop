@@ -48,7 +48,7 @@
 
 {#if view && meta}
   <section class="flex h-full min-h-0 flex-col bg-bg" aria-label={meta.title} data-testid="global-view" data-view={view}>
-    <div class="flex shrink-0 items-center gap-3 border-b border-border px-5 py-3">
+    <div class="flex shrink-0 items-center gap-3 border-b border-line px-5 py-3">
       <span class="flex size-9 items-center justify-center rounded-lg bg-raised text-accent"><Icon name={meta.icon} size={20} /></span>
       <div class="min-w-0 flex-1">
         <h1 class="text-base leading-tight font-semibold">{meta.title}</h1>

@@ -152,8 +152,8 @@
 
 {#snippet diffRow(r: DiffRow)}
   {#if r.kind === "file"}
-    <div class="flex h-8 items-center gap-2 border-y border-border bg-surface-2 px-3 font-sans text-xs">
-      <span class="w-4 text-center font-mono text-[10px] font-bold text-muted">{FILE_STATUS[r.file.status]}</span>
+    <div class="flex h-8 items-center gap-2 border-y border-line bg-surface-2 px-3 font-sans text-xs">
+      <span class="w-4 text-center font-mono text-2xs font-bold text-muted">{FILE_STATUS[r.file.status]}</span>
       <span class="min-w-0 flex-1 truncate font-mono font-medium" title={r.file.path}>{r.file.path}</span>
       <span class="text-ok">+{r.file.additions}</span><span class="text-danger">−{r.file.deletions}</span>
     </div>
@@ -171,7 +171,7 @@
 
 <aside class="flex h-full min-h-0 flex-col bg-surface" aria-label="Preview and decisions pane" data-testid="right-pane">
   <Tabs.Root value={ui.rightTab} onValueChange={(v) => ui.setRightTab(v as RightTab)} class="flex min-h-0 flex-1 flex-col">
-    <Tabs.List class="grid h-11 shrink-0 grid-cols-4 gap-1 border-b border-border px-1.5 py-1.5">
+    <Tabs.List class="grid h-11 shrink-0 grid-cols-4 gap-1 border-b border-line px-1.5 py-1.5">
       {#each TABS as tab (tab.id)}
         <Tabs.Trigger
           value={tab.id}
@@ -186,14 +186,14 @@
       {/each}
     </Tabs.List>
 
-    <div class="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3 text-xs text-muted">
+    <div class="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3 text-xs text-muted">
       <label class="flex cursor-pointer items-center gap-2" title="Slide this pane in automatically when orc needs your attention">
         <button
           type="button"
           role="switch"
           aria-checked={ui.autoOpen}
           aria-label="Auto-open"
-          class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {ui.autoOpen ? 'bg-accent' : 'bg-raised ring-1 ring-border-strong'}"
+          class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {ui.autoOpen ? 'bg-accent' : 'bg-raised ring-1 ring-border'}"
           onclick={() => ui.setAutoOpen(!ui.autoOpen)}
         >
           <span class="block size-3 rounded-full {ui.autoOpen ? 'bg-on-accent' : 'bg-fg'} shadow transition-transform {ui.autoOpen ? 'translate-x-3.5' : 'translate-x-0.5'}"></span>
@@ -204,7 +204,7 @@
         Open Externally ↗
       </button>
     </div>
-    {#if externalError}<p class="border-b border-border bg-danger/10 px-3 py-1.5 text-xs text-danger" role="alert">{externalError}</p>{/if}
+    {#if externalError}<p class="border-b border-line bg-danger/10 px-3 py-1.5 text-xs text-danger" role="alert">{externalError}</p>{/if}
 
     <!-- Lawh ---------------------------------------------------------------->
     <Tabs.Content value="lawh" class="min-h-0 flex-1 overflow-y-auto p-3">
@@ -229,25 +229,25 @@
 
     <!-- Browser ------------------------------------------------------------->
     <Tabs.Content value="browser" class="flex min-h-0 flex-1 flex-col">
-      <form class="flex shrink-0 items-center gap-1.5 border-b border-border p-2" onsubmit={commitUrl}>
-        <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-border bg-bg px-2 focus-within:border-accent">
+      <form class="flex shrink-0 items-center gap-1.5 border-b border-line p-2" onsubmit={commitUrl}>
+        <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line bg-bg px-2 focus-within:border-accent">
           <Icon name="globe" size={13} class="shrink-0 text-faint" />
           <input class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" aria-label="Preview URL" placeholder="localhost:5173" bind:value={urlDraft} spellcheck="false" autocomplete="off" />
         </div>
         <button type="submit" class="icon-btn" aria-label="Load URL" title="Load"><Icon name="arrowRight" size={16} /></button>
       </form>
-      <div class="flex shrink-0 items-center gap-1 border-b border-border px-2 py-1.5" role="group" aria-label="Device preset">
+      <div class="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5" role="group" aria-label="Device preset">
         {#each DEVICES as d (d.id)}
           <button type="button" class="icon-btn" aria-pressed={device === d.id} aria-label={d.label} title="{d.label} · {d.w}" onclick={() => (device = d.id)}><Icon name={d.icon} size={16} /></button>
         {/each}
         {#if daemon.state.preview}
-          <span class="ml-auto flex items-center gap-1.5 text-[11px] {daemon.state.preview.status === 'ready' ? 'text-ok' : 'text-warn'}">
+          <span class="ml-auto flex items-center gap-1.5 text-2xs {daemon.state.preview.status === 'ready' ? 'text-ok' : 'text-warn'}">
             <span class="size-1.5 rounded-full bg-current"></span>dev server :{daemon.state.preview.port} · {daemon.state.preview.status}
           </span>
         {/if}
       </div>
       <div class="flex min-h-0 flex-1 justify-center overflow-auto bg-bg p-3">
-        <div class="flex h-full max-w-full flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border-strong bg-surface p-6 text-center text-xs text-muted" style:width={deviceWidth} data-testid="browser-frame">
+        <div class="flex h-full max-w-full flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-surface p-6 text-center text-xs text-muted" style:width={deviceWidth} data-testid="browser-frame">
           <Icon name={DEVICES.find((d) => d.id === device)?.icon ?? "monitor"} size={30} class="text-faint" />
           {#if browserUrl}
             <p class="max-w-full truncate font-mono text-fg" title={browserUrl}>{browserUrl}</p>
@@ -272,11 +272,11 @@
           </div>
           <span class="chip {sim.status === 'booted' ? 'border-ok/40 bg-ok/10 text-ok' : sim.status === 'booting' ? 'border-warn/40 bg-warn/10 text-warn' : 'text-muted'}">{sim.status}</span>
         </div>
-        <div class="mx-auto mt-4 flex aspect-[9/19] w-48 flex-col items-center justify-center gap-2 rounded-[2rem] border-4 border-border-strong bg-bg p-4 text-center text-[11px] text-muted" data-testid="simulator-frame">
+        <div class="mx-auto mt-4 flex aspect-[9/19] w-48 flex-col items-center justify-center gap-2 rounded-[2rem] border-4 border-border bg-bg p-4 text-center text-2xs text-muted" data-testid="simulator-frame">
           <Icon name="smartphone" size={24} class="text-faint" />
           {sim.status === "booted" ? "60fps mirroring is not available in this build. Open Externally hands the booted device to Simulator.app." : "Waiting for the device to boot…"}
         </div>
-        {#if sim.platform !== "ios"}<p class="mt-3 text-center text-[11px] text-muted">Open Externally is available for the iOS Simulator only.</p>{/if}
+        {#if sim.platform !== "ios"}<p class="mt-3 text-center text-2xs text-muted">Open Externally is available for the iOS Simulator only.</p>{/if}
       {:else}
         <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
           <Icon name="smartphone" size={26} class="text-faint" />
@@ -288,16 +288,16 @@
     <!-- Diff / PR ----------------------------------------------------------->
     <Tabs.Content value="diff" class="flex min-h-0 flex-1 flex-col">
       {#if pr}
-        <div class="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-xs" data-testid="pr-card">
-          <Icon name="pr" size={15} class="text-accent" />
+        <div class="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2 text-xs" data-testid="pr-card">
+          <Icon name="pr" size={15} class="text-faint" />
           <span class="font-semibold">PR #{pr.number}</span>
-          <span class="chip !h-5 text-[10px]">{pr.state}</span>
+          <span class="chip !h-5 text-2xs">{pr.state}</span>
           <span class="ml-auto flex items-center gap-1 {pr.checks === 'passing' ? 'text-ok' : pr.checks === 'failing' ? 'text-danger' : 'text-warn'}">
             <Icon name={pr.checks === "passing" ? "check" : pr.checks === "failing" ? "x" : "circleDashed"} size={13} stroke={2.25} />checks {pr.checks}
           </span>
         </div>
       {/if}
-      <div class="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5">
+      <div class="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5">
         <div class="seg" role="tablist" aria-label="Diff views">
           <button type="button" role="tab" aria-selected={diffView === "turn"} onclick={() => (diffView = "turn")}>Turn</button>
           <button type="button" role="tab" aria-selected={diffView === "checkpoints"} onclick={() => (diffView = "checkpoints")}>Checkpoints</button>
@@ -310,9 +310,9 @@
         <PrPanel repo={repoOf(pr.url)} number={pr.number} stackId={daemon.state.activeProjectId ?? "default"} />
       {:else}
         {#if diff && totals}
-          <div class="shrink-0 border-b border-border px-3 py-2">
+          <div class="shrink-0 border-b border-line px-3 py-2">
             <p class="flex items-center gap-2 text-xs">
-              <span class="chip !h-5 text-[10px] uppercase">{diff.scope}</span>
+              <span class="chip !h-5 text-2xs uppercase">{diff.scope}</span>
               <span class="min-w-0 flex-1 truncate font-medium" title={diff.label}>{diff.label}</span>
               <span class="text-ok">+{totals.add}</span><span class="text-danger">−{totals.del}</span>
             </p>
@@ -325,7 +325,7 @@
               {/each}
             </div>
           </div>
-          <VirtualStream items={diffRows} row={diffRow} label="Diff hunks" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-[11px] leading-5" testId="diff-viewer" />
+          <VirtualStream items={diffRows} row={diffRow} label="Diff hunks" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-2xs leading-5" testId="diff-viewer" />
         {:else}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="fileDiff" size={26} class="text-faint" />

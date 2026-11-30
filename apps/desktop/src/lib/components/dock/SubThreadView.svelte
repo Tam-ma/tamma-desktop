@@ -31,7 +31,7 @@
 </script>
 
 <div class="flex h-full min-h-0 flex-col" data-testid="subthread-view" data-subthread={sub.id}>
-  <div class="flex h-8 items-center gap-2 border-b border-border px-3 text-[11px] text-muted">
+  <div class="flex h-8 items-center gap-2 border-b border-line px-3 text-2xs text-muted">
     <span class="font-semibold text-fg">@{sub.agent}</span>
     <span class="min-w-0 truncate">{sub.title}</span>
     <span class="ml-auto shrink-0">{sub.status === "waiting" ? "waiting on you" : sub.status}</span>
@@ -56,5 +56,5 @@
     />
     <button type="submit" aria-label="Send to @{sub.agent}" class="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-steer/15 px-3 text-xs font-medium text-steer hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim()}><Icon name="send" size={13} />Send</button>
   </form>
-  {#if error}<p class="px-3 pb-1 text-[11px] text-danger" role="alert">{error}</p>{/if}
+  {#if error}<p class="px-3 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
 </div>

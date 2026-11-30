@@ -93,42 +93,42 @@
 <Dialog.Root open={row !== null} onOpenChange={(o) => !o && onClose()}>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-black/40" />
-    <Dialog.Content class="fixed top-0 right-0 z-50 flex h-full w-[420px] max-w-[94vw] flex-col border-l border-border bg-pop shadow-2xl" data-testid="model-drawer">
+    <Dialog.Content class="fixed top-0 right-0 z-50 flex h-full w-[420px] max-w-[94vw] flex-col border-l border-line bg-pop shadow-2xl" data-testid="model-drawer">
       {#if row}
-        <div class="flex items-center gap-2 border-b border-border px-4 py-3">
+        <div class="flex items-center gap-2 border-b border-line px-4 py-3">
           <Dialog.Title class="min-w-0 flex-1">
-            <span class="block text-[11px] text-faint">{row.providers.join(" · ")}</span>
-            <span class="block truncate font-mono text-[13.5px] font-semibold">{row.model}</span>
+            <span class="block text-2xs text-faint">{row.providers.join(" · ")}</span>
+            <span class="block truncate font-mono text-sm font-semibold">{row.model}</span>
           </Dialog.Title>
           <Dialog.Close class="icon-btn" aria-label="Close model details"><Icon name="x" size={15} /></Dialog.Close>
         </div>
-        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[12.5px]">
+        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13px]">
           <div class="grid grid-cols-3 gap-2">
-            <div class="rounded-lg bg-surface-2 p-2"><p class="text-[11px] text-faint">Tokens</p><p class="font-semibold tabular-nums">{fmtTokens(row.tokens)}</p></div>
-            <div class="rounded-lg bg-surface-2 p-2"><p class="text-[11px] text-faint">Cache hit</p><p class="font-semibold tabular-nums" data-testid="model-cache-hit">{fmtPct(row.cacheHitRate)}</p></div>
-            <div class="rounded-lg bg-surface-2 p-2"><p class="text-[11px] text-faint">Per 1M tokens</p><p class="font-semibold tabular-nums" data-testid="model-cost-per-m">{row.costPerM === null ? "unpriced" : fmtUsd(row.costPerM)}</p></div>
+            <div class="rounded-lg bg-surface-2 p-2"><p class="text-2xs text-faint">Tokens</p><p class="font-semibold tabular-nums">{fmtTokens(row.tokens)}</p></div>
+            <div class="rounded-lg bg-surface-2 p-2"><p class="text-2xs text-faint">Cache hit</p><p class="font-semibold tabular-nums" data-testid="model-cache-hit">{fmtPct(row.cacheHitRate)}</p></div>
+            <div class="rounded-lg bg-surface-2 p-2"><p class="text-2xs text-faint">Per 1M tokens</p><p class="font-semibold tabular-nums" data-testid="model-cost-per-m">{row.costPerM === null ? "unpriced" : fmtUsd(row.costPerM)}</p></div>
           </div>
-          {#if row.mappedFrom.length}<p class="mt-2 text-[11.5px] text-faint">Includes {row.mappedFrom.join(", ")} (mapped)</p>{/if}
+          {#if row.mappedFrom.length}<p class="mt-2 text-xs text-faint">Includes {row.mappedFrom.join(", ")} (mapped)</p>{/if}
           <div class="mt-3"><TrendChart {points} label="{row.model} trend" /></div>
 
-          <form class="mt-4 rounded-xl border border-border p-3" onsubmit={save} aria-label="Set custom price for {row.model}">
+          <form class="mt-4 rounded-xl border border-line p-3" onsubmit={save} aria-label="Set custom price for {row.model}">
             <div class="mb-2 flex items-center gap-2">
-              <h4 class="text-[12.5px] font-semibold">Set custom price</h4>
-              <span class="chip !h-5 text-[10px] {current?.source === 'custom' ? 'border-accent/50 text-accent-2' : current?.source === 'unpriced' ? 'border-warn/40 text-warn' : ''}">{current?.source ?? "—"}</span>
+              <h4 class="text-[13px] font-semibold">Set custom price</h4>
+              <span class="chip !h-5 text-2xs {current?.source === 'custom' ? 'border-accent/50 text-accent-2' : current?.source === 'unpriced' ? 'border-warn/40 text-warn' : ''}">{current?.source ?? "—"}</span>
             </div>
-            <p class="mb-2 text-[11px] text-faint">USD per 1M tokens. Blank cache rates use the input rate; enter 0 for free tokens.</p>
+            <p class="mb-2 text-2xs text-faint">USD per 1M tokens. Blank cache rates use the input rate; enter 0 for free tokens.</p>
             <div class="grid grid-cols-2 gap-2">
-              <label class="text-[11px] text-muted">Input<input class="field mt-0.5" inputmode="decimal" bind:value={input} aria-label="Input USD per 1M" /></label>
-              <label class="text-[11px] text-muted">Output<input class="field mt-0.5" inputmode="decimal" bind:value={output} aria-label="Output USD per 1M" /></label>
-              <label class="text-[11px] text-muted">Cache read<input class="field mt-0.5" inputmode="decimal" bind:value={cacheRead} placeholder="= input" aria-label="Cache read USD per 1M" /></label>
-              <label class="text-[11px] text-muted">Cache write<input class="field mt-0.5" inputmode="decimal" bind:value={cacheWrite} placeholder="= input" aria-label="Cache write USD per 1M" /></label>
+              <label class="text-2xs text-muted">Input<input class="field mt-0.5" inputmode="decimal" bind:value={input} aria-label="Input USD per 1M" /></label>
+              <label class="text-2xs text-muted">Output<input class="field mt-0.5" inputmode="decimal" bind:value={output} aria-label="Output USD per 1M" /></label>
+              <label class="text-2xs text-muted">Cache read<input class="field mt-0.5" inputmode="decimal" bind:value={cacheRead} placeholder="= input" aria-label="Cache read USD per 1M" /></label>
+              <label class="text-2xs text-muted">Cache write<input class="field mt-0.5" inputmode="decimal" bind:value={cacheWrite} placeholder="= input" aria-label="Cache write USD per 1M" /></label>
             </div>
-            <label class="mt-2 block text-[11px] text-muted">Map to
+            <label class="mt-2 block text-2xs text-muted">Map to
               <input class="field mt-0.5 font-mono" bind:value={mapTo} placeholder="target model id (optional)" aria-label="Map to model id" spellcheck="false" />
             </label>
-            <p class="mt-1 text-[11px] text-faint">A mapped model leaves the table: its tokens and cost move to the target and use the target's price.</p>
-            {#if error}<p class="mt-2 text-[11.5px] text-danger" role="alert">{error}</p>{/if}
-            {#if saved && !error}<p class="mt-2 text-[11.5px] text-ok" role="status">Saved for this viewer.</p>{/if}
+            <p class="mt-1 text-2xs text-faint">A mapped model leaves the table: its tokens and cost move to the target and use the target's price.</p>
+            {#if error}<p class="mt-2 text-xs text-danger" role="alert">{error}</p>{/if}
+            {#if saved && !error}<p class="mt-2 text-xs text-ok" role="status">Saved for this viewer.</p>{/if}
             <div class="mt-3 flex gap-2">
               <button type="submit" class="btn btn-sm btn-primary">Save changes</button>
               <button type="button" class="btn btn-sm btn-ghost" onclick={resetAuto} disabled={!usage.overrides[row.model]}>Reset to automatic</button>

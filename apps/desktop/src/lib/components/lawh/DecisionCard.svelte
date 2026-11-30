@@ -84,7 +84,7 @@
     <DropdownMenu.Root>
       <DropdownMenu.Trigger class="icon-btn !size-6" aria-label={i18n.t("decision.more", { title: decision.title })}><Icon name="chevronDown" size={13} /></DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content class="z-50 min-w-48 rounded-lg border border-border bg-surface p-1 text-xs shadow-xl" align="end">
+        <DropdownMenu.Content class="z-50 min-w-48 rounded-lg border border-line bg-surface p-1 text-xs shadow-xl" align="end">
           <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => act(flags.pinned ? "unpin" : "pin")}>
             <Icon name="target" size={13} />{i18n.t(flags.pinned ? "action.unpin" : "action.pin")}
           </DropdownMenu.Item>
@@ -100,7 +100,7 @@
           <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => act(flags.archived ? "unarchive" : "archive")}>
             <Icon name="inbox" size={13} />{i18n.t(flags.archived ? "action.unarchive" : "action.archive")}
           </DropdownMenu.Item>
-          <DropdownMenu.Separator class="my-1 h-px bg-border" />
+          <DropdownMenu.Separator class="my-1 h-px bg-line" />
           <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => ui.openView("lineage")}><Icon name="layers" size={13} />{i18n.t("decision.lineage")}</DropdownMenu.Item>
           <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => (reversible.historyOpen = true)}><Icon name="rotateCcw" size={13} />{i18n.t("history.title")}</DropdownMenu.Item>
         </DropdownMenu.Content>
@@ -108,7 +108,7 @@
     </DropdownMenu.Root>
   </div>
   <h3 id="decision-title-{decision.id}" class="mt-2 text-sm leading-snug font-semibold">{decision.title}</h3>
-  {#if decision.context}<p class="mt-1 text-[11px] text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
+  {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
   {#if decision.summary && !compact}<p class="mt-1 text-muted">{decision.summary}</p>{/if}
 
   {#if askConflict !== null}
@@ -121,7 +121,7 @@
 
   {#if quorum > 1}
     <div class="mt-3" data-testid="agreement">
-      <div class="flex justify-between text-[11px] text-muted"><span>{i18n.t("decision.agreement")}</span><span class="font-mono tabular-nums">{i18n.t("decision.agreementCount", { count: Math.min(leading, quorum), quorum })}</span></div>
+      <div class="flex justify-between text-2xs text-muted"><span>{i18n.t("decision.agreement")}</span><span class="font-mono tabular-nums">{i18n.t("decision.agreementCount", { count: Math.min(leading, quorum), quorum })}</span></div>
       <div class="mt-1 h-1 overflow-hidden rounded-full bg-raised" role="meter" aria-valuemin={0} aria-valuemax={quorum} aria-valuenow={Math.min(leading, quorum)} aria-label={i18n.t("decision.agreement")}>
         <div class="h-full bg-accent" style:width="{(Math.min(leading, quorum) / quorum) * 100}%"></div>
       </div>
@@ -140,7 +140,7 @@
           aria-checked={mine}
           aria-label={i18n.t("decision.vote", { label: o.label })}
           disabled={locked || busy}
-          class="relative overflow-hidden rounded-lg border px-3 py-2 text-start transition-colors {final ? 'border-ok bg-ok/5' : mine ? 'border-accent' : 'border-border hover:border-border-strong'} disabled:cursor-default"
+          class="relative overflow-hidden rounded-lg border px-3 py-2 text-start transition-colors {final ? 'border-ok bg-ok/5' : mine ? 'border-accent' : 'border-line hover:border-border'} disabled:cursor-default"
           onclick={() => void run(() => daemon.voteDecision(decision.id, o.id))}
         >
           <span class="absolute inset-y-0 start-0 bg-accent/10" style:width="{share}%" aria-hidden="true"></span>
@@ -148,8 +148,8 @@
             <Icon name={final ? "lock" : mine ? "checkCircle" : "circleDashed"} size={14} class={final ? "text-ok" : mine ? "text-accent" : "text-faint"} />
             <span class="min-w-0 flex-1">
               <span class="font-medium">{o.label}</span>
-              {#if o.recommended}<span class="ms-1 text-[10px] text-accent">{i18n.t("decision.recommended")}</span>{/if}
-              {#if o.detail && !compact}<span class="block text-[11px] text-muted">{o.detail}</span>{/if}
+              {#if o.recommended}<span class="ms-1 text-2xs text-accent">{i18n.t("decision.recommended")}</span>{/if}
+              {#if o.detail && !compact}<span class="block text-2xs text-muted">{o.detail}</span>{/if}
             </span>
             <span class="font-mono text-muted tabular-nums">{o.votes}</span>
           </span>
@@ -159,18 +159,18 @@
   {/if}
 
   {#if locked && decision.decidedBy}
-    <p class="mt-2 text-[11px] text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
+    <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
   {/if}
 
   {#if !locked && decision.options.length}
     {#if decision.severity === "always_escalate"}
-      <label class="mt-3 flex items-start gap-2 text-[11px] text-muted">
+      <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
         <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
         {i18n.t("decision.ack")}
       </label>
     {/if}
     <div class="mt-3 flex items-center gap-2">
-      <span class="text-[11px] text-muted">{choice ? i18n.t("decision.voteIn") : i18n.t("decision.voteThenLock")}</span>
+      <span class="text-2xs text-muted">{choice ? i18n.t("decision.voteIn") : i18n.t("decision.voteThenLock")}</span>
       <button type="button" class="btn btn-sm btn-primary ms-auto" disabled={!canLock} onclick={() => choice && void run(() => daemon.lockDecision(decision.id, choice), true)}>
         <Icon name="lock" size={13} />{i18n.t("decision.lock")}
       </button>

@@ -42,7 +42,7 @@
     {#if senderThreadId}
       <button
         type="button"
-        class="inline-flex max-w-full items-center gap-1.5 rounded-full border border-agent-msg-border bg-bg/60 px-2.5 py-0.5 text-[11.5px] font-medium text-agent-msg transition-colors hover:bg-hover"
+        class="inline-flex max-w-full items-center gap-1.5 rounded-full border border-agent-msg-border bg-bg/60 px-2.5 py-0.5 text-xs font-medium text-agent-msg transition-colors hover:bg-hover"
         title="Open thread {resolvedTitle}"
         data-testid="agent-sender-chip"
         onclick={() => onOpenThread(senderThreadId)}
@@ -53,7 +53,7 @@
       </button>
     {:else}
       <span
-        class="inline-flex max-w-full items-center gap-1.5 rounded-full border border-agent-msg-border bg-bg/60 px-2.5 py-0.5 text-[11.5px] font-medium text-agent-msg"
+        class="inline-flex max-w-full items-center gap-1.5 rounded-full border border-agent-msg-border bg-bg/60 px-2.5 py-0.5 text-xs font-medium text-agent-msg"
         data-testid="agent-sender-chip"
       >
         <Icon name="threads" size={12} stroke={2} />
@@ -61,9 +61,9 @@
       </span>
     {/if}
     {#if hop > 1}
-      <span class="font-mono text-[10.5px] text-muted" data-testid="agent-message-hop">hop {hop}</span>
+      <span class="font-mono text-2xs text-muted" data-testid="agent-message-hop">hop {hop}</span>
     {/if}
-    <span class="ml-auto text-[11px] text-muted tabular-nums">{time(message.at)}</span>
+    <span class="ml-auto text-2xs text-muted tabular-nums">{time(message.at)}</span>
   </header>
   <p class="mt-1.5 leading-relaxed break-words whitespace-pre-wrap text-fg">
     {message.text}{#if streaming}<span class="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-agent-msg align-middle"></span>{/if}

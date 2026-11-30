@@ -27,5 +27,5 @@
       <span class="absolute inset-y-0 left-0 rounded-full {tone}" style:width="{pct}%"></span>
     {/if}
   </div>
-  {#if detail}<p class="mt-1 truncate text-[11px] text-muted">{detail}</p>{/if}
+  {#if detail}<p class="mt-1 truncate text-2xs text-muted">{detail}</p>{/if}
 </div>

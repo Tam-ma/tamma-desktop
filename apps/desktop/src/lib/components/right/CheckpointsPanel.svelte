@@ -81,7 +81,7 @@
 
 {#snippet readerRow(r: ReaderRow)}
   {#if r.kind === "file"}
-    <div class="sticky top-0 flex items-center gap-2 border-y border-border bg-surface-2 px-2 py-1 font-sans text-[11.5px]"><span class="font-mono text-[10px] text-faint">{STATUS_LETTER[r.file.status]}</span><span class="truncate">{r.file.oldPath ? `${r.file.oldPath} → ` : ""}{r.file.path}</span></div>
+    <div class="sticky top-0 flex items-center gap-2 border-y border-line bg-surface-2 px-2 py-1 font-sans text-xs"><span class="font-mono text-2xs text-faint">{STATUS_LETTER[r.file.status]}</span><span class="truncate">{r.file.oldPath ? `${r.file.oldPath} → ` : ""}{r.file.path}</span></div>
   {:else if r.kind === "hunk"}
     <div class="bg-info/8 px-2 text-info">{r.hunk.header}{r.hunk.complete ? "" : " …"}</div>
   {:else if r.kind === "note"}
@@ -97,42 +97,42 @@
 {/snippet}
 
 <div class="flex min-h-0 flex-1 flex-col" data-testid="checkpoints-panel">
-  <ol class="max-h-40 shrink-0 overflow-y-auto border-b border-border p-1.5" aria-label="Turn checkpoints">
+  <ol class="max-h-40 shrink-0 overflow-y-auto border-b border-line p-1.5" aria-label="Turn checkpoints">
     {#each checkpoints as cp (cp.id)}
       <li>
-        <button type="button" class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[12px] {selectedId === cp.id ? 'bg-active' : 'hover:bg-hover'}" aria-pressed={selectedId === cp.id} onclick={() => void select(cp)} data-testid="checkpoint-row">
+        <button type="button" class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs {selectedId === cp.id ? 'bg-active' : 'hover:bg-hover'}" aria-pressed={selectedId === cp.id} onclick={() => void select(cp)} data-testid="checkpoint-row">
           <Icon name="clock" size={13} class="shrink-0 text-faint" />
           <span class="min-w-0 flex-1 truncate">{cp.label}</span>
-          {#if !cp.attributionClean}<span class="text-[10px] text-warn" title="Attribution uncertain">uncertain</span>{/if}
-          <span class="chip !h-5 text-[10px] {cp.state === 'sealed' ? '' : cp.state === 'open' ? 'text-warn' : 'text-faint'}">{cp.state}</span>
-          <span class="text-[10.5px] text-faint tabular-nums">{time(cp.at)}</span>
+          {#if !cp.attributionClean}<span class="text-2xs text-warn" title="Attribution uncertain">uncertain</span>{/if}
+          <span class="chip !h-5 text-2xs {cp.state === 'sealed' ? '' : cp.state === 'open' ? 'text-warn' : 'text-faint'}">{cp.state}</span>
+          <span class="text-2xs text-faint tabular-nums">{time(cp.at)}</span>
         </button>
       </li>
     {:else}
-      <li class="px-2 py-4 text-center text-[12px] text-faint">No checkpoints yet — tammad seals one after each coding turn.</li>
+      <li class="px-2 py-4 text-center text-xs text-faint">No checkpoints yet — tammad seals one after each coding turn.</li>
     {/each}
   </ol>
 
   {#if selected}
-    <div class="shrink-0 border-b border-border px-3 py-2 text-[12px]">
+    <div class="shrink-0 border-b border-line px-3 py-2 text-xs">
       <div class="flex items-center gap-2">
         <span class="min-w-0 flex-1 truncate font-medium">{selected.label}</span>
         <span class="text-ok">+{totals.additions}</span><span class="text-danger">−{totals.deletions}</span>
         <button type="button" class="btn btn-sm" disabled={!guard.allowed} title={guard.reason ?? "Restore the worktree to this checkpoint"} onclick={() => (confirmOpen = true)} data-testid="restore-btn"><Icon name="corner" size={12} />Restore</button>
       </div>
-      {#if !guard.allowed && guard.reason}<p class="mt-1 text-[11px] text-faint" data-testid="restore-guard">{guard.reason}</p>{/if}
-      {#if restoreMsg}<p class="mt-1 text-[11px] {restoreMsg.ok ? 'text-ok' : 'text-danger'}" role={restoreMsg.ok ? "status" : "alert"} data-testid="restore-result">{restoreMsg.text}</p>{/if}
+      {#if !guard.allowed && guard.reason}<p class="mt-1 text-2xs text-faint" data-testid="restore-guard">{guard.reason}</p>{/if}
+      {#if restoreMsg}<p class="mt-1 text-2xs {restoreMsg.ok ? 'text-ok' : 'text-danger'}" role={restoreMsg.ok ? "status" : "alert"} data-testid="restore-result">{restoreMsg.text}</p>{/if}
       {#if !model.attribution.clean}
-        <p class="mt-1.5 rounded-md bg-warn/12 px-2 py-1 text-[11px] text-warn" data-testid="attribution-warning">Attribution uncertain: {model.attribution.reasons.join(", ") || "changes outside this turn may be included"}</p>
+        <p class="mt-1.5 rounded-md bg-warn/12 px-2 py-1 text-2xs text-warn" data-testid="attribution-warning">Attribution uncertain: {model.attribution.reasons.join(", ") || "changes outside this turn may be included"}</p>
       {/if}
       <!-- Summary first: every file the page reported, before any hunk. -->
       <ul class="mt-2 flex max-h-28 flex-col gap-0.5 overflow-y-auto" aria-label="Changed files" data-testid="diff-file-list">
         <li>
-          <button type="button" class="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left text-[11.5px] {onlyFile === null ? 'text-accent-2' : 'hover:bg-hover'}" aria-pressed={onlyFile === null} onclick={() => (onlyFile = null)}>All files · {model.files.length}{model.totalFiles > model.files.length ? ` of ${model.totalFiles}` : ""}</button>
+          <button type="button" class="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left text-xs {onlyFile === null ? 'text-accent-2' : 'hover:bg-hover'}" aria-pressed={onlyFile === null} onclick={() => (onlyFile = null)}>All files · {model.files.length}{model.totalFiles > model.files.length ? ` of ${model.totalFiles}` : ""}</button>
         </li>
         {#each model.files as f (f.key)}
           <li>
-            <button type="button" class="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left font-mono text-[11px] {onlyFile === f.key ? 'bg-active text-fg' : 'hover:bg-hover'}" aria-pressed={onlyFile === f.key} onclick={() => (onlyFile = onlyFile === f.key ? null : f.key)}>
+            <button type="button" class="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left font-mono text-2xs {onlyFile === f.key ? 'bg-active text-fg' : 'hover:bg-hover'}" aria-pressed={onlyFile === f.key} onclick={() => (onlyFile = onlyFile === f.key ? null : f.key)}>
               <span class="w-3 text-faint">{STATUS_LETTER[f.status]}</span>
               <span class="min-w-0 flex-1 truncate" title={f.path}>{f.path}</span>
               <span class="text-ok">+{f.additions}</span><span class="text-danger">−{f.deletions}</span>
@@ -141,9 +141,9 @@
         {/each}
       </ul>
     </div>
-    {#if error}<p class="px-3 py-2 text-[12px] text-danger" role="alert">{error}</p>{/if}
-    <VirtualStream items={rows} row={readerRow} label="Checkpoint diff" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-[11px] leading-5" testId="paged-diff" />
-    <div class="flex shrink-0 items-center gap-2 border-t border-border px-3 py-1.5 text-[11px] text-faint">
+    {#if error}<p class="px-3 py-2 text-xs text-danger" role="alert">{error}</p>{/if}
+    <VirtualStream items={rows} row={readerRow} label="Checkpoint diff" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-2xs leading-5" testId="paged-diff" />
+    <div class="flex shrink-0 items-center gap-2 border-t border-line px-3 py-1.5 text-2xs text-faint">
       <span>{model.pages} page{model.pages === 1 ? "" : "s"} loaded</span>
       {#if model.nextCursor}
         <button type="button" class="btn btn-sm ml-auto" disabled={loading} onclick={() => void loadPage(false)} data-testid="load-more">{loading ? "Loading…" : "Load more"}</button>
@@ -157,9 +157,9 @@
 <AlertDialog.Root bind:open={confirmOpen}>
   <AlertDialog.Portal>
     <AlertDialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
-    <AlertDialog.Content class="fixed top-1/2 left-1/2 z-50 w-[420px] max-w-[92vw] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-border bg-pop p-4 shadow-[var(--shadow-pop)]">
+    <AlertDialog.Content class="fixed top-1/2 left-1/2 z-50 w-[420px] max-w-[92vw] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line bg-pop p-4 shadow-[var(--shadow-pop)]">
       <AlertDialog.Title class="text-sm font-semibold">Restore worktree to this checkpoint?</AlertDialog.Title>
-      <AlertDialog.Description class="mt-2 text-[12.5px] text-muted">
+      <AlertDialog.Description class="mt-2 text-[13px] text-muted">
         {selected?.label ?? ""} will replace the worktree's files{worktree ? ` on ${worktree.branch}` : ""}. tammad refuses if the worktree moved past generation {guard.expectedGeneration ?? "?"}.
       </AlertDialog.Description>
       <div class="mt-4 flex justify-end gap-2">

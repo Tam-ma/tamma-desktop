@@ -11,7 +11,7 @@
 
 <button
   type="button"
-  class="flex h-8 w-full shrink-0 items-center gap-2.5 border-t border-border bg-surface px-3 text-left text-[11px] text-muted transition-colors hover:bg-surface-2 hover:text-fg"
+  class="flex h-8 w-full shrink-0 items-center gap-2.5 border-t border-line bg-surface px-3 text-left text-2xs text-muted transition-colors hover:bg-surface-2 hover:text-fg"
   onclick={() => ui.setDockMode("open")}
   aria-label="Expand sub-thread dock"
   data-testid="dock-strip"

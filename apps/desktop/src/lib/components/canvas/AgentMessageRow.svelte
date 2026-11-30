@@ -52,7 +52,7 @@
       <span aria-hidden="true"> · </span>
       <span class="font-medium text-fg" data-testid="agent-outcome">{outcomeLabel}</span>
     </span>
-    <span class="shrink-0 text-[11px] text-faint tabular-nums">{time(item.at)}</span>
+    <span class="shrink-0 text-2xs text-faint tabular-nums">{time(item.at)}</span>
   </div>
 {:else}
   <div
@@ -103,6 +103,6 @@
         <span class="font-medium text-ok" data-testid="agent-wait-outcome">done</span>
       </span>
     {/if}
-    <span class="shrink-0 text-[11px] text-faint tabular-nums">{time(item.finishedAt ?? item.at)}</span>
+    <span class="shrink-0 text-2xs text-faint tabular-nums">{time(item.finishedAt ?? item.at)}</span>
   </div>
 {/if}

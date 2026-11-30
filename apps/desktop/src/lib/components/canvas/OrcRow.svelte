@@ -12,10 +12,10 @@
 </script>
 
 {#if item.kind === "divider"}
-  <div class="flex items-center gap-3 px-4 py-3 text-[11px] tracking-wide text-muted uppercase" role="separator" data-task-id={item.taskId}>
-    <span class="h-px flex-1 bg-border"></span>
+  <div class="flex items-center gap-3 px-4 py-3 text-2xs text-muted" role="separator" data-task-id={item.taskId}>
+    <span class="h-px flex-1 bg-line"></span>
     <span>{item.label} · {time(item.at)}</span>
-    <span class="h-px flex-1 bg-border"></span>
+    <span class="h-px flex-1 bg-line"></span>
   </div>
 {:else if item.kind === "message" && item.senderKind === "agent"}
   <AgentMessageBubble message={item} />
@@ -24,7 +24,7 @@
     <span class="w-8 shrink-0 pt-0.5 text-right text-xs font-semibold {item.role === 'orc' ? 'text-accent' : 'text-muted'}">{item.author}</span>
     <div class="min-w-0 flex-1">
       <p class="leading-relaxed break-words whitespace-pre-wrap">{item.text}{#if item.streaming}<span class="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent align-middle"></span>{/if}</p>
-      <span class="text-[11px] text-muted">{time(item.at)}</span>
+      <span class="text-2xs text-muted">{time(item.at)}</span>
     </div>
   </article>
 {:else if item.kind === "agent_sent" || item.kind === "agent_wait"}
