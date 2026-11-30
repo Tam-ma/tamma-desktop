@@ -80,6 +80,13 @@ cargo run -p tammad -- run --home /tmp/td-live &
 TAMMA_DESKTOP_LIVE_HOME=/tmp/td-live cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml real_tammad_smoke -- --ignored --nocapture
 ```
 
+## Mobile companion
+
+- **Settings → Devices** manages **Allow phones on local network**, **Use Tamma relay when away**, QR pairing, 4-character approval, and confirmed revocation for the native iOS and Android companions.
+- Paired phones use the daemon's restricted remote gateway for live Inbox, chat, workflow/diff, usage, and event-resume traffic; terminal and local-only administration methods stay unavailable remotely.
+- The relay carries end-to-end encrypted traffic and can hold prompts and steering for up to 24 hours. Tailscale/Cloudflare Tunnel connectors and hosted push are not built yet.
+- See the [Mobile Companion guide](../../docs/guides/MOBILE-COMPANION.md) for user setup and the [implemented architecture and gaps](../../docs/architecture/MOBILE-REMOTE-AND-E2EE-RELAY.md) for protocol details.
+
 ## Native host (`src-tauri/`)
 
 - **Own Cargo workspace:** `src-tauri/Cargo.toml` has its own `[workspace]` table, so this crate stays independent of the daemon workspace at the repo root.

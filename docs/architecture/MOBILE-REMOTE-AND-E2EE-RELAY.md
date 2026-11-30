@@ -1,88 +1,189 @@
 # Mobile Remote Companion and End-to-End Encrypted Relay
 
-**Status:** Proposed implementation design  
-**Owner:** Epic D7, using D2's daemon sync and terminal contracts
+**Status:** Implemented for native iOS/Android companions over LAN WebSocket and the Cloudflare relay. Tailscale/Cloudflare Tunnel connectors, hosted push delivery, and user-facing recovery remain incomplete; see [§10](#10-not-built-yet).
 
-Mobile pairs with a particular `tammad` host and uses the same daemon command, governance, and read-model contracts as desktop. The relay provides reachability, bounded encrypted delivery, and notification forwarding. The design adapts Saqr's encrypted sync and T3 Connect's proof-of-possession, approval, offline holding, and allocation lifecycle. T3 Connect uses a trusted broker and normally routes traffic through a managed tunnel. TammaDesktop terminates the application cryptography on the paired endpoints and uses the Worker/DO for opaque relay traffic. [System design](./SYSTEM-DESIGN.md) · [Saqr](https://github.com/Hamza-Labs-Core/saqr) · [T3 Connect internals](../../../t3code/docs/internals/t3-connect.md)
+**Owner:** Epic D7, using D2's daemon command, event, and read-model contracts
 
-> **Owner decision — native mobile clients.** The companion ships as two native apps inside the `Tam-ma/tamma-desktop` monorepo: **iOS** (`apps/ios`, SwiftUI) and **Android** (`apps/android`, Kotlin + Jetpack Compose + Material 3 Adaptive with first-class Jetpack WindowManager foldable support). Both bind the same Rust protocol core through `crates/tamma-saqr-ffi` (UniFFI), so pairing, SAS, envelopes and sealed frames come from one implementation. Cross-language vectors in [`saqr-vectors.v1.json`](../../packages/saqr-protocol/fixtures/saqr-vectors.v1.json) pin that implementation. See §8.
+The mobile companion pairs with a particular `tammad` host and uses a restricted set of the same daemon commands and read models as desktop. The implemented remote entry point is the gateway in [`crates/tammad/src/ipc/gateway`](../../crates/tammad/src/ipc/gateway), not the local IPC socket. The Cloudflare relay routes encrypted payloads and can hold selected offline commands; it does not terminate the application's end-to-end encryption.
 
-## 1. Trust and protocol boundaries
+The authoritative wire details are in [Mobile transport v1](../spec/MOBILE-TRANSPORT.md). The task-oriented introduction is in the [Mobile Companion guide](../guides/MOBILE-COMPANION.md).
 
-| Component | Owns | Observable data |
+## 1. Built topology and trust boundaries
+
+```text
+iOS / Android native app
+  ├─ direct ws://<desktop>:<port>/saqr ───────────────┐
+  └─ wss://<relay>/v1/hosts/<host-handle>/connect     │
+                         │                            │
+                         ▼                            ▼
+              Cloudflare Worker + per-host Durable Object
+                         │ opaque encrypted envelopes │
+                         └────────────┬───────────────┘
+                                      ▼
+                         tammad remote WebSocket gateway
+                                      │
+                         explicit remote method allowlist
+                                      │
+                         daemon workflows / threads / store
+```
+
+| Component | Owns | Can observe |
 |---|---|---|
-| Host daemon | Authoritative device registry, policies, command receipts, events/projections, application decryption, terminal lease | Authorized command plaintext, local repository and workflow state |
-| Mobile | Device keys, encrypted local cache/queue, last applied cursor per scope, visible notification settings | Data authorized by the host and previously cached on the device |
-| Worker / per-host Durable Object | Allocation generation, socket routing, optional ciphertext holding, bounded retry, push routing | Opaque routing handles, public proof keys or thumbprints, socket times, sizes, queue TTL, push routing tokens |
-| APNs / FCM | Device wake/alert delivery | Generic notification and routing metadata, optional opaque encrypted payload |
+| Host `tammad` | Device registry and generations, approvals, remote authorization, command execution and receipts, event projections, application decryption | Authorized command plaintext and local workspace state |
+| Mobile app | Device signing and session keys, verified host bundle, encrypted local pairing state, offline queue, last applied event cursor | Data returned by the host and data previously cached on the phone |
+| Cloudflare Worker / per-host Durable Object | Socket routing, host allocation generation, encrypted-frame holding, retry and expiry | Routing handles, device/host identifiers, frame type and dedupe key, public proof material, connection times, sizes, and queue metadata |
+| Desktop Settings → Devices | Local transport settings, QR creation, pending approval, device list, revocation | Local pairing and device state |
 
-Treat discovery networks and the relay as potentially hostile. They can drop, delay, reorder or observe traffic metadata. They have no prompt, diff, code, terminal, credential, or decision payload keys. The local IPC stays on its OS-protected socket or pipe. Remote authentication reaches a dedicated gateway with an explicit method and scope allowlist. All terminal input and other mutations pass host policy, including Action Catalog floors. Encrypt mobile cached data at rest using device-held keys. Revocation stops future access and delivery. Previously viewed or copied data remains beyond the host's control.
+The LAN and relay are treated as hostile transport. Route hints are not trusted as identity: the phone verifies the signed host bundle against the QR pins before pairing, and every live command uses an authenticated session. Relay routing identity and the logical host identity used by the session are deliberately separate ([transport specification](../spec/MOBILE-TRANSPORT.md#discovery-and-pairing)).
 
-## 2. Pairing, identity and revocation
+Both native apps use `crates/tamma-saqr-ffi` for pairing, Noise IK, DPoP, envelope sealing, and command framing. Their pure Swift/Kotlin implementations are test references, not production substitutes for the Rust cryptography. See the [iOS](../../apps/ios/README.md#the-two-bridges) and [Android](../../apps/android/README.md#rust-core-over-uniffi-jna) bridge documentation.
 
-1. The host creates a five-minute, single-use pairing intent with a cryptographic random invitation token and an authenticated host key bundle. The QR carries protocol version, route hints, host signing and Noise public-key fingerprints, and invitation token. Treat route hints and mDNS addresses as untrusted until paired authentication succeeds.
-2. Mobile generates a per-device signing key for DPoP (hardware-backed when supported) and separate X25519 Noise key material protected by OS storage. It starts a provisional IK exchange against the pinned host key, binds both device keys to the transcript and pairing nonce, and proves possession of the DPoP key.
-3. Both screens display a four-character short authentication string (SAS) derived from the same transcript and key binding. Desktop requires explicit approval after checking the displayed code. Rate-limit provisional attempts. The SAS checks key agreement alongside the scanned QR and approval, while the random invitation supplies authorization entropy. Consume the invitation and activate the device atomically. Only the provisional pairing protocol is available before approval.
-4. Subsequent connections present the approved Noise static key and a fresh signed proof bound to the route/session. Where a token is used, use RFC 9449 DPoP semantics: pin the JWK thumbprint, check `htm`, `htu`, `iat`, `jti`, nonce and `ath` as applicable, and enforce a bounded replay cache. Bind the relay credential to the allocation generation. The host validates the approved binding and a fresh channel-bound challenge even if the relay accepts the connection.
-5. `device.revoke` fences the device generation in the authoritative writer, removes host admission, closes active remote sessions, revokes PTY ownership, and stops accepting held envelopes or emitting push hints for that generation. Queue purge and relay route removal are retryable. Host lookup and fence checks apply to every accepted mutation, including during relay cleanup. A recovered host rotates allocations when required and restores device trust only from a verified, current registry or fresh pairing. [RFC 9449](https://www.rfc-editor.org/rfc/rfc9449.html)
+## 2. Desktop configuration and published routes
 
-## 3. Encryption and recovery
+Remote access is daemon-wide and opt-in. Repository-scoped configuration does not open a listener. `remote.config.get` resolves the `remote` section, while `remote.config.set` validates and replaces the complete document, writes it with `config.set_local`, and wakes the transport supervisor ([`gateway/mod.rs:32-118`](../../crates/tammad/src/ipc/gateway/mod.rs#L32-L118)).
 
-Use a reviewed implementation of `Noise_IK_25519_ChaChaPoly_SHA256` for interactive session authentication and transport. Bind protocol version, host identity, and endpoint roles in the handshake transcript. Complete the handshake and an application binding challenge before accepting commands. Each physical connection gets fresh transport keys, including after a route change. Track transport counters separately from durable application cursors. Noise records stay within the protocol's 65,535-byte message limit. Split application frames into authenticated records with bounded, per-connection reassembly and a timeout. Enforce the 1 MiB application frame limit independently of record overhead. Authenticate before parsing application payloads. [Noise Protocol Framework](https://noiseprotocol.org/noise.html)
-
-Offline holding, recovery packages and optional data pushes use XChaCha20-Poly1305 envelopes. Provision a random per-device, per-epoch envelope secret over the approved Noise channel. HKDF-SHA256 uses distinct versioned labels for phone-to-host holding, host-to-phone pushes, and local storage where an applicable key hierarchy exists. Generate a fresh 192-bit random nonce per encryption, bind protocol and authenticated scope/purpose/epoch/expiry in associated data, and include the host and device IDs, command ID, expected generation and expiry in the authenticated command payload. Bind opaque visible queue fields where needed to prevent rerouting. Long-lived envelope keys have a different compromise window from ephemeral Noise sessions. Rotate on trust changes and expire old envelopes before retiring a key. [HKDF](https://www.rfc-editor.org/rfc/rfc5869) · [libsodium XChaCha20-Poly1305](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction)
-
-Recovery exports only user-selected host identity material encrypted on-device. Derive the recovery wrapping key using Argon2id with a fresh salt and versioned parameters. Use XChaCha20-Poly1305 to wrap the bundle and authenticate the versioned header. Start evaluation at 64 MiB and three passes, calibrate device support before pinning release parameters, and cap untrusted input parameters before deriving. Never upload the passphrase, raw key, or live session key. A restore preserves host identity only after local confirmation and invalidates old routing tokens and session keys. The default pairs devices again unless a current authenticated approval registry is safely restored. [Argon2id](https://www.rfc-editor.org/rfc/rfc9106.html)
-
-## 4. Transport selection and sequence resumption
-
-| Path | Connection behavior | Cost Tier |
+| Setting | Default | Implemented behavior |
 |---|---|---|
-| LAN / mDNS | Opt in to the remote listener. Discover opaque host instance and port using mDNS. Bind only intended interfaces and complete paired authentication before returning state. | **Free** |
-| Tailscale | Use configured or discovered tailnet address/hostname, honoring tailnet controls and the same paired host-key pin and Noise protocol. | **Free** |
-| Cloudflare Tunnel (`cloudflared`) | Optional zero-cost outbound tunnel (matching T3 Connect's free tunnel UX) wrapping the same end-to-end Noise IK + DPoP authenticated gateway so users get remote access with **no forced $5/mo paywall**. | **Free** |
-| E2EE Relay (Self-Hosted or Managed) | Host and phone open outbound WSS to a Cloudflare Worker + per-host DO that forwards opaque Noise/XChaCha20 frames and supports offline holding. Self-hostable for free; managed relay bundles into optional paid cloud tiers alongside encrypted cloud history backup, hosted multi-user Reading Room, and >3 machines sync. | **Free (self-host) / Opt-in Cloud Tier** |
+| `remote.lan.enabled` | `false` | Starts or stops the LAN WebSocket listener. |
+| `remote.lan.bind` | `0.0.0.0` | Selects the listener bind address. An unspecified address is replaced with a non-loopback interface address for advertisement. |
+| `remote.lan.port` | `47321` | Selects the port; port `0` chooses a free port. The actual bound address is published. |
+| `remote.relay.enabled` | `false` | Starts or stops the outbound host relay connector. |
+| `remote.relay.url` | `https://tamma-relay.tamma.workers.dev` | Selects the relay origin. TLS is required except for loopback development endpoints. |
 
-Prefer an authenticated direct route, keeping a healthy route stable and falling back promptly on reachability loss. Race only bounded connection attempts. Use route/session generations to discard late replies and avoid writing through two active sessions. Each subscription sends its last applied durable `after_seq` scoped to host store identity and stream filter. The host returns up to 128 relevant events or an authoritative snapshot and fresh cursor, then streams deltas after its high-water mark. On a store identity change discard the cached cursor and fetch a snapshot. Reconnect with bounded jitter, batch only under latency budgets, and lazily open transcript, diff, or decision streams. Release soak targets are under 2 s on LAN and 4 s via tunnel/relay from restored connectivity to applied state. Measure direct control latency separately against the product's sub-10 ms target on a reference network.
+Changes tear down and rebuild the configured transport tasks; the LAN bind loop retries failures, and the relay reconnects with bounded exponential backoff and jitter ([`gateway/mod.rs:120-159`](../../crates/tammad/src/ipc/gateway/mod.rs#L120-L159), [`gateway/relay.rs:27-40`](../../crates/tammad/src/ipc/gateway/relay.rs#L27-L40)).
 
-## 5. Worker, Durable Objects, and offline commands
+For LAN, the host:
 
-A single SQLite-backed DO per host, keyed by an opaque routing identity, owns allocation generation, socket bindings, short-lived replay/ordering metadata and the optional inbox. SQLite tables record allocation lifecycle, routing handle and role, and held envelope ID, destination generation, insertion order, byte length, expiry, and ciphertext. Use the server-side WebSocket Hibernation API. Persist minimal public socket attachment metadata for waking a DO, reconstruct routing from attachments and stored generations, and schedule expiry/retry with alarms. Enforce per-host and per-device caps, TTL, payload limit and connection limits before accepting. Start with a proposed 24-hour maximum TTL for opt-in holding and a 1 MiB outer frame cap inclusive of overhead, with smaller mobile application payloads. [Cloudflare WebSocket Hibernation](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)
+- listens for WebSocket upgrades at `/saqr` and rejects browser-originated upgrades carrying an `Origin` header;
+- advertises `_tamma-saqr._tcp.local.` with `path=/saqr` over mDNS when available;
+- publishes the actual `ws://<address>:<port>/saqr` route for pairing QR hints;
+- limits messages and frames to 1 MiB and accepts at most 64 concurrent sockets ([`gateway/mod.rs:174-215`](../../crates/tammad/src/ipc/gateway/mod.rs#L174-L215)).
 
-Allocation states are `disabled → provisioning → ready → online/offline → deprovisioning → disabled`. The host authorizes provisioning via proof of possession and keeps desired exposure separate from connector liveness. Increment generation on replacement/unlink. Claim the generation before releasing external routing registrations or deleting queues. Old alarms and teardown requests cannot affect a newer allocation. Graceful shutdown and sleep leave an authorized host offline with a stable routing reservation while relay holding remains enabled. Unlink first revokes routing and then retries purge under the claimed generation.
+The desktop panel exposes the two user-facing switches as **Allow phones on local network** and **Use Tamma relay when away**, plus an optional relay URL override ([`DevicesSettingsPanel.svelte:509-585`](../../apps/desktop/src/lib/components/settings/DevicesSettingsPanel.svelte#L509-L585), [`catalog.en.ts:490-505`](../../apps/desktop/src/lib/i18n/catalog.en.ts#L490-L505)).
 
-Offline mobile stores prompts or allowed steering commands in encrypted local storage with stable UUIDv7 IDs. An optional relay holding receipt proves ciphertext storage only. The host decrypts, reauthorizes, checks expiry and expected workflow position, then commits the same canonical command and receipt as local IPC. The client may retry the same command directly after a route change. Durable dedup means both deliveries converge on the same receipt. Delete held envelopes after a host-authenticated acknowledgement or TTL. Treat queue limits and expiry as visible outcomes. Status values distinguish `queued locally`, `held by relay`, `committed on host`, `conflict`, and `expired`. Approval verdicts, PTY keystrokes, and other time-sensitive operations require live connectivity. Remote Stop carries an expected run generation, returns a host receipt, and must visibly report unreachable state instead of promising a stop.
+## 3. Pairing, approval, and revocation
 
-## 6. Local PTY Lease Scope (No Raw Mobile PTY Terminal)
+### Invitation and provisional pairing
 
-**Owner Decision (Lawh `mobile-remote-pty-timing` withdrawn):** Mobile Companion intentionally omits any raw shell/PTY terminal. Mobile users interact directly with the **Resident Orchestrator (`orc`) on main threads** (plus Inbox Decision Cards, Diff Review, and Quota Widgets). The daemon's single-writer PTY actor lease (binding terminal ID/epoch, principal, session generation, expiry, monotonic fencing token, and 5,000-line / 8 MiB ring buffer) remains exclusively for **Desktop ↔ local `tamma-cli` terminal handoff**, never exposed as a remote mobile shell surface.
+`device.pair.start` creates a single-use invitation with a maximum five-minute lifetime. The `tamma://pair?v=1` URI contains the logical host ID, signing and session-key fingerprints, the invitation and expiry, and route hints for currently published routes ([`service.rs:701-756`](../../crates/tamma-saqr/src/service.rs#L701-L756)).
 
-## 7. Push, Live Activities, and validation
+The phone then:
 
-The host emits a generic wake or “Tamma needs attention” notification with opaque routing and optional per-device encrypted hint. APNs/FCM receive transport tokens and generic text/payload. Routes, repository names, prompts, diffs, provider labels and approval comments stay in encrypted sync or an opt-in private on-device view. Duplicate or late pushes coalesce by active scope. A push opens the authenticated app and fetches the inbox. Mobile never treats a push as authorization or guaranteed delivery. ActivityKit and Android equivalent surfaces show generic states by default and refresh through the app when possible. ActivityKit server pushes use generic content state since system rendering cannot depend on app-side decryption. Track ActivityKit tokens separately, end activities on terminal state or privacy-policy change, and handle OS throttling and stale indicators. [Apple ActivityKit](https://developer.apple.com/documentation/activitykit) · [FCM message types](https://firebase.google.com/docs/cloud-messaging/customize-messages/set-message-type)
+1. fetches the signed host bundle with operation `0x01`;
+2. verifies it against the QR fingerprints and creates a provisional pairing session;
+3. displays the four-character Crockford short authentication string (SAS);
+4. sends the pairing request with operation `0x02`, binding the device keys and proof to the pairing transcript;
+5. retries session open with operation `0x03` while approval is pending, until approval, rejection, or expiry.
 
-Release tests include host-key substitution, replayed pairing or DPoP proof, ciphertext tamper, revoked replay after hibernation, malicious queue metadata, simultaneous local/remote PTY input, allocation cleanup racing re-link, and receipt convergence on a lost ACK. Capture LAN, relay and push traffic with canary secrets and verify their absence from relay logs, persisted bytes and push payloads. Exercise sleep, interface change, relay fallback, offline expiry, and store-reset snapshots on both mobile platforms. Record reconnect percentiles and run a separate cryptography and authorization review before enabling remote access by default.
+The host enforces a global provisional rate limit, per-invitation attempt limits, host-clock expiry, key binding, and proof replay checks ([`service.rs:759-925`](../../crates/tamma-saqr/src/service.rs#L759-L925)). Only local IPC can list pending requests, approve, reject, or revoke devices; none is in the remote allowlist.
 
-## 8. Native mobile clients (iOS and Android)
+### Desktop approval
 
-**Owner decision:** native iOS (`apps/ios`, SwiftUI) and native Android (`apps/android`, Jetpack Compose + Material 3 Adaptive) share `crates/tamma-saqr-ffi` (UniFFI) in the `Tam-ma/tamma-desktop` monorepo. Neither client reimplements cryptography in production. The FFI crate provides Noise IK, DPoP, SAS, envelope v1 and the XChaCha20-Poly1305 sealed frames. Each app keeps a pure-language reference implementation, used only as a test oracle against the shared vectors.
+The desktop shows the pending phone, its four-character **Verification code**, and **Approve** / **Reject** actions. Approval sends the displayed code to `device.pair.approve`; a mismatch closes the request without pairing. Successful approval consumes the invitation, activates the device with a new generation, provisions its envelope secret, and bumps the relay allowlist generation in one transaction ([`service.rs:975-1104`](../../crates/tamma-saqr/src/service.rs#L975-L1104), [`DevicesSettingsPanel.svelte:337-427`](../../apps/desktop/src/lib/components/settings/DevicesSettingsPanel.svelte#L337-L427)).
 
-| Concern | iOS (`apps/ios`) | Android (`apps/android`) |
-|---|---|---|
-| UI | SwiftUI | Jetpack Compose, Material 3 (`NavigationSuiteScaffold`, `ListDetailPaneScaffold`, `SupportingPaneScaffold`) |
-| Protocol core | `tamma-saqr-ffi` (UniFFI Swift) | `tamma-saqr-ffi` (UniFFI Kotlin over JNI), behind the `SaqrBridge` interface |
-| Device keys | Secure Enclave / Keychain | Android Keystore (StrongBox when available) wrapping DPoP, Noise and envelope secrets |
-| Glanceable surfaces | WidgetKit, ActivityKit | Glance widget (counts only), Live Updates notifications (generic state) |
-| Wake | APNs `{ wakeCode }` | FCM data `{ wakeCode }`, evaluated by the same content-free rule |
-| Lawh Reading Room | `WKWebView`, opaque origin | `WebView` loaded with a null base URL (opaque origin), no file or content access, no cookies, sub-resources blocked, link confirmation before leaving the app |
+### Revocation
 
-### Android foldables
+`device.revoke` marks the device revoked and advances its generation, deletes its envelope keys, closes pending pairing requests, updates the relay allowlist, removes live sessions, and forgets proof replay state. Existing held ciphertext consequently cannot be opened by the host. A revoked phone must complete pairing again ([`service.rs:1739-1793`](../../crates/tamma-saqr/src/service.rs#L1739-L1793)). The desktop requires confirmation before calling this local operation ([`DevicesSettingsPanel.svelte:587-699`](../../apps/desktop/src/lib/components/settings/DevicesSettingsPanel.svelte#L587-L699)).
 
-Android treats foldables as a first-class layout target, not a scaled-up phone. `WindowInfoTracker.windowLayoutInfo(activity)` streams `FoldingFeature` geometry: state, orientation, `isSeparating`, `occlusionType` and hinge bounds. A pure-JVM posture engine (`:core:domain`) maps each emission to one of four layouts:
+## 4. Live LAN protocol
 
-1. **Compact single pane.** Folded cover screen or phone: bottom navigation bar and one destination.
-2. **Expanded dual pane.** Unfolded flat or tablet: navigation rail and list/detail. On dual-screen devices with a flat separating hinge, the split follows the hinge.
-3. **Book.** Half-opened with a vertical hinge: an exact `leftPaneWidthDp + hingeGutterDp + rightPaneWidthDp` split. The gutter covers the hinge, at least 24 dp, and stays empty, so no interactive element straddles the crease.
-4. **Tabletop.** Half-opened with a horizontal hinge: the `orc` thread, the Lawh decision artifact, the turn diff and usage charts sit above the hinge. The composer, Autonomy Dial (70–100), quick-steer bar and decision actions sit below it.
+Each physical connection owns at most one authenticated session. The fixed binary operations are:
 
-Folding never recreates the Activity. The manifest's `configChanges` covers orientation, screen size, screen layout, smallest screen size and keyboard. The session lives outside the layout: draft text, project and thread cursor, diff scroll offset, selected decision, offline queue and connection generation. A posture change therefore causes no reload, no disconnect and no state loss. The zero-PTY rule from §6 is enforced at the route, command and domain levels (`REMOTE.PTY_FORBIDDEN`). CI ([`mobile-android.yml`](../../.github/workflows/mobile-android.yml)) runs the JVM domain suite without an Android SDK, plus the Compose/Robolectric suite and `assembleDebug`, and is filtered to paths that affect the app. Build details: [Android companion](../../apps/android/README.md).
+| Operation | Purpose |
+|---|---|
+| `0x01` | Fetch the signed host bundle. |
+| `0x02` | Submit a provisional pairing request. |
+| `0x03` | Open a fresh authenticated session for an approved device. |
+| `0x04` | Send authenticated command records and receive encrypted replies. |
+| `0x05` | Host-to-phone encrypted event page after a subscription; phone requests do not use this operation. |
+| `0xFF` | ASCII error code reply. |
+
+Operations `0x01`–`0x04` use one binary WebSocket message per operation. Command payloads are split into bounded authenticated records, with a 1 MiB application-frame ceiling and bounded reassembly. Replies repeat the request operation. Oversized replies close the session instead of truncating ciphertext ([`gateway/mod.rs:216-370`](../../crates/tammad/src/ipc/gateway/mod.rs#L216-L370), [`service.rs:1367-1478`](../../crates/tamma-saqr/src/service.rs#L1367-L1478)).
+
+Live commands carry a UUIDv7 command ID and a fresh proof bound to the approved device key and channel. The host rechecks device admission and generation before execution. Mutation receipts are durable per device and command ID, so an ambiguous retry returns the original receipt with `duplicate:true`; read-only methods are not receipted ([`service.rs:1531-1621`](../../crates/tamma-saqr/src/service.rs#L1531-L1621)).
+
+## 5. Relay connector and offline holding
+
+The desktop's relay connector opens an outbound TLS WebSocket as `role=host`, presents a host proof and `x-tamma-allowlist-generation`, and requires a valid versioned host hello before publishing the route. It then:
+
+- sends `allowlist.sync` whenever the device registry generation changes;
+- publishes live pairing intents and sends `hold.sync`;
+- maintains heartbeat timers and reconnects on failure or stale allowlist errors;
+- keeps a separate `Channel` and authenticated session per device;
+- wraps replies and subscribed event pages in relay envelopes;
+- accepts only pairing operations in pairing frames and session/command operations in command frames ([`gateway/relay.rs:42-187`](../../crates/tammad/src/ipc/gateway/relay.rs#L42-L187), [`gateway/relay.rs:190-245`](../../crates/tammad/src/ipc/gateway/relay.rs#L190-L245)).
+
+The relay uses one SQLite-backed Durable Object per host, WebSocket Hibernation, per-device FIFO holding, `(deviceId, dedupeKey)` dedupe, and a 24-hour hold TTL. It reads the routing header but forwards or stores the encrypted body unchanged ([`host-do.ts:1-18`](../../packages/saqr-relay/src/host-do.ts#L1-L18), [`protocol.ts:32-35`](../../packages/saqr-protocol/src/protocol.ts#L32-L35)).
+
+Only `orc.prompt` and `orc.steer` are holdable while the host is offline. For these commands, the phone seals the command, expected device generation, command ID, routing, and expiry in an end-to-end encrypted envelope. The relay acknowledges storage, not execution. After reconnect, the host validates both routing layers, decrypts and reauthorizes the command, executes it through the same deduplicating commit path, returns a sealed receipt, and only then acknowledges the held frame for removal ([`service.rs:1624-1732`](../../crates/tamma-saqr/src/service.rs#L1624-L1732), [`gateway/relay.rs:202-219`](../../crates/tammad/src/ipc/gateway/relay.rs#L202-L219)).
+
+Every other remote method returns `REMOTE.LIVE_REQUIRED` if submitted for offline holding. A relay delivery receipt therefore must not be presented to the user as proof that a prompt ran; the authenticated host receipt is the execution confirmation.
+
+## 6. Remote command allowlist and no-terminal boundary
+
+The gateway does not accept arbitrary local IPC method names. It maps a closed set of remote aliases to daemon handlers, and host governance still applies to their execution ([`ipc/saqr.rs:114-230`](../../crates/tammad/src/ipc/saqr.rs#L114-L230)).
+
+| Remote methods | Delivery |
+|---|---|
+| `orc.prompt`, `orc.steer` | Live or end-to-end encrypted relay holding |
+| `device.list`, `remote.ping`, `orc.stop`, `thread.list`, `thread.read`, `inbox.list`, `task.respond`, `workflow.list`, `workflow.read`, `diff.read`, `quota.read`, `events.resume`, `command.status` | Live only |
+| Anything else, including pairing approval, revocation, configuration, and backup | `REMOTE.METHOD_FORBIDDEN` |
+| Terminal-, shell-, TTY-, or PTY-shaped methods | `REMOTE.PTY_FORBIDDEN` |
+
+This table is implemented directly in [`allowlist.rs:21-81`](../../crates/tamma-saqr/src/allowlist.rs#L21-L81). **A raw mobile terminal is intentionally excluded, not deferred.** The local desktop/CLI PTY lease is not exposed to a remote phone.
+
+## 7. Event resume, pushed updates, and `hostName`
+
+`events.resume` accepts `storeId` and `after_seq`. The host returns sequence/type invalidations and a new cursor. An unknown store, a cursor ahead of the host, or a gap greater than 128 events returns `snapshot:true`; the phone then refreshes its screen data through the normal read methods rather than treating event payloads as full projections ([`ipc/saqr.rs:124-150`](../../crates/tammad/src/ipc/saqr.rs#L124-L150)).
+
+Two live consumption modes are built:
+
+- **Polling:** sequential `events.resume` commands with the last applied cursor. Android uses sequential polling and refreshes its five surfaces ([Android live transport](../../apps/android/README.md#live-transport-pairing--discovery)).
+- **Subscription:** `events.resume` with `subscribe:true` returns the initial page, then the host sends subsequent encrypted pages as operation `0x05` on LAN or `frameType:event` on the relay. A later non-subscribing resume cancels the subscription. iOS subscribes from its saved cursor ([`service.rs:1472-1528`](../../crates/tamma-saqr/src/service.rs#L1472-L1528), [`gateway/mod.rs:237-286`](../../crates/tammad/src/ipc/gateway/mod.rs#L237-L286), [iOS pairing and reconnect](../../apps/ios/README.md#pair-and-reconnect)).
+
+`device.list` returns the authoritative device rows and active-session counts. When the operating system supplies a computer name, the result also includes top-level `hostName`, allowing phone screens to label the paired computer without inferring it from a network address ([`service.rs:1194-1222`](../../crates/tamma-saqr/src/service.rs#L1194-L1222)).
+
+## 8. Native companion surfaces and local state
+
+The production clients are native apps in this monorepo:
+
+- **iOS/iPadOS:** Swift 6 and SwiftUI, with compact and multi-column adaptive layouts, Keychain/Secure Enclave key protection, offline queue, Live Activities, widgets, and on-device speech support ([iOS README](../../apps/ios/README.md)).
+- **Android:** Kotlin, Jetpack Compose, Material 3 Adaptive, Jetpack WindowManager foldable postures, Android Keystore protection under `noBackupFilesDir`, offline queue, Live Updates, widgets, and speech support ([Android README](../../apps/android/README.md)).
+
+Both expose five live surfaces: Inbox, conversation threads/chat, Workflows and paged diffs, Quotas/Usage, and Settings. Their empty and unavailable states come from host results rather than demo data. Both show waiting items as **Unsent — sends on reconnect**. Local queue retries preserve the command ID; holdable commands may additionally use sealed relay delivery, while live-only commands report that they could not be applied.
+
+No remote surface or allowlisted command exposes a terminal. Folding or changing the Android posture preserves the session, draft, selections, diff position, queue, and connection generation rather than recreating the activity ([Android foldable continuity](../../apps/android/README.md#foldable-postures)).
+
+## 9. Distribution automation and supporting APIs
+
+### Mobile builds
+
+- The iOS workflow tests the Rust/Swift bridge and simulator app on changes. A manual run on `main` can archive and upload TestFlight only when all Apple signing, App Store Connect, and provisioning credentials are present; otherwise it skips with a notice ([`mobile-ios.yml:28-114`](../../.github/workflows/mobile-ios.yml#L28-L114)).
+- The Android workflow runs JVM and app tests. On `v*` tags or requested manual release builds, it builds native libraries and release packages. Complete signing and Play credentials produce a signed AAB and an internal-track draft upload; missing credentials skip Play. On `v*` tags it attaches a signed APK when possible and an explicitly `-unsigned.apk` otherwise ([`mobile-android.yml:129-246`](../../.github/workflows/mobile-android.yml#L129-L246)).
+
+These workflows are distribution mechanisms, not evidence that a store build or APK is currently published.
+
+### Host recovery primitives exist, but no companion recovery UI
+
+Local-only `backup.export` and `backup.restore` are implemented with Argon2id and XChaCha20-Poly1305. Backups can include a host-signed approval registry; restore requires local confirmation, invalidates old sessions and invitations, and preserves revocations ([`service.rs:1811-2010`](../../crates/tamma-saqr/src/service.rs#L1811-L2010), [`backup.rs`](../../crates/tamma-saqr/src/backup.rs)). These methods are not remote-allowlisted and are not exposed by the desktop Devices panel or either phone UI.
+
+### Wake hooks exist, but hosted push is not wired end to end
+
+The host can create a content-free `{ wakeCode }` hint for an admitted device ([`service.rs:1796-1808`](../../crates/tamma-saqr/src/service.rs#L1796-L1808)). The relay also has optional `PUSH_GATEWAY_URL` / `PUSH_GATEWAY_TOKEN` support that forwards only an endpoint reference and wake code to an external push gateway; without a configured gateway its push trigger is a no-op ([`push.ts:1-42`](../../packages/saqr-relay/src/push.ts#L1-L42), [`host-do.ts:117-125`](../../packages/saqr-relay/src/host-do.ts#L117-L125)). The built desktop relay connector does not register wake routes or emit wake triggers, and there is no complete daemon-operated APNs/FCM gateway in this slice. Local notifications, Live Activities, and Live Updates must not be described as proof of hosted push delivery.
+
+## 10. Not built yet
+
+The following items appeared in the earlier proposal but are not complete product features in the built companion:
+
+- **Tailscale and Cloudflare Tunnel routes.** Shared route models and phone route selectors can represent these route kinds, but the implemented host supervisor configures only LAN and relay. There is no Tailscale discovery or `cloudflared` connector publishing authenticated routes into desktop pairing QR codes ([`gateway/mod.rs:120-159`](../../crates/tammad/src/ipc/gateway/mod.rs#L120-L159)).
+- **Hosted APNs/FCM push notifications.** Content-free wake contracts and optional relay forwarding hooks exist, but device-token registration, desktop wake generation, and the credentialed push gateway are not connected into an end-to-end user feature.
+- **User-facing backup and recovery.** The encrypted local backup/restore APIs exist, but there is no desktop or mobile flow for selecting, exporting, importing, or restoring a recovery package.
+- **Public store distribution.** TestFlight and Play internal-track automation exists, subject to credentials and tester access; this is not a public App Store or Google Play listing. APK availability depends on the assets attached to each versioned GitHub Release.
+
+## 11. Verification references
+
+- Wire contract and error behavior: [Mobile transport v1](../spec/MOBILE-TRANSPORT.md).
+- Gateway integration map: [Mobile gateway integration](../investigations/mobile-gateway.md).
+- Adversarial coverage and known design trade-offs: [Mobile gateway tests](../investigations/mobile-gateway-tests.md). Its recorded runs cover pairing misuse, replay, frame bounds, allowlist refusal, revocation, event resume, relay identity substitution, and held-envelope routing; those results are evidence for the recorded revision, not a substitute for rerunning tests on later changes.
+- Platform implementation notes: [iOS transport](../investigations/ios-transport.md) and [Android transport](../investigations/android-transport.md).
+- Desktop pairing design and implementation plan: [Desktop pairing UI](../investigations/desktop-pairing-ui.md).
