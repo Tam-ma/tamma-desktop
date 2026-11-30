@@ -467,6 +467,22 @@ struct BookmarkParams {
 }
 
 impl Workflows {
+    pub(crate) fn require_git_identity(&self, repo: &std::path::Path) -> Result<()> {
+        let result = match &self.cfg.ports.workspace {
+            Some(ws) => ws.git().configured_identity(repo),
+            None => tamma_git::Git::system().and_then(|git| git.configured_identity(repo)),
+        };
+        match result {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                tamma_git::runner::IDENTITY_MISSING_CODE,
+                tamma_git::runner::IDENTITY_FIX,
+            )),
+            Err(err) => Err(WorkflowError::invalid(err.to_string())),
+        }
+    }
+
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
         self.start_workflow(raw, principal, false)
@@ -534,6 +550,15 @@ impl Workflows {
                 Ok(path)
             })
             .transpose()?;
+        if let Some(repo) = repo_path.as_ref().filter(|_| {
+            !p.dry_run.unwrap_or(false)
+                && def
+                    .stages
+                    .iter()
+                    .any(|s| matches!(s, StageDef::Implement { .. }))
+        }) {
+            self.require_git_identity(repo)?;
+        }
         let mut confirmed: Vec<Vec<String>> = [&p.test_command, &p.lint_command]
             .into_iter()
             .flatten()

@@ -135,6 +135,10 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
             )
             .await?;
         for key in ["test_command", "lint_command"] {
+            // Let workflow.start report its typed preflight error before asking about checks.
+            if config["git_identity_warning"].is_string() {
+                break;
+            }
             if params[key].is_null()
                 && !config["value"][key]
                     .as_array()

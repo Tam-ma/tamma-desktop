@@ -47,3 +47,9 @@ export function toTransportError(e: unknown): TransportError {
   }
   return new TransportError("TRANSPORT.UNKNOWN", e instanceof Error ? e.message : String(e));
 }
+
+/** Preserve actionable start refusals while keeping uncertain transport outcomes generic. */
+export function startFailureMessage(error: unknown, fallback: string): string {
+  const reason = toTransportError(error);
+  return reason.code === "PROJECT.GIT_IDENTITY_MISSING" ? reason.message : fallback;
+}

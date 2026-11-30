@@ -53,7 +53,8 @@ impl Threads {
         };
         if method == "project.add" {
             let path = crate::service::canonical_dir(field("path")?, "path")?;
-            let repo = tamma_git::RepoIdentity::discover(&tamma_git::Git::system()?, &path)?;
+            let git = tamma_git::Git::system()?;
+            let repo = tamma_git::RepoIdentity::discover(&git, &path)?;
             if path != repo.toplevel {
                 return Err(ThreadsError::invalid(
                     "Select the root folder of a Git working tree",
@@ -62,6 +63,10 @@ impl Threads {
             if let Some(ws) = &self.cfg.workspace {
                 ws.prune_merged(&path)?;
             }
+            let warning = git
+                .configured_identity(&path)?
+                .is_none()
+                .then_some(tamma_git::runner::IDENTITY_FIX);
             let legacy_path =
                 std::fs::canonicalize(&path).map_err(|e| ThreadsError::invalid(e.to_string()))?;
             let legacy_path = legacy_path.to_string_lossy();
@@ -86,7 +91,7 @@ impl Threads {
                 )?;
                 ev("PROJECT.REGISTRATION.RECORDED", json!({"project_id":id,"projectId":id,"name":name,"registered":true}))
                     .tag("projectId", &id).emit(tx)?;
-                Ok(json!({"project_id":id,"name":name,"path":path}))
+                Ok(json!({"project_id":id,"name":name,"path":path,"git_identity_warning":warning}))
             });
         }
         let id = field("project_id")?;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import type { OrcItem } from "../../ipc/types";
@@ -22,7 +23,7 @@
         const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]};
         actionText = [run.status, ...run.stages.map(s => s.stage_id + " · " + s.state)].join("\n");
       }
-    } catch { actionText = "Could not confirm the result. Try again."; }
+    } catch (cause) { actionText = startFailureMessage(cause, "Could not confirm the result. Try again."); }
     finally { busy = false; }
   }
 </script>

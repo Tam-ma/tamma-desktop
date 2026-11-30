@@ -12,10 +12,15 @@
   let editing = $state<string|null>(null);
   let name = $state("");
   let error = $state("");
+  let warning = $state("");
   async function change(op: import("../../ipc/daemon-ops").DaemonOp) {
     error = "";
     try {
-      await daemon.call(op);
+      const result = await daemon.call(op);
+      if (op.op === "project_add" && result && typeof result === "object") {
+        warning = "git_identity_warning" in result && typeof result.git_identity_warning === "string"
+          ? result.git_identity_warning : "";
+      }
       editing = null;
     } catch(e) { error = e instanceof Error ? e.message : String(e); }
   }
@@ -31,6 +36,7 @@
   {#if show !== "worktrees"}
     {#if show === undefined}<h3 class="text-[13px] font-semibold">Projects</h3>{/if}
     <button type="button" class="btn self-start" disabled={!daemon.isLive} onclick={() => void change({op:"project_add"})}>Add project…</button>
+    {#if warning}<p role="status" class="text-[13px]">{warning}</p>{/if}
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">
       {#each projects as project (project.id)}

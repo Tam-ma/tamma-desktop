@@ -2364,6 +2364,9 @@ fn surfaced_code(e: &ClientError) -> Option<String> {
         return None;
     };
     let code = rpc.data.as_ref()?.get("code")?.as_str()?;
+    if code == "PROJECT.GIT_IDENTITY_MISSING" {
+        return Some(code.to_owned());
+    }
     let well_formed = code.len() <= 64
         && code
             .chars()
@@ -2373,10 +2376,12 @@ fn surfaced_code(e: &ClientError) -> Option<String> {
 }
 
 fn client_error(e: ClientError) -> CommandError {
-    CommandError {
-        code: surfaced_code(&e).unwrap_or_else(|| e.code().to_owned()),
-        message: e.to_string(),
-    }
+    let code = surfaced_code(&e).unwrap_or_else(|| e.code().to_owned());
+    let message = match &e {
+        ClientError::Rpc(rpc) if code == "PROJECT.GIT_IDENTITY_MISSING" => rpc.message.clone(),
+        _ => e.to_string(),
+    };
+    CommandError { code, message }
 }
 
 /// Executes one validated op over an open `DaemonClient` using the exact host path.
