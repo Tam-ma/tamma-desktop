@@ -1215,7 +1215,11 @@ impl Saqr {
                 )
             })
             .collect();
-        Ok(json!({"devices": items}))
+        let mut out = json!({"devices": items});
+        if let Some(name) = crate::util::computer_name() {
+            out["hostName"] = json!(name);
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------------------------------
