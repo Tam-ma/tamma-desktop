@@ -79,6 +79,7 @@ impl DaemonExecutor {
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
         let spec = TurnSpec {
+            required_session: None,
             approval_policy: Default::default(),
             cwd: self.workspace_root.clone(),
             workflow_id,

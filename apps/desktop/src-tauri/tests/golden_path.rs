@@ -214,11 +214,11 @@ async fn golden_path(revise: bool, remote: bool) {
     assert_eq!(task["action_key"], "document-type:plan", "{task}");
     assert_eq!(task["title"], "Accept the plan");
     let mut operator = client(&daemon).await;
-    progress("accepting plan and waiting for Write permission");
+    progress("accepting plan and steering implementation");
     let (steer_id, _) = tokio::join!(
         async {
             if revise {
-                approve_write(&mut operator, &desktop, id, true).await
+                steer_implementation(&mut operator, &desktop, id, home.dir.path()).await
             } else {
                 Value::Null
             }
@@ -283,11 +283,7 @@ async fn golden_path(revise: bool, remote: bool) {
             "task.respond",
             json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"}),
         );
-        if revise && round == 0 {
-            tokio::join!(accept, approve_write(&mut operator, &desktop, id, false));
-        } else {
-            accept.await;
-        }
+        accept.await;
     }
 
     if remote {
@@ -338,9 +334,10 @@ async fn golden_path(revise: bool, remote: bool) {
     assert_eq!(git(&repo, &["rev-list", "--count", "main"]), "2");
     assert_eq!(
         git(&repo, &["log", "-1", "--format=%an <%ae>%n%s"]),
-        format!("Local Developer <local@example.invalid>\n{request}")
+        "Local Developer <local@example.invalid>\nImplement Mutex"
     );
     assert!(git(&repo, &["log", "-1", "--format=%B"]).contains("Co-authored-by: Tamma"));
+    assert!(git(&repo, &["log", "-1", "--format=%b"]).contains(request));
     if remote {
         let pr = forge.github.gh_pr("example/repo", 1).unwrap();
         assert_eq!(pr.head_sha, state["head"]);
@@ -481,42 +478,24 @@ async fn pending_task(c: &mut Client, id: &Value) -> Value {
     }
 }
 
-async fn approve_write(
+async fn steer_implementation(
     operator: &mut Client,
     desktop: &DaemonClient,
     id: &Value,
-    steer: bool,
+    dir: &Path,
 ) -> Value {
-    loop {
-        let turns = call(operator, "provider.turn.list", json!({})).await;
-        if let Some(t) = turns["turns"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["pending_approvals"] == 1)
-        {
-            let tid = &t["turn_id"];
-            let events = call(operator, "provider.turn.events", json!({"turn_id":tid})).await;
-            assert_eq!(
-                t["sub_thread_id"],
-                format!("{}:implement", id.as_str().unwrap())
-            );
-            let sent = if steer {
-                host(desktop, json!({"op":"provider_turn_steer","turn_id":tid,"input":"Include a regression test."})).await
-            } else {
-                Value::Null
-            };
-            if steer {
-                assert_eq!(sent["delivered"], false);
-            }
-            host(desktop,json!({"op":"provider_approval_respond","turn_id":tid,"request_id":events["pending_approvals"][0]["request"]["request_id"],"decision":"allow_once"})).await;
-            break sent["message_id"].clone();
-        }
-        let run = call(operator, "workflow.status", json!({"workflow_id":id})).await;
-        assert!(
-            matches!(run["status"].as_str(), Some("running" | "waiting")),
-            "workflow ended before Write permission: {run}"
-        );
+    while !dir.join("ready-to-steer").exists() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let turns = call(operator, "provider.turn.list", json!({})).await;
+    let sub = format!("{}:implement", id.as_str().unwrap());
+    let turn = turns["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["sub_thread_id"] == sub && t["status"] == "running")
+        .unwrap();
+    assert_eq!(turn["pending_approvals"], 0);
+    let sent = host(desktop, json!({"op":"provider_turn_steer","turn_id":turn["turn_id"],"input":"Include a regression test."})).await;
+    sent["message_id"].clone()
 }
