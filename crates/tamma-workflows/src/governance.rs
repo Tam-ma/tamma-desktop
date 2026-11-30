@@ -140,6 +140,14 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
     static CATALOG: LazyLock<ActionCatalog> = LazyLock::new(|| {
         let mut v = vec![
             d(
+                "agent-action:thread.agent_message.cross_project",
+                "external-comms",
+                "mutating",
+                true,
+                90,
+                "Send a peer message across project boundaries.",
+            ),
+            d(
                 "agent-action:triage-issue",
                 "planning-and-analysis",
                 "read-only",

@@ -497,6 +497,7 @@ struct ListParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MessageParams {
+    agent_token: Option<crate::messaging::AgentToken>,
     thread_id: String,
     text: String,
     #[serde(default)]
@@ -565,9 +566,16 @@ fn valid_project_id(s: &str) -> Result<()> {
 impl Threads {
     /// Resolves the live catalog for a repository (or the global catalog).
     pub(crate) fn resolve_for(&self, repo: Option<&str>) -> Result<Resolved> {
+        self.read(|conn| self.resolve_for_conn(conn, repo))
+    }
+    pub(crate) fn resolve_for_conn(
+        &self,
+        conn: &Connection,
+        repo: Option<&str>,
+    ) -> Result<Resolved> {
         let repo_root = repo.map(PathBuf::from);
         let key = crate::catalog::project_key(repo_root.as_deref());
-        let runtime = self.read(|c| crate::catalog::runtime_overrides(c, &key))?;
+        let runtime = crate::catalog::runtime_overrides(conn, &key)?;
         let resolved = config::resolve(&config::Inputs {
             global_dir: self.cfg.global_dir.clone(),
             repo_root,
@@ -766,172 +774,185 @@ impl Threads {
     // -------------------------------------------------------------- message modes
 
     pub(crate) fn thread_queue(&self, raw: Value) -> Result<Value> {
-        let p: MessageParams = parse(raw)?;
-        self.queue_message(&p.thread_id, &bounded_text(&p.text)?, "queue")
+        self.deliver_message(parse(raw)?, Some("queue"))
     }
-
-    fn queue_message(&self, thread_id: &str, text: &str, mode_reported: &str) -> Result<Value> {
-        let out = self.tx(|tx| {
-            let mut row = load_thread(tx, thread_id)?;
-            guard_live(&row)?;
-            let (message_id, ordinal) = enqueue(tx, &row, "queue", text, "queued")?;
-            let ahead = queued_count(tx, &row.thread_id)? - 1;
-            ev(
-                "THREAD.MESSAGE.QUEUED",
-                json!({"threadId": row.thread_id, "messageId": message_id, "ordinal": ordinal, "mode": "queue", "ahead": ahead}),
-            )
-            .tag("threadId", &row.thread_id)
-            .tag("projectId", &row.project_id)
-            .emit(tx)?;
-            if row.work_state == "idle" {
-                set_state(tx, &mut row, "working")?;
-            }
-            Ok(json!({
-                "thread_id": row.thread_id,
-                "mode": mode_reported,
-                "outcome": "queued",
-                "message_id": message_id,
-                "ordinal": ordinal,
-                "ahead": ahead,
-                "work_state": row.work_state,
-            }))
-        })?;
-        self.kick(thread_id);
-        Ok(out)
-    }
-
     pub(crate) fn thread_steer(&self, raw: Value) -> Result<Value> {
-        let p: MessageParams = parse(raw)?;
-        let text = bounded_text(&p.text)?;
-        self.steer(
-            &p.thread_id,
-            &text,
-            p.mentions_orc.unwrap_or(false),
-            "steer",
-        )
+        self.deliver_message(parse(raw)?, Some("steer"))
+    }
+    pub(crate) fn thread_send(&self, raw: Value) -> Result<Value> {
+        self.deliver_message(parse(raw)?, None)
     }
 
-    /// Steers a running thread and silently mirrors the intervention into the parent's
-    /// context (zero parent turns and tokens).
-    fn steer(
-        &self,
-        thread_id: &str,
-        text: &str,
-        mentions_orc: bool,
-        mode_reported: &str,
-    ) -> Result<Value> {
+    fn deliver_message(&self, p: MessageParams, force: Option<&str>) -> Result<Value> {
+        let text = bounded_text(&p.text)?;
+        let requested = force.or(p.mode.as_deref()).unwrap_or("auto");
+        if p.agent_token.is_some() && p.mode.as_deref() == Some("restart") {
+            return Err(ThreadsError::invalid("agents cannot restart threads"));
+        }
+        if requested == "restart" {
+            return self.interrupt(&p.thread_id, Some(text), "restart");
+        }
         let running = self
             .driving
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(thread_id);
-        self.tx(|tx| {
-            let row = load_thread(tx, thread_id)?;
+            .contains_key(&p.thread_id);
+        let mut out = self.tx(|tx| {
+            let mut row = load_thread(tx, &p.thread_id)?;
+            let sender = self.message_sender(tx, p.agent_token.as_ref(), &row)?;
             guard_live(&row)?;
-            if row.work_state != "working" {
-                return Err(ThreadsError::conflict(
+            let mode = match requested {
+                "auto" if row.work_state == "working" => "steer",
+                "auto" => "queue",
+                explicit => explicit,
+            };
+            match mode {
+                "steer" => {
+                    let out = Self::apply_steer(
+                        tx,
+                        &row,
+                        &text,
+                        &sender,
+                        running,
+                        p.mentions_orc.unwrap_or(false),
+                    )?;
+                    if let Some(channel) = self
+                        .steer_channels
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&p.thread_id)
+                    {
+                        // The consumer verifies the committed row under the connection mutex.
+                        if let Some(id) = out["message_id"].as_str() {
+                            let _ = channel.send(id.to_owned());
+                        }
+                    }
+                    Ok(out)
+                }
+                "queue" => Self::apply_queue(tx, &mut row, &text, &sender),
+                _ => Err(ThreadsError::invalid(
+                    "mode must be auto, queue, steer or restart",
+                )),
+            }
+        })?;
+        if requested == "auto" {
+            out["requested_mode"] = json!("auto");
+        }
+        if out["mode"] == "queue" {
+            self.kick(&p.thread_id);
+        }
+        Ok(out)
+    }
+
+    fn apply_queue(
+        tx: &Transaction<'_>,
+        row: &mut ThreadRow,
+        text: &str,
+        sender: &crate::messaging::Sender,
+    ) -> Result<Value> {
+        let (message_id, ordinal) = enqueue(tx, row, "queue", text, "queued")?;
+        sender.record(tx, row, &message_id, "queue")?;
+        let ahead = queued_count(tx, &row.thread_id)? - 1;
+        ev(
+                "THREAD.MESSAGE.QUEUED",
+                json!({"threadId": row.thread_id, "messageId": message_id, "ordinal": ordinal, "mode": "queue", "ahead": ahead, "text":sender.thread_id.as_ref().map(|_|clip(text,32768)), "senderThreadTitle":sender.title,"senderAttemptId":sender.attempt,"senderKind":sender.kind(), "senderThreadId":sender.thread_id,"hop":sender.hop}),
+            )
+            .tag("threadId", &row.thread_id)
+            .tag("projectId", &row.project_id)
+            .emit(tx)?;
+        if row.work_state == "idle" {
+            set_state(tx, row, "working")?;
+        }
+        Ok(json!({
+            "thread_id": row.thread_id,
+            "mode": "queue",
+            "outcome": "queued",
+            "message_id": message_id,
+            "ordinal": ordinal,
+            "ahead": ahead,
+            "work_state": row.work_state,
+        }))
+    }
+
+    fn apply_steer(
+        tx: &Transaction<'_>,
+        row: &ThreadRow,
+        text: &str,
+        sender: &crate::messaging::Sender,
+        running: bool,
+        mentions_orc: bool,
+    ) -> Result<Value> {
+        if row.work_state != "working" {
+            return Err(ThreadsError::conflict(
                     codes::STEER_UNSUPPORTED,
                     format!(
                         "steer acts on a running turn; the thread is `{}` (use queue to start new work)",
                         row.work_state
                     ),
                 ));
-            }
-            let delivery = if running { "mid_turn" } else { "next_boundary" };
-            let (steer_id, ordinal) = enqueue(tx, &row, "steer", text, "pending")?;
-            ev(
+        }
+        let delivery = if running { "mid_turn" } else { "next_boundary" };
+        let (steer_id, ordinal) = enqueue(tx, row, "steer", text, "pending")?;
+        sender.record(tx, row, &steer_id, "steer")?;
+        ev(
                 "THREAD.STEER.APPLIED",
-                json!({"threadId": row.thread_id, "steerId": steer_id, "ordinal": ordinal, "delivery": delivery}),
+                json!({"threadId": row.thread_id, "steerId": steer_id, "ordinal": ordinal, "delivery": delivery, "text":sender.thread_id.as_ref().map(|_|clip(text,32768)), "senderThreadTitle":sender.title,"senderAttemptId":sender.attempt,"senderKind":sender.kind(), "senderThreadId":sender.thread_id,"hop":sender.hop}),
             )
             .tag("threadId", &row.thread_id)
             .emit(tx)?;
-            let mut mirrored = false;
-            if let Some(parent) = &row.parent_thread_id {
-                tx.execute(
+        let text = crate::messaging::wrap_body(tx, &steer_id, &clip(text, MAX_TEXT))?;
+        let mut mirrored = false;
+        if let Some(parent) = &row.parent_thread_id {
+            tx.execute(
                     "INSERT INTO thread_context (thread_id, kind, source_thread_id, payload, created_at)
                      VALUES (?1, 'steer_mirror', ?2, ?3, ?4)",
                     params![
                         parent,
                         row.thread_id,
-                        serde_json::to_string(&json!({"steer_id": steer_id, "text": text, "mentions_orc": mentions_orc}))?,
+                        serde_json::to_string(&json!({"steer_id": steer_id, "text": text, "mentions_orc": mentions_orc, "sender_kind":sender.kind()}))?,
                         now()
                     ],
                 )?;
-                mirrored = true;
-                ev(
-                    "SUBTHREAD.STEER.SUBMITTED",
-                    json!({
-                        "subThreadId": row.thread_id,
-                        "projectId": row.project_id,
-                        "text": text,
-                        "mentionsOrc": mentions_orc,
-                        "orcTokens": 0,
-                        "steerEventId": steer_id,
-                    }),
-                )
-                .tag("threadId", &row.thread_id)
-                .tag("projectId", &row.project_id)
-                .emit(tx)?;
-                ev(
-                    "THREAD.INTERVENTION.MIRRORED",
-                    json!({
-                        "threadId": row.thread_id,
-                        "parentThreadId": parent,
-                        "steerId": steer_id,
-                        "silent": !mentions_orc,
-                        "orcTurns": 0,
-                        "orcTokens": 0,
-                    }),
-                )
-                .tag("threadId", parent)
-                .tag("childThreadId", &row.thread_id)
-                .emit(tx)?;
-            }
-            Ok(json!({
-                "thread_id": row.thread_id,
-                "mode": mode_reported,
-                "outcome": "steered",
-                "delivery": delivery,
-                "steer_id": steer_id,
-                "mirrored_to_parent": mirrored,
-                "parent_turns": 0,
-                "parent_tokens": 0,
-            }))
-        })
-    }
-
-    pub(crate) fn thread_send(&self, raw: Value) -> Result<Value> {
-        let p: MessageParams = parse(raw)?;
-        let text = bounded_text(&p.text)?;
-        let mode = p.mode.as_deref().unwrap_or("auto");
-        match mode {
-            "queue" => self.queue_message(&p.thread_id, &text, "queue"),
-            "steer" => self.steer(
-                &p.thread_id,
-                &text,
-                p.mentions_orc.unwrap_or(false),
-                "steer",
-            ),
-            "restart" => self.interrupt(&p.thread_id, Some(text), "restart"),
-            "auto" => {
-                let state = self.read(|c| load_thread(c, &p.thread_id))?.work_state;
-                let mut out = if state == "working" {
-                    self.steer(
-                        &p.thread_id,
-                        &text,
-                        p.mentions_orc.unwrap_or(false),
-                        "steer",
-                    )?
-                } else {
-                    self.queue_message(&p.thread_id, &text, "queue")?
-                };
-                out["requested_mode"] = json!("auto");
-                Ok(out)
-            }
-            _ => Err(ThreadsError::invalid(
-                "mode must be auto, queue, steer or restart",
-            )),
+            mirrored = true;
+            ev(
+                "SUBTHREAD.STEER.SUBMITTED",
+                json!({
+                    "subThreadId": row.thread_id,
+                    "projectId": row.project_id,
+                    "text": text,
+                    "mentionsOrc": mentions_orc,
+                    "orcTokens": 0,
+                    "steerEventId": steer_id,
+                }),
+            )
+            .tag("threadId", &row.thread_id)
+            .tag("projectId", &row.project_id)
+            .emit(tx)?;
+            ev(
+                "THREAD.INTERVENTION.MIRRORED",
+                json!({
+                    "threadId": row.thread_id,
+                    "parentThreadId": parent,
+                    "steerId": steer_id,
+                    "silent": !mentions_orc,
+                    "orcTurns": 0,
+                    "orcTokens": 0,
+                }),
+            )
+            .tag("threadId", parent)
+            .tag("childThreadId", &row.thread_id)
+            .emit(tx)?;
         }
+        Ok(json!({
+            "thread_id": row.thread_id,
+            "mode": "steer",
+            "outcome": "steered",
+            "delivery": delivery,
+            "steer_id": steer_id, "message_id":steer_id, "work_state":row.work_state,
+            "mirrored_to_parent": mirrored,
+            "parent_turns": 0,
+            "parent_tokens": 0,
+        }))
     }
 
     pub(crate) fn thread_interrupt(&self, raw: Value) -> Result<Value> {
@@ -1205,15 +1226,26 @@ impl Threads {
     pub fn drive(&self, thread_id: &str) -> Result<()> {
         {
             let mut d = self.driving.lock().unwrap_or_else(|p| p.into_inner());
-            if !d.insert(thread_id.to_owned()) {
+            if let Some(rerun) = d.get_mut(thread_id) {
+                *rerun = true;
                 return Ok(());
             }
+            d.insert(thread_id.to_owned(), false);
         }
-        let out = self.drive_inner(thread_id);
-        self.driving
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(thread_id);
+        let out = loop {
+            let out = self.drive_inner(thread_id);
+            self.steer_channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(thread_id);
+            let mut driving = self.driving.lock().unwrap_or_else(|p| p.into_inner());
+            if out.is_ok() && driving.get(thread_id) == Some(&true) {
+                driving.insert(thread_id.to_owned(), false);
+                continue;
+            }
+            driving.remove(thread_id);
+            break out;
+        };
         let _ = self.process_wakes();
         out
     }
@@ -1252,8 +1284,8 @@ impl Threads {
             }
             let head: Option<(String, String, String)> = tx
                 .query_row(
-                    "SELECT message_id, mode, body FROM thread_messages WHERE thread_id = ?1 AND state = 'queued'
-                     ORDER BY CASE mode WHEN 'restart' THEN 0 ELSE 1 END, ordinal LIMIT 1",
+                    "SELECT message_id, mode, body FROM thread_messages WHERE thread_id = ?1 AND (state = 'queued' OR (state='pending' AND sender_kind='agent'))
+                     ORDER BY CASE WHEN mode='restart' THEN 0 WHEN state='queued' THEN 1 ELSE 2 END, ordinal LIMIT 1",
                     [&row.thread_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -1267,16 +1299,18 @@ impl Threads {
                 fail(tx, &mut row, &format!("role turn budget of {max_turns} exhausted"))?;
                 return Ok(None);
             }
-            let steers: Vec<(String, String)> = {
+            let mut steers: Vec<(String, String)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT message_id, body FROM thread_messages WHERE thread_id = ?1 AND mode = 'steer' AND state = 'pending' ORDER BY ordinal",
+                    "SELECT message_id, body FROM thread_messages WHERE thread_id = ?1 AND mode = 'steer' AND state = 'pending' AND message_id != ?2 ORDER BY ordinal",
                 )?;
                 let rows = stmt
-                    .query_map([&row.thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map(params![row.thread_id,message_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 rows
             };
             let context = self.context_since_last_turn(tx, &row)?;
+            let body = crate::messaging::wrap_body(tx,&message_id,&body)?;
+            for (id,text) in &mut steers { *text=crate::messaging::wrap_body(tx,id,text)?; }
             let input = compose_input(&resolved, &row, &mode, &body, &steers, &context);
             let attempt_id = Uuid::now_v7().to_string();
             let ordinal: i64 = tx.query_row(
@@ -1318,6 +1352,8 @@ impl Threads {
                 .role(&row.role_id)
                 .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| row.role_id.clone());
+            let agent_token = if resolved.value["agents"]["messaging"]["enabled"] == true { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
+            let execution=self.steer_execution(&row.thread_id,&attempt_id);
             Ok(Some(AttemptIntent {
                 attempt_id,
                 ordinal,
@@ -1325,6 +1361,8 @@ impl Threads {
                 thread_id: row.thread_id.clone(),
                 steer_ids: steers.into_iter().map(|(id, _)| id).collect(),
                 request: TurnRequest {
+                    agent_token,
+                    execution,
                     route: row.thread_id.clone(),
                     role: routing_role,
                     project_id: row.project_id.clone(),
@@ -1469,7 +1507,7 @@ impl Threads {
             "UPDATE threads SET turns = ?2, tokens = ?3, summary = ?4, provider_instance_id = ?5, model_id = ?6, last_error = NULL, updated_at = ?7 WHERE thread_id = ?1",
             params![row.thread_id, row.turns, row.tokens, row.summary, row.provider_instance_id, row.model_id, now()],
         )?;
-        record_outputs(tx, row, &intent.attempt_id, &r.output)?;
+        record_outputs(tx, row, &intent.attempt_id, &output)?;
         ev(
             "THREAD.TURN.COMPLETED",
             json!({
@@ -1891,7 +1929,12 @@ fn compose_input(
                 c["payload"]["summary"].as_str().unwrap_or("")
             ),
             Some("steer_mirror") => format!(
-                "user steered {}: {}",
+                "{} steered {}: {}",
+                if c["payload"]["sender_kind"] == "agent" {
+                    "peer agent"
+                } else {
+                    "user"
+                },
                 c["source_thread_id"].as_str().unwrap_or(""),
                 c["payload"]["text"].as_str().unwrap_or("")
             ),
@@ -2054,7 +2097,7 @@ pub(crate) fn thread_detail(c: &Connection, id: &str) -> Result<Value> {
     Ok(json!({
         "thread": row.view(),
         "children": kids.iter().map(|k| json!({"thread_id": k.thread_id, "role_id": k.role_id, "work_state": k.work_state})).collect::<Vec<_>>(),
-        "messages": q("SELECT message_id, ordinal, mode, state, generation, attempt_id, created_at FROM thread_messages WHERE thread_id = ?1 ORDER BY ordinal")?,
+        "messages": q("SELECT message_id, thread_id, ordinal, mode, state, generation, attempt_id, created_at, sender_kind, sender_thread_id, sender_attempt_id, hop,(SELECT title FROM threads WHERE thread_id=sender_thread_id) AS sender_thread_title FROM thread_messages WHERE thread_id = ?1 ORDER BY ordinal")?,
         "attempts": q("SELECT attempt_id, ordinal, generation, state, provider_instance_id, model_id, switched_from, handoff, tokens, started_at, finished_at FROM thread_attempts WHERE thread_id = ?1 ORDER BY ordinal")?,
         "notices": q("SELECT notice_id, child_thread_id, kind, payload, created_at, consumed_at FROM child_notices WHERE parent_thread_id = ?1 ORDER BY notice_id")?,
         "context": q("SELECT entry_id, kind, source_thread_id, payload, created_at FROM thread_context WHERE thread_id = ?1 ORDER BY entry_id")?,

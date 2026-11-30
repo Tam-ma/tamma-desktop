@@ -187,3 +187,46 @@ fn mcp_stdio_serves_jsonrpc_without_a_daemon() {
     let bad = tamma(home.path(), &["mcp", "--tools", "tamma_shell"]);
     assert_ne!(code(&bad), 0);
 }
+
+#[test]
+fn mcp_agent_profile_honors_the_token_and_environment_allowlist() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let home = Home::new();
+    for token in [None, Some("stdio-credential-fixture")] {
+        let mut cmd = tamma_cmd(home.path(), &["mcp", "--tools", "agent"]);
+        cmd.env("TAMMA_MCP_TOOLS", "tamma_thread_send,tamma_thread_messages")
+            .env_remove("TAMMA_AGENT_TOKEN")
+            .env_remove("TAMMA_AGENT_CONFIG");
+        if let Some(token) = token {
+            cmd.env("TAMMA_AGENT_TOKEN", token);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for method in ["initialize", "tools/list"] {
+            writeln!(
+                input,
+                "{}",
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":method})
+            )
+            .unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains("stdio-credential-fixture"));
+        let reply: serde_json::Value =
+            serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1 + usize::from(token.is_some()));
+        assert_eq!(
+            tools.iter().any(|d| d["name"] == "tamma_thread_send"),
+            token.is_some()
+        );
+    }
+}

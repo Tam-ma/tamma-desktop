@@ -281,6 +281,8 @@ impl RouteSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnSpec {
+    #[serde(skip)]
+    pub mcp_servers: Vec<McpServerSpec>,
     pub workflow_id: String,
     pub input: String,
     #[serde(default)]
@@ -2088,7 +2090,7 @@ impl ProviderHub {
                 .map_or(1, |c| c.entries.len() + 2)
         };
         for _ in 0..max_rounds {
-            let dispatch = {
+            let mut dispatch = {
                 let now = self.now();
                 let mut guard = self.lock();
                 let inner = &mut *guard;
@@ -2226,7 +2228,7 @@ impl ProviderHub {
                     native_thread_id: handoff.target_native_thread_id.clone(),
                     handoff: (handoff.strategy != HandoffStrategy::None).then_some(handoff),
                     max_output_tokens: spec.max_output_tokens,
-                    mcp_servers: Vec::new(),
+                    mcp_servers: spec.mcp_servers.clone(),
                     fork_session: false,
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
@@ -2255,12 +2257,16 @@ impl ProviderHub {
                 }
             };
 
-            let result = match exec {
+            let result = crate::mcp_config::private_agent_config(
+                &dispatch.ctx.profile_root,
+                &mut dispatch.request.mcp_servers,
+            )
+            .and_then(|_file| match exec {
                 Some(e) => dispatch
                     .driver
                     .run_turn_streaming(&dispatch.ctx, &dispatch.request, e),
                 None => dispatch.driver.run_turn(&dispatch.ctx, &dispatch.request),
-            };
+            });
 
             let now = self.now();
             let mut guard = self.lock();

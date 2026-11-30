@@ -91,6 +91,7 @@ impl DaemonExecutor {
             max_output_tokens: None,
             checkpoint_id: None,
             ephemeral: true,
+            mcp_servers: Vec::new(),
             allowed_tools: Some(allowed_tools.to_vec()),
             max_turns: Some(max_turns),
         };

@@ -275,7 +275,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             std::env::current_exe().ok(),
         );
         if let Some(cli) = cli {
-            provider_config.default_mcp_servers = vec![tamma_mcp_spec(&cli, &config.state_root)];
+            let mut spec = tamma_mcp_spec(&cli, &config.state_root);
+            if let Ok(allowlist) = std::env::var("TAMMA_MCP_TOOLS") {
+                spec.env.insert("TAMMA_MCP_TOOLS".into(), allowlist);
+            }
+            provider_config.default_mcp_servers = vec![spec];
         }
     }
     server_state.providers = open_providers(&store, provider_config).await;

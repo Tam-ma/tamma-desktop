@@ -21,6 +21,8 @@ pub struct TurnRequest {
     pub project_id: String,
     pub task: String,
     pub input: String,
+    pub execution: Arc<tamma_providers::driver::TurnExecutionContext>,
+    pub agent_token: Option<crate::messaging::AgentToken>,
 }
 
 /// The settled outcome of a turn.
@@ -177,7 +179,7 @@ impl ProviderPort for HubProviders {
     }
 
     fn turn(&self, req: &TurnRequest) -> Result<TurnResult> {
-        let spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.route,
             "input": req.input,
             "project_id": req.project_id,
@@ -186,7 +188,31 @@ impl ProviderPort for HubProviders {
             "max_output_tokens": 8192,
         }))
         .map_err(|e| ThreadsError::invalid(format!("turn spec: {e}")))?;
-        let v = self.hub.run_turn(spec)?;
+        if let Some(base) = self
+            .hub
+            .default_mcp_servers()
+            .iter()
+            .find(|s| s.name == "tamma")
+        {
+            let mut server = base.clone();
+            let profile = if let Some(token) = &req.agent_token {
+                server
+                    .env
+                    .insert("TAMMA_AGENT_TOKEN".into(), token.expose().to_owned());
+                "agent"
+            } else {
+                "read_only"
+            };
+            if !server
+                .args
+                .iter()
+                .any(|a| a == "--tools" || a.starts_with("--tools="))
+            {
+                server.args.extend(["--tools".into(), profile.into()]);
+            }
+            spec.mcp_servers.push(server);
+        }
+        let v = self.hub.run_turn_streaming(spec, &req.execution)?;
         let status = v["status"].as_str().unwrap_or("failed").to_owned();
         let reason = (status != "completed").then(|| {
             json!({

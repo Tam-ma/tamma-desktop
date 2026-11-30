@@ -48,10 +48,23 @@ pub(crate) fn runtime_overrides(c: &Connection, key: &str) -> Result<Vec<(String
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows
+    let mut overrides: Vec<(String, Value)> = rows
         .into_iter()
         .filter_map(|(p, v)| serde_json::from_str(&v).ok().map(|v| (p, v)))
-        .collect())
+        .collect();
+    if key != "global" {
+        // The desktop messaging switches apply to every project on this machine.
+        overrides.extend(
+            runtime_overrides(c, "global")?
+                .into_iter()
+                .filter(|(path, _)| {
+                    path == "agents"
+                        || path == "agents.messaging"
+                        || path.starts_with("agents.messaging.")
+                }),
+        );
+    }
+    Ok(overrides)
 }
 
 fn generation(c: &Connection, key: &str) -> Result<i64> {

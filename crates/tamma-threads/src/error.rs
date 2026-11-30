@@ -18,6 +18,14 @@ pub type Result<T> = std::result::Result<T, ThreadsError>;
 
 /// Stable machine codes carried in `data.code`.
 pub mod codes {
+    pub const AGENT_TOKEN_INVALID: &str = "AGENT_TOKEN_INVALID";
+    pub const AGENT_MESSAGING_DISABLED: &str = "AGENT_MESSAGING_DISABLED";
+    pub const AGENT_SELF_SEND: &str = "AGENT_SELF_SEND";
+    pub const AGENT_SELF_WAIT: &str = "AGENT_SELF_WAIT";
+    pub const AGENT_HOP_LIMIT: &str = "AGENT_HOP_LIMIT";
+    pub const AGENT_RATE_LIMITED: &str = "AGENT_RATE_LIMITED";
+    pub const AGENT_MESSAGE_NEEDS_APPROVAL: &str = "AGENT_MESSAGE_NEEDS_APPROVAL";
+
     pub const COMMAND_REUSE: &str = "THREAD.COMMAND_ID_REUSE";
     pub const DEPTH: &str = "THREAD.DEPTH_EXCEEDED";
     pub const SCOPE: &str = "THREAD.SCOPE_MISMATCH";

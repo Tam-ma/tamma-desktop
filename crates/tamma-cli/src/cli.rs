@@ -53,6 +53,7 @@ pub enum Command {
     /// Spend ledger (actual / estimated / imputed) and configured budget caps.
     Cost(CostArgs),
     /// Workflows and the durable thread tree.
+    #[command(visible_alias = "thread")]
     Threads(ThreadsArgs),
     /// Read-only replay of a workflow's DCB event history.
     Replay(ReplayArgs),
@@ -98,15 +99,13 @@ pub enum Command {
         #[command(subcommand)]
         action: AiAction,
     },
-    /// Serve Tamma's read-only control-plane tools over MCP stdio (for harnesses like Claude
-    /// Code; attaches to a running tammad, never starts one).
+    /// Serve governed control-plane tools over MCP stdio using the running daemon.
     Mcp(McpArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct McpArgs {
-    /// Comma-separated tool allowlist, or `all` (default: $TAMMA_MCP_TOOLS, then every
-    /// read-only tool).
+    /// Tool profile (read_only or agent) or comma-separated allowlist. TAMMA_MCP_TOOLS narrows the selection.
     #[arg(long, value_name = "LIST")]
     pub tools: Option<String>,
 }
@@ -291,6 +290,19 @@ pub struct ThreadsArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ThreadsAction {
+    /// Send a user message.
+    Send {
+        thread_id: String,
+        text: String,
+        #[arg(long,default_value="auto",value_parser=["auto","queue","steer","restart"])]
+        mode: String,
+    },
+    /// Wait for a thread, with a deadline in milliseconds.
+    Wait {
+        thread_id: String,
+        #[arg(long,default_value_t=120000,value_parser=clap::value_parser!(u64).range(1000..=600000))]
+        timeout: u64,
+    },
     /// Workflows and sub-threads (the default).
     List,
     /// The delegation tree under one thread.
