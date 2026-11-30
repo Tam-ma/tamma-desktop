@@ -1,0 +1,27 @@
+# Tamma Lawh exact content-origin Worker. Serves only signed version files.
+#
+# Template only: no account id, routes or secrets are committed. It shares the app Worker's
+# TENANT_DO namespace (script_name) and BLOBS bucket, and the same LAWH_SEED_HEX secret.
+# APP_ORIGIN / CONTENT_ORIGIN are passed at deploy time (see .github/workflows/deploy-workers.yml).
+
+name = "tamma-lawh-content"
+main = "src/content-worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "TENANT_DO"
+class_name = "TenantDO"
+script_name = "tamma-lawh-app"
+
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "tamma-lawh-blobs"
+
+[vars]
+APP_ORIGIN = "https://app.lawh.example.invalid"
+CONTENT_ORIGIN = "https://content.lawh.example.invalid"
+CONTENT_AUDIENCE = "lawh-content"
+
+[observability]
+enabled = true

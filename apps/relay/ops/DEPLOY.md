@@ -40,3 +40,12 @@ pnpm dlx wrangler@4 secret put PUSH_GATEWAY_TOKEN [--env staging]
 ## Rollback
 
 `pnpm dlx wrangler@4 rollback [--env staging]`. Durable Object storage survives rollbacks. Schema changes are additive (`CREATE … IF NOT EXISTS`).
+
+## Automated deploys (current)
+
+`.github/workflows/deploy-workers.yml` deploys to the Tamma Cloudflare account using the org secrets `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`. It runs on every push to `main` that touches the relay or Lawh packages, and on manual dispatch. Each run:
+
+1. Runs the relay and Lawh gates (typecheck, tests, opacity gate).
+2. Deploys `tamma-relay-staging` and smoke-tests `GET /healthz`.
+3. Deploys `tamma-relay` (production) and smoke-tests it.
+4. Deploys hosted Lawh (`tamma-lawh-app` + `tamma-lawh-content`, R2 `tamma-lawh-blobs`, a shared generated `LAWH_SEED_HEX`) only when the variables `LAWH_APP_ORIGIN` and `LAWH_CONTENT_ORIGIN` are set. The two origins must be on different registrable hosts.

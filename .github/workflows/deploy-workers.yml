@@ -1,11 +1,23 @@
 name: Deploy Cloudflare Workers (Relay & Lawh)
 
+# Deploys Tamma Desktop's Cloudflare Workers to the Tamma Cloudflare account
+# (org secrets CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID).
+#
+# - tamma-relay: zero-knowledge Saqr relay. Staging first, then production.
+# - tamma-lawh-app + tamma-lawh-content: hosted Reading Room. Deployed only when the
+#   repo/org variables LAWH_APP_ORIGIN and LAWH_CONTENT_ORIGIN are set; the two
+#   origins must be different registrable hosts.
+
 on:
   push:
     branches: [main]
     paths:
       - "apps/relay/**"
+      - "packages/saqr-relay/**"
+      - "packages/saqr-protocol/**"
       - "packages/lawh-server/**"
+      - "packages/lawh-viewer/**"
+      - ".github/workflows/deploy-workers.yml"
   workflow_dispatch:
     inputs:
       target:
@@ -13,92 +25,162 @@ on:
         required: true
         default: all
         type: choice
-        options:
-          - all
-          - relay
-          - lawh
+        options: [all, relay, lawh]
       environment:
-        description: "Target GitHub Environment (staging or production)"
+        description: "Target environment"
         required: true
         default: production
         type: choice
-        options:
-          - staging
-          - production
+        options: [staging, production]
 
 permissions: {}
 
 concurrency:
-  group: deploy-desktop-workers-${{ inputs.environment || 'production' }}
+  group: deploy-desktop-workers
   cancel-in-progress: false
 
+env:
+  WRANGLER: "npx --yes wrangler@4.169.1"
+
 jobs:
-  deploy:
-    name: Deploy Workers (${{ inputs.target || 'all' }})
-    environment: ${{ inputs.environment || 'production' }}
+  gates:
+    name: Worker gates
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check Cloudflare credentials
-        id: creds
-        env:
-          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "::error::CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are required."
-              exit 1
-            fi
-            echo "::notice::Cloudflare credentials are not configured yet; skipping automatic worker deploy."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: pnpm/action-setup@v4
-        if: steps.creds.outputs.ready == 'true'
-
       - uses: actions/setup-node@v4
-        if: steps.creds.outputs.ready == 'true'
         with:
           node-version: 22
           cache: pnpm
-
-      - name: Install and test Worker packages
-        if: steps.creds.outputs.ready == 'true'
+      - run: pnpm install --frozen-lockfile
+      - name: Relay gates
         run: |
-          set -euo pipefail
-          pnpm install --frozen-lockfile
+          pnpm --filter @tamma/relay typecheck
           pnpm --filter @tamma/relay test
+          pnpm --filter @tamma/relay opacity:check
+      - name: Lawh gates
+        run: |
+          pnpm --filter @tamma/lawh-server typecheck
           pnpm --filter @tamma/lawh-server test
 
-      - name: Deploy tamma-relay Worker
-        if: steps.creds.outputs.ready == 'true' && (inputs.target == 'all' || inputs.target == 'relay' || github.event_name == 'push')
-        working-directory: apps/relay
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          DEPLOY_ENV: ${{ inputs.environment || 'production' }}
+  relay:
+    name: Deploy tamma-relay
+    needs: gates
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'relay'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      TARGET_ENV: ${{ inputs.environment || 'production' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Require Cloudflare credentials
         run: |
-          set -euo pipefail
-          if [ "$DEPLOY_ENV" = "staging" ]; then
-            npx --yes wrangler deploy --env staging
-          else
-            npx --yes wrangler deploy
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required."
+            exit 1
           fi
+      - name: Deploy staging
+        working-directory: apps/relay
+        run: $WRANGLER deploy --env staging
+      - name: Smoke-test staging
+        working-directory: apps/relay
+        run: ../../scripts/ci/worker-smoke.sh tamma-relay-staging
+      - name: Deploy production
+        if: env.TARGET_ENV == 'production'
+        working-directory: apps/relay
+        run: $WRANGLER deploy
+      - name: Smoke-test production
+        if: env.TARGET_ENV == 'production'
+        working-directory: apps/relay
+        run: ../../scripts/ci/worker-smoke.sh tamma-relay
 
-      - name: Deploy tamma-lawh-app Worker
-        if: steps.creds.outputs.ready == 'true' && (inputs.target == 'all' || inputs.target == 'lawh' || github.event_name == 'push')
-        working-directory: packages/lawh-server
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+  lawh:
+    name: Deploy tamma-lawh (app + content)
+    needs: gates
+    if: (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'lawh') && (inputs.environment || 'production') == 'production'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      APP_ORIGIN: ${{ vars.LAWH_APP_ORIGIN }}
+      CONTENT_ORIGIN: ${{ vars.LAWH_CONTENT_ORIGIN }}
+    steps:
+      - name: Check configuration
+        id: cfg
         run: |
-          set -euo pipefail
-          npx --yes wrangler deploy
+          if [ -z "$APP_ORIGIN" ] || [ -z "$CONTENT_ORIGIN" ]; then
+            echo "::notice::LAWH_APP_ORIGIN / LAWH_CONTENT_ORIGIN are not set; hosted Lawh is not deployed."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif [ "$APP_ORIGIN" = "$CONTENT_ORIGIN" ]; then
+            echo "::error::LAWH_APP_ORIGIN and LAWH_CONTENT_ORIGIN must differ."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.ready == 'true'
+      - uses: pnpm/action-setup@v4
+        if: steps.cfg.outputs.ready == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+      - if: steps.cfg.outputs.ready == 'true'
+        run: pnpm install --frozen-lockfile
+      - name: Ensure R2 bucket
+        if: steps.cfg.outputs.ready == 'true'
+        working-directory: packages/lawh-server
+        run: |
+          bucket=$(sed -n 's/^bucket_name = "\(.*\)"/\1/p' wrangler.toml | head -1)
+          if ! $WRANGLER r2 bucket info "$bucket" >/dev/null 2>&1; then
+            $WRANGLER r2 bucket create "$bucket"
+          fi
+      - name: Deploy app Worker
+        if: steps.cfg.outputs.ready == 'true'
+        working-directory: packages/lawh-server
+        run: $WRANGLER deploy --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN"
+      - name: Deploy content Worker
+        if: steps.cfg.outputs.ready == 'true'
+        working-directory: packages/lawh-server
+        run: $WRANGLER deploy --config wrangler.content.toml --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN"
+      - name: Ensure shared LAWH_SEED_HEX
+        if: steps.cfg.outputs.ready == 'true'
+        working-directory: packages/lawh-server
+        run: |
+          has() { $WRANGLER secret list --name "$1" --format json 2>/dev/null | grep -q '"LAWH_SEED_HEX"'; }
+          app=0; content=0
+          has tamma-lawh-app && app=1
+          has tamma-lawh-content && content=1
+          if [ $app = 1 ] && [ $content = 1 ]; then
+            echo "LAWH_SEED_HEX present on both Workers."
+          elif [ $app = 0 ] && [ $content = 0 ]; then
+            seed=$(openssl rand -hex 32)
+            printf '%s' "$seed" | $WRANGLER secret put LAWH_SEED_HEX --name tamma-lawh-app
+            printf '%s' "$seed" | $WRANGLER secret put LAWH_SEED_HEX --name tamma-lawh-content
+            unset seed
+            echo "Generated a new deployment seed for both Workers."
+          else
+            echo "::error::LAWH_SEED_HEX exists on only one Worker. Both must share one seed: set it on the other with 'wrangler secret put LAWH_SEED_HEX'."
+            exit 1
+          fi
+      - name: Smoke-test app
+        if: steps.cfg.outputs.ready == 'true'
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --retry 5 --retry-all-errors --retry-delay 3 "$APP_ORIGIN/healthz")
+          echo "GET $APP_ORIGIN/healthz -> $code"
+          [ "$code" = 200 ]
