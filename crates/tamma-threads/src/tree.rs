@@ -1572,7 +1572,12 @@ impl Threads {
         r: &TurnResult,
     ) -> Result<()> {
         let output = clip(&r.output, 64 * 1024);
-        let summary = clip(&r.output, 2000);
+        // Providers can quote the working directory from their turn prompt.
+        // Keep local paths out of the summary mirrored into durable events.
+        let summary = match intent.request.cwd.as_deref().and_then(|p| p.to_str()) {
+            Some(cwd) => clip(&r.output.replace(cwd, "[workspace]"), 2000),
+            None => clip(&r.output, 2000),
+        };
         let previous = row.provider_instance_id.clone();
         tx.execute(
             "UPDATE thread_attempts SET state = 'completed', provider_instance_id = ?2, model_id = ?3, output = ?4, handoff = ?5, switched_from = ?6, tokens = ?7, finished_at = ?8 WHERE attempt_id = ?1",
