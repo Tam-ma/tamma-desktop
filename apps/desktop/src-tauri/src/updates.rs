@@ -89,7 +89,7 @@ pub async fn install_update(
     state: State<'_, PendingUpdate>,
     link: State<'_, Arc<DaemonLink>>,
     confirmed: bool,
-) -> Result<Option<usize>, ()> {
+) -> Result<Option<i64>, ()> {
     let pending = state.0.lock().await;
     let (update, bytes) = pending.as_ref().ok_or(())?;
     let bytes = bytes.as_ref().ok_or(())?;

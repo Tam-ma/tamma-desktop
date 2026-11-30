@@ -15,7 +15,7 @@ use crate::daemon_client::{
     self, ClientError, DaemonClient, Endpoint, EndpointSource, NewEvent, Notification, Tag,
 };
 use crate::ipc::{self, BridgeState, CommandError, EVENT_CHANNEL};
-use crate::lifecycle::{LifecycleEvent, LifecycleState};
+use crate::lifecycle::LifecycleEvent;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -117,10 +117,6 @@ fn err(code: &str, message: impl Into<String>) -> CommandError {
     }
 }
 
-fn client_err(e: &ClientError) -> CommandError {
-    err(e.code(), e.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // Link state
 // ---------------------------------------------------------------------------
@@ -128,12 +124,14 @@ fn client_err(e: &ClientError) -> CommandError {
 #[derive(Debug, Default)]
 struct Inner {
     client: Option<Arc<DaemonClient>>,
-    child: Option<std::process::Child>,
-    installed: bool,
     notes: Option<mpsc::Receiver<Notification>>,
     endpoint: Option<Endpoint>,
     endpoint_display: Option<String>,
     last_error: Option<String>,
+    exiting: bool,
+    child: Option<std::process::Child>,
+    owned_instance: Option<String>,
+    publication: Option<(PathBuf, Vec<u8>)>,
 }
 
 /// Snapshot of the link for `daemon_status`.
@@ -212,7 +210,10 @@ fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
     let _ = std::fs::create_dir_all(root);
 
     let mut cmd = std::process::Command::new(&bin);
-    cmd.arg("run").arg("--home").arg(root);
+    cmd.arg("run")
+        .arg("--desktop-child")
+        .arg("--home")
+        .arg(root);
     if let Ok(exe) = std::env::current_exe() {
         cmd.arg("--consent-executable").arg(exe);
     }
@@ -250,12 +251,22 @@ fn info_for(client: &DaemonClient, endpoint: Option<&Endpoint>) -> Option<Daemon
     })
 }
 
-fn owns_endpoint(child: u32, endpoint: Option<u32>) -> bool {
-    Some(child) == endpoint
-}
-
-fn needs_confirmation(working: usize, confirmed: bool) -> bool {
-    working > 0 && !confirmed
+fn owned_instance(
+    root: &std::path::Path,
+    status: &Value,
+    child: Option<&mut std::process::Child>,
+) -> Option<String> {
+    let instance = status["instance_id"].as_str()?;
+    let marker = root.join("desktop-service");
+    if child.is_some_and(|c| {
+        Some(u64::from(c.id())) == status["pid"].as_u64() && matches!(c.try_wait(), Ok(None))
+    }) {
+        if let Err(e) = std::fs::write(marker, instance) {
+            eprintln!("Cannot record service ownership: {e}");
+        }
+        return Some(instance.to_owned());
+    }
+    (std::fs::read_to_string(marker).ok().as_deref() == Some(instance)).then(|| instance.to_owned())
 }
 
 impl DaemonLink {
@@ -283,53 +294,6 @@ impl DaemonLink {
         }
     }
 
-    /// Hold the connection gate through shutdown and installation. A successful
-    /// install suppresses reconnects until the process plugin relaunches us.
-    pub(crate) async fn install_when_ready(
-        &self,
-        confirmed: bool,
-        install: impl FnOnce() -> Result<(), ()>,
-    ) -> Result<Option<usize>, ()> {
-        let _attempt = self.connecting.lock().await;
-        let mut g = self.inner.lock().await;
-        if g.installed {
-            return Ok(None);
-        }
-        let endpoint_pid = g.endpoint.as_ref().and_then(|e| e.pid);
-        let client = g.client.clone();
-        if let Some(child) = &mut g.child {
-            if child.try_wait().map_err(|_| ())?.is_none() {
-                if !owns_endpoint(child.id(), endpoint_pid) {
-                    return Err(());
-                }
-                let client = client.ok_or(())?;
-                let reply = client
-                    .call("thread.list", json!({"work_state":"working","limit":1000}))
-                    .await
-                    .map_err(|_| ())?;
-                let working = reply["threads"].as_array().ok_or(())?.len();
-                if needs_confirmation(working, confirmed) {
-                    return Ok(Some(working));
-                }
-                if !client.shutdown().await.map_err(|_| ())? {
-                    return Err(());
-                }
-                tokio::time::timeout(Duration::from_secs(60), async {
-                    while child.try_wait().map_err(|_| ())?.is_none() {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|_| ())??;
-            }
-            g.child = None;
-        }
-        install()?;
-        g.installed = true;
-        Ok(None)
-    }
-
     /// Try once to discover and dial `tammad` under `root`.
     async fn try_dial_once(
         root: &std::path::Path,
@@ -353,8 +317,8 @@ impl DaemonLink {
     /// via `TAMMA_NO_AUTOSPAWN=1`) and waits briefly for it to accept IPC.
     pub async fn ensure_connected<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
         let _attempt = self.connecting.lock().await;
-        let installed = self.inner.lock().await.installed;
-        if installed || self.client().await.is_some() {
+        let exiting = self.inner.lock().await.exiting;
+        if exiting || self.client().await.is_some() {
             return self.status().await;
         }
         let home = user_home();
@@ -369,16 +333,16 @@ impl DaemonLink {
         let mut attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
         let mut spawn_err: Option<String> = None;
 
-        let child_running = {
-            let mut g = self.inner.lock().await;
-            g.child
-                .as_mut()
-                .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_))))
-        };
-        if attempt.is_err() && autospawn_allowed() && !child_running {
+        let mut g = self.inner.lock().await;
+        if let Some(child) = &mut g.child {
+            if child.try_wait().ok().flatten().is_some() {
+                g.child = None;
+            }
+        }
+        if attempt.is_err() && g.child.is_none() && autospawn_allowed() {
             match spawn_tammad(&root) {
                 Ok(child) => {
-                    self.inner.lock().await.child = Some(child);
+                    g.child = Some(child);
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
                     while tokio::time::Instant::now() < deadline {
                         tokio::time::sleep(AUTOSPAWN_POLL).await;
@@ -394,9 +358,17 @@ impl DaemonLink {
             }
         }
 
-        let mut g = self.inner.lock().await;
         match attempt {
             Ok((endpoint, client, notes)) => {
+                g.owned_instance = client
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|status| owned_instance(&root, &status, g.child.as_mut()));
+                g.publication = g.owned_instance.as_ref().and_then(|_| {
+                    let path = root.join("daemon.pid");
+                    std::fs::read(&path).ok().map(|bytes| (path, bytes))
+                });
                 g.endpoint_display = Some(ipc::redact_home(&endpoint.path, home.as_deref()));
                 g.endpoint = Some(endpoint);
                 g.client = Some(client.clone());
@@ -438,6 +410,102 @@ impl DaemonLink {
         self.status().await
     }
 
+    /// Serialize quit with startup. Only the connection proven to belong to
+    /// our child (possibly from an earlier launch) receives shutdown.
+    pub async fn quit(&self, confirmed: bool) -> Option<i64> {
+        let _attempt = self.connecting.lock().await;
+        let mut g = self.inner.lock().await;
+        if g.exiting {
+            return None;
+        }
+        let count = Self::stop_for_exit(&mut g, confirmed, false)
+            .await
+            .unwrap_or(None);
+        g.exiting = count.is_none();
+        count
+    }
+
+    pub(crate) async fn install_when_ready(
+        &self,
+        confirmed: bool,
+        install: impl FnOnce() -> Result<(), ()>,
+    ) -> Result<Option<i64>, ()> {
+        let _attempt = self.connecting.lock().await;
+        let mut g = self.inner.lock().await;
+        if g.exiting {
+            return Ok(None);
+        }
+        if let Some(count) = Self::stop_for_exit(&mut g, confirmed, true).await? {
+            return Ok(Some(count));
+        }
+        install()?;
+        g.exiting = true;
+        Ok(None)
+    }
+
+    // An explicit quit can terminate our child at the deadline. Installation
+    // needs a clean shutdown and can be retried if the service is still busy.
+    async fn stop_for_exit(
+        g: &mut Inner,
+        confirmed: bool,
+        require_clean: bool,
+    ) -> Result<Option<i64>, ()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
+        if let (Some(_), Some(client)) = (&g.owned_instance, &g.client) {
+            if !confirmed {
+                let count = client
+                    .call("daemon.activity", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1);
+                if count != 0 {
+                    return Ok(Some(count));
+                }
+            }
+            let acknowledged = client.shutdown().await;
+            if require_clean && !matches!(acknowledged, Ok(true)) {
+                return Err(());
+            }
+            let closed = tokio::time::timeout_at(deadline, client.closed()).await;
+            if require_clean && closed.is_err() {
+                return Err(());
+            }
+        } else if !confirmed
+            && g.child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
+            return Ok(Some(-1));
+        }
+        if let Some(child) = &mut g.child {
+            while child.try_wait().map_err(|_| ())?.is_none() {
+                if tokio::time::Instant::now() >= deadline {
+                    if require_clean {
+                        return Err(());
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                tokio::time::sleep(AUTOSPAWN_POLL).await;
+            }
+            g.child = None;
+        } else if let Some((path, contents)) = &g.publication {
+            // Connection shutdown precedes the final store flush. The service
+            // unpublishes this exact record only after it has drained.
+            while tokio::time::Instant::now() < deadline
+                && std::fs::read(path).ok().as_ref() == Some(contents)
+            {
+                tokio::time::sleep(AUTOSPAWN_POLL).await;
+            }
+            if require_clean && std::fs::read(path).ok().as_ref() == Some(contents) {
+                return Err(());
+            }
+        }
+        Ok(None)
+    }
+
     /// Detect daemon loss (crash, drain-complete, or shutdown) and drive the
     /// lifecycle honestly.
     fn spawn_watchdog<R: Runtime>(self: &Arc<Self>, app: AppHandle<R>, client: Arc<DaemonClient>) {
@@ -453,12 +521,7 @@ impl DaemonLink {
                 }
             }
             if let Some(state) = app.try_state::<BridgeState>() {
-                if state.lifecycle() == LifecycleState::DaemonDraining {
-                    let _ = state.apply(&app, LifecycleEvent::DaemonDrained);
-                    let _ = state.apply(&app, LifecycleEvent::DaemonStopped);
-                } else {
-                    let _ = state.apply(&app, LifecycleEvent::DaemonLost);
-                }
+                let _ = state.apply(&app, LifecycleEvent::DaemonLost);
             }
             emit_bridge(
                 &app,
@@ -665,6 +728,7 @@ async fn apply_sync<R: Runtime>(
                 .cloned()
                 .unwrap_or_default();
             if !events.is_empty() {
+                crate::notifications::background_events(app, &events, cursor);
                 emit_bridge(
                     app,
                     &BridgeEvent::Events {
@@ -969,53 +1033,9 @@ pub async fn task_focus(
     link.submit(task_focus_event(&task_id, &project_id)?).await
 }
 
-/// Confirmed, drain-aware stop via `daemon.shutdown`. Only reports success
-/// once tammad has acknowledged the drain.
-pub async fn request_shutdown<R: Runtime>(
-    app: &AppHandle<R>,
-    state: &BridgeState,
-    link: &DaemonLink,
-) -> Result<(), CommandError> {
-    let client = link.client().await.ok_or_else(|| {
-        err(
-            "DAEMON.NOT_CONNECTED",
-            "drain request could not be delivered: tammad is not connected",
-        )
-    })?;
-    match client.shutdown().await {
-        Ok(true) => {
-            state.apply(app, LifecycleEvent::StopDaemonRequested { confirmed: true })?;
-            emit_bridge(
-                app,
-                &BridgeEvent::Connection {
-                    state: ConnectionState::Draining,
-                    daemon: None,
-                    reason: None,
-                },
-            );
-            Ok(())
-        }
-        Ok(false) => Err(err(
-            "DAEMON.DRAIN_REFUSED",
-            "tammad did not confirm the drain request",
-        )),
-        Err(e) => Err(client_err(&e)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn update_respects_ownership_and_busy_agents() {
-        assert!(!owns_endpoint(13, Some(42)));
-        assert!(!owns_endpoint(13, None));
-        assert!(owns_endpoint(13, Some(13)));
-        assert!(needs_confirmation(2, false));
-        assert!(!needs_confirmation(0, false));
-        assert!(!needs_confirmation(2, true));
-    }
 
     #[test]
     fn builders_produce_daemon_valid_events() {
@@ -1110,6 +1130,77 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v, json!({"kind": "tammad.connection", "state": "draining"}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relaunch_discovers_existing_service_and_only_quits_recorded_instance() {
+        use std::sync::atomic::Ordering;
+        let service = daemon_client::tests::mock::spawn("relaunch").await;
+        for (marker, count, stopped) in [
+            ("stale", 2, false),
+            ("current", 2, true),
+            ("current", 0, true),
+        ] {
+            service.shutdown_seen.store(false, Ordering::SeqCst);
+            service.activity.store(count, Ordering::SeqCst);
+            std::fs::write(service.root.join("desktop-service"), marker).unwrap();
+            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            let link = DaemonLink::default();
+            let status = client.status().await.unwrap();
+            let mut state = link.inner.lock().await;
+            state.owned_instance = owned_instance(&service.root, &status, None);
+            state.client = Some(client);
+            drop(state);
+            if stopped && count > 0 {
+                assert_eq!(link.quit(false).await, Some(2));
+                assert!(!service.shutdown_seen.load(Ordering::SeqCst));
+                assert_eq!(link.quit(true).await, None);
+            } else {
+                assert_eq!(link.quit(false).await, None);
+            }
+            assert_eq!(service.shutdown_seen.load(Ordering::SeqCst), stopped);
+        }
+        let _ = std::fs::remove_dir_all(service.root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_prompts_before_draining_an_owned_service_and_skips_an_external_one() {
+        use std::sync::atomic::Ordering;
+        let service = daemon_client::tests::mock::spawn("update").await;
+        service.activity.store(2, Ordering::SeqCst);
+        for (marker, owned) in [("stale", false), ("current", true)] {
+            std::fs::write(service.root.join("desktop-service"), marker).unwrap();
+            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            let link = DaemonLink::default();
+            let mut g = link.inner.lock().await;
+            g.owned_instance = owned_instance(&service.root, &client.status().await.unwrap(), None);
+            g.client = Some(client);
+            drop(g);
+            if owned {
+                assert_eq!(
+                    link.install_when_ready(false, || panic!("installed before confirmation"))
+                        .await,
+                    Ok(Some(2))
+                );
+                assert!(!service.shutdown_seen.load(Ordering::SeqCst));
+            }
+            let mut installed = false;
+            link.install_when_ready(owned, || {
+                assert_eq!(service.shutdown_seen.load(Ordering::SeqCst), owned);
+                installed = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(installed);
+        }
+        let _ = std::fs::remove_dir_all(service.root);
     }
 
     /// End-to-end through the bridge's own submit path: a UI command becomes a

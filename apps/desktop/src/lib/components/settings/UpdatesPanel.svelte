@@ -13,11 +13,9 @@
     {:else if updates.phase === "available" && updates.release}
       {i18n.t("updates.available", { version: updates.release.version })}
       <p dir="auto" class="whitespace-pre-wrap break-words">{updates.release.notes ?? ""}</p>
-    {:else if updates.phase === "confirm"}
-      {updates.working === 1 ? i18n.t("updates.one") : i18n.t("updates.busy", { count: updates.working })}
     {:else if updates.phase === "error"}
       {i18n.t(`updates.error.${updates.failed}`)}
-    {:else if updates.phase !== "idle" && updates.phase !== "available"}
+    {:else if updates.phase !== "confirm" && updates.phase !== "idle" && updates.phase !== "available"}
       {i18n.t(`updates.${updates.phase}`)}
     {/if}
   </div>
@@ -29,11 +27,8 @@
     {:else if updates.phase === "downloading"}
       <progress aria-label={i18n.t("updates.downloading")} max="100" value={updates.percent ?? undefined}></progress>
       {updates.percent === null ? "" : `${updates.percent}%`}
-    {:else if updates.phase === "ready" || updates.phase === "confirm"}
-      <button class="btn" onclick={() => updates.install()}>{i18n.t(updates.phase === "ready" ? "updates.restart" : "updates.update")}</button>
-      {#if updates.phase === "confirm"}
-        <button class="btn" onclick={() => { updates.phase = "ready"; }}>{i18n.t("updates.later")}</button>
-      {/if}
+    {:else if updates.phase === "ready"}
+      <button class="btn" onclick={() => updates.install()}>{i18n.t("updates.restart")}</button>
     {:else if updates.phase === "error"}
       <button class="btn" onclick={() => updates.retry()}>{i18n.t("updates.retry")}</button>
     {/if}

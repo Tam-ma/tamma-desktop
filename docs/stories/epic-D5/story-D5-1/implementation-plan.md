@@ -2,7 +2,7 @@
 
 ## Scope & Deliverable
 
-Deliver the signed Tauri 2/React application host for macOS, Windows and Linux with secure typed IPC, single-instance/deep-link routing, shared daemon bootstrap and detach-on-close lifecycle, native menu/tray/notifications, OS-keychain brokering, signed staged updates/version leases, and resource/latency instrumentation. Include packaged three-OS lifecycle/update/security/performance tests; workspace surfaces land in later stories.
+Deliver the signed Tauri 2/React application host for macOS, Windows and Linux with secure typed IPC, single-instance/deep-link routing, shared daemon bootstrap and platform-specific close lifecycle, native menu/tray/notifications, OS-keychain brokering, signed staged updates/version leases, and resource/latency instrumentation. Include packaged three-OS lifecycle/update/security/performance tests; workspace surfaces land in later stories.
 
 ## Pre-Reading
 
@@ -16,7 +16,7 @@ Deliver the signed Tauri 2/React application host for macOS, Windows and Linux w
 ## Design Decisions
 
 - **D1 — Native host is a narrow broker, not a second backend.** Tauri commands route structured requests to `tammad` or OS services. Business/workflow/document logic stays in daemon; frontend receives DTOs/streams only.
-- **D2 — UI process lifetime and daemon lifetime are independent.** Close/Quit UI detach. A separate daemon-stop command reports active work, requires confirmation/policy and drains safely. Tray availability never determines workflow survival.
+- **D2 — Quit and background work.** Quit stops the service started by Desktop. Explicit background operation retains the tray and live subscription.
 - **D3 — One instance, one canonical endpoint.** Tauri single-instance forwarding handles app/deep-link invocations; D1-1 lock-recheck bootstrap handles daemon startup shared with CLI. No app-specific `TAMMA_HOME` or database connection.
 - **D4 — Least-privilege Tauri capabilities and CSP.** Local bundled assets are default; no generic shell/fs/keychain access or arbitrary remote navigation. Preview content uses D5-5's isolated unprivileged path, not expanded global CSP.
 - **D5 — Secrets terminate in native/daemon secret services.** Secure prompts may be native-hosted, but renderer receives completion/reference only. Generic Tauri command logging strips args/results by default for secret-bearing methods.
@@ -28,7 +28,7 @@ Deliver the signed Tauri 2/React application host for macOS, Windows and Linux w
 1. **Scaffold/confirm the Tauri 2 workspace host.** Use the workspace's selected Tauri/React/Vite versions and test tooling; define app ID, windows, typed command boundary, local asset loading, CSP/capability allowlist and WebView prerequisite diagnostics. Run a minimal packaged smoke before adding features.
 2. **Implement single-instance and protocol registration.** Forward second-instance argv/URLs over Tauri single-instance IPC, register `tamma://` per installer/OS, validate with D1-5 parser, and route only allowed new/workflow/inbox/pair requests. Prevent privileged remote navigation.
 3. **Integrate shared daemon client/supervisor.** Reuse `TAMMA_HOME`, endpoint ACL, lock-recheck spawn, health/protocol/migration status, reconnect/snapshot and receipts. Add native process/version-lease discovery and status UI; verify simultaneous CLI/Desktop cold starts.
-4. **Implement window/UI/daemon lifecycle state machine.** Model launch/ready/background/close/reopen/Quit UI/daemon drain/stop/failure. Destroy or hide windows according to validated settings, unsubscribe active streams, retain daemon work, and restore state via cursor/snapshot. Add explicit busy/drain/force-policy confirmations only where required.
+4. **Implement window/UI/daemon lifecycle state machine.** Model launch/ready/background/close/reopen/Quit Tamma/daemon drain/stop/failure. Apply the platform close policy and the saved background preference, unsubscribe active streams, retain daemon work, and restore state via cursor/snapshot. Add explicit busy/drain/force-policy confirmations only where required.
 5. **Implement native menus/tray/notifications.** Add menu commands/focus/keyboard hooks, generic status tray, decision/workflow notification preferences and dedupe IDs, deep-link click routing, and Linux capability fallback. Keep content generic and user privacy controls persistent.
 6. **Implement keychain/secure-auth broker.** Wire daemon/native Rust keychain APIs for macOS/Windows/Linux, secure OAuth/device/hidden-input windows, opaque credential references, cancellation/retry and secret-free diagnostics. Remove any renderer direct-secret/plugin path.
 7. **Configure signing and installers.** Add macOS signing/notarization, Windows Authenticode, supported Linux package/update signing, architecture/channel metadata and installed version manifest. CI uses protected signing materials without exposing them to frontend/build logs; local dev uses clearly non-release signatures.
@@ -77,7 +77,7 @@ Window bounds/preferences contain no message/prompt/secret content and may live 
 
 ## TDD Test Plan
 
-- **Lifecycle state-machine tests** — close last window, Quit UI, reopen, daemon drain/stop/cancel/failure, active workflows/decisions survive UI exit, stream cleanup and snapshot reattach.
+- **Lifecycle state-machine tests** — close last window, Quit Tamma, reopen, daemon drain/stop/cancel/failure, active workflows/decisions survive UI exit, stream cleanup and snapshot reattach.
 - **Concurrency/process integration** — second app forward, simultaneous CLI/Desktop cold start against temp home, one daemon/database writer, protocol mismatch and stale endpoint recovery.
 - **Capability/security static and runtime tests** — minimum Tauri ACL/CSP, arbitrary command/fs/keychain calls denied, remote navigation rejected, deep-link/argv injection, blob URL boundaries and canary secrets absent from renderer/log/crash/notification.
 - **Native menu/tray/notification tests** — platform-supported commands/status/preferences/dedupe/click route and Linux unsupported fallback; no prompt/code payload in native notifications.
@@ -93,7 +93,7 @@ Window bounds/preferences contain no message/prompt/secret content and may live 
 |---|---|---|
 | 1 — secure three-OS Tauri shell | Steps 1, 10 | Packaged WebView smoke + capability/CSP audit |
 | 2 — one app/daemon/shared state | Steps 2–3 | Second-instance and CLI/Desktop concurrency integration |
-| 3 — detach-on-close/explicit stop | Step 4 | Lifecycle state-machine + running-workflow survival E2E |
+| 3 — platform-specific close/explicit stop | Step 4 | Lifecycle state-machine + running-workflow survival E2E |
 | 4 — native menu/tray/notifications | Step 5 | OS feature/dedupe/deep-link/privacy/fallback tests |
 | 5 — keychain outside WebView | Steps 6, 10 | Three-OS secret-flow and renderer/log leak tests |
 | 6 — authenticated installers/updates | Steps 7–8 | Signature/platform/hash/downgrade/tamper matrix |

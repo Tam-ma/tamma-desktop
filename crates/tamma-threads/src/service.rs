@@ -383,6 +383,17 @@ impl Threads {
         })
     }
 
+    /// Number of active executions for the desktop quit decision.
+    pub fn running_attempts(&self) -> Result<u64> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM thread_attempts WHERE state = 'running'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         f(&conn)

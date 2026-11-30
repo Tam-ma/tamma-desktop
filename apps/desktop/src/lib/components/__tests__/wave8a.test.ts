@@ -125,7 +125,7 @@ describe("Wave 8A — Quiet Studio, Usage & Limits, D5-4 / D5-5 / D9-4", () => {
     ui.usageCard = true;
     await screen.findByTestId("usage-limits-card");
     await userEvent.type(box, "ship it");
-    await userEvent.click(screen.getByRole("button", { name: /^Send/ }));
+    await userEvent.click(screen.getByRole("button", { name: /^Send$/ }));
     await waitFor(() => expect(screen.queryByTestId("usage-limits-card")).toBeNull());
   });
 

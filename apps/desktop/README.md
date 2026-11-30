@@ -39,7 +39,7 @@ The right pane tabs are:
 
 Every tab has **Open Externally ↗**, validated host-side (https anywhere, plain http only on loopback), and the persisted **Auto-open** switch.
 
-`⌘K` opens the command palette (layout, panes, task-divider jump, project switch, Quit UI / Stop daemon). `F6` cycles focus regions. On Windows/Linux, `⌘` is `Ctrl`.
+`⌘K` opens the command palette (layout, panes, task-divider jump, project switch, Quit Tamma). `F6` cycles focus regions. On Windows/Linux, `⌘` is `Ctrl`.
 
 ## Anti-leak architecture
 
@@ -85,8 +85,10 @@ TAMMA_DESKTOP_LIVE_HOME=/tmp/td-live cargo test --manifest-path apps/desktop/src
 - **Own Cargo workspace:** `src-tauri/Cargo.toml` has its own `[workspace]` table, so this crate stays independent of the daemon workspace at the repo root.
 - **Least privilege:** the CSP is restrictive and `capabilities/main-window.json` grants only `event:listen/unlisten` plus the app's own typed commands. No fs, shell, opener, keychain or deep-link plugin is exposed to the frontend. A navigation guard blocks any non-bundled origin.
 - **Single instance and deep links:** a second launch is forwarded to the running app. `tamma://` links are validated against a closed schema (`deep_link.rs`). `new` links only stage a composer draft after the user confirms.
-- **Detach on close:** closing the window detaches the UI (hide or destroy, configurable). **Quit UI** and **Stop daemon** are separate actions; only a confirmed stop requests a drain (`lifecycle.rs`).
-- **Tray actions:** items Open, New Workflow, Inbox, Palette, Settings, Open in Terminal, Stop Tamma Daemon… and Quit TammaDesktop UI (daemon keeps running). The macOS menu bar provides standard editing, hide and quit shortcuts.
+- **Quit Tamma** is available in the window, command palette, application menu on macOS, and tray. Press Cmd+Q on macOS or Ctrl+Q on Windows and Linux. Quit stops the service started by Tamma Desktop. A service started separately from the terminal keeps running.
+- When agents are working, choose **Quit**, **Keep running in background**, or **Cancel**. The background option hides the window and keeps the tray available. Click a completion or decision notification to reopen the relevant thread.
+- Windows and Linux use the same quit flow when the last window closes. macOS normally keeps the app in the menu bar. Settings → General & Appearance includes **Keep running when the window is closed** for an explicit preference. Reopen Tamma from the tray, dock, or launcher.
+- The tray offers **Open Tamma**, **New workflow**, **Settings**, and **Quit Tamma**.
 
 ## Not in this slice (tracked follow-ups)
 

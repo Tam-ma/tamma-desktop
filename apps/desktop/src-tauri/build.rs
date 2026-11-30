@@ -11,7 +11,6 @@ fn main() {
             "daemon_status",
             "validate_deep_link",
             "quit_ui",
-            "stop_daemon",
             "open_externally",
             "set_close_behavior",
             "daemon_attach",

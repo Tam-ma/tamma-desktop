@@ -8,6 +8,23 @@
   import { ANNOUNCE_FAMILIES, announcer, VERBOSITIES, type AnnounceFamily, type Verbosity } from "../../a11y/announcer.svelte";
   import { i18n, LOCALES, type Locale } from "../../i18n/i18n.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
+  import { onMount } from "svelte";
+  import { daemon } from "../../stores/daemon.svelte";
+  let keepRunning = $state(false);
+  let loaded = $state(false);
+  onMount(() => {
+    if (daemon.connection.native) void daemon.request("shell_info", {}).then(info => {
+      keepRunning = info.closeBehavior === "background";
+      loaded = true;
+    }).catch(() => {});
+  });
+  async function setBackground(value: boolean): Promise<void> {
+    loaded = false;
+    try {
+      keepRunning = await daemon.request("set_close_behavior", {behavior: value ? "background" : "quit"}) === "background";
+    } catch { ui.notice = {level: "error", message: i18n.t("app.settingError")}; }
+    finally { loaded = true; }
+  }
   import Icon from "../primitives/Icon.svelte";
 
   let { notifications = false }: { notifications?: boolean } = $props();
@@ -38,6 +55,12 @@
 
 <div class="mx-auto flex max-w-3xl flex-col gap-5 p-5" data-testid="preferences">
   {#if !notifications}
+  {#if daemon.connection.native}
+    <label class="card flex items-center gap-3 p-4 text-sm text-fg">
+      <input type="checkbox" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget.checked)} />
+      {i18n.t("app.keepOnClose")}
+    </label>
+  {/if}
   <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-theme">
     <h2 id="prefs-theme" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sun" size={15} class="text-accent" />{i18n.t("prefs.theme")}</h2>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>

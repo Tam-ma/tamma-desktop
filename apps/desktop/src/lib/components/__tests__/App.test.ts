@@ -1,9 +1,10 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { isMacPlatform } from "../../keybindings";
+import { updates } from "../../stores/updates.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 
@@ -86,11 +87,11 @@ describe("Locked 4-zone shell", () => {
   it("direct sub-thread steering mirrors a silent intervention card into the orc thread", async () => {
     await renderShell();
     await userEvent.click(screen.getByRole("tab", { name: /@kimi/ }));
-    const input = screen.getByRole("textbox", { name: "Steer @kimi" });
+    const input = screen.getByRole("textbox", { name: "Message @kimi" });
     await userEvent.type(input, "yes, widen bursts to 33 ms{Enter}");
     await waitFor(() => {
       const cards = screen.getAllByTestId("intervention-card");
-      expect(cards.some((c) => /Direct → @kimi · Silent · 0 orc tokens/.test(c.textContent ?? ""))).toBe(true);
+      expect(cards.some((c) => /Sent directly to @kimi/.test(c.textContent ?? ""))).toBe(true);
     });
     expect(input).toHaveValue("");
   });
@@ -101,6 +102,46 @@ describe("Locked 4-zone shell", () => {
     expect(await screen.findByPlaceholderText(/Type a command/)).toBeInTheDocument();
     expect(screen.getByText("Check for updates", { selector: "span" })).toBeInTheDocument();
     expect(screen.getByText("Task · D5-1 native shell & 4-zone layout", { selector: "span" })).toBeInTheDocument();
+  });
+
+  it("requests quit from the palette", async () => {
+    await renderShell();
+    const request = vi.spyOn(daemon, "request").mockResolvedValue(null);
+    press("k");
+    await userEvent.click(await screen.findByRole("option", { name: "Quit Tamma" }));
+    expect(request).toHaveBeenCalledWith("quit_ui", {});
+    request.mockRestore();
+  });
+
+  it.each([[1, "1 agent is still working."], [2, "2 agents are still working."]] as const)("offers three choices with %i working", async (count, label) => {
+    await renderShell();
+    ui.quitCount = count;
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(dialog.getByText(label)).toBeInTheDocument();
+    expect(dialog.getByRole("button", {name: "Quit"})).toBeInTheDocument();
+    expect(dialog.getByRole("button", {name: "Keep running in background"})).toBeInTheDocument();
+    await userEvent.click(dialog.getByRole("button", {name: "Cancel"}));
+    expect(ui.quitCount).toBeNull();
+  });
+
+  it("offers Later and Update in the shared working-agents dialog", async () => {
+    await renderShell();
+    const install = vi.spyOn(updates, "install").mockResolvedValue(undefined);
+    try {
+      updates.working = 2;
+      updates.phase = "confirm";
+      const dialog = within(await screen.findByRole("alertdialog"));
+      expect(dialog.getByText(/2 agents are still working/)).toBeInTheDocument();
+      await userEvent.click(dialog.getByRole("button", { name: "Later" }));
+      expect(updates.phase).toBe("ready");
+      expect(install).not.toHaveBeenCalled();
+      updates.phase = "confirm";
+      await userEvent.click(await screen.findByRole("button", { name: "Update" }));
+      expect(install).toHaveBeenCalledOnce();
+    } finally {
+      updates.phase = "idle";
+      install.mockRestore();
+    }
   });
 
   it("holds exactly one IPC subscription for the whole shell", async () => {

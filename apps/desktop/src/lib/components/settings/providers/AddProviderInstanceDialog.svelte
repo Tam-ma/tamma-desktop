@@ -173,7 +173,7 @@
 
   async function createInstance(): Promise<void> {
     if (daemonOffline) {
-      error = "The local daemon (tammad) is offline. Reconnect tammad before adding a provider.";
+      error = "Reconnect to the background service before adding a provider.";
       return;
     }
     if (instanceIdError) {

@@ -31,7 +31,7 @@
       heading: "Desktop",
       items: [
         { id: "providers", label: "Providers", icon: "cpu", keywords: "subscriptions claude code codex gemini cli local models" },
-        { id: "general", label: "General", icon: "sun", keywords: "updates appearance theme dark light high contrast language locale" },
+        { id: "general", label: "General & Appearance", icon: "sun", keywords: "updates appearance theme dark light high contrast language locale" },
         { id: "projects", label: "Projects & Worktrees", icon: "branch", keywords: "repositories git branches workspace" },
         { id: "notifications", label: "Notifications", icon: "message", keywords: "announcements screen reader verbosity accessibility" },
         { id: "routing", label: "Advanced", icon: "sliders", keywords: "models routing configuration presets failover autonomy toml roles" },
@@ -130,7 +130,7 @@
         <h2 class="text-lg font-semibold">About Tamma Desktop</h2>
         <dl class="grid grid-cols-[auto_1fr] gap-x-5 gap-y-2">
           <dt>Desktop version</dt><dd>{version}</dd>
-          <dt>Local daemon</dt><dd>{daemon.state.live?.daemon?.version ?? "Offline"}</dd>
+          <dt>Background service</dt><dd>{daemon.state.live?.daemon?.version ?? "Offline"}</dd>
         </dl>
       </section>
     {:else if ui.settingsSection === "routing"}
