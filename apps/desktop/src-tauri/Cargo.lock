@@ -5043,6 +5043,7 @@ dependencies = [
  "serde_json",
  "tamma-connectors",
  "tamma-core",
+ "tamma-decide",
  "tamma-providers",
  "tamma-workflows",
  "tammad",
