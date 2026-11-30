@@ -1,6 +1,6 @@
 # Decision layer contract v1
 
-D12-1 owns the public exports of `crates/tamma-decide/src/lib.rs`, the engine implementations, policy, state builder and HTTP codec. Callers import from `tamma_decide`. The daemon supplies the engine and ledger sink. Workflow and provider crates must be able to use the trait without depending on tammad. Keep the HTTPS transport, vault and Usage adapter behind the daemon composition boundary if importing them would form a crate cycle.
+The signatures below use the published Rust API at `1a374fa` plus the action-mapping and event amendments confirmed by its implementer. D12-1 owns the public exports of `crates/tamma-decide/src/lib.rs`, the engine implementations, policy, state builder and HTTP codec. Callers import from `tamma_decide`. The daemon supplies the engine and ledger sink. Workflow and provider crates must be able to use the trait without depending on tammad. Keep the HTTPS transport, vault and Usage adapter behind the daemon composition boundary if importing them would form a crate cycle.
 
 ## Call boundary
 
@@ -15,7 +15,7 @@ pub trait DecisionEngine: std::fmt::Debug + Send + Sync {
 pub type Decision = Evaluation;
 ```
 
-One evaluation is one independent question batch. RulesEngine selects the existing path (including a generative turn when the current path requires one). JevEngine handles the remote batch and policy. Never run the fallback eagerly just to obtain a label. Each caller builds its point outside locks, using the current catalog and configuration. The registering story owns its point factory and action mapping. Use a constant point ID, unique question names, a finite action vocabulary and an explicit mapping from answers to action and supporting probabilities. Options are identifiers, never free-form tool arguments.
+One evaluation is one independent question batch. RulesEngine selects the existing path (including a generative turn when the current path requires one). JevEngine handles the remote batch and policy. Never run the fallback eagerly just to obtain a label. Each caller builds its point outside locks, using the current catalog and configuration. The registering story owns its point factory and action mapping. Use a constant point ID, unique question names, a finite action vocabulary and an explicit mapping from answers to action and supporting probabilities. Options are identifiers, never free-form tool arguments. The D12-1 amendment adds `DecisionPoint.map_action: Option<ActionMapping>` (default None), where `ActionMapping = fn(&BTreeMap<String, Answer>) -> Option<Candidate>` and Candidate has public `action: String` and `probability: f64`. In Act the engine checks the returned action’s threshold before recording it. The caller still enforces deterministic policy on dispatch. JevEngine and Candidate are exported from private module jev.rs. Both workflow Ports.decisions and ProviderHub.decisions carry `Arc<dyn DecisionEngine>`.
 
 | ID | Questions registered by the caller | Candidate actions |
 |---|---|---|
@@ -55,12 +55,14 @@ The evaluation service emits one local DECISION.EVALUATED per evaluated batch, i
 
 ## Persistence and replay
 
-Proposed config namespace: `decisions.consent` (default false), `decisions.P1.mode` through `decisions.P7.mode` (off, observe, recommend, act; default off), `decisions.<point>.thresholds.<action>` (finite 0–1), `decisions.<point>.deadline_ms` and `decisions.<point>.retry_budget`. Use the constructor retry default unless configured. Store keys only through the connector vault; `decision.key.set/clear/check` expose write/delete/presence, never secret readback. Thresholds have a versioned calibration artifact in D12-2. Keep point opt-in independent of key presence.
+D12-8 owns the daemon settings reader/writer and point-policy access. D12-1 reads top-level `consent` from `TAMMA_HOME/decisions.json`; missing or invalid consent defaults false. Logical keys below use the file stem as namespace: inside that file, store e.g. `{"consent":true,"P1":{"mode":"observe","thresholds":{}}}`. Settings namespace: `decisions.consent` (default false), `decisions.P1.mode` through `decisions.P7.mode` (off, observe, recommend, act; default off), `decisions.<point>.thresholds.<action>` (finite 0–1), `decisions.<point>.deadline_ms` and `decisions.<point>.retry_budget`. Use the constructor retry default unless configured. Store keys only through the connector vault; `decision.key.set/clear/check` expose write/delete/presence, never secret readback. Thresholds have a versioned calibration artifact in D12-2. Keep point opt-in independent of key presence.
 
-Exact serialized Evaluation payload for a successful Choice, inside the existing event envelope (correlation and causation IDs belong to the envelope):
+Wire event type is `DECISION.EVALUATE.COMPLETED` (subscribe using `tamma_decide::DECISION_EVENT_TYPE`). The three-segment event grammar in `crates/tamma-core/src/event.rs:42` requires this spelling. The logical event name is retained in payload.kind. Exact payload for a successful Choice, including the daemon’s two additions to serialized Evaluation:
 
 ```json
 {
+  "kind": "DECISION.EVALUATED",
+  "mode": "act",
   "point_id": "P4",
   "inputs_hash": "faefeca995ad312fef04b15d628c16ecacbf440e7034b53bd294c488502ad6cd",
   "answers": {
@@ -82,7 +84,7 @@ Exact serialized Evaluation payload for a successful Choice, inside the existing
 }
 ```
 
-Noul answers encode `{"type":"noul","noul":0.91}`; Score answers encode e.g. `{"type":"score","score":0.2,"confidence":0.8,"probabilities":{"0":0.8,"1":0.2}}`. Map keys refer to registered question IDs. Evaluation contains exactly the fields shown. point_id, inputs_hash, chosen_action and engine are String; answers and option_order are BTreeMaps keyed by String of Answer and Vec<String> respectively; fallback_reason and model are Option<String>; latency_ms and input_tokens are u64, cost_usd is f64. RulesEngine returns baseline/rules/no_opinion with empty answers/order and zero usage. Engine identifies the selected decision source (rules or jev); retain available shadow/low-confidence answers, actual model, billed input tokens and elapsed milliseconds even when rules win. With no response, answers are empty, model null and unbilled tokens/cost zero. Fallback reason is a stable machine code or null, never provider prose. Output is free. Replay local policy from logged evidence and versioned point definitions; a hash alone cannot reconstruct original text. Join actual baseline action and subsequent outcome using the enclosing run/operation identifiers. Do not count a shadow evaluation as an accepted recommendation.
+Noul answers encode `{"type":"noul","noul":0.91}`; Score answers encode e.g. `{"type":"score","score":0.2,"confidence":0.8,"probabilities":{"0":0.8,"1":0.2}}`. Map keys refer to registered question IDs. Evaluation contains all the fields shown except kind and mode. point_id, inputs_hash, chosen_action and engine are String; answers and option_order are BTreeMaps keyed by String of Answer and Vec<String> respectively; fallback_reason and model are Option<String>; latency_ms and input_tokens are u64, cost_usd is f64. RulesEngine returns baseline/rules/no_opinion with empty answers/order and zero usage. Engine identifies which engine supplied usable evidence; successful Observe/Recommend can report jev with chosen_action baseline. retain available shadow/low-confidence answers, actual model, billed input tokens and elapsed milliseconds even when rules win. With no response, answers are empty, model null and unbilled tokens/cost zero. Fallback reason is a stable machine code or null, never provider prose. Output is free. Replay local policy from logged evidence and versioned point definitions; a hash alone cannot reconstruct original text. Join actual baseline action and subsequent outcome using the enclosing run/operation identifiers. Do not count a shadow evaluation as an accepted recommendation.
 
 ## Tests and D12-1 handoff
 
@@ -92,6 +94,8 @@ Use a test-only FIFO scripted implementation of DecisionEngine that accepts expe
 
 The first API commit implements the trait, registry, builder, Evaluation and RulesEngine. Its public alias is `Decision = Evaluation`. Preserve this surface. The following integration requirements extend that commit:
 
-- Supply JevEngine, the daemon-owned evaluation/ledger adapter, shared injected ports for workflow and provider consumers, config persistence and flag/consent/vault checks. Implement the config namespace above or publish a migration before callers use it. Keep mode and configuration revision in event metadata for replay, outside the serialized Evaluation.
-- Provide an explicit hook for the story's action mapping **before** recording chosen_action. P2 and P4 cannot use the first question's winning label as the final action. Preserve raw predictions for observe/recommend and allow caller policy to veto candidates. Log build failure without hashing or persisting raw input. Include operation identity for idempotent joins.
-- Publish test helpers (suggested `test_support::ScriptedEngine` with a FIFO expectation list and `assert_exhausted()`) and transport fixtures. D12-2 owns eval cases from runs, separate from HTTP fixtures. Call sites can implement the small trait in tests until the helper lands.
+- Wire a caller-supplied operation correlation ID into the daemon event envelope so D12-2 can join predictions to observed actions after replay. A fresh unrelated UUID per evaluation pairs Usage with the event but cannot identify the domain operation. Keep IDs and configuration revision local.
+- Expose audit handling for oversize state before evaluate receives a DecisionState. Never log the rejected bytes.
+- Publish test helpers (suggested `test_support::ScriptedEngine` with a FIFO expectation list and `assert_exhausted()`) and transport fixtures. D12-2 owns eval cases from runs. Consumers can implement the trait until the helper lands.
+
+The confirmed D12-1 amendments provide mapped actions, the wire event discriminator and injected ports. D12-8 owns durable settings writes and effective per-point settings reads; D12-1 owns the vault, daemon flag/consent gate and ledger emitter.
