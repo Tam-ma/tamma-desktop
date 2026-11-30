@@ -26,7 +26,7 @@ jobs:
       - name: Show installed launchers
         shell: pwsh
         run: |
-          Get-ChildItem "$env:APPDATA\npm" | Select-Object Name
+          Get-ChildItem "$env:APPDATA\npm" -ErrorAction SilentlyContinue | Select-Object Name
           Get-Command claude, opencode -All -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Source
           Write-Host "PATH=$env:PATH"
       - name: Build example
