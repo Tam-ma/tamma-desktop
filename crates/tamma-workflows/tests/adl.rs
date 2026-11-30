@@ -45,18 +45,26 @@ fn dry_run_stops_before_mutating_stages_and_reports_routing() {
         .iter()
         .map(|p| p["stage_id"].as_str().unwrap())
         .collect();
-    assert_eq!(planned, ["implement", "diff_review", "push", "pr", "merge"]);
-    let merge = &s["outputs"]["planned"][4];
+    assert_eq!(
+        planned,
+        [
+            "research",
+            "ambiguity",
+            "plan",
+            "test_spec",
+            "implement",
+            "diff_review",
+            "push",
+            "pr",
+            "merge"
+        ]
+    );
+    let merge = &s["outputs"]["planned"][8];
     assert_eq!(
         merge["decision"], "human",
         "merge (95) needs a human at dial 80"
     );
-    for stage in ["research", "ambiguity", "plan", "test_spec"] {
-        assert!(
-            s["accepted"][stage].is_string(),
-            "{stage} accepted in dry run"
-        );
-    }
+    assert!(h.agent.calls().is_empty());
     assert!(
         h.implementer.calls().is_empty(),
         "no code written in a dry run"
@@ -300,4 +308,29 @@ fn cancel_closes_gates_and_blocks_stale_responses() {
         .iter()
         .any(|d| d["id"] == "adl.issue-to-pr"));
     assert_eq!(list["workflows"][0]["status"], "cancelled");
+}
+
+#[test]
+fn missing_test_command_explains_how_to_resume_work() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    let status = wf
+        .workflow_start(
+            json!({"definition_id":"adl.issue-to-pr","repo_path":repo}),
+            "local:test",
+        )
+        .unwrap();
+    let failure = &status["escalation"];
+    assert_eq!(failure["code"], "IMPLEMENT.TEST_COMMAND.MISSING");
+    assert_eq!(failure["message"], "Set a test command for this project.");
+    assert!(status["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["stage_id"] == "implement" && s["failure"] == *failure));
+    for event in ["WORKFLOW.RUN.FAILED", "WORKFLOW.STAGE.FAILED"] {
+        assert_eq!(h.events_of(event)[0]["failure"], *failure);
+    }
 }

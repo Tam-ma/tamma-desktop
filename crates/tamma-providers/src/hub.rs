@@ -311,6 +311,10 @@ impl RouteSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnSpec {
+    /// Canonical project or managed worktree root selected by the owning subsystem.
+    /// IPC callers cannot select a provider process directory directly.
+    #[serde(skip)]
+    pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub review_authors: Vec<String>,
     #[serde(skip)]
@@ -2289,6 +2293,7 @@ impl ProviderHub {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
+        let cwd = spec.cwd.as_deref().map(validated_turn_root).transpose()?;
         let req = RoutingRequest {
             project: spec.project_id.clone(),
             role: spec.role.clone(),
@@ -2403,7 +2408,7 @@ impl ProviderHub {
                         continue;
                     }
                 }
-                let ctx = match self.context(&inst) {
+                let mut ctx = match self.context(&inst) {
                     Ok(c) => c,
                     Err(err) => {
                         let _ = inner.attempts.finish(&fence);
@@ -2413,6 +2418,7 @@ impl ProviderHub {
                         return Err(err);
                     }
                 };
+                ctx.cwd = cwd.clone();
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
                 if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
@@ -2452,7 +2458,10 @@ impl ProviderHub {
                     workflow_id: spec.workflow_id.clone(),
                     attempt_id: fence.attempt_id.clone(),
                     model: selection.model.clone(),
-                    input: spec.input.clone(),
+                    input: cwd.as_ref().map_or_else(
+                        || spec.input.clone(),
+                        |p| format!("Project working directory: {}\n{}", p.display(), spec.input),
+                    ),
                     native_thread_id: handoff.target_native_thread_id.clone(),
                     handoff: (handoff.strategy != HandoffStrategy::None).then_some(handoff),
                     max_output_tokens: spec.max_output_tokens,
@@ -3420,4 +3429,39 @@ fn sanitize_catalog(models: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// The owner supplies its authorized canonical root. Reject a removed root, a file,
+/// or a new symlink redirecting the launch outside that root.
+fn validated_turn_root(root: &std::path::Path) -> Result<PathBuf, HubError> {
+    let path = root
+        .canonicalize()
+        .map_err(|e| HubError::invalid(format!("invalid turn directory: {e}")))?;
+    if !path.is_dir() || path != root {
+        return Err(HubError::invalid(
+            "turn directory must be a canonical project or worktree root",
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod turn_directory_tests {
+    use super::*;
+    #[test]
+    fn accepts_only_existing_canonical_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        assert_eq!(validated_turn_root(&root).unwrap(), root);
+        let file = root.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validated_turn_root(&file).is_err());
+        assert!(validated_turn_root(&root.join("missing")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = root.join("redirect");
+            std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
+            assert!(validated_turn_root(&alias).is_err());
+        }
+    }
 }

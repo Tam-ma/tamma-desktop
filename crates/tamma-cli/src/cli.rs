@@ -379,7 +379,7 @@ pub struct StartArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Workflow definition id (e.g. `issue-to-pr`).
+    /// Workflow definition id (e.g. `adl.issue-to-pr`).
     #[arg(long, short = 'd', value_name = "ID")]
     pub definition: String,
     /// Human title.
@@ -391,6 +391,12 @@ pub struct RunArgs {
     /// Repository path the workflow operates on.
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
+    /// Test command and arguments, e.g. --test-command "node --test".
+    #[arg(long, num_args=1.., value_name="ARG")]
+    pub test_command: Vec<String>,
+    /// Lint command and arguments, e.g. --lint-command "cargo clippy --all-targets".
+    #[arg(long, num_args=1.., value_name="ARG")]
+    pub lint_command: Vec<String>,
     /// Issue id to work on.
     #[arg(long, value_name = "ID")]
     pub issue: Option<String>,

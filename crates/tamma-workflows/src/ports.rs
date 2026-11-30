@@ -91,6 +91,8 @@ impl Subject {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequest {
     #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
     pub review_authors: Vec<String>,
     #[serde(default)]
     pub sub_thread_id: String,
@@ -182,6 +184,9 @@ pub struct AgentOutput {
 
 /// Produces or reviews typed documents.
 pub trait Agent: Send + Sync + Debug {
+    fn begin_drive(&self, _workflow: &str) {}
+    fn end_drive(&self, _workflow: &str) {}
+    fn cancel(&self, _workflow: &str) {}
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError>;
 }
 
@@ -212,30 +217,14 @@ impl HubAgent {
     ) -> Self {
         HubAgent { hub, turns }
     }
-}
-
-impl Agent for HubAgent {
-    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
-        if req.document_type == DocumentTypeKey::Review && req.review_authors.is_empty() {
-            return Err(PortError::fatal(
-                "Cannot select an independent reviewer because the author account is unknown.",
-            ));
-        }
-        let spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
-            "workflow_id": req.workflow_id,
-            "input": req.render_prompt(),
-            "project_id": req.project_id,
-            "role": if req.role.starts_with("reviewer-") { "reviewer" } else { &req.role },
-            "review_authors": req.review_authors,
-            "task_type": req.document_type.wire(),
-            "phase": req.action,
-            "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
-            "max_output_tokens": 8192,
-        }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+    fn run_owned(
+        &self,
+        spec: tamma_providers::hub::TurnSpec,
+        sub_thread_id: &str,
+    ) -> Result<Value, PortError> {
         let v = self
             .turns
-            .run_owned(&self.hub, spec, Some(&req.sub_thread_id), None)
+            .run_owned(&self.hub, spec, Some(sub_thread_id), None)
             .map_err(|e| PortError {
                 reason: e
                     .data
@@ -258,6 +247,40 @@ impl Agent for HubAgent {
                 outcome_unknown: v["reconcile_required"] == true,
             });
         }
+        Ok(v)
+    }
+}
+
+impl Agent for HubAgent {
+    fn begin_drive(&self, workflow: &str) {
+        self.turns.begin_drive(workflow);
+    }
+    fn end_drive(&self, workflow: &str) {
+        self.turns.end_drive(workflow);
+    }
+    fn cancel(&self, workflow: &str) {
+        self.turns.cancel_workflow(workflow);
+    }
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        if req.document_type == DocumentTypeKey::Review && req.review_authors.is_empty() {
+            return Err(PortError::fatal(
+                "Cannot select an independent reviewer because the author account is unknown.",
+            ));
+        }
+        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+            "workflow_id": req.workflow_id,
+            "input": req.render_prompt(),
+            "project_id": req.project_id,
+            "role": if req.role.starts_with("reviewer-") { "reviewer" } else { &req.role },
+            "review_authors": req.review_authors,
+            "task_type": req.document_type.wire(),
+            "phase": req.action,
+            "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
+            "max_output_tokens": 8192,
+        }))
+        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.cwd = req.cwd.clone();
+        let v = self.run_owned(spec, &req.sub_thread_id)?;
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         Ok(AgentOutput {
             provider: v["provider"].as_str().map(str::to_owned),
@@ -419,6 +442,7 @@ pub enum ImplementPhase {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImplementRequest {
+    pub project_id: String,
     pub workflow_id: String,
     pub worktree_path: PathBuf,
     pub phase: ImplementPhase,
@@ -441,6 +465,34 @@ pub struct ImplementReport {
 /// Edits code inside a daemon-managed worktree.
 pub trait Implementer: Send + Sync + Debug {
     fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError>;
+}
+
+impl Implementer for HubAgent {
+    fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
+        let instruction = match req.phase {
+            ImplementPhase::Red => {
+                "Write a failing regression test without changing the implementation."
+            }
+            ImplementPhase::Green => "Implement the plan and make the regression tests pass.",
+            ImplementPhase::Fix => "Fix the diagnosed verification failure.",
+        };
+        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+            "workflow_id": req.workflow_id, "project_id": req.project_id,
+            "role": "implementer", "phase": req.phase, "task": instruction,
+            "input": format!("{instruction} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\nPlan: {}\nTest specification: {}\nDiagnosis: {}", req.plan, json!(req.test_spec), json!(req.diagnosis)),
+        })).map_err(|e| PortError::fatal(e.to_string()))?;
+        spec.cwd = Some(req.worktree_path.clone());
+        let sub = format!("{}:implement", req.workflow_id);
+        let result = self.run_owned(spec, &sub)?;
+        let output = result["output"].as_str().unwrap_or_default();
+        let mut report: ImplementReport =
+            serde_json::from_value(extract_json_object(output).unwrap_or(Value::Null))
+                .map_err(|e| PortError::fatal(format!("invalid implementation report: {e}")))?;
+        report.provider_instance_id = result["selected"]["instance_id"]
+            .as_str()
+            .map(str::to_owned);
+        Ok(report)
+    }
 }
 
 /// No coding agent is bound: implementation stages escalate instead of pretending.
@@ -542,9 +594,12 @@ pub trait CommandRunner: Send + Sync + Debug {
 }
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
-/// environment except `PATH`, stdin closed, bounded output tail, hard timeout.
+/// environment limited to toolchain paths, stdin closed, bounded output tail, hard timeout.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ProcessRunner;
+pub struct ProcessRunner {
+    /// Optional host process-tree termination before reaping a timed-out child.
+    pub terminate_tree: Option<fn(u32, Duration)>,
+}
 
 const TAIL_BYTES: usize = 8 * 1024;
 
@@ -562,16 +617,33 @@ impl CommandRunner for ProcessRunner {
                 output_tail: "empty command".into(),
             };
         };
-        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-        let child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .current_dir(cwd)
             .env_clear()
-            .env("PATH", path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        for key in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SystemRoot",
+            "ComSpec",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GOPATH",
+            "GOCACHE",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        let child = cmd.spawn();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
@@ -597,16 +669,26 @@ impl CommandRunner for ProcessRunner {
         .map(|mut r| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = r.read_to_end(&mut buf);
+                let mut chunk = [0; TAIL_BYTES];
+                while let Ok(n) = r.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    buf.drain(..buf.len().saturating_sub(TAIL_BYTES));
+                }
                 buf
             })
         })
         .collect();
         let deadline = Instant::now() + timeout;
-        let (exit_code, timed_out) = loop {
+        let (exit_code, mut timed_out) = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break (status.code(), false),
                 Ok(None) if Instant::now() >= deadline => {
+                    if let Some(terminate) = self.terminate_tree {
+                        terminate(child.id(), Duration::from_millis(100));
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break (None, true);
@@ -617,7 +699,14 @@ impl CommandRunner for ProcessRunner {
         };
         let mut combined = Vec::new();
         for r in readers {
-            combined.extend(r.join().unwrap_or_default());
+            while !r.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if r.is_finished() {
+                combined.extend(r.join().unwrap_or_default());
+            } else {
+                timed_out = true;
+            }
         }
         CommandOutcome {
             exit_code,
@@ -668,6 +757,14 @@ impl CommandRunner for ScriptedRunner {
 /// A governed external effect request (push / PR / merge).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectRequest {
+    #[serde(default)]
+    pub repo_path: Option<PathBuf>,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
     /// Stable idempotency key (`<workflow>:<stage>:<generation>`).
     pub effect_key: String,
     pub action_key: String,
@@ -748,6 +845,8 @@ impl Forge for RecordingForge {
 /// One orchestrator chat turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
     pub message_id: String,
     pub project_id: String,
     /// Bounded, grounded prompt (status context + toolset + the user's text).
@@ -799,7 +898,7 @@ impl HubChat {
 
 impl ChatModel for HubChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
-        let spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": format!("orc-{}", req.project_id),
             "input": req.prompt,
             "project_id": req.project_id,
@@ -810,6 +909,7 @@ impl ChatModel for HubChat {
             "max_output_tokens": 4096,
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.cwd = req.cwd.clone();
         let v = self
             .turns
             .run_owned(&self.hub, spec, None, None)
@@ -924,9 +1024,9 @@ mod tests {
     #[test]
     fn process_runner_runs_argv_without_a_shell_and_times_out() {
         let dir = std::env::temp_dir();
-        let ok = ProcessRunner.run(&dir, &["true".into()], Duration::from_secs(5));
+        let ok = ProcessRunner::default().run(&dir, &["true".into()], Duration::from_secs(5));
         assert!(ok.passed());
-        let slow = ProcessRunner.run(
+        let slow = ProcessRunner::default().run(
             &dir,
             &["sleep".into(), "5".into()],
             Duration::from_millis(100),

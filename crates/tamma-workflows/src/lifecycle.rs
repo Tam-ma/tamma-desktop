@@ -59,6 +59,7 @@ pub struct StageSpec {
 /// Workflow context a stage runs in.
 #[derive(Debug, Clone)]
 pub(crate) struct StageCtx {
+    pub cwd: Option<std::path::PathBuf>,
     pub review_authors: Vec<String>,
     pub workflow_id: String,
     pub issue_id: String,
@@ -487,6 +488,7 @@ impl Workflows {
             brief.push_str(line);
         }
         let req = AgentRequest {
+            cwd: ctx.cwd.clone(),
             review_authors: ctx.review_authors.clone(),
             sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
             op_id: op_id.clone(),
@@ -695,6 +697,7 @@ impl Workflows {
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             let req = AgentRequest {
+                cwd: ctx.cwd.clone(),
                 review_authors: review_author.iter().cloned().collect(),
                 sub_thread_id: format!("{}:{}:review:{}", ctx.workflow_id, spec.stage_id, i + 1),
                 op_id: op_id.clone(),

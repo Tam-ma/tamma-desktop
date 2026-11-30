@@ -1262,7 +1262,7 @@ impl CodexDriver {
             args: vec!["app-server".into()],
             env: ctx.env.vars().clone(),
             // One process serves many workspaces: the per-thread `cwd` is sent on the wire.
-            cwd: ctx.profile_root.clone(),
+            cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
         }
     }
 

@@ -475,6 +475,11 @@ impl Workflows {
         let checks = root
             .map(|(_, path)| suggested_checks(Path::new(path)))
             .unwrap_or_default();
+        let project_config = crate::service::lock(&self.project_config).clone();
+        let configured = match (root, project_config) {
+            (Some((_, path)), Some(resolve)) => resolve(Path::new(path))?,
+            _ => Value::Null,
+        };
         self.read(|c| {
             let pending: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE state = 'pending'", [], |r| r.get(0))?;
             let running: i64 = c.query_row("SELECT COUNT(*) FROM workflows WHERE status IN ('running','waiting')", [], |r| r.get(0))?;
@@ -489,6 +494,11 @@ impl Workflows {
             );
             if let Some((title, path)) = root {
                 out.push_str(&format!("Project name: {title}. Folder: {path}\n"));
+                for key in ["test_command", "lint_command"] {
+                    if configured[key].as_array().is_some_and(|argv| !argv.is_empty()) {
+                        out.push_str(&format!("Configured {key}: {}. Use this project setting unless the user requests another check.\n", configured[key]));
+                    }
+                }
                 if !checks.is_empty() {
                     out.push_str(&format!("Suggested checks: {}. Confirm before use.\n", checks.join(", ")));
                 }
@@ -516,6 +526,19 @@ impl Workflows {
     }
 
     /// The governed tool gateway (the only path from model output to an action).
+    pub(crate) fn known_project_folder(&self, project: &str) -> Result<Option<std::path::PathBuf>> {
+        let lookup = crate::service::lock(&self.project_folder).clone();
+        if let Some(lookup) = lookup {
+            if let Some(path) = lookup(project)? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(self.read(|c| Ok(c.query_row(
+            "SELECT json_extract(params, '$.repo_path') FROM workflows WHERE project_id = ?1 AND json_extract(params, '$.repo_path') IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+            [project], |r| r.get::<_, String>(0),
+        ).optional()?))?.map(std::path::PathBuf::from))
+    }
+
     fn orc_tool(
         &self,
         orc_id: &str,
@@ -631,7 +654,9 @@ impl Workflows {
             let body: String = c.query_row("SELECT body FROM orc_messages WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal'", [id, project], |r| r.get(0))?;
             Ok(serde_json::from_str(&body)?)
         })?;
-        let result = self.workflow_start(args, principal)?;
+        // Only a human-approved proposal promotes the displayed lint command from
+        // its desktop wire format to executable workflow parameters.
+        let result = self.start_with_approved_lint(args, principal)?;
         self.tx(|tx| {
             let changed = tx.execute("UPDATE orc_messages SET state='approved' WHERE message_id=?1 AND state='recorded'", [id])?;
             if changed == 1 {
@@ -695,8 +720,17 @@ impl Workflows {
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
+        let root = match root {
+            Some(root) => Some(root),
+            None => self
+                .known_project_folder(&project)?
+                .map(|path| (project.clone(), path.to_string_lossy().into_owned())),
+        };
         let prompt = self.orc_prompt(&project, &text, root.as_ref())?;
         let mut req = ChatRequest {
+            cwd: root
+                .as_ref()
+                .map(|(_, path)| std::path::PathBuf::from(path)),
             message_id: message_id.clone(),
             project_id: project.clone(),
             prompt,

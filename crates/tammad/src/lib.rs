@@ -14,6 +14,7 @@ pub mod ipc;
 pub mod lock;
 pub mod logging;
 pub mod telemetry;
+mod workflow_forge;
 
 pub use client::{Client, ClientError};
 pub use daemon::{

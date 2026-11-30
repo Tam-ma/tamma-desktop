@@ -590,7 +590,7 @@ impl AcpDriver {
             },
             program,
             env,
-            cwd: ctx.profile_root.clone(),
+            cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
         })
     }
 

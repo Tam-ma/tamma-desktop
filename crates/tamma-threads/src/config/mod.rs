@@ -14,6 +14,7 @@
 //! the layer it came from ([`Resolved::provenance`]).
 
 pub mod builtin;
+pub(crate) mod commands;
 pub mod workflow;
 
 use std::collections::BTreeMap;
@@ -28,6 +29,7 @@ pub use workflow::validate_workflow;
 
 /// Config sections in resolution order.
 pub const SECTIONS: &[&str] = &[
+    "project",
     "remote",
     "config",
     "agents",
@@ -1200,6 +1202,21 @@ pub fn render(template: &str, vars: &Map<String, Value>) -> Result<String, Strin
 /// Validates the full merged candidate.
 pub fn validate(v: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    for key in ["test_command", "lint_command"] {
+        if !v["project"][key].as_array().is_some_and(|args| {
+            args.len() <= 64
+                && args.iter().all(|a| {
+                    a.as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 4096 && !s.contains('\0'))
+                })
+        }) {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_VALUE",
+                format!("project.{key}"),
+                "expected a command argument array",
+            ));
+        }
+    }
     for key in ["enabled", "cross_project"] {
         if !v["agents"]["messaging"][key].is_boolean() {
             out.push(Diagnostic::error(
