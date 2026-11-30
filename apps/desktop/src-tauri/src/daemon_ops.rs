@@ -1642,7 +1642,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             switch_back,
             expected_revision,
         } => {
-            if orders.is_empty() || orders.len() > 8 || !(50..=100).contains(threshold) {
+            if orders.is_empty() || orders.len() > 32 || !(50..=100).contains(threshold) {
                 return Err(bad("invalid fallback order or threshold"));
             }
             let mut chains = Vec::new();
@@ -2392,6 +2392,54 @@ pub async fn execute_with_client(
         .map_err(client_error)
 }
 
+async fn pick_folder_native(
+    app: &tauri::AppHandle,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    use tauri_plugin_dialog::DialogExt;
+    let (send, recv) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let _ = send.send(folder);
+    });
+    let folder = recv.await.map_err(|_| CommandError {
+        code: "DIALOG.CLOSED".into(),
+        message: "Folder picker closed".into(),
+    })?;
+    folder
+        .map(|f| {
+            f.into_path().map_err(|e| CommandError {
+                code: "DIALOG.PATH".into(),
+                message: e.to_string(),
+            })
+        })
+        .transpose()
+}
+
+/// Executes one validated op using an injectable folder picker (for `ProjectAdd`) and call runner.
+pub async fn run_daemon_op<Pick, PickFut, Run, RunFut>(
+    op: &DaemonOp,
+    pick_folder: Pick,
+    run_call: Run,
+) -> Result<Value, CommandError>
+where
+    Pick: FnOnce() -> PickFut,
+    PickFut: std::future::Future<Output = Result<Option<std::path::PathBuf>, CommandError>>,
+    Run: FnOnce(&'static str, Value) -> RunFut,
+    RunFut: std::future::Future<Output = Result<Value, CommandError>>,
+{
+    // The attestation never crosses into the WebView: it is read here, moved into the
+    // outbound params, and the daemon strips it before anything is echoed back.
+    let (method, mut params) = prepare(op, native_consent::read_current)?;
+    if matches!(op, DaemonOp::ProjectAdd) {
+        let Some(folder) = pick_folder().await? else {
+            return Ok(Value::Null);
+        };
+        params["path"] = json!(folder);
+    }
+    run_call(method, params)
+        .await
+        .map(|v| scrub_brain_secrets(method, v))
+}
+
 /// Runs one typed op against the attached tammad.
 #[tauri::command]
 pub async fn daemon_call(
@@ -2399,41 +2447,25 @@ pub async fn daemon_call(
     link: Link<'_>,
     op: DaemonOp,
 ) -> Result<Value, CommandError> {
-    // The attestation never crosses into the WebView: it is read here, moved into the
-    // outbound params, and the daemon strips it before anything is echoed back.
-    let (method, mut params) = prepare(&op, native_consent::read_current)?;
-    if matches!(op, DaemonOp::ProjectAdd) {
-        use tauri_plugin_dialog::DialogExt;
-        let (send, recv) = tokio::sync::oneshot::channel();
-        app.dialog().file().pick_folder(move |folder| {
-            let _ = send.send(folder);
-        });
-        let folder = recv.await.map_err(|_| CommandError {
-            code: "DIALOG.CLOSED".into(),
-            message: "Folder picker closed".into(),
-        })?;
-        let Some(folder) = folder else {
-            return Ok(Value::Null);
-        };
-        params["path"] = json!(folder.into_path().map_err(|e| CommandError {
-            code: "DIALOG.PATH".into(),
-            message: e.to_string()
-        })?);
-    }
-    let client = link.client().await.ok_or_else(|| CommandError {
-        code: "DAEMON.NOT_CONNECTED".into(),
-        message: "Tamma isn't connected".into(),
-    })?;
-    let result = if method == "orc.chat" {
-        client
-            .call_with_timeout(method, params, std::time::Duration::from_secs(3600))
-            .await
-    } else {
-        client.call(method, params).await
-    };
-    result
-        .map(|v| scrub_brain_secrets(method, v))
-        .map_err(client_error)
+    run_daemon_op(
+        &op,
+        || pick_folder_native(&app),
+        |method, params| async move {
+            let client = link.client().await.ok_or_else(|| CommandError {
+                code: "DAEMON.NOT_CONNECTED".into(),
+                message: "Tamma isn't connected".into(),
+            })?;
+            let result = if method == "orc.chat" {
+                client
+                    .call_with_timeout(method, params, std::time::Duration::from_secs(3600))
+                    .await
+            } else {
+                client.call(method, params).await
+            };
+            result.map_err(client_error)
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3397,6 +3429,112 @@ mod tests {
             .unwrap()
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn project_add_registers_path_from_picker_seam() {
+        let picked = std::path::PathBuf::from("demo-repo");
+        let picked_for_closure = picked.clone();
+        let mut called_with: Option<(&'static str, Value)> = None;
+
+        let result = run_daemon_op(
+            &DaemonOp::ProjectAdd,
+            || async move { Ok(Some(picked_for_closure)) },
+            |method, params| {
+                called_with = Some((method, params.clone()));
+                async move {
+                    Ok(json!({
+                        "project_id": "proj-demo",
+                        "name": "demo-repo",
+                        "path": params["path"],
+                    }))
+                }
+            },
+        )
+        .await
+        .expect("picker path registers project");
+
+        let (method, params) = called_with.expect("daemon call must be invoked");
+        assert_eq!(method, "project.add");
+        assert_eq!(params["path"], json!(picked));
+        assert_eq!(result["project_id"], "proj-demo");
+    }
+
+    #[tokio::test]
+    async fn project_add_cancel_returns_null_without_calling_daemon() {
+        let mut called = false;
+
+        let result = run_daemon_op(
+            &DaemonOp::ProjectAdd,
+            || async { Ok(None) },
+            |_method, _params| {
+                called = true;
+                async { Ok(json!({"unexpected": true})) }
+            },
+        )
+        .await
+        .expect("cancelled picker returns Ok(null)");
+
+        assert!(!called, "cancel must not call project.add");
+        assert_eq!(result, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn project_add_picker_error_propagates_without_calling_daemon() {
+        let mut called = false;
+
+        let err = run_daemon_op(
+            &DaemonOp::ProjectAdd,
+            || async {
+                Err(CommandError {
+                    code: "DIALOG.CLOSED".into(),
+                    message: "Folder picker closed".into(),
+                })
+            },
+            |_method, _params| {
+                called = true;
+                async { Ok(json!({})) }
+            },
+        )
+        .await
+        .expect_err("picker error must propagate");
+
+        assert!(!called, "picker error must not call project.add");
+        assert_eq!(err.code, "DIALOG.CLOSED");
+    }
+
+    #[test]
+    fn routing_order_set_accepts_all_workflow_role_orders() {
+        let roles = [
+            "researcher",
+            "analyst",
+            "planner",
+            "tester",
+            "implementer",
+            "reviewer",
+            "debugger",
+            "orchestrator",
+            "tech-writer",
+            "architect",
+            "triager",
+        ];
+        let orders: Vec<Value> = roles
+            .iter()
+            .map(|r| json!({"role": r, "entries": [{"instance_id": "claude-1", "model": "haiku"}]}))
+            .collect();
+        let parsed = op(json!({
+            "op": "routing_order_set",
+            "orders": orders,
+            "threshold": 90,
+            "within_tier": true,
+            "switch_back": true,
+            "expected_revision": 0,
+        }))
+        .unwrap();
+        let (method, params) = plan(&parsed).expect("all workflow role orders must validate");
+        assert_eq!(method, "provider.routing.chain.set");
+        assert_eq!(params["chain"]["scope"]["role"], "researcher");
+        assert_eq!(params["additional_chains"].as_array().unwrap().len(), 10);
     }
 }
 

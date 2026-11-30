@@ -2,7 +2,15 @@ import { obj, type SettingsEntry, type SettingsOrder } from "../ipc/daemon-ops";
 import { eligibleForRole, TASK_KINDS, TASK_ROLE, type StudioConfig, type TaskKind } from "./studio";
 
 export const ROUTING_ROLE: Record<TaskKind, string> = {
-  planning: "planner", coding: "implementer", review: "reviewer", testing: "tester", docs: "tech-writer",
+  research: "researcher",
+  clarity: "analyst",
+  planning: "planner",
+  testing: "tester",
+  coding: "implementer",
+  review: "reviewer",
+  debug: "debugger",
+  chat: "orchestrator",
+  docs: "tech-writer",
 };
 
 export interface ModelChoice extends SettingsEntry { key: string; vendor: string }
@@ -37,7 +45,10 @@ export function adaptPreset(config: StudioConfig, choices: ModelChoice[]): Studi
 
 export function settingsOrders(config: StudioConfig, choices: ModelChoice[]): SettingsOrder[] {
   const roles = TASK_KINDS.map(kind => ({kind, role:ROUTING_ROLE[kind], policy:TASK_ROLE[kind]}));
-  roles.push({kind:"planning", role:"architect", policy:"architect"}, {kind:"planning", role:"orchestrator", policy:"orc"});
+  roles.push(
+    {kind:"planning", role:"architect", policy:"architect"},
+    {kind:"clarity", role:"triager", policy:"analyst"},
+  );
   return roles.map(({kind, role, policy}) => {
     const entries = config.tasks[kind].flatMap(key => {
       if (eligibleForRole(config, policy, key)) return [];

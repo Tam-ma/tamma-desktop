@@ -6,18 +6,22 @@
  */
 import type { FailoverReason, ModelTier, ProviderAccount } from "../ipc/types";
 
-export const TASK_KINDS = ["planning", "coding", "review", "testing", "docs"] as const;
+export const TASK_KINDS = ["research", "clarity", "planning", "testing", "coding", "review", "debug", "chat", "docs"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
 
-export const ROLES = ["orc", "architect", "coder", "reviewer", "tester", "writer"] as const;
+export const ROLES = ["orc", "researcher", "analyst", "architect", "coder", "reviewer", "tester", "debugger", "writer"] as const;
 export type Role = (typeof ROLES)[number];
 
 /** Which role normally executes each task kind (used by the simulator default). */
 export const TASK_ROLE: Record<TaskKind, Role> = {
+  research: "researcher",
+  clarity: "analyst",
   planning: "architect",
+  testing: "tester",
   coding: "coder",
   review: "reviewer",
-  testing: "tester",
+  debug: "debugger",
+  chat: "orc",
   docs: "writer",
 };
 
@@ -86,10 +90,14 @@ export function presetConfig(id: PresetId): StudioConfig {
     switching: { autoWithinTier: true, autoReturnOnRecovery: true, failoverAtPct: 90 },
     review: { humanOnBreaking: true, minApprovals: 1 },
     tasks: {
+      research: ["anthropic/claude-sonnet", "openai/gpt-5-codex", "google/gemini-pro"],
+      clarity: ["anthropic/claude-sonnet", "openai/gpt-5-codex", "google/gemini-pro"],
       planning: ["anthropic/claude-opus", "openai/gpt-5-codex", "google/gemini-pro"],
+      testing: ["moonshot/kimi-k2", "anthropic/claude-sonnet"],
       coding: ["anthropic/claude-sonnet", "openai/gpt-5-codex", "moonshot/kimi-k2"],
       review: ["openai/gpt-5-codex", "anthropic/claude-opus"],
-      testing: ["moonshot/kimi-k2", "anthropic/claude-sonnet"],
+      debug: ["anthropic/claude-sonnet", "openai/gpt-5-codex", "moonshot/kimi-k2"],
+      chat: ["anthropic/claude-sonnet", "openai/gpt-5-codex", "google/gemini-pro"],
       docs: ["google/gemini-pro", "anthropic/claude-sonnet"],
     },
     roles: emptyRoles(),
@@ -103,10 +111,14 @@ export function presetConfig(id: PresetId): StudioConfig {
         autonomy: 80,
         switching: { autoWithinTier: true, autoReturnOnRecovery: true, failoverAtPct: 85 },
         tasks: {
+          research: ["google/gemini-pro", "anthropic/claude-sonnet", "openai/gpt-5-codex"],
+          clarity: ["google/gemini-pro", "anthropic/claude-sonnet", "openai/gpt-5-codex"],
           planning: ["anthropic/claude-opus", "google/gemini-pro", "openai/gpt-5-codex"],
+          testing: ["zhipu/glm-4.6", "moonshot/kimi-k2", "anthropic/claude-sonnet"],
           coding: ["openai/gpt-5-codex", "anthropic/claude-sonnet", "moonshot/kimi-k2", "zhipu/glm-4.6"],
           review: ["anthropic/claude-opus", "google/gemini-pro"],
-          testing: ["zhipu/glm-4.6", "moonshot/kimi-k2", "anthropic/claude-sonnet"],
+          debug: ["openai/gpt-5-codex", "anthropic/claude-sonnet", "moonshot/kimi-k2"],
+          chat: ["anthropic/claude-sonnet", "google/gemini-pro", "openai/gpt-5-codex"],
           docs: ["google/gemini-pro", "moonshot/kimi-k2"],
         },
       };

@@ -49,7 +49,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     pages: [
       { id: "accounts", label: "Accounts", summary: "The AI accounts Tamma works through, their sign-in and their models.", keywords: "subscriptions claude code codex gemini cursor opencode cli sign in login models account provider" },
       { id: "fallback", label: "When one runs out", summary: "What Tamma switches to when an account hits its limit, and when it switches back.", keywords: "fallback failover routing switch order next limit quota exhausted recovery threshold simulate" },
-      { id: "task-models", label: "Models for each task", summary: "Which models are tried, in order, for each kind of task.", keywords: "routing priority order chain task model planning coding review" },
+      { id: "task-models", label: "Models for each task", summary: "Which models are tried, in order, for each kind of task.", keywords: "routing priority order chain task model research clarity ambiguity plan test plan implement coding review debug chat docs" },
       { id: "roles", label: "Rules for each role", summary: "Which providers or models each role may or may not use.", keywords: "roles allow deny policy coder reviewer architect tester writer lead" },
     ],
   },

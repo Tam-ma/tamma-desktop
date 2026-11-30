@@ -148,7 +148,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
     let test_spec = lc(
         "test_spec",
         K::TestSpec,
-        "planner",
+        "tester",
         "plan-work",
         "Bind at least one test case to every planned task.",
         &["plan"],

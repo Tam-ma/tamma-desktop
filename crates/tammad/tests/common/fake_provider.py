@@ -15,10 +15,18 @@ if "--version" in sys.argv:
 def emit(frame):
     print(json.dumps(frame), flush=True)
 
-def respond(prompt):
+def cli_model():
+    for i, arg in enumerate(sys.argv):
+        if arg.startswith("--model="):
+            return arg.split("=", 1)[1]
+        if arg == "--model" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return ""
+
+def respond(prompt, model=None):
     prompt = prompt.rsplit("</tamma-context-handoff>", 1)[-1].lstrip()
     with (home / "calls.jsonl").open("a") as calls:
-        calls.write(json.dumps({"account": Path(__file__).stem, "cwd": os.getcwd(), "pid": os.getpid(), "prompt": prompt}) + "\n")
+        calls.write(json.dumps({"account": Path(__file__).stem, "model": model or "", "cwd": os.getcwd(), "pid": os.getpid(), "prompt": prompt}) + "\n")
     script = json.loads((home / "script.json").read_text())
     for rule in script["rules"]:
         if rule["match"] not in prompt:
@@ -52,6 +60,7 @@ def respond(prompt):
 
 
 if "app-server" in sys.argv:
+    thread_model = ""
     for line in sys.stdin:
         req = json.loads(line)
         if "id" not in req:
@@ -59,12 +68,15 @@ if "app-server" in sys.argv:
         method = req["method"]
         if method.startswith("thread/"):
             os.chdir(req["params"]["cwd"])
+            if req["params"].get("model"):
+                thread_model = req["params"]["model"]
         response = {"thread": {"id": "fixture-thread"}} if method.startswith("thread/") else {}
         if method == "turn/start":
             response = {"turn": {"id": "fixture-turn"}}
         emit({"id": req["id"], "result": response})
         if method == "turn/start":
-            result = respond(req["params"]["input"][0]["text"])
+            turn_model = req["params"].get("model") or thread_model
+            result = respond(req["params"]["input"][0]["text"], model=turn_model)
             for method, payload in [
                 ("item/completed", {"item": {"id":"message", "type":"agentMessage","text":json.dumps(result)}}),
                 ("thread/tokenUsage/updated", {"tokenUsage":{"last":{"inputTokens":12,"outputTokens":8}}}),
@@ -73,9 +85,10 @@ if "app-server" in sys.argv:
                 emit({"method":method,"params":{"threadId":"fixture-thread","turnId":"fixture-turn",**payload}})
     sys.exit()
 
+model = cli_model()
 prompt = json.loads(sys.stdin.readline())["message"]["content"][0]["text"]
 emit({"type": "system", "subtype": "init", "session_id": "fixture"})
-result = respond(prompt)
+result = respond(prompt, model=model)
 emit({"type":"result","subtype":"success","is_error":False,"session_id":"fixture",
       "result":json.dumps(result),"usage":{"input_tokens":12,"output_tokens":8},
-      "modelUsage":{"fixture-model":{"inputTokens":12,"outputTokens":8}}})
+      "modelUsage":{model or "fixture-model":{"inputTokens":12,"outputTokens":8}}})

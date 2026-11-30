@@ -269,12 +269,26 @@ export function asStudioConfig(v: unknown): StudioConfig | null {
   const c = v as Partial<StudioConfig>;
   if (typeof c.autonomy !== "number" || typeof c.switching !== "object" || typeof c.review !== "object") return null;
   if (typeof c.tasks !== "object" || typeof c.roles !== "object" || c.tasks === null || c.roles === null) return null;
+  const rawTasks = c.tasks as Record<string, unknown>;
+  const fallbackTask = (k: (typeof TASK_KINDS)[number]): string[] => {
+    const direct = strList(rawTasks[k]);
+    if (direct.length > 0) return direct;
+    if (k === "research" || k === "clarity" || k === "chat") {
+      const plan = strList(rawTasks["planning"]);
+      if (plan.length > 0) return plan;
+    }
+    if (k === "debug") {
+      const code = strList(rawTasks["coding"]);
+      if (code.length > 0) return code;
+    }
+    return [...DEFAULT_CONFIG.tasks[k]];
+  };
   const merged: StudioConfig = {
     ...DEFAULT_CONFIG,
     ...c,
     switching: { ...DEFAULT_CONFIG.switching, ...c.switching },
     review: { ...DEFAULT_CONFIG.review, ...c.review },
-    tasks: Object.fromEntries(TASK_KINDS.map((k) => [k, strList((c.tasks as Record<string, unknown>)[k])])) as StudioConfig["tasks"],
+    tasks: Object.fromEntries(TASK_KINDS.map((k) => [k, fallbackTask(k)])) as StudioConfig["tasks"],
     roles: Object.fromEntries(
       ROLES.map((r) => {
         const role = (c.roles as Record<string, unknown>)[r] as Payload | undefined;

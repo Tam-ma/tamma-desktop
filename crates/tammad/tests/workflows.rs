@@ -881,3 +881,240 @@ async fn stop_kills_provider_waiting_for_approval() {
     );
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
+    let home = Home::new();
+    let repo = home.dir.path().join("role-models-repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Tamma Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
+    std::fs::write(
+        repo.join("original.test.js"),
+        "require('assert').equal(require('./sum')(1,2),3);",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
+    );
+
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+
+    // Deliberately put a decoy default model first so any unconfigured role would pick it
+    // instead of its configured per-role model.
+    fake_provider::register_with_models(
+        &mut c,
+        home.dir.path(),
+        json!({
+            "rules": [
+                {"match": "You are Tamma.", "reply": "Ready to help."},
+                {"match": "Write a failing regression test", "files": {"regression.test.js": "require('assert').equal(require('./sum')(3,4),7);"}},
+                // Intentionally leave Green failing once so the Diagnose (debugger) + Fix stages run.
+                {"match": "Implement the plan and make", "files": {"sum.js": "module.exports = () => 0;"}},
+                {"match": "Fix the diagnosed verification failure", "files": {"sum.js": "module.exports = (a,b) => a + b;"}},
+            ]
+        }),
+        "codex",
+        &[
+            "decoy-default-sonnet",
+            "model-research",
+            "model-clarity",
+            "model-plan",
+            "model-test-plan",
+            "model-implement",
+            "model-debug",
+            "model-chat",
+        ],
+        &["decoy-reviewer", "model-review"],
+    )
+    .await;
+
+    let role_chains = |role: &str, instance_id: &str, model: &str| {
+        json!({
+            "id": format!("desktop-{role}"),
+            "scope": { "role": role },
+            "entries": [{ "instance_id": instance_id, "model": model }],
+            "policy": {
+                "mode": "auto_within_tier",
+                "auto_return_on_recovery": true,
+                "preemptive_threshold_pct": 90
+            }
+        })
+    };
+    call(
+        &mut c,
+        "provider.routing.chain.set",
+        json!({
+            "chain": role_chains("researcher", "fixture", "model-research"),
+            "additional_chains": [
+                role_chains("analyst", "fixture", "model-clarity"),
+                role_chains("planner", "fixture", "model-plan"),
+                role_chains("tester", "fixture", "model-test-plan"),
+                role_chains("implementer", "fixture", "model-implement"),
+                role_chains("reviewer", "fixture-reviewer", "model-review"),
+                role_chains("debugger", "fixture", "model-debug"),
+                role_chains("orchestrator", "fixture", "model-chat"),
+            ],
+            "expected_revision": 0,
+        }),
+    )
+    .await;
+
+    call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    call(
+        &mut c,
+        "config.set_local",
+        json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command", "value": ["node", "--test"]}),
+    )
+    .await;
+
+    // 1. Chat turn uses orchestrator -> model-chat.
+    let _chat = call(
+        &mut c,
+        "orc.chat",
+        json!({"text": "Status check", "project_id": "role-models"}),
+    )
+    .await;
+
+    // 2. Full workflow runs research, ambiguity, plan, plan review, test_spec, implement
+    //    (red + failing green), diagnose (debugger), implement (fix), diff_review.
+    let result = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id": "adl.issue-to-pr",
+            "project_id": "role-models",
+            "repo_path": repo,
+            "dry_run": false,
+        }),
+    )
+    .await;
+    assert_eq!(result["status"], "completed", "{result}");
+
+    let calls = fake_provider::calls(home.dir.path());
+    assert!(
+        calls
+            .iter()
+            .all(|t| t["model"] != "decoy-default-sonnet" && t["model"] != "decoy-reviewer"),
+        "no stage may fall back to the default model: {calls:#?}"
+    );
+
+    let models_for = |needle: &str| -> Vec<String> {
+        calls
+            .iter()
+            .filter(|t| t["prompt"].as_str().unwrap_or_default().contains(needle))
+            .map(|t| t["model"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    assert_eq!(models_for("You are Tamma."), vec!["model-chat"]);
+    assert_eq!(models_for("Produce a `findings`"), vec!["model-research"]);
+    assert_eq!(
+        models_for("Produce a `ambiguity-assessment`"),
+        vec!["model-clarity"]
+    );
+    assert_eq!(models_for("Produce a `plan`"), vec!["model-plan"]);
+    assert_eq!(models_for("Produce a `test-spec`"), vec!["model-test-plan"]);
+    assert_eq!(
+        models_for("Write a failing regression test"),
+        vec!["model-implement"]
+    );
+    assert_eq!(
+        models_for("Implement the plan and make"),
+        vec!["model-implement"]
+    );
+    assert_eq!(models_for("Produce a `diagnosis`"), vec!["model-debug"]);
+    assert_eq!(
+        models_for("Fix the diagnosed verification failure"),
+        vec!["model-implement"]
+    );
+    assert_eq!(
+        models_for("Produce a `review`"),
+        vec!["model-review", "model-review"]
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn chat_context_reflects_live_run_status_after_completion() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+
+    // 1. Start a workflow that pauses at human acceptance (status: waiting).
+    call(
+        &mut c,
+        "governance.dial.set",
+        json!({"value": 75, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
+    )
+    .await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "project_id": "shop", "title": "Fix pageCount"}),
+    )
+    .await;
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["status"], "waiting", "{started}");
+
+    // Chat turn while run is active sees 1 active run and active (waiting).
+    call(
+        &mut c,
+        "orc.chat",
+        json!({"text": "How is run 1 going?", "project_id": "shop"}),
+    )
+    .await;
+    let during = &fx.chat.calls()[0].prompt;
+    assert!(
+        during.contains("1 active runs"),
+        "expected 1 active run while waiting: {during}"
+    );
+    assert!(
+        during.contains(&wf_id) && during.contains("active (waiting"),
+        "expected live waiting status for {wf_id}: {during}"
+    );
+
+    // 2. Accept the pending task so the workflow completes.
+    let task = first_task(&mut c, &wf_id).await;
+    let resolved = call(
+        &mut c,
+        "task.respond",
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": "accept-run-1",
+            "response": "accept",
+        }),
+    )
+    .await;
+    assert_eq!(resolved["workflow"]["status"], "completed", "{resolved}");
+
+    // 3. Next chat turn must see live store state: 0 active runs and wf_id completed.
+    call(
+        &mut c,
+        "orc.chat",
+        json!({"text": "Start run 2 for negative total", "project_id": "shop"}),
+    )
+    .await;
+    let after = &fx.chat.calls()[1].prompt;
+    assert!(
+        after.contains("0 active runs"),
+        "expected 0 active runs after completion: {after}"
+    );
+    assert!(
+        after.contains(&wf_id) && after.contains("): completed ("),
+        "expected completed status for {wf_id} in live context: {after}"
+    );
+    assert!(
+        !after.contains("active (waiting"),
+        "stale active status leaked into post-completion context: {after}"
+    );
+
+    daemon.shutdown().await;
+}

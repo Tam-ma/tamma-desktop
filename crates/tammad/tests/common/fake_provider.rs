@@ -12,8 +12,28 @@ pub async fn register_pair(
     client: &mut Client,
     dir: &Path,
     project: &str,
+    script: Value,
+    reviewer: &str,
+) {
+    register_with_models(
+        client,
+        dir,
+        script,
+        reviewer,
+        &["fixture-model"],
+        &["fixture-model"],
+    )
+    .await;
+    client.call("provider.routing.chain.set",json!({"chain":{"id":"fixture-chain","scope":{"project":project},"entries":[{"instance_id":"fixture","model":"fixture-model"},{"instance_id":"fixture-reviewer","model":"fixture-model"}]}})).await.unwrap();
+}
+
+pub async fn register_with_models(
+    client: &mut Client,
+    dir: &Path,
     mut script: Value,
     reviewer: &str,
+    author_models: &[&str],
+    reviewer_models: &[&str],
 ) {
     let mut documents = json!({});
     for key in DocumentTypeKey::ALL {
@@ -21,16 +41,29 @@ pub async fn register_pair(
     }
     script["documents"] = documents;
     std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
-    for id in ["fixture", "fixture-reviewer"] {
+    for (id, driver, models) in [
+        ("fixture", "claude", author_models),
+        ("fixture-reviewer", reviewer, reviewer_models),
+    ] {
         let binary = executable(dir, id);
-        let driver = if id == "fixture" { "claude" } else { reviewer };
-        let mut config = json!({"binary":binary});
+        let mut config = json!({"binary": binary});
         if driver == "codex" {
             config["transport"] = json!("app_server");
         }
-        client.call("provider.account.register",json!({"instance_id":id,"account_home":"isolated","driver":driver,"models":["fixture-model"],"config":config})).await.unwrap();
+        client
+            .call(
+                "provider.account.register",
+                json!({
+                    "instance_id": id,
+                    "account_home": "isolated",
+                    "driver": driver,
+                    "models": models,
+                    "config": config,
+                }),
+            )
+            .await
+            .unwrap();
     }
-    client.call("provider.routing.chain.set",json!({"chain":{"id":"fixture-chain","scope":{"project":project},"entries":[{"instance_id":"fixture","model":"fixture-model"},{"instance_id":"fixture-reviewer","model":"fixture-model"}]}})).await.unwrap();
 }
 
 pub fn calls(dir: &Path) -> Vec<Value> {

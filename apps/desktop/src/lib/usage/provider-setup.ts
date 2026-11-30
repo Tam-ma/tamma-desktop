@@ -123,13 +123,23 @@ export interface PendingApproval {
   expiresAt: number | null;
 }
 
+export interface TurnStreamEvent {
+  seq: number;
+  type: string;
+  text: string | null;
+  callId?: string;
+  toolName?: string;
+  toolSummary?: string;
+  isError?: boolean;
+}
+
 export interface TurnPage {
   turnId: string;
   status: "running" | "completed" | "failed" | "cancelled";
   nextAfterSeq: number;
   hasMore: boolean;
   gap: boolean;
-  events: { seq: number; type: string; text: string | null }[];
+  events: TurnStreamEvent[];
   approvals: PendingApproval[];
 }
 
@@ -209,11 +219,31 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
     nextAfterSeq: n(v["next_after_seq"]),
     hasMore: b(v["has_more"]),
     gap: b(v["gap"]),
-    events: arr(v["events"]).map((x) => {
+    events: arr(v["events"]).map((x): TurnStreamEvent => {
       const e = obj(x);
       const ev = obj(e["event"]);
-      const text = ev["type"] === "text_delta" ? s(ev["text"]) : null;
-      return { seq: n(e["seq"]), type: s(ev["type"]), text };
+      const type = s(ev["type"]);
+      const text = type === "text_delta" ? s(ev["text"]) : null;
+      if (type === "tool_call_started") {
+        return {
+          seq: n(e["seq"]),
+          type,
+          text: null,
+          callId: s(ev["call_id"]),
+          toolName: s(ev["name"]),
+          toolSummary: summarizeInput(ev["input"]),
+        };
+      }
+      if (type === "tool_call_completed") {
+        return {
+          seq: n(e["seq"]),
+          type,
+          text: null,
+          callId: s(ev["call_id"]),
+          isError: b(ev["is_error"]),
+        };
+      }
+      return { seq: n(e["seq"]), type, text };
     }),
     approvals: arr(v["pending_approvals"]).flatMap((x) => {
       const p = obj(x);
