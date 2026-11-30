@@ -8,6 +8,11 @@
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
+    "allow-take-update-request",
+    "allow-check-update",
+    "allow-download-update",
+    "allow-install-update",
+    "process:allow-restart",
     "allow-shell-info",
     "allow-daemon-status",
     "allow-validate-deep-link",

@@ -16,6 +16,7 @@ pub mod native_consent;
 mod notifications;
 pub mod providers;
 pub mod shell;
+mod updates;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -26,10 +27,17 @@ pub fn run() {
             shell::on_second_instance,
         ))
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .manage(updates::PendingUpdate::default())
         .plugin(shell::navigation_guard())
         .manage(ipc::BridgeState::default())
         .manage(std::sync::Arc::new(daemon_link::DaemonLink::default()))
         .invoke_handler(tauri::generate_handler![
+            updates::take_update_request,
+            updates::check_update,
+            updates::download_update,
+            updates::install_update,
             ipc::shell_info,
             ipc::daemon_status,
             ipc::validate_deep_link,

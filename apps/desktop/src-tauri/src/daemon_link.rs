@@ -418,6 +418,38 @@ impl DaemonLink {
         if g.exiting {
             return None;
         }
+        let count = Self::stop_for_exit(&mut g, confirmed, false)
+            .await
+            .unwrap_or(None);
+        g.exiting = count.is_none();
+        count
+    }
+
+    pub(crate) async fn install_when_ready(
+        &self,
+        confirmed: bool,
+        install: impl FnOnce() -> Result<(), ()>,
+    ) -> Result<Option<i64>, ()> {
+        let _attempt = self.connecting.lock().await;
+        let mut g = self.inner.lock().await;
+        if g.exiting {
+            return Ok(None);
+        }
+        if let Some(count) = Self::stop_for_exit(&mut g, confirmed, true).await? {
+            return Ok(Some(count));
+        }
+        install()?;
+        g.exiting = true;
+        Ok(None)
+    }
+
+    // An explicit quit can terminate our child at the deadline. Installation
+    // needs a clean shutdown and can be retried if the service is still busy.
+    async fn stop_for_exit(
+        g: &mut Inner,
+        confirmed: bool,
+        require_clean: bool,
+    ) -> Result<Option<i64>, ()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
         if let (Some(_), Some(client)) = (&g.owned_instance, &g.client) {
             if !confirmed {
@@ -428,28 +460,37 @@ impl DaemonLink {
                     .and_then(|v| v.as_i64())
                     .unwrap_or(-1);
                 if count != 0 {
-                    return Some(count);
+                    return Ok(Some(count));
                 }
             }
-            let _ = client.shutdown().await;
-            let _ = tokio::time::timeout_at(deadline, client.closed()).await;
+            let acknowledged = client.shutdown().await;
+            if require_clean && !matches!(acknowledged, Ok(true)) {
+                return Err(());
+            }
+            let closed = tokio::time::timeout_at(deadline, client.closed()).await;
+            if require_clean && closed.is_err() {
+                return Err(());
+            }
         } else if !confirmed
             && g.child
                 .as_mut()
                 .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
         {
-            return Some(-1);
+            return Ok(Some(-1));
         }
-        g.exiting = true;
-        if let Some(mut child) = g.child.take() {
-            while matches!(child.try_wait(), Ok(None)) {
+        if let Some(child) = &mut g.child {
+            while child.try_wait().map_err(|_| ())?.is_none() {
                 if tokio::time::Instant::now() >= deadline {
+                    if require_clean {
+                        return Err(());
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
                 }
                 tokio::time::sleep(AUTOSPAWN_POLL).await;
             }
+            g.child = None;
         } else if let Some((path, contents)) = &g.publication {
             // Connection shutdown precedes the final store flush. The service
             // unpublishes this exact record only after it has drained.
@@ -458,8 +499,11 @@ impl DaemonLink {
             {
                 tokio::time::sleep(AUTOSPAWN_POLL).await;
             }
+            if require_clean && std::fs::read(path).ok().as_ref() == Some(contents) {
+                return Err(());
+            }
         }
-        None
+        Ok(None)
     }
 
     /// Detect daemon loss (crash, drain-complete, or shutdown) and drive the
@@ -1118,6 +1162,43 @@ mod tests {
                 assert_eq!(link.quit(false).await, None);
             }
             assert_eq!(service.shutdown_seen.load(Ordering::SeqCst), stopped);
+        }
+        let _ = std::fs::remove_dir_all(service.root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_prompts_before_draining_an_owned_service_and_skips_an_external_one() {
+        use std::sync::atomic::Ordering;
+        let service = daemon_client::tests::mock::spawn("update").await;
+        service.activity.store(2, Ordering::SeqCst);
+        for (marker, owned) in [("stale", false), ("current", true)] {
+            std::fs::write(service.root.join("desktop-service"), marker).unwrap();
+            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            let link = DaemonLink::default();
+            let mut g = link.inner.lock().await;
+            g.owned_instance = owned_instance(&service.root, &client.status().await.unwrap(), None);
+            g.client = Some(client);
+            drop(g);
+            if owned {
+                assert_eq!(
+                    link.install_when_ready(false, || panic!("installed before confirmation"))
+                        .await,
+                    Ok(Some(2))
+                );
+                assert!(!service.shutdown_seen.load(Ordering::SeqCst));
+            }
+            let mut installed = false;
+            link.install_when_ready(owned, || {
+                assert_eq!(service.shutdown_seen.load(Ordering::SeqCst), owned);
+                installed = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(installed);
         }
         let _ = std::fs::remove_dir_all(service.root);
     }

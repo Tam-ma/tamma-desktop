@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { updates } from "../../stores/updates.svelte";
   import { Command, Dialog } from "bits-ui";
   import { isMacPlatform, type ShortcutAction } from "../../keybindings";
   import { openInTerminal } from "../../shell/actions";
@@ -26,6 +27,7 @@
 
   const items = $derived.by((): PaletteItem[] => {
     const out: PaletteItem[] = [
+      { id: "check-updates", group: "Settings", label: i18n.t("updates.check"), run: () => { ui.openSettings("general"); void updates.check(); } },
       { id: "left", group: "Layout", label: "Toggle left navigation", hint: key("toggleLeft"), run: () => ui.toggleLeft() },
       { id: "dock", group: "Layout", label: "Toggle sub-thread dock", hint: key("toggleDock"), run: () => ui.toggleDock() },
       { id: "right", group: "Layout", label: "Toggle right pane", hint: key("toggleRight"), run: () => ui.toggleRight() },
