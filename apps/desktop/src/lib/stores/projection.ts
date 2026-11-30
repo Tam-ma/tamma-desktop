@@ -456,11 +456,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       return;
     }
     case "POLICY.AUTONOMY.CHANGED": {
+      if (num(p, "policyGeneration") === null) return;
       const v = num(p, "value");
       if (v === null || !Number.isInteger(v) || v < 70 || v > 100) return;
       recordPolicyChange(
         state,
-        { id: ev.event_id, at: at(ev), old: state.autonomy, new: v, surface: str(p, "surface") ?? "desktop", actor: str(p, "actor") ?? "you" },
+        { id: ev.event_id, at: at(ev), old: num(p, "previous") ?? state.autonomy, new: v, surface: str(p, "surface") ?? "desktop", actor: str(p, "changedBy") ?? str(p, "actor") ?? "you" },
         effects,
       );
       return;
@@ -558,6 +559,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       return;
     }
     case "CONFIG.CHANGE.APPLIED": {
+      if (num(p, "generation") === null || p["projectKey"] !== "global") return;
       const c = asStudioConfig(p["config"]);
       if (c) state.config = c;
       return;

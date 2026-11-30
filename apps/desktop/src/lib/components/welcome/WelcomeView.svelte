@@ -33,6 +33,7 @@
   let repoError = $state<string | null>(null);
   let ignored = $state<string[]>([]);
   let dial = $state(daemon.state.autonomy);
+  $effect(() => { dial = daemon.state.autonomy; });
   let dialReceipt = $state<string | null>(null);
   let retrying = $state(false);
 
@@ -98,11 +99,13 @@
   }
   async function confirmDial(): Promise<void> {
     dialReceipt = null;
-    const r = await daemon.setAutonomy(dial, "welcome");
-    if (r.state === "committed") {
-      dialReceipt = i18n.t("welcome.dialCommitted", { value: dial });
+    try {
+      const value = await daemon.setAutonomy(dial, "welcome");
+      dialReceipt = i18n.t("welcome.dialCommitted", { value });
       complete("dial", "done");
-    } else dialReceipt = r.reason ?? i18n.t("dial.notCommitted");
+    } catch (e) {
+      dialReceipt = String(e);
+    }
   }
   function promoteScratch(): void {
     const scratch = daemon.scratch;
@@ -195,6 +198,7 @@
         {#if summary.unavailable}{i18n.t("dial.catalogUnavailable")}{:else}{i18n.t("dial.at", { value: dial })} {summary.auto.length ? i18n.t("dial.autoList", { list: summary.auto.join(" · ") }) : i18n.t("dial.everyGate")}{#if summary.floor.length} · {i18n.t("dial.floor", { list: summary.floor.join(" · ") })}{/if}{/if}
       </p>
       <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => void confirmDial()} data-testid="welcome-dial-confirm">{i18n.t("welcome.dialConfirm", { value: dial })}</button>
+      <p class="text-xs text-muted">{i18n.t("dial.explanation")}</p>
       {#if dialReceipt}<p class="text-xs text-muted" role="status">{dialReceipt}</p>{/if}
     {:else if step === "theme"}
       <p class="text-xs text-muted">{i18n.t("welcome.themeBody")}</p>

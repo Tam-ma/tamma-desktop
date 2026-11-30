@@ -360,12 +360,22 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    let settings: Value =
+        serde_json::from_str(include_str!("fixtures/desktop-settings.json")).unwrap();
+    let dial = &settings["dial"];
+    call(
+        &mut c,
+        dial["method"].as_str().unwrap(),
+        dial["params"].clone(),
+    )
+    .await;
     let reply = call(
         &mut c,
         "orc.chat",
         json!({"text": "hello orc", "project_id": "proj"}),
     )
     .await;
+    assert!(fx.chat.calls()[0].prompt.contains("autonomy dial 87"));
     assert_eq!(reply["reply"], "Acknowledged: hello orc");
     daemon.shutdown().await;
 

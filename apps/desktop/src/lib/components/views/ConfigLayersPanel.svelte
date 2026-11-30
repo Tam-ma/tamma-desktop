@@ -5,6 +5,7 @@
   walk (`provider.routing.simulate`) and the Legacy Export v1 importer.
 -->
 <script lang="ts">
+  import { fromToml } from "../../config/studio";
   import { untrack } from "svelte";
   import { LAYER_LABEL, LAYERS, normalizeProvenance, normalizeResolved, normalizeSimulation, normalizeValidation, PROVENANCE_FIELDS, type Provenance, type ResolvedConfig, type RouteSimulation, type ValidationResult } from "../../config/layers";
   import { daemon } from "../../stores/daemon.svelte";
@@ -35,13 +36,22 @@
     }
   }
   $effect(() => {
+    void daemon.state.config;
     untrack(() => void load());
   });
 
   async function validate(): Promise<void> {
     validating = true;
     try {
-      validation = normalizeValidation(await daemon.request("daemon_call", { op: { op: "config_validate", content: toml } }));
+      const parsed = fromToml(toml);
+      if (!parsed.config) {
+        validation = {valid:false, digest:"", diagnostics:parsed.issues.map(i => ({
+          severity:"error", code:"", path:i.path, message:i.message, line:i.line ?? null, layer:null,
+        }))};
+        return;
+      }
+      validation = normalizeValidation(await daemon.call({op:"config_validate", json:true,
+        content:JSON.stringify({config:{autonomy:parsed.config.autonomy, studio:parsed.config}})}));
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {

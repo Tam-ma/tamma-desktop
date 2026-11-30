@@ -55,8 +55,8 @@ describe("DemoTransport", () => {
 
   it("denies invalid autonomy values instead of clamping them", async () => {
     const t = new DemoTransport();
-    expect((await t.request("set_autonomy", { value: 69 })).state).toBe("denied");
-    expect((await t.request("set_autonomy", { value: 80 })).state).toBe("committed");
+    await expect(t.request("daemon_call", { op: {op:"governance_dial_set", value:69} })).rejects.toThrow();
+    expect(await t.request("daemon_call", {op:{op:"governance_dial_set", value:80}})).toMatchObject({value:80});
   });
 
   it("refuses native-only commands honestly in a browser session", async () => {

@@ -23,7 +23,11 @@ import {
   type RemoteStatus,
   type RemoteTransportSettings,
 } from "../devices/model";
-import { obj } from "../ipc/daemon-ops";
+import { asStudioConfig } from "./projection";
+import { normalizeValidation } from "../config/layers";
+import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
+import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
+import { arr, obj, type DaemonOp } from "../ipc/daemon-ops";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AgentMessagingSettings,
@@ -126,6 +130,7 @@ export class DaemonStore {
         this.unsubscribe = await transport.subscribe((e) => this.batcher.push(e));
         this.subscriptionCount += 1;
         this.connection.phase = "connected";
+        if (info.daemonStatus?.connected) await this.readAutonomy();
       } catch (e) {
         this.connection.phase = "error";
         this.connection.error = toTransportError(e).message;
@@ -377,9 +382,20 @@ export class DaemonStore {
     return this.request("subthread_steer", { subThreadId, text });
   }
 
-  /** One dial write path for every surface; `surface` tags the audit event. */
-  setAutonomy(value: number, surface?: PolicySurface): Promise<Receipt> {
-    return this.request("set_autonomy", surface ? { value, surface } : { value });
+  call(op: DaemonOp) {
+    return this.request("daemon_call", {op});
+  }
+
+  async readAutonomy(): Promise<number> {
+    const { value } = obj(await this.call({op: "governance_dial_get"}));
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 70 || value > 100) throw new Error("Invalid autonomy value from daemon.");
+    this.state.autonomy = value;
+    return value;
+  }
+
+  async setAutonomy(value: number, surface: PolicySurface = "desktop"): Promise<number> {
+    await this.call({op: "governance_dial_set", value, surface});
+    return this.readAutonomy();
   }
 
   setProjectCompleted(projectId: string, completed: boolean): Promise<Receipt> {
@@ -394,12 +410,67 @@ export class DaemonStore {
     return this.request("lawh_lock", { decisionId, optionId });
   }
 
-  applyConfig(config: StudioConfig, summary: string): Promise<Receipt> {
-    return this.request("config_apply", { config, summary });
+  choices = $state<ModelChoice[]>([]);
+  private configGeneration = 0;
+  private studioRead = 0;
+
+  async loadStudio(): Promise<void> {
+    const read = ++this.studioRead;
+    const [resolved, accounts, provenance] = await Promise.all([
+      this.call({op: "config_resolve"}), this.call({op: "provider_account_list"}), this.call({op:"config_provenance", path:"config.studio.preset"}), this.readAutonomy(),
+    ]);
+    const config = asStudioConfig(obj(resolved)["studio"]);
+    if (!config) throw new Error("Could not read saved settings.");
+    const choices = modelChoices(accounts);
+    if (obj(provenance)["winning_layer"] === "builtin") {
+      const effective = obj(await this.call({op:"routing_order_get", role:"implementer"}));
+      if (effective["automatic"] === true) {
+        const chain = obj(effective["chain"]);
+        const keys = arr(chain["entries"]).map(obj).flatMap(entry => {
+          const choice = choices.find(c => c.instance_id === entry["instance_id"] && c.model === entry["model"]);
+          return choice ? [choice.key] : [];
+        });
+        if (keys.length) {
+          config.preset = "custom";
+          for (const kind of TASK_KINDS) config.tasks[kind] = [...new Set(keys)];
+          config.switching.failoverAtPct = Number(obj(chain["policy"])["preemptive_threshold_pct"]);
+        }
+      }
+    }
+    if (read !== this.studioRead) return;
+    this.choices = choices;
+    this.configGeneration = Number(obj(resolved)["generation"]);
+    this.state.config = config;
   }
 
-  askOrcToConfigure(prompt: string): Promise<Receipt> {
-    return this.request("config_ask_orc", { prompt });
+  async applyConfig(config: StudioConfig, revision: number, editorText: string): Promise<void> {
+    const issues = validateConfig(config);
+    if (issues.length) throw new Error(issues.map(i => i.message).join("\n"));
+    const validation = normalizeValidation(await this.call({op: "config_validate", json: true,
+      content: JSON.stringify({config: {autonomy: config.autonomy, studio: config}}, null, 2)}));
+    if (!validation.valid) {
+      const { lines } = parseToml(editorText);
+      throw new Error(validation.diagnostics.map(d => {
+        const key = d.path.replace(/^config\.(studio\.)?/, "").replace(/[A-Z]/g, c => "_" + c.toLowerCase());
+        const line = lines[key] ?? d.line;
+        return `${line ? "L" + line + " " : ""}${key}: ${d.message}`;
+      }).join("\n"));
+    }
+    const before = obj(await this.call({op: "config_resolve"}));
+    const generation = this.configGeneration;
+    if (before["generation"] !== generation) throw new Error("Settings changed. Reopen Settings to review the latest values.");
+    const previous = this.state.config;
+    const changedRouting = config.preset !== previous.preset || ["switching", "tasks", "roles"].some(
+      key => JSON.stringify(config[key as keyof StudioConfig]) !== JSON.stringify(previous[key as keyof StudioConfig]),
+    );
+    if (changedRouting) {
+      const orders = settingsOrders(config, this.choices);
+      await this.call({op: "routing_order_set", orders, expected_revision: revision, threshold: config.switching.failoverAtPct,
+        within_tier: config.switching.autoWithinTier, switch_back: config.switching.autoReturnOnRecovery});
+    }
+    if (config.autonomy !== this.state.autonomy) await this.setAutonomy(config.autonomy, "settings");
+    await this.call({op: "config_set_local", path: "config.studio", value: config, expected_generation: generation});
+    await this.loadStudio();
   }
 
   focusTask(taskId: string, projectId: string): Promise<Receipt> {

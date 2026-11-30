@@ -260,6 +260,7 @@ fn call(
         }
         "provider.quota.probe" => hub.probe(&params::<InstanceParams>(raw)?.instance_id),
         "provider.quota.redeem" => hub.redeem(params::<RedeemSpec>(raw)?),
+        "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
         "provider.routing.chain.set" => hub.set_chain(params::<ChainSetSpec>(raw)?),
         "provider.routing.simulate" => hub.simulate(params::<RouteSpec>(raw)?),
         "provider.routing.select" => hub.select(params::<RouteSpec>(raw)?),

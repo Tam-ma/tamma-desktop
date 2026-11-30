@@ -46,11 +46,7 @@
     }
     pending = v;
     try {
-      const receipt = await daemon.setAutonomy(v, "status-bar");
-      if (receipt.state !== "committed") {
-        error = receipt.reason ?? i18n.t("dial.notCommitted");
-        announcer.announce("error", { message: error });
-      }
+      await daemon.setAutonomy(v, "status-bar");
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
       announcer.announce("error", { message: error });
@@ -114,6 +110,7 @@
         <span class="text-sm font-semibold">{i18n.t("dial.title")}</span>
         <span class="font-mono text-2xl font-semibold tabular-nums">{shown}</span>
       </div>
+      <p class="text-xs text-muted">{i18n.t("dial.explanation")}</p>
       <Slider.Root
         type="single"
         min={AUTONOMY_MIN}

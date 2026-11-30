@@ -654,12 +654,9 @@ export interface CommandMap {
   // tammad commands: each submits ONE typed DCB event live
   orc_send: { args: { projectId: string; text: string }; result: Receipt };
   subthread_steer: { args: { subThreadId: string; text: string }; result: Receipt };
-  set_autonomy: { args: { value: number; surface?: PolicySurface }; result: Receipt };
   set_project_completed: { args: { projectId: string; completed: boolean }; result: Receipt };
   lawh_vote: { args: { decisionId: string; optionId: string }; result: Receipt };
   lawh_lock: { args: { decisionId: string; optionId: string }; result: Receipt };
-  config_apply: { args: { config: StudioConfig; summary: string }; result: Receipt };
-  config_ask_orc: { args: { prompt: string }; result: Receipt };
   task_focus: { args: { taskId: string; projectId: string }; result: Receipt };
   // Closed typed read/act ops (src-tauri/src/daemon_ops.rs): one fixed tammad method each
   daemon_call: { args: { op: DaemonOp }; result: unknown };
@@ -689,12 +686,9 @@ export function isShellCommand(name: CommandName): name is ShellCommand {
 export const DAEMON_COMMANDS = [
   "orc_send",
   "subthread_steer",
-  "set_autonomy",
   "set_project_completed",
   "lawh_vote",
   "lawh_lock",
-  "config_apply",
-  "config_ask_orc",
   "task_focus",
   "daemon_call",
 ] as const satisfies readonly CommandName[];

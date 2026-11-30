@@ -22,12 +22,9 @@
     "allow-daemon-attach",
     "allow-orc-send",
     "allow-subthread-steer",
-    "allow-set-autonomy",
     "allow-set-project-completed",
     "allow-lawh-vote",
     "allow-lawh-lock",
-    "allow-config-apply",
-    "allow-config-ask-orc",
     "allow-task-focus",
     "allow-daemon-call"
   ]

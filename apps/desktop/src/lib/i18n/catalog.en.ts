@@ -6,6 +6,17 @@
  * decision / escalation / error, which always speak.
  */
 export const en = {
+  "routing.applied": "Settings saved.",
+  "routing.reverted": "Previous settings restored.",
+  "routing.order": "Fallback order",
+  "routing.automatic": "Automatic order for signed-in providers",
+  "routing.saved": "Saved order",
+  "routing.empty": "No provider is available.",
+  "routing.next": "Would use {name}",
+  "routing.wait": "Wait for a provider",
+  "routing.threshold": "Switch to a different provider at",
+  "routing.return": "Return when the preferred provider recovers after switching to a different provider",
+  "dial.explanation": "Higher numbers let Tamma do more without asking. Actions that always need approval still ask.",
   "updates.title": "Updates",
   "updates.version": "Current version {version}",
   "updates.current": "You’re up to date.",

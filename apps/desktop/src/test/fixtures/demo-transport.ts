@@ -10,8 +10,6 @@ import {
   type ClientHello,
   type ServerHello,
 } from "@tamma/document-contracts";
-import { proposeConfig } from "./assist";
-import { validateConfig } from "../../lib/config/studio";
 import { demoSnapshot } from "./demo-data";
 import { DemoOps } from "./demo-ops";
 import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "../../lib/ipc/transport";
@@ -128,22 +126,24 @@ export class DemoTransport implements Transport {
         return this.orcSend(args as CommandArgs<"orc_send">);
       case "subthread_steer":
         return this.steer(args as CommandArgs<"subthread_steer">);
-      case "set_autonomy":
-        return this.setAutonomy(args as CommandArgs<"set_autonomy">);
       case "set_project_completed":
         return this.setCompleted(args as CommandArgs<"set_project_completed">);
       case "lawh_vote":
         return this.lawhVote(args as CommandArgs<"lawh_vote">);
       case "lawh_lock":
         return this.lawhLock(args as CommandArgs<"lawh_lock">);
-      case "config_apply":
-        return this.configApply(args as CommandArgs<"config_apply">);
-      case "config_ask_orc":
-        return this.configAsk(args as CommandArgs<"config_ask_orc">);
       case "task_focus":
         return this.taskFocus(args as CommandArgs<"task_focus">);
       case "daemon_call":
-        return this.ops.handle((args as CommandArgs<"daemon_call">).op);
+        {
+          const {op} = args as CommandArgs<"daemon_call">;
+          if (op.op === "governance_dial_set") {
+            const receipt = this.setAutonomy(op);
+            if (receipt.state !== "committed") throw new Error(receipt.reason);
+            return {value:this.state.autonomy, policy_generation:this.seq};
+          }
+          return this.ops.handle(op);
+        }
       default:
         throw new TransportError(
           "DEMO.NATIVE_UNAVAILABLE",
@@ -237,7 +237,7 @@ export class DemoTransport implements Transport {
     return this.receipt();
   }
 
-  private setAutonomy({ value, surface }: CommandArgs<"set_autonomy">): Receipt {
+  private setAutonomy({ value, surface }: {value:number; surface?: string}): Receipt {
     if (!Number.isInteger(value) || value < AUTONOMY_MIN || value > AUTONOMY_MAX) {
       return this.receipt("denied", `autonomy must be an integer within ${AUTONOMY_MIN}-${AUTONOMY_MAX}`);
     }
@@ -288,46 +288,6 @@ export class DemoTransport implements Transport {
       project.pendingDecisions -= 1;
       this.emit({ kind: "project.upsert", project: { ...project } });
     }
-    return this.receipt();
-  }
-
-  private configApply({ config }: CommandArgs<"config_apply">): Receipt {
-    const issues = validateConfig(config);
-    if (issues.length > 0) return this.receipt("denied", issues[0]?.message ?? "invalid config");
-    this.state.config = structuredClone(config);
-    this.emit({ kind: "config", config: structuredClone(config) });
-    for (const p of this.state.proposals) {
-      if (p.status === "pending" && JSON.stringify(p.config) === JSON.stringify(config)) {
-        p.status = "applied";
-        this.emit({ kind: "config.proposal", proposal: structuredClone(p) });
-      }
-    }
-    if (config.autonomy !== this.state.autonomy) {
-      this.state.autonomy = config.autonomy;
-      this.emit({ kind: "autonomy", value: config.autonomy });
-    }
-    return this.receipt();
-  }
-
-  private configAsk({ prompt }: CommandArgs<"config_ask_orc">): Receipt {
-    const trimmed = prompt.trim();
-    if (!trimmed) return this.receipt("denied", "empty request");
-    const result = proposeConfig(this.state.config, trimmed);
-    const proposal = {
-      id: this.id("cfgp"),
-      prompt: trimmed,
-      summary:
-        result.changes.length === 0
-          ? "orc found nothing to change for that request."
-          : `orc proposes ${result.changes.length} change${result.changes.length === 1 ? "" : "s"}.`,
-      changes: result.changes,
-      config: result.config,
-      notUnderstood: result.notUnderstood,
-      status: "pending" as const,
-      at: this.opts.now(),
-    };
-    this.state.proposals.push(proposal);
-    this.later(this.opts.replyDelayMs, () => this.emit({ kind: "config.proposal", proposal: structuredClone(proposal) }));
     return this.receipt();
   }
 

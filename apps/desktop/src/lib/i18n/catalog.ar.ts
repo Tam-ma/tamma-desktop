@@ -6,6 +6,17 @@
 import type { MessageKey } from "./catalog.en";
 
 export const ar: Record<MessageKey, string> = {
+  "routing.applied": "تم حفظ الإعدادات.",
+  "routing.reverted": "تمت استعادة الإعدادات السابقة.",
+  "routing.order": "ترتيب المزوّدين البدلاء",
+  "routing.automatic": "الترتيب التلقائي للمزوّدين المسجّل دخولهم",
+  "routing.saved": "الترتيب المحفوظ",
+  "routing.empty": "لا يتوفر مزوّد.",
+  "routing.next": "سيُستخدم {name}",
+  "routing.wait": "انتظار مزوّد",
+  "routing.threshold": "التبديل إلى مزوّد آخر عند",
+  "routing.return": "العودة إلى المزوّد المفضّل عند تعافيه بعد التبديل إلى مزوّد آخر",
+  "dial.explanation": "كلما ارتفع الرقم، استطاع تمّا تنفيذ المزيد دون سؤالك. وتظلّ الإجراءات التي تتطلب موافقة دائمة بحاجة إلى إذنك.",
   "updates.title": "التحديثات",
   "updates.version": "الإصدار الحالي {version}",
   "updates.current": "لديك أحدث إصدار.",
