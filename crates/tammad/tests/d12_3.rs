@@ -125,7 +125,7 @@ async fn run(
     std::fs::create_dir(&repo).unwrap();
     for args in [
         &["init", "-q"][..],
-        &["config", "user.name", "Test"],
+        &["config", "user.name", "Tamma Test"],
         &["config", "user.email", "test@example.invalid"],
     ] {
         assert!(Command::new("git")
