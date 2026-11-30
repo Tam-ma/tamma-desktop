@@ -272,9 +272,9 @@
         </section>
 
         <section class="card p-4" aria-label="Model switching">
-          {@render sectionHead("Model switching", "How the router reacts when a subscription runs low.", "switching")}
+          {@render sectionHead("Model switching", "These settings apply across companies and to paid API keys. Accounts from the same company switch only when the active subscription reaches its limit.", "switching")}
           <Toggle label="Stay within the tier first" hint="auto_within_tier — try compatible models before the next priority." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
-          <Toggle label="Switch back on recovery" hint="auto_return_on_recovery — return to the primary on PROVIDER.QUOTA.RECOVERED." checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
+          <Toggle label="Switch back on recovery" hint="Return to your preferred account when it recovers." checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
           <label class="mt-1 block">
             <span class="mb-1 flex items-center justify-between text-[13px]">Fail over at <span class="font-mono font-semibold tabular-nums">{draft.switching.failoverAtPct}%</span></span>
             <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label="Failover threshold" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />

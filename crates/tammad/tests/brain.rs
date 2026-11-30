@@ -330,7 +330,6 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
     c.call(
         "provider.routing.chain.set",
         json!({"chain": {"id": "brain-planner", "scope": {"role": "planner"},
-               "policy": {"allow_same_vendor_rotation": true},
                "entries": [{"instance_id": "lax", "model": "claude-opus-5-5"},
                            {"instance_id": "strict", "model": "claude-opus-5-5"}]}}),
     )
