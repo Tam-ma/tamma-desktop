@@ -769,16 +769,22 @@ impl Workflows {
                 .map(|id| self.read(|c| require_document(c, id)))
                 .transpose()?;
             let mut repeat = false;
-            for (i, body) in bodies.iter().enumerate() {
+            let panel = bodies.len() > 1;
+            for (i, body) in bodies.iter_mut().enumerate() {
                 let prior = prior.as_ref().map(|d| {
                     let mut previous = d.envelope.body.clone();
-                    if bodies.len() > 1 {
+                    if panel {
                         let prefix = format!("r{}-", i + 1);
                         if let Some(issues) = previous["issues"].as_array_mut() {
-                            issues.retain(|issue| {
-                                issue["id"]
-                                    .as_str()
-                                    .is_some_and(|id| id.starts_with(&prefix))
+                            issues.retain_mut(|issue| {
+                                if let Some(id) =
+                                    issue["id"].as_str().and_then(|id| id.strip_prefix(&prefix))
+                                {
+                                    issue["id"] = json!(id);
+                                    true
+                                } else {
+                                    false
+                                }
                             });
                         }
                     }

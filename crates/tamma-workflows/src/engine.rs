@@ -1290,14 +1290,14 @@ impl Workflows {
         document_id: String,
         round: u64,
     ) -> Result<Step> {
-        let review = self
+        let mut review = self
             .read(|c| require_document(c, &document_id))?
             .envelope
             .body;
         let needs_changes = crate::lifecycle::review_triage::needs_round(
             self.cfg.ports.decisions.as_ref(),
             &wf.correlation_id,
-            &review,
+            &mut review,
             wf.outputs[src].get("previous_review"),
         );
         if review["verdict"] == "reject"

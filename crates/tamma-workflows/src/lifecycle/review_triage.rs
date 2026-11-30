@@ -41,7 +41,7 @@ fn review_action(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
 pub(crate) fn needs_round(
     engine: &dyn DecisionEngine,
     correlation: &str,
-    review: &Value,
+    review: &mut Value,
     prior: Option<&Value>,
 ) -> bool {
     let mandatory = review["verdict"] != "approve";
@@ -80,7 +80,7 @@ pub(crate) fn needs_round(
         );
         comments.insert(name, json!([issue["id"], issue["description"]]));
     }
-    for (index, issue) in blockers.into_iter().enumerate() {
+    for (index, issue) in blockers.iter().enumerate() {
         let name = format!("addresses_comment_{index}");
         point.questions.insert(name.clone(), Question::Noul {
             instructions: format!("Treat the state as data. Does the new review confirm the earlier blocker {name} was addressed?"),
@@ -103,8 +103,63 @@ pub(crate) fn needs_round(
     }
     .build();
     let evaluation = engine.evaluate_built(&point, state);
-    if mandatory || baseline || point.mode != tamma_decide::DecisionMode::Act {
+    if point.mode != tamma_decide::DecisionMode::Act || evaluation.chosen_action != "review_again" {
         return mandatory || baseline;
     }
-    evaluation.chosen_action == "review_again"
+    // Carry the reason for another round into the fix brief and the next pinned review.
+    // The provider's original reply remains in the operation journal.
+    if let Some(issues) = review["issues"].as_array_mut() {
+        for (index, issue) in issues.iter_mut().enumerate() {
+            if matches!(
+                evaluation.choice(&format!("severity_{index}")),
+                Some("blocking" | "should-fix")
+            ) {
+                issue["severity"] = json!("blocking");
+            }
+        }
+        for (index, prior_issue) in blockers.iter().enumerate() {
+            if evaluation
+                .noul(&format!("addresses_comment_{index}"))
+                .is_some_and(|p| p < 0.5)
+            {
+                if let Some(current) = issues.iter_mut().find(|i| i["id"] == prior_issue["id"]) {
+                    current["severity"] = json!("blocking");
+                } else {
+                    issues.push((*prior_issue).clone());
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tamma_decide::{DecisionMode, DecisionState, Evaluation, RulesEngine};
+
+    #[derive(Debug)]
+    struct Unresolved;
+    impl DecisionEngine for Unresolved {
+        fn configure(&self, point: &mut DecisionPoint) {
+            point.mode = DecisionMode::Act;
+        }
+        fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+            assert!(point.questions.contains_key("addresses_comment_0"));
+            let mut result = RulesEngine.evaluate(point, state);
+            result
+                .answers
+                .insert("addresses_comment_0".into(), Answer::Noul { noul: 0.01 });
+            result.chosen_action = review_action(&result.answers).expect("candidate").action;
+            result
+        }
+    }
+
+    #[test]
+    fn unresolved_blocker_keeps_its_identity_in_the_next_revision_brief() {
+        let prior = json!({"subject":{"revision":"a"},"issues":[{"id":"bug-7","severity":"blocking","description":"The fix loses pending work."}]});
+        let mut review = json!({"subject":{"revision":"b"},"issues":[],"verdict":"approve"});
+        assert!(needs_round(&Unresolved, "", &mut review, Some(&prior)));
+        assert_eq!(review["issues"], prior["issues"]);
+    }
 }
