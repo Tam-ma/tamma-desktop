@@ -550,6 +550,38 @@ pub enum DaemonOp {
         login_id: Option<String>,
     },
     BrainLogout {},
+    // -- Epic D7 mobile companion pairing & device management (tamma-saqr) ------
+    SaqrStatus {},
+    SaqrHostBundle {},
+    RemoteStatus {},
+    RemoteConfigGet {},
+    RemoteConfigSet {
+        lan_enabled: bool,
+        #[serde(default)]
+        lan_bind: Option<String>,
+        #[serde(default)]
+        lan_port: Option<u16>,
+        relay_enabled: bool,
+        #[serde(default)]
+        relay_url: Option<String>,
+    },
+    DevicePairStart {
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    DevicePairPending {},
+    DevicePairApprove {
+        request_id: String,
+        #[serde(default)]
+        sas: Option<String>,
+    },
+    DevicePairReject {
+        request_id: String,
+    },
+    DeviceList {},
+    DeviceRevoke {
+        device_id: String,
+    },
 }
 
 /// Human / environment signals the Desktop observes (`tamma_computer_use::HumanSignal`).
@@ -1844,6 +1876,71 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "brain.run.cancel"
         }
+        DaemonOp::SaqrStatus {} => "saqr.status",
+        DaemonOp::SaqrHostBundle {} => "saqr.host.bundle",
+        DaemonOp::RemoteStatus {} => "remote.status",
+        DaemonOp::RemoteConfigGet {} => "remote.config.get",
+        DaemonOp::RemoteConfigSet {
+            lan_enabled,
+            lan_bind,
+            lan_port,
+            relay_enabled,
+            relay_url,
+        } => {
+            let mut lan = Map::new();
+            lan.insert("enabled".into(), json!(lan_enabled));
+            if let Some(bind) = lan_bind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if bind.parse::<std::net::IpAddr>().is_err() {
+                    return Err(bad("lan_bind must be a valid IP address"));
+                }
+                lan.insert("bind".into(), json!(bind));
+            }
+            if let Some(port) = *lan_port {
+                lan.insert("port".into(), json!(port));
+            }
+            let mut relay = Map::new();
+            relay.insert("enabled".into(), json!(relay_enabled));
+            if let Some(url) = relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if url.len() > 512
+                    || url.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || !(url.starts_with("https://") || url.starts_with("wss://"))
+                {
+                    return Err(bad("relay_url must be an https:// or wss:// URL"));
+                }
+                relay.insert("url".into(), json!(url));
+            }
+            m.insert("lan".into(), Value::Object(lan));
+            m.insert("relay".into(), Value::Object(relay));
+            "remote.config.set"
+        }
+        DaemonOp::DevicePairStart { ttl_ms } => {
+            put(&mut m, "ttlMs", ttl_ms.map(|t| t.clamp(10_000, 300_000)));
+            "device.pair.start"
+        }
+        DaemonOp::DevicePairPending {} => "device.pair.pending",
+        DaemonOp::DevicePairApprove { request_id, sas } => {
+            m.insert("requestId".into(), json!(id("request_id", request_id)?));
+            if let Some(code) = sas.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if code.len() > 16 || code.chars().any(char::is_control) {
+                    return Err(bad("sas must be a short verification code"));
+                }
+                m.insert("sas".into(), json!(code));
+            }
+            "device.pair.approve"
+        }
+        DaemonOp::DevicePairReject { request_id } => {
+            m.insert("requestId".into(), json!(id("request_id", request_id)?));
+            "device.pair.reject"
+        }
+        DaemonOp::DeviceList {} => "device.list",
+        DaemonOp::DeviceRevoke { device_id } => {
+            m.insert("deviceId".into(), json!(id("device_id", device_id)?));
+            "device.revoke"
+        }
     };
     Ok((method, Value::Object(m)))
 }
@@ -1876,12 +1973,21 @@ where
     Ok((method, params))
 }
 
-/// Machine-code families tammad's Tamma AI methods report in `data.code`; these are surfaced
-/// verbatim so the UI can show entitlement / retirement guidance. Everything else keeps the
-/// transport-level code.
-const BRAIN_CODE_FAMILIES: [&str; 4] = ["ENTITLEMENT.", "WORKFLOW.", "CELL.", "BRAIN."];
+/// Machine-code families tammad's Tamma AI and Saqr methods report in `data.code`; these are
+/// surfaced verbatim so the UI can show entitlement / retirement / pairing guidance. Everything
+/// else keeps the transport-level code.
+const SURFACED_CODE_FAMILIES: [&str; 8] = [
+    "ENTITLEMENT.",
+    "WORKFLOW.",
+    "CELL.",
+    "BRAIN.",
+    "PAIRING.",
+    "DEVICE.",
+    "REMOTE.",
+    "SAQR.",
+];
 
-fn brain_code(e: &ClientError) -> Option<String> {
+fn surfaced_code(e: &ClientError) -> Option<String> {
     let ClientError::Rpc(rpc) = e else {
         return None;
     };
@@ -1890,13 +1996,13 @@ fn brain_code(e: &ClientError) -> Option<String> {
         && code
             .chars()
             .all(|c| c.is_ascii_uppercase() || c == '.' || c == '_');
-    (well_formed && BRAIN_CODE_FAMILIES.iter().any(|f| code.starts_with(f)))
+    (well_formed && SURFACED_CODE_FAMILIES.iter().any(|f| code.starts_with(f)))
         .then(|| code.to_owned())
 }
 
 fn client_error(e: ClientError) -> CommandError {
     CommandError {
-        code: brain_code(&e).unwrap_or_else(|| e.code().to_owned()),
+        code: surfaced_code(&e).unwrap_or_else(|| e.code().to_owned()),
         message: e.to_string(),
     }
 }
@@ -2585,5 +2691,80 @@ mod tests {
         // The op itself (what the WebView sent) never holds the value, and its Debug is clean.
         assert!(!format!("{parsed:?}").contains(FAKE_ATTESTATION));
         assert!(params.get(ATTESTATION_PARAM).is_some());
+    }
+
+    #[test]
+    fn saqr_and_device_ops_map_and_validate() {
+        let cases = [
+            (json!({"op": "saqr_status"}), "saqr.status"),
+            (json!({"op": "saqr_host_bundle"}), "saqr.host.bundle"),
+            (json!({"op": "remote_status"}), "remote.status"),
+            (json!({"op": "remote_config_get"}), "remote.config.get"),
+            (
+                json!({
+                    "op": "remote_config_set",
+                    "lan_enabled": true,
+                    "relay_enabled": true,
+                    "relay_url": "https://tamma-relay.tamma.workers.dev"
+                }),
+                "remote.config.set",
+            ),
+            (json!({"op": "device_pair_start"}), "device.pair.start"),
+            (
+                json!({"op": "device_pair_start", "ttl_ms": 999_999}),
+                "device.pair.start",
+            ),
+            (json!({"op": "device_pair_pending"}), "device.pair.pending"),
+            (
+                json!({"op": "device_pair_approve", "request_id": "req-1", "sas": "7K2M"}),
+                "device.pair.approve",
+            ),
+            (
+                json!({"op": "device_pair_reject", "request_id": "req-1"}),
+                "device.pair.reject",
+            ),
+            (json!({"op": "device_list"}), "device.list"),
+            (
+                json!({"op": "device_revoke", "device_id": "dev-1"}),
+                "device.revoke",
+            ),
+        ];
+        for (raw, expected_method) in cases {
+            let parsed = op(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(consent_of(&parsed), Consent::NotRequired);
+            let (method, params) = plan(&parsed).expect("valid saqr op");
+            assert_eq!(method, expected_method, "{raw}");
+            if raw.get("ttl_ms").is_some() {
+                assert_eq!(params["ttlMs"], json!(300_000));
+            }
+            if method == "device.pair.approve" {
+                assert_eq!(params["requestId"], json!("req-1"));
+                assert_eq!(params["sas"], json!("7K2M"));
+            }
+            if method == "device.pair.reject" {
+                assert_eq!(params["requestId"], json!("req-1"));
+            }
+            if method == "device.revoke" {
+                assert_eq!(params["deviceId"], json!("dev-1"));
+            }
+        }
+        // Invalid SAS or unknown fields are rejected.
+        let bad_sas = op(json!({
+            "op": "device_pair_approve",
+            "request_id": "req-1",
+            "sas": "way-too-long-verification-code"
+        }))
+        .unwrap();
+        assert!(plan(&bad_sas).is_err());
+        assert!(op(json!({"op": "device_revoke", "device_id": "d1", "extra": true})).is_err());
+
+        // Saqr error codes surface verbatim.
+        use crate::daemon_client::RpcError;
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32600,
+            message: "codes did not match".into(),
+            data: Some(json!({"code": "PAIRING.SAS_MISMATCH"})),
+        }));
+        assert_eq!(err.code, "PAIRING.SAS_MISMATCH");
     }
 }

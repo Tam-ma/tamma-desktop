@@ -2,10 +2,27 @@ package app.tamma.companion.domain.surfaces
 
 import app.tamma.companion.domain.FakeGateway
 import app.tamma.companion.domain.contract.CommandKind
+import app.tamma.companion.domain.contract.CompanionSurface
 import app.tamma.companion.domain.contract.SendOutcome
+import app.tamma.companion.domain.foldable.CompanionSession
+import app.tamma.companion.domain.foldable.ContinuityController
+import app.tamma.companion.domain.foldable.DevicePosture
+import app.tamma.companion.domain.foldable.DiffCursor
+import app.tamma.companion.domain.foldable.DpRect
+import app.tamma.companion.domain.foldable.FoldOrientation
+import app.tamma.companion.domain.foldable.FoldState
+import app.tamma.companion.domain.foldable.FoldingFeatureSpec
+import app.tamma.companion.domain.foldable.OcclusionType
+import app.tamma.companion.domain.foldable.WindowGeometry
+import app.tamma.companion.domain.foldable.WindowPostureInput
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -29,7 +46,7 @@ class WorkflowsTest {
     }
 
     @Test
-    fun `diff reader is summary-first and pages hunks within 256 KiB`() {
+    fun `diff reader is summary-first and pages hunks within 256 KiB`() = runBlocking {
         val diff = TurnDiff("wf-1", "turn-7", "Turn 7", listOf(DiffFileSummary("f1", "src/auth.kt", 30, 4), DiffFileSummary("f2", "README.md", 2, 0)))
         assertEquals("+32 −4", diff.totals)
         val pages = ArrayDeque(listOf(HunkPage(listOf(DiffHunk("@@ -1 +1 @@", emptyList())), 120_000, "c2"), HunkPage(emptyList(), 1_000, null)))
@@ -48,11 +65,132 @@ class WorkflowsTest {
     }
 
     @Test
-    fun `an oversize hunk page is refused honestly`() {
+    fun `an oversize hunk page is refused honestly`() = runBlocking {
         val diff = TurnDiff("wf", "t", "T", listOf(DiffFileSummary("f", "big.bin", 1, 1)))
         val pager = DiffPager(diff) { _, _, _, _, _ -> HunkPage(emptyList(), DiffPager.MAX_HUNK_PAGE_BYTES + 1, null) }
         pager.toggle("f")
         assertEquals("hunk page of 262145 bytes exceeds the 262144-byte bound", pager.file("f").error)
+    }
+
+    @Test
+    fun `3-page diff loads fully in order`() = runBlocking {
+        val diff = TurnDiff("wf-1", "turn-9", "Turn 9", listOf(DiffFileSummary("f1", "src/big.kt", 90, 10)))
+        val h1 = DiffHunk("@@ -1,3 +1,3 @@", listOf(DiffLine(LineKind.Add, null, 1, "line-1")))
+        val h2 = DiffHunk("@@ -20,3 +20,3 @@", listOf(DiffLine(LineKind.Add, null, 20, "line-2")))
+        val h3 = DiffHunk("@@ -40,3 +40,3 @@", listOf(DiffLine(LineKind.Add, null, 40, "line-3")))
+        val pager = DiffPager(diff) { _, _, _, cursor, _ ->
+            when (cursor) {
+                null -> HunkPage(listOf(h1), 64, "cursor-2")
+                "cursor-2" -> HunkPage(listOf(h2), 64, "cursor-3")
+                "cursor-3" -> HunkPage(listOf(h3), 64, null)
+                else -> error("unexpected cursor $cursor")
+            }
+        }
+
+        pager.toggle("f1")
+        assertEquals(listOf(h1), pager.file("f1").hunks)
+        assertTrue(pager.file("f1").hasMore)
+
+        pager.loadMore("f1")
+        assertEquals(listOf(h1, h2), pager.file("f1").hunks)
+        assertTrue(pager.file("f1").hasMore)
+
+        pager.loadMore("f1")
+        assertEquals(listOf(h1, h2, h3), pager.file("f1").hunks)
+        assertFalse(pager.file("f1").hasMore)
+        assertFalse(pager.file("f1").loading)
+        assertNull(pager.file("f1").error)
+
+        // Extra loadMore past final page is a no-op.
+        pager.loadMore("f1")
+        assertEquals(listOf("f1" to null, "f1" to "cursor-2", "f1" to "cursor-3"), pager.requests)
+    }
+
+    @Test
+    fun `failure on page 2 shows retry and then succeeds`() = runBlocking {
+        val diff = TurnDiff("wf-1", "turn-10", "Turn 10", listOf(DiffFileSummary("f1", "src/retry.kt", 40, 2)))
+        val h1 = DiffHunk("@@ -1,2 +1,2 @@", listOf(DiffLine(LineKind.Add, null, 1, "first")))
+        val h2 = DiffHunk("@@ -10,2 +10,2 @@", listOf(DiffLine(LineKind.Add, null, 10, "second")))
+        var page2Attempts = 0
+        val pager = DiffPager(diff) { _, _, _, cursor, _ ->
+            when (cursor) {
+                null -> HunkPage(listOf(h1), 32, "cursor-2")
+                "cursor-2" -> {
+                    page2Attempts++
+                    if (page2Attempts == 1) throw IllegalStateException("relay disconnected")
+                    HunkPage(listOf(h2), 32, null)
+                }
+                else -> error("unexpected cursor $cursor")
+            }
+        }
+
+        pager.toggle("f1")
+        assertEquals(listOf(h1), pager.file("f1").hunks)
+
+        pager.loadMore("f1")
+        val failed = pager.file("f1")
+        assertFalse(failed.loading)
+        assertEquals("relay disconnected", failed.error)
+        assertTrue(failed.hasMore, "failed page 2 must still allow retry")
+        assertEquals(listOf(h1), failed.hunks, "page 1 hunks stay visible on page 2 failure")
+
+        pager.retry("f1")
+        val recovered = pager.file("f1")
+        assertFalse(recovered.loading)
+        assertNull(recovered.error)
+        assertFalse(recovered.hasMore)
+        assertEquals(listOf(h1, h2), recovered.hunks)
+        assertEquals(2, page2Attempts)
+    }
+
+    @Test
+    fun `fold and unfold during loading keeps scroll anchor`() = runBlocking {
+        val diff = TurnDiff("wf-1", "turn-11", "Turn 11", listOf(DiffFileSummary("f1", "src/fold.kt", 50, 5)))
+        val h1 = DiffHunk("@@ -1,2 +1,2 @@", listOf(DiffLine(LineKind.Add, null, 1, "page-1")))
+        val h2 = DiffHunk("@@ -30,2 +30,2 @@", listOf(DiffLine(LineKind.Add, null, 30, "page-2")))
+        val page2Started = CompletableDeferred<Unit>()
+        val releasePage2 = CompletableDeferred<Unit>()
+        val pager = DiffPager(diff) { _, _, _, cursor, _ ->
+            when (cursor) {
+                null -> HunkPage(listOf(h1), 32, "cursor-2")
+                "cursor-2" -> {
+                    page2Started.complete(Unit)
+                    releasePage2.await()
+                    HunkPage(listOf(h2), 32, null)
+                }
+                else -> error("unexpected cursor $cursor")
+            }
+        }
+
+        val anchor = DiffCursor("wf-1", "turn-11", fileIndex = 2, scrollOffsetPx = 380)
+        val continuity = ContinuityController(CompanionSession(surface = CompanionSurface.Workflows, diff = anchor))
+        val inner = WindowGeometry(841, 701)
+        val postures = listOf(
+            WindowPostureInput(WindowGeometry(411, 914), null) to DevicePosture.CompactSinglePane,
+            WindowPostureInput(inner, null) to DevicePosture.ExpandedDualPane,
+            WindowPostureInput(inner, FoldingFeatureSpec(FoldState.HALF_OPENED, FoldOrientation.VERTICAL, true, OcclusionType.NONE, DpRect(420, 0, 420, 701))) to DevicePosture.BookPosture,
+            WindowPostureInput(inner, FoldingFeatureSpec(FoldState.HALF_OPENED, FoldOrientation.HORIZONTAL, true, OcclusionType.NONE, DpRect(0, 350, 841, 350))) to DevicePosture.TabletopPosture,
+            WindowPostureInput(WindowGeometry(411, 914), null) to DevicePosture.CompactSinglePane,
+        )
+
+        pager.toggle("f1")
+        val loadJob = launch(Dispatchers.Default) { pager.loadMore("f1") }
+        page2Started.await()
+        assertTrue(pager.file("f1").loading, "page 2 should be actively loading")
+
+        // Fold and unfold across every posture while page 2 is still in flight.
+        for ((input, expectedPosture) in postures) {
+            val tr = continuity.onWindowChanged(input)
+            assertEquals(expectedPosture, tr.to)
+            assertEquals(anchor, continuity.session.diff, "scroll anchor changed on fold to $expectedPosture")
+        }
+
+        releasePage2.complete(Unit)
+        loadJob.join()
+
+        assertFalse(pager.file("f1").loading)
+        assertEquals(listOf(h1, h2), pager.file("f1").hunks)
+        assertEquals(anchor, continuity.session.diff)
     }
 
     @Test

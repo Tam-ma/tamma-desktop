@@ -36,6 +36,15 @@ import {
 } from "../ipc/types";
 import type { AnnounceFamily } from "../a11y/announcer.svelte";
 import type { Checkpoint } from "../inspect/pr";
+import {
+  DEFAULT_REMOTE_TRANSPORT_SETTINGS,
+  type DeviceStatus,
+  type PairedDevice,
+  type PendingPairingRequest,
+  type RemoteRouteKind,
+  type RemoteStatus,
+  type RemoteTransportSettings,
+} from "../devices/model";
 import type { ContextWindow } from "../usage/limits";
 import type { UsageRecord } from "../usage/model";
 import { applyStoredEvents, syncQuotaPill } from "./projection";
@@ -60,7 +69,9 @@ export type Effect =
   /** A committed dial change (drives the mid-run policy toast + announcements). */
   | { type: "policy"; change: PolicyChange }
   /** An engine-state transition for the 3-verbosity screen-reader announcer (D6-6). */
-  | { type: "announce"; family: AnnounceFamily; params: Record<string, string | number> };
+  | { type: "announce"; family: AnnounceFamily; params: Record<string, string | number> }
+  /** A phone submitted a pairing request (`DEVICE.PAIRING.REQUESTED`); hydrate SAS via `device.pair.pending`. */
+  | { type: "device_pairing_requested"; requestId: string; deviceId: string };
 
 export interface DaemonState {
   lifecycle: LifecycleState;
@@ -95,6 +106,16 @@ export interface DaemonState {
   threadTitles: Record<string, string>;
   /** Local catalog settings under `agents.messaging` (`config.set_local`). */
   agentMessaging: AgentMessagingSettings;
+  /** Epic D7 paired mobile devices projected from `device.list` and `DEVICE.*` events. */
+  pairedDevices: PairedDevice[];
+  /** Pending mobile pairing requests (`device.pair.pending` + `DEVICE.PAIRING.*`). */
+  pendingPairings: PendingPairingRequest[];
+  /** Host Saqr/remote transport status (`remote.status` / `saqr.status` + `REMOTE.*`). */
+  remoteStatus: RemoteStatus | null;
+  /** Local catalog settings under `remote.lan` / `remote.relay` (`config.set_local`). */
+  remoteSettings: RemoteTransportSettings;
+  /** Monotonic bump whenever a `DEVICE.*` or `REMOTE.*` event updates mobile state. */
+  deviceSyncVersion: number;
   /** Live tammad link (null before discovery). */
   live: { state: LiveConnectionState; daemon: DaemonInfo | null; reason: string | null } | null;
   /** Bounded raw DCB log + cursor (live sessions). */
@@ -132,6 +153,11 @@ export function initialDaemonState(): DaemonState {
     unreadAgentMessages: {},
     threadTitles: {},
     agentMessaging: { ...DEFAULT_AGENT_MESSAGING_SETTINGS },
+    pairedDevices: [],
+    pendingPairings: [],
+    remoteStatus: null,
+    remoteSettings: { ...DEFAULT_REMOTE_TRANSPORT_SETTINGS },
+    deviceSyncVersion: 0,
     live: null,
     dcb: [],
     lastSeq: "0",
@@ -345,6 +371,137 @@ export function recordAgentWaitFinished(state: DaemonState, input: AgentWaitFini
   };
   upsertById(thread, fallback);
   capTail(thread, MAX_THREAD_ITEMS);
+}
+
+export interface DevicePairingRequestedInput {
+  requestId: string;
+  deviceId: string;
+  label: string;
+  platform: string;
+  jktPrefix: string;
+  sas?: string | null;
+  expiresAt?: number | null;
+  requestedAt: number;
+}
+
+export function recordDevicePairingRequested(state: DaemonState, input: DevicePairingRequestedInput, effects: Effect[]): void {
+  const existing = state.pendingPairings.find((p) => p.requestId === input.requestId);
+  if (existing) {
+    existing.label = input.label || existing.label;
+    existing.platform = input.platform || existing.platform;
+    existing.jktPrefix = input.jktPrefix || existing.jktPrefix;
+    if (input.sas) existing.sas = input.sas;
+    if (input.expiresAt !== undefined && input.expiresAt !== null) existing.expiresAt = input.expiresAt;
+  } else {
+    state.pendingPairings.push({
+      requestId: input.requestId,
+      deviceId: input.deviceId,
+      label: input.label,
+      platform: input.platform,
+      jktPrefix: input.jktPrefix,
+      sas: input.sas ?? null,
+      expiresAt: input.expiresAt ?? null,
+      requestedAt: input.requestedAt,
+    });
+  }
+  state.deviceSyncVersion += 1;
+  effects.push({ type: "device_pairing_requested", requestId: input.requestId, deviceId: input.deviceId });
+}
+
+export interface DevicePairingApprovedInput {
+  deviceId: string;
+  label: string;
+  platform: string;
+  jkt: string;
+  noiseFingerprint: string;
+  generation: number;
+  approvedAt: number;
+}
+
+export function recordDevicePairingApproved(state: DaemonState, input: DevicePairingApprovedInput): void {
+  state.pendingPairings = state.pendingPairings.filter((p) => p.deviceId !== input.deviceId);
+  const existing = state.pairedDevices.find((d) => d.deviceId === input.deviceId);
+  if (existing) {
+    existing.label = input.label || existing.label;
+    existing.platform = input.platform || existing.platform;
+    existing.jkt = input.jkt || existing.jkt;
+    existing.noiseFingerprint = input.noiseFingerprint || existing.noiseFingerprint;
+    existing.generation = Math.max(existing.generation, input.generation);
+    existing.status = "active";
+    existing.approvedAt = input.approvedAt || existing.approvedAt;
+    existing.revokedAt = null;
+    existing.repairRequired = false;
+    existing.pushEnabled = true;
+  } else {
+    state.pairedDevices.push({
+      deviceId: input.deviceId,
+      label: input.label,
+      platform: input.platform,
+      jkt: input.jkt,
+      noiseFingerprint: input.noiseFingerprint,
+      generation: input.generation,
+      status: "active",
+      approvedAt: input.approvedAt,
+      revokedAt: null,
+      lastSeenAt: null,
+      envelopeEpoch: 1,
+      pushEnabled: true,
+      repairRequired: false,
+      activeSessions: 0,
+    });
+  }
+  state.deviceSyncVersion += 1;
+}
+
+export function recordDevicePairingRemoved(state: DaemonState, requestId: string | null, deviceId: string | null): void {
+  state.pendingPairings = state.pendingPairings.filter((p) => {
+    if (requestId && p.requestId === requestId) return false;
+    if (!requestId && deviceId && p.deviceId === deviceId) return false;
+    return true;
+  });
+  state.deviceSyncVersion += 1;
+}
+
+export function recordDeviceSessionStarted(state: DaemonState, deviceId: string, lastSessionAt: number, generation: number | null): void {
+  const existing = state.pairedDevices.find((d) => d.deviceId === deviceId);
+  if (existing) {
+    existing.lastSeenAt = Math.max(existing.lastSeenAt ?? 0, lastSessionAt);
+    existing.activeSessions = Math.max(1, existing.activeSessions);
+    if (generation !== null) existing.generation = Math.max(existing.generation, generation);
+  }
+  state.deviceSyncVersion += 1;
+}
+
+export function recordDeviceAccessRevoked(state: DaemonState, deviceId: string, revokedAt: number, generation: number | null): void {
+  state.pendingPairings = state.pendingPairings.filter((p) => p.deviceId !== deviceId);
+  const existing = state.pairedDevices.find((d) => d.deviceId === deviceId);
+  if (existing) {
+    existing.status = "revoked";
+    existing.revokedAt = revokedAt;
+    existing.pushEnabled = false;
+    existing.activeSessions = 0;
+    if (generation !== null) existing.generation = Math.max(existing.generation, generation);
+  }
+  state.deviceSyncVersion += 1;
+}
+
+export function recordDeviceAccessRestored(state: DaemonState, deviceId: string, status: DeviceStatus, generation: number | null): void {
+  const existing = state.pairedDevices.find((d) => d.deviceId === deviceId);
+  if (existing) {
+    existing.status = status;
+    existing.repairRequired = status === "repair_required";
+    if (status === "active") existing.revokedAt = null;
+    if (generation !== null) existing.generation = Math.max(existing.generation, generation);
+  }
+  state.deviceSyncVersion += 1;
+}
+
+export function recordRemoteRouteSelected(state: DaemonState, kind: RemoteRouteKind | null, generation: number | null): void {
+  if (state.remoteStatus) {
+    if (kind !== null) state.remoteStatus.activeRoute = kind;
+    if (generation !== null) state.remoteStatus.routeGeneration = Math.max(state.remoteStatus.routeGeneration, generation);
+  }
+  state.deviceSyncVersion += 1;
 }
 
 export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effect[]): void {

@@ -20,6 +20,7 @@ pub enum Delivery {
 
 /// Remote methods and their delivery class.
 pub const REMOTE_METHODS: &[(&str, Delivery)] = &[
+    ("device.list", Delivery::LiveOnly),
     ("remote.ping", Delivery::LiveOnly),
     ("orc.prompt", Delivery::Holdable),
     ("orc.steer", Delivery::Holdable),

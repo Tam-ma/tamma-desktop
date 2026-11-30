@@ -97,11 +97,19 @@ pub(crate) async fn dispatch(
             "threads are unavailable: thread state failed to open at daemon start",
         )
     })?;
+    let changes_config = matches!(method, "config.set_local" | "config.reset_section");
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();
     let raw = raw.unwrap_or(Value::Null);
     match tokio::task::spawn_blocking(move || svc.call(&method, &principal, raw)).await {
-        Ok(r) => r.map_err(rpc_error),
+        Ok(r) => {
+            if r.is_ok() && changes_config {
+                if let Some(host) = &state.saqr {
+                    host.settings_changed.notify_one();
+                }
+            }
+            r.map_err(rpc_error)
+        }
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "thread task failed")),
     }
 }

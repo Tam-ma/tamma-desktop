@@ -99,3 +99,55 @@ mod tests {
         assert_eq!(b64url_decode("AQID=="), None);
     }
 }
+
+/// The computer's human-readable name, shown to paired phones (e.g. "Mahmoud's MacBook Pro").
+///
+/// Windows: `COMPUTERNAME`. macOS: `scutil --get ComputerName` (the name from Sharing settings).
+/// Linux/other: `/etc/hostname`, then `HOSTNAME`. Cached for the life of the process; `None` when
+/// nothing usable is found, so callers can fall back to a localized "Your computer".
+pub fn computer_name() -> Option<String> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(read_computer_name).clone()
+}
+
+fn read_computer_name() -> Option<String> {
+    let clean = |s: String| {
+        let t = s.trim().trim_end_matches(".local").trim().to_owned();
+        (!t.is_empty() && t.len() <= 255 && !t.contains('\0')).then_some(t)
+    };
+    if cfg!(windows) {
+        if let Some(n) = std::env::var("COMPUTERNAME").ok().and_then(clean) {
+            return Some(n);
+        }
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(n) = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(clean)
+        {
+            return Some(n);
+        }
+    }
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .and_then(clean)
+        .or_else(|| std::env::var("HOSTNAME").ok().and_then(clean))
+}
+
+#[cfg(test)]
+mod computer_name_tests {
+    #[test]
+    fn computer_name_is_trimmed_and_cached() {
+        let a = super::computer_name();
+        assert_eq!(a, super::computer_name());
+        if let Some(n) = a {
+            assert!(!n.is_empty() && !n.ends_with(".local") && n == n.trim());
+        }
+    }
+}

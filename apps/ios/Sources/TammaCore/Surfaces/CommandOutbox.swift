@@ -11,13 +11,15 @@ public final class CommandOutbox {
     public var routes: RouteManager
     /// Live commands handed to the transport (method, command id), newest last.
     public private(set) var liveLog: [(method: String, commandId: String)] = []
+    @ObservationIgnored public var saveQueue: ((OfflineQueue) -> Void)?
+    public func restoreQueue(_ value: OfflineQueue) { queue = value }
     @ObservationIgnored private let clock: @Sendable () -> Date
     @ObservationIgnored private let newId: @Sendable () -> String
 
     public init(
         queue: OfflineQueue = OfflineQueue(), routes: RouteManager = RouteManager(),
         clock: @escaping @Sendable () -> Date = { Date() },
-        newId: @escaping @Sendable () -> String = { UUID().uuidString.lowercased() }
+        newId: @escaping @Sendable () -> String = { MobileTransport.commandID() }
     ) {
         self.queue = queue
         self.routes = routes
@@ -30,10 +32,12 @@ public final class CommandOutbox {
 
     @discardableResult
     public func enqueue(kind: String, targetKey: String, payload: String, expectedRevision: Int? = nil, supersede: SupersedePolicy) throws -> QueueItem {
-        try queue.enqueue(
+        let item = try queue.enqueue(
             commandId: newId(), kind: kind, targetKey: targetKey, payload: payload,
             expectedRevision: expectedRevision, supersede: supersede, now: clock()
         )
+        saveQueue?(queue)
+        return item
     }
 
     /// Sends a live-only command: refused offline (`REMOTE.LIVE_REQUIRED`) and for anything
@@ -50,6 +54,8 @@ public final class CommandOutbox {
     }
 
     public func mutateQueue(_ body: (inout OfflineQueue, Date) throws -> Void) rethrows {
+        let previous = queue
         try body(&queue, clock())
+        if previous != queue { saveQueue?(queue) }
     }
 }

@@ -67,17 +67,25 @@ public struct SecureEnclaveKeyStore: SecureKeyStore {
     public static var isAvailable: Bool { SecureEnclave.isAvailable }
 
     public func save(_ material: Data, label: String) throws {
+        #if targetEnvironment(simulator)
+        try keychainWrite(material, label: label)
+        #else
         guard SecureEnclave.isAvailable else { throw KeyStoreError(reason: "Secure Enclave unavailable") }
         let enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey()
         let wrapped = try EnclaveWrapper.seal(material, recipientPublic: enclave.publicKey, enclaveKey: enclave.dataRepresentation)
         try keychainWrite(JSONEncoder().encode(wrapped), label: label)
+        #endif
     }
 
     public func load(label: String) throws -> Data? {
         guard let blob = try keychainRead(label: label) else { return nil }
+        #if targetEnvironment(simulator)
+        return blob
+        #else
         let wrapped = try JSONDecoder().decode(EnclaveWrapper.Wrapped.self, from: blob)
         let enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: wrapped.enclaveKey)
         return try EnclaveWrapper.open(wrapped) { try enclave.sharedSecretFromKeyAgreement(with: $0) }
+        #endif
     }
 
     public func remove(label: String) throws {
@@ -90,7 +98,9 @@ public struct SecureEnclaveKeyStore: SecureKeyStore {
     }
 
     private func keychainWrite(_ data: Data, label: String) throws {
-        SecItemDelete(baseQuery(label) as CFDictionary)
+        let status = SecItemUpdate(baseQuery(label) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw KeyStoreError(reason: "keychain update failed") }
         var q = baseQuery(label)
         q[kSecValueData as String] = data
         q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly

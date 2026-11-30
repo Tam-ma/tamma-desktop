@@ -64,6 +64,11 @@ describe("theme contrast gates", () => {
       ["muted", "agent-msg-surface", 4.5],
       ["agent-msg-border", "agent-msg-surface", 3],
       ["agent-msg-border", "bg", 3],
+      ["sas-fg", "sas-surface", 4.5],
+      ["muted", "sas-surface", 4.5],
+      ["sas-border", "sas-surface", 3],
+      ["sas-border", "bg", 3],
+      ["sas-border", "surface", 3],
     ] as const) {
       expect(contrast(t[fg]!, t[bg]!), `${name} ${fg}/${bg}`).toBeGreaterThanOrEqual(minimum);
     }
@@ -142,6 +147,10 @@ describe("theme contrast gates", () => {
       ["fg", "agent-msg-surface"],
       ["muted", "agent-msg-surface"],
       ["agent-msg-border", "bg"],
+      ["sas-fg", "sas-surface"],
+      ["muted", "sas-surface"],
+      ["sas-border", "sas-surface"],
+      ["sas-border", "bg"],
     ] as const) {
       expect(contrast(t[fg] ?? "", t[bg] ?? ""), `high-contrast ${fg}/${bg}`).toBeGreaterThanOrEqual(7);
     }

@@ -31,7 +31,7 @@ use super::rpc::RpcError;
 pub(crate) const STORE_PRINCIPAL: &str = "tammad.saqr";
 
 pub(crate) fn handles(method: &str) -> bool {
-    Saqr::handles(method)
+    Saqr::handles(method) || matches!(method, "remote.config.get" | "remote.config.set")
 }
 
 fn error_code(kind: ErrorKind) -> ErrorCode {
@@ -106,7 +106,130 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_saqr::EventSink {
 
 /// Commits authorized remote commands as canonical, idempotent store commands.
 #[derive(Debug)]
-pub(crate) struct StoreExecutor(pub tamma_store::Store);
+pub(crate) struct StoreExecutor(
+    pub tamma_store::Store,
+    Arc<std::sync::OnceLock<std::sync::Weak<ServerState>>>,
+);
+
+impl StoreExecutor {
+    fn dispatch(&self, c: &RemoteCommand, principal: &str) -> tamma_saqr::Result<Value> {
+        let state = self
+            .1
+            .get()
+            .and_then(|s| s.upgrade())
+            .ok_or_else(|| SaqrError::internal("daemon shutting down"))?;
+        let mut p = c.params.clone();
+        let failed = |msg: String| SaqrError::invalid(tamma_saqr::codes::COMMAND_FAILED, msg);
+        let unavailable = || failed("service unavailable".to_owned());
+        match c.method.as_str() {
+            "remote.ping" => Ok(json!({"ok":true})),
+            "events.resume" => {
+                let after = p["after_seq"]
+                    .as_u64()
+                    .or_else(|| p["after_seq"].as_str()?.parse().ok())
+                    .unwrap_or(0);
+                let head = state.store.head().map_err(|e| failed(e.to_string()))?.get();
+                let store = state.store.store_id();
+                if p["storeId"].as_str() != Some(store) || after > head || head - after > 128 {
+                    return Ok(json!({"seq":head,"events":[],"storeId":store,"snapshot":true}));
+                }
+                let page = state
+                    .store
+                    .read_page(&tamma_store::EventQuery::after(
+                        tamma_core::Seq::new(after).map_err(|e| failed(e.to_string()))?,
+                    ))
+                    .map_err(|e| failed(e.to_string()))?;
+                let events: Vec<_> = page
+                    .events
+                    .iter()
+                    .map(|e| json!({"seq":e.seq.get(),"type":e.event_type}))
+                    .collect();
+                Ok(
+                    json!({"seq":page.next_after_seq.get(),"events":events,"storeId":store,"snapshot":false}),
+                )
+            }
+            "quota.read" => {
+                let hub = state.providers.as_ref().ok_or_else(unavailable)?;
+                let mut quota = hub
+                    .quota_snapshot(p["account_id"].as_str())
+                    .map_err(|e| failed(e.to_string()))?;
+                quota["cost"] = hub.budget_status(None).map_err(|e| failed(e.to_string()))?;
+                Ok(quota)
+            }
+            "diff.read" => tokio::runtime::Handle::current()
+                .block_on(super::workspace::dispatch(&state, "worktree.diff", Some(p)))
+                .map_err(|e| failed(e.message)),
+            "thread.list" | "thread.read" | "orc.steer" | "orc.stop" | "orc.prompt"
+                if c.method != "orc.prompt" || p.get("thread_id").is_some() =>
+            {
+                let method = match c.method.as_str() {
+                    "thread.read" => "thread.get",
+                    "orc.prompt" => "thread.send",
+                    "orc.steer" => "thread.steer",
+                    "orc.stop" => "thread.interrupt",
+                    _ => "thread.list",
+                };
+                if p.get("agent_token").is_some() || p.get("mode").is_some() {
+                    return Err(failed("remote sender or mode override refused".into()));
+                }
+                let threads = state.threads.as_ref().ok_or_else(unavailable)?;
+                if method == "thread.get" {
+                    let mut detail = threads
+                        .call(method, principal, p.clone())
+                        .map_err(|e| failed(e.message))?;
+                    let page = threads
+                        .call("thread.messages", principal, p)
+                        .map_err(|e| failed(e.message))?;
+                    let messages: Vec<Value> = page["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| m["kind"] == "message")
+                        .rev()
+                        .map(|m| {
+                            let mut message = m.clone();
+                            message["text"] = m["body"].clone();
+                            message
+                        })
+                        .collect();
+                    detail["messages"] = json!(messages);
+                    return Ok(detail);
+                }
+                if matches!(method, "thread.send" | "thread.steer" | "thread.interrupt") {
+                    threads.remote_delivery(method, principal, &c.command_id, p)
+                } else {
+                    threads.call(method, principal, p)
+                }
+                .map_err(|e| failed(e.message))
+            }
+            "orc.prompt" | "inbox.list" | "task.respond" | "workflow.read" | "workflow.list" => {
+                let method = match c.method.as_str() {
+                    "orc.prompt" => "orc.chat",
+                    "inbox.list" => "task.inbox",
+                    "workflow.read" => "workflow.status",
+                    m => m,
+                };
+                if matches!(method, "orc.chat" | "task.respond") {
+                    let obj = p
+                        .as_object_mut()
+                        .ok_or_else(|| failed("object expected".into()))?;
+                    obj.insert("command_id".into(), json!(c.command_id));
+                }
+                super::workflows::call(
+                    state.workflows.as_ref().ok_or_else(unavailable)?,
+                    principal,
+                    method,
+                    p,
+                )
+                .map_err(|e| failed(e.message))
+            }
+            _ => Err(SaqrError::forbidden(
+                tamma_saqr::codes::METHOD_FORBIDDEN,
+                "unknown remote method",
+            )),
+        }
+    }
+}
 
 impl CommandExecutor for StoreExecutor {
     fn execute(&self, c: &RemoteCommand) -> tamma_saqr::Result<Value> {
@@ -116,6 +239,13 @@ impl CommandExecutor for StoreExecutor {
             CommandId::parse(&c.command_id).map_err(|_| invalid("commandId must be a UUIDv7"))?;
         let principal = PrincipalId::new(Principal::remote_name(&c.device_id))
             .map_err(|_| invalid("invalid remote principal"))?;
+        let result = self.dispatch(c, principal.as_str())?;
+        if !matches!(
+            c.method.as_str(),
+            "orc.prompt" | "orc.steer" | "orc.stop" | "task.respond"
+        ) {
+            return Ok(result);
+        }
         let ty = EventType::parse("REMOTE.COMMAND.ACCEPTED")
             .map_err(|_| invalid("invalid event type"))?;
         // Content-free: the method name and its parameter keys, never parameter values.
@@ -141,20 +271,14 @@ impl CommandExecutor for StoreExecutor {
             command_id,
             digest: RequestDigest::compute(&c.method, &c.params),
         });
-        let out = self.0.append(req).map_err(|e| {
+        self.0.append(req).map_err(|e| {
             if e.is_client_facing() {
                 SaqrError::conflict(tamma_saqr::codes::COMMAND_FAILED, e.to_string())
             } else {
                 SaqrError::internal("store append failed")
             }
         })?;
-        let seq = out.events.first().map(|e| e.seq.get());
-        Ok(json!({
-            "accepted": true,
-            "replayed": out.replayed,
-            "commandId": c.command_id,
-            "seq": seq,
-        }))
+        Ok(result)
     }
 
     fn cursor(&self) -> Option<(String, u64)> {
@@ -165,8 +289,10 @@ impl CommandExecutor for StoreExecutor {
 
 /// Lazily opened Saqr runtime bound to the daemon's event store.
 pub struct SaqrHost {
+    pub(super) settings_changed: tokio::sync::Notify,
     cfg: tamma_saqr::SaqrConfig,
     store: tamma_store::Store,
+    pub(crate) state: Arc<std::sync::OnceLock<std::sync::Weak<ServerState>>>,
     slot: Mutex<Option<Arc<Saqr>>>,
 }
 
@@ -181,8 +307,10 @@ impl std::fmt::Debug for SaqrHost {
 impl SaqrHost {
     pub(crate) fn new(cfg: tamma_saqr::SaqrConfig, store: tamma_store::Store) -> Self {
         SaqrHost {
+            settings_changed: tokio::sync::Notify::new(),
             cfg,
             store,
+            state: Arc::default(),
             slot: Mutex::new(None),
         }
     }
@@ -203,7 +331,10 @@ impl SaqrHost {
             return Ok(svc.clone());
         }
         let svc = Saqr::open(self.cfg.clone(), store_sink(self.store.clone()))?;
-        svc.set_executor(Arc::new(StoreExecutor(self.store.clone())));
+        svc.set_executor(Arc::new(StoreExecutor(
+            self.store.clone(),
+            self.state.clone(),
+        )));
         svc.flush()?;
         let svc = Arc::new(svc);
         *slot = Some(svc.clone());
@@ -227,6 +358,9 @@ pub(crate) async fn dispatch(
             "saqr is not configured for this daemon",
         )
     })?;
+    if matches!(method, "remote.config.get" | "remote.config.set") {
+        return super::gateway::settings(state, method, raw).await;
+    }
     let method = method.to_owned();
     let raw = raw.unwrap_or_else(|| json!({}));
     let task = move || host.runtime()?.call(&method, raw);

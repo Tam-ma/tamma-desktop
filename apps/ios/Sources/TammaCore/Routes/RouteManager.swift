@@ -25,6 +25,7 @@ public struct RouteManager: Sendable, Equatable {
 
     /// All routes lost (airplane mode, host asleep).
     public mutating func markAllDown() {
+        guard !healthy.isEmpty else { return }
         healthy.removeAll()
         generation &+= 1
     }

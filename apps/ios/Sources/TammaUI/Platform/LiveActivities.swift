@@ -48,3 +48,20 @@ public final class ActivityKitPresenter: LiveActivityPresenter {
     }
 }
 #endif
+
+#if os(iOS) && canImport(ActivityKit)
+@MainActor
+public enum ThreadActivityPresenter {
+    public static func synchronize(_ state: ThreadActivity.ContentState) async {
+        let existing = Activity<ThreadActivity>.activities
+        let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(300))
+        if state.rows.isEmpty {
+            for activity in existing { await activity.end(nil, dismissalPolicy: .immediate) }
+        } else if let activity = existing.first {
+            if activity.content.state != state { await activity.update(content) }
+        } else if ActivityAuthorizationInfo().areActivitiesEnabled {
+            _ = try? Activity.request(attributes: ThreadActivity(), content: content)
+        }
+    }
+}
+#endif

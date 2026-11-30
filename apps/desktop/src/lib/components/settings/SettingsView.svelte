@@ -1,5 +1,6 @@
 <script lang="ts">
   import { version } from "../../../../package.json";
+  import { i18n } from "../../i18n/i18n.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
   import { daemon } from "../../stores/daemon.svelte";
@@ -10,6 +11,7 @@
   import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
   import ConfigStudio from "../views/ConfigStudio.svelte";
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
+  import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
 
   interface NavItem {
@@ -26,13 +28,14 @@
 
   let query = $state("");
 
-  const groups: NavGroup[] = [
+  const groups = $derived<NavGroup[]>([
     {
       heading: "General",
       items: [
         { id: "providers", label: "Providers", icon: "cpu", keywords: "subscriptions claude code codex gemini cli local models" },
         { id: "general", label: "General & Appearance", icon: "sun", keywords: "updates appearance theme dark light high contrast language locale close background quit" },
         { id: "projects", label: "Projects", icon: "branch", keywords: "repositories git branches workspace worktrees" },
+        { id: "devices", label: i18n.t("devices.nav"), icon: "smartphone", keywords: "mobile phone companion qr pair remote lan relay saqr" },
         { id: "notifications", label: "Notifications", icon: "message", keywords: "announcements screen reader verbosity accessibility" },
         { id: "routing", label: "Advanced", icon: "sliders", keywords: "models routing configuration presets failover autonomy toml roles" },
         { id: "about", label: "About", icon: "info", keywords: "desktop version daemon tammad" },
@@ -49,7 +52,7 @@
       heading: "Account",
       items: [{ id: "tamma-ai", label: "Tamma AI", icon: "sparkles", keywords: "account sign in cloud workflow" }],
     },
-  ];
+  ]);
 
   function moveFocus(event: KeyboardEvent): void {
     if (event.altKey || event.ctrlKey || event.metaKey || !(event.currentTarget instanceof HTMLButtonElement)) return;
@@ -109,6 +112,11 @@
             >
               <Icon name={item.icon} size={15} stroke={1.75} class="shrink-0" />
               <span class="min-w-0 flex-1 truncate">{item.label}</span>
+              {#if item.id === "devices" && daemon.pendingPairingCount > 0}
+                <span class="rounded-full bg-accent px-1.5 py-0.5 font-mono text-[10px] font-semibold text-on-accent" data-testid="devices-nav-badge">
+                  {daemon.pendingPairingCount}
+                </span>
+              {/if}
             </button>
           {/each}
         </div>
@@ -123,6 +131,8 @@
       <ProvidersSettingsPanel />
     {:else if ui.settingsSection === "projects"}
       <ProjectsSection />
+    {:else if ui.settingsSection === "devices"}
+      <DevicesSettingsPanel />
     {:else if ui.settingsSection === "notifications"}
       <PreferencesView notifications />
     {:else if ui.settingsSection === "about"}

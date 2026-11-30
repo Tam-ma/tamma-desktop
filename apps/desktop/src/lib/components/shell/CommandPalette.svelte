@@ -37,6 +37,7 @@
       { id: "sim", group: "Panes", label: "Open simulator", run: () => ui.openRight("simulator") },
       { id: "diff", group: "Panes", label: "Open diff / PR", run: () => ui.openRight("diff") },
       { id: "settings-providers", group: "Settings", label: "Providers · Add or configure AI accounts", run: () => ui.openSettings("providers") },
+      { id: "settings-devices", group: "Settings", label: i18n.t("devices.palette"), run: () => ui.openSettings("devices") },
       { id: "config", group: "Settings", label: "Settings · Models and routing", run: () => ui.openSettings("routing") },
       { id: "providers", group: "Views", label: "Usage & Limits", hint: key("openUsage"), run: () => ui.openUsage("usage") },
       { id: "usage-card", group: "Views", label: "Show usage limits in the chat", run: () => (ui.usageCard = true) },

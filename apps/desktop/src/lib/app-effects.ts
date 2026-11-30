@@ -32,6 +32,8 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       ui.policyToast = running.length ? { change: effect.change, workflows: running } : null;
       return;
     }
+    case "device_pairing_requested":
+      return;
     case "quit_prompt":
       ui.quitCount = effect.count;
       return;
@@ -89,7 +91,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           ui.openSettings("providers");
           return;
         case "pair":
-          ui.notice = { level: "info", message: "Mobile pairing arrives with epic D7." };
+          ui.openPairing(r.sessionId);
           return;
       }
     }
