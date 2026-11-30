@@ -14,7 +14,7 @@ impl ReadPolicy {
         if self.dial != 75 {
             return false;
         }
-        let Some(root) = root.and_then(|p| p.canonicalize().ok()) else {
+        let Some(root) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
             return false;
         };
         let cwd = match req.input.get("cwd") {
@@ -22,8 +22,8 @@ impl ReadPolicy {
             Some(v) => {
                 let Some(dir) = v
                     .as_str()
-                    .and_then(|s| root.join(s).canonicalize().ok())
-                    .filter(|dir| dir.starts_with(&root))
+                    .and_then(|s| scoped_path(&root, &root, s))
+                    .filter(|dir| dir.is_dir())
                 else {
                     return false;
                 };
@@ -40,8 +40,12 @@ impl ReadPolicy {
                 };
                 if req
                     .input
-                    .get("additionalPermissions")
+                    .get("networkApprovalContext")
                     .is_some_and(|v| !v.is_null())
+                    || req
+                        .input
+                        .get("additionalPermissions")
+                        .is_some_and(|v| !v.is_null())
                     || req.input.get("dangerouslyDisableSandbox")
                         == Some(&serde_json::Value::Bool(true))
                 {
@@ -64,7 +68,28 @@ impl ReadPolicy {
                             return false;
                         };
                         let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
-                        if cwd == root && command == part && self.commands.contains(&argv) {
+                        if cwd == root
+                            && !words.is_empty()
+                            && command == part
+                            && self.commands.contains(&argv)
+                            && !matches!(
+                                words[0],
+                                "git"
+                                    | "rm"
+                                    | "mv"
+                                    | "cp"
+                                    | "curl"
+                                    | "wget"
+                                    | "ssh"
+                                    | "tee"
+                                    | "sh"
+                                    | "bash"
+                                    | "sudo"
+                            )
+                            && !words
+                                .iter()
+                                .any(|w| matches!(*w, "install" | "uninstall" | "--fix"))
+                        {
                             return words.iter().all(|word| {
                                 let path = cwd.join(word);
                                 if word.contains('/') || path.exists() || path.is_symlink() {
@@ -83,9 +108,19 @@ impl ReadPolicy {
 }
 
 fn contained(root: &Path, cwd: &Path, arg: &str) -> bool {
-    let p = cwd.join(arg);
-    !p.components().any(|c| c == Component::ParentDir)
-        && p.canonicalize().is_ok_and(|p| p.starts_with(root))
+    scoped_path(root, cwd, arg).is_some()
+}
+
+fn scoped_path(root: &Path, cwd: &Path, arg: &str) -> Option<std::path::PathBuf> {
+    let path = cwd.join(arg);
+    if (cfg!(windows) && !tamma_core::paths::simplified(&path).starts_with(root))
+        || path.components().any(|c| c == Component::ParentDir)
+    {
+        return None;
+    }
+    tamma_core::paths::canonicalize(path)
+        .ok()
+        .filter(|path| path.starts_with(root))
 }
 
 fn read_command(words: &[&str], root: &Path, cwd: &Path) -> bool {

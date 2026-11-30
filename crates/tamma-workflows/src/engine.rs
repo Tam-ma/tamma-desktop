@@ -532,8 +532,15 @@ impl Workflows {
                 Ok(path)
             })
             .transpose()?;
+        let mut confirmed: Vec<Vec<String>> = [&p.test_command, &p.lint_command]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
         if let (Some(repo), Some(resolve)) = (&repo_path, lock(&self.project_config).clone()) {
             let config = resolve(repo)?;
+            let trusted: Vec<Vec<String>> =
+                serde_json::from_value(config["confirmed_commands"].clone()).unwrap_or_default();
             for (command, key) in [
                 (&mut p.test_command, "test_command"),
                 (&mut p.lint_command, "lint_command"),
@@ -543,6 +550,9 @@ impl Workflows {
                         Some(serde_json::from_value(config[key].clone()).map_err(|_| {
                             WorkflowError::invalid(format!("invalid project.{key}"))
                         })?);
+                    if let Some(argv) = command.as_ref().filter(|a| trusted.contains(a)) {
+                        confirmed.push(argv.clone());
+                    }
                 }
             }
         }
@@ -571,7 +581,7 @@ impl Workflows {
             let params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "brief": p.brief, "title": p.title, "input": p.input,
-                "started_by": principal,
+                "started_by": principal, "confirmed_commands": confirmed,
             });
             tx.execute(
                 "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
@@ -856,21 +866,29 @@ impl Workflows {
                 rows.into_iter()
                     .find(|row| row.workflow_id == wf.workflow_id)
             });
-        let message = worktree.map_or_else(
+        let message = worktree.as_ref().map_or_else(
             || e.message.clone(),
             |row| {
-                format!(
-                    "{} Your worktree is at {}.",
-                    e.message,
-                    row.worktree_path.display()
+                e.message.replace(
+                    row.worktree_path.to_string_lossy().as_ref(),
+                    "the managed worktree",
                 )
             },
         );
         let error = json!({"message": message, "code": e.stable_code().map(str::to_owned).unwrap_or_else(|| e.code.code().to_string()), "details": e.data, "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
+        // The checkout location belongs in the local status response, not the event stream.
+        let mut local_error = error.clone();
+        if let Some(row) = worktree {
+            local_error["message"] = json!(format!(
+                "{message} Your worktree is at {}.",
+                row.worktree_path.display()
+            ));
+            local_error["worktree_path"] = json!(row.worktree_path);
+        }
         self.tx(|tx| {
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting')",
-                params![wf.workflow_id, serde_json::to_string(&error)?, now],
+                params![wf.workflow_id, serde_json::to_string(&local_error)?, now],
             )?;
             if changed == 0 { return Ok(()); }
             wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": error["code"], "message": message, "failure": error}))?;
@@ -1101,10 +1119,8 @@ impl Workflows {
     fn approval_policy(&self, wf: &WorkflowRow) -> Result<tamma_providers::approvals::ReadPolicy> {
         Ok(tamma_providers::approvals::ReadPolicy {
             dial: self.read(crate::policy::load_policy)?.global_dial,
-            commands: ["test_command", "lint_command"]
-                .iter()
-                .filter_map(|key| serde_json::from_value(wf.params[*key].clone()).ok())
-                .collect(),
+            commands: serde_json::from_value(wf.params["confirmed_commands"].clone())
+                .unwrap_or_default(),
         })
     }
 
@@ -1183,7 +1199,7 @@ impl Workflows {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     "GOVERNANCE.DENIED",
-                    format!("{action_key} is disabled by policy"),
+                    "Project policy does not allow this action.",
                 ))
             }
             Decision::Human => {}
@@ -1228,8 +1244,8 @@ impl Workflows {
         }
         match bm.response.as_ref().and_then(|r| r["decision"].as_str()) {
             Some("accept") => Ok(None),
-            other => Ok(Some(Step::Rejected {
-                reason: format!("{action_key} was declined ({})", other.unwrap_or("closed")),
+            _ => Ok(Some(Step::Rejected {
+                reason: "The approval request was declined.".into(),
             })),
         }
     }
@@ -1558,6 +1574,8 @@ impl Workflows {
         let head = ws
             .git()
             .cmd(&root)
+            .repository_identity()
+            .map_err(git_err)?
             .args(["commit-tree", tree, "-p", base, "-F", "-"])
             .stdin(message.into_bytes())
             .run()

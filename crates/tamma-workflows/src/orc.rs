@@ -484,7 +484,7 @@ impl Workflows {
         project: &str,
         text: &str,
         root: Option<&(String, String)>,
-    ) -> Result<String> {
+    ) -> Result<(String, tamma_providers::approvals::ReadPolicy)> {
         let checks = root
             .map(|(_, path)| suggested_checks(Path::new(path)))
             .unwrap_or_default();
@@ -534,7 +534,8 @@ impl Workflows {
                 out.push_str(&format!("[{channel}/{kind}] {}\n", line.chars().take(400).collect::<String>()));
             }
             out.push_str(&format!("User: {text}\n"));
-            Ok(out)
+            let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
+            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands }))
         })
     }
 
@@ -739,12 +740,9 @@ impl Workflows {
                 .known_project_folder(&project)?
                 .map(|path| (project.clone(), path.to_string_lossy().into_owned())),
         };
-        let prompt = self.orc_prompt(&project, &text, root.as_ref())?;
+        let (prompt, approval_policy) = self.orc_prompt(&project, &text, root.as_ref())?;
         let mut req = ChatRequest {
-            approval_policy: tamma_providers::approvals::ReadPolicy {
-                dial: self.read(crate::policy::load_policy)?.global_dial,
-                commands: Vec::new(),
-            },
+            approval_policy,
             cwd: root
                 .as_ref()
                 .map(|(_, path)| std::path::PathBuf::from(path)),

@@ -187,7 +187,7 @@ async fn golden_path(revise: bool, remote: bool) {
         {"match":"Use the tool results above","reply":{"message":"Ready for approval."}},
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
-        {"match":"Implement the plan and make","files":{"page.js":format!("// FIXME\n{corrected}")}},
+        {"match":"Implement the plan and make","approval":"Bash","command":"node regression.test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
         {"match":comment,"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
@@ -199,6 +199,8 @@ async fn golden_path(revise: bool, remote: bool) {
     )
     .await;
     let proposal = &chat["tool_results"][0];
+    assert_eq!(chat["tool_results"].as_array().unwrap().len(), 1);
+    assert_eq!(proposal["flow_title"], "Issue to merged PR");
     assert_eq!(proposal["status"], "approval_required", "{chat}");
     progress("approving start proposal");
     let started = host(
