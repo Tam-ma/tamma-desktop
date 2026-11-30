@@ -72,6 +72,7 @@ function sanitizeStored(raw: unknown): PersistedProvidersSettings {
       instance_id: e["instanceId"] ?? e["instance_id"],
       driver: e["driver"],
       display_name: e["displayName"] ?? e["display_name"],
+      account_home: e["accountHome"],
       account: e["account"],
       plan: e["plan"],
       enabled: e["enabled"],
@@ -231,7 +232,7 @@ export async function probeProviderCli(options: {
     }
   }
 
-  if (options.driver && isTauri()) {
+  if (!options.instanceId && options.driver && isTauri()) {
     try {
       const raw = await invoke<unknown>("detect_provider", {
         driver: options.driver,

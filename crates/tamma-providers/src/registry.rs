@@ -48,9 +48,20 @@ pub enum InstanceState {
     Removed,
 }
 
+/// Selects the credential directories used by the official CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountHome {
+    #[default]
+    System,
+    Isolated,
+}
+
 /// One configured account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderInstance {
+    #[serde(default)]
+    pub account_home: crate::registry::AccountHome,
     pub instance_id: ProviderInstanceId,
     pub driver: DriverKind,
     pub display_name: String,
@@ -97,6 +108,8 @@ impl ProviderInstance {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceSpec {
+    #[serde(default)]
+    pub account_home: crate::registry::AccountHome,
     pub instance_id: String,
     pub driver: String,
     #[serde(default)]
@@ -146,7 +159,35 @@ pub struct InstanceUpdateSpec {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Registry {
     /// Keyed by [`ProviderInstanceId::fold_key`].
+    #[serde(deserialize_with = "load_accounts")]
     instances: BTreeMap<String, ProviderInstance>,
+}
+
+fn load_accounts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ProviderInstance>, D::Error> {
+    let rows = BTreeMap::<String, Value>::deserialize(deserializer)?;
+    let mut accounts = Vec::with_capacity(rows.len());
+    for (key, row) in rows {
+        let legacy = row.get("account_home").is_none();
+        let account: ProviderInstance =
+            serde_json::from_value(row).map_err(serde::de::Error::custom)?;
+        accounts.push((key, account, legacy));
+    }
+    accounts.sort_by_key(|(_, account, _)| account.created_at_ms);
+    let mut last_removal = BTreeMap::<String, i64>::new();
+    let mut result = BTreeMap::new();
+    for (key, mut account, legacy) in accounts {
+        let until = last_removal
+            .entry(account.driver.wire())
+            .or_insert(i64::MIN);
+        if legacy && account.created_at_ms < *until {
+            account.account_home = AccountHome::Isolated;
+        }
+        *until = (*until).max(account.removed_at_ms.unwrap_or(i64::MAX));
+        result.insert(key, account);
+    }
+    Ok(result)
 }
 
 fn bounded(field: &str, value: &str, max: usize) -> Result<(), HubError> {
@@ -202,6 +243,7 @@ impl Registry {
         // Unknown drivers round-trip as disabled configuration.
         let enabled = driver.is_known() && spec.enabled.unwrap_or(true);
         let instance = ProviderInstance {
+            account_home: spec.account_home,
             billing: spec.billing.unwrap_or_else(|| driver.default_billing()),
             instance_id: id.clone(),
             driver,
@@ -414,6 +456,34 @@ mod tests {
             driver: driver.into(),
             ..InstanceSpec::default()
         }
+    }
+
+    #[test]
+    fn legacy_additional_accounts_keep_their_private_login() {
+        let mut registry = Registry::default();
+        for (i, id) in ["first", "second", "explicit"].iter().enumerate() {
+            registry.create(spec(id, "codex"), i as i64).unwrap();
+        }
+        let mut old = serde_json::to_value(registry).unwrap();
+        for id in ["first", "second"] {
+            old["instances"][id]
+                .as_object_mut()
+                .unwrap()
+                .remove("account_home");
+        }
+        let migrated: Registry = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            migrated.get("first").unwrap().account_home,
+            AccountHome::System
+        );
+        assert_eq!(
+            migrated.get("second").unwrap().account_home,
+            AccountHome::Isolated
+        );
+        assert_eq!(
+            migrated.get("explicit").unwrap().account_home,
+            AccountHome::System
+        );
     }
 
     #[test]

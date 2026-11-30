@@ -579,6 +579,7 @@ fn context(config: Value) -> (tempfile::TempDir, DriverContext) {
     let inst = reg
         .create(
             InstanceSpec {
+                account_home: crate::registry::AccountHome::Isolated,
                 instance_id: "claude-test".into(),
                 driver: "claude".into(),
                 config: Some(config),

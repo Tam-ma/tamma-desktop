@@ -45,6 +45,18 @@
     }
   });
 
+  $effect(() => {
+    if (!terminalOpen || daemonOffline || signedIn) return;
+    let pending = false;
+    const timer = setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      try { await recheck(); } finally { pending = false; }
+      if (detection?.authState === "authenticated") terminalOpen = false;
+    }, 4000);
+    return () => clearInterval(timer);
+  });
+
   async function recheck(): Promise<void> {
     busy = "check";
     error = null;
@@ -89,7 +101,7 @@
 <div class="flex flex-col gap-3" data-testid="provider-auth-section">
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
-      <p class="text-xs font-medium text-fg">Account sign-in</p>
+      <p class="text-xs font-medium text-fg">{instance.accountHome === "isolated" ? "Separate account" : `Uses your normal ${driverLabel} sign-in`}</p>
       <p class="mt-0.5 text-xs text-muted">
         {#if !detection}
           Checking {driverLabel} installation and sign-in status…
@@ -122,7 +134,7 @@
             terminalOpen = true;
           }}
         >
-          <Icon name="terminal" size={12} />{signedIn ? "Change account" : "Sign in in terminal"}
+          <Icon name="terminal" size={12} />{signedIn ? "Change account" : "Sign in"}
         </button>
       {/if}
       <button
@@ -134,7 +146,7 @@
       >
         <Icon name="refresh" size={12} />{busy === "check" ? "Checking…" : "Check status"}
       </button>
-      {#if signedIn && !terminalOpen}
+      {#if signedIn && !terminalOpen && instance.accountHome === "isolated"}
         <button
           type="button"
           class="btn btn-sm btn-ghost text-muted"

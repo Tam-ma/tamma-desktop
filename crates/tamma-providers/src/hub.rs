@@ -215,6 +215,8 @@ pub struct DetectSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterSpec {
+    #[serde(default)]
+    pub account_home: crate::registry::AccountHome,
     pub instance_id: String,
     pub driver: String,
     #[serde(default)]
@@ -245,6 +247,7 @@ impl RegisterSpec {
     fn split(self) -> (InstanceSpec, Option<CredentialSpec>) {
         (
             InstanceSpec {
+                account_home: self.account_home,
                 instance_id: self.instance_id,
                 driver: self.driver,
                 display_name: self.display_name,
@@ -453,6 +456,7 @@ impl Episode {
 }
 
 struct EpisodeInput<'a> {
+    fallback: Option<&'a ProviderChain>,
     workflow_id: &'a str,
     request: &'a RoutingRequest,
     task: &'a str,
@@ -737,9 +741,10 @@ impl HubState {
         let chain = self
             .chains
             .resolve(inp.request)
+            .or(inp.fallback)
             .cloned()
             .ok_or_else(|| {
-                HubError::not_found("no provider chain matches this project/role/task; configure one with provider.routing.chain.set")
+                HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
             })?;
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
@@ -1184,6 +1189,7 @@ fn instance_view(inst: &ProviderInstance) -> Value {
         "config": inst.config,
         "env_keys": inst.env.keys().collect::<Vec<_>>(),
         "credential": credential,
+        "account_home": inst.account_home,
         "plan_limits": inst.plan_limits,
         "config_generation": inst.config_generation,
         "credential_generation": inst.credential_generation,
@@ -1331,9 +1337,25 @@ impl ProviderHub {
             ),
             None => None,
         };
+        // Resolve the installation against the host even for a separate login.
+        // Pass the resolved program through the same override used by driver runs.
+        let mut runtime = inst.clone();
+        let candidates = crate::detect::driver_binary_candidates(&inst.driver);
+        let configured = inst.config.get("binary").and_then(Value::as_str);
+        if let Some(path) = configured
+            .into_iter()
+            .chain(candidates.iter().copied().filter(|_| configured.is_none()))
+            .find_map(|name| {
+                crate::detect::resolve_executable_in_env(name, &ambient, cfg!(windows))
+            })
+        {
+            if runtime.config.is_null() || runtime.config.is_object() {
+                runtime.config["binary"] = json!(path);
+            }
+        }
         Ok(DriverContext {
             env: LaunchEnv::build(inst, &profile, &ambient, secret.as_deref()),
-            instance: inst.clone(),
+            instance: runtime,
             profile_root: profile.root,
             cwd: None,
             mcp_servers: self.default_mcp_servers.clone(),
@@ -1758,6 +1780,7 @@ impl ProviderHub {
         let none = BTreeSet::new();
         for r in candidates {
             let inp = EpisodeInput {
+                fallback: None,
                 workflow_id: &r.workflow_id,
                 request: &r.request,
                 task: &r.task,
@@ -1949,6 +1972,48 @@ impl ProviderHub {
         Ok(json!({"revision": revision, "chain": chain, "tiers": inner.state.chains.tiers}))
     }
 
+    // This chain is ephemeral. Probe without holding the hub lock, then run the same
+    // admission checks as an explicit chain when the caller reacquires it.
+    fn default_chain(&self, request: &RoutingRequest) -> Option<ProviderChain> {
+        let accounts: Vec<_> = {
+            let inner = self.lock();
+            if inner.state.chains.resolve(request).is_some() {
+                return None;
+            }
+            inner
+                .state
+                .registry
+                .list(false)
+                .into_iter()
+                .filter(|i| i.admissible() && i.billing == Billing::Subscription)
+                .cloned()
+                .collect()
+        };
+        let entries: Vec<_> = accounts
+            .into_iter()
+            .filter_map(|inst| {
+                let ctx = self.context(&inst).ok()?;
+                let auth = self.factory.driver(&inst).auth_status(&ctx);
+                if auth.state != crate::setup::AuthState::Authenticated {
+                    return None;
+                }
+                Some(crate::chains::ChainEntry {
+                    instance_id: inst.instance_id.to_string(),
+                    model: inst.models.first().cloned().unwrap_or_default(),
+                    tier: None,
+                    allow_roles: vec![],
+                    deny_roles: vec![],
+                })
+            })
+            .collect();
+        (!entries.is_empty()).then(|| ProviderChain {
+            id: "signed-in-providers".into(),
+            scope: Default::default(),
+            entries,
+            policy: Default::default(),
+        })
+    }
+
     /// `provider.routing.simulate`: a dry-run episode on a copy of the state.
     pub fn simulate(&self, spec: RouteSpec) -> Result<Value, HubError> {
         let inner = self.lock();
@@ -1961,9 +2026,11 @@ impl ProviderHub {
             .unwrap_or_else(|| "simulation".into());
         let req = spec.request();
         let none = BTreeSet::new();
+        let fallback = self.default_chain(&req);
         let e = copy.episode(
             self.now(),
             &EpisodeInput {
+                fallback: fallback.as_ref(),
                 workflow_id: &wf,
                 request: &req,
                 task: spec.task.as_deref().unwrap_or(""),
@@ -1992,6 +2059,8 @@ impl ProviderHub {
             .workflow_id
             .clone()
             .ok_or_else(|| HubError::invalid("workflow_id is required"))?;
+        let req = spec.request();
+        let fallback = self.default_chain(&req);
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;
@@ -2000,11 +2069,11 @@ impl ProviderHub {
                 "workflow `{wf}` has a live attempt; selection happens at the next safe boundary"
             )));
         }
-        let req = spec.request();
         let none = BTreeSet::new();
         let e = inner.state.episode(
             now,
             &EpisodeInput {
+                fallback: fallback.as_ref(),
                 workflow_id: &wf,
                 request: &req,
                 task: spec.task.as_deref().unwrap_or(""),
@@ -2102,6 +2171,7 @@ impl ProviderHub {
         let input_tokens = spec
             .estimated_input_tokens
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
+        let fallback = self.default_chain(&req);
         let unenforcing = self.restriction_gate(&spec, &req)?;
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
@@ -2111,6 +2181,7 @@ impl ProviderHub {
                 .state
                 .chains
                 .resolve(&req)
+                .or(fallback.as_ref())
                 .map_or(1, |c| c.entries.len() + 2)
         };
         for _ in 0..max_rounds {
@@ -2127,6 +2198,7 @@ impl ProviderHub {
                 let e = inner.state.episode(
                     now,
                     &EpisodeInput {
+                        fallback: fallback.as_ref(),
                         workflow_id: &spec.workflow_id,
                         request: &req,
                         task: &task,
@@ -3044,6 +3116,39 @@ impl ProviderHub {
         Ok(view)
     }
 
+    /// Clear a previous authentication failure only for the exact configuration probed.
+    fn recover_cli_login(&self, observed: &ProviderInstance) -> Result<(), HubError> {
+        if observed.state != InstanceState::AuthRequired {
+            return Ok(());
+        }
+        let mut inner = self.lock();
+        let inst = inner
+            .state
+            .registry
+            .live_mut(observed.instance_id.as_str())?;
+        if inst.config_generation != observed.config_generation
+            || inst.credential_generation != observed.credential_generation
+            || inst.state != InstanceState::AuthRequired
+        {
+            return Ok(());
+        }
+        inst.state = InstanceState::Active;
+        inst.config_generation += 1;
+        let inst = inst.clone();
+        let usage = inner.state.usage_mut(&inst);
+        if usage.unavailable == Some(Unavailability::AuthRequired) {
+            usage.unavailable = None;
+        }
+        self.save(&inner)?;
+        self.emit(vec![inner.state.account_event(
+            ev::ACCOUNT_UPDATED,
+            &inst,
+            self.now(),
+            json!({"configGeneration":inst.config_generation}),
+        )]);
+        Ok(())
+    }
+
     /// `provider.detect`: real PATH/shim lookup, `--version`, and quiet auth check.
     ///
     /// When `instance_id` is provided, probes using that instance's isolated profile and
@@ -3058,7 +3163,7 @@ impl ProviderHub {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| inst.config.get("binary").and_then(Value::as_str));
+                .or_else(|| ctx.instance.config.get("binary").and_then(Value::as_str));
             let env_vars: Vec<(String, String)> = ctx
                 .env
                 .vars()
@@ -3072,6 +3177,13 @@ impl ProviderHub {
                 Some(&ctx.profile_root),
                 now,
             );
+            if result.auth_state == crate::setup::AuthState::Authenticated
+                && spec.binary.as_deref().is_none_or(|bin| {
+                    Some(bin) == ctx.instance.config.get("binary").and_then(Value::as_str)
+                })
+            {
+                self.recover_cli_login(&inst)?;
+            }
             let mut val = serde_json::to_value(&result)?;
             if let Some(o) = val.as_object_mut() {
                 o.insert("instance_id".into(), json!(inst.instance_id));
@@ -3093,13 +3205,13 @@ impl ProviderHub {
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.
     pub fn login_terminal_launch(&self, id: &str) -> Result<LoginTerminalLaunch, HubError> {
         let (inst, ctx) = self.live_context(id)?;
-        let env_vars: Vec<(String, String)> = ctx
+        let mut env_vars: Vec<(String, String)> = ctx
             .env
             .vars()
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let binary_override = inst.config.get("binary").and_then(Value::as_str);
+        let binary_override = ctx.instance.config.get("binary").and_then(Value::as_str);
         let candidates = crate::detect::driver_binary_candidates(&inst.driver);
         let resolved = if let Some(ov) = binary_override.filter(|s| !s.trim().is_empty()) {
             crate::detect::resolve_executable_in_env(ov, &env_vars, cfg!(windows)).ok_or_else(
@@ -3122,12 +3234,17 @@ impl ProviderHub {
                 inst.driver.wire()
             ))
         })?;
+        let path = resolved.to_string_lossy();
+        let login_args = crate::detect::login_args_for_binary(&inst.driver, &path, login_args);
         let mut argv = Vec::with_capacity(login_args.len() + 1);
         if cfg!(windows) && crate::detect::is_windows_batch_shim(&resolved) {
             argv.push("cmd.exe".into());
             argv.push("/D".into());
+            argv.push("/V:OFF".into());
             argv.push("/C".into());
-            argv.push(resolved.to_string_lossy().into_owned());
+            // Keep the quoted filename out of portable-pty's C-style argv quoting.
+            env_vars.push(("TAMMA_LOGIN_SHIM".into(), format!("\"{path}\"")));
+            argv.push("@%TAMMA_LOGIN_SHIM%".into());
         } else {
             argv.push(resolved.to_string_lossy().into_owned());
         }

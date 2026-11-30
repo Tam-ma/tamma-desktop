@@ -1349,7 +1349,7 @@ impl ExtraHarnessDriver {
         ctx: &DriverContext,
         req: &TurnRequest,
     ) -> Result<PreparedTurn, ProviderError> {
-        let model = safe_token("model", &req.model)?;
+        let model = super::harness::optional_model(&req.model)?;
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
         let prompt = Self::prompt(req);
@@ -1376,11 +1376,10 @@ impl ExtraHarnessDriver {
                 }
                 match opencode_transport(config)? {
                     OpenCodeTransport::Run => {
-                        let mut a: Vec<String> = vec![
-                            "run".into(),
-                            "--format=json".into(),
-                            format!("--model={model}"),
-                        ];
+                        let mut a: Vec<String> = vec!["run".into(), "--format=json".into()];
+                        if let Some(model) = model {
+                            a.push(format!("--model={model}"));
+                        }
                         if let Some(id) = resume {
                             a.push(format!("--session={id}"));
                         }
@@ -1419,12 +1418,10 @@ impl ExtraHarnessDriver {
                 }
             }
             ExtraHarness::Pi => {
-                let mut a: Vec<String> = vec![
-                    "--mode".into(),
-                    "rpc".into(),
-                    "--model".into(),
-                    model.into(),
-                ];
+                let mut a: Vec<String> = vec!["--mode".into(), "rpc".into()];
+                if let Some(model) = model {
+                    a.extend(["--model".into(), model.into()]);
+                }
                 if let Some(t) = req.native_thread_id.as_deref() {
                     let file = safe_session_path("native thread id", t)?;
                     a.push(
@@ -1457,11 +1454,11 @@ impl ExtraHarnessDriver {
                 (self.program(ctx), a, opening, CodecKind::Pi)
             }
             ExtraHarness::Cursor => {
-                let mut a: Vec<String> = vec![
-                    "--print".into(),
-                    "--output-format=stream-json".into(),
-                    format!("--model={model}"),
-                ];
+                let mut a: Vec<String> =
+                    vec!["--print".into(), "--output-format=stream-json".into()];
+                if let Some(model) = model {
+                    a.push(format!("--model={model}"));
+                }
                 if let Some(t) = req.native_thread_id.as_deref() {
                     let thread = safe_token("native thread id", t)?;
                     a.push(format!("--resume={thread}"));
@@ -1478,10 +1475,10 @@ impl ExtraHarnessDriver {
                     ));
                     mcp_file = Some(file);
                 }
-                let mut a: Vec<String> = vec![
-                    "--output-format=stream-json".into(),
-                    format!("--model={model}"),
-                ];
+                let mut a: Vec<String> = vec!["--output-format=stream-json".into()];
+                if let Some(model) = model {
+                    a.push(format!("--model={model}"));
+                }
                 if let Some(t) = req.native_thread_id.as_deref() {
                     let thread = safe_token("native thread id", t)?;
                     a.push(format!("--resume={thread}"));

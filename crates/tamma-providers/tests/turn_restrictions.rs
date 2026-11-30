@@ -64,6 +64,24 @@ fn reason(e: &tamma_providers::HubError) -> Option<&str> {
 }
 
 #[test]
+fn signed_in_account_serves_turns_without_a_matching_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub) = hub(dir.path(), &["only"]);
+    let request = json!({"workflow_id":"fresh","input":"hello"});
+    let result = hub.run_turn(spec(request.clone())).unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["selected"]["instance_id"], "only");
+    use tamma_providers::setup::{AuthState, AuthStatus};
+    factory
+        .account("only")
+        .set_auth(AuthStatus::new(AuthState::Required, "signed out"));
+    let error = hub.run_turn(spec(request)).unwrap_err();
+    assert_eq!(reason(&error), Some("provider_turn.no_ready_provider"));
+    assert!(error.message.contains("Settings → Providers"));
+    assert_eq!(factory.account("only").counters().turns, 1);
+}
+
+#[test]
 fn restricted_turns_skip_non_enforcing_accounts_and_carry_the_restrictions() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, hub) = hub(dir.path(), &["lax", "strict"]);

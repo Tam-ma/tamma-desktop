@@ -129,8 +129,8 @@ async fn multi_account_isolation_registry_and_restart() {
     let features = &c.ack.as_ref().unwrap().capabilities.features;
     assert!(features.iter().any(|f| f == "providers"));
 
-    register(&mut c, json!({"instance_id": "claude-work", "driver": "claude", "account": "work", "plan": "max", "models": ["claude-opus-5-5"]})).await;
-    register(&mut c, json!({"instance_id": "claude-personal", "driver": "claude", "account": "personal", "plan": "pro", "models": ["claude-opus-5-5"]})).await;
+    register(&mut c, json!({"instance_id": "claude-work", "driver": "claude", "account_home": "isolated", "account": "work", "plan": "max", "models": ["claude-opus-5-5"]})).await;
+    register(&mut c, json!({"instance_id": "claude-personal", "driver": "claude", "account_home": "isolated", "account": "personal", "plan": "pro", "models": ["claude-opus-5-5"]})).await;
     let api = register(
         &mut c,
         json!({"instance_id": "api-work", "driver": "anthropicApi", "models": ["claude-sonnet-5-5"],
