@@ -806,6 +806,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         cacheWrite,
         speed: "standard",
         session: str(p, "workflowId") ?? ev.correlation_id,
+        reportedUsd: num(usage, "cost_usd"),
       });
       if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);
       return;

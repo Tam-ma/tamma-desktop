@@ -56,6 +56,7 @@ impl Default for Limits {
 /// Effect ports used by the runtime.
 #[derive(Debug, Clone)]
 pub struct Ports {
+    pub decisions: Arc<dyn tamma_decide::DecisionEngine>,
     pub agent: Arc<dyn Agent>,
     pub implementer: Arc<dyn Implementer>,
     pub runner: Arc<dyn CommandRunner>,
@@ -71,6 +72,7 @@ pub struct Ports {
 impl Default for Ports {
     fn default() -> Self {
         Ports {
+            decisions: Arc::new(tamma_decide::RulesEngine),
             agent: Arc::new(UnavailableAgent),
             implementer: Arc::new(UnavailableImplementer),
             runner: Arc::new(ProcessRunner::default()),

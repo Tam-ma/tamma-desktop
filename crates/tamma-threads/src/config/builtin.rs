@@ -357,6 +357,7 @@ pub fn document() -> Value {
             "panel": {"min_members": 2, "max_members": 3, "require_distinct_families": true},
         },
         "connectors": {},
+        "decisions": tamma_decide::DecisionSettings::default(),
         "mcp": {"servers": {"tamma-mcp": {"builtin": true, "required": true, "roles": ["*"]}}},
         "roles": Value::Object(roles),
         "prompts": Value::Object(prompts),

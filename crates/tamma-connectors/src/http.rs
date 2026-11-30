@@ -145,7 +145,7 @@ pub enum TransportError {
     ResponseTooLarge,
 }
 
-fn retry_after_seconds(value: &str) -> Option<u64> {
+pub fn retry_after_seconds(value: &str) -> Option<u64> {
     value.trim().parse().ok().or_else(|| {
         httpdate::parse_http_date(value).ok().map(|date| {
             date.duration_since(SystemTime::now())
@@ -159,6 +159,15 @@ fn retry_after_seconds(value: &str) -> Option<u64> {
 /// The network port.
 pub trait HttpTransport: Send + Sync + std::fmt::Debug {
     fn send(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError>;
+
+    /// Single attempt with a caller-supplied I/O timeout. Blocking HTTPS overrides this.
+    fn send_with_timeout(
+        &self,
+        req: &HttpRequest,
+        _timeout: std::time::Duration,
+    ) -> std::result::Result<HttpResponse, TransportError> {
+        self.send(req)
+    }
 
     /// Read-only operations, including GraphQL POST queries, may be replayed.
     fn send_read(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError> {

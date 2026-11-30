@@ -78,6 +78,7 @@ impl Harness {
             chat: self.chat.clone(),
             workspace: self.workspace.clone(),
             hub: None,
+            ..Ports::default()
         };
         cfg.clock = self.clock.clone();
         cfg.faults = self.faults.clone();

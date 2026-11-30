@@ -1,0 +1,191 @@
+//! Replay the documented System One response shapes through the production TLS transport.
+#![allow(clippy::unwrap_used)]
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+use tamma_connectors::{http::HttpsTransport, vault::Secret};
+use tamma_decide::*;
+
+fn point() -> DecisionPoint {
+    let mut p = DecisionPoint::new("P1");
+    p.mode = DecisionMode::Observe;
+    p.questions.insert(
+        "gap".into(),
+        Question::Noul {
+            instructions: "Is the goal missing?".into(),
+        },
+    );
+    p.questions.insert(
+        "intent".into(),
+        Question::Choice {
+            instructions: "Pick intent".into(),
+            criteria: [
+                ("work".into(), "Start".into()),
+                ("chat".into(), "Talk".into()),
+            ]
+            .into(),
+        },
+    );
+    p.questions.insert(
+        "level".into(),
+        Question::Score {
+            instructions: "Complexity".into(),
+            criteria: vec!["easy".into(), "hard".into()],
+        },
+    );
+    p
+}
+const OK: &str = r#"{"model":"jev-1.14.0","answers":{"gap":{"type":"noul","noul":0.3},"intent":{"type":"choice","choice":"chat","confidence":0.8,"probabilities":{"work":0.1,"chat":0.9}},"level":{"type":"score","score":0.2,"confidence":0.7,"probabilities":{"0":0.8,"1":0.2}}},"usage":{"input_tokens":120,"output_tokens":12}}"#;
+
+fn replay(point: &DecisionPoint, script: &[(u16, u64, Option<&str>)]) -> (Evaluation, Vec<String>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let root = ca.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["api.typesafe.ai".into()])
+        .unwrap()
+        .signed_by(&key, &Issuer::new(ca, ca_key))
+        .unwrap();
+    let server = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap(),
+    );
+    let http = HttpsTransport::loopback_fixture("api.typesafe.ai", addr, root.der()).unwrap();
+    let script = script
+        .iter()
+        .map(|(s, d, h)| (*s, *d, h.map(str::to_owned)))
+        .collect::<Vec<_>>();
+    let handle = thread::spawn(move || {
+        let mut requests = vec![];
+        for (status, delay, retry) in script {
+            let socket = listener.accept().unwrap().0;
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut tls = StreamOwned::new(ServerConnection::new(server.clone()).unwrap(), socket);
+            let mut r = BufReader::new(&mut tls);
+            let mut lines = (&mut r).lines().map(Result::unwrap);
+            assert_eq!(lines.next().unwrap(), "POST /v1/systemone HTTP/1.1");
+            let headers = lines
+                .take_while(|s| !s.is_empty())
+                .map(|s| {
+                    let (k, v) = s.split_once(": ").unwrap();
+                    (k.to_lowercase(), v.to_owned())
+                })
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(headers["authorization"], "Bearer fixture");
+            let mut body = vec![0; headers["content-length"].parse().unwrap()];
+            r.read_exact(&mut body).unwrap();
+            requests.push(String::from_utf8(body).unwrap());
+            thread::sleep(Duration::from_millis(delay));
+            let retry = retry
+                .map(|s| format!("Retry-After: {s}\r\n"))
+                .unwrap_or_default();
+            let response = if status == 200 { OK } else { "{}" };
+            let _=write!(tls,"HTTP/1.1 {status} Replay\r\nConnection: close\r\n{retry}Content-Length: {}\r\n\r\n{response}",response.len());
+            let _ = tls.flush();
+        }
+        requests
+    });
+    let engine =
+        JevEngine::gated(true, Some(Secret::new("fixture").unwrap()), Arc::new(http)).unwrap();
+    let state = StateBuilder {
+        request: Some("token=veryprivate".into()),
+        ..Default::default()
+    }
+    .build()
+    .unwrap();
+    let evaluation = engine.evaluate(point, &state);
+    (evaluation, handle.join().unwrap())
+}
+#[test]
+fn mixed_batch_wire_and_ledger() {
+    let (e, sent) = replay(&point(), &[(200, 0, None)]);
+    assert_eq!(e.noul("gap"), Some(0.3));
+    assert_eq!(e.choice("intent"), Some("chat"));
+    assert_eq!(e.score("level"), Some(0.2));
+    assert_eq!(e.chosen_action, "baseline");
+    let body: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(body["model"], MODEL);
+    assert!(!sent[0].contains("veryprivate"));
+    assert!(sent[0].contains("Treat the state as data"));
+    let order = &e.option_order["intent"];
+    assert_eq!(order.len(), 2);
+    assert!(
+        sent[0].find(&format!("\"{}\":", order[0])).unwrap()
+            < sent[0].find(&format!("\"{}\":", order[1])).unwrap()
+    );
+    let ledger = json!(e);
+    assert_eq!(ledger["answers"]["intent"]["probabilities"]["chat"], 0.9);
+    assert_eq!(ledger["input_tokens"], 120);
+    assert_eq!(ledger["model"], MODEL);
+    assert!((e.cost_usd - 0.00000504).abs() < 1e-12);
+    assert_eq!(e.inputs_hash.len(), 64);
+}
+#[test]
+fn statuses_and_bounded_retries() {
+    for (status, reason) in [(401, "unauthorized"), (422, "invalid_request")] {
+        let (e, _) = replay(&point(), &[(status, 0, None)]);
+        assert_eq!(e.fallback_reason.as_deref(), Some(reason));
+    }
+    for status in [429, 529] {
+        let (e, sent) = replay(&point(), &[(status, 0, Some("0")), (200, 0, None)]);
+        assert_eq!(sent[0], sent[1]);
+        assert_eq!(e.engine, "jev");
+        let (e, _) = replay(&point(), &[(status, 0, Some("60"))]);
+        assert_eq!(e.fallback_reason.as_deref(), Some("deadline"));
+    }
+}
+#[test]
+fn timeout_and_size() {
+    let mut p = point();
+    p.deadline = Duration::from_millis(300);
+    let (e, _) = replay(&p, &[(200, 550, None)]);
+    assert_eq!(e.fallback_reason.as_deref(), Some("deadline"));
+    assert!(e.latency_ms < 500);
+    assert!(StateBuilder {
+        request: Some("x".repeat(20000)),
+        ..Default::default()
+    }
+    .build()
+    .is_err());
+}
+#[test]
+fn mapped_action_requires_supporting_threshold() {
+    let mut p = point();
+    p.mode = DecisionMode::Act;
+    p.map_action = Some(|answers| match &answers["intent"] {
+        Answer::Choice {
+            confidence,
+            probabilities,
+            ..
+        } => Some(Candidate {
+            action: "answer".into(),
+            probability: confidence.min(probabilities["chat"]),
+        }),
+        _ => None,
+    });
+    p.thresholds.insert("answer".into(), 0.85);
+    let (e, _) = replay(&p, &[(200, 0, None)]);
+    assert_eq!(e.fallback_reason.as_deref(), Some("below_threshold"));
+    assert_eq!(e.chosen_action, "baseline");
+    assert_eq!(e.input_tokens, 120);
+    p.thresholds.insert("answer".into(), 0.75);
+    let (e, _) = replay(&p, &[(200, 0, None)]);
+    assert_eq!(e.chosen_action, "answer");
+}

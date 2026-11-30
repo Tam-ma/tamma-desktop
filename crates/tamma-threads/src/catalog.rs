@@ -313,6 +313,15 @@ impl Threads {
         })
     }
 
+    /// Daemon-wide opt-in. Project files cannot consent on the user's behalf.
+    pub fn decision_settings(&self) -> Option<tamma_decide::DecisionSettings> {
+        let config = config::resolve(&self.inputs(None).ok()?);
+        if config.has_errors() {
+            return None;
+        }
+        serde_json::from_value(config.value["decisions"].clone()).ok()
+    }
+
     pub fn workflow_project_config(&self, repo: &Path) -> Result<Value> {
         let inputs = self.inputs(Some(repo))?;
         let mut project = config::resolve(&inputs).value["project"].clone();
