@@ -2683,10 +2683,22 @@ async fn relay_connects_with_proof_and_ignores_garbage() {
     assert_eq!(h.sessions().await, 1);
     // A new approval bumps the allowlist generation; the host re-sends allowlist.sync.
     h.pair(&f).await;
-    let Message::Text(text) = ws.next().await.unwrap() else {
-        panic!("expected allowlist.sync")
-    };
-    let sync: Value = serde_json::from_str(&text).unwrap();
+    // Pairing also publishes a pairing intent and the host may ping, so skip other control
+    // frames until the allowlist update arrives (bounded).
+    let sync: Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Message::Text(text) = ws.next().await.unwrap() else {
+                continue;
+            };
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if v["t"] == "allowlist.sync" {
+                    break v;
+                }
+            }
+        }
+    })
+    .await
+    .expect("allowlist.sync after pairing");
     assert_eq!(
         (sync["t"].clone(), sync["devices"].as_array().unwrap().len()),
         (json!("allowlist.sync"), 3)
