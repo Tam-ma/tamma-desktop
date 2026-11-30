@@ -79,12 +79,18 @@ async fn scenario(command: &str, ask: bool) {
     let home = Home::new();
     let repo = home.dir.path().join("project");
     std::fs::create_dir(&repo).unwrap();
-    assert!(std::process::Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(&repo)
-        .status()
-        .unwrap()
-        .success());
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Tamma Test"],
+        &["config", "user.email", "test@example.invalid"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
     let prediction = Arc::new(Prediction {
         ask,
         calls: AtomicUsize::new(0),
