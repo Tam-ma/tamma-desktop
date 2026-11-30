@@ -24,7 +24,10 @@
     return () => clearInterval(id);
   });
   $effect(() => {
-    if (daemon.connection.phase === "connected") void daemon.refreshDecisions().catch(() => {});
+    if (daemon.connection.phase === "connected") {
+      void daemon.refreshDecisions().catch(() => {});
+      void daemon.refreshTasks().catch(() => {});
+    }
   });
 
   const inFilter = $derived(daemon.state.decisions.filter((d) => filter === "all" || d.status === filter));
@@ -71,7 +74,7 @@
     <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={() => ui.openRight("lawh")}><Icon name="panelRight" size={14} />{i18n.t("reading.openRight")}</button>
   </div>
 
-  {#if selected}
+  {#if selected && (selected.contentUrl || (selected.source !== "task" && !selected.id.startsWith("task-") && !selected.documentBody && !selected.documentId))}
     <div class="card p-3" data-testid="reading-content">
       <p class="mb-2 flex items-center gap-2 text-xs font-medium"><Icon name="book" size={13} class="text-faint" />{selected.title}</p>
       <LawhFrame contentUrl={selected.contentUrl} title={selected.title} />

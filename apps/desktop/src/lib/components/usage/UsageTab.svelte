@@ -5,6 +5,7 @@
   trend chart and the Model Breakdown table (click a row for the drawer).
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
@@ -31,7 +32,7 @@
 <div class="flex flex-col gap-4" data-testid="usage-tab">
   {#if records.length === 0}
     <div class="rounded-xl border border-dashed border-line p-6 text-center text-[13px] text-muted" data-testid="usage-empty">
-      No provider turns in this range{ui.usageEnv !== "all" ? ` on ${ui.usageEnv}` : ""}. Usage appears as PROVIDER_RUN.FINISH events arrive.
+      {ui.usageEnv !== "all" ? i18n.t("usage.emptyEnv", { env: ui.usageEnv }) : i18n.t("usage.empty")}
     </div>
   {/if}
 
@@ -81,7 +82,7 @@
         <div><p class="text-faint">Imputed</p><p class="font-semibold tabular-nums" data-testid="ledger-imputed">{fmtUsd(usage.ledger.imputedUsd)}</p><p class="text-2xs text-faint">subscription value used</p></div>
       </div>
     {:else}
-      <p class="text-xs text-faint">{usage.loading ? "Reading the ledger…" : "Ledger unavailable — Refresh to read provider.budget.status."}</p>
+      <p class="text-xs text-faint">{usage.loading ? "Reading the ledger…" : i18n.t("usage.ledgerUnavailable")}</p>
     {/if}
   </section>
 

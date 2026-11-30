@@ -671,4 +671,38 @@ export const ar: Record<MessageKey, string> = {
   "devices.revoke.confirm": "تأكيد الإلغاء",
   "devices.palette": "الإعدادات · الأجهزة (اقتران بهاتف)",
   "devices.dismissError": "إغلاق الخطأ",
+
+  "usage.defaultModel": "النموذج الافتراضي",
+  "usage.checkedJustNow": "تم التحقق للتو",
+  "usage.checkedAgo": "تم التحقق قبل {time}",
+  "usage.justNow": "للتو",
+  "usage.ago": "قبل {time}",
+  "usage.empty": "لا يوجد استخدام مسجّل في هذا النطاق بعد. تُحدَّث الإجماليات تلقائيًا بعد كل جولة.",
+  "usage.emptyEnv": "لا يوجد استخدام مسجّل في هذا النطاق على {env} بعد. تُحدَّث الإجماليات تلقائيًا بعد كل جولة.",
+  "usage.ledgerUnavailable": "لم تُحمَّل إجماليات الاستخدام بعد — اختر تحديث للتحقق.",
+
+  "approval.copy": "نسخ",
+  "approval.copied": "تم النسخ",
+  "approval.showFull": "عرض الأمر كاملًا",
+  "approval.collapse": "طيّ",
+
+  "tasks.emptyTitle": "لا توجد مهام متصلة بعد",
+  "tasks.emptyBody": "اربط Linear أو GitHub أو Jira في الموصّلات لمزامنة المهام هنا.",
+  "tasks.syncedFrom": "{count} {unit} · متزامنة من {sources}",
+  "tasks.countOnly": "{count} {unit}",
+  "tasks.issueSingular": "مهمة",
+  "tasks.issuePlural": "مهام",
+  "tasks.connectAction": "ربط متتبّع مهام",
+
+  "chat.chooseProvider": "اختر مزوّدًا",
+
+  "decision.feedbackLabel": "ما الذي ينبغي تغييره؟",
+  "decision.feedbackPlaceholder": "صف التعديل المطلوب قبل الإرسال…",
+  "decision.planLoading": "جارٍ تحميل التفاصيل…",
+  "decision.planSummary": "الملخّص",
+  "decision.planTasks": "الخطوات المخطّطة",
+  "decision.planFiles": "الملفات",
+  "decision.planTestIntent": "التحقق",
+  "decision.planDependsOn": "بعد",
+  "decision.notFound": "تعذّر العثور على هذا القرار.",
 };

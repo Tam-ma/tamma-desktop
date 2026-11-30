@@ -285,7 +285,8 @@ describe("Settings: one home, two levels", () => {
     ui.showSettings("appearance", "theme");
     const prefs = await screen.findByTestId("preferences");
     expect(within(prefs).getByRole("radiogroup", { name: "Theme" })).toBeInTheDocument();
-    expect(within(prefs).getByTestId("locale-ar")).toBeInTheDocument();
+    expect(within(prefs).getByTestId("locale-en")).toBeInTheDocument();
+    expect(within(prefs).queryByTestId("locale-ar")).toBeNull();
     expect(within(prefs).queryByTestId("prefs-panels")).toBeNull();
     expect(within(prefs).queryByTestId("verbosity-preview")).toBeNull();
     expect(within(prefs).queryByTestId("tamma-ai-panel")).toBeNull();

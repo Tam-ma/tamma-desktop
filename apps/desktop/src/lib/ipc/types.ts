@@ -61,6 +61,7 @@ export interface ShellInfo {
   eventChannel: string;
   closeBehavior: CloseBehavior;
   lifecycle: LifecycleState;
+  experimental?: string[];
 }
 
 /** Negotiated identity of a live tammad (mirrors `daemon_link::DaemonInfo`). */
@@ -376,6 +377,20 @@ export interface LawhDecision {
   workspace?: string;
   /** Underlying Lawh decision lifecycle state. */
   lawhStatus?: "open" | "answered" | "stale" | "withdrawn";
+  /** Origin of this decision: `"task"` (workflow gate via `task.respond`) or `"lawh"`. */
+  source?: "lawh" | "task";
+  /** Workflow task gate kind when `source === "task"`. */
+  taskKind?: "acceptance" | "clarification" | "action" | "escalation";
+  /** Workflow task revision for `task.respond` compare-and-swap. */
+  taskRevision?: number;
+  /** Workflow id associated with a task item. */
+  workflowId?: string;
+  /** Document id attached to a document-acceptance task. */
+  documentId?: string | null;
+  /** Document type wire key (e.g. `"plan"`, `"test-plan"`). */
+  documentType?: string | null;
+  /** Document body rendered directly inside the decision view. */
+  documentBody?: Record<string, unknown> | null;
 }
 
 // -- Policy (D6-2) -------------------------------------------------------------

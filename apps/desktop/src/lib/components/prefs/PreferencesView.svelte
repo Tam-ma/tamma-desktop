@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import { ANNOUNCE_FAMILIES, announcer, VERBOSITIES, type AnnounceFamily, type Verbosity } from "../../a11y/announcer.svelte";
-  import { i18n, LOCALES, type Locale } from "../../i18n/i18n.svelte";
+  import { i18n, type Locale } from "../../i18n/i18n.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
   import { onMount } from "svelte";
   import { daemon } from "../../stores/daemon.svelte";
@@ -90,7 +90,7 @@
     <h2 id="prefs-lang" class="text-[13px] font-semibold">{i18n.t("prefs.language")}</h2>
     <p class="text-xs text-muted">{i18n.t("prefs.languageBody")}</p>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.language")}>
-      {#each LOCALES as l (l)}
+      {#each i18n.availableLocales as l (l)}
         <button type="button" role="radio" aria-checked={i18n.locale === l} lang={l} onclick={() => i18n.setLocale(l as Locale)} data-testid="locale-{l}">{i18n.t(`prefs.lang.${l}`)}</button>
       {/each}
     </div>

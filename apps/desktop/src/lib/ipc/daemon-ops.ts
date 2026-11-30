@@ -108,9 +108,12 @@ export type DaemonOp =
   | { op: "import_legacy"; archive_path: string; dry_run?: boolean }
   | { op: "import_status"; import_id?: string }
   | { op: "import_reauth_complete"; requirement_id: string }
-  // D6-3 document lineage
+  // D6-3 document lineage & task gates
+  | { op: "document_get"; document_id: string }
   | { op: "document_list"; issue_id?: string; workflow_id?: string; document_type?: string; limit?: number }
   | { op: "document_lineage"; document_id?: string; issue_id?: string }
+  | { op: "task_inbox"; state?: "pending" | "resolved" | "cancelled" | "all"; workflow_id?: string; limit?: number }
+  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate"; feedback?: string; reason?: string; wait?: boolean }
   // D8-6 connectors, branch stacks and document publishing
   | { op: "connector_account_list"; kind?: string }
   | { op: "connector_account_status"; account_id: string; probe?: boolean }

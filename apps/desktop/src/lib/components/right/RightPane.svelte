@@ -216,7 +216,9 @@
       <div class="flex flex-col gap-3">
         {#if projectDecisions[0]}
           {@const top = projectDecisions[0]}
-          <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
+          {#if top.contentUrl || (top.source !== "task" && !top.id.startsWith("task-") && !top.documentBody && !top.documentId)}
+            <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
+          {/if}
         {/if}
         {#each projectDecisions as d (d.id)}
           <DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} />

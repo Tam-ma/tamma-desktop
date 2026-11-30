@@ -29,8 +29,9 @@ import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
-import { arr, b, obj, type DaemonOp } from "../ipc/daemon-ops";
+import { arr, b, n, obj, s, sOrNull, type DaemonOp } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
+import { providerLabel } from "../usage/model";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AgentMessagingSettings,
@@ -70,6 +71,7 @@ export interface DecisionAnswerResult {
 
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
+  chatProvider = $state<string | null>(null);
   state = $state<DaemonState>(initialDaemonState());
   connection = $state<ConnectionState>({
     phase: "idle",
@@ -128,6 +130,7 @@ export class DaemonStore {
     this.starting = (async () => {
       try {
         const info = await transport.connect();
+        if (info.experimental) i18n.setExperimental(info.experimental);
         this.connection.source = info.source;
         this.connection.native = info.native;
         this.connection.note = info.note;
@@ -145,8 +148,13 @@ export class DaemonStore {
         this.unsubscribe = await transport.subscribe((e) => this.batcher.push(e));
         this.subscriptionCount += 1;
         this.connection.phase = "connected";
-        if (info.daemonStatus?.connected && info.daemonStatus.daemon?.features.includes("workflows")) {
+        const features = info.daemonStatus?.connected ? (info.daemonStatus.daemon?.features ?? []) : [];
+        if (features.includes("workflows")) {
           await this.readAutonomy().catch(e => { this.policyReadError = toTransportError(e).message; });
+          void this.refreshTasks().catch(() => {});
+        }
+        if (features.includes("providers")) {
+          void this.loadChatProvider().catch(() => {});
         }
       } catch (e) {
         this.connection.phase = "error";
@@ -525,10 +533,204 @@ export class DaemonStore {
     return list;
   }
 
+  private isTaskDecision(decisionId: string, current?: LawhDecision): boolean {
+    return current?.source === "task" || decisionId.startsWith("task-");
+  }
+
+  /** Resolves the provider that will handle chat turns from routing + registered accounts. */
+  async loadChatProvider(): Promise<string | null> {
+    const [accountsRaw, orderRaw] = await Promise.all([
+      this.call({ op: "provider_account_list" }).catch(() => null),
+      this.call({ op: "routing_order_get", role: "orchestrator" }).catch(() => null),
+    ]);
+    const accounts = arr(obj(accountsRaw)["accounts"]).map(obj);
+    const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
+    const formatAccount = (a: Record<string, unknown>, model?: string | null): string => {
+      const display = sOrNull(a["display_name"]);
+      const driver = sOrNull(a["driver"]) ?? sOrNull(a["vendor"]) ?? "";
+      const acct = sOrNull(a["account"]);
+      const base = display ?? (driver ? providerLabel(driver) : s(a["instance_id"]));
+      const parts = [base];
+      if (acct && acct !== base) parts.push(acct);
+      else if (model) parts.push(model);
+      return parts.join(" ").trim();
+    };
+    const entries = arr(obj(obj(orderRaw)["chain"])["entries"]).map(obj);
+    for (const entry of entries) {
+      const id = sOrNull(entry["instance_id"]);
+      if (!id) continue;
+      const acct = enabled.find((a) => a["instance_id"] === id);
+      if (acct) {
+        const label = formatAccount(acct, sOrNull(entry["model"]));
+        this.chatProvider = label || null;
+        return this.chatProvider;
+      }
+    }
+    const first = enabled[0];
+    this.chatProvider = first ? formatAccount(first) || null : null;
+    return this.chatProvider;
+  }
+
+  private normalizeTaskItem(raw: unknown, existing?: LawhDecision): LawhDecision | null {
+    const o = obj(raw);
+    const id = sOrNull(o["task_id"]);
+    if (!id) return null;
+    const kind = sOrNull(o["kind"]);
+    const taskKind =
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation"
+        ? kind
+        : existing?.taskKind;
+    const state = s(o["state"], "pending");
+    const response = obj(o["response"]);
+    const decidedOption = sOrNull(response["decision"]);
+    const subject = obj(o["subject"]);
+    const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : null;
+    const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
+    const options =
+      existing?.options.length
+        ? existing.options
+        : [
+            ...(taskKind === "escalation" ? [] : [{ id: "accept", label: "Accept", votes: 0, recommended: true }]),
+            { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
+            { id: "reject", label: "Reject", votes: 0, recommended: false },
+            { id: "escalate", label: "Escalate", votes: 0, recommended: false },
+          ];
+    const createdAt = Date.parse(s(o["created_at"]));
+    return {
+      id,
+      projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
+      title: sOrNull(o["title"]) ?? existing?.title ?? id,
+      summary: sOrNull(o["summary"]) ?? existing?.summary ?? "",
+      url: existing?.url ?? "",
+      status: state === "pending" ? "pending" : "decided",
+      at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,
+      severity: s(o["severity"]) === "always_escalate" ? "always_escalate" : (existing?.severity ?? "normal"),
+      options,
+      myVote: existing?.myVote ?? null,
+      lockedOption: state !== "pending" ? (decidedOption ?? existing?.lockedOption ?? null) : null,
+      source: "task",
+      ...(taskKind ? { taskKind } : {}),
+      taskRevision: revision,
+      ...(sOrNull(o["workflow_id"]) ? { workflowId: s(o["workflow_id"]) } : existing?.workflowId ? { workflowId: existing.workflowId } : {}),
+      ...(docId ? { documentId: docId } : existing?.documentId ? { documentId: existing.documentId } : {}),
+      ...(existing?.documentType ? { documentType: existing.documentType } : {}),
+      ...(existing?.documentBody ? { documentBody: existing.documentBody } : {}),
+    };
+  }
+
+  /** Loads confirmed workflow task items (`task.inbox`). */
+  async refreshTasks(opts: { state?: "pending" | "resolved" | "cancelled" | "all"; workflowId?: string } = {}): Promise<LawhDecision[]> {
+    const raw = await this.request("daemon_call", {
+      op: {
+        op: "task_inbox",
+        state: opts.state ?? "all",
+        ...(opts.workflowId ? { workflow_id: opts.workflowId } : {}),
+        limit: 200,
+      },
+    });
+    const out: LawhDecision[] = [];
+    for (const row of arr(obj(raw)["tasks"])) {
+      const id = sOrNull(obj(row)["task_id"]);
+      const existing = id ? this.state.decisions.find((d) => d.id === id) : undefined;
+      const normalized = this.normalizeTaskItem(row, existing);
+      if (normalized) {
+        this.upsertConfirmedDecision(normalized);
+        out.push(normalized);
+      }
+    }
+    return out;
+  }
+
+  /** Loads the underlying document body for a document-acceptance task decision. */
+  async loadDecisionDocument(decisionId: string): Promise<Record<string, unknown> | null> {
+    let current = this.state.decisions.find((d) => d.id === decisionId);
+    if (current?.documentBody) return current.documentBody;
+    if ((!current || !current.documentId) && this.isTaskDecision(decisionId, current)) {
+      await this.refreshTasks().catch(() => {});
+      current = this.state.decisions.find((d) => d.id === decisionId);
+    }
+    const docId = current?.documentId;
+    if (!current || !docId) return null;
+    const raw = await this.request("daemon_call", { op: { op: "document_get", document_id: docId } });
+    const env = obj(obj(raw)["envelope"]);
+    const body = env["body"];
+    if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+    const bodyObj = body as Record<string, unknown>;
+    const docType = sOrNull(env["documentType"]) ?? sOrNull(env["document_type"]) ?? current.documentType ?? null;
+    this.upsertConfirmedDecision({
+      ...current,
+      documentBody: bodyObj,
+      ...(docType ? { documentType: docType } : {}),
+    });
+    return bodyObj;
+  }
+
+  private async answerTaskDecision(
+    decisionId: string,
+    optionId: string,
+    opts: { notes?: string; idempotencyKey?: string },
+  ): Promise<DecisionAnswerResult> {
+    const valid = optionId === "accept" || optionId === "request_revision" || optionId === "reject" || optionId === "escalate";
+    if (!valid) {
+      return { state: "denied", code: "TASK.INVALID_OPTION", reason: i18n.t("decision.notRecorded", { state: "denied" }) };
+    }
+    let current = this.state.decisions.find((d) => d.id === decisionId);
+    if (!current || current.taskRevision === undefined) {
+      try {
+        await this.refreshTasks();
+      } catch (e) {
+        const t = toTransportError(e);
+        return { state: t.code === "DAEMON.CLOSED" || t.code === "DAEMON.TIMEOUT" || t.code === "DAEMON.IO" ? "unknown" : "denied", code: t.code, reason: t.message };
+      }
+      current = this.state.decisions.find((d) => d.id === decisionId);
+    }
+    if (!current || current.taskRevision === undefined) {
+      return { state: "denied", code: "TASK.NOT_FOUND", reason: i18n.t("decision.notFound") };
+    }
+    const note = opts.notes?.trim() ? opts.notes.trim() : undefined;
+    try {
+      const raw = await this.request("daemon_call", {
+        op: {
+          op: "task_respond",
+          task_id: decisionId,
+          expected_revision: current.taskRevision,
+          response: optionId,
+          ...(opts.idempotencyKey ? { command_id: opts.idempotencyKey } : {}),
+          ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
+        },
+      });
+      const confirmedTask = obj(raw)["task"];
+      const confirmed =
+        (confirmedTask ? this.normalizeTaskItem(confirmedTask, current) : null) ?? {
+          ...current,
+          status: optionId === "escalate" ? "pending" : "decided",
+          lockedOption: optionId === "escalate" ? null : optionId,
+          taskRevision: current.taskRevision + 1,
+        };
+      this.upsertConfirmedDecision(confirmed);
+      return {
+        state: "committed",
+        settled: optionId !== "escalate",
+        decision: confirmed,
+      };
+    } catch (e) {
+      const t = toTransportError(e);
+      if (t.code === "DAEMON.CONFLICT") {
+        await this.refreshTasks().catch(() => {});
+        return { state: "conflict", code: t.code, reason: t.message };
+      }
+      if (t.code === "DAEMON.CLOSED" || t.code === "DAEMON.TIMEOUT" || t.code === "DAEMON.IO") {
+        return { state: "unknown", code: t.code, reason: t.message };
+      }
+      return { state: "denied", code: t.code, reason: t.message };
+    }
+  }
+
   /**
-   * Submits a human answer to `tamma-lawh` via `lawh.decision_answer` (CAS on revision +
-   * expected_seq). Never updates UI state optimistically — counts, `myVote`, and settled
-   * status update strictly from the daemon's confirmed response or events.
+   * Submits a human answer: workflow task items route through `task.respond`, while
+   * Reading Room decisions route through `lawh.decision_answer` (CAS on revision +
+   * expected_seq). Never updates UI state optimistically — confirmed state comes
+   * strictly from the daemon's response or events.
    */
   async answerDecision(
     decisionId: string,
@@ -536,6 +738,9 @@ export class DaemonStore {
     opts: { notes?: string; idempotencyKey?: string } = {},
   ): Promise<DecisionAnswerResult> {
     let current = this.state.decisions.find((d) => d.id === decisionId);
+    if (this.isTaskDecision(decisionId, current)) {
+      return this.answerTaskDecision(decisionId, optionId, opts);
+    }
     if (!current || current.revision === undefined || current.answerSeq === undefined) {
       try {
         await this.refreshDecisions();
@@ -546,7 +751,7 @@ export class DaemonStore {
       current = this.state.decisions.find((d) => d.id === decisionId);
     }
     if (!current || current.revision === undefined || current.answerSeq === undefined) {
-      return { state: "denied", code: "LAWH.NOT_FOUND", reason: "This decision was not found in the local Reading Room." };
+      return { state: "denied", code: "LAWH.NOT_FOUND", reason: i18n.t("decision.notFound") };
     }
     try {
       const raw = await this.request("daemon_call", {
@@ -612,6 +817,7 @@ export class DaemonStore {
     this.choices = choices;
     this.configGeneration = Number(obj(resolved)["generation"]);
     this.state.config = config;
+    void this.loadChatProvider().catch(() => {});
   }
 
   async applyConfig(config: StudioConfig, revision: number, editorText: string): Promise<void> {

@@ -28,8 +28,21 @@
   let menuDismissed = $state(false);
   let box = $state<HTMLTextAreaElement | null>(null);
 
+  const clean = (v: string | null | undefined): string => {
+    const t = v?.trim() ?? "";
+    return t === "" || t === "—" || t === "-" ? "" : t;
+  };
   const quota = $derived(daemon.state.quota);
-  const providerLabel = $derived(`${quota.provider} ${quota.account}`.trim());
+  const providerLabel = $derived.by(() => {
+    const qp = clean(quota.provider);
+    if (qp) return [qp, clean(quota.account)].filter(Boolean).join(" ");
+    const active = daemon.activeAccount;
+    if (active) {
+      const ap = clean(active.provider);
+      if (ap) return [ap, clean(active.account)].filter(Boolean).join(" ");
+    }
+    return clean(daemon.chatProvider);
+  });
 
   // Grow with the text. Skipped where there is no layout to measure.
   function fit(): void {
@@ -195,7 +208,7 @@
           data-testid="composer-provider"
           onclick={() => ui.showSettings("providers", "accounts")}
         >
-          <Icon name="cpu" size={13} class="shrink-0" /><span class="truncate">{providerLabel || "Choose a provider"}</span>
+          <Icon name="cpu" size={13} class="shrink-0" /><span class="truncate">{providerLabel || i18n.t("chat.chooseProvider")}</span>
         </button>
         {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
         <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>

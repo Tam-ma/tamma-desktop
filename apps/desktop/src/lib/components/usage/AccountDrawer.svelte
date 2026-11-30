@@ -5,7 +5,8 @@
 -->
 <script lang="ts">
   import { Dialog } from "bits-ui";
-  import { formatCountdown, type LimitAccount } from "../../usage/limits";
+  import { i18n } from "../../i18n/i18n.svelte";
+  import { formatCountdown, formatElapsed, type LimitAccount } from "../../usage/limits";
   import { providerLabel } from "../../usage/model";
   import { usage } from "../../stores/usage.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -47,7 +48,7 @@
             <dt class="text-faint">Signed in via</dt><dd>{account.authProfile}</dd>
             <dt class="text-faint">Environment</dt><dd>{account.environment}</dd>
             <dt class="text-faint">Status</dt><dd>{account.status}{account.stale ? " · stale" : ""}</dd>
-            <dt class="text-faint">Checked</dt><dd>{account.checkedAt ? `${formatCountdown(now - account.checkedAt)} ago` : "never"}</dd>
+            <dt class="text-faint">Checked</dt><dd>{#if account.checkedAt}{@const elapsed = formatElapsed(now - account.checkedAt)}{elapsed ? i18n.t("usage.ago", { time: elapsed }) : i18n.t("usage.justNow")}{:else}never{/if}</dd>
           </dl>
           <h4 class="eyebrow mt-4 mb-1.5">Windows</h4>
           <ul class="flex flex-col gap-1">

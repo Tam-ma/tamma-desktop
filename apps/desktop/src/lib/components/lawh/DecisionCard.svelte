@@ -17,34 +17,48 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import DocumentPreview from "./DocumentPreview.svelte";
 
   let { decision, compact = false, highlighted = false }: { decision: LawhDecision; compact?: boolean; highlighted?: boolean } = $props();
 
   let busy = $state(false);
   let draft = $state<string | null>(null);
+  let feedback = $state("");
   let error = $state<string | null>(null);
   let conflict = $state<string | null>(null);
   let ack = $state(false);
   let askConflict = $state<number | null>(null);
   const total = $derived(decision.options.reduce((n, o) => n + o.votes, 0));
   const locked = $derived(decision.lockedOption !== null || decision.lawhStatus === "withdrawn");
+  const isTask = $derived(decision.source === "task" || decision.id.startsWith("task-"));
   const selected = $derived(draft ?? decision.myVote);
+  const needsFeedback = $derived(isTask && selected === "request_revision");
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const quorum = $derived(decision.quorum ?? 1);
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
   const willSettle = $derived(
-    quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
+    isTask ? selected !== "escalate" : quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
   );
   const canSubmit = $derived(
     !locked &&
       selected !== null &&
       (decision.severity !== "always_escalate" || ack) &&
+      (!needsFeedback || feedback.trim().length > 0) &&
       !busy &&
       !(decision.myVote !== null && selected === decision.myVote),
   );
   const flags = $derived(reversible.flagsOf(decision.id));
   const snoozed = $derived(reversible.isSnoozed(decision.id));
+
+  $effect(() => {
+    if (locked) {
+      error = null;
+      conflict = null;
+      draft = null;
+      feedback = "";
+    }
+  });
 
   function choose(optionId: string): void {
     if (locked || busy) return;
@@ -58,9 +72,11 @@
     error = null;
     conflict = null;
     try {
-      const r = await daemon.answerDecision(decision.id, optionId);
+      const notes = feedback.trim();
+      const r = await daemon.answerDecision(decision.id, optionId, notes ? { notes } : {});
       if (r.state === "committed") {
         draft = null;
+        feedback = "";
         if (r.settled) {
           announcer.announce("decision", { title: decision.title, state: i18n.t("decision.locked") });
         }
@@ -133,7 +149,10 @@
   </div>
   <h3 id="decision-title-{decision.id}" class="mt-2 text-sm leading-snug font-semibold">{decision.title}</h3>
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
-  {#if decision.summary && !compact}<p class="mt-1 text-muted">{decision.summary}</p>{/if}
+  {#if decision.summary && (!compact || isTask)}<p class="mt-1 text-muted">{decision.summary}</p>{/if}
+  {#if decision.documentBody || decision.documentId}
+    <DocumentPreview {decision} maxHeight={compact ? "14rem" : "22rem"} />
+  {/if}
 
   {#if askConflict !== null}
     <div class="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-2" data-testid="pin-snooze-conflict">
@@ -189,6 +208,19 @@
   {/if}
 
   {#if !locked && decision.options.length}
+    {#if needsFeedback}
+      <label class="mt-3 flex flex-col gap-1 text-2xs text-muted">
+        <span>{i18n.t("decision.feedbackLabel")}</span>
+        <textarea
+          rows="2"
+          class="field w-full resize-y text-xs"
+          placeholder={i18n.t("decision.feedbackPlaceholder")}
+          bind:value={feedback}
+          disabled={busy}
+          data-testid="decision-feedback"
+        ></textarea>
+      </label>
+    {/if}
     {#if decision.severity === "always_escalate"}
       <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
         <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
@@ -210,6 +242,6 @@
       </button>
     </div>
   {/if}
-  {#if conflict}<p class="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-danger" role="alert" data-testid="decision-conflict">{conflict}</p>{/if}
-  {#if error}<p class="mt-2 text-danger" role="alert">{error}</p>{/if}
+  {#if !locked && conflict}<p class="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-danger" role="alert" data-testid="decision-conflict">{conflict}</p>{/if}
+  {#if !locked && error}<p class="mt-2 text-danger" role="alert" data-testid="decision-error">{error}</p>{/if}
 </article>

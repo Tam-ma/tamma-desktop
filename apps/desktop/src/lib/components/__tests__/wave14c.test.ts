@@ -107,11 +107,16 @@ describe("Wave 14C Tamma AI panel", () => {
   });
 
   it("renders in Arabic (RTL) with translated mode labels", async () => {
+    i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
-    render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByRole("radio", { name: "على هذا الحاسوب" })).toBeInTheDocument());
-    expect(document.documentElement.dir).toBe("rtl");
-    i18n.setLocale("en");
+    try {
+      render(TammaAiPanel);
+      await waitFor(() => expect(screen.getByRole("radio", { name: "على هذا الحاسوب" })).toBeInTheDocument());
+      expect(document.documentElement.dir).toBe("rtl");
+    } finally {
+      i18n.setExperimental([]);
+      i18n.setLocale("en");
+    }
   });
 
   it("shows the mode pill in the status bar and opens preferences", async () => {
