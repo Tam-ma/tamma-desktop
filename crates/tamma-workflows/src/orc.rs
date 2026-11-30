@@ -533,7 +533,12 @@ impl Workflows {
             return Ok(previous);
         }
         let prompt = self.orc_prompt(&project, &text)?;
+        let cwd = self.read(|c| Ok(c.query_row(
+            "SELECT json_extract(params, '$.repo_path') FROM workflows WHERE project_id = ?1 AND json_extract(params, '$.repo_path') IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+            [&project], |r| r.get::<_, String>(0),
+        ).optional()?))?.map(std::path::PathBuf::from);
         let req = ChatRequest {
+            cwd,
             message_id: message_id.clone(),
             project_id: project.clone(),
             prompt,

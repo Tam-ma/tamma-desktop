@@ -485,6 +485,19 @@ impl Workflows {
                 ));
             }
         }
+        let repo_path = p
+            .repo_path
+            .as_ref()
+            .map(|raw| {
+                let path = PathBuf::from(raw)
+                    .canonicalize()
+                    .map_err(|e| WorkflowError::invalid(format!("invalid repository: {e}")))?;
+                if !path.is_dir() {
+                    return Err(WorkflowError::invalid("repository must be a directory"));
+                }
+                Ok(path)
+            })
+            .transpose()?;
         let now = self.now();
         let (workflow_id, replay) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
@@ -496,7 +509,7 @@ impl Workflows {
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
             let params = json!({
-                "repo_id": p.repo_id, "repo_path": p.repo_path, "base_ref": p.base_ref,
+                "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal,
             });
@@ -948,7 +961,18 @@ impl Workflows {
         if let Some(c) = self.stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)? {
             extra.push(format!("Clarifications: {c}"));
         }
+        let mut cwd = wf.params["repo_path"].as_str().map(PathBuf::from);
+        if let (Some(ws), Some(id)) = (
+            &self.cfg.ports.workspace,
+            wf.outputs.values().find_map(|s| s["worktree_id"].as_str()),
+        ) {
+            cwd = Some(
+                ws.active_path(id)
+                    .map_err(|e| WorkflowError::conflict(e.to_string()))?,
+            );
+        }
         Ok(StageCtx {
+            cwd,
             workflow_id: wf.workflow_id.clone(),
             issue_id: wf.issue_id.clone(),
             project_id: wf.project_id.clone(),

@@ -91,6 +91,7 @@ fn yes() -> bool {
 impl TurnStartSpec {
     fn turn_spec(&self) -> TurnSpec {
         TurnSpec {
+            cwd: None,
             workflow_id: self.workflow_id.clone(),
             input: self.input.clone(),
             project_id: self.project_id.clone(),

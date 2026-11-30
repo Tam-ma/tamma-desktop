@@ -91,6 +91,8 @@ impl Subject {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequest {
     #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
     pub sub_thread_id: String,
     /// Stable operation id: retries of the same logical turn reuse it.
     pub op_id: String,
@@ -212,7 +214,7 @@ impl HubAgent {
 
 impl Agent for HubAgent {
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
-        let spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id,
             "input": req.render_prompt(),
             "project_id": req.project_id,
@@ -223,6 +225,7 @@ impl Agent for HubAgent {
             "max_output_tokens": 8192,
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.cwd = req.cwd.clone();
         let v = self
             .turns
             .run_owned(&self.hub, spec, Some(&req.sub_thread_id), None)
@@ -720,6 +723,8 @@ impl Forge for RecordingForge {
 /// One orchestrator chat turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
     pub message_id: String,
     pub project_id: String,
     /// Bounded, grounded prompt (status context + toolset + the user's text).
@@ -771,7 +776,7 @@ impl HubChat {
 
 impl ChatModel for HubChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
-        let spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": format!("orc-{}", req.project_id),
             "input": req.prompt,
             "project_id": req.project_id,
@@ -782,6 +787,7 @@ impl ChatModel for HubChat {
             "max_output_tokens": 4096,
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.cwd = req.cwd.clone();
         let v = self
             .turns
             .run_owned(&self.hub, spec, None, None)
