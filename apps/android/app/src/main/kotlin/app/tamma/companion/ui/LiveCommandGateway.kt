@@ -112,17 +112,26 @@ class LiveCommandGateway(
             "orc.steer" to params
         }
         CommandKind.DecisionRespond -> {
-            val response = when (command.payload["action"]) {
-                "reject" -> DecisionResponse.Reject(command.payload["note"])
-                "vote" -> DecisionResponse.Vote(command.payload["optionId"].orEmpty())
-                else -> DecisionResponse.Approve
+            val params = if (command.payload["action"] == "request_revision") {
+                DaemonProjections.taskRespondRequestChangesParams(
+                    taskId = command.payload["decisionId"].orEmpty(),
+                    expectedRevision = command.expectedRevision ?: 1L,
+                    commandId = command.commandId,
+                    feedback = command.payload["note"].orEmpty(),
+                )
+            } else {
+                val response = when (command.payload["action"]) {
+                    "reject" -> DecisionResponse.Reject(command.payload["note"])
+                    "vote" -> DecisionResponse.Vote(command.payload["optionId"].orEmpty())
+                    else -> DecisionResponse.Approve
+                }
+                DaemonProjections.taskRespondParams(
+                    taskId = command.payload["decisionId"].orEmpty(),
+                    expectedRevision = command.expectedRevision ?: 1L,
+                    commandId = command.commandId,
+                    response = response,
+                )
             }
-            val params = DaemonProjections.taskRespondParams(
-                taskId = command.payload["decisionId"].orEmpty(),
-                expectedRevision = command.expectedRevision ?: 1L,
-                commandId = command.commandId,
-                response = response,
-            )
             "task.respond" to params
         }
         CommandKind.WorkflowStop -> {

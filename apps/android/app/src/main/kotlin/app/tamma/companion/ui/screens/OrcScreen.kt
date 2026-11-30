@@ -9,31 +9,43 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.tamma.companion.R
+import app.tamma.companion.domain.contract.CompanionSurface
 import app.tamma.companion.domain.surfaces.AutonomyDial
 import app.tamma.companion.domain.surfaces.ComposerMode
 import app.tamma.companion.domain.surfaces.PromptSource
@@ -42,10 +54,12 @@ import app.tamma.companion.domain.surfaces.SubThreadStatus
 import app.tamma.companion.domain.surfaces.VoicePromptState
 import app.tamma.companion.ui.CompanionViewModel
 import app.tamma.companion.ui.icons.TammaIcons
+import app.tamma.companion.ui.theme.QuietStudio
 
 @Composable
 fun OrcThreadList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     vm.version
+    val palette = QuietStudio.statusPalette()
     LazyColumn(modifier.fillMaxSize()) {
         item { SectionHeader("orc · ${vm.route.label}") }
         if (vm.orc.threads.isEmpty()) {
@@ -55,45 +69,191 @@ fun OrcThreadList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
         }
         items(vm.orc.threads, key = { it.id }) { t ->
             val needs = t.subThreads.count { it.status == SubThreadStatus.NeedsIntervention }
-            QuietCard(Modifier.clickable { vm.selectThread(t.projectId, t.id) }) {
-                Text("orc · ${t.projectName}", style = MaterialTheme.typography.titleMedium)
-                Text(t.messages.lastOrNull()?.text ?: "No messages yet", maxLines = 2, style = MaterialTheme.typography.bodyMedium)
-                if (needs > 0) Chip("$needs need you", emphasis = true)
+            val selected = vm.session.threadId == t.id
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .clickable { vm.selectThread(t.projectId, t.id) },
+                shape = RoundedCornerShape(16.dp),
+                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
+            ) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("orc", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        when {
+                            needs > 0 -> Text(stringResource(R.string.status_input), style = MaterialTheme.typography.labelMedium, color = palette.input)
+                            t.activeTurnId != null -> Text(stringResource(R.string.status_working), style = MaterialTheme.typography.labelMedium, color = palette.working)
+                            else -> Unit
+                        }
+                    }
+                    Text(t.projectName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        t.messages.lastOrNull()?.text ?: "No messages yet",
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "${t.projectId} · ${vm.pairedHostLabel}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
 }
 
-/** Glanceable transcript (upper pane in tabletop). */
+/**
+ * Glanceable transcript (upper pane in tabletop):
+ * - Header with `project · workstation` monospace subtitle + compact action capsule (Diff, Workflows; zero PTY).
+ * - User messages in trailing rounded grey bubbles; agent (`orc`) replies as plain text on the canvas
+ *   with a collapsible "Worked · N steps" disclosure when sub-threads are present.
+ */
 @Composable
 fun OrcTranscript(vm: CompanionViewModel, threadId: String, modifier: Modifier = Modifier) {
     vm.version
     val thread = vm.orc.threads.firstOrNull { it.id == threadId } ?: return
+    var workedExpanded by rememberSaveable(threadId) { mutableStateOf(false) }
+    val msgs = vm.orc.messages(thread)
+    val firstOrcIndex = msgs.indexOfFirst { it.role == Role.Orc }
+
     LazyColumn(modifier.fillMaxSize()) {
-        item { SectionHeader("orc · ${thread.projectName}") }
-        items(vm.orc.messages(thread), key = { it.key }) { m ->
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-                Text(if (m.role == Role.Orc) "orc" else "you", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                Text(m.text, style = MaterialTheme.typography.bodyMedium)
-                m.delivery?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            }
-        }
         item {
-            TextButton(onClick = { vm.mutate { vm.orc.toggleSubThreads(thread.id) } }) {
-                Text("${stringResource(R.string.subthreads_toggle)}: ${vm.orc.summaryLine(thread)}")
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(thread.projectName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "${thread.projectId} · ${vm.pairedHostLabel}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                // Compact action capsule: Diff & Workflows only (zero terminal / zero PTY).
+                Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
+                    Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val wf = vm.workflows.workflows.firstOrNull()
+                        IconButton(
+                            onClick = {
+                                if (wf != null) vm.openDiff(wf.id, wf.phase) else vm.select(CompanionSurface.Workflows)
+                            },
+                        ) {
+                            Icon(TammaIcons.Diff, contentDescription = stringResource(R.string.orc_open_diff), modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(onClick = { vm.select(CompanionSurface.Workflows) }) {
+                            Icon(TammaIcons.Workflows, contentDescription = stringResource(R.string.orc_open_workflows), modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+        }
+
+        items(msgs.size, key = { msgs[it].key }) { idx ->
+            val m = msgs[idx]
+            if (m.role == Role.User) {
+                // Trailing rounded grey user bubble (mirrors automatically in Arabic RTL).
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.End,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.widthIn(max = 320.dp),
+                    ) {
+                        Text(
+                            m.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
+                    m.delivery?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 3.dp, end = 4.dp),
+                        )
+                    }
+                }
+            } else {
+                // Plain agent text directly on the canvas (no bubble), preceded by collapsible "Worked" when sub-threads exist.
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (idx == firstOrcIndex && thread.subThreads.isNotEmpty()) {
+                        Row(
+                            Modifier
+                                .clickable {
+                                    workedExpanded = !workedExpanded
+                                    vm.mutate { vm.orc.toggleSubThreads(thread.id) }
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                stringResource(R.string.orc_worked_steps, thread.subThreads.size),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Icon(
+                                if (workedExpanded) TammaIcons.ChevronDown else TammaIcons.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    Text(m.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onBackground)
+                }
             }
         }
-        items(vm.orc.visibleSubThreads(thread), key = { "sub-" + it.id }) { s ->
-            QuietCard(escalated = s.status == SubThreadStatus.NeedsIntervention) {
-                Text(s.title, style = MaterialTheme.typography.titleMedium)
-                Text(s.summary, style = MaterialTheme.typography.bodyMedium)
-                s.question?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary) }
+
+        if (thread.subThreads.isNotEmpty()) {
+            val visibleSubs = vm.orc.visibleSubThreads(thread)
+            items(visibleSubs, key = { "sub-" + it.id }) { s ->
+                QuietCard(escalated = s.status == SubThreadStatus.NeedsIntervention) {
+                    Text(s.title, style = MaterialTheme.typography.titleMedium)
+                    Text(s.summary, style = MaterialTheme.typography.bodyMedium)
+                    s.question?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary) }
+                }
             }
         }
     }
 }
 
-/** Full thread: transcript plus controls (compact / dual-pane detail). */
+/** Optional right-hand inspector pane for `orc` on wide screens (sub-threads & autonomy). */
+@Composable
+fun OrcInspector(vm: CompanionViewModel, threadId: String, modifier: Modifier = Modifier) {
+    vm.version
+    val thread = vm.orc.threads.firstOrNull { it.id == threadId } ?: return
+    LazyColumn(modifier.fillMaxSize().padding(vertical = 8.dp)) {
+        item { SectionHeader(stringResource(R.string.subthreads_toggle)) }
+        if (thread.subThreads.isEmpty()) {
+            item { Text(vm.orc.summaryLine(thread), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        } else {
+            items(thread.subThreads, key = { "insp-sub-${it.id}" }) { s ->
+                QuietCard(escalated = s.status == SubThreadStatus.NeedsIntervention) {
+                    Text(s.title, style = MaterialTheme.typography.titleMedium)
+                    Text(s.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        item { SectionHeader(stringResource(R.string.dial_title)) }
+        item { AutonomyDialControl(vm) }
+    }
+}
+
+/** Full thread: transcript plus floating rounded composer (compact / dual-pane detail). */
 @Composable
 fun OrcThreadDetail(vm: CompanionViewModel, threadId: String, modifier: Modifier = Modifier) {
     Column(modifier.fillMaxSize()) {
@@ -102,13 +262,16 @@ fun OrcThreadDetail(vm: CompanionViewModel, threadId: String, modifier: Modifier
     }
 }
 
-/** Composer + quick steer + Autonomy Dial (lower pane in tabletop). */
+/** Floating composer + optional mode/quick-steer tray + Autonomy Dial. */
 @Composable
 fun OrcControls(vm: CompanionViewModel, threadId: String, modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        QuickSteerBar(vm, threadId)
-        OrcComposer(vm, threadId)
-        AutonomyDialControl(vm)
+    var toolsOpen by rememberSaveable(threadId) { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (toolsOpen) {
+            QuickSteerBar(vm, threadId)
+            AutonomyDialControl(vm)
+        }
+        OrcComposer(vm, threadId, onToggleTools = { toolsOpen = !toolsOpen })
     }
 }
 
@@ -117,75 +280,131 @@ fun QuickSteerBar(vm: CompanionViewModel, threadId: String) {
     vm.version
     val thread = vm.orc.threads.firstOrNull { it.id == threadId } ?: return
     val steerBlocked = vm.orc.steerUnavailableReason(thread)
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(stringResource(R.string.steer_bar), style = MaterialTheme.typography.labelMedium)
-        listOf("keep going", "pause after this step", "open a PR").forEach { phrase ->
-            AssistChip(
-                onClick = {
-                    vm.composerMode = ComposerMode.Steer
-                    vm.setDraft(phrase)
-                    vm.sendDraft()
-                },
-                label = { Text(phrase) },
-                enabled = steerBlocked == null,
-            )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        SingleChoiceSegmentedButtonRow {
+            ComposerMode.entries.forEachIndexed { i, mode ->
+                SegmentedButton(
+                    selected = vm.composerMode == mode,
+                    onClick = { vm.composerMode = mode },
+                    shape = SegmentedButtonDefaults.itemShape(i, ComposerMode.entries.size),
+                    enabled = mode == ComposerMode.Queue || steerBlocked == null,
+                ) { Text(stringResource(if (mode == ComposerMode.Queue) R.string.composer_mode_queue else R.string.composer_mode_steer)) }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.steer_bar), style = MaterialTheme.typography.labelMedium)
+            listOf("keep going", "pause after this step", "open a PR").forEach { phrase ->
+                AssistChip(
+                    onClick = {
+                        vm.composerMode = ComposerMode.Steer
+                        vm.setDraft(phrase)
+                        vm.sendDraft()
+                    },
+                    label = { Text(phrase) },
+                    enabled = steerBlocked == null,
+                )
+            }
         }
     }
 }
 
+/** Floating rounded composer: `+` (mode/tools), text field, hold-to-talk mic, round send button. */
 @Composable
-fun OrcComposer(vm: CompanionViewModel, threadId: String) {
+fun OrcComposer(vm: CompanionViewModel, threadId: String, onToggleTools: (() -> Unit)? = null) {
     vm.version
     val thread = vm.orc.threads.firstOrNull { it.id == threadId } ?: return
     val online = vm.route.online
-    SingleChoiceSegmentedButtonRow {
-        ComposerMode.entries.forEachIndexed { i, mode ->
-            SegmentedButton(
-                selected = vm.composerMode == mode,
-                onClick = { vm.composerMode = mode },
-                shape = SegmentedButtonDefaults.itemShape(i, ComposerMode.entries.size),
-                enabled = mode == ComposerMode.Queue || vm.orc.steerUnavailableReason(thread) == null,
-            ) { Text(stringResource(if (mode == ComposerMode.Queue) R.string.composer_mode_queue else R.string.composer_mode_steer)) }
-        }
-    }
     val voiceState = vm.voice.state
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-            value = (voiceState as? VoicePromptState.Review)?.text ?: vm.session.orcDraft,
-            onValueChange = { text ->
-                if (voiceState is VoicePromptState.Review) vm.mutate { vm.voice.edit(text) } else vm.setDraft(text)
-            },
-            placeholder = { Text(stringResource(R.string.composer_hint, thread.projectName)) },
-            supportingText = if (voiceState is VoicePromptState.Review) ({ Text(stringResource(R.string.voice_review)) }) else null,
-            modifier = Modifier.weight(1f),
-        )
-        // Push-to-talk: press records, release transcribes; the transcript is reviewed, never auto-sent.
-        Box(
-            Modifier
-                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                .semantics { contentDescription = "Hold to talk" }
-                .pointerInput(Unit) {
-                    detectTapGestures(onPress = {
-                        vm.mutate { vm.voice.press() }
-                        tryAwaitRelease()
-                        vm.mutate { vm.voice.release() }
-                    })
-                },
-            contentAlignment = Alignment.Center,
-        ) { Icon(TammaIcons.Mic, contentDescription = null) }
-        FilledIconButton(
-            onClick = {
-                val reviewed = vm.voice.confirm()
-                if (reviewed != null) {
-                    vm.setDraft(reviewed)
-                    vm.sendDraft(PromptSource.Voice)
-                } else {
-                    vm.sendDraft()
-                }
-            },
-            enabled = vm.session.orcDraft.isNotBlank() || voiceState is VoicePromptState.Review,
+    val currentText = (voiceState as? VoicePromptState.Review)?.text ?: vm.session.orcDraft
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (voiceState is VoicePromptState.Review) {
+            Text(
+                stringResource(R.string.voice_review),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            shadowElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Icon(TammaIcons.Send, contentDescription = stringResource(if (online) R.string.composer_send else R.string.composer_queue))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                IconButton(
+                    onClick = {
+                        if (onToggleTools != null) {
+                            onToggleTools()
+                        } else {
+                            vm.composerMode = if (vm.composerMode == ComposerMode.Queue && vm.orc.steerUnavailableReason(thread) == null) {
+                                ComposerMode.Steer
+                            } else {
+                                ComposerMode.Queue
+                            }
+                        }
+                    },
+                ) {
+                    Icon(TammaIcons.Plus, contentDescription = stringResource(R.string.steer_bar), modifier = Modifier.size(20.dp))
+                }
+                Box(Modifier.weight(1f).padding(vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
+                    if (currentText.isEmpty()) {
+                        Text(
+                            stringResource(R.string.composer_hint, thread.projectName),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = currentText,
+                        onValueChange = { text ->
+                            if (voiceState is VoicePromptState.Review) vm.mutate { vm.voice.edit(text) } else vm.setDraft(text)
+                        },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                // Push-to-talk: press records, release transcribes; the transcript is reviewed, never auto-sent.
+                Box(
+                    Modifier
+                        .sizeIn(minWidth = 44.dp, minHeight = 44.dp)
+                        .semantics { contentDescription = "Hold to talk" }
+                        .pointerInput(Unit) {
+                            detectTapGestures(onPress = {
+                                vm.mutate { vm.voice.press() }
+                                tryAwaitRelease()
+                                vm.mutate { vm.voice.release() }
+                            })
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(TammaIcons.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                }
+                FilledIconButton(
+                    onClick = {
+                        val reviewed = vm.voice.confirm()
+                        if (reviewed != null) {
+                            vm.setDraft(reviewed)
+                            vm.sendDraft(PromptSource.Voice)
+                        } else {
+                            vm.sendDraft()
+                        }
+                    },
+                    shape = CircleShape,
+                    enabled = vm.session.orcDraft.isNotBlank() || voiceState is VoicePromptState.Review,
+                ) {
+                    Icon(TammaIcons.Send, contentDescription = stringResource(if (online) R.string.composer_send else R.string.composer_queue), modifier = Modifier.size(18.dp))
+                }
+            }
         }
     }
 }

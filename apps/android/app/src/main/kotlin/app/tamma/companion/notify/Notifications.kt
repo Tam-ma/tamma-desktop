@@ -117,5 +117,41 @@ object LiveUpdateNotifier {
         }
     }
 
+    /**
+     * Multi-thread Live Update summary (`N active · M need attention` + per-item status lines).
+     * Stays VISIBILITY_PRIVATE on the lock screen so unauthenticated content is never exposed.
+     */
+    fun showSummary(
+        context: Context,
+        activeCount: Int,
+        attentionCount: Int,
+        statusLines: List<Pair<String, String>>,
+    ) {
+        if (activeCount <= 0 && attentionCount <= 0) {
+            end(context)
+            return
+        }
+        val title = context.getString(R.string.live_update_summary, activeCount, attentionCount)
+        val style = NotificationCompat.InboxStyle().setBigContentTitle(title)
+        statusLines.take(5).forEach { (subject, status) ->
+            style.addLine("$subject · $status")
+        }
+        val n = NotificationCompat.Builder(context, NotificationChannels.LIVE)
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(statusLines.firstOrNull()?.let { "${it.first} · ${it.second}" } ?: title)
+            .setStyle(style)
+            .setOngoing(activeCount > 0)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .build()
+        try {
+            NotificationManagerCompat.from(context).notify(LIVE_ID, n)
+        } catch (_: SecurityException) {
+            // Permission denied: Live Updates are optional.
+        }
+    }
+
     fun end(context: Context) = NotificationManagerCompat.from(context).cancel(LIVE_ID)
 }

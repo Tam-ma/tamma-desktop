@@ -54,6 +54,7 @@ import app.tamma.companion.domain.transport.SyncCursor
 import app.tamma.companion.domain.transport.TransportState
 import app.tamma.companion.domain.transport.UniFFISaqrCryptoProvider
 import app.tamma.companion.input.ShortcutAction
+import app.tamma.companion.notify.LiveUpdateNotifier
 import app.tamma.companion.platform.CompanionStorage
 import app.tamma.companion.platform.LanMdnsDiscovery
 import app.tamma.companion.platform.OkHttpSaqrWebSocketFactory
@@ -127,6 +128,18 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var pairedHostId by mutableStateOf<String?>(null)
         private set
+    var connectionEnabled by mutableStateOf(true)
+        private set
+    var viewedDiffFiles by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var snoozedDecisionIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    val pairedHostLabel: String
+        get() = pairedHostId?.let { id -> if (id.length > 14) "${id.take(12)}…" else id } ?: "workstation"
+
+    val pairedRouteHints: List<app.tamma.companion.domain.surfaces.RouteHint>
+        get() = storage.loadPairedHost()?.routes.orEmpty()
 
     /** Bumped after every domain mutation so Compose re-reads the (plain-Kotlin) view models. */
     var version by mutableIntStateOf(0)
@@ -318,6 +331,79 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
     fun acknowledge(decisionId: String) {
         inbox.acknowledge(decisionId)
         bump()
+    }
+
+    fun toggleSnoozeDecision(decisionId: String) {
+        snoozedDecisionIds = if (decisionId in snoozedDecisionIds) {
+            snoozedDecisionIds - decisionId
+        } else {
+            snoozedDecisionIds + decisionId
+        }
+        version++
+    }
+
+    fun toggleDiffFileViewed(fileId: String) {
+        viewedDiffFiles = if (fileId in viewedDiffFiles) {
+            viewedDiffFiles - fileId
+        } else {
+            viewedDiffFiles + fileId
+        }
+        version++
+    }
+
+    fun pendingDecisionForWorkflow(workflowId: String): app.tamma.companion.domain.surfaces.DecisionCardView? {
+        val pending = inbox.view().filter { it.status == app.tamma.companion.domain.surfaces.CardStatus.Pending }
+        return pending.firstOrNull { it.card.subject.contains(workflowId, ignoreCase = true) || it.card.title.contains(workflowId, ignoreCase = true) }
+            ?: pending.firstOrNull()
+    }
+
+    /** Sends `task.respond` with `response = "request_revision"` and user feedback. */
+    fun requestChanges(decisionId: String, feedback: String) {
+        val trimmed = feedback.trim().ifEmpty { "Changes requested from mobile" }
+        val d = inbox.cards.firstOrNull { it.id == decisionId } ?: return
+        if (!d.pending) return
+        if (!supervisor.isOnline()) {
+            respond(decisionId, DecisionResponse.Reject(trimmed))
+            return
+        }
+        val commandId = gateway.newCommandId()
+        val cmd = OutgoingCommand(
+            commandId = commandId,
+            kind = CommandKind.DecisionRespond,
+            payload = mapOf(
+                "decisionId" to d.id,
+                "action" to "request_revision",
+                "note" to trimmed,
+            ),
+            expectedRevision = d.revision,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            val outcome = gateway.sendAsync(cmd)
+            withContext(Dispatchers.Main) {
+                if (outcome is SendOutcome.Receipt) {
+                    inbox.applyReceipt(decisionId, outcome.receipt)
+                }
+                bump()
+            }
+            refreshInbox()
+        }
+    }
+
+    fun toggleConnection(enabled: Boolean) {
+        connectionEnabled = enabled
+        if (!enabled) {
+            eventsPollJob?.cancel()
+            mdns.stop()
+            supervisor.stop()
+            transportState = TransportState.Offline("Paused by user", supervisor.currentGeneration, null)
+            version++
+            return
+        }
+        restorePairedSessionIfAvailable()
+        if (pairedHostId != null) {
+            supervisor.reconnectNow()
+        }
+        version++
     }
 
     fun bulkApprove() {
@@ -556,6 +642,25 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         refreshWorkflows()
         refreshQuotas()
         refreshDevices()
+        updateLiveNotification()
+    }
+
+    private suspend fun updateLiveNotification() {
+        if (!settings.notifications.liveUpdates) return
+        withContext(Dispatchers.Main) {
+            val activeWorkflows = workflows.workflows.filter { it.state == app.tamma.companion.domain.surfaces.WorkflowState.Running }
+            val pendingDecisions = inbox.view().filter { it.status == app.tamma.companion.domain.surfaces.CardStatus.Pending }
+            val lines = buildList {
+                pendingDecisions.take(3).forEach { add(it.card.title to "Approval") }
+                activeWorkflows.take(3).forEach { add(it.title to "Working") }
+            }
+            LiveUpdateNotifier.showSummary(
+                context = getApplication(),
+                activeCount = activeWorkflows.size,
+                attentionCount = pendingDecisions.size,
+                statusLines = lines,
+            )
+        }
     }
 
     private suspend fun refreshInbox() {

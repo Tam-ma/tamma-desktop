@@ -61,6 +61,12 @@ class DaemonProjectionsTest {
         assertEquals("3", params["expected_revision"]?.jsonPrimitive?.content)
         assertEquals("cmd-7", params["command_id"]?.jsonPrimitive?.content)
         assertEquals("accept", params["response"]?.jsonPrimitive?.content)
+
+        val reviseParams = json.parseToJsonElement(
+            DaemonProjections.taskRespondRequestChangesParams("tsk-1", 3L, "cmd-8", "Please add tests"),
+        ).jsonObject
+        assertEquals("request_revision", reviseParams["response"]?.jsonPrimitive?.content)
+        assertEquals("Please add tests", reviseParams["feedback"]?.jsonPrimitive?.content)
     }
 
     @Test

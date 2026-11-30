@@ -116,6 +116,19 @@ public object DaemonProjections {
         }
     }.toString()
 
+    public fun taskRespondRequestChangesParams(
+        taskId: String,
+        expectedRevision: Long,
+        commandId: String,
+        feedback: String,
+    ): String = buildJsonObject {
+        put("task_id", taskId)
+        put("expected_revision", expectedRevision)
+        put("command_id", commandId)
+        put("response", "request_revision")
+        put("feedback", feedback.trim().ifEmpty { "Changes requested from mobile companion" })
+    }.toString()
+
     public fun orcPromptParams(threadId: String, text: String): String = buildJsonObject {
         put("thread_id", threadId)
         put("text", text)

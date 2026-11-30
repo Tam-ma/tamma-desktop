@@ -1,17 +1,26 @@
 package app.tamma.companion.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,16 +30,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.tamma.companion.R
+import app.tamma.companion.domain.contract.RouteKind
 import app.tamma.companion.domain.queue.QueueState
 import app.tamma.companion.domain.surfaces.QuietHours
 import app.tamma.companion.domain.surfaces.RelayPrivacyStatement
 import app.tamma.companion.domain.transport.PairingProgress
 import app.tamma.companion.domain.transport.TransportState
 import app.tamma.companion.ui.CompanionViewModel
+import app.tamma.companion.ui.icons.TammaIcons
 import app.tamma.companion.ui.pairing.QrScannerDialog
+import app.tamma.companion.ui.theme.QuietStudio
 
 @Composable
 private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
@@ -47,8 +61,24 @@ fun SettingsScreen(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     var scannerOpen by rememberSaveable { mutableStateOf(false) }
 
     LazyColumn(modifier.fillMaxSize()) {
-        item { SectionHeader(stringResource(R.string.settings_route)) }
-        item { ConnectionSection(vm, onRepair = { scannerOpen = true }) }
+        item {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    stringResource(R.string.settings_machines),
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface) {
+                    IconButton(onClick = { scannerOpen = true }) {
+                        Icon(TammaIcons.Plus, contentDescription = stringResource(R.string.pairing_scan_button))
+                    }
+                }
+            }
+        }
+        item { MachinesSection(vm, onRepair = { scannerOpen = true }) }
 
         item { SectionHeader(stringResource(R.string.settings_pairing)) }
         item { PairingSection(vm, onOpenScanner = { scannerOpen = true }) }
@@ -103,29 +133,104 @@ fun SettingsScreen(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     }
 }
 
+/** Workstations list with live dot, route (LAN / Tailscale / Tunnel / Relay), address, and on/off switch. */
 @Composable
-private fun ConnectionSection(vm: CompanionViewModel, onRepair: () -> Unit) {
+private fun MachinesSection(vm: CompanionViewModel, onRepair: () -> Unit) {
+    val palette = QuietStudio.statusPalette()
     val state = vm.transportState
-    val summary = when (state) {
-        TransportState.Unpaired -> "Not paired"
+    val dotColor = when (state) {
+        is TransportState.Connected -> if (state.route == RouteKind.Relay) palette.working else palette.done
+        is TransportState.Connecting, is TransportState.Reconnecting -> palette.approval
+        is TransportState.Revoked, is TransportState.KeyMismatch, is TransportState.RepairRequired -> MaterialTheme.colorScheme.error
+        TransportState.Unpaired, is TransportState.Offline -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val statusSubtitle = when (state) {
+        TransportState.Unpaired -> "Not paired — tap + to scan desktop QR"
         is TransportState.Connecting -> "Connecting via ${state.route.label} (attempt ${state.attempt})…"
-        is TransportState.Connected -> vm.route.label
-        is TransportState.Reconnecting -> "Reconnecting (${state.reason}; retry in ${(state.nextRetryMs / 1000L).coerceAtLeast(1L)}s)"
-        is TransportState.Offline -> "Offline — ${state.reason}"
+        is TransportState.Connected -> "Connected · ${state.route.label}" + (state.latencyMs?.let { " · ${it} ms" } ?: "")
+        is TransportState.Reconnecting -> "Reconnecting · retry in ${(state.nextRetryMs / 1000L).coerceAtLeast(1L)}s"
+        is TransportState.Offline -> "Offline · ${state.reason}"
         is TransportState.Revoked -> state.reason
-        is TransportState.KeyMismatch -> "Key mismatch (${state.code}): ${state.reason}"
+        is TransportState.KeyMismatch -> "Key mismatch (${state.code})"
         is TransportState.RepairRequired -> state.reason
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        KeyValue(vm.route.route.label, summary)
-        if (vm.pairedHostId != null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (state.isTerminalFailure) {
-                    Button(onClick = onRepair) { Text(stringResource(R.string.pairing_scan_button)) }
-                } else {
-                    OutlinedButton(onClick = vm::reconnectNow) { Text(stringResource(R.string.settings_reconnect)) }
+    val activeAddress = (state as? TransportState.Connected)?.address
+    val hints = vm.pairedRouteHints
+
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.size(10.dp).clip(CircleShape).background(dotColor))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        vm.pairedHostId?.let { "Workstation · ${vm.pairedHostLabel}" } ?: "No workstation paired",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (activeAddress != null) {
+                        Text(
+                            activeAddress,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        statusSubtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (state.isTerminalFailure) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                OutlinedButton(onClick = vm::unpair) { Text(stringResource(R.string.settings_unpair)) }
+                if (vm.pairedHostId != null && !state.isTerminalFailure) {
+                    Switch(
+                        checked = vm.connectionEnabled,
+                        onCheckedChange = vm::toggleConnection,
+                    )
+                }
+            }
+
+            if (hints.isNotEmpty()) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                hints.forEach { hint ->
+                    val isCurrent = state is TransportState.Connected && state.route == hint.kind
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            Modifier.size(7.dp).clip(CircleShape).background(
+                                when {
+                                    isCurrent && hint.kind == RouteKind.Relay -> palette.working
+                                    isCurrent -> palette.done
+                                    else -> MaterialTheme.colorScheme.outline
+                                },
+                            ),
+                        )
+                        Text(hint.kind.label, style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            hint.address,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            if (vm.pairedHostId != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (state.isTerminalFailure) {
+                        Button(onClick = onRepair) { Text(stringResource(R.string.pairing_scan_button)) }
+                    } else {
+                        OutlinedButton(onClick = vm::reconnectNow) { Text(stringResource(R.string.settings_reconnect)) }
+                    }
+                    OutlinedButton(onClick = vm::unpair) { Text(stringResource(R.string.settings_unpair)) }
+                }
             }
         }
     }
@@ -137,12 +242,12 @@ private fun PairingSection(vm: CompanionViewModel, onOpenScanner: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         when (progress) {
             PairingProgress.Idle -> {
-                if (vm.pairedHostId != null) {
-                    Text("Paired with host ${vm.pairedHostId!!.take(16)}…", style = MaterialTheme.typography.bodyMedium)
-                } else {
+                if (vm.pairedHostId == null) {
                     Text("Scan the QR shown in Tamma Desktop → Settings → Devices.", style = MaterialTheme.typography.bodyMedium)
+                    Button(onClick = onOpenScanner) { Text(stringResource(R.string.pairing_scan_button)) }
+                } else {
+                    OutlinedButton(onClick = onOpenScanner) { Text(stringResource(R.string.pairing_scan_button)) }
                 }
-                Button(onClick = onOpenScanner) { Text(stringResource(R.string.pairing_scan_button)) }
             }
             is PairingProgress.Connecting -> {
                 Text("Connecting over ${progress.route.label} to verify workstation keys…", style = MaterialTheme.typography.bodyMedium)

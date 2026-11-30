@@ -88,4 +88,25 @@
     <string name="channel_escalations">Always-escalate decisions</string>
     <string name="channel_live">Live Updates</string>
     <string name="live_update_title">Workflow running</string>
+    <string name="live_update_summary">%1$d active · %2$d need attention</string>
+
+    <string name="inbox_unsent_header">Unsent — sends on reconnect</string>
+    <string name="inbox_sends_on_reconnect">Sends on reconnect</string>
+    <string name="inbox_snoozed">Snoozed (%1$d)</string>
+    <string name="inbox_settled">Settled (%1$d)</string>
+    <string name="inbox_snooze_action">Snooze</string>
+    <string name="inbox_unsnooze_action">Unsnooze</string>
+    <string name="status_approval">Approval</string>
+    <string name="status_working">Working</string>
+    <string name="status_input">Input</string>
+    <string name="status_done">Done</string>
+    <string name="orc_worked_steps">Worked · %1$d steps</string>
+    <string name="orc_open_diff">Diff</string>
+    <string name="orc_open_workflows">Workflows</string>
+    <string name="diff_viewed">Viewed</string>
+    <string name="diff_changed_files">Changed files</string>
+    <string name="diff_request_changes">Request changes</string>
+    <string name="diff_request_changes_hint">Describe the requested changes</string>
+    <string name="diff_no_pending_decision">No pending approval for this diff</string>
+    <string name="settings_machines">Workstations</string>
 </resources>
