@@ -65,7 +65,11 @@ describe("Global views & interactive panes", () => {
     ui.setSettingsSection("git", "projects");
     const add = await screen.findByRole("button", {name: "Add project…"});
     const warning = "Set your name and email for git first.";
-    vi.spyOn(daemon, "call").mockResolvedValueOnce({git_identity_warning: warning});
+    daemon.state.live = {state: "connected", daemon: null, reason: null};
+    const call = daemon.call.bind(daemon);
+    vi.spyOn(daemon, "call").mockImplementation(op => op.op === "project_add"
+      ? Promise.resolve({git_identity_warning: warning}) : call(op));
+    await waitFor(() => expect(add).toBeEnabled());
     await userEvent.click(add);
     expect(await screen.findByText(warning)).toBeVisible();
   });
