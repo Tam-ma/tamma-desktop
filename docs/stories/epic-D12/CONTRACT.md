@@ -1,11 +1,12 @@
 # Decision layer contract v1
 
-The signatures below use the published Rust API at `fc3a586`. The configure and daemon test-injection additions described below are confirmed follow-up work. D12-1 owns the public exports of `crates/tamma-decide/src/lib.rs`, the engine implementations, policy, state builder and HTTP codec. Callers import from `tamma_decide`. The daemon supplies the engine and ledger sink. Workflow and provider crates must be able to use the trait without depending on tammad. Keep the HTTPS transport, vault and Usage adapter behind the daemon composition boundary if importing them would form a crate cycle.
+The signatures below use the published Rust API at `0af3c1f`. D12-1 owns the public exports of `crates/tamma-decide/src/lib.rs`, the engine implementations, policy, state builder and HTTP codec. Callers import from `tamma_decide`. The daemon supplies the engine and ledger sink. Workflow and provider crates must be able to use the trait without depending on tammad. Keep the HTTPS transport, vault and Usage adapter behind the daemon composition boundary if importing them would form a crate cycle.
 
 ## Call boundary
 
 ```rust
 pub trait DecisionEngine: std::fmt::Debug + Send + Sync {
+    fn configure(&self, point: &mut DecisionPoint) {}
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
     fn evaluate_built(&self, point: &DecisionPoint, state: Result<DecisionState, &'static str>) -> Evaluation;
     // Default accessors read the supplied batch without another engine call.
@@ -42,7 +43,7 @@ The question and answer enums distinguish Noul, Choice and Score. Typed accessor
 
 `StateBuilder` implements Default. Its five public `Option<String>` fields are `request`, `plan_summary`, `tool_name`, `tool_arguments` (an allowlisted summary), and `review_comment`. `build(self) -> Result<DecisionState, &'static str>` returns an opaque serializable string map. Carry safe categorical context such as role, event class or failure code in a summary; never dump arbitrary objects, command environments, file bodies or transcripts. Build rejects any raw field over 16,384 bytes, redacts each field with tamma_core::redact::redact, then rejects serialized JSON over 16,384 bytes with `oversize_state`. Use the existing path on build error. RulesEngine hashes serde_json bytes of the tuple (state, point) with SHA-256, encoded as lowercase hex. Instructions mark state as untrusted data. Exclude state and credentials from events, errors and fixture metadata.
 
-Five-line caller pattern using the forthcoming configure hook. The story factory sets the correlation ID and map_action. The dispatch helper runs the existing path for baseline and applies governance for every other action.
+Five-line caller pattern using the configure hook. The story factory sets the correlation ID and map_action. The dispatch helper runs the existing path for baseline and applies governance for every other action.
 
 ```rust
 let mut point = chat_intent_point(operation_uuid);
@@ -56,7 +57,7 @@ The evaluation service emits one local DECISION.EVALUATED per evaluated batch, i
 
 ## Persistence and replay
 
-D12-8 owns settings read/update RPCs and atomic writes. D12-1 owns effective policy lookup and consent enforcement. The agreed on-disk shape of `TAMMA_HOME/decisions.json` is `{"decisions":{"consent":true,"P1":{"mode":"recommend","thresholds":{},"deadline_ms":1500,"retry_budget":1}}}`. Missing or invalid consent defaults false. The transitional reader in fc3a586 reads top-level consent. D12-1 is updating it to the nested shape. Settings namespace: `decisions.consent` (default false), `decisions.P1.mode` through `decisions.P7.mode` (off, observe, recommend, act; default off), `decisions.<point>.thresholds.<action>` (finite 0–1), `decisions.<point>.deadline_ms` and `decisions.<point>.retry_budget`. Use the constructor retry default unless configured. Store keys only through the connector vault; `decision.key.set/clear/check` expose write/delete/presence, never secret readback. Thresholds have a versioned calibration artifact in D12-2. Keep point opt-in independent of key presence.
+The daemon resolves decision settings from the existing layered configuration catalog. D12-8 calls `config.resolve` with `{}` and `config.set_local` with a leaf path and value, for example `{"path":"decisions.P2.mode","value":"observe"}`. Omit `repo_path` on both calls to target daemon-wide settings. D12-1 owns policy lookup and consent enforcement. `decisions.consent` defaults to false. Each policy object from `decisions.P1` through `decisions.P7` contains `mode` (off by default), `thresholds` keyed by action (finite 0–1), `deadline_ms` and `retry_budget`. Use the constructor retry default unless configured. Store keys only through the connector vault; `decision.key.set/clear/check` expose write/delete/presence, never secret readback. Thresholds have a versioned calibration artifact in D12-2. Keep point opt-in independent of key presence.
 
 Wire event type is `DECISION.EVALUATE.COMPLETED` (subscribe using `tamma_decide::DECISION_EVENT_TYPE`). The three-segment event grammar in `crates/tamma-core/src/event.rs:42` requires this spelling. The logical event name is retained in payload.kind. Exact payload for a successful Choice, including the daemon’s two additions to serialized Evaluation:
 
@@ -95,4 +96,6 @@ Enable the `test-fixtures` Cargo feature for `test_support::ScriptedEngine::new(
 
 Verified in fc3a586: operation correlation, mapped actions, injected workflow/provider ports, scripted engine and audited build rejection. Pass the result of build directly into evaluate_built so an oversized state produces a baseline event with an empty inputs_hash and no rejected bytes.
 
-Confirmed follow-up additions are `DecisionEngine::configure(&self, point: &mut DecisionPoint)` (default no-op), the nested settings reader described above and `DaemonConfig.decision_engine: Option<Arc<dyn DecisionEngine>>` for daemon integration tests. Use the production service for tests of its own recording or gates. These additions have an assigned owner; no open API question blocks parallel implementation.
+Verified in 0af3c1f: `DecisionEngine::configure(&self, point: &mut DecisionPoint)` has a default no-op implementation. The daemon implementation applies the configured policy when gates permit. `DaemonConfig.decision_engine: Option<Arc<dyn DecisionEngine>>` enables daemon integration tests. Use the production service for tests of its own recording or gates.
+
+D12-1 will add `role_model_pair(&self, role: &str) -> Option<(String, String)>` for P3's configured small/large pair at `decisions.P3.role_models`. P3 can build against the other verified interfaces while this accessor lands.

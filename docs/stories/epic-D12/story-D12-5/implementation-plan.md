@@ -5,7 +5,7 @@ P3 chooses a model size only when the user allows it for the role and existing a
 ## Implementation on main at 82983f3
 
 1. Follow `crates/tamma-providers/src/hub.rs:2193` (select) and `crates/tamma-providers/src/hub.rs:2290` (run_turn_inner). Both use admission at `crates/tamma-providers/src/hub.rs:779`; adding a hint only to the select RPC misses actual turns. Evaluate complexity once per logical task at a safe boundary before taking the hub lock. Retain explicit model overrides.
-2. Add hub/model_size.rs to resolve the Score into small/large using only a user-configured role/model pair. If no opt-in or pair exists, retain the configured role model. Apply a model hint to the eligible entry; keep chain tier, reviewer exclusions, capabilities, quota/budget and manual switches intact. Recheck chain revision after evaluation.
+2. Add hub/model_size.rs to resolve the Score into small/large using only a user-configured role/model pair. Read the pair through D12-1’s forthcoming role_model_pair(role) accessor for decisions.P3.role_models. If no opt-in or pair exists, retain the configured role model. Apply a model hint to the eligible entry; keep chain tier, reviewer exclusions, capabilities, quota/budget and manual switches intact. Recheck chain revision after evaluation.
 3. Preserve default-chain resolution at `crates/tamma-providers/src/hub.rs:2104` and #47 company admission at `crates/tamma-providers/src/hub.rs:754`. Never signal exhaustion to enable model sizing. A different company may be selected only by ordinary chain eligibility. Emit selected model, role, evidence and actual routing result for D12-8's explanation.
 
 ## Acceptance and verification
