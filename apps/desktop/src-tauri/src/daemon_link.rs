@@ -128,6 +128,8 @@ fn client_err(e: &ClientError) -> CommandError {
 #[derive(Debug, Default)]
 struct Inner {
     client: Option<Arc<DaemonClient>>,
+    child: Option<std::process::Child>,
+    installed: bool,
     notes: Option<mpsc::Receiver<Notification>>,
     endpoint: Option<Endpoint>,
     endpoint_display: Option<String>,
@@ -203,7 +205,7 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
 /// Spawn `tammad` detached against `root` with null stdio (and no console
 /// window on Windows). Authorizes the current desktop executable for native
 /// consent automatically.
-fn spawn_tammad(root: &std::path::Path) -> Result<(), String> {
+fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
     let bin = find_tammad_binary().ok_or_else(|| {
         "bundled tammad binary not found next to TammaDesktop or on PATH".to_owned()
     })?;
@@ -227,7 +229,6 @@ fn spawn_tammad(root: &std::path::Path) -> Result<(), String> {
     }
 
     cmd.spawn()
-        .map(|_| ())
         .map_err(|e| format!("failed to start {}: {e}", bin.display()))
 }
 
@@ -247,6 +248,14 @@ fn info_for(client: &DaemonClient, endpoint: Option<&Endpoint>) -> Option<Daemon
         pid: endpoint.and_then(|e| e.pid),
         features: ack.capabilities.features,
     })
+}
+
+fn owns_endpoint(child: u32, endpoint: Option<u32>) -> bool {
+    Some(child) == endpoint
+}
+
+fn needs_confirmation(working: usize, confirmed: bool) -> bool {
+    working > 0 && !confirmed
 }
 
 impl DaemonLink {
@@ -274,6 +283,53 @@ impl DaemonLink {
         }
     }
 
+    /// Hold the connection gate through shutdown and installation. A successful
+    /// install suppresses reconnects until the process plugin relaunches us.
+    pub(crate) async fn install_when_ready(
+        &self,
+        confirmed: bool,
+        install: impl FnOnce() -> Result<(), ()>,
+    ) -> Result<Option<usize>, ()> {
+        let _attempt = self.connecting.lock().await;
+        let mut g = self.inner.lock().await;
+        if g.installed {
+            return Ok(None);
+        }
+        let endpoint_pid = g.endpoint.as_ref().and_then(|e| e.pid);
+        let client = g.client.clone();
+        if let Some(child) = &mut g.child {
+            if child.try_wait().map_err(|_| ())?.is_none() {
+                if !owns_endpoint(child.id(), endpoint_pid) {
+                    return Err(());
+                }
+                let client = client.ok_or(())?;
+                let reply = client
+                    .call("thread.list", json!({"work_state":"working","limit":1000}))
+                    .await
+                    .map_err(|_| ())?;
+                let working = reply["threads"].as_array().ok_or(())?.len();
+                if needs_confirmation(working, confirmed) {
+                    return Ok(Some(working));
+                }
+                if !client.shutdown().await.map_err(|_| ())? {
+                    return Err(());
+                }
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    while child.try_wait().map_err(|_| ())?.is_none() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| ())??;
+            }
+            g.child = None;
+        }
+        install()?;
+        g.installed = true;
+        Ok(None)
+    }
+
     /// Try once to discover and dial `tammad` under `root`.
     async fn try_dial_once(
         root: &std::path::Path,
@@ -297,7 +353,8 @@ impl DaemonLink {
     /// via `TAMMA_NO_AUTOSPAWN=1`) and waits briefly for it to accept IPC.
     pub async fn ensure_connected<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
         let _attempt = self.connecting.lock().await;
-        if self.client().await.is_some() {
+        let installed = self.inner.lock().await.installed;
+        if installed || self.client().await.is_some() {
             return self.status().await;
         }
         let home = user_home();
@@ -312,9 +369,16 @@ impl DaemonLink {
         let mut attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
         let mut spawn_err: Option<String> = None;
 
-        if attempt.is_err() && autospawn_allowed() {
+        let child_running = {
+            let mut g = self.inner.lock().await;
+            g.child
+                .as_mut()
+                .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_))))
+        };
+        if attempt.is_err() && autospawn_allowed() && !child_running {
             match spawn_tammad(&root) {
-                Ok(()) => {
+                Ok(child) => {
+                    self.inner.lock().await.child = Some(child);
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
                     while tokio::time::Instant::now() < deadline {
                         tokio::time::sleep(AUTOSPAWN_POLL).await;
@@ -942,6 +1006,16 @@ pub async fn request_shutdown<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_respects_ownership_and_busy_agents() {
+        assert!(!owns_endpoint(13, Some(42)));
+        assert!(!owns_endpoint(13, None));
+        assert!(owns_endpoint(13, Some(13)));
+        assert!(needs_confirmation(2, false));
+        assert!(!needs_confirmation(0, false));
+        assert!(!needs_confirmation(2, true));
+    }
 
     #[test]
     fn builders_produce_daemon_valid_events() {

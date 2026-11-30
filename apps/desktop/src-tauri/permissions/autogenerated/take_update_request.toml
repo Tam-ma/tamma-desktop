@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-take-update-request"
+description = "Enables the take_update_request command without any pre-configured scope."
+commands.allow = ["take_update_request"]
+
+[[permission]]
+identifier = "deny-take-update-request"
+description = "Denies the take_update_request command without any pre-configured scope."
+commands.deny = ["take_update_request"]

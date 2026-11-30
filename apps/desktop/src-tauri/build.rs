@@ -3,6 +3,10 @@ fn main() {
     // deny-by-default: the webview can only call what a capability grants.
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
+            "take_update_request",
+            "check_update",
+            "download_update",
+            "install_update",
             "shell_info",
             "daemon_status",
             "validate_deep_link",

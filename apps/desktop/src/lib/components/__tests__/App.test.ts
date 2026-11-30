@@ -99,6 +99,7 @@ describe("Locked 4-zone shell", () => {
     await renderShell();
     press("k");
     expect(await screen.findByPlaceholderText(/Type a command/)).toBeInTheDocument();
+    expect(screen.getByText("Check for updates", { selector: "span" })).toBeInTheDocument();
     expect(screen.getByText("Task · D5-1 native shell & 4-zone layout", { selector: "span" })).toBeInTheDocument();
   });
 

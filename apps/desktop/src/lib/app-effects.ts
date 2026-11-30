@@ -3,6 +3,7 @@
  * deep links, notices) to the UI store. Kept separate from components so the
  * wiring is unit-testable and registered exactly once.
  */
+import { updates } from "./stores/updates.svelte";
 import type { DaemonStore } from "./stores/daemon.svelte";
 import type { Effect } from "./stores/reducer";
 import type { UiStore } from "./stores/ui.svelte";
@@ -31,6 +32,10 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
     }
     case "menu":
       switch (effect.action) {
+        case "check_updates":
+          ui.openSettings("general");
+          void updates.check();
+          return;
         case "command_palette":
           ui.openPalette();
           return;

@@ -25,6 +25,7 @@ pub enum MenuAction {
     NewWorkflow,
     Inbox,
     CommandPalette,
+    CheckUpdates,
     Settings,
     OpenInTerminal,
     StopDaemon,
@@ -32,11 +33,12 @@ pub enum MenuAction {
 }
 
 impl MenuAction {
-    pub const ALL: [MenuAction; 8] = [
+    pub const ALL: [MenuAction; 9] = [
         MenuAction::Open,
         MenuAction::NewWorkflow,
         MenuAction::Inbox,
         MenuAction::CommandPalette,
+        MenuAction::CheckUpdates,
         MenuAction::Settings,
         MenuAction::OpenInTerminal,
         MenuAction::StopDaemon,
@@ -49,6 +51,7 @@ impl MenuAction {
             MenuAction::NewWorkflow => "new_workflow",
             MenuAction::Inbox => "inbox",
             MenuAction::CommandPalette => "command_palette",
+            MenuAction::CheckUpdates => "check_updates",
             MenuAction::Settings => "settings",
             MenuAction::OpenInTerminal => "open_in_terminal",
             MenuAction::StopDaemon => "stop_daemon",
@@ -63,6 +66,7 @@ impl MenuAction {
             MenuAction::NewWorkflow => "New Workflow…",
             MenuAction::Inbox => "Inbox",
             MenuAction::CommandPalette => "Command Palette…",
+            MenuAction::CheckUpdates => "Check for updates",
             MenuAction::Settings => "Settings (Config Studio)…",
             MenuAction::OpenInTerminal => "Open in Terminal",
             MenuAction::StopDaemon => "Stop Tamma Daemon…",
@@ -126,6 +130,7 @@ impl From<lifecycle::LifecycleError> for CommandError {
 pub struct BridgeState {
     lifecycle: Mutex<Option<LifecycleState>>,
     close_behavior: Mutex<CloseBehavior>,
+    pub(crate) check_requested: std::sync::atomic::AtomicBool,
 }
 
 impl BridgeState {

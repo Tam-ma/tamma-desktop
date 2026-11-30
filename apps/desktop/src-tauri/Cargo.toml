@@ -28,6 +28,8 @@ url = "2"
 # Live tammad client (UDS / Named Pipe framing); the runtime is Tauri's own Tokio.
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
 uuid = { version = "1", features = ["v7"] }
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

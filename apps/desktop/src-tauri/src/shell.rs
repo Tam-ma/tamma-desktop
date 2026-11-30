@@ -50,6 +50,7 @@ fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<Menu
         item(A::Inbox)?,
         item(A::CommandPalette)?,
         item(A::Settings)?,
+        item(A::CheckUpdates)?,
         item(A::OpenInTerminal)?,
         sep()?,
         item(A::StopDaemon)?,
@@ -78,6 +79,11 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
         // Everything else (including Stop daemon, which needs an in-app
         // confirmation with busy-workflow reporting) is routed to the UI.
         other => {
+            if other == MenuAction::CheckUpdates {
+                app.state::<BridgeState>()
+                    .check_requested
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             ipc::show_main_window(app);
             ipc::emit(app, &ShellEvent::Menu { action: other });
         }
@@ -97,6 +103,13 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
         "Tamma",
         true,
         &[
+            &MenuItem::with_id(
+                app,
+                MenuAction::CheckUpdates.id(),
+                "Check for Updates…",
+                true,
+                None::<&str>,
+            )?,
             &PredefinedMenuItem::hide(app, None)?,
             &PredefinedMenuItem::quit(app, None)?,
         ],
@@ -140,8 +153,7 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     let mut tray = TrayIconBuilder::with_id("tamma-tray")
         .tooltip("TammaDesktop")
         .menu(&menu)
-        .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+        .show_menu_on_left_click(true);
     if let Some(icon) = app.default_window_icon().cloned() {
         tray = tray.icon(icon);
     }
@@ -149,6 +161,7 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     if let Err(e) = tray.build(app) {
         eprintln!("tray unavailable on this desktop: {e}");
     }
+    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
     configure_window_menu(app)?;
 
     {
@@ -258,6 +271,9 @@ mod tests {
             .map(|p| p.as_str().expect("permissions are plain identifiers"))
             .collect();
         for p in &perms {
+            if *p == "process:allow-restart" {
+                continue;
+            }
             for banned in [
                 "fs:",
                 "shell:",

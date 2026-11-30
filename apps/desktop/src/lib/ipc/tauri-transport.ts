@@ -18,7 +18,16 @@ export class TauriShell {
 
   async subscribe(sink: EventSink): Promise<Unsubscribe> {
     if (this.unlisten) throw new Error("TauriShell supports a single app-level subscription");
-    const un = await listen<DaemonEvent>(EVENT_CHANNEL, (e) => sink(e.payload));
+    // Consume a native menu click exactly once, including clicks that opened
+    // this window while its event listener was still starting.
+    const deliverUpdateRequest = async () => {
+      if (await invoke<boolean>("take_update_request")) sink({ kind: "shell.menu", action: "check_updates" });
+    };
+    const un = await listen<DaemonEvent>(EVENT_CHANNEL, (e) => {
+      if (e.payload.kind === "shell.menu" && e.payload.action === "check_updates") void deliverUpdateRequest();
+      else sink(e.payload);
+    });
+    await deliverUpdateRequest();
     this.unlisten = () => {
       un();
       this.unlisten = null;

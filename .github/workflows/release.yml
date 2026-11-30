@@ -96,12 +96,12 @@ jobs:
           - platform: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             ext: tar.gz
           - platform: macos-x64
             os: macos-latest
             target: x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             ext: tar.gz
           - platform: windows-x64
             os: windows-latest
@@ -176,6 +176,8 @@ jobs:
         env:
           BUILD_TARGET: ${{ matrix.target }}
           BUNDLES: ${{ matrix.bundles }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -200,6 +202,10 @@ jobs:
           shopt -s nullglob
           case "$PLATFORM" in
             macos-arm64|macos-x64)
+              updates=("${BUNDLE_DIR}"/macos/*.app.tar.gz)
+              test "${#updates[@]}" -eq 1
+              cp "${updates[0]}" "dist/desktop/TammaDesktop-${PLATFORM}.app.tar.gz"
+              cp "${updates[0]}.sig" "dist/desktop/TammaDesktop-${PLATFORM}.app.tar.gz.sig"
               dmgs=("${BUNDLE_DIR}"/dmg/*.dmg)
               test "${#dmgs[@]}" -ge 1
               cp "${dmgs[0]}" "dist/desktop/TammaDesktop-${PLATFORM}.dmg"
@@ -209,6 +215,7 @@ jobs:
               msis=("${BUNDLE_DIR}"/msi/*.msi)
               test "${#exes[@]}" -ge 1
               cp "${exes[0]}" "dist/desktop/TammaDesktop-windows-x64-setup.exe"
+              cp "${exes[0]}.sig" "dist/desktop/TammaDesktop-windows-x64-setup.exe.sig"
               if [ "${#msis[@]}" -ge 1 ]; then
                 cp "${msis[0]}" "dist/desktop/TammaDesktop-windows-x64.msi"
               fi
@@ -218,6 +225,7 @@ jobs:
               debs=("${BUNDLE_DIR}"/deb/*.deb)
               test "${#appimages[@]}" -ge 1
               cp "${appimages[0]}" "dist/desktop/TammaDesktop-linux-x64.AppImage"
+              cp "${appimages[0]}.sig" "dist/desktop/TammaDesktop-linux-x64.AppImage.sig"
               if [ "${#debs[@]}" -ge 1 ]; then
                 cp "${debs[0]}" "dist/desktop/TammaDesktop-linux-x64.deb"
               fi
@@ -265,6 +273,13 @@ jobs:
               exit 1
               ;;
           esac
+          if gh release view "$TAG" --json body --jq .body > release-notes.txt; then
+            :
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="$TAG" --jq .body > release-notes.txt
+          fi
+          python3 scripts/test-desktop-update-manifest.py
+          python3 scripts/desktop-update-manifest.py release-assets "$TAG" release-notes.txt
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
           ls -lh release-assets/
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -272,5 +287,5 @@ jobs:
           else
             gh release create "$TAG" release-assets/* \
               --title "Tamma Desktop $TAG" \
-              --generate-notes
+              --notes-file release-notes.txt
           fi
