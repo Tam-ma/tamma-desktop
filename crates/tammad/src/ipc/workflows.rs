@@ -68,6 +68,7 @@ pub(super) fn call(
         "workflow.bookmarks" => wf.workflow_bookmarks(raw),
         "orc.chat" => wf.orc_chat(raw, principal),
         "orc.steer_mirror" => wf.orc_steer_mirror(raw),
+        "orc.approve_start" => wf.orc_approve_start(raw, principal),
         "orc.tools" => wf.orc_tools(),
         "orc.status" => wf.orc_status(),
         "governance.dial.get" => wf.governance_dial_get(),
@@ -110,11 +111,11 @@ pub(crate) async fn dispatch(
         if let Some(threads) = threads {
             let project = raw["project_id"].as_str().unwrap_or("default");
             if method == "orc.chat" {
-                let folder = threads
+                let root = threads
                     .ensure_project_root(project, &principal)
                     .map_err(|e| RpcError::new(e.code, e.message))?;
                 return wf
-                    .orc_chat_in_project(raw, &principal, folder.map(Into::into))
+                    .orc_project_chat(raw, &principal, root)
                     .map_err(rpc_error);
             } else if method == "workflow.start" && raw["repo_path"].is_null() {
                 if let Some(path) = threads

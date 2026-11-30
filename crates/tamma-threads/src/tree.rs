@@ -705,6 +705,14 @@ impl Threads {
         Ok(out)
     }
 
+    /// The most recently registered root with a repository for this project.
+    pub fn project_repository(&self, project: &str) -> Result<Option<(String, String)>> {
+        self.read(|c| Ok(c.query_row(
+            "SELECT title, repo_path FROM threads WHERE project_id = ?1 AND parent_thread_id IS NULL AND repo_path IS NOT NULL ORDER BY created_at DESC, thread_id DESC LIMIT 1",
+            [project], |r| Ok((r.get(0)?, r.get(1)?))
+        ).optional()?))
+    }
+
     pub(crate) fn thread_list(&self, raw: Value) -> Result<Value> {
         let p: ListParams = parse(raw)?;
         let limit = i64::from(p.limit.unwrap_or(200).clamp(1, 1000));

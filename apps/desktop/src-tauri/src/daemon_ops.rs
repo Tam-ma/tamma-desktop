@@ -84,7 +84,15 @@ pub struct SettingsEntry {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonOp {
+    OrcApproveStart {
+        project_id: String,
+        proposal_id: String,
+    },
+    WorkflowStatus {
+        workflow_id: String,
+    },
     OrcChat {
+        command_id: Option<String>,
         project_id: String,
         text: String,
     },
@@ -1015,10 +1023,29 @@ fn resource(v: &str) -> Result<String, CommandError> {
 pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
     let mut m = Map::new();
     let method = match op {
-        DaemonOp::OrcChat { project_id, text } => {
+        DaemonOp::WorkflowStatus { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.status"
+        }
+        DaemonOp::OrcApproveStart {
+            project_id,
+            proposal_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            "orc.approve_start"
+        }
+        DaemonOp::OrcChat {
+            project_id,
+            text,
+            command_id,
+        } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("text".into(), message(text)?);
-            m.insert("command_id".into(), json!(new_command_id()));
+            m.insert(
+                "command_id".into(),
+                json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
+            );
             "orc.chat"
         }
         DaemonOp::ThreadSend { thread_id, text } => {

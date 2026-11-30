@@ -18,16 +18,27 @@ impl Threads {
         })
     }
 
-    pub fn ensure_project_root(&self, id: &str, principal: &str) -> Result<Option<String>> {
-        let Some(path) = self.project_path(id)? else {
-            return Ok(None);
+    pub fn ensure_project_root(
+        &self,
+        id: &str,
+        principal: &str,
+    ) -> Result<Option<(String, String)>> {
+        let registered = self.read(|db| {
+            Ok(db
+                .query_row("SELECT name, path FROM projects WHERE id=?1", [id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?)
+        })?;
+        let Some((name, path)) = registered else {
+            return self.project_repository(id);
         };
         let title = Path::new(&path)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(id);
         self.thread_create(json!({"project_id":id,"repo_path":path,"title":title,"command_id":format!("project-root-{id}")}), principal)?;
-        Ok(Some(path))
+        Ok(Some((name, path)))
     }
 
     pub(crate) fn project_change(&self, method: &str, raw: Value) -> Result<Value> {

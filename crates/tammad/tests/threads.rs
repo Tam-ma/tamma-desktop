@@ -636,6 +636,10 @@ async fn project_conversation_fork_review_and_merge() {
     cfg.threads.auto_drive = false;
     let daemon = tammad::start(cfg).await.unwrap();
     let mut c = client(&daemon).await;
+    let other = fx.home.dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    call(&mut c, "project.add", json!({"path":other})).await;
     let project = call(&mut c, "project.add", json!({"path":fx.repo})).await;
     let id = project["project_id"].as_str().unwrap();
     assert_eq!(project["name"], "repo");
@@ -663,7 +667,13 @@ async fn project_conversation_fork_review_and_merge() {
         json!({"project_id":id,"text":"Start conversation"}),
     )
     .await;
+    let chat_calls = fake_provider::calls(fx.home.dir.path());
+    assert!(chat_calls.iter().any(|c| c["cwd"] == json!(fx.repo)
+        && c["prompt"]
+            .as_str()
+            .is_some_and(|prompt| prompt.contains(id))));
     let roots = call(&mut c, "thread.list", json!({"project_id":id})).await;
+    assert_eq!(roots["threads"].as_array().unwrap().len(), 1);
     let parent = &roots["threads"][0]["thread_id"];
     let child=call(&mut c,"thread.delegate",json!({"parent_thread_id":parent,"fork_from":parent,"role":"coder","task":"Implement fixture edit","isolation":"worktree","confirmed":true})).await;
     let child = &child["thread"];
