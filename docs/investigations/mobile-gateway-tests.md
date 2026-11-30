@@ -162,4 +162,24 @@ that is sent on the wrong socket (or lost) burns a Noise send nonce, so the legi
 next record also fails server-side decryption (`NOISE.DECRYPT_FAILED`) and the session is torn
 down — by design; clients must reconnect rather than resend on ambiguity.
 
-Relay suite: see below (added in a follow-up commit).
+Relay suite (a fake Cloudflare relay in front of the host connection: it upgrades
+`/v1/hosts/<jkt>/connect?role=host`, verifies the host DPoP proof and allowlist-generation
+header, sends `hello`, consumes `allowlist.sync` + `hold.sync`):
+
+| Test | Covers |
+|---|---|
+| `relay_connects_with_proof_and_ignores_garbage` | non-envelope bytes, envelope v2, bad header, other host id, wrong frame-type/op pairs → all dropped; two live device sessions through the relay, replies routed and sealed per device; an invalid op evicts only its own channel; `allowlist.sync` re-sent on a new approval; clean close → reconnect with fresh proof and both syncs |
+| `relay_routes_devices_but_refuses_identity_substitution` | E's header carrying D's handshake → `FRAME.MALFORMED`, half-opened session closed, no session leaks; D's records under E's header → `SESSION.UNKNOWN` for E, D intact |
+| `relay_held_envelopes_require_matching_routing` | command-id / device-id / dedupe-key mismatches, unknown device, `remote.ping` offline (`REMOTE.LIVE_REQUIRED`), holdable `event` frame → dropped without ack; the matching delivery is acked and sealed; redelivery is `duplicate:true`; a revoked device's held frame gets no ack and the connection stays up |
+| `relay_reconnects_after_bad_control_frames` | non-JSON text and an oversize frame → hang up and reconnect; healthy after |
+| `relay_reconnects_after_stale_allowlist_or_bad_hello` | `ALLOWLIST_STALE` → hang up; hello without a generation refused before any sync; valid hello recovers |
+
+Total: 25 tests, all passing, none ignored, ≈ 5 s per run in parallel, deterministic across
+three consecutive runs. Waits are conditions (route published/withdrawn, socket closed, reply,
+push, re-sync); the only negative waits are the 600 ms "no push after unsubscribe" and the
+bounded reads around relay reconnects (host back-off 1–2 s).
+
+## Bugs found
+
+None. Every adversarial input was refused with a stable code or a closed socket and no daemon
+state changed. The observations above are design trade-offs worth revisiting, not defects.

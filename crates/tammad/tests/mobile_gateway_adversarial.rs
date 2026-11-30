@@ -20,8 +20,12 @@ use std::time::Duration;
 use tamma_core::CommandId;
 use tamma_saqr::backup::KdfParams;
 use tamma_saqr::client::{htu, open_session, PairingClient, SessionClient};
-use tamma_saqr::dpop::{ath_for, build_proof, jwk_thumbprint, ProofClaims};
-use tamma_saqr::envelope::MAX_FRAME_BYTES;
+use tamma_saqr::dpop::{
+    ath_for, build_proof, jwk_thumbprint, verify_proof, ProofClaims, VerifyOptions,
+};
+use tamma_saqr::envelope::{
+    decode_envelope, encode_envelope, FrameHeader, FrameType, MAX_FRAME_BYTES,
+};
 use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
 use tamma_saqr::noise::{prologue, Initiator, Transport};
 use tamma_saqr::qr::PairingQr;
@@ -35,9 +39,10 @@ use tamma_saqr::{codes, Clock};
 use tammad::{Client, RunningDaemon};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
-    connect_async,
+    accept_hdr_async, connect_async,
     tungstenite::{
         client::IntoClientRequest,
+        handshake::server::{ErrorResponse, Request, Response},
         http::{HeaderValue, StatusCode},
         protocol::frame::{coding::Data, coding::OpCode, Frame},
         Error as WsError, Message,
@@ -245,6 +250,7 @@ impl Harness {
 }
 
 type Lan = Ws<MaybeTlsStream<TcpStream>>;
+type Relay = Ws<TcpStream>;
 
 /// A WebSocket with the gateway's framing: one op per message, a reply repeats the op or is
 /// `FF ‖ ASCII code`. Control frames are skipped; errors and EOF surface as `Err`.
@@ -2326,5 +2332,680 @@ async fn two_phones_are_isolated_on_lan() {
         true
     );
     drop((wa, wb));
+    h.daemon.shutdown().await;
+}
+
+// ------------------------------------------------------------------------------------
+// Relay leg: a fake Cloudflare relay in front of the host connection
+// ------------------------------------------------------------------------------------
+
+/// A minimal relay: accepts host upgrades on `/v1/hosts/<handle>/connect?role=host`, checks the
+/// host's DPoP proof and allowlist-generation header, and speaks the text/binary control protocol.
+struct FakeRelay {
+    listener: TcpListener,
+    base: String,
+}
+
+impl FakeRelay {
+    async fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        Self { listener, base }
+    }
+
+    async fn enable(&self, h: &mut Harness) {
+        h.call(
+            "remote.config.set",
+            json!({"relay": {"enabled": true, "url": self.base}}),
+        )
+        .await;
+    }
+
+    /// Accepts one host connection, sends `hello`, and consumes `allowlist.sync` + `hold.sync`.
+    async fn accept(&self, host: &str, hello: Value) -> Result<Relay, String> {
+        let mut ws = self.accept_only(host, hello).await?;
+        for expected in ["allowlist.sync", "hold.sync"] {
+            match ws.next().await? {
+                Message::Text(t) => {
+                    assert_eq!(serde_json::from_str::<Value>(&t).unwrap()["t"], expected)
+                }
+                m => panic!("expected {expected}, got {m:?}"),
+            }
+        }
+        Ok(ws)
+    }
+
+    /// Accepts one host connection and sends `hello` without waiting for the syncs.
+    async fn accept_only(&self, host: &str, hello: Value) -> Result<Relay, String> {
+        let (stream, _) = tokio::time::timeout(WAIT, self.listener.accept())
+            .await
+            .map_err(|_| "no relay connection".to_owned())?
+            .map_err(|e| e.to_string())?;
+        let mut ws = Ws(accept_hdr_async(stream, host_check(host, &self.base))
+            .await
+            .map_err(|e| e.to_string())?);
+        ws.0.send(Message::text(hello.to_string())).await.unwrap();
+        Ok(ws)
+    }
+}
+
+/// What the real relay checks before upgrading a host.
+#[allow(clippy::result_large_err)]
+fn host_check<'a>(
+    host: &'a str,
+    base: &'a str,
+) -> impl FnOnce(&Request, Response) -> Result<Response, ErrorResponse> + 'a {
+    move |req: &Request, res: Response| {
+        assert_eq!(req.uri().query(), Some("role=host"));
+        assert_eq!(req.uri().path(), format!("/v1/hosts/{host}/connect"));
+        verify_proof(
+            req.headers()["dpop"].to_str().unwrap(),
+            &VerifyOptions {
+                method: "GET",
+                url: &format!("{base}{}", req.uri().path()),
+                now_ms: now_ms(),
+                max_age_ms: 60_000,
+                max_future_skew_ms: 5_000,
+                expected_jkt: Some(host),
+                expected_nonce: None,
+                expected_ath: None,
+            },
+        )
+        .unwrap();
+        req.headers()["x-tamma-allowlist-generation"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        Ok(res)
+    }
+}
+
+fn env(
+    host: &str,
+    device: &str,
+    frame_type: FrameType,
+    holdable: bool,
+    command_id: Option<&str>,
+) -> FrameHeader {
+    FrameHeader {
+        v: 1,
+        host_id: host.into(),
+        device_id: device.into(),
+        frame_type,
+        holdable,
+        command_id: command_id.map(str::to_owned),
+        dedupe_key: None,
+    }
+}
+
+/// An envelope the validator would refuse (for frames the relay must never accept anyway).
+fn raw_envelope(header: &FrameHeader, body: &[u8]) -> Vec<u8> {
+    let h = serde_json::to_vec(header).unwrap();
+    let mut out = vec![0x54, 0x52, 0x01];
+    out.extend_from_slice(&u16::try_from(h.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(&h);
+    out.extend_from_slice(body);
+    out
+}
+
+async fn relay_send(ws: &mut Relay, header: &FrameHeader, body: &[u8]) {
+    ws.0.send(Message::binary(encode_envelope(header, body).unwrap()))
+        .await
+        .unwrap();
+}
+
+/// The next binary envelope on the host connection; text acks seen on the way are returned.
+async fn relay_recv(ws: &mut Relay) -> Result<(FrameHeader, Vec<u8>, Vec<Value>), String> {
+    let mut control = Vec::new();
+    loop {
+        match ws.next().await? {
+            Message::Text(t) if t == "ping" => ws.0.send(Message::text("pong")).await.unwrap(),
+            Message::Text(t) => control.push(serde_json::from_str(&t).unwrap()),
+            Message::Binary(bytes) => {
+                let frame = decode_envelope(&bytes).map_err(|e| e.code.to_owned())?;
+                return Ok((frame.header, frame.body.to_vec(), control));
+            }
+            m => return Err(format!("{m:?}")),
+        }
+    }
+}
+
+async fn relay_exchange(
+    ws: &mut Relay,
+    header: &FrameHeader,
+    body: &[u8],
+) -> Result<(FrameHeader, Vec<u8>, Vec<Value>), String> {
+    relay_send(ws, header, body).await;
+    let (reply, body, control) = relay_recv(ws).await?;
+    if body.first() == Some(&255) {
+        return Err(String::from_utf8_lossy(&body[1..]).into_owned());
+    }
+    Ok((reply, body, control))
+}
+
+/// How many relay acks rode along with a reply.
+fn acks(control: &[Value]) -> usize {
+    control.iter().filter(|c| c["t"] == "ack").count()
+}
+
+async fn relay_session(
+    ws: &mut Relay,
+    host: &str,
+    bundle: &HostKeyBundle,
+    phone: &DeviceKeys,
+    now: u64,
+) -> Result<SessionClient, String> {
+    let (m1, pending) = open_session(phone, &bundle.host_id, noise_key(bundle), now, None).unwrap();
+    let (_, body, _) = relay_exchange(
+        ws,
+        &env(host, &phone.device_id, FrameType::Command, false, None),
+        &[&[3u8][..], m1.as_slice()].concat(),
+    )
+    .await?;
+    pending.finish(&body[1..]).map_err(|e| e.code.to_owned())
+}
+
+async fn relay_cmd(
+    ws: &mut Relay,
+    host: &str,
+    s: &mut SessionClient,
+    method: &str,
+    params: Value,
+    now: u64,
+) -> Result<Value, String> {
+    let wire = s.command(method, params, &cid(), now).unwrap();
+    let (_, body, _) = relay_exchange(
+        ws,
+        &env(host, &s.device_id, FrameType::Command, false, None),
+        &[&[4u8][..], wire.as_slice()].concat(),
+    )
+    .await?;
+    s.read_reply(&body[1..], now).map_err(|e| e.code.to_owned())
+}
+
+#[tokio::test]
+async fn relay_connects_with_proof_and_ignores_garbage() {
+    let mut h = Harness::start(None).await;
+    let relay = FakeRelay::new().await;
+    relay.enable(&mut h).await;
+    let bundle = h.bundle().await;
+    let host = jwk_thumbprint(&bytes(&json!(bundle.signing_key)).try_into().unwrap());
+    let (d, e, f) = (
+        DeviceKeys::generate(),
+        DeviceKeys::generate(),
+        DeviceKeys::generate(),
+    );
+    h.pair(&d).await;
+    h.pair(&e).await;
+    // The host connects with a DPoP proof and its allowlist generation, then syncs both tables.
+    let mut ws = relay
+        .accept(
+            &host,
+            json!({"v": 1, "role": "host", "t": "hello", "generation": 7}),
+        )
+        .await
+        .unwrap();
+    let now = h.now();
+    let stranger = env(&host, "device-12345678", FrameType::Pairing, false, None);
+    // Garbage that is not an envelope, or an envelope for another host, is dropped without a reply.
+    for junk in [
+        vec![0u8; 3],
+        b"TR".to_vec(),
+        b"XX".to_vec(),
+        vec![0x54, 0x52, 0x01, 0x00, 0x01, b'{'],
+        vec![0x54, 0x52, 0x02, 0x00, 0x01, 0x00],
+    ] {
+        ws.0.send(Message::binary(junk.clone())).await.unwrap();
+    }
+    relay_send(
+        &mut ws,
+        &env(
+            "host_0123456789abcdef0123456",
+            "device-12345678",
+            FrameType::Command,
+            false,
+            None,
+        ),
+        &[1],
+    )
+    .await;
+    relay_send(
+        &mut ws,
+        &env(
+            "host_0123456789abcdef0123456",
+            "device-12345678",
+            FrameType::Pairing,
+            false,
+            None,
+        ),
+        &[1],
+    )
+    .await;
+    relay_send(&mut ws, &stranger, &[1]).await;
+    // The first binary reply answers the first valid frame: the signed bundle, routed back to the sender.
+    let (reply, body, control) = relay_recv(&mut ws).await.unwrap();
+    assert_eq!(body[0], 1);
+    assert_eq!(
+        (reply.device_id.as_str(), reply.frame_type),
+        ("device-12345678", FrameType::Pairing)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body[1..]).unwrap()["hostId"],
+        bundle.host_id
+    );
+    // Fresh approvals are announced as pairing intents; nothing was acked for the dropped frames.
+    assert_eq!(acks(&control), 0);
+    assert!(
+        control
+            .iter()
+            .all(|c| matches!(c["t"].as_str(), Some("pairing.open" | "pairing.approve"))),
+        "{control:?}"
+    );
+    // Wrong frame-type/op combinations are dropped: the next valid frame is answered first.
+    for (frame_type, op) in [
+        (FrameType::Pairing, 3u8),
+        (FrameType::Pairing, 4),
+        (FrameType::Command, 1),
+        (FrameType::Command, 2),
+        (FrameType::Command, 0),
+        (FrameType::Command, 5),
+        (FrameType::Response, 3),
+        (FrameType::Event, 4),
+    ] {
+        relay_send(
+            &mut ws,
+            &env(&host, "device-12345678", frame_type, false, None),
+            &[op],
+        )
+        .await;
+    }
+    relay_send(
+        &mut ws,
+        &env(&host, "device-12345678", FrameType::Pairing, false, None),
+        &[1],
+    )
+    .await;
+    let (_, body, control) = relay_recv(&mut ws).await.unwrap();
+    assert_eq!((body[0], acks(&control)), (1, 0));
+    // Live traffic: two devices hold sessions through the relay; replies are routed and sealed per device.
+    let mut sd = relay_session(&mut ws, &host, &bundle, &d, now)
+        .await
+        .unwrap();
+    let mut se = relay_session(&mut ws, &host, &bundle, &e, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        relay_cmd(&mut ws, &host, &mut sd, "remote.ping", json!({}), now)
+            .await
+            .unwrap()["result"]["ok"],
+        true
+    );
+    let wire = se.command("remote.ping", json!({}), &cid(), now).unwrap();
+    let (reply, body, _) = relay_exchange(
+        &mut ws,
+        &env(&host, &e.device_id, FrameType::Command, false, None),
+        &[&[4u8][..], wire.as_slice()].concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (reply.device_id.as_str(), reply.frame_type),
+        (e.device_id.as_str(), FrameType::Response)
+    );
+    assert_eq!(
+        sd.read_reply(&body[1..], now).unwrap_err().code,
+        codes::NOISE_DECRYPT
+    );
+    assert_eq!(
+        se.read_reply(&body[1..], now).unwrap()["result"]["ok"],
+        true
+    );
+    // An invalid op from D evicts D's own channel (fail closed); E's session is untouched.
+    relay_send(
+        &mut ws,
+        &env(&host, &d.device_id, FrameType::Command, false, None),
+        &[5],
+    )
+    .await;
+    assert_eq!(
+        relay_cmd(&mut ws, &host, &mut sd, "remote.ping", json!({}), now)
+            .await
+            .unwrap_err(),
+        codes::SESSION_UNKNOWN
+    );
+    assert_eq!(
+        relay_cmd(&mut ws, &host, &mut se, "remote.ping", json!({}), now)
+            .await
+            .unwrap()["result"]["ok"],
+        true
+    );
+    assert_eq!(h.sessions().await, 1);
+    // A new approval bumps the allowlist generation; the host re-sends allowlist.sync.
+    h.pair(&f).await;
+    let Message::Text(text) = ws.next().await.unwrap() else {
+        panic!("expected allowlist.sync")
+    };
+    let sync: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (sync["t"].clone(), sync["devices"].as_array().unwrap().len()),
+        (json!("allowlist.sync"), 3)
+    );
+    // A clean relay close makes the host reconnect with a fresh proof and both syncs again.
+    ws.0.close(None).await.unwrap();
+    ws.expect_closed().await;
+    drop(ws);
+    let mut ws = relay
+        .accept(
+            &host,
+            json!({"v": 1, "role": "host", "t": "hello", "generation": 8}),
+        )
+        .await
+        .unwrap();
+    relay_send(&mut ws, &stranger, &[1]).await;
+    assert_eq!(relay_recv(&mut ws).await.unwrap().1[0], 1);
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_routes_devices_but_refuses_identity_substitution() {
+    let mut h = Harness::start(None).await;
+    let relay = FakeRelay::new().await;
+    relay.enable(&mut h).await;
+    let bundle = h.bundle().await;
+    let host = jwk_thumbprint(&bytes(&json!(bundle.signing_key)).try_into().unwrap());
+    let (d, e) = (DeviceKeys::generate(), DeviceKeys::generate());
+    h.pair(&d).await;
+    h.pair(&e).await;
+    let hello = json!({"v": 1, "role": "host", "t": "hello", "generation": 1});
+    let mut ws = relay.accept(&host, hello.clone()).await.unwrap();
+    let now = h.now();
+    // E's routing header carrying D's handshake: D's session is opened, then closed again, the
+    // reply is FRAME.MALFORMED and no session survives.
+    let (m1, pending) = open_session(&d, &bundle.host_id, noise_key(&bundle), now, None).unwrap();
+    drop(pending);
+    let as_e = env(&host, &e.device_id, FrameType::Command, false, None);
+    let err = relay_exchange(&mut ws, &as_e, &[&[3u8][..], m1.as_slice()].concat())
+        .await
+        .unwrap_err();
+    assert_eq!(err, codes::FRAME_MALFORMED);
+    assert_eq!(h.sessions().await, 0);
+    // D's own header completes the handshake; the reply is routed to D as a response frame.
+    let (m1, pending) = open_session(&d, &bundle.host_id, noise_key(&bundle), now, None).unwrap();
+    let (reply, body, _) = relay_exchange(
+        &mut ws,
+        &env(&host, &d.device_id, FrameType::Command, false, None),
+        &[&[3u8][..], m1.as_slice()].concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (reply.device_id.as_str(), reply.frame_type),
+        (d.device_id.as_str(), FrameType::Response)
+    );
+    let mut sd = pending.finish(&body[1..]).unwrap();
+    // D's records under E's header reach a channel without a session: E's id is told
+    // SESSION_UNKNOWN and D's session is untouched.
+    assert_eq!(
+        relay_exchange(&mut ws, &as_e, &[4, 0, 0])
+            .await
+            .unwrap_err(),
+        codes::SESSION_UNKNOWN
+    );
+    assert_eq!(h.sessions().await, 1);
+    assert_eq!(
+        relay_cmd(&mut ws, &host, &mut sd, "remote.ping", json!({}), now)
+            .await
+            .unwrap()["result"]["ok"],
+        true
+    );
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_held_envelopes_require_matching_routing() {
+    let mut h = Harness::start(None).await;
+    let relay = FakeRelay::new().await;
+    relay.enable(&mut h).await;
+    let bundle = h.bundle().await;
+    let host = jwk_thumbprint(&bytes(&json!(bundle.signing_key)).try_into().unwrap());
+    let d = DeviceKeys::generate();
+    h.pair(&d).await;
+    let mut ws = relay
+        .accept(
+            &host,
+            json!({"v": 1, "role": "host", "t": "hello", "generation": 1}),
+        )
+        .await
+        .unwrap();
+    let now = h.now();
+    let sd = relay_session(&mut ws, &host, &bundle, &d, now)
+        .await
+        .unwrap();
+    let id = cid();
+    let inner = sd
+        .seal_offline("orc.prompt", json!({"text": "held"}), &id, now, 60_000)
+        .unwrap();
+    // Outer/sealed routing mismatches are dropped: no ack, no execution.
+    relay_send(
+        &mut ws,
+        &env(
+            &host,
+            &d.device_id,
+            FrameType::Command,
+            true,
+            Some("other-command-1"),
+        ),
+        &inner,
+    )
+    .await;
+    relay_send(
+        &mut ws,
+        &env(
+            &host,
+            "device-12345678",
+            FrameType::Command,
+            true,
+            Some(&id),
+        ),
+        &inner,
+    )
+    .await;
+    let mut dedupe = env(&host, &d.device_id, FrameType::Command, true, Some(&id));
+    dedupe.dedupe_key = Some("dedupe-0001".into());
+    relay_send(&mut ws, &dedupe, &inner).await;
+    relay_send(
+        &mut ws,
+        &env(
+            &host,
+            "device-unknown01",
+            FrameType::Command,
+            true,
+            Some(&id),
+        ),
+        &inner,
+    )
+    .await;
+    // Only holdable methods travel offline, and only in frame types that may be held.
+    let ping = cid();
+    let sealed_ping = sd
+        .seal_offline("remote.ping", json!({}), &ping, now, 60_000)
+        .unwrap();
+    relay_send(
+        &mut ws,
+        &env(&host, &d.device_id, FrameType::Command, true, Some(&ping)),
+        &sealed_ping,
+    )
+    .await;
+    ws.0.send(Message::binary(raw_envelope(
+        &env(&host, &d.device_id, FrameType::Event, true, Some(&id)),
+        &inner,
+    )))
+    .await
+    .unwrap();
+    // The matching delivery is the only one acked and executed; the receipt is sealed for D.
+    let held = env(&host, &d.device_id, FrameType::Command, true, Some(&id));
+    let (reply, sealed, control) = relay_exchange(&mut ws, &held, &inner).await.unwrap();
+    assert_eq!(acks(&control), 1, "{control:?}");
+    assert_eq!(control[0]["acks"][0]["dedupeKey"], json!(id));
+    assert_eq!(
+        (
+            reply.frame_type,
+            reply.command_id.as_deref(),
+            reply.holdable
+        ),
+        (FrameType::Response, Some(id.as_str()), false)
+    );
+    let receipt = sd.open_receipt(&sealed, now).unwrap();
+    assert_eq!(
+        (
+            receipt["commandId"].clone(),
+            receipt["duplicate"].clone(),
+            receipt["origin"].clone()
+        ),
+        (json!(id), json!(false), json!("held"))
+    );
+    // Redelivery: acked again, the sealed receipt is a duplicate, nothing runs twice.
+    let (_, sealed_again, control) = relay_exchange(&mut ws, &held, &inner).await.unwrap();
+    assert_eq!(control[0]["acks"][0]["dedupeKey"], json!(id));
+    assert_eq!(
+        sd.open_receipt(&sealed_again, now).unwrap()["duplicate"],
+        true
+    );
+    let executed = h
+        .store_events()
+        .await
+        .into_iter()
+        .filter(|e| e["type"] == "REMOTE.COMMAND.ACCEPTED" && e["payload"]["command_id"] == id)
+        .count();
+    assert_eq!(executed, 1);
+    // A revoked device's held frame is dropped without an ack (the host cannot open it any more);
+    // the connection stays up and only the allowlist re-sync is sent.
+    h.call("device.revoke", json!({"deviceId": d.device_id}))
+        .await;
+    let later = cid();
+    let sealed_later = sd
+        .seal_offline(
+            "orc.prompt",
+            json!({"text": "after revoke"}),
+            &later,
+            now,
+            60_000,
+        )
+        .unwrap();
+    relay_send(
+        &mut ws,
+        &env(&host, &d.device_id, FrameType::Command, true, Some(&later)),
+        &sealed_later,
+    )
+    .await;
+    let probe = env(&host, "device-12345678", FrameType::Pairing, false, None);
+    relay_send(&mut ws, &probe, &[1]).await;
+    // The probe is answered and the allowlist re-sync (350 ms tick) no longer lists D; no ack
+    // is ever sent for the revoked device's frame, whichever order the two arrive in.
+    let (mut answered, mut synced, mut revoked_acks) = (false, false, 0);
+    tokio::time::timeout(WAIT, async {
+        while !(answered && synced) {
+            match ws.next().await.unwrap() {
+                Message::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["t"] == "ack" {
+                        revoked_acks += 1;
+                    }
+                    if v["t"] == "allowlist.sync" {
+                        assert!(
+                            v["devices"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .all(|x| x["deviceId"] != d.device_id),
+                            "{v}"
+                        );
+                        synced = true;
+                    }
+                }
+                Message::Binary(b) => {
+                    assert_eq!(decode_envelope(&b).unwrap().body[0], 1);
+                    answered = true;
+                }
+                m => panic!("{m:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(revoked_acks, 0);
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_reconnects_after_bad_control_frames() {
+    let mut h = Harness::start(None).await;
+    let relay = FakeRelay::new().await;
+    relay.enable(&mut h).await;
+    let bundle = h.bundle().await;
+    let host = jwk_thumbprint(&bytes(&json!(bundle.signing_key)).try_into().unwrap());
+    let hello = json!({"v": 1, "role": "host", "t": "hello", "generation": 1});
+    // Non-JSON control text: fail closed, reconnect with a fresh proof.
+    let mut ws = relay.accept(&host, hello.clone()).await.unwrap();
+    ws.0.send(Message::text("not json")).await.unwrap();
+    ws.expect_closed().await;
+    drop(ws);
+    // Oversize binary (the same 1 MiB socket cap): reconnect again.
+    let mut ws = relay.accept(&host, hello.clone()).await.unwrap();
+    // The host may reset as soon as it reads the oversized header, before the body lands.
+    let _ =
+        ws.0.send(Message::binary(vec![0u8; MAX_FRAME_BYTES + 1]))
+            .await;
+    ws.expect_closed().await;
+    drop(ws);
+    // Then a healthy connection serves.
+    let mut ws = relay.accept(&host, hello).await.unwrap();
+    relay_send(
+        &mut ws,
+        &env(&host, "device-12345678", FrameType::Pairing, false, None),
+        &[1],
+    )
+    .await;
+    assert_eq!(relay_recv(&mut ws).await.unwrap().1[0], 1);
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_reconnects_after_stale_allowlist_or_bad_hello() {
+    let mut h = Harness::start(None).await;
+    let relay = FakeRelay::new().await;
+    relay.enable(&mut h).await;
+    let bundle = h.bundle().await;
+    let host = jwk_thumbprint(&bytes(&json!(bundle.signing_key)).try_into().unwrap());
+    let hello = json!({"v": 1, "role": "host", "t": "hello", "generation": 1});
+    // ALLOWLIST_STALE: the host hangs up instead of serving a stale registry.
+    let mut ws = relay.accept(&host, hello.clone()).await.unwrap();
+    ws.0.send(Message::text(r#"{"t":"error","code":"ALLOWLIST_STALE"}"#))
+        .await
+        .unwrap();
+    ws.expect_closed().await;
+    drop(ws);
+    // An allocation without a generation is refused before any sync.
+    let mut ws = relay
+        .accept_only(&host, json!({"v": 1, "role": "host", "t": "hello"}))
+        .await
+        .unwrap();
+    ws.expect_closed().await;
+    drop(ws);
+    // A valid hello recovers.
+    let mut ws = relay.accept(&host, hello).await.unwrap();
+    relay_send(
+        &mut ws,
+        &env(&host, "device-12345678", FrameType::Pairing, false, None),
+        &[1],
+    )
+    .await;
+    assert_eq!(relay_recv(&mut ws).await.unwrap().1[0], 1);
+    drop(ws);
     h.daemon.shutdown().await;
 }
