@@ -534,8 +534,15 @@ impl Workflows {
                 Ok(path)
             })
             .transpose()?;
+        let mut confirmed: Vec<Vec<String>> = [&p.test_command, &p.lint_command]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
         if let (Some(repo), Some(resolve)) = (&repo_path, lock(&self.project_config).clone()) {
             let config = resolve(repo)?;
+            let trusted: Vec<Vec<String>> =
+                serde_json::from_value(config["confirmed_commands"].clone()).unwrap_or_default();
             for (command, key) in [
                 (&mut p.test_command, "test_command"),
                 (&mut p.lint_command, "lint_command"),
@@ -545,6 +552,9 @@ impl Workflows {
                         Some(serde_json::from_value(config[key].clone()).map_err(|_| {
                             WorkflowError::invalid(format!("invalid project.{key}"))
                         })?);
+                    if let Some(argv) = command.as_ref().filter(|a| trusted.contains(a)) {
+                        confirmed.push(argv.clone());
+                    }
                 }
             }
         }
@@ -573,7 +583,7 @@ impl Workflows {
             let params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "brief": p.brief, "title": p.title, "input": p.input,
-                "started_by": principal,
+                "started_by": principal, "confirmed_commands": confirmed,
             });
             tx.execute(
                 "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
@@ -848,14 +858,42 @@ impl Workflows {
 
     fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<()> {
         let now = self.now();
-        let error = json!({"message": e.message, "code": e.stable_code().map(str::to_owned).unwrap_or_else(|| e.code.code().to_string()), "details": e.data, "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
+        let worktree = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.list(None).ok())
+            .and_then(|rows| {
+                rows.into_iter()
+                    .find(|row| row.workflow_id == wf.workflow_id)
+            });
+        let message = worktree.as_ref().map_or_else(
+            || e.message.clone(),
+            |row| {
+                e.message.replace(
+                    row.worktree_path.to_string_lossy().as_ref(),
+                    "the managed worktree",
+                )
+            },
+        );
+        let error = json!({"message": message, "code": e.stable_code().map(str::to_owned).unwrap_or_else(|| e.code.code().to_string()), "details": e.data, "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
+        // The checkout location belongs in the local status response, not the event stream.
+        let mut local_error = error.clone();
+        if let Some(row) = worktree {
+            local_error["message"] = json!(format!(
+                "{message} Your worktree is at {}.",
+                row.worktree_path.display()
+            ));
+            local_error["worktree_path"] = json!(row.worktree_path);
+        }
         self.tx(|tx| {
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting')",
-                params![wf.workflow_id, serde_json::to_string(&error)?, now],
+                params![wf.workflow_id, serde_json::to_string(&local_error)?, now],
             )?;
             if changed == 0 { return Ok(()); }
-            wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": error["code"], "message": e.message, "failure": error}))?;
+            wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": error["code"], "message": message, "failure": error}))?;
             if let Some(stage) = wf.graph.get(wf.stage_index) {
                 wf_event(tx, "WORKFLOW.STAGE.FAILED", wf, "failed", json!({"stage_id": stage.id(), "failure": error}))?;
                 sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "error", Some(&error))?;
@@ -1098,6 +1136,14 @@ impl Workflows {
         Ok(Step::RevisitImplementation)
     }
 
+    fn approval_policy(&self, wf: &WorkflowRow) -> Result<tamma_providers::approvals::ReadPolicy> {
+        Ok(tamma_providers::approvals::ReadPolicy {
+            dial: self.read(crate::policy::load_policy)?.global_dial,
+            commands: serde_json::from_value(wf.params["confirmed_commands"].clone())
+                .unwrap_or_default(),
+        })
+    }
+
     fn stage_ctx(
         &self,
         wf: &WorkflowRow,
@@ -1128,6 +1174,7 @@ impl Workflows {
             );
         }
         Ok(StageCtx {
+            approval_policy: self.approval_policy(wf)?,
             cwd,
             review_authors: Vec::new(),
             workflow_id: wf.workflow_id.clone(),
@@ -1172,7 +1219,7 @@ impl Workflows {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     "GOVERNANCE.DENIED",
-                    format!("{action_key} is disabled by policy"),
+                    "Project policy does not allow this action.",
                 ))
             }
             Decision::Human => {}
@@ -1195,14 +1242,15 @@ impl Workflows {
                     issue_id: wf.issue_id.clone(),
                     project_id: wf.project_id.clone(),
                     title: title.to_owned(),
-                    summary: format!(
-                        "{action_key} needs a local decision (dial {} < threshold {}).",
-                        resolved.dial,
-                        if resolved.always_escalate { "AlwaysHuman".to_owned() } else { resolved.min_autonomy.to_string() }
-                    ),
+                    summary: match action_key {
+                        "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
+                        "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
+                        "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
+                        _ => "This allows implementation to begin in the project worktree.",
+                    }.into(),
                     subject: json!({"kind": "action", "id": stage_id, "action_key": action_key}),
                     action_key: action_key.to_owned(),
-                    reason: "below autonomy threshold".into(),
+                    reason: "Your approval is required.".into(),
                     always_escalate: resolved.always_escalate,
                 }, &now)?;
             }
@@ -1216,8 +1264,8 @@ impl Workflows {
         }
         match bm.response.as_ref().and_then(|r| r["decision"].as_str()) {
             Some("accept") => Ok(None),
-            other => Ok(Some(Step::Rejected {
-                reason: format!("{action_key} was declined ({})", other.unwrap_or("closed")),
+            _ => Ok(Some(Step::Rejected {
+                reason: "The approval request was declined.".into(),
             })),
         }
     }
@@ -1356,6 +1404,7 @@ impl Workflows {
                 .ports
                 .implementer
                 .implement(&ImplementRequest {
+                    approval_policy: self.approval_policy(wf)?,
                     project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
                     worktree_path: root.clone(),
@@ -1403,7 +1452,7 @@ impl Workflows {
                 .filter(|r| !r.passed())
                 .map_or(&outcome.output_tail, |r| &r.output_tail);
             Ok(
-                json!({"provider_instance_id": report.provider_instance_id, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
+                json!({"provider": report.provider, "provider_instance_id": report.provider_instance_id, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
             )
         };
         // 2. Red: failing tests first.
@@ -1494,21 +1543,71 @@ impl Workflows {
                 .checkpoint_end(&checkpoint.checkpoint_id)
                 .map_err(git_err)?,
         };
-        let head = sealed
-            .after
-            .as_ref()
-            .map(|s| s.commit.clone())
-            .unwrap_or_default();
         let authors: std::collections::BTreeSet<_> = [&state["red"], &state["green"]]
             .into_iter()
             .chain(state["fixes"].as_array().into_iter().flatten())
             .filter_map(|step| step["provider_instance_id"].as_str())
             .collect();
+        let tree = &sealed
+            .after
+            .as_ref()
+            .ok_or_else(|| WorkflowError::conflict("Missing reviewed tree"))?
+            .tree;
+        let subject = wf.params["title"]
+            .as_str()
+            .or(wf.params["brief"].as_str())
+            .and_then(|s| s.lines().map(str::trim).find(|s| !s.is_empty()))
+            .unwrap_or("Implement the reviewed plan")
+            .chars()
+            .take(100)
+            .collect::<String>();
+        let summary = state["green"]["summary"]
+            .as_str()
+            .unwrap_or("Implemented the accepted plan.");
+        let commands = std::iter::once(&argv)
+            .chain(lint.iter())
+            .map(|cmd| cmd.join(" "))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tools = [&state["red"], &state["green"]]
+            .into_iter()
+            .chain(
+                state["fixes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|fix| &fix["verification"]),
+            )
+            .filter_map(|step| {
+                step["provider"]
+                    .as_str()
+                    .or(step["provider_instance_id"].as_str())
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = format!("{subject}\n\n{summary}\n\nVerified with {commands}.\n\nCo-authored-by: Tamma <tamma@tamma.invalid>\nTamma-tools: {tools}\n");
+        let base = state["base_oid"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::conflict("Missing implementation base"))?;
+        let head = ws
+            .git()
+            .cmd(&root)
+            .repository_identity()
+            .map_err(git_err)?
+            .args(["commit-tree", tree, "-p", base, "-F", "-"])
+            .stdin(message.into_bytes())
+            .run()
+            .map_err(git_err)?
+            .text();
+        ws.pin_reviewed(&sealed, &head).map_err(git_err)?;
         state["authors"] = json!(authors);
         state["checkpoint_id"] = json!(sealed.checkpoint_id);
         state["head"] = json!(head);
         state["subject"] = json!({"kind": "diff", "id": format!("wt-{worktree_id}").chars().take(128).collect::<String>(), "revision": head});
         let mut capture = sealed.event_payload();
+        capture["reviewed_commit"] = json!(head);
         capture["projectId"] = json!(wf.project_id);
         capture["thread_id"] = json!(format!("{}:{stage_id}", wf.workflow_id));
         capture["label"] = json!(if review_round == 0 {
@@ -1576,6 +1675,32 @@ impl Workflows {
         }
     }
 
+    fn finish_effect(&self, result: Value) -> Result<Step> {
+        if result["merged"] == true {
+            if let (Some(ws), Some(id), Some(base), Some(head)) = (
+                &self.cfg.ports.workspace,
+                result["worktree_id"].as_str(),
+                result["base"].as_str(),
+                result["head"].as_str(),
+            ) {
+                match ws.remove_merged(id, &format!("refs/heads/{base}"), head) {
+                    Ok(_) | Err(tamma_git::GitError::NotFound(_)) => {}
+                    Err(err) => {
+                        return Err(WorkflowError::conflict(format!(
+                            "Merged. Cleanup at {} needs attention: {err}",
+                            result["worktree_path"]
+                        )))
+                    }
+                }
+            }
+        }
+        Ok(Step::Done {
+            capture: None,
+            document_id: None,
+            output: Some(result),
+        })
+    }
+
     /// A governed external effect with an idempotent ledger. A crash after dispatch leaves the
     /// row `dispatched`; recovery reconciles with the forge by effect key before re-dispatching
     /// under the same key (never a second logical effect).
@@ -1591,21 +1716,7 @@ impl Workflows {
         })?;
         if let Some((state, Some(result))) = &row {
             if state == "done" {
-                return Ok(Step::Done {
-                    capture: None,
-                    document_id: None,
-                    output: Some(serde_json::from_str(result)?),
-                });
-            }
-        }
-        if row.is_none() {
-            if let Some(step) = self.action_gate(
-                wf,
-                stage_id,
-                action_key,
-                &format!("{action_key} for {}", wf.issue_id),
-            )? {
-                return Ok(step);
+                return self.finish_effect(serde_json::from_str(result)?);
             }
         }
         let implement = wf.graph.iter().find_map(|s| match s {
@@ -1639,16 +1750,40 @@ impl Workflows {
                 .map(str::to_owned),
             title: wf.params["title"]
                 .as_str()
+                .or(wf.params["brief"].as_str())
+                .and_then(|s| s.lines().next())
                 .map_or_else(|| format!("Resolve {}", wf.issue_id), str::to_owned),
             previous,
         };
         let now = self.now();
+        let skipped = self
+            .cfg
+            .ports
+            .forge
+            .skip(&req)
+            .map_err(|e| WorkflowError::conflict(e.message))?;
+        if row.is_none() && skipped.is_none() {
+            let base = req
+                .base_branch
+                .as_deref()
+                .unwrap_or("the base branch")
+                .trim_start_matches("refs/heads/");
+            let title = match action_key {
+                "effect:git.push" => "Push the reviewed branch?".to_owned(),
+                "effect:forge.pr.create" => "Open a pull request?".to_owned(),
+                "effect:forge.pr.merge" => format!("Merge the reviewed change into {base}?"),
+                _ => "Apply the reviewed change?".to_owned(),
+            };
+            if let Some(step) = self.action_gate(wf, stage_id, action_key, &title)? {
+                return Ok(step);
+            }
+        }
         let reconciled = if row.is_some() {
             self.cfg.ports.forge.reconcile(&effect_key)
         } else {
             None
         };
-        let result = match reconciled {
+        let result = match skipped.or(reconciled) {
             Some(v) => v,
             None => {
                 self.tx(|tx| {
@@ -1664,7 +1799,7 @@ impl Workflows {
                     WorkflowError::coded(
                         tamma_core::ErrorCode::Conflict,
                         "EFFECT.DISPATCH.FAILED",
-                        format!("{action_key}: {}", e.message),
+                        e.message,
                     )
                 })?;
                 self.cfg.faults.hit("effect.after_dispatch")?;
@@ -1674,16 +1809,14 @@ impl Workflows {
         let now = self.now();
         self.tx(|tx| {
             tx.execute(
-                "UPDATE effects SET state = 'done', result = ?2, updated_at = ?3 WHERE effect_key = ?1",
-                params![effect_key, serde_json::to_string(&result)?, now],
+                "INSERT INTO effects (effect_key,workflow_id,action_key,state,request,result,created_at,updated_at)
+                 VALUES (?1,?2,?3,'done',?4,?5,?6,?6)
+                 ON CONFLICT(effect_key) DO UPDATE SET state='done', result=excluded.result, updated_at=excluded.updated_at",
+                params![effect_key, wf.workflow_id, action_key, serde_json::to_string(&req)?, serde_json::to_string(&result)?, now],
             )?;
             wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some(), "local_merge_base": if result["mode"] == "local" && result["merged"] == true {result["base"].as_str()} else {None}}))
         })?;
-        Ok(Step::Done {
-            capture: None,
-            document_id: None,
-            output: Some(result),
-        })
+        self.finish_effect(result)
     }
 }
 

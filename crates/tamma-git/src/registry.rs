@@ -84,6 +84,9 @@ pub(crate) struct Manifest {
     pub version: u32,
     pub worktrees: Vec<WorktreeRecord>,
     pub checkpoints: Vec<TurnCheckpoint>,
+    /// Object databases that still own sealed checkpoints after a merged checkout is removed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub archived_repos: std::collections::BTreeMap<String, PathBuf>,
 }
 
 impl Manifest {

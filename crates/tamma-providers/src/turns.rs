@@ -91,6 +91,7 @@ fn yes() -> bool {
 impl TurnStartSpec {
     fn turn_spec(&self) -> TurnSpec {
         TurnSpec {
+            approval_policy: Default::default(),
             cwd: None,
             workflow_id: self.workflow_id.clone(),
             input: self.input.clone(),
@@ -189,6 +190,8 @@ struct TurnState {
 }
 
 struct LiveTurn {
+    cwd: Option<std::path::PathBuf>,
+    policy: crate::approvals::ReadPolicy,
     project_id: Option<String>,
     sub_thread_id: Option<String>,
     turn_id: String,
@@ -322,6 +325,9 @@ impl TurnEventSink for RegistrySink {
     fn on_event(&self, event: TurnEvent) {
         if let (TurnEvent::ApprovalRequested(req), Some(timeout)) = (&event, self.approval_timeout)
         {
+            if self.turn.policy.allows(self.turn.cwd.as_deref(), req) {
+                return;
+            }
             self.turn.park(req, timeout);
         }
         if let Ok(v) = serde_json::to_value(&event) {
@@ -338,6 +344,9 @@ struct RegistryApprovals {
 
 impl ApprovalHandler for RegistryApprovals {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
+        if self.turn.policy.allows(self.turn.cwd.as_deref(), req) {
+            return ApprovalDecision::AllowOnce;
+        }
         self.turn.park(req, self.timeout);
         let rx = self.turn.lock().parked.remove(&req.request_id);
         self.turn.changed.notify_all();
@@ -528,6 +537,8 @@ impl ActiveTurnRegistry {
         let turn_id = uuid::Uuid::now_v7().to_string();
 
         let turn = Arc::new(LiveTurn {
+            cwd: spec.cwd.clone(),
+            policy: spec.approval_policy.clone(),
             turn_id: turn_id.clone(),
             workflow_id: spec.workflow_id.clone(),
             project_id: spec.project_id.clone(),

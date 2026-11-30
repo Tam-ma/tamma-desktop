@@ -313,6 +313,21 @@ impl Threads {
         })
     }
 
+    pub fn workflow_project_config(&self, repo: &Path) -> Result<Value> {
+        let inputs = self.inputs(Some(repo))?;
+        let mut project = config::resolve(&inputs).value["project"].clone();
+        project["confirmed_commands"] = json!(inputs
+            .runtime
+            .iter()
+            .filter(|(key, _)| matches!(
+                key.as_str(),
+                "project.test_command" | "project.lint_command"
+            ))
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>());
+        Ok(project)
+    }
+
     pub(crate) fn config_resolve(&self, raw: Value) -> Result<Value> {
         let p: ScopeParams = parse(raw)?;
         let repo = repo_of(p.repo_path.as_ref())?;

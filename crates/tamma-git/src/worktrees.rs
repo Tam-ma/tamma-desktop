@@ -218,9 +218,99 @@ impl Workspace {
     /// Removes a managed worktree. Dirty checkouts are refused unless `force`; unregistered
     /// paths (foreign content) are never deleted.
     pub fn remove(&self, worktree_id: &str, opts: &RemoveOptions) -> Result<RemoveOutcome> {
+        self.remove_inner(worktree_id, opts, None)
+    }
+
+    /// Older runs left their checkpoint commit checked out after local integration.
+    pub fn prune_merged(&self, repo: &Path) -> Result<()> {
+        let target = self
+            .git
+            .cmd(repo)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .run_allow_fail()?;
+        if !target.success() || target.text().starts_with("refs/heads/tamma/wf/") {
+            return Ok(());
+        }
+        let base = target.text();
+        for rec in self.list(Some(repo))? {
+            let Some(branch) = &rec.branch else { continue };
+            let tip = self
+                .git
+                .cmd(repo)
+                .args(["rev-parse", "--verify", branch])
+                .run_allow_fail()?;
+            if !tip.success() {
+                continue;
+            }
+            let head = tip.text();
+            if self
+                .checkpoints(&rec.worktree_id)
+                .iter()
+                .filter(|cp| cp.run_id == rec.workflow_id && cp.turn_id.starts_with("implement-g"))
+                .any(|cp| {
+                    cp.after.as_ref().is_some_and(|s| s.commit == head)
+                        || self
+                            .git
+                            .cmd(repo)
+                            .args([
+                                "rev-parse",
+                                "--verify",
+                                &crate::checkpoint::pin_ref(&cp.checkpoint_id, "reviewed"),
+                            ])
+                            .run_allow_fail()
+                            .is_ok_and(|r| r.success() && r.text() == head)
+                })
+                && self.git.is_ancestor(repo, &head, &base)?
+            {
+                // A dirty or switched checkout remains available to the operator.
+                let _ = self.remove_merged(&rec.worktree_id, &base, &head);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a clean checkout only while its exact reviewed tip is integrated.
+    pub fn remove_merged(&self, id: &str, base: &str, head: &str) -> Result<RemoveOutcome> {
+        self.remove_inner(id, &RemoveOptions::default(), Some((base, head)))
+    }
+
+    fn remove_inner(
+        &self,
+        worktree_id: &str,
+        opts: &RemoveOptions,
+        merged: Option<(&str, &str)>,
+    ) -> Result<RemoveOutcome> {
         let rec = self.get(worktree_id)?;
         let _guard = self.lock_record(&rec);
         let rec = self.get(worktree_id)?;
+        if let Some((base, head)) = merged {
+            let branch = rec
+                .branch
+                .as_ref()
+                .ok_or_else(|| GitError::Conflict("Missing run branch".into()))?;
+            let git = self.git();
+            if git
+                .cmd(&rec.repo_common_dir)
+                .args(["rev-parse", branch])
+                .run()?
+                .text()
+                != head
+                || !git.is_ancestor(&rec.repo_common_dir, head, base)?
+                || (rec.worktree_path.exists()
+                    && git
+                        .cmd(&rec.worktree_path)
+                        .args(["symbolic-ref", "HEAD"])
+                        .run()?
+                        .text()
+                        != *branch)
+            {
+                return Err(GitError::Conflict(format!(
+                    "Run branch changed. Checkout kept at {}.",
+                    rec.worktree_path.display()
+                )));
+            }
+        }
+
         if let Some(expected) = opts.expected_generation {
             if expected != rec.generation {
                 return Err(GitError::Conflict(format!(
@@ -268,7 +358,12 @@ impl Workspace {
                 .run_allow_fail()?;
             if tip.success() {
                 let short = branch.trim_start_matches("refs/heads/");
-                if tip.text() == rec.resolved_base_oid {
+                if let Some((_, expected)) = merged {
+                    self.git
+                        .cmd(repo_dir)
+                        .args(["update-ref", "-d", branch, expected])
+                        .run()?;
+                } else if tip.text() == rec.resolved_base_oid {
                     self.git
                         .cmd(repo_dir)
                         .args(["branch", "-D", "--end-of-options", short])
@@ -279,10 +374,11 @@ impl Workspace {
             }
         }
 
+        let retain = |cp: &crate::TurnCheckpoint| merged.is_some() && cp.after.is_some();
         let pins: Vec<String> = self.read(|m| {
             m.checkpoints
                 .iter()
-                .filter(|c| c.worktree_id == rec.worktree_id)
+                .filter(|c| c.worktree_id == rec.worktree_id && !retain(c))
                 .flat_map(|c| c.pin_refs())
                 .collect()
         });
@@ -296,7 +392,15 @@ impl Workspace {
         }
         self.mutate(|m| {
             m.worktrees.retain(|w| w.worktree_id != rec.worktree_id);
-            m.checkpoints.retain(|c| c.worktree_id != rec.worktree_id);
+            m.checkpoints
+                .retain(|c| c.worktree_id != rec.worktree_id || retain(c));
+            if m.checkpoints
+                .iter()
+                .any(|c| c.worktree_id == rec.worktree_id)
+            {
+                m.archived_repos
+                    .insert(rec.worktree_id.clone(), rec.repo_common_dir.clone());
+            }
             Ok(())
         })?;
         Ok(RemoveOutcome {

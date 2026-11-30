@@ -103,6 +103,8 @@ pub struct TurnCheckpoint {
     pub state: CheckpointState,
     pub before: Snapshot,
     pub after: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_commit: Option<String>,
     pub boundaries: Vec<IncomingBoundary>,
     pub attribution: Attribution,
     /// Registry generation when the turn began.
@@ -139,6 +141,7 @@ impl TurnCheckpoint {
         }
         if self.after.is_some() {
             refs.push(pin_ref(&self.checkpoint_id, "after"));
+            refs.push(pin_ref(&self.checkpoint_id, "reviewed"));
         }
         refs
     }
@@ -229,6 +232,7 @@ impl Workspace {
             state: CheckpointState::Open,
             before,
             after: None,
+            reviewed_commit: None,
             boundaries: Vec::new(),
             attribution,
             generation: rec.generation,
@@ -411,6 +415,22 @@ impl Workspace {
             .arg(oid)
             .run()?;
         Ok(())
+    }
+
+    pub fn pin_reviewed(&self, cp: &TurnCheckpoint, head: &str) -> Result<()> {
+        self.pin(
+            &self.active(&cp.worktree_id)?,
+            &cp.checkpoint_id,
+            "reviewed",
+            head,
+        )?;
+        self.mutate(|m| {
+            let stored = m
+                .checkpoint_mut(&cp.checkpoint_id)
+                .ok_or_else(|| GitError::NotFound(cp.checkpoint_id.clone()))?;
+            stored.reviewed_commit = Some(head.to_owned());
+            Ok(())
+        })
     }
 
     /// Captures the worktree content without touching the user's index.

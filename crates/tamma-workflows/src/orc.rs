@@ -222,6 +222,19 @@ const ORC_START_FIELDS: &[&str] = &[
 /// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
 /// [`ORC_START_FIELDS`] (an explicit failure the model can see, not a silent drop).
 fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) -> Result<Value> {
+    let mut normalized = args.clone();
+    if let Some(fields) = normalized.as_object_mut() {
+        if let Some(request) = fields.remove("request") {
+            fields.entry("brief").or_insert(request);
+            fields
+                .entry("definition_id")
+                .or_insert(json!("adl.issue-to-pr"));
+        }
+        // The daemon binds the current project and governs the start proposal.
+        fields.remove("project");
+        fields.remove("requires_approval");
+    }
+    let args = &normalized;
     let Some(obj) = args.as_object() else {
         return Err(WorkflowError::invalid("`workflow.start` takes an object"));
     };
@@ -471,7 +484,7 @@ impl Workflows {
         project: &str,
         text: &str,
         root: Option<&(String, String)>,
-    ) -> Result<String> {
+    ) -> Result<(String, tamma_providers::approvals::ReadPolicy)> {
         let checks = root
             .map(|(_, path)| suggested_checks(Path::new(path)))
             .unwrap_or_default();
@@ -521,7 +534,8 @@ impl Workflows {
                 out.push_str(&format!("[{channel}/{kind}] {}\n", line.chars().take(400).collect::<String>()));
             }
             out.push_str(&format!("User: {text}\n"));
-            Ok(out)
+            let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
+            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands }))
         })
     }
 
@@ -726,8 +740,9 @@ impl Workflows {
                 .known_project_folder(&project)?
                 .map(|path| (project.clone(), path.to_string_lossy().into_owned())),
         };
-        let prompt = self.orc_prompt(&project, &text, root.as_ref())?;
+        let (prompt, approval_policy) = self.orc_prompt(&project, &text, root.as_ref())?;
         let mut req = ChatRequest {
+            approval_policy,
             cwd: root
                 .as_ref()
                 .map(|(_, path)| std::path::PathBuf::from(path)),

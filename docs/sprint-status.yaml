@@ -123,3 +123,14 @@ development_status:
   D11-3-governed-native-os-computer-use-accessibility-and-input: drafted # crates/tamma-computer-use: AXUIElement/UIA/AT-SPI2 semantic refs, window-scoped capture, CGEvent/SendInput [P0]
   D11-4-xcode-ide-automation-and-computer-use-safety-leases: drafted     # xcodebuild/simctl/Xcode Previews & dialogs + app-scoped lease, human-mouse auto-pause & Cmd+Shift+Esc kill switch [P0]
   D11-5-pure-rust-native-cli-and-ratatui-tui: drafted                    # crates/tamma-cli (clap + ratatui): <15ms startup, ~10MiB RAM, zero Node dependency, full tammad IPC parity [P0]
+
+  # ── Epic D12: Fast structured decisions for the orchestrator (TypeSafe Jev) — experimental, --experimental=jev ──
+  epic-D12: in-planning
+  D12-1-decision-layer-and-jev-client: drafted               # tamma-decide crate, RulesEngine + JevEngine (pinned jev-1.14.0), deadline/fallback, keychain key, ledger [P0]
+  D12-2-observe-mode-and-evaluation-harness: drafted         # shadow-evaluate P1–P7, eval set, thresholds from data, latency/cost report [P0]
+  D12-3-chat-intent-and-flow-pick: drafted                   # Choice over intents/flow catalog before the tool loop [P1]
+  D12-4-clarity-check-via-score-and-gaps: drafted            # replace generative assess-ambiguity when confident [P1]
+  D12-5-model-size-per-task: drafted                         # complexity Score → user's small/large model; respects same-company rule [P1]
+  D12-6-approval-hints-tighten-only: drafted                 # run/ask/refuse hints; may only move run→ask [P2]
+  D12-7-review-and-failure-triage: drafted                   # blocking vs nit, retry vs ask vs stop, notify or not [P2]
+  D12-8-docs-consent-and-settings: drafted                   # hidden-unless-flagged settings, consent, explanations, guide [P2]
