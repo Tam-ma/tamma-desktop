@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Darwin
 
 public struct QuietHours: Sendable, Equatable, Codable {
     public var enabled: Bool
@@ -57,8 +58,21 @@ public final class SettingsModel {
 
     @ObservationIgnored public var scan: ((String) -> Void)?
     public var machine: String?
-    public var machineAddress: String?
-    public var transportMessage: String?
+    public private(set) var computerName: String?
+    public var transportIssue: CompanionIssue?
+
+    /// Only names reported by the authenticated desktop are candidates for display.
+    public func setComputerName(_ candidate: String?) {
+        let name = candidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let dnsName = name.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        var address = in_addr()
+        guard !name.isEmpty, name.count <= 255, !name.contains(where: { $0.isNewline }),
+              name.rangeOfCharacter(from: .controlCharacters) == nil,
+              !name.contains(":"), !name.contains("/"), !name.contains("["),
+              !dnsName.isEmpty, dnsName.lowercased() != "localhost", inet_aton(dnsName, &address) == 0,
+              name != machine else { computerName = nil; return }
+        computerName = name
+    }
     public var pairing: PairingController
     public var devices: [PairedDevice]
     public var quietHours: QuietHours = .off

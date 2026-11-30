@@ -59,7 +59,7 @@ final class CompanionConnection {
             try loadQueue(for: pair.deviceId)
             store.settings.pairing.restored(host: pair.bundle.hostId)
             runner = Task { await self.connect(pair, device: device, expires: nil) }
-        } catch { store.settings.transportMessage = "Could not load the paired identity. Unlock the phone and reopen Tamma." }
+        } catch { store.settings.transportIssue = .init(code: "APP.IDENTITY_LOCKED") }
     }
 
     private func loadQueue(for device: String) throws {
@@ -70,7 +70,7 @@ final class CompanionConnection {
         } else { store.outbox.restoreQueue(OfflineQueue()) }
         store.outbox.saveQueue = { [weak self] queue in
             do { try queue.snapshot().write(to: file, options: [.atomic, .completeFileProtection]) }
-            catch { self?.store.settings.transportMessage = "The phone could not save the offline queue." }
+            catch { self?.store.settings.transportIssue = .init(code: "APP.SAVE_FAILED") }
         }
     }
 
@@ -106,14 +106,28 @@ final class CompanionConnection {
                 let pair = SavedPair(bundle: bundle, routes: invite.routes, deviceId: material.deviceId,
                                      signingSeed: material.signingSeed, noiseSecret: material.noiseSecret)
                 await connect(pair, device: device, expires: invite.expiresAtMs)
-            } catch where !Task.isCancelled { store.settings.pairing.fail(String(describing: error)) }
+            } catch where !Task.isCancelled { store.settings.pairing.fail(issue(for: error).code) }
             catch {}
+        }
+    }
+
+    private func issue(for error: any Error) -> CompanionIssue {
+        if let ffi = error as? SaqrFfiError, case let .Refused(code, _) = ffi { return .init(code: code) }
+        return CompanionIssue(error)
+    }
+
+    func updateComputerName(_ name: String?) {
+        guard let hostID = store.settings.machine else { return }
+        store.settings.setComputerName(name)
+        let key = "computer-name." + hostID
+        if UserDefaults.standard.string(forKey: key) != store.settings.computerName {
+            UserDefaults.standard.set(store.settings.computerName, forKey: key)
         }
     }
 
     private func identifyMachine(_ pair: SavedPair) {
         store.settings.machine = pair.bundle.hostId
-        store.settings.machineAddress = pair.routes.first(where: { $0.kind == .lan }).flatMap { URL(string: $0.address)?.host }
+        store.settings.setComputerName(UserDefaults.standard.string(forKey: "computer-name." + pair.bundle.hostId))
     }
 
     private func connect(_ pair: SavedPair, device: SaqrDeviceKeys, expires: UInt64?) async {
@@ -124,7 +138,7 @@ final class CompanionConnection {
         var deadline = expires
         var delay = 1
         while !Task.isCancelled {
-            if let deadline, MobileTransport.nowMs() >= deadline { store.settings.pairing.fail("Pairing invitation expired"); return }
+            if let deadline, MobileTransport.nowMs() >= deadline { store.settings.pairing.fail("PAIRING.INVITATION_EXPIRED"); return }
             do {
                 var candidates = pair.routes
                 if let found = discovery.hint, !candidates.contains(found) { candidates.insert(found, at: 0) }
@@ -151,7 +165,7 @@ final class CompanionConnection {
                 session = noise
                 store.outbox.routes.configure(route.kind, address: route.address)
                 store.outbox.routes.report(route.kind, healthy: true)
-                store.settings.transportMessage = nil
+                store.settings.transportIssue = nil
                 delay = 1
                 try await synchronize(deviceID: pair.deviceId)
             } catch {
@@ -160,7 +174,7 @@ final class CompanionConnection {
                 pendingStop = nil
                 session = nil
                 socket = nil
-                store.settings.transportMessage = String(describing: error)
+                store.settings.transportIssue = issue(for: error)
                 if let error = error as? SaqrError, ["DEVICE.REVOKED", "DEVICE.GENERATION_FENCED", "DEVICE.REPAIR_REQUIRED", "DEVICE.KEY_MISMATCH", "DPOP.KEY_MISMATCH", "PAIRING.KEY_MISMATCH"].contains(error.code) {
                     store.settings.pairing.fail(error.code)
                     return

@@ -3,10 +3,12 @@ import AVFoundation
 import SwiftUI
 
 struct PairingScanner: UIViewControllerRepresentable {
+    @Environment(\.locale) private var locale
     var scanned: (String) -> Void
     func makeUIViewController(context: Context) -> ScannerController {
         let controller = ScannerController()
         controller.scanned = scanned
+        controller.unavailableMessage = String(localized: "Camera unavailable. Allow camera access in Settings or paste the pairing link.", bundle: .module, locale: locale)
         return controller
     }
     func updateUIViewController(_ controller: ScannerController, context: Context) {}
@@ -24,6 +26,7 @@ private final class ScannerSession: @unchecked Sendable {
 }
 
 final class ScannerController: UIViewController, @preconcurrency AVCaptureMetadataOutputObjectsDelegate {
+    var unavailableMessage = ""
     var scanned: ((String) -> Void)?
     private let cameraSession = ScannerSession()
     private var session: AVCaptureSession { cameraSession.capture }
@@ -66,7 +69,7 @@ final class ScannerController: UIViewController, @preconcurrency AVCaptureMetada
         let label = UILabel(frame: view.bounds.insetBy(dx: 24, dy: 0))
         label.numberOfLines = 0
         label.textAlignment = .center
-        label.text = "Camera unavailable. Allow camera access in Settings or paste the pairing link."
+        label.text = unavailableMessage
         view.addSubview(label)
     }
     func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {

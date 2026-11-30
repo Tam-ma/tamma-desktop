@@ -1,13 +1,20 @@
 import SwiftUI
 import TammaCore
 
+private extension Workflow {
+    var displayTitle: Text {
+        let name = L(title)
+        return issueId.map { name + Text(verbatim: " · " + $0) } ?? name
+    }
+}
+
 public struct WorkflowListView: View {
     @Bindable var model: WorkflowsModel
     public init(model: WorkflowsModel) { self.model = model }
     public var body: some View {
         List(model.workflows) { w in
             Button { model.selectedWorkflowId = w.id } label: {
-                ActivityRow(project: w.id, title: w.title, context: w.providerChain,
+                ActivityRow(project: w.projectId ?? w.id, title: w.displayTitle, context: w.providerChain,
                         status: w.state.rawValue, role: w.isLive ? .working : w.state == .failed ? .approval : .completed)
             }.buttonStyle(.plain)
             .listRowBackground(Rectangle().fill(Token(model.selectedWorkflowId == w.id ? .surfaceRaised : .surface)))
@@ -31,7 +38,7 @@ public struct WorkflowDetailView: View {
     var inbox: InboxModel?
     let workflowId: String
     @State private var revisionTask: Decision?
-    @State private var error: String?
+    @State private var error: CompanionIssue?
 
     public init(model: WorkflowsModel, workflowId: String, inbox: InboxModel? = nil) {
         self.model = model
@@ -47,7 +54,7 @@ public struct WorkflowDetailView: View {
                 Section {
                     ForEach(workflow.stages) { stage in
                         HStack { Image(systemName: stage.status == .done ? "checkmark.circle" : "circle.dotted")
-                            Text(stage.name); Spacer(); L(stage.status.rawValue).foregroundStyle(.token(.textSecondary)) }
+                            L(stage.name); Spacer(); L(stage.status.rawValue).foregroundStyle(.token(.textSecondary)) }
                     }
                 } header: { L("Stages") }
             }
@@ -56,12 +63,12 @@ public struct WorkflowDetailView: View {
                     FileReview(file: file, turn: diff.turnId, model: model)
                 }.listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
             } else { L("No diff available").foregroundStyle(.token(.textSecondary)) }
-            if let error { Text(error).foregroundStyle(.token(.danger)) }
+            if let error { IssueNotice(issue: error) }
         }
-        .navigationTitle(workflow.map { Text($0.title) } ?? L("Diff review"))
+        .navigationTitle(workflow?.displayTitle ?? L("Diff review"))
         .toolbar {
             if workflow?.isLive == true {
-                Button { do { try model.requestStop(workflowId) } catch { self.error = String(describing: error) } } label: { L("Stop") }
+                Button { do { try model.requestStop(workflowId) } catch { self.error = CompanionIssue(error) } } label: { L("Stop") }
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -97,12 +104,12 @@ public struct WorkflowDetailView: View {
             }
         }
         .confirmationDialog(L("Stop this workflow?"), isPresented: Binding(get: { model.stopConfirmation != nil }, set: { if !$0 { model.cancelStop() } })) {
-            Button(role: .destructive) { do { try model.confirmStop() } catch { self.error = String(describing: error) } } label: { L("Stop workflow") }
+            Button(role: .destructive) { do { try model.confirmStop() } catch { self.error = CompanionIssue(error) } } label: { L("Stop workflow") }
         }
     }
 
     private func approve(_ inbox: InboxModel, _ task: Decision) {
-        do { try inbox.respond(task.id, verdict: .approve, expectedRevision: task.revision) } catch { self.error = String(describing: error) }
+        do { try inbox.respond(task.id, verdict: .approve, expectedRevision: task.revision) } catch { self.error = CompanionIssue(error) }
     }
 }
 

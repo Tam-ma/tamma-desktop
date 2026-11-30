@@ -3,10 +3,11 @@ import TammaCore
 
 struct ActivityRow: View {
     let project: String
-    let title: String
+    let title: Text
     let context: [String]
     let status: String
     let role: TokenRole
+    var computer: Text? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -16,9 +17,11 @@ struct ActivityRow: View {
                 Spacer()
                 L(status).foregroundStyle(.token(role)).fontWeight(.semibold)
             }.font(.caption)
-            Text(title).font(.headline).foregroundStyle(.token(.textPrimary))
-            if !context.isEmpty {
-                Text(context.joined(separator: " · ")).font(.caption.monospaced())
+            title.font(.headline).foregroundStyle(.token(.textPrimary))
+            if !context.isEmpty || computer != nil {
+                let contextText = Text(verbatim: context.joined(separator: " · "))
+                let separator = Text(verbatim: context.isEmpty || computer == nil ? "" : " · ")
+                (contextText + separator + (computer ?? Text(verbatim: ""))).font(.caption.monospaced())
                     .foregroundStyle(.token(.textSecondary)).lineLimit(1).truncationMode(.middle)
             }
         }.padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -42,17 +45,17 @@ struct RevisionFeedback: View {
     let title: String
     let submit: (String) throws -> Void
     @State private var note = ""
-    @State private var error: String?
+    @State private var error: CompanionIssue?
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     TextField(text: $note, axis: .vertical) { L("Describe the changes") }.lineLimit(3...8)
-                    if let error { Text(error).foregroundStyle(.token(.danger)) }
+                    if let error { IssueNotice(issue: error) }
                 } header: { Text(title) }
                 Button {
-                    do { try submit(note); dismiss() } catch { self.error = String(describing: error) }
+                    do { try submit(note); dismiss() } catch { self.error = CompanionIssue(error) }
                 } label: { L("Request changes") }.disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }.navigationTitle(L("Request changes"))
             .toolbar { Button { dismiss() } label: { L("Cancel") } }

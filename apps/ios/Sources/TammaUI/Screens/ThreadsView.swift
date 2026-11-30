@@ -12,7 +12,7 @@ public struct ThreadListView: View {
     public var body: some View {
         List(model.threads) { t in
             Button { model.selectedThreadId = t.id } label: {
-                ActivityRow(project: t.projectId, title: t.projectName, context: [t.branch].compactMap { $0 },
+                ActivityRow(project: t.projectId, title: Text(verbatim: t.projectName), context: [t.branch].compactMap { $0 },
                         status: t.displayStatus.0, role: t.displayStatus.1)
             }.buttonStyle(.plain)
             .listRowBackground(Rectangle().fill(Token(model.selectedThreadId == t.id ? .surfaceRaised : .surface)))
@@ -27,7 +27,7 @@ public struct ThreadDetailView: View {
     let threadId: String
     let queue: OfflineQueue
     let voiceEnabled: Bool
-    @State private var error: String?
+    @State private var error: CompanionIssue?
 
     public init(model: ThreadsModel, threadId: String, queue: OfflineQueue, voiceEnabled: Bool = true) {
         self.model = model
@@ -46,7 +46,7 @@ public struct ThreadDetailView: View {
                         }
                     } else {
                         AutonomyDialView(dial: model.autonomy) { v in
-                        do { try model.requestAutonomy(v) } catch { self.error = (error as? SaqrError)?.message ?? "\(error)" }
+                        do { try model.requestAutonomy(v) } catch { self.error = CompanionIssue(error) }
                     }
                         .quietCard()
                     }
@@ -66,7 +66,11 @@ public struct ThreadDetailView: View {
                                             .font(.caption).foregroundStyle(.token(.textSecondary))
                                     }
                                 }
-                                Text(m.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                if let issue = m.issue {
+                                    IssueNotice(issue: issue)
+                                } else {
+                                    Text(m.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
                         ForEach(t.steerCards) { card in
@@ -74,7 +78,7 @@ public struct ThreadDetailView: View {
                         }
                     }
                     ForEach(queue.pending(targetKey: "thread:\(threadId)")) { item in QueueStateBadge(state: item.state) }
-                    if let error { Text(error).font(.footnote).foregroundStyle(.token(.danger)) }
+                    if let error { IssueNotice(issue: error).font(.footnote) }
                 }
                 .padding()
             }
@@ -93,7 +97,7 @@ struct VoicePromptBar: View {
     let voiceEnabled: Bool
 
     @State private var importing = false
-    @State private var error: String?
+    @State private var error: CompanionIssue?
     @Environment(\.locale) private var locale
     #if os(iOS)
     @State private var transcriber: OnDeviceSpeechTranscriber?
@@ -101,12 +105,12 @@ struct VoicePromptBar: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            if let error { Text(error).font(.caption).foregroundStyle(.token(.danger)) }
+            if let error { IssueNotice(issue: error).font(.footnote) }
             HStack(spacing: 0) {
                 Button { importing = true } label: { Image(systemName: "plus").tapTarget() }
                     .accessibilityLabel(L("Insert a text file"))
                 TextField(text: Binding(get: { model.draft(threadId) }, set: { model.setDraft(threadId, $0) }), axis: .vertical) {
-                    L("Message orc")
+                    L("Message Tamma…")
                 }.textFieldStyle(.plain).lineLimit(1...5)
                 #if os(iOS)
                 if voiceEnabled {
@@ -116,7 +120,7 @@ struct VoicePromptBar: View {
                 }
                 #endif
                 Button {
-                    do { try model.send(threadId: threadId); error = nil } catch { self.error = error.localizedDescription }
+                    do { try model.send(threadId: threadId); error = nil } catch { self.error = CompanionIssue(error) }
                 } label: { Image(systemName: "arrow.up.circle.fill").font(.title).tapTarget() }
                 .disabled(model.draft(threadId).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityLabel(L("Send"))
@@ -136,7 +140,7 @@ struct VoicePromptBar: View {
                 let data = try file.read(upToCount: 32769) ?? Data()
                 guard data.count <= 32768, let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
                 model.setDraft(threadId, [model.draft(threadId), text].filter { !$0.isEmpty }.joined(separator: "\n"))
-            } catch { self.error = error.localizedDescription }
+            } catch { self.error = .init(code: "APP.FILE_UNREADABLE") }
         }
         #if os(iOS)
         .onDisappear { transcriber?.stop(); transcriber = nil }
@@ -151,14 +155,14 @@ struct VoicePromptBar: View {
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0 == .authorized) }
         }
         guard permission, speech.isAvailable, await AVAudioApplication.requestRecordPermission() else {
-            error = String(localized: "On-device dictation unavailable", bundle: .module, locale: locale)
+            error = .init(code: "APP.SPEECH_UNAVAILABLE")
             return
         }
         let prefix = model.draft(threadId)
         do {
             try speech.start { text in model.setDraft(threadId, [prefix, text].filter { !$0.isEmpty }.joined(separator: " ")) }
             transcriber = speech
-        } catch { self.error = error.localizedDescription }
+        } catch { self.error = .init(code: "APP.SPEECH_UNAVAILABLE") }
     }
     #endif
 }

@@ -106,6 +106,7 @@ public struct Decision: Identifiable, Sendable, Equatable, Codable {
 public struct ThreadMessage: Identifiable, Sendable, Equatable, Codable {
     public enum Author: String, Sendable, Codable { case user, orc, system }
     public var id: String
+    public var issue: CompanionIssue?
     public var durationSeconds: Double?
     public var provider: String?
     public var author: Author
@@ -176,6 +177,8 @@ public struct WorkflowStage: Identifiable, Sendable, Equatable, Codable {
 public struct Workflow: Identifiable, Sendable, Equatable, Codable {
     public var id: String
     public var title: String
+    public var projectId: String?
+    public var issueId: String?
     public var state: WorkflowState
     public var stages: [WorkflowStage]
     public var providerChain: [String]

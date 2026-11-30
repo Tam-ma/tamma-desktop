@@ -27,7 +27,7 @@ public struct QuotasView: View {
                 }
                 ForEach(LimitWindow.allCases, id: \.self) { w in LimitBar(limit: model.pooled(w)) }
                 ForEach(model.recoveredAccounts(now: now)) { a in
-                    Label("\(a.displayName) · \(QuotasModel.recoveredBadgeCode)", systemImage: "arrow.counterclockwise.circle")
+                    Label { Text(verbatim: a.displayName + " · ") + L("Available again") } icon: { Image(systemName: "arrow.counterclockwise.circle") }
                         .font(.caption).foregroundStyle(.token(.success))
                 }
             } header: { L("Limits") }

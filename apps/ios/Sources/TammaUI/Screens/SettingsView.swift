@@ -17,13 +17,10 @@ public struct SettingsView: View {
     public var body: some View {
         Form {
             Section {
-                if let machine = model.machine {
+                if model.machine != nil {
                     HStack(spacing: 12) {
                         Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(.token(.textSecondary))
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(model.machineAddress ?? machine).font(.headline)
-                            Text(machine).font(.caption.monospaced()).foregroundStyle(.token(.textSecondary)).lineLimit(1)
-                        }
+                        computerLabel(model).font(.headline)
                         Spacer()
                         Circle().fill(Token(model.routeStatus.isLive ? .completed : .textSecondary)).frame(width: 8, height: 8)
                         L(model.routeStatus.label).font(.caption.bold())
@@ -32,7 +29,7 @@ public struct SettingsView: View {
                     ContentUnavailableView { Label { L("No paired workstation") } icon: { Image(systemName: "desktopcomputer") } }
                     description: { L("Use the pairing code from your desktop.") }
                 }
-                if let message = model.transportMessage { Text(message).font(.footnote) }
+                if let issue = model.transportIssue { IssueNotice(issue: issue).font(.footnote) }
             } header: { L("Machines") }
             if !model.devices.isEmpty {
                 Section {
@@ -61,9 +58,9 @@ public struct SettingsView: View {
             Section {
                 ForEach(model.queueItems) { item in
                     VStack(alignment: .leading) {
-                        Text(item.kind).font(.subheadline.monospaced())
+                        queuedItemLabel(item.kind).font(.subheadline)
                         QueueStateBadge(state: item.state)
-                        if let f = item.failure { Text(f.reason).font(.caption).foregroundStyle(.token(.danger)) }
+                        if let f = item.failure { IssueNotice(issue: f.displayIssue).font(.footnote) }
                     }
                 }
             } header: { L("Offline queue") }
@@ -129,8 +126,8 @@ struct PairingPanel: View {
         switch model.pairing.phase {
         case .idle:
             startPairing
-        case .scanned(let invite):
-            Label("Verifying \(invite.hostId)…", systemImage: "checkmark.shield")
+        case .scanned:
+            Label { L("Checking your computer…") } icon: { Image(systemName: "checkmark.shield") }
         case .comparing(_, let sas):
             VStack(spacing: 12) {
                 L("Does your desktop show this code?").font(.subheadline)
@@ -143,13 +140,12 @@ struct PairingPanel: View {
             }
         case .awaitingHostApproval:
             Label { L("Approve this phone on your desktop") } icon: { Image(systemName: "desktopcomputer") }
-        case .paired(let host):
-            Label("Paired with \(host)", systemImage: "checkmark.circle").foregroundStyle(.token(.success))
-        case .failed(let code, let message):
+        case .paired:
+            Label { computerLabel(model) } icon: { Image(systemName: "checkmark.circle") }.foregroundStyle(.token(.success))
+        case .failed(let code, _):
             VStack(alignment: .leading) {
-                Text(message)
+                IssueNotice(issue: .init(code: code))
                 startPairing
-                Text(code).font(.caption.monospaced()).foregroundStyle(.token(.textSecondary))
             }
             .foregroundStyle(.token(.danger))
         }

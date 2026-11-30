@@ -246,3 +246,32 @@ struct ReviewRequestTests {
         #expect(payload?["expectedRevision"] as? Int == 4)
     }
 }
+
+@Suite("Companion display")
+struct CompanionDisplayTests {
+    @Test func threadFailuresShowGuidanceAndOnlySafeDiagnosticCodes() {
+        let missing = CompanionIssue.threadFailure(code: nil, reason: "no provider chain matches this project/role/task; configure one with provider.routing.chain.set")
+        #expect(missing.messageKey.contains("Settings → Providers"))
+        let unknown = CompanionIssue.threadFailure(code: nil, reason: "FUTURE.NEW_ERROR: diagnostic with a private file path")
+        #expect(unknown.code == "FUTURE.NEW_ERROR")
+        #expect(CompanionIssue(code: "-32004").code == "-32004")
+        #expect(CompanionIssue(code: "E712").code == "E712")
+        #expect(!unknown.messageKey.contains("private"))
+        #expect(CompanionIssue.threadFailure(code: nil, reason: "private detail only").code == "THREAD.FAILED")
+        #expect(CompanionIssue(code: "method.name with arbitrary text").code == "APP.UNKNOWN")
+        #expect(CompanionIssue(SaqrError(code: "PAIRING.INVITATION_EXPIRED", message: "private")).messageKey.contains("new code"))
+    }
+
+    @MainActor @Test func machineNameAcceptsOnlyNames() {
+        let settings = SettingsModel(outbox: makeOutbox(), bridge: ReferenceSaqrBridge())
+        settings.machine = "opaque-id"
+        for candidate in ["127.0.0.1", "127.0.0.1.", "127.1", "[::1]", "fe80::2%en0", "ws://192.168.1.1:8123", "opaque-id", "", "localhost"] {
+            settings.setComputerName(candidate)
+            #expect(settings.computerName == nil)
+        }
+        settings.setComputerName("  Mahmoud’s Mac Studio  ")
+        #expect(settings.computerName == "Mahmoud’s Mac Studio")
+        settings.setComputerName(nil)
+        #expect(settings.computerName == nil)
+    }
+}

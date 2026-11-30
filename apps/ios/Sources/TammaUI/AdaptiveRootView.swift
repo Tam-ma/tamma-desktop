@@ -87,7 +87,7 @@ public struct AdaptiveRootView: View {
                             }
                             Section {
                                 RoutePill(status: store.outbox.routeStatus)
-                                if let machine = store.settings.machine { Text(machine).font(.caption.monospaced()) }
+                                if store.settings.machine != nil { computerLabel(store.settings).font(.subheadline) }
                             } header: { L("Machine") }
                         }.navigationTitle(L("Inspector"))
                     }.frame(width: min(280, geometry.size.width * 0.22))

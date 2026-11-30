@@ -45,6 +45,7 @@ extension CompanionConnection {
                         return thread
                     })
                 case "workflow.list":
+                    let catalog = result["definitions"] as? [Row] ?? []
                     let workflows = (result["workflows"] as? [Row] ?? []).compactMap { row -> Workflow? in
                         guard let id = row["workflow_id"] as? String, let name = row["definition_id"] as? String else { return nil }
                         let state: WorkflowState
@@ -55,8 +56,11 @@ extension CompanionConnection {
                         case "failed": state = .failed
                         default: state = .stopped
                         }
-                        return Workflow(id: id, title: [name, row["issue_id"] as? String].compactMap { $0 }.joined(separator: " · "),
-                                        state: state, stages: [], providerChain: [])
+                        let title = catalog.first { $0["id"] as? String == name }?["title"] as? String ?? "Workflow"
+                        var workflow = Workflow(id: id, title: title, state: state, stages: [], providerChain: [])
+                        workflow.projectId = row["project_id"] as? String
+                        workflow.issueId = row["issue_id"] as? String
+                        return workflow
                     }
                     store.workflows.replace(workflows)
                 case "quota.read":
@@ -85,6 +89,7 @@ extension CompanionConnection {
                                      provider: projection?["provider"] as? String ?? "", limits: limits)
                     }
                 default:
+                    updateComputerName(result["hostName"] as? String)
                     store.settings.devices = (result["devices"] as? [Row] ?? []).compactMap { row in
                         guard let id = row["deviceId"] as? String, let label = row["label"] as? String,
                               let approved = row["approvedAt"] as? Double else { return nil }
@@ -93,7 +98,7 @@ extension CompanionConnection {
                     }
                 }
             } catch let error as SaqrError where ["REMOTE.METHOD_FORBIDDEN", "REMOTE.COMMAND_FAILED"].contains(error.code) {
-                store.settings.transportMessage = "\(method) unavailable (\(error.code))"
+                store.settings.transportIssue = .init(error)
             }
         }
     }
@@ -125,12 +130,14 @@ extension CompanionConnection {
                 return message
             }
             var transcript = messages + replies
-            if let threadRow = detail["thread"] as? Row, threadRow["work_state"] as? String == "failed",
-               let reason = threadRow["last_error"] as? String, let attempt = (detail["attempts"] as? [Row])?.last,
-               let attemptID = attempt["attempt_id"] as? String {
-                let start = date(["created_at": attempt["started_at"] as Any])
-                let end = date(["created_at": attempt["finished_at"] as Any])
-                var message = ThreadMessage(id: "failed-" + attemptID, author: .system, text: reason, at: end)
+            if let threadRow = detail["thread"] as? Row, threadRow["work_state"] as? String == "failed" {
+                let attempt = (detail["attempts"] as? [Row])?.last
+                let start = date(["created_at": attempt?["started_at"] as Any])
+                let end = date(["created_at": attempt?["finished_at"] as Any])
+                let attemptID = attempt?["attempt_id"] as? String ?? id
+                var message = ThreadMessage(id: "failed-" + attemptID, author: .system, text: "",
+                                            at: end == .distantPast ? date(["created_at": threadRow["updated_at"] as Any]) : end)
+                message.issue = .threadFailure(code: threadRow["last_error_code"] as? String ?? (threadRow["last_error_code"] as? Int).map(String.init), reason: threadRow["last_error"] as? String ?? "")
                 if start != .distantPast && end >= start { message.durationSeconds = end.timeIntervalSince(start) }
                 transcript.append(message)
             }

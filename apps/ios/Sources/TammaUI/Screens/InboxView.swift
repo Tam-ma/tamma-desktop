@@ -7,11 +7,11 @@ public struct InboxView: View {
     @State private var showSettled = false
     @State private var expanded: String?
     @State private var revisionTask: Decision?
-    @State private var error: String?
+    @State private var error: CompanionIssue?
     public init(store: CompanionStore) { self.store = store }
 
     private var model: InboxModel { store.inbox }
-    private var machine: String? { store.settings.machineAddress ?? store.settings.machine }
+    private var machine: Text? { store.settings.machine == nil ? nil : computerLabel(store.settings) }
 
     @ViewBuilder private func decisionRow(_ d: Decision) -> some View {
         let branch = d.workflowId.flatMap { id in store.threads.threads.first { $0.workflowId == id }?.branch }
@@ -19,8 +19,8 @@ public struct InboxView: View {
             model.selectedDecisionId = d.id
             expanded = expanded == d.id ? nil : d.id
         } label: {
-            ActivityRow(project: d.projectId, title: d.title, context: [branch, machine].compactMap { $0 },
-                        status: "Review", role: .approval)
+            ActivityRow(project: d.projectId, title: Text(verbatim: d.title), context: [branch].compactMap { $0 },
+                        status: "Review", role: .approval, computer: machine)
         }
         .buttonStyle(.plain)
         .swipeActions(edge: .leading) {
@@ -31,7 +31,7 @@ public struct InboxView: View {
                 agreement: model.agreement(d.id), queued: store.outbox.queue.pending(targetKey: "decision:\(d.id)").last?.state,
                 onAcknowledge: { model.acknowledgeFloor(d.id) }, onVerdict: { verdict in
                     if verdict == .revise { revisionTask = d; return }
-                    do { try model.respond(d.id, verdict: verdict, expectedRevision: d.revision) } catch { self.error = String(describing: error) }
+                    do { try model.respond(d.id, verdict: verdict, expectedRevision: d.revision) } catch { self.error = CompanionIssue(error) }
                 })
             Button { toggleSnooze(d.id) } label: { L(model.snoozed.contains(d.id) ? "Return to inbox" : "Snooze") }
         }
@@ -43,7 +43,7 @@ public struct InboxView: View {
 
     public var body: some View {
         List {
-            if let error { Text(error).foregroundStyle(.token(.danger)) }
+            if let error { IssueNotice(issue: error) }
             if let conflict = model.conflict { Text(conflict.message()) }
             Section {
                 ForEach(model.pending.filter { !model.snoozed.contains($0.id) }) { decisionRow($0) }
@@ -52,9 +52,9 @@ public struct InboxView: View {
                         store.navigation.surface = .threads
                         store.threads.selectedThreadId = thread.id
                     } label: {
-                        ActivityRow(project: thread.projectId, title: thread.projectName,
-                            context: [thread.branch, machine].compactMap { $0 },
-                            status: thread.displayStatus.0, role: thread.displayStatus.1)
+                        ActivityRow(project: thread.projectId, title: Text(verbatim: thread.projectName),
+                            context: [thread.branch].compactMap { $0 },
+                            status: thread.displayStatus.0, role: thread.displayStatus.1, computer: machine)
                     }.buttonStyle(.plain)
                 }
                 if model.pending.isEmpty && store.threads.threads.isEmpty {
@@ -66,7 +66,7 @@ public struct InboxView: View {
             if !unsent.isEmpty {
                 Section {
                     ForEach(unsent) { item in
-                        VStack(alignment: .leading) { Text(item.targetKey).font(.subheadline.monospaced()); QueueStateBadge(state: item.state) }
+                        VStack(alignment: .leading) { queuedItemLabel(item.kind).font(.subheadline); QueueStateBadge(state: item.state) }
                     }
                 } header: { L("Unsent — sends on reconnect") }
             }

@@ -67,7 +67,7 @@ public struct PairingController: Sendable {
     }
 
     public mutating func restored(host: String) { phase = .paired(hostId: host) }
-    public mutating func fail(_ message: String) { phase = .failed(code: "Connection", message: message) }
+    public mutating func fail(_ code: String) { phase = .failed(code: code, message: "") }
 
     public mutating func reset() { phase = .idle }
 
