@@ -24,6 +24,7 @@ import {
   type RemoteTransportSettings,
 } from "../devices/model";
 import { asStudioConfig } from "./projection";
+import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
@@ -57,6 +58,7 @@ export interface ConnectionState {
 export type EffectListener = (effect: Effect) => void;
 
 export class DaemonStore {
+  policyReadError = $state<string | null>(null);
   state = $state<DaemonState>(initialDaemonState());
   connection = $state<ConnectionState>({
     phase: "idle",
@@ -130,7 +132,9 @@ export class DaemonStore {
         this.unsubscribe = await transport.subscribe((e) => this.batcher.push(e));
         this.subscriptionCount += 1;
         this.connection.phase = "connected";
-        if (info.daemonStatus?.connected) await this.readAutonomy();
+        if (info.daemonStatus?.connected && info.daemonStatus.daemon?.features.includes("workflows")) {
+          await this.readAutonomy().catch(e => { this.policyReadError = toTransportError(e).message; });
+        }
       } catch (e) {
         this.connection.phase = "error";
         this.connection.error = toTransportError(e).message;
@@ -389,6 +393,7 @@ export class DaemonStore {
   async readAutonomy(): Promise<number> {
     const { value } = obj(await this.call({op: "governance_dial_get"}));
     if (typeof value !== "number" || !Number.isInteger(value) || value < 70 || value > 100) throw new Error("Invalid autonomy value from daemon.");
+    this.policyReadError = null;
     this.state.autonomy = value;
     return value;
   }
@@ -463,14 +468,30 @@ export class DaemonStore {
     const changedRouting = config.preset !== previous.preset || ["switching", "tasks", "roles"].some(
       key => JSON.stringify(config[key as keyof StudioConfig]) !== JSON.stringify(previous[key as keyof StudioConfig]),
     );
-    if (changedRouting) {
-      const orders = settingsOrders(config, this.choices);
-      await this.call({op: "routing_order_set", orders, expected_revision: revision, threshold: config.switching.failoverAtPct,
-        within_tier: config.switching.autoWithinTier, switch_back: config.switching.autoReturnOnRecovery});
+    const saved: string[] = [];
+    try {
+      if (changedRouting) {
+        await this.call({
+          op: "routing_order_set",
+          orders: settingsOrders(config, this.choices),
+          expected_revision: revision,
+          threshold: config.switching.failoverAtPct,
+          within_tier: config.switching.autoWithinTier,
+          switch_back: config.switching.autoReturnOnRecovery,
+        });
+        saved.push(i18n.t("routing.order"));
+      }
+      if (config.autonomy !== this.state.autonomy) {
+        await this.setAutonomy(config.autonomy, "settings");
+        saved.push(i18n.t("dial.title"));
+      }
+      await this.call({op: "config_set_local", path: "config.studio", value: config, expected_generation: generation});
+      saved.push(i18n.t("routing.preferences"));
+      await this.loadStudio();
+    } catch (e) {
+      if (!saved.length) throw e;
+      throw new Error(i18n.t("routing.partial", { saved: saved.join(", "), reason: toTransportError(e).message }));
     }
-    if (config.autonomy !== this.state.autonomy) await this.setAutonomy(config.autonomy, "settings");
-    await this.call({op: "config_set_local", path: "config.studio", value: config, expected_generation: generation});
-    await this.loadStudio();
   }
 
   focusTask(taskId: string, projectId: string): Promise<Receipt> {

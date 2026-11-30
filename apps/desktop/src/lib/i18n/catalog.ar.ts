@@ -8,6 +8,8 @@ import type { MessageKey } from "./catalog.en";
 export const ar: Record<MessageKey, string> = {
   "routing.applied": "تم حفظ الإعدادات.",
   "routing.reverted": "تمت استعادة الإعدادات السابقة.",
+  "routing.preferences": "الإعدادات",
+  "routing.partial": "تم حفظ {saved}. تعذر إكمال تطبيق الإعدادات. {reason}",
   "routing.order": "ترتيب المزوّدين البدلاء",
   "routing.automatic": "الترتيب التلقائي للمزوّدين المسجّل دخولهم",
   "routing.saved": "الترتيب المحفوظ",

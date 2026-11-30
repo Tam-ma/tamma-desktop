@@ -8,6 +8,8 @@
 export const en = {
   "routing.applied": "Settings saved.",
   "routing.reverted": "Previous settings restored.",
+  "routing.preferences": "Configuration",
+  "routing.partial": "Saved {saved}. Could not finish applying settings. {reason}",
   "routing.order": "Fallback order",
   "routing.automatic": "Automatic order for signed-in providers",
   "routing.saved": "Saved order",

@@ -98,7 +98,7 @@
   >
     <Icon name="sliders" size={13} class="text-muted" />
     <span class="text-muted">{i18n.t("dial.short")}</span>
-    <span class="font-mono font-semibold tabular-nums">{committed}</span>
+    <span class="font-mono font-semibold tabular-nums">{daemon.policyReadError ? "—" : committed}</span>
     <span class="relative h-1 w-10 overflow-hidden rounded-full bg-raised" aria-hidden="true">
       <span class="absolute inset-y-0 start-0 bg-accent" style:width="{((committed - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100}%"></span>
     </span>
@@ -178,7 +178,7 @@
           {/each}
         </ol>
       {/if}
-      {#if error}<p class="mt-2 text-danger" role="alert">{error}</p>{/if}
+      {#if error || daemon.policyReadError}<p class="mt-2 text-danger" role="alert">{error ?? daemon.policyReadError}</p>{/if}
     </Popover.Content>
   </Popover.Portal>
 </Popover.Root>
