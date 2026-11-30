@@ -161,7 +161,7 @@ async fn scenario(command: &str, ask: bool) {
 
 #[tokio::test]
 async fn permitted_read_waits_on_a_single_tightened_prompt() {
-    scenario("git status", true).await;
+    scenario("git status | wc -l", true).await;
 }
 
 #[tokio::test]
