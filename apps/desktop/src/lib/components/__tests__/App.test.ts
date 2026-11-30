@@ -90,7 +90,7 @@ describe("Locked 4-zone shell", () => {
     await userEvent.type(input, "yes, widen bursts to 33 ms{Enter}");
     await waitFor(() => {
       const cards = screen.getAllByTestId("intervention-card");
-      expect(cards.some((c) => /Direct → @kimi · Silent · 0 orc tokens/.test(c.textContent ?? ""))).toBe(true);
+      expect(cards.some((c) => /Direct → @kimi · Sent directly, no orc turn/.test(c.textContent ?? ""))).toBe(true);
     });
     expect(input).toHaveValue("");
   });

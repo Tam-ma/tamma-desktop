@@ -20,8 +20,10 @@ const card = (over: Partial<InterventionItem> = {}): InterventionItem => ({
 describe("InterventionCard", () => {
   it("shows the silent direct-steer label collapsed by default and expands on click", async () => {
     render(InterventionCard, { props: { card: card() } });
-    const toggle = screen.getByRole("button", { name: /Direct → @astra · Silent · 0 orc tokens/ });
+    const toggle = screen.getByRole("button", { name: /Direct → @astra · Sent directly, no orc turn/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle.textContent).not.toMatch(/\b0 orc tokens|zero/i);
+    expect(screen.queryByTestId("orc-token-badge")).toBeNull();
     expect(screen.queryByText("done, with tests", { exact: false })).toBeNull();
     await userEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
