@@ -34,6 +34,7 @@ export interface ProviderInstance {
   readonly accentColor: string | null;
   readonly binaryPath: string | null;
   readonly models: readonly string[];
+  readonly customModels?: readonly string[];
   readonly state: string;
   readonly generation: number | null;
 }
@@ -109,6 +110,7 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
     accentColor: normalizeAccentColor(sOrNull(o["accent_color"])),
     binaryPath: sOrNull(cfg["binary"]) ?? sOrNull(o["binary_path"]),
     models,
+    ...(Array.isArray(o["custom_models"]) ? { customModels: o["custom_models"].filter((m): m is string => typeof m === "string" && models.includes(m)) } : {}),
     state: s(o["state"], "active"),
     generation,
   };

@@ -75,6 +75,9 @@ pub struct ProviderInstance {
     /// Model ids (`provider/model` or bare) this account can serve.
     #[serde(default)]
     pub models: Vec<String>,
+    /// User-added models preserved across discovery.
+    #[serde(default)]
+    pub custom_models: Vec<String>,
     /// Non-secret adapter configuration, round-tripped verbatim.
     #[serde(default)]
     pub config: Value,
@@ -252,6 +255,7 @@ impl Registry {
             plan,
             accent_color: spec.accent_color,
             enabled,
+            custom_models: Vec::new(),
             models: spec.models,
             config: spec.config.unwrap_or(Value::Null),
             env: spec.env,
@@ -415,6 +419,13 @@ impl Registry {
         if let Some(models) = spec.models {
             let clean: Vec<String> = models.into_iter().map(|m| m.trim().to_owned()).collect();
             if inst.models != clean {
+                inst.custom_models.retain(|model| clean.contains(model));
+                inst.custom_models.extend(
+                    clean
+                        .iter()
+                        .filter(|model| !inst.models.contains(model))
+                        .cloned(),
+                );
                 inst.models = clean;
                 changed = true;
             }

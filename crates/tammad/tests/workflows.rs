@@ -652,9 +652,16 @@ async fn project_workflow_edits_tests_commits_and_merges() {
     assert_eq!(state["red"]["passed"], false);
     assert_eq!(state["green"]["passed"], true);
     assert_eq!(state["green"]["lint"]["exit_code"], 0);
+    assert_eq!(state["authors"], json!(["fixture"]));
     let worktrees = call(&mut c, "worktree.list", json!({})).await;
     let calls = fake_provider::calls(home.dir.path());
     assert_eq!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
+    let reviews: Vec<_> = calls
+        .iter()
+        .filter(|t| t["prompt"].as_str().unwrap().contains("Produce a `review`"))
+        .collect();
+    assert_eq!(reviews.len(), 2);
+    assert!(reviews.iter().all(|t| t["account"] == "fixture-reviewer"));
     for turn in calls.iter().filter(|t| {
         t["prompt"]
             .as_str()

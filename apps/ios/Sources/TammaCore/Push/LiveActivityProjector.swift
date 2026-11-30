@@ -52,7 +52,7 @@ public struct LiveActivityProjector: Sendable {
         }
         for (account, detail) in failovers.sorted(by: { $0.key < $1.key }) {
             out.append(Content(
-                activityId: "qf:\(account)", kind: .quotaFailover, title: "Quota failover", detail: detail,
+                activityId: "qf:\(account)", kind: .quotaFailover, title: "Switched account", detail: detail,
                 progressPercent: nil, deepLink: "tamma://quotas", actions: [.inspect], stateClass: detail
             ))
         }

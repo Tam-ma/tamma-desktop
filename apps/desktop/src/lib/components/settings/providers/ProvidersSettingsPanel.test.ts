@@ -95,6 +95,7 @@ describe("ProvidersSettingsPanel", () => {
           const cur = daemonInstances[idx]!;
           const next: FakeDaemonInstance = {
             ...cur,
+            models: Array.isArray(op["models"]) ? op["models"] as string[] : cur.models,
             display_name: typeof op["display_name"] === "string" ? op["display_name"] : cur.display_name,
             enabled: typeof op["enabled"] === "boolean" ? op["enabled"] : cur.enabled,
             accent_color:
@@ -298,6 +299,15 @@ describe("ProvidersSettingsPanel", () => {
       ),
     );
 
+    await userEvent.click(screen.getByTestId("provider-tab-models"));
+    await userEvent.click(screen.getByTestId("add-custom-model-toggle"));
+    await userEvent.type(screen.getByTestId("custom-model-input"), "custom-model");
+    await userEvent.click(screen.getByTestId("custom-model-submit"));
+    await waitFor(() => expect(daemonCalls).toContainEqual(expect.objectContaining({
+      op: "provider_account_update", instance_id: "codex-main", models: ["gpt-5.4", "custom-model"],
+    })));
+
+    await userEvent.click(screen.getByTestId("provider-tab-account"));
     // Disable instance.
     await userEvent.click(screen.getByTestId("provider-editor-enable-toggle"));
     await waitFor(() =>

@@ -333,9 +333,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const id = str(p, "subThreadId");
       if (!id) return;
       const status = oneOf(p["status"], SUB_STATUSES);
+      const reason = p["failure"];
+      const fields = reason && typeof reason === "object" ? reason as Payload : {};
+      const message = str(fields, "message");
+      const failure = message ? { message, code: str(fields, "code") ?? "", details: fields["details"] } : undefined;
       const existing = state.subThreads.find((s) => s.id === id);
       if (existing) {
         if (status) existing.status = status;
+        if (failure) existing.failure = failure;
+        else if (status && status !== "error") delete existing.failure;
         existing.title = str(p, "title") ?? existing.title;
         return;
       }
@@ -346,6 +352,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         id,
         projectId,
         agent: str(p, "agent") ?? "agent",
+        ...(failure ? { failure } : {}),
         workflowStage: !!str(p, "workflowId") && !str(p, "parentThreadId"),
         title: str(p, "title") ?? "",
         status: status ?? "running",

@@ -41,7 +41,7 @@
     </span>
     <span class="w-8 text-right font-mono text-2xs text-muted tabular-nums">{pct === null ? "—" : `${pct}%`}</span>
     {#if lastFailover}
-      <span class="flex items-center text-muted" title="Last failover: {lastFailover.from} → {lastFailover.to} ({lastFailover.reason})"><Icon name="swap" size={13} /></span>
+      <span class="flex items-center text-muted" title="Last account switch: {lastFailover.from} → {lastFailover.to} ({lastFailover.reason})"><Icon name="swap" size={13} /></span>
     {/if}
   </Popover.Trigger>
   <Popover.Portal>

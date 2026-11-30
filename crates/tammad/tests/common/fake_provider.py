@@ -16,8 +16,9 @@ def emit(frame):
     print(json.dumps(frame), flush=True)
 
 prompt = json.loads(sys.stdin.readline())["message"]["content"][0]["text"]
+prompt = prompt.rsplit("</tamma-context-handoff>", 1)[-1].lstrip()
 with (home / "calls.jsonl").open("a") as calls:
-    calls.write(json.dumps({"cwd": os.getcwd(), "pid": os.getpid(), "prompt": prompt}) + "\n")
+    calls.write(json.dumps({"account": Path(__file__).name, "cwd": os.getcwd(), "pid": os.getpid(), "prompt": prompt}) + "\n")
 script = json.loads((home / "script.json").read_text())
 emit({"type": "system", "subtype": "init", "session_id": "fixture"})
 for rule in script["rules"]:

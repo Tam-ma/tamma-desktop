@@ -60,6 +60,7 @@ pub struct StageSpec {
 #[derive(Debug, Clone)]
 pub(crate) struct StageCtx {
     pub cwd: Option<std::path::PathBuf>,
+    pub review_authors: Vec<String>,
     pub workflow_id: String,
     pub issue_id: String,
     pub project_id: String,
@@ -426,17 +427,49 @@ impl Workflows {
             return Ok(out);
         }
         let now = self.now();
-        self.tx(|tx| op_dispatch(tx, op_id, run_id, kind, &now))?;
+        let review_status = |tx: &Connection, status: &str, title: &str, failure: Option<Value>| {
+            if kind == "review" {
+                ev("SUBTHREAD.STATUS.CHANGED", json!({
+                    "subThreadId": req.sub_thread_id, "projectId": req.project_id, "workflowId": req.workflow_id,
+                    "agent": req.role, "status": status, "title": title, "failure": failure,
+                })).tag("workflowId", &req.workflow_id).tag("projectId", &req.project_id).emit(tx)?;
+            }
+            Ok(())
+        };
+        self.tx(|tx| {
+            op_dispatch(tx, op_id, run_id, kind, &now)?;
+            review_status(tx, "running", "Review", None)
+        })?;
         let output = self.cfg.ports.agent.run(req).map_err(|e| {
+            let code = e.reason.as_deref().unwrap_or("LIFECYCLE.PROVIDER.FAILED");
             WorkflowError::coded(
                 tamma_core::ErrorCode::Internal,
-                "LIFECYCLE.PROVIDER.FAILED",
+                code,
                 format!("{kind} turn failed: {}", e.message),
             )
-            .with_data(json!({"code": "LIFECYCLE.PROVIDER.FAILED", "retryable": e.retryable, "op_id": op_id}))
-        })?;
+            .with_data(json!({"code": code, "retryable": e.retryable, "op_id": op_id}))
+        });
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let failure = json!({"code": error.stable_code(), "message": error.message, "details": error.data});
+                self.tx(|tx| review_status(tx, "error", "Review", Some(failure)))?;
+                return Err(error);
+            }
+        };
         let now = self.now();
-        self.tx(|tx| op_complete(tx, op_id, &output, &now))
+        self.tx(|tx| {
+            if kind == "review" {
+                let title: String = match output.provider.as_deref() {
+                    Some("codex") => "Review by Codex".into(),
+                    Some("claude") => "Review by Claude".into(),
+                    Some(name) => format!("Review by {name}"),
+                    None => "Review".into(),
+                };
+                review_status(tx, "done", &title, None)?;
+            }
+            op_complete(tx, op_id, &output, &now)
+        })
     }
 
     fn step_produce(
@@ -456,6 +489,7 @@ impl Workflows {
         }
         let req = AgentRequest {
             cwd: ctx.cwd.clone(),
+            review_authors: ctx.review_authors.clone(),
             sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
             op_id: op_id.clone(),
             workflow_id: ctx.workflow_id.clone(),
@@ -647,6 +681,12 @@ impl Workflows {
             .clone()
             .ok_or_else(|| WorkflowError::internal("review phase without a document"))?;
         let doc = self.read(|c| require_document(c, &doc_id))?;
+        let review_author: Option<String> = self.read(|conn| {
+            Ok(conn.query_row(
+            "SELECT provider FROM lifecycle_ops WHERE document_id = ?1 AND kind = 'produce'",
+            [&doc_id], |row| row.get(0),
+        ).optional()?.flatten())
+        })?;
         let subject = Subject {
             kind: "document".into(),
             id: doc_id.clone(),
@@ -658,7 +698,8 @@ impl Workflows {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             let req = AgentRequest {
                 cwd: ctx.cwd.clone(),
-                sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
+                review_authors: review_author.iter().cloned().collect(),
+                sub_thread_id: format!("{}:{}:review:{}", ctx.workflow_id, spec.stage_id, i + 1),
                 op_id: op_id.clone(),
                 workflow_id: ctx.workflow_id.clone(),
                 project_id: ctx.project_id.clone(),

@@ -48,7 +48,7 @@ pub enum Command {
     Dial(DialArgs),
     /// Provider instances, health and quota windows.
     Accounts(AccountsArgs),
-    /// Pooled 5h / weekly / monthly usage and limits per provider account.
+    /// 5h / weekly / monthly usage and limits per account.
     Quotas(QuotasArgs),
     /// Spend ledger (actual / estimated / imputed) and configured budget caps.
     Cost(CostArgs),

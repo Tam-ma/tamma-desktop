@@ -93,6 +93,8 @@ pub struct AgentRequest {
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     #[serde(default)]
+    pub review_authors: Vec<String>,
+    #[serde(default)]
     pub sub_thread_id: String,
     /// Stable operation id: retries of the same logical turn reuse it.
     pub op_id: String,
@@ -167,6 +169,8 @@ impl AgentRequest {
 /// What a producer returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentOutput {
+    #[serde(default)]
+    pub provider: Option<String>,
     /// Parsed JSON body, or `None` when the model did not return a JSON object.
     pub body: Option<Value>,
     pub raw: String,
@@ -213,6 +217,38 @@ impl HubAgent {
     ) -> Self {
         HubAgent { hub, turns }
     }
+    fn run_owned(
+        &self,
+        spec: tamma_providers::hub::TurnSpec,
+        sub_thread_id: &str,
+    ) -> Result<Value, PortError> {
+        let v = self
+            .turns
+            .run_owned(&self.hub, spec, Some(sub_thread_id), None)
+            .map_err(|e| PortError {
+                reason: e
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["reason"].as_str())
+                    .map(str::to_owned),
+                ..PortError::retryable(e.message)
+            })?;
+        if v["status"] != "completed" {
+            return Err(PortError {
+                reason: None,
+                message: v["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["suspension"]["reason"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!("provider turn {}", v["status"].as_str().unwrap_or("failed"))
+                    }),
+                retryable: true,
+                outcome_unknown: v["reconcile_required"] == true,
+            });
+        }
+        Ok(v)
+    }
 }
 
 impl Agent for HubAgent {
@@ -226,11 +262,17 @@ impl Agent for HubAgent {
         self.turns.cancel_workflow(workflow);
     }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        if req.document_type == DocumentTypeKey::Review && req.review_authors.is_empty() {
+            return Err(PortError::fatal(
+                "Cannot select an independent reviewer because the author account is unknown.",
+            ));
+        }
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id,
             "input": req.render_prompt(),
             "project_id": req.project_id,
-            "role": req.role,
+            "role": if req.role.starts_with("reviewer-") { "reviewer" } else { &req.role },
+            "review_authors": req.review_authors,
             "task_type": req.document_type.wire(),
             "phase": req.action,
             "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
@@ -238,20 +280,10 @@ impl Agent for HubAgent {
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
-        let v = self
-            .turns
-            .run_owned(&self.hub, spec, Some(&req.sub_thread_id), None)
-            .map_err(|e| PortError::retryable(e.message))?;
-        if v["status"] != "completed" {
-            return Err(PortError {
-                reason: None,
-                message: format!("provider turn {}", v["status"].as_str().unwrap_or("failed")),
-                retryable: true,
-                outcome_unknown: v["reconcile_required"] == true,
-            });
-        }
+        let v = self.run_owned(spec, &req.sub_thread_id)?;
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         Ok(AgentOutput {
+            provider: v["provider"].as_str().map(str::to_owned),
             body: extract_json_object(&raw),
             raw,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
@@ -386,6 +418,7 @@ impl Agent for ScriptedAgent {
             }
         };
         Ok(AgentOutput {
+            provider: None,
             body,
             raw,
             provider_instance_id: Some("scripted".into()),
@@ -423,6 +456,8 @@ pub struct ImplementRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplementReport {
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
     pub changed_files: Vec<String>,
     pub summary: String,
 }
@@ -448,19 +483,15 @@ impl Implementer for HubAgent {
         })).map_err(|e| PortError::fatal(e.to_string()))?;
         spec.cwd = Some(req.worktree_path.clone());
         let sub = format!("{}:implement", req.workflow_id);
-        let result = self
-            .turns
-            .run_owned(&self.hub, spec, Some(&sub), None)
-            .map_err(|e| PortError::fatal(e.message))?;
-        if result["status"] != "completed" {
-            return Err(PortError::fatal(format!(
-                "coding turn {}",
-                result["status"]
-            )));
-        }
+        let result = self.run_owned(spec, &sub)?;
         let output = result["output"].as_str().unwrap_or_default();
-        serde_json::from_value(extract_json_object(output).unwrap_or(Value::Null))
-            .map_err(|e| PortError::fatal(format!("invalid implementation report: {e}")))
+        let mut report: ImplementReport =
+            serde_json::from_value(extract_json_object(output).unwrap_or(Value::Null))
+                .map_err(|e| PortError::fatal(format!("invalid implementation report: {e}")))?;
+        report.provider_instance_id = result["selected"]["instance_id"]
+            .as_str()
+            .map(str::to_owned);
+        Ok(report)
     }
 }
 
@@ -535,6 +566,7 @@ impl Implementer for ScriptedImplementer {
             changed.push(rel);
         }
         Ok(ImplementReport {
+            provider_instance_id: Some("scripted-implementer".into()),
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
             changed_files: changed,
         })
