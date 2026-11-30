@@ -180,6 +180,8 @@ pub enum DaemonOp {
         include_removed: bool,
     },
     ProviderAccountRegister {
+        #[serde(default)]
+        account_home: Option<String>,
         instance_id: String,
         driver: String,
         #[serde(default)]
@@ -1071,6 +1073,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "provider.account.list"
         }
         DaemonOp::ProviderAccountRegister {
+            account_home,
             instance_id,
             driver,
             display_name,
@@ -1086,6 +1089,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             m.insert("driver".into(), json!(id("driver", driver)?));
+            if let Some(mode) = account_home {
+                m.insert("account_home".into(), json!(mode));
+            }
             put(
                 &mut m,
                 "display_name",

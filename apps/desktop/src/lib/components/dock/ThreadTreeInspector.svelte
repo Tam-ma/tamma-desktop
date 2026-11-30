@@ -172,6 +172,7 @@
     {#if selected}
       <h4 class="eyebrow mt-3 mb-1">Selected</h4>
       <dl class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
+        {#if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
         <dt class="text-faint">Thread</dt><dd class="truncate font-mono">{selected.id}</dd>
         <dt class="text-faint">Model</dt><dd class="truncate">{selected.model ?? "—"}</dd>
         <dt class="text-faint">Workspace</dt><dd>{selected.workspaceMode}{selected.branch ? ` · ${selected.branch}` : ""}</dd>

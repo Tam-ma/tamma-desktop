@@ -11,6 +11,7 @@ export interface ThreadNode {
   title: string;
   role: string;
   workState: string;
+  lastError?: string | null;
   status: string;
   provider: string | null;
   model: string | null;
@@ -29,6 +30,7 @@ export function normalizeNode(raw: unknown, depth = 0): ThreadNode | null {
     id,
     title: s(o["title"]) || id,
     role: s(o["role_id"]) || "agent",
+    lastError: sOrNull(o["last_error"]),
     workState: s(o["work_state"], "idle"),
     status: s(o["status"]) || s(o["work_state"], "idle"),
     provider: sOrNull(o["provider_instance_id"]),

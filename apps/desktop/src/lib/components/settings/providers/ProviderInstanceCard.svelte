@@ -408,11 +408,7 @@
         </button>
       </form>
 
-      {#if meta?.profileEnvVar}
-        <p class="text-2xs text-faint">
-          Isolated profile: Tamma sets <code class="font-mono">{meta.profileEnvVar}</code> per instance so you can keep multiple accounts side by side.
-        </p>
-      {/if}
+
     </div>
 
     <!-- Models -->

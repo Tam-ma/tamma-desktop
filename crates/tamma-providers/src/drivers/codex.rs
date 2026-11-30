@@ -1348,8 +1348,7 @@ impl CodexDriver {
     }
 
     fn thread_params(ctx: &DriverContext, model: &str, servers: &[McpServerSpec]) -> Value {
-        let mut p =
-            json!({ "model": model, "approvalPolicy": Self::approval_policy(&ctx.instance) });
+        let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
@@ -1425,21 +1424,22 @@ impl CodexDriver {
         exec: &TurnExecutionContext,
     ) -> (Result<TurnOutcome, ProviderError>, bool) {
         let started = Instant::now();
-        let model = match safe_token("model", &req.model) {
-            Ok(m) => m.to_owned(),
+        let model = match super::harness::optional_model(&req.model) {
+            Ok(m) => m,
             Err(e) => return (Err(e), true),
         };
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         if let Err(e) = validate_servers(&servers) {
             return (Err(e), true);
         }
-        let thread_id = match self.open_thread(conn, ctx, req, &model, &servers, exec) {
-            Ok(id) => id,
-            Err(e) => {
-                let reusable = conn.alive();
-                return (Err(e), reusable);
-            }
-        };
+        let thread_id =
+            match self.open_thread(conn, ctx, req, model.unwrap_or_default(), &servers, exec) {
+                Ok(id) => id,
+                Err(e) => {
+                    let reusable = conn.alive();
+                    return (Err(e), reusable);
+                }
+            };
         exec.sink.on_event(TurnEvent::SessionStarted {
             native_thread_id: thread_id.clone(),
         });
@@ -1621,7 +1621,7 @@ impl CodexDriver {
         transport: CodexTransport,
     ) -> Result<TurnOutcome, ProviderError> {
         // Identifiers and MCP specs are validated before any process is touched.
-        safe_token("model", &req.model)?;
+        super::harness::optional_model(&req.model)?;
         if let Some(id) = &req.native_thread_id {
             safe_token("native thread id", id)?;
         } else if req.fork_session {
@@ -1650,13 +1650,15 @@ impl CodexDriver {
         req: &TurnRequest,
         servers: &[McpServerSpec],
     ) -> Result<Vec<String>, ProviderError> {
-        let model = safe_token("model", &req.model)?;
+        let model = super::harness::optional_model(&req.model)?;
         let mut a: Vec<String> = vec![
             "exec".into(),
             "--json".into(),
             "--skip-git-repo-check".into(),
-            format!("--model={model}"),
         ];
+        if let Some(model) = model {
+            a.push(format!("--model={model}"));
+        }
         for s in servers {
             let toml_str = |v: &str| Value::String(v.to_owned()).to_string();
             a.push(format!(

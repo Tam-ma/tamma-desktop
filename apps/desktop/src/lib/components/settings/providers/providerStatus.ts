@@ -27,6 +27,7 @@ export interface ProviderInstance {
   readonly instanceId: string;
   readonly driver: string;
   readonly displayName: string;
+  readonly accountHome?: "system" | "isolated";
   readonly account: string;
   readonly plan: string;
   readonly enabled: boolean;
@@ -101,6 +102,7 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
     instanceId,
     driver,
     displayName: s(o["display_name"]).trim() || getDriverMeta(driver)?.label || instanceId,
+    accountHome: o["account_home"] === "isolated" ? "isolated" : "system",
     account: s(o["account"]).trim(),
     plan: s(o["plan"]).trim(),
     enabled,
@@ -160,7 +162,7 @@ export function getProviderSummary(
   }
   if (detection.authState === "authenticated") {
     const headline = detection.authEmail
-      ? `Signed in · ${detection.authEmail}`
+      ? `Signed in as ${detection.authEmail}`
       : detection.authMethod
         ? `Signed in · ${detection.authMethod}`
         : "Signed in";

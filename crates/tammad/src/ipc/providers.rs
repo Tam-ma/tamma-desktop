@@ -228,7 +228,7 @@ fn call(
             let command = launch.argv.clone();
             let term = state
                 .pty
-                .spawn(
+                .spawn_login(
                     launch.cwd,
                     tamma_pty::SpawnRequest {
                         argv: Some(launch.argv),

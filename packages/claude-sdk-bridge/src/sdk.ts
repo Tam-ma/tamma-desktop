@@ -42,7 +42,7 @@ export type CanUseTool = (
 ) => Promise<PermissionResult>;
 
 export interface SdkOptions {
-  readonly model: string;
+  readonly model?: string;
   readonly resume?: string;
   readonly forkSession?: boolean;
   readonly mcpServers?: Record<

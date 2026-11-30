@@ -170,6 +170,9 @@ fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
 pub fn antigravity_launch_env(
     ctx: &DriverContext,
 ) -> Result<BTreeMap<String, String>, ProviderError> {
+    if ctx.instance.account_home == crate::registry::AccountHome::System {
+        return Ok(ctx.env.vars().clone());
+    }
     let gemini_home = ctx
         .env
         .get("GEMINI_HOME")
@@ -574,12 +577,18 @@ impl AcpDriver {
             _ => ctx.env.vars().clone(),
         };
         Ok(RpcLaunch {
-            program,
-            args: if self.kind == DriverKind::Cursor {
+            args: if self.kind == DriverKind::Cursor
+                || (self.kind == DriverKind::Antigravity
+                    && Path::new(&program)
+                        .file_stem()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("agy"))
+                    && ctx.instance.config.get("args").is_none())
+            {
                 vec!["acp".into()]
             } else {
                 Self::args(ctx)?
             },
+            program,
             env,
             cwd: ctx.profile_root.clone(),
         })
