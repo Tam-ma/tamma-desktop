@@ -190,7 +190,7 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
 }
 
 fn background_on_close(mac: bool, setting: CloseBehavior) -> bool {
-    setting == CloseBehavior::Hide || (mac && setting == CloseBehavior::Platform)
+    setting == CloseBehavior::Background || (mac && setting == CloseBehavior::Platform)
 }
 
 pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
@@ -219,8 +219,8 @@ mod tests {
         assert!(background_on_close(true, CloseBehavior::default()));
         assert!(!background_on_close(false, CloseBehavior::default()));
         for mac in [false, true] {
-            assert!(background_on_close(mac, CloseBehavior::Hide));
-            assert!(!background_on_close(mac, CloseBehavior::Destroy));
+            assert!(background_on_close(mac, CloseBehavior::Background));
+            assert!(!background_on_close(mac, CloseBehavior::Quit));
         }
     }
 

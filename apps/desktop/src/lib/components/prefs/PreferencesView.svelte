@@ -14,14 +14,14 @@
   let loaded = $state(false);
   onMount(() => {
     if (daemon.connection.native) void daemon.request("shell_info", {}).then(info => {
-      keepRunning = info.closeBehavior === "hide";
+      keepRunning = info.closeBehavior === "background";
       loaded = true;
     }).catch(() => {});
   });
   async function setBackground(value: boolean): Promise<void> {
     loaded = false;
     try {
-      keepRunning = await daemon.request("set_close_behavior", {behavior: value ? "hide" : "destroy"}) === "hide";
+      keepRunning = await daemon.request("set_close_behavior", {behavior: value ? "background" : "quit"}) === "background";
     } catch { ui.notice = {level: "error", message: i18n.t("app.settingError")}; }
     finally { loaded = true; }
   }

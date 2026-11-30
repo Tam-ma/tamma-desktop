@@ -15,7 +15,7 @@ use crate::daemon_client::{
     self, ClientError, DaemonClient, Endpoint, EndpointSource, NewEvent, Notification, Tag,
 };
 use crate::ipc::{self, BridgeState, CommandError, EVENT_CHANNEL};
-use crate::lifecycle::{LifecycleEvent, LifecycleState};
+use crate::lifecycle::LifecycleEvent;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -131,6 +131,7 @@ struct Inner {
     exiting: bool,
     child: Option<std::process::Child>,
     owned_instance: Option<String>,
+    publication: Option<(PathBuf, Vec<u8>)>,
 }
 
 /// Snapshot of the link for `daemon_status`.
@@ -364,6 +365,10 @@ impl DaemonLink {
                     .await
                     .ok()
                     .and_then(|status| owned_instance(&root, &status, g.child.as_mut()));
+                g.publication = g.owned_instance.as_ref().and_then(|_| {
+                    let path = root.join("daemon.pid");
+                    std::fs::read(&path).ok().map(|bytes| (path, bytes))
+                });
                 g.endpoint_display = Some(ipc::redact_home(&endpoint.path, home.as_deref()));
                 g.endpoint = Some(endpoint);
                 g.client = Some(client.clone());
@@ -445,6 +450,14 @@ impl DaemonLink {
                 }
                 tokio::time::sleep(AUTOSPAWN_POLL).await;
             }
+        } else if let Some((path, contents)) = &g.publication {
+            // Connection shutdown precedes the final store flush. The service
+            // unpublishes this exact record only after it has drained.
+            while tokio::time::Instant::now() < deadline
+                && std::fs::read(path).ok().as_ref() == Some(contents)
+            {
+                tokio::time::sleep(AUTOSPAWN_POLL).await;
+            }
         }
         None
     }
@@ -464,12 +477,7 @@ impl DaemonLink {
                 }
             }
             if let Some(state) = app.try_state::<BridgeState>() {
-                if state.lifecycle() == LifecycleState::DaemonDraining {
-                    let _ = state.apply(&app, LifecycleEvent::DaemonDrained);
-                    let _ = state.apply(&app, LifecycleEvent::DaemonStopped);
-                } else {
-                    let _ = state.apply(&app, LifecycleEvent::DaemonLost);
-                }
+                let _ = state.apply(&app, LifecycleEvent::DaemonLost);
             }
             emit_bridge(
                 &app,

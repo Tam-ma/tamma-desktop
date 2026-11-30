@@ -87,20 +87,6 @@ impl CommandError {
     }
 }
 
-impl From<lifecycle::LifecycleError> for CommandError {
-    fn from(e: lifecycle::LifecycleError) -> Self {
-        let msg = match e {
-            lifecycle::LifecycleError::ConfirmationRequired => {
-                "stopping the daemon pauses all autonomous work and must be confirmed".to_owned()
-            }
-            lifecycle::LifecycleError::Invalid { from, .. } => {
-                format!("not allowed while the desktop is {from:?}")
-            }
-        };
-        CommandError::new(e.code(), msg)
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct BridgeState {
     lifecycle: Mutex<Option<LifecycleState>>,
@@ -122,8 +108,8 @@ impl BridgeState {
             .ok()
             .and_then(|dir| std::fs::read_to_string(dir.join("background-on-close")).ok());
         *self.close_behavior.lock().expect("settings lock") = match saved.as_deref() {
-            Some("on") => CloseBehavior::Hide,
-            Some("off") => CloseBehavior::Destroy,
+            Some("on") => CloseBehavior::Background,
+            Some("off") => CloseBehavior::Quit,
             _ => CloseBehavior::Platform,
         };
     }
@@ -133,24 +119,14 @@ impl BridgeState {
     }
 
     /// Apply a lifecycle event; on success, broadcast the new state.
-    pub fn apply<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        event: LifecycleEvent,
-    ) -> Result<lifecycle::Transition, lifecycle::LifecycleError> {
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .map_err(|_| lifecycle::LifecycleError::Invalid {
-                from: LifecycleState::Failed,
-                event,
-            })?;
+    pub fn apply<R: Runtime>(&self, app: &AppHandle<R>, event: LifecycleEvent) -> Option<()> {
+        let mut guard = self.lifecycle.lock().ok()?;
         let from = guard.unwrap_or(LifecycleState::Starting);
-        let t = lifecycle::transition(from, event)?;
-        *guard = Some(t.next);
+        let next = lifecycle::transition(from, event)?;
+        *guard = Some(next);
         drop(guard);
-        emit(app, &ShellEvent::Lifecycle { state: t.next });
-        Ok(t)
+        emit(app, &ShellEvent::Lifecycle { state: next });
+        Some(())
     }
 }
 
@@ -331,7 +307,7 @@ pub fn set_close_behavior<R: Runtime>(
         .and_then(|()| {
             std::fs::write(
                 dir.join("background-on-close"),
-                if behavior == CloseBehavior::Hide {
+                if behavior == CloseBehavior::Background {
                     "on"
                 } else {
                     "off"

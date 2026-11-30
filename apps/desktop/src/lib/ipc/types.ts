@@ -25,7 +25,7 @@ export type LifecycleState =
   | "daemon_stopping"
   | "failed";
 
-export type CloseBehavior = "hide" | "destroy" | "platform";
+export type CloseBehavior = "background" | "quit" | "platform";
 
 export type MenuAction =
   | "open"
