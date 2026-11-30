@@ -146,3 +146,24 @@ pub(super) fn flow_hint(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn flow_answers() -> BTreeMap<String, Answer> {
+        [("flow".into(), Answer::Choice { choice: "example".into(), confidence: 0.6,
+            probabilities: [("example".into(), 0.8), ("other".into(), 0.2)].into() })].into()
+    }
+    #[test]
+    fn d12_selected_probability() {
+        assert_eq!(selected(&flow_answers(), "flow"), Some(("example", 0.8)));
+    }
+    #[test]
+    fn d12_flow_requires_positive_fit() {
+        for noul in [0.1, 0.69] {
+            let mut answers = flow_answers();
+            answers.insert("flow_fits".into(), Answer::Noul { noul });
+            assert!(flow_action(&answers).is_none());
+        }
+    }
+}

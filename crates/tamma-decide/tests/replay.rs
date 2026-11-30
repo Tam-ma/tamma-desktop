@@ -189,3 +189,46 @@ fn mapped_action_requires_supporting_threshold() {
     let (e, _) = replay(&p, &[(200, 0, None)]);
     assert_eq!(e.chosen_action, "answer");
 }
+
+use tamma_connectors::{http::HttpResponse, testing::Scripted};
+
+fn scripted(p: &DecisionPoint, responses: Vec<HttpResponse>) -> (Evaluation, usize) {
+    let wire = Arc::new(Scripted::new());
+    for response in responses {
+        wire.on("POST", "systemone", response);
+    }
+    let engine = JevEngine::gated(true, Some(Secret::new("fixture").unwrap()), wire.clone()).unwrap();
+    (engine.evaluate(p, &StateBuilder::default().build().unwrap()), wire.requests().len())
+}
+
+#[test]
+fn d12_model_pin_retains_usage() {
+    let (e, _) = scripted(&point(), vec![HttpResponse::new(200, OK.replace(MODEL, "other-model"))]);
+    assert_eq!(e.input_tokens, 120);
+    assert_eq!(e.fallback_reason.as_deref(), Some("model_mismatch"));
+    assert!(e.answers.is_empty());
+}
+
+#[test]
+fn d12_choice_requires_winner() {
+    let (e, _) = scripted(&point(), vec![HttpResponse::new(200, OK.replace(r#""choice":"chat""#, r#""choice":"work""#))]);
+    assert_eq!(e.fallback_reason.as_deref(), Some("invalid_response"));
+    assert!(e.answers.is_empty());
+}
+
+#[test]
+fn d12_single_level_score_rejected_before_send() {
+    let mut p = point();
+    let Question::Score { criteria, .. } = p.questions.get_mut("level").unwrap() else { unreachable!() };
+    criteria.truncate(1);
+    let (e, calls) = scripted(&p, vec![]);
+    assert_eq!((e.fallback_reason.as_deref(), calls), (Some("invalid_point"), 0));
+}
+
+#[test]
+fn d12_retry_ms_precedes_seconds() {
+    let retry = HttpResponse::new(429, "").with_header("retry-after-ms", "80.5").with_header("retry-after", "60");
+    let (e, calls) = scripted(&point(), vec![retry, HttpResponse::new(200, OK)]);
+    assert_eq!((e.engine.as_str(), calls), ("jev", 2));
+    assert!(e.latency_ms >= 80);
+}

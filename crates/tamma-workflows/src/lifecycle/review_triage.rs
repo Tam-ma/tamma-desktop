@@ -163,3 +163,11 @@ mod tests {
         assert_eq!(review["issues"], prior["issues"]);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn d12_uncertain_resolution_uses_baseline() {
+    for noul in [0.49, 0.51] {
+        assert!(review_action(&[("addresses_comment_0".into(), Answer::Noul { noul })].into()).is_none());
+    }
+}

@@ -657,3 +657,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn d12_split_non_run_evidence() {
+    let hint = ApprovalHint { run: 0.25, ask: 0.375, refuse: 0.375 };
+    assert_eq!(hint.evidence(), 0.75);
+}

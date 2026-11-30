@@ -146,3 +146,14 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
             output_tokens: 0,
         })
 }
+
+#[cfg(test)]
+#[test]
+fn d12_uncertain_clarity_uses_baseline() {
+    let answers = [
+        ("ambiguity".into(), Answer::Score { score: 0.0, confidence: 1.0, probabilities: [("0".into(), 1.0), ("1".into(), 0.0)].into() }),
+        (GAPS[0].0.into(), Answer::Noul { noul: 0.51 }),
+        (GAPS[1].0.into(), Answer::Noul { noul: 1.0 }),
+    ].into();
+    assert!(assessment(&answers).is_none());
+}
