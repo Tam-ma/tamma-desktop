@@ -111,6 +111,25 @@ pub struct TurnCheckpoint {
 }
 
 impl TurnCheckpoint {
+    /// Compact capture metadata shared by checkpoint event producers.
+    pub fn event_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "checkpoint_id": self.checkpoint_id,
+            "worktree_id": self.worktree_id,
+            "run_id": self.run_id,
+            "turn_id": self.turn_id,
+            "state": self.state,
+            "before": {"head": self.before.head, "tree": self.before.tree, "commit": self.before.commit},
+            "after": self.after.as_ref().map(|a| serde_json::json!({"head": a.head, "tree": a.tree, "commit": a.commit})),
+            "incoming_boundaries": self.boundaries.iter().map(|b| serde_json::json!({
+                "target_ref": b.target_ref, "target_oid": b.target_oid, "conflicted": b.conflicted,
+                "pre": b.pre.commit, "post": b.post.commit,
+            })).collect::<Vec<_>>(),
+            "attribution": self.attribution,
+            "skipped_files": self.after.as_ref().unwrap_or(&self.before).skipped.len(),
+        })
+    }
+
     /// Daemon-owned refs pinning this checkpoint's snapshot commits.
     pub fn pin_refs(&self) -> Vec<String> {
         let mut refs = vec![pin_ref(&self.checkpoint_id, "before")];

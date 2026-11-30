@@ -6,6 +6,7 @@
   directly — snooze/pin/archive cannot affect it. Do not make it conditional.
 -->
 <script lang="ts">
+  import { tick } from "svelte";
   import { requestQuit } from "../../shell/quit";
   import { i18n } from "../../i18n/i18n.svelte";
   import { reversible } from "../../reversible/actions.svelte";
@@ -53,6 +54,22 @@
     };
   });
   const latencyTone = $derived(latency === null ? "text-faint" : latency > 150 ? "text-danger" : latency > 50 ? "text-warn" : "text-muted");
+
+  async function openApproval() {
+    const first = daemon.approvals[0];
+    if (!first) return;
+    daemon.selectProject(first.projectId);
+    ui.closeView();
+    if (first.subThreadId) {
+      ui.setDockMode("open");
+      ui.setDockPanel("threads");
+      ui.dockTab = first.subThreadId;
+    }
+    await tick();
+    const prompt = Array.from(document.querySelectorAll<HTMLElement>("[data-approval-turn]")).find(el =>
+      el.dataset["approvalTurn"] === first.turnId && el.dataset["approvalRequest"] === first.requestId);
+    prompt?.querySelector("button")?.focus();
+  }
 
   function openFirstPending(): void {
     const first = daemon.pendingDecisions.slice().sort((a, b) => a.at - b.at)[0];
@@ -129,7 +146,10 @@
     {#if recovered}<span class="text-ok" data-testid="recovered-indicator">{i18n.t("status.switchedBack")}</span>{/if}
   </button>
 
-  <span class="ms-auto"></span>
+  {#if daemon.approvals.length}
+    <button type="button" class="btn btn-sm text-warn" onclick={openApproval}>Waiting on you ({daemon.approvals.length})</button>
+  {/if}
+  <span class="ms-auto text-faint">{i18n.t("welcome.step.repos")} · {i18n.t("welcome.discovered", { count: daemon.registeredProjectCount })}</span>
   {#if daemon.connection.native}
     <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" onclick={() => void requestQuit()}>{i18n.t("app.quit")}</button>
   {/if}

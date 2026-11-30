@@ -95,24 +95,6 @@ fn worktree_tags(w: &WorktreeRecord) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn checkpoint_payload(cp: &TurnCheckpoint) -> Value {
-    json!({
-        "checkpoint_id": cp.checkpoint_id,
-        "worktree_id": cp.worktree_id,
-        "run_id": cp.run_id,
-        "turn_id": cp.turn_id,
-        "state": cp.state,
-        "before": {"head": cp.before.head, "tree": cp.before.tree, "commit": cp.before.commit},
-        "after": cp.after.as_ref().map(|a| json!({"head": a.head, "tree": a.tree, "commit": a.commit})),
-        "incoming_boundaries": cp.boundaries.iter().map(|b| json!({
-            "target_ref": b.target_ref, "target_oid": b.target_oid, "conflicted": b.conflicted,
-            "pre": b.pre.commit, "post": b.post.commit,
-        })).collect::<Vec<_>>(),
-        "attribution": cp.attribution,
-        "skipped_files": cp.after.as_ref().unwrap_or(&cp.before).skipped.len(),
-    })
-}
-
 fn checkpoint_tags(cp: &TurnCheckpoint, w: Option<&WorktreeRecord>) -> Vec<(&'static str, String)> {
     let mut tags = vec![
         ("worktreeId", cp.worktree_id.clone()),
@@ -389,7 +371,7 @@ async fn checkpoint(state: &Arc<ServerState>, p: CheckpointParams) -> Result<Val
             record_async(
                 state,
                 "CHECKPOINT.CAPTURE.SUCCEEDED",
-                checkpoint_payload(cp),
+                cp.event_payload(),
                 checkpoint_tags(cp, Some(&rec)),
             )
             .await

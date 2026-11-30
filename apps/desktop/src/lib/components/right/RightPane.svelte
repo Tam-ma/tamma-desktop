@@ -311,7 +311,10 @@
           <button type="button" role="tab" aria-selected={diffView === "pr"} onclick={() => (diffView = "pr")} disabled={!pr}>PR &amp; CI</button>
         </div>
       </div>
-      {#if diffView === "checkpoints"}
+      {#if daemon.state.localMergeBases[daemon.state.activeProjectId ?? ""]}
+        <p class="px-3 py-2 text-xs text-ok">Merged into {daemon.state.localMergeBases[daemon.state.activeProjectId ?? ""]} locally</p>
+      {/if}
+      {#if diffView === "checkpoints" || (diffView === "turn" && !diff && daemon.state.checkpoints.some(cp => cp.projectId === daemon.state.activeProjectId))}
         <CheckpointsPanel />
       {:else if diffView === "pr" && pr}
         <PrPanel repo={repoOf(pr.url)} number={pr.number} stackId={daemon.state.activeProjectId ?? "default"} />

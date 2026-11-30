@@ -179,3 +179,18 @@ describe("live projection", () => {
     expect(fx.some((e) => e.type === "notice" && /switched back/.test(e.message))).toBe(true);
   });
 });
+
+it("replays a late steer mirror with its correlated acknowledgement and reply", () => {
+  const s = live();
+  const stage = { subThreadId: "w:plan", projectId: "p", agent: "planner", workflowId: "w" };
+  applyStoredEvents(s, [
+    ev("SUBTHREAD.SPAWN.RECORDED", stage),
+    ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "steer_delivered", message_id: "one" } }),
+    ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "turn_finished", consumed_steers: ["one"], result: { output: "Updated the plan" } } }),
+    ev("SUBTHREAD.STEER.SUBMITTED", { ...stage, steerEventId: "one", text: "Include tests" }),
+    ev("SUBTHREAD.STEER.SUBMITTED", { ...stage, steerEventId: "two", text: "Include timing" }),
+  ], false, []);
+  expect(s.threads["p"]).toMatchObject([{ agentReply: "Updated the plan" }, { agentReply: "" }]);
+  expect(s.steerReceipts["one"]).toBeDefined();
+  expect(s.steerReceipts["two"]).toBeUndefined();
+});

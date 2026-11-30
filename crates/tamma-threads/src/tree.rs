@@ -1424,6 +1424,10 @@ impl Threads {
                 "UPDATE thread_messages SET state = 'active', attempt_id = ?2 WHERE message_id = ?1",
                 params![message_id, attempt_id],
             )?;
+            for id in std::iter::once(&message_id).chain(steers.iter().map(|(id, _)| id)) {
+                ev("THREAD.MESSAGE.DELIVERED", json!({"messageId": id, "attemptId": attempt_id}))
+                    .tag("threadId", &row.thread_id).emit(tx)?;
+            }
             for (sid, _) in &steers {
                 tx.execute(
                     "UPDATE thread_messages SET state = 'applied', attempt_id = ?2 WHERE message_id = ?1",
@@ -1452,11 +1456,11 @@ impl Threads {
             let agent_token = if resolved.value["agents"]["messaging"]["enabled"] == true { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
             let execution=self.steer_execution(&row.thread_id,&attempt_id);
             Ok(Some(AttemptIntent {
+                message_id,
                 attempt_id,
                 ordinal,
                 generation: row.generation,
                 thread_id: row.thread_id.clone(),
-                steer_ids: steers.into_iter().map(|(id, _)| id).collect(),
                 worktree_id: row.worktree_id.clone(),
                 request: TurnRequest {
                     cwd: match row.workspace_mode.as_str() {
@@ -1656,11 +1660,14 @@ impl Threads {
         if row.is_child() {
             ev(
                 "SUBTHREAD.OUTPUT.APPENDED",
-                json!({"subThreadId": row.thread_id, "projectId": row.project_id, "text": clip(&summary, 500), "who": "agent"}),
+                json!({"subThreadId": row.thread_id, "projectId": row.project_id, "text": clip(&summary, 500), "who": "agent", "messageId":intent.message_id}),
             )
             .tag("threadId", &row.thread_id)
             .emit(tx)?;
-            for steer in &intent.steer_ids {
+            let mut stmt = tx.prepare("SELECT message_id FROM thread_messages WHERE attempt_id=?1 AND mode='steer' AND state IN ('applied','done') ORDER BY ordinal")?;
+            let messages = stmt.query_map([&intent.attempt_id], |r| r.get::<_, String>(0))?;
+            for message in messages {
+                let steer = message?;
                 ev(
                     "SUBTHREAD.STEER.REPLIED",
                     json!({"subThreadId": row.thread_id, "projectId": row.project_id, "text": clip(&summary, 500), "steerEventId": steer}),
@@ -2003,11 +2010,11 @@ impl Threads {
 #[derive(Debug, Clone)]
 struct AttemptIntent {
     worktree_id: Option<String>,
+    message_id: String,
     attempt_id: String,
     ordinal: i64,
     generation: i64,
     thread_id: String,
-    steer_ids: Vec<String>,
     request: TurnRequest,
 }
 

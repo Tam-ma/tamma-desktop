@@ -39,6 +39,6 @@
       {/snippet}
     </VirtualStream>
   {/if}
-  <div class="thread-col shrink-0"><Approvals projectId={daemon.chatProjectId} /></div>
+  <div class="thread-col max-h-[45%] shrink-0 overflow-auto"><Approvals projectId={daemon.chatProjectId} /></div>
   <Composer />
 </div>

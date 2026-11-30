@@ -168,6 +168,12 @@ struct PendingApproval {
     expires_at_ms: i64,
 }
 
+struct Steer {
+    id: String,
+    text: String,
+    ack: mpsc::Sender<()>,
+}
+
 struct TurnState {
     status: LiveTurnStatus,
     events: VecDeque<BufferedEvent>,
@@ -176,7 +182,8 @@ struct TurnState {
     pending: HashMap<String, (PendingApproval, mpsc::Sender<ApprovalDecision>)>,
     /// Receivers of approvals announced (and answerable) before the driver blocks on them.
     parked: HashMap<String, mpsc::Receiver<ApprovalDecision>>,
-    steer: Option<mpsc::Sender<(String, mpsc::Sender<()>)>>,
+    consumed_steers: Vec<String>,
+    steer: Option<mpsc::Sender<Steer>>,
     result: Option<Value>,
     finished_at_ms: Option<i64>,
 }
@@ -534,6 +541,7 @@ impl ActiveTurnRegistry {
                 dropped: 0,
                 pending: HashMap::new(),
                 parked: HashMap::new(),
+                consumed_steers: Vec::new(),
                 steer: None,
                 result: None,
                 finished_at_ms: None,
@@ -560,13 +568,16 @@ impl ActiveTurnRegistry {
             // Delegations accept input through the durable thread.send queue only.
             exec = exec.with_durable_steers(move || existing.try_steer());
         } else {
-            let (send, recv) = mpsc::channel::<(String, mpsc::Sender<()>)>();
+            let (send, recv) = mpsc::channel::<Steer>();
             turn.lock().steer = Some(send);
             let recv = Mutex::new(recv);
+            let recipient = turn.clone();
             exec = exec.with_durable_steers(move || {
-                let (text, ack) = recv.lock().ok()?.try_recv().ok()?;
-                let _ = ack.send(());
-                Some(text)
+                let steer = recv.lock().ok()?.try_recv().ok()?;
+                recipient.lock().consumed_steers.push(steer.id.clone());
+                recipient.push(json!({"type":"steer_delivered","message_id":steer.id}));
+                let _ = steer.ack.send(());
+                Some(steer.text)
             });
         }
         map.insert(turn_id.clone(), turn.clone());
@@ -610,7 +621,8 @@ impl ActiveTurnRegistry {
             st.result = Some(payload.clone());
             st.finished_at_ms = Some(now_ms());
         }
-        turn.push(json!({"type": "turn_finished", "status": status, "result": payload}));
+        let consumed = std::mem::take(&mut turn.lock().consumed_steers);
+        turn.push(json!({"type": "turn_finished", "consumed_steers": consumed, "status": status, "result": payload}));
         turn.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 
@@ -622,22 +634,30 @@ impl ActiveTurnRegistry {
             )));
         }
         let turn = self.get(turn_id)?;
+        let id = uuid::Uuid::now_v7().to_string();
         let (ack, received) = mpsc::channel();
         let sent = {
             let st = turn.lock();
             if st.status != LiveTurnStatus::Running {
                 return Err(HubError::conflict("the turn has finished"));
             }
-            st.steer
-                .as_ref()
-                .is_some_and(|tx| tx.send((input.to_owned(), ack)).is_ok())
+            st.steer.as_ref().is_some_and(|tx| {
+                tx.send(Steer {
+                    id: id.clone(),
+                    text: input.to_owned(),
+                    ack,
+                })
+                .is_ok()
+            })
         };
         if !sent {
             return Err(HubError::conflict("the turn no longer accepts steering"));
         }
         turn.push(json!({"type": "steer_queued", "bytes": input.len()}));
         let delivered = received.recv_timeout(Duration::from_millis(350)).is_ok();
-        Ok(json!({"turn_id": turn_id, "queued": !delivered, "delivered":delivered}))
+        Ok(
+            json!({"turn_id": turn_id, "message_id":id, "queued": !delivered, "delivered":delivered}),
+        )
     }
 
     pub fn begin_drive(&self, workflow: &str) {

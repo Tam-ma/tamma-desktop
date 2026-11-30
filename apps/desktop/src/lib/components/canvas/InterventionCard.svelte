@@ -7,6 +7,7 @@
   reported, never a zero.
 -->
 <script lang="ts">
+  import { readableOutput } from "../../lawh/document-view";
   import Icon from "../primitives/Icon.svelte";
   import type { InterventionItem } from "../../ipc/types";
 
@@ -31,7 +32,7 @@
   {#if expanded}
     <div class="space-y-1 px-3 pb-2 pl-8">
       <p><span class="text-muted">you →</span> {card.userText}</p>
-      <p><span class="text-muted">@{card.agent} →</span> {card.agentReply}</p>
+      {#if card.agentReply}<p class="whitespace-pre-wrap"><span class="text-muted">@{card.agent} →</span> {readableOutput(card.agentReply)}</p>{/if}
     </div>
   {/if}
 </div>

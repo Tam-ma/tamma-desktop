@@ -43,19 +43,19 @@ function formatEntry(v: unknown): string | null {
     sOrNull(o["description"]) ??
     sOrNull(o["summary"]);
   const detail =
+    sOrNull(o["proposedAction"]) ??
     sOrNull(o["detail"]) ??
     sOrNull(o["rationale"]) ??
     sOrNull(o["mitigation"]) ??
     sOrNull(o["expected"]);
-  const head = [id, title].filter(Boolean).join(": ");
+  const head = [id, sOrNull(o["severity"]), title].filter(Boolean).join(": ");
   if (head && detail && detail !== title) return `${head} — ${detail}`;
   if (head) return head;
   if (detail) return detail;
-  try {
-    return JSON.stringify(v);
-  } catch {
-    return null;
-  }
+  return Object.entries(o).map(([key, value]) => {
+    const text = formatEntry(value);
+    return text ? `${key}: ${text}` : "";
+  }).filter(Boolean).join(", ") || null;
 }
 
 export function extractDocumentView(body: Record<string, unknown> | null | undefined): DocumentView | null {
@@ -111,4 +111,22 @@ export function extractDocumentView(body: Record<string, unknown> | null | undef
 
   if (!summary && !bodyText && tasks.length === 0 && sections.length === 0) return null;
   return { summary, tasks, sections, bodyText };
+}
+
+/** Format structured provider output while preserving ordinary conversation text. */
+export function readableOutput(text: string, streaming = false): string {
+  const input = text.trim();
+  if (!input.startsWith("{")) return text;
+  try {
+    const envelope = obj(JSON.parse(input));
+    const view = extractDocumentView(obj(envelope["body"] ?? envelope));
+    if (!view) return text;
+    return [
+      view.summary, view.bodyText,
+      ...view.tasks.map((task, index) => [`${index + 1}. ${task.title}`, task.files.join(", "), task.testIntent].filter(Boolean).join("\n")),
+      ...view.sections.map(section => [section.heading, ...section.items.map(item => `• ${section.heading === "Verdict" ? item.replaceAll("_", " ") : item}`)].join("\n")),
+    ].filter(Boolean).join("\n\n");
+  } catch {
+    return streaming ? "" : text;
+  }
 }

@@ -1044,7 +1044,15 @@ impl Workflows {
                 workflow_id: bm.workflow_id.clone(),
                 issue_id: doc.issue_id.clone(),
                 project_id,
-                title: format!("Accept {} r{}", key.name(), doc.envelope.revision),
+                title: {
+                    let round = bm.request["stage_id"].as_str().and_then(|s| s.rsplit_once("-r"))
+                        .and_then(|(_, n)| n.parse::<u32>().ok()).unwrap_or(0);
+                    let name = key.name().to_lowercase();
+                    let qualifier = match round {0 => String::new(), 1 => "second ".into(), 2 => "third ".into(), _ => format!("round {} ", round + 1)};
+                    let mut title = format!("Accept the {qualifier}{name}");
+                    if doc.envelope.revision > 1 {title.push_str(&format!(" (revision {})", doc.envelope.revision));}
+                    title
+                },
                 summary: format!(
                     "{} for issue {} needs a local decision (dial {} < threshold {}){}.",
                     key.name(),

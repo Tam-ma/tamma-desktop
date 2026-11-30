@@ -50,7 +50,7 @@
       try {
         const rows = normalizeWorktrees(await daemon.request("daemon_call", { op: { op: "worktree_list" } }));
         worktrees = rows.map((w) => ({ worktree_id: w.id, branch: w.branch }));
-        announcer.announce("workflow", { name: i18n.t("welcome.step.repos"), status: i18n.t("welcome.discovered", { count: rows.length }) });
+        announcer.announce("workflow", { name: i18n.t("welcome.step.repos"), status: i18n.t("welcome.discovered", { count: daemon.registeredProjectCount }) });
       } catch (e) {
         repoError = i18n.t("welcome.repoError", { reason: e instanceof Error ? e.message : String(e) });
         announcer.announce("error", { message: repoError });

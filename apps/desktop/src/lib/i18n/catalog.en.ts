@@ -492,6 +492,7 @@ export const en = {
   "chat.limits": "Show usage limits",
   "chat.thinking": "Thinking…",
   "chat.send": "Send",
+  "chat.sendDirect": "Send to @{agent}",
   "chat.direct": "Message @{agent}",
   "chat.connecting": "Connecting…",
   "chat.empty": "Send a message to start the conversation.",
