@@ -37,6 +37,12 @@
     <span class="min-w-0 truncate">{sub.title}</span>
     <span class="ml-auto shrink-0">{sub.status === "waiting" ? "waiting on you" : sub.status}</span>
   </div>
+  {#if sub.failure}
+    <div class="px-4 py-2 text-xs" role="alert">
+      <p>{sub.failure.message}</p>
+      <details><summary>Details</summary><code>{sub.failure.code}</code><pre class="whitespace-pre-wrap">{JSON.stringify(sub.failure.details, null, 2)}</pre></details>
+    </div>
+  {/if}
   <VirtualStream items={sub.lines} label="@{sub.agent} sub-thread output" class="flex-1 px-4 py-1" estimateSize={22}>
     {#snippet row(line)}
       <p class="py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{line.text}</p>

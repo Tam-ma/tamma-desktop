@@ -63,6 +63,7 @@
   let busy = $state<string | null>(null);
   let sectionError = $state<string | null>(null);
 
+  const customModels = $derived(instance.customModels ?? modelPrefs.customModels);
   const meta = $derived(getDriverMeta(instance.driver));
   const statusKey = $derived(getProviderStatusKey(instance, detection));
   const summary = $derived(getProviderSummary(instance, detection));
@@ -430,8 +431,8 @@
       <ProviderModelsSection
         instanceId={instance.instanceId}
         driver={instance.driver}
-        discoveredModels={instance.models}
-        customModels={modelPrefs.customModels}
+        discoveredModels={instance.models.filter(model => !customModels.includes(model))}
+        {customModels}
         hiddenModels={modelPrefs.hiddenModels}
         favoriteModels={modelPrefs.favoriteModels}
         modelOrder={modelPrefs.modelOrder}

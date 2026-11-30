@@ -109,6 +109,14 @@
           .map(normalizeProviderInstance)
           .filter((x): x is ProviderInstance => x !== null);
         providerSettingsStore.replaceInstancesFromDaemon(normalized);
+        for (const instance of normalized) {
+          const legacy = providerSettingsStore.prefsFor(instance.instanceId).customModels;
+          if (instance.customModels && legacy.length) {
+            const missing = legacy.filter(model => !instance.models.includes(model));
+            if (missing.length) await updateInstance(instance, {models: [...instance.models, ...missing]});
+            providerSettingsStore.updateModelPrefs(instance.instanceId, {customModels: []});
+          }
+        }
       }
 
       const current = providerSettingsStore.instances;
@@ -142,6 +150,7 @@
       enabled?: boolean;
       accent_color?: string;
       binary?: string;
+      models?: string[];
     },
   ): Promise<void> {
     const raw = await daemon.request("daemon_call", {
@@ -207,7 +216,20 @@
     selectedId = instance.instanceId;
   }
 
-  function handleModelPrefsChange(instanceId: string, patch: Partial<InstanceModelPrefs>): void {
+  async function handleModelPrefsChange(instanceId: string, patch: Partial<InstanceModelPrefs>): Promise<void> {
+    if (patch.customModels) {
+      const instance = providerSettingsStore.instances.find(i => i.instanceId === instanceId);
+      if (!instance) return;
+      const previous = instance.customModels ?? providerSettingsStore.prefsFor(instanceId).customModels;
+      const models = [...new Set([...instance.models.filter(m => !previous.includes(m)), ...patch.customModels])];
+      try {
+        await updateInstance(instance, { models });
+        if (instance.customModels) return;
+      } catch (e) {
+        loadError = e instanceof Error ? e.message : String(e);
+        return;
+      }
+    }
     providerSettingsStore.updateModelPrefs(instanceId, patch);
   }
 

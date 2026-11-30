@@ -1040,6 +1040,11 @@ impl ClaudeDriver {
 }
 
 impl ProviderDriver for ClaudeDriver {
+    fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        // Stable CLI aliases resolve through the signed-in account on each turn.
+        Ok(["sonnet", "opus", "haiku"].map(str::to_owned).to_vec())
+    }
+
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::CliStructured);
         c.structured_turns = true;

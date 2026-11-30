@@ -468,6 +468,15 @@ async fn setup_check_login_and_models_refresh() {
         .await
         .unwrap();
     assert_eq!(r2["changed"], false);
+    c.call("provider.account.update", json!({"instance_id": "work", "models": ["claude-opus-5-5", "claude-sonnet-5-5", "custom-model"]})).await.unwrap();
+    let refreshed = c
+        .call(
+            "provider.account.models.refresh",
+            json!({"instance_id":"work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refreshed["models"][2], "custom-model");
     shim.set_models(Err(ProviderError::unsupported("no catalog")));
     let err = c
         .call(
@@ -530,4 +539,119 @@ async fn setup_check_login_and_models_refresh() {
     assert_eq!(status["login"]["status"], "failed", "{status}");
     assert_eq!(status["instance_state"], "auth_required");
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn plan_review_uses_a_different_signed_in_account() {
+    use tamma_workflows::documents::{examples::valid_example, DocumentTypeKey as K};
+
+    for with_codex in [false, true] {
+        let home = Home::new();
+        let factory = ScriptedFactory::new();
+        let daemon = start(&home, &factory).await;
+        let mut client = client(&daemon).await;
+        client
+            .call(
+                "provider.account.register",
+                json!({"instance_id":"a","driver":"claude","models":["sonnet"]}),
+            )
+            .await
+            .unwrap();
+        if with_codex {
+            client
+                .call(
+                    "provider.account.register",
+                    json!({"instance_id":"b","driver":"codex","models":["gpt-test"]}),
+                )
+                .await
+                .unwrap();
+            factory
+                .account("b")
+                .fail_next_turn(ProviderError::unsupported(
+                    "Review fixture stopped after dispatch",
+                ));
+        }
+        for kind in [K::Findings, K::AmbiguityAssessment, K::Plan] {
+            factory.account("a").next_turn(
+                serde_json::from_value(json!({"output":valid_example(kind).to_string()})).unwrap(),
+            );
+        }
+        client
+            .call("governance.dial.set", json!({"value":100}))
+            .await
+            .unwrap();
+        let run = client
+            .call(
+                "workflow.start",
+                json!({"definition_id":"adl.plan","issue_id":"issue","project_id":"project"}),
+            )
+            .await
+            .unwrap();
+        let authored = factory.account("a").requests();
+        assert_eq!(authored.len(), 3, "{run}");
+        assert!(authored[2]
+            .input
+            .contains("Role: planner / action: plan-work"));
+        let reviewed = factory.account("b").requests();
+        assert_eq!(reviewed.len(), usize::from(with_codex), "{run}");
+        let reason = if with_codex {
+            assert!(reviewed[0]
+                .input
+                .contains("Role: reviewer / action: review"));
+            "Review fixture stopped after dispatch"
+        } else {
+            "no second reviewer available"
+        };
+        assert!(
+            run["escalation"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{run}"
+        );
+        let replay = client
+            .call("events.replay", json!({"after_seq":"0","limit":512}))
+            .await
+            .unwrap();
+        for kind in [
+            "WORKFLOW.RUN.FAILED",
+            "WORKFLOW.STAGE.FAILED",
+            "SUBTHREAD.STATUS.CHANGED",
+        ] {
+            assert!(
+                replay["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event["type"] == kind
+                        && event["payload"]["failure"]["message"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(reason))),
+                "{kind}"
+            );
+        }
+        if with_codex {
+            let docs = client
+                .call(
+                    "document.list",
+                    json!({"workflow_id":run["workflow_id"], "document_type":"plan"}),
+                )
+                .await
+                .unwrap();
+            let plan = &docs["documents"][0]["envelope"];
+            let answer = json!({"verdict":"approve","issues":[],"summary":"Plan checked.",
+                "subject":{"kind":"document","id":plan["documentId"],"revision":plan["revision"].to_string()}});
+            factory
+                .account("b")
+                .next_turn(serde_json::from_value(json!({"output":answer.to_string()})).unwrap());
+            let resumed = client
+                .call("workflow.resume", json!({"workflow_id":run["workflow_id"]}))
+                .await
+                .unwrap();
+            assert_eq!(resumed["status"], "completed", "{resumed}");
+            assert_eq!(factory.account("a").requests().len(), 3);
+            assert_eq!(factory.account("b").requests().len(), 2);
+        }
+        daemon.shutdown().await;
+    }
 }
