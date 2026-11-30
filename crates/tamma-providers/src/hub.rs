@@ -114,6 +114,8 @@ pub struct Suspension {
 /// Per-workflow routing state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowRoute {
+    #[serde(default)]
+    pub review_authors: Vec<String>,
     pub workflow_id: String,
     pub request: RoutingRequest,
     pub task: String,
@@ -313,6 +315,8 @@ pub struct TurnSpec {
     /// IPC callers cannot select a provider process directory directly.
     #[serde(skip)]
     pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub review_authors: Vec<String>,
     #[serde(skip)]
     pub mcp_servers: Vec<McpServerSpec>,
     pub workflow_id: String,
@@ -463,6 +467,7 @@ impl Episode {
 }
 
 struct EpisodeInput<'a> {
+    review_authors: &'a [String],
     fallback: Option<&'a ProviderChain>,
     workflow_id: &'a str,
     request: &'a RoutingRequest,
@@ -770,7 +775,7 @@ impl HubState {
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
     fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
-        let chain = self
+        let mut chain = self
             .chains
             .resolve(inp.request)
             .or(inp.fallback)
@@ -778,10 +783,51 @@ impl HubState {
             .ok_or_else(|| {
                 HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
             })?;
+        if !inp.review_authors.is_empty() {
+            let authors: Vec<_> = inp
+                .review_authors
+                .iter()
+                .filter_map(|id| self.registry.get(id))
+                .collect();
+            chain.entries.retain(|entry| {
+                let Some(account) = self.registry.get(&entry.instance_id) else {
+                    return false;
+                };
+                !authors.iter().any(|author| {
+                    account.instance_id == author.instance_id
+                        || (account.billing == Billing::Subscription
+                            && author.billing == Billing::Subscription
+                            && account.driver == author.driver
+                            && account.account_home == crate::registry::AccountHome::System
+                            && author.account_home == crate::registry::AccountHome::System)
+                })
+            });
+            if chain.entries.is_empty() {
+                return Err(HubError::conflict("no second reviewer available")
+                    .with_data(json!({"reason": "workflow.review.no_second_account"})));
+            }
+            let vendors: BTreeSet<_> = authors
+                .iter()
+                .map(|author| author.driver.vendor())
+                .collect();
+            chain.entries.sort_by_key(|entry| {
+                self.registry
+                    .get(&entry.instance_id)
+                    .is_some_and(|account| vendors.contains(&account.driver.vendor()))
+            });
+        }
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
         let was_suspended = prev.as_ref().is_some_and(|r| r.suspended.is_some());
-        let mut current = prev.as_ref().and_then(|r| r.current.clone());
+        // A different role or subject starts its own selection in the configured order.
+        let mut current = prev
+            .as_ref()
+            .filter(|r| {
+                r.request.role == inp.request.role
+                    && r.chain_id == chain.id
+                    && r.review_authors == inp.review_authors
+            })
+            .and_then(|r| r.current.clone());
         if let Some(c) = &mut current {
             match chain.entries.iter().position(|e| {
                 e.instance_id.eq_ignore_ascii_case(&c.instance_id) && e.model == c.model
@@ -968,6 +1014,7 @@ impl HubState {
             .routes
             .entry(inp.workflow_id.to_owned())
             .or_insert_with(|| WorkflowRoute {
+                review_authors: Vec::new(),
                 workflow_id: inp.workflow_id.to_owned(),
                 request: inp.request.clone(),
                 task: String::new(),
@@ -978,6 +1025,7 @@ impl HubState {
                 via_failover: false,
                 suspended: None,
             });
+        route.review_authors = inp.review_authors.to_vec();
         route.request = inp.request.clone();
         route.task = inp.task.to_owned();
         route.project_id = inp.project_id.map(str::to_owned);
@@ -1233,6 +1281,7 @@ fn instance_view(inst: &ProviderInstance) -> Value {
         "enabled": inst.enabled,
         "state": inst.state,
         "models": inst.models,
+        "custom_models": inst.custom_models,
         "config": inst.config,
         "env_keys": inst.env.keys().collect::<Vec<_>>(),
         "credential": credential,
@@ -1841,6 +1890,7 @@ impl ProviderHub {
         let none = BTreeSet::new();
         for r in candidates {
             let inp = EpisodeInput {
+                review_authors: &r.review_authors,
                 fallback: None,
                 workflow_id: &r.workflow_id,
                 request: &r.request,
@@ -2113,6 +2163,7 @@ impl ProviderHub {
         let e = copy.episode(
             self.now(),
             &EpisodeInput {
+                review_authors: &[],
                 fallback: fallback.as_ref(),
                 workflow_id: &wf,
                 request: &req,
@@ -2156,6 +2207,7 @@ impl ProviderHub {
         let e = inner.state.episode(
             now,
             &EpisodeInput {
+                review_authors: &[],
                 fallback: fallback.as_ref(),
                 workflow_id: &wf,
                 request: &req,
@@ -2296,6 +2348,7 @@ impl ProviderHub {
                 let e = inner.state.episode(
                     now,
                     &EpisodeInput {
+                        review_authors: &spec.review_authors,
                         fallback: fallback.as_ref(),
                         workflow_id: &spec.workflow_id,
                         request: &req,
@@ -2744,6 +2797,7 @@ impl ProviderHub {
             "workflow_id": spec.workflow_id,
             "status": "completed",
             "selected": d.selection,
+            "provider": inst.driver.display_provider(),
             "output": outcome.output,
             "native_thread_id": outcome.native_thread_id,
             "ordinal": ordinal,
@@ -3142,7 +3196,7 @@ impl ProviderHub {
             )
             .with_data(json!({"error": e}))
         })?;
-        let models = sanitize_catalog(&discovered);
+        let mut models = sanitize_catalog(&discovered);
         let now = self.now();
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -3152,6 +3206,23 @@ impl ProviderHub {
                 return Err(HubError::conflict(
                     "the credential changed during the refresh; refresh again",
                 ));
+            }
+            // Claude lists CLI aliases. Full model names configured before discovery
+            // was supported are still valid and may be referenced by routing rules.
+            if i.driver == crate::ids::DriverKind::ClaudeAgent {
+                let mut merged = i.models.clone();
+                merged.extend(
+                    models
+                        .iter()
+                        .filter(|model| !i.models.contains(model))
+                        .cloned(),
+                );
+                models = merged;
+            }
+            for model in &i.custom_models {
+                if !models.contains(model) {
+                    models.push(model.clone());
+                }
             }
             let changed = i.models != models;
             if changed {

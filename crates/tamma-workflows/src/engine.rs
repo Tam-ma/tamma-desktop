@@ -347,6 +347,7 @@ fn sub_thread(
     stage: &StageDef,
     ty: &'static str,
     status: &str,
+    failure: Option<&Value>,
 ) -> Result<()> {
     let id = format!("{}:{}", wf.workflow_id, stage.id());
     ev(
@@ -355,7 +356,13 @@ fn sub_thread(
             "subThreadId": id,
             "projectId": wf.project_id,
             "agent": stage.agent(),
-            "title": format!("{} · {}", stage.id(), wf.issue_id),
+            "title": match stage.id() {
+                "research" => "Research", "ambiguity" => "Assess ambiguity", "plan" => "Plan",
+                "test_spec" => "Plan tests", "implement" => "Implement", "diff_review" => "Review changes",
+                "push" => "Push changes", "pr" => "Open pull request", "merge" => "Merge",
+                other => other,
+            },
+            "failure": failure,
             "status": status,
             "workflowId": wf.workflow_id,
         }),
@@ -529,7 +536,7 @@ impl Workflows {
                 "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": def.stages.len(),
             }))?;
             if let Some(first) = def.stages.first() {
-                sub_thread(tx, &wf, first, "SUBTHREAD.SPAWN.RECORDED", "running")?;
+                sub_thread(tx, &wf, first, "SUBTHREAD.SPAWN.RECORDED", "running", None)?;
             }
             if let Some(cid) = &p.command_id {
                 let (digest, _) = receipt_lookup(tx, "workflow.start", cid, &normalized)?;
@@ -579,6 +586,7 @@ impl Workflows {
                         "kind": match s { StageDef::Lifecycle { .. } => "lifecycle", StageDef::Implement { .. } => "implement", StageDef::Effect { .. } => "effect" },
                         "action_key": s.action_key(),
                         "state": state,
+                        "failure": if state == "error" { wf.escalation.as_ref() } else { None },
                         "document_id": wf.accepted.get(s.id()),
                     })
                 })
@@ -699,7 +707,7 @@ impl Workflows {
             )?;
             wf_event(tx, "WORKFLOW.RUN.CANCELLED", &wf, "cancelled", json!({"cancelled_by": principal, "reason": p.reason, "tasks_cancelled": cancelled}))?;
             if let Some(stage) = wf.graph.get(wf.stage_index) {
-                sub_thread(tx, &wf, stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
+                sub_thread(tx, &wf, stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
             }
             self.finish_occurrence(tx, &wf, "cancelled", &now)?;
             let response = json!({"workflow_id": wf.workflow_id, "status": "cancelled", "tasks_cancelled": cancelled});
@@ -783,15 +791,16 @@ impl Workflows {
 
     fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<()> {
         let now = self.now();
-        let error = json!({"message": e.message, "code": e.stable_code(), "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
+        let error = json!({"message": e.message, "code": e.stable_code().map(str::to_owned).unwrap_or_else(|| e.code.code().to_string()), "details": e.data, "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
         self.tx(|tx| {
             tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting')",
                 params![wf.workflow_id, serde_json::to_string(&error)?, now],
             )?;
-            wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": e.stable_code(), "message": e.message}))?;
+            wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": error["code"], "message": e.message, "failure": error}))?;
             if let Some(stage) = wf.graph.get(wf.stage_index) {
-                sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "error")?;
+                wf_event(tx, "WORKFLOW.STAGE.FAILED", wf, "failed", json!({"stage_id": stage.id(), "failure": error}))?;
+                sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "error", Some(&error))?;
             }
             Ok(())
         })
@@ -841,7 +850,7 @@ impl Workflows {
                     params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
                 )?;
                 wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "dry_run_completed", json!({"planned_stages": planned.len(), "dry_run": true}))?;
-                sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
+                sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
                 self.finish_occurrence(tx, wf, "completed", &now)
             })?;
             return Ok(Some("dry_run_completed".into()));
@@ -868,7 +877,11 @@ impl Workflows {
                     })?;
                     spec.subject = Some(subject);
                 }
-                let ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
+                let mut ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
+                if let Some(output) = review_of.as_ref().and_then(|src| wf.outputs.get(src)) {
+                    ctx.review_authors =
+                        serde_json::from_value(output["authors"].clone()).unwrap_or_default();
+                }
                 self.run_stage(&ctx, &spec)?.into()
             }
             StageDef::Implement {
@@ -905,10 +918,10 @@ impl Workflows {
                         params![wf.workflow_id, serde_json::to_string(&accepted)?, serde_json::to_string(&outputs)?, now],
                     )?;
                     wf_event(tx, "WORKFLOW.STAGE.COMPLETED", wf, "running", json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "document_id": document_id}))?;
-                    sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
+                    sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
                     if let Some(next) = wf.graph.get(wf.stage_index + 1) {
                         if !(wf.dry_run && next.mutating()) {
-                            sub_thread(tx, wf, next, "SUBTHREAD.SPAWN.RECORDED", "running")?;
+                            sub_thread(tx, wf, next, "SUBTHREAD.SPAWN.RECORDED", "running", None)?;
                         }
                     }
                     Ok(())
@@ -923,7 +936,7 @@ impl Workflows {
                     )?;
                     if changed == 1 {
                         wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": kind}))?;
-                        sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting")?;
+                        sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
                     }
                     Ok(())
                 })?;
@@ -934,7 +947,7 @@ impl Workflows {
                     tx.execute("UPDATE workflows SET status = 'rejected', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1",
                         params![wf.workflow_id, serde_json::to_string(&json!({"reason": reason, "stage_id": stage.id()}))?, now])?;
                     wf_event(tx, "WORKFLOW.RUN.REJECTED", wf, "rejected", json!({"stage_id": stage.id(), "reason": reason}))?;
-                    sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
+                    sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
                     self.finish_occurrence(tx, wf, "rejected", &now)
                 })?;
                 Ok(Some("rejected".into()))
@@ -973,6 +986,7 @@ impl Workflows {
         }
         Ok(StageCtx {
             cwd,
+            review_authors: Vec::new(),
             workflow_id: wf.workflow_id.clone(),
             issue_id: wf.issue_id.clone(),
             project_id: wf.project_id.clone(),
@@ -1102,7 +1116,7 @@ impl Workflows {
                 WorkflowError::coded(
                     tamma_core::ErrorCode::InvalidParams,
                     "IMPLEMENT.TEST_COMMAND.MISSING",
-                    "an implementation stage needs `test_command` (TDD)",
+                    "Set a test command for this project.",
                 )
             })?;
         let git_err = |e: tamma_git::GitError| {
@@ -1208,7 +1222,7 @@ impl Workflows {
                 .runner
                 .run(&root, &argv, self.cfg.limits.test_timeout);
             Ok(
-                json!({"changed_files": report.changed_files, "summary": report.summary, "passed": outcome.passed(), "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": outcome.output_tail}),
+                json!({"provider_instance_id": report.provider_instance_id, "changed_files": report.changed_files, "summary": report.summary, "passed": outcome.passed(), "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": outcome.output_tail}),
             )
         };
         // 2. Red: failing tests first.
@@ -1273,7 +1287,7 @@ impl Workflows {
             state["last_failure"] = fix["output_tail"].clone();
             state["fix_attempt"] = json!(attempt + 1);
             let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-            fixes.push(json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"]}));
+            fixes.push(json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"]}));
             state["fixes"] = json!(fixes);
             self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
         }
@@ -1289,6 +1303,12 @@ impl Workflows {
             .as_ref()
             .map(|s| s.commit.clone())
             .unwrap_or_default();
+        let authors: std::collections::BTreeSet<_> = [&state["red"], &state["green"]]
+            .into_iter()
+            .chain(state["fixes"].as_array().into_iter().flatten())
+            .filter_map(|step| step["provider_instance_id"].as_str())
+            .collect();
+        state["authors"] = json!(authors);
         state["checkpoint_id"] = json!(sealed.checkpoint_id);
         state["head"] = json!(head);
         state["subject"] = json!({"kind": "diff", "id": format!("wt-{worktree_id}").chars().take(128).collect::<String>(), "revision": head});

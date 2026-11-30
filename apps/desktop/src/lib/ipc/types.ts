@@ -311,6 +311,7 @@ export interface SubThreadLine {
 }
 
 export interface SubThreadMeta {
+  failure?: { code: string; message: string; details: unknown };
   workflowStage?: boolean;
   id: string;
   projectId: string;

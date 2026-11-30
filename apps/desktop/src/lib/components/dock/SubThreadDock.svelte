@@ -65,7 +65,8 @@
         class="flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2.5 text-xs font-medium transition-colors {primary?.id === sub.id ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'}"
         onclick={(e) => select(sub.id, e)}
       >
-        <StatusDot tone={tone[sub.status]} label={statusLabel[sub.status]} />@{sub.agent}
+        <StatusDot tone={tone[sub.status]} label={statusLabel[sub.status]} />{sub.workflowStage ? sub.title : `@${sub.agent}`}
+        {#if sub.failure}<span class="text-danger">{sub.failure.message} ({sub.failure.code})</span>{/if}
         {#if daemon.hasUnreadAgentMessages(sub.id)}
           <span
             class="inline-block size-2 shrink-0 rounded-full bg-agent-msg"
