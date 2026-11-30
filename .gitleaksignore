@@ -1,2 +1,2 @@
-# Known fake test fixture (not a real key) in D12-8 tests; the value was replaced in a later commit.
+# Known fake test fixture (not a real key) in D12-8 tests on branch feat/d12-8-settings-consent; the value was replaced in a later commit.
 8436fc305aae2f97995ee182a6e9ab49e7535353:apps/desktop/src/lib/components/__tests__/fast-decisions.test.ts:generic-api-key:290
