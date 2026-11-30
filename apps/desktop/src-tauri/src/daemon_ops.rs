@@ -160,6 +160,9 @@ pub enum DaemonOp {
     PtyLeaseRelease {
         terminal_id: String,
     },
+    PtyKill {
+        terminal_id: String,
+    },
     // -- Usage & Limits ------------------------------------------------------------
     QuotaSnapshot {
         #[serde(default)]
@@ -188,11 +191,47 @@ pub enum DaemonOp {
         #[serde(default)]
         billing: Option<String>,
         #[serde(default)]
+        accent_color: Option<String>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        binary: Option<String>,
+        #[serde(default)]
         models: Vec<String>,
         #[serde(default)]
         base_url: Option<String>,
         #[serde(default)]
         credential: Option<ProviderCredentialInput>,
+    },
+    ProviderAccountUpdate {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        accent_color: Option<String>,
+        #[serde(default)]
+        binary: Option<String>,
+        #[serde(default)]
+        models: Option<Vec<String>>,
+    },
+    ProviderDetect {
+        #[serde(default)]
+        instance_id: Option<String>,
+        #[serde(default)]
+        driver: Option<String>,
+        #[serde(default)]
+        binary: Option<String>,
+    },
+    ProviderLoginTerminalStart {
+        instance_id: String,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
     },
     ProviderAccountRemove {
         instance_id: String,
@@ -1003,6 +1042,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("terminal_id".into(), json!(id("terminal_id", terminal_id)?));
             "pty.lease.release"
         }
+        DaemonOp::PtyKill { terminal_id } => {
+            m.insert("terminal_id".into(), json!(id("terminal_id", terminal_id)?));
+            "pty.kill"
+        }
         DaemonOp::QuotaSnapshot { instance_id } => {
             put(&mut m, "instance_id", opt_id("instance_id", instance_id)?);
             "provider.quota.snapshot"
@@ -1024,6 +1067,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             account,
             plan,
             billing,
+            accent_color,
+            enabled,
+            binary,
             models,
             base_url,
             credential,
@@ -1065,6 +1111,20 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 }
                 m.insert("billing".into(), json!(b));
             }
+            if let Some(color) = accent_color
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let valid = color.len() == 7
+                    && color.starts_with('#')
+                    && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit);
+                if !valid {
+                    return Err(bad("accent_color must be `#rrggbb`"));
+                }
+                m.insert("accent_color".into(), json!(color.to_ascii_lowercase()));
+            }
+            put(&mut m, "enabled", *enabled);
             if !models.is_empty() {
                 if models.len() > 64 {
                     return Err(bad("at most 64 models may be specified"));
@@ -1075,16 +1135,103 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 }
                 m.insert("models".into(), json!(clean));
             }
+            let mut cfg = Map::new();
             if let Some(url) = base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                m.insert(
-                    "config".into(),
-                    json!({ "base_url": validate_base_url(url)? }),
-                );
+                cfg.insert("base_url".into(), json!(validate_base_url(url)?));
+            }
+            if let Some(bin) = binary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if bin.split(['/', '\\']).any(|seg| seg == "..") {
+                    return Err(bad("binary must not contain `..`"));
+                }
+                cfg.insert("binary".into(), json!(text("binary", bin, 1024)?));
+            }
+            if !cfg.is_empty() {
+                m.insert("config".into(), Value::Object(cfg));
             }
             if let Some(cred) = credential {
                 m.insert("credential".into(), validate_credential(cred)?);
             }
             "provider.account.register"
+        }
+        DaemonOp::ProviderAccountUpdate {
+            instance_id,
+            expected_generation,
+            display_name,
+            enabled,
+            accent_color,
+            binary,
+            models,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            if let Some(name) = display_name {
+                m.insert(
+                    "display_name".into(),
+                    json!(text("display_name", name.trim(), 128)?),
+                );
+            }
+            put(&mut m, "enabled", *enabled);
+            if let Some(color) = accent_color {
+                let trimmed = color.trim();
+                if !trimmed.is_empty() {
+                    let valid = trimmed.len() == 7
+                        && trimmed.starts_with('#')
+                        && trimmed.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit);
+                    if !valid {
+                        return Err(bad("accent_color must be `#rrggbb` or empty"));
+                    }
+                }
+                m.insert("accent_color".into(), json!(trimmed.to_ascii_lowercase()));
+            }
+            if let Some(bin) = binary {
+                let trimmed = bin.trim();
+                if !trimmed.is_empty() {
+                    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+                        return Err(bad("binary must not contain `..`"));
+                    }
+                    let _ = text("binary", trimmed, 1024)?;
+                }
+                m.insert("binary".into(), json!(trimmed));
+            }
+            if let Some(list) = models {
+                if list.len() > 256 {
+                    return Err(bad("at most 256 models may be specified"));
+                }
+                let mut clean = Vec::with_capacity(list.len());
+                for model in list {
+                    clean.push(text("model", model.trim(), 128)?);
+                }
+                m.insert("models".into(), json!(clean));
+            }
+            "provider.account.update"
+        }
+        DaemonOp::ProviderDetect {
+            instance_id,
+            driver,
+            binary,
+        } => {
+            if instance_id.is_none() && driver.is_none() {
+                return Err(bad("pass instance_id or driver"));
+            }
+            put(&mut m, "instance_id", opt_id("instance_id", instance_id)?);
+            put(&mut m, "driver", opt_id("driver", driver)?);
+            if let Some(bin) = binary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if bin.split(['/', '\\']).any(|seg| seg == "..") {
+                    return Err(bad("binary must not contain `..`"));
+                }
+                m.insert("binary".into(), json!(text("binary", bin, 1024)?));
+            }
+            "provider.detect"
+        }
+        DaemonOp::ProviderLoginTerminalStart {
+            instance_id,
+            rows,
+            cols,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "rows", rows.map(|r| r.clamp(4, 200)));
+            put(&mut m, "cols", cols.map(|c| c.clamp(20, 500)));
+            "provider.account.login.terminal"
         }
         DaemonOp::ProviderAccountRemove {
             instance_id,
@@ -1765,6 +1912,7 @@ mod tests {
                 json!({"op": "pty_lease_release", "terminal_id": "t1"}),
                 "pty.lease.release",
             ),
+            (json!({"op": "pty_kill", "terminal_id": "t1"}), "pty.kill"),
             (json!({"op": "quota_snapshot"}), "provider.quota.snapshot"),
             (
                 json!({"op": "provider_quota_probe", "instance_id": "a"}),
@@ -1775,8 +1923,20 @@ mod tests {
                 "provider.account.list",
             ),
             (
-                json!({"op": "provider_account_register", "instance_id": "claude-main", "driver": "claudeAgent", "display_name": "Claude"}),
+                json!({"op": "provider_account_register", "instance_id": "claude-main", "driver": "claudeAgent", "display_name": "Claude", "accent_color": "#2563eb", "binary": "/usr/local/bin/claude"}),
                 "provider.account.register",
+            ),
+            (
+                json!({"op": "provider_account_update", "instance_id": "claude-main", "display_name": "Claude Work", "enabled": false, "accent_color": "#10b981", "binary": ""}),
+                "provider.account.update",
+            ),
+            (
+                json!({"op": "provider_detect", "driver": "claudeAgent"}),
+                "provider.detect",
+            ),
+            (
+                json!({"op": "provider_login_terminal_start", "instance_id": "claude-main", "rows": 24, "cols": 80}),
+                "provider.account.login.terminal",
             ),
             (
                 json!({"op": "provider_account_remove", "instance_id": "claude-main"}),

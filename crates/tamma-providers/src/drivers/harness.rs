@@ -19,7 +19,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -116,15 +116,22 @@ fn read_bounded(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<St
 }
 
 /// Runs `program` from an empty environment plus `ctx.env`, bounded in time and output.
+///
+/// Resolves Windows `.cmd`/`.exe` shims and sets `CREATE_NO_WINDOW` on Windows.
 pub(crate) fn run_bounded(
     program: &str,
     args: &[String],
     ctx: &DriverContext,
     timeout: Duration,
 ) -> std::io::Result<Captured> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env_clear()
+    let env_vec: Vec<(String, String)> = ctx
+        .env
+        .vars()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut cmd = crate::detect::build_command_no_window(program, args, &env_vec);
+    cmd.env_clear()
         .envs(ctx.env.vars())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

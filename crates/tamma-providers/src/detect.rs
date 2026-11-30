@@ -1,0 +1,810 @@
+//! Real local CLI provider detection and cross-platform process execution.
+//!
+//! Resolves provider binaries across `PATH` (including Windows `.exe`/`.cmd`/`.bat` shims via
+//! `PATHEXT` and common CLI install directories), runs bounded `--version` and quiet auth checks
+//! with `MISE_OFFLINE=1`, and suppresses console window flashes on Windows (`CREATE_NO_WINDOW`).
+//! Never fabricates status or reads/returns OAuth tokens.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ids::DriverKind;
+use crate::setup::{interpret_status, AuthState, AuthStatus};
+
+/// Win32 process creation flag that suppresses console windows when spawning CLI probes/shims.
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Timeout for `--version` detection probes.
+pub const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Timeout for quiet auth-status detection probes.
+pub const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const PROBE_OUTPUT_LIMIT: usize = 256 * 1024;
+
+/// Structured result of probing one CLI provider driver on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverDetection {
+    pub driver: String,
+    pub binary_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub auth_state: AuthState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_email: Option<String>,
+    pub auth_detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_command: Option<Vec<String>>,
+    pub checked_at_ms: i64,
+}
+
+/// Captured output from a bounded probe command.
+#[derive(Debug, Clone)]
+pub struct ProbeOutput {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// Default candidate binary names for a CLI driver (in preference order).
+pub fn driver_binary_candidates(driver: &DriverKind) -> &'static [&'static str] {
+    match driver {
+        DriverKind::ClaudeAgent => &["claude"],
+        DriverKind::Codex => &["codex"],
+        DriverKind::Gemini => &["gemini"],
+        DriverKind::Cursor => &["cursor-agent", "agent"],
+        DriverKind::OpenCode => &["opencode"],
+        DriverKind::Pi => &["pi"],
+        DriverKind::Antigravity => &["antigravity-acp"],
+        _ => &[],
+    }
+}
+
+/// Official login argv (subcommand arguments after the binary) for a CLI driver.
+pub fn driver_login_args(driver: &DriverKind) -> Option<&'static [&'static str]> {
+    match driver {
+        DriverKind::ClaudeAgent => Some(&["auth", "login"]),
+        DriverKind::Codex => Some(&["login"]),
+        DriverKind::Gemini => Some(&[]),
+        DriverKind::Cursor => Some(&["login"]),
+        DriverKind::OpenCode => Some(&["auth", "login"]),
+        DriverKind::Pi => Some(&[]),
+        DriverKind::Antigravity => Some(&[]),
+        _ => None,
+    }
+}
+
+/// Official quiet auth status argv (subcommand arguments after the binary) for a CLI driver.
+pub fn driver_status_args(driver: &DriverKind) -> Option<&'static [&'static str]> {
+    match driver {
+        DriverKind::ClaudeAgent => Some(&["auth", "status"]),
+        DriverKind::Codex => Some(&["login", "status"]),
+        DriverKind::Cursor => Some(&["status"]),
+        DriverKind::OpenCode => Some(&["auth", "list"]),
+        _ => None,
+    }
+}
+
+/// Expands a leading `~` or `~/` / `~\` against `home`.
+pub fn expand_home_path(raw: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(h) = home {
+            return h.to_path_buf();
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(h) = home {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn env_lookup<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn home_from_env(env: &[(String, String)], is_windows: bool) -> Option<PathBuf> {
+    let key = if is_windows { "USERPROFILE" } else { "HOME" };
+    env_lookup(env, key)
+        .or_else(|| env_lookup(env, "HOME"))
+        .or_else(|| env_lookup(env, "USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Windows executable extensions from `PATHEXT`, normalized to lowercase with leading dot.
+pub fn windows_pathext(env: &[(String, String)]) -> Vec<String> {
+    let raw = env_lookup(env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut exts: Vec<String> = raw
+        .split(';')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.starts_with('.') && s.len() > 1)
+        .collect();
+    for fallback in [".exe", ".cmd", ".bat", ".com"] {
+        if !exts.iter().any(|e| e == fallback) {
+            exts.push(fallback.to_owned());
+        }
+    }
+    exts
+}
+
+/// Candidate filenames for `name` on the given OS (adds Windows shim extensions when absent).
+pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> Vec<String> {
+    if !is_windows {
+        return vec![name.to_owned()];
+    }
+    let lower = name.to_ascii_lowercase();
+    if pathext.iter().any(|ext| lower.ends_with(ext)) {
+        return vec![name.to_owned()];
+    }
+    let mut out = Vec::with_capacity(pathext.len() + 1);
+    for ext in pathext {
+        out.push(format!("{name}{ext}"));
+    }
+    out.push(name.to_owned());
+    out
+}
+
+/// Extra standard CLI installation directories checked after `PATH`.
+///
+/// Packaged macOS/Windows desktop apps often inherit a minimal `PATH` that omits Homebrew,
+/// npm global shims, Volta, pnpm, Bun, Cargo, or Scoop.
+pub fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if is_windows {
+        if let Some(app_data) = env_lookup(env, "APPDATA") {
+            dirs.push(PathBuf::from(app_data).join("npm"));
+        }
+        if let Some(local_app_data) = env_lookup(env, "LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data);
+            dirs.push(base.join("Programs").join("nodejs"));
+            dirs.push(base.join("pnpm"));
+            dirs.push(base.join("Volta").join("bin"));
+        }
+        if let Some(home) = home_from_env(env, true) {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".bun").join("bin"));
+            dirs.push(home.join("scoop").join("shims"));
+            dirs.push(home.join(".cargo").join("bin"));
+        }
+    } else {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(home) = home_from_env(env, false) {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".npm-global").join("bin"));
+            dirs.push(home.join(".bun").join("bin"));
+            dirs.push(home.join(".volta").join("bin"));
+            dirs.push(home.join(".cargo").join("bin"));
+            dirs.push(home.join(".nvm").join("current").join("bin"));
+        }
+    }
+    dirs
+}
+
+fn is_executable_file(path: &Path, is_windows: bool, pathext: &[String]) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if is_windows {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let dotted = format!(".{}", ext.to_ascii_lowercase());
+        return pathext.iter().any(|p| p == &dotted);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves `program` (explicit path or bare binary name) across `PATH` and common CLI dirs.
+pub fn resolve_executable_in_env(
+    program: &str,
+    env: &[(String, String)],
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let home = home_from_env(env, is_windows);
+    let pathext = if is_windows {
+        windows_pathext(env)
+    } else {
+        Vec::new()
+    };
+
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.starts_with('~') {
+        let expanded = expand_home_path(trimmed, home.as_deref());
+        if is_executable_file(&expanded, is_windows, &pathext) {
+            return Some(expanded);
+        }
+        if is_windows && expanded.extension().is_none() {
+            for ext in &pathext {
+                let mut os = expanded.as_os_str().to_os_string();
+                os.push(ext);
+                let candidate = PathBuf::from(os);
+                if is_executable_file(&candidate, true, &pathext) {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+
+    let candidates = candidate_filenames(trimmed, &pathext, is_windows);
+    let delim = if is_windows { ';' } else { ':' };
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_val) = env_lookup(env, "PATH") {
+        for raw_entry in path_val.split(delim) {
+            let entry = raw_entry.trim().trim_matches('"');
+            if !entry.is_empty() {
+                search_dirs.push(PathBuf::from(entry));
+            }
+        }
+    }
+    for extra in extra_search_dirs(env, is_windows) {
+        if !search_dirs.iter().any(|d| d == &extra) {
+            search_dirs.push(extra);
+        }
+    }
+
+    for dir in search_dirs {
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate, is_windows, &pathext) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Returns whether a path is a Windows batch/cmd shim (`.cmd` or `.bat`).
+pub fn is_windows_batch_shim(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// Builds a `std::process::Command` that resolves Windows `.cmd`/`.exe` shims and applies
+/// `CREATE_NO_WINDOW` on Windows so background probes never flash a console window.
+pub fn build_command_no_window(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Command {
+    let resolved = resolve_executable_in_env(program, env, cfg!(windows))
+        .unwrap_or_else(|| expand_home_path(program, home_from_env(env, cfg!(windows)).as_deref()));
+
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = if is_windows_batch_shim(&resolved) {
+            let comspec = env_lookup(env, "COMSPEC").unwrap_or("cmd.exe");
+            let mut sh = Command::new(comspec);
+            sh.args(["/D", "/S", "/C"]);
+            sh.arg(&resolved);
+            sh.args(args);
+            sh
+        } else {
+            let mut direct = Command::new(&resolved);
+            direct.args(args);
+            direct
+        };
+        c.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+        c
+    };
+
+    #[cfg(not(windows))]
+    let cmd = {
+        let mut direct = Command::new(&resolved);
+        direct.args(args);
+        direct
+    };
+
+    cmd
+}
+
+/// Extracts a clean semver string (`1.2.3` or `1.2.3-alpha.1`) from `--version` output.
+///
+/// Non-zero exit codes return `None` so wrapper error messages (e.g. mise/npm) are never
+/// misreported as CLI versions.
+pub fn parse_cli_version(stdout: &str, stderr: &str, success: bool) -> Option<String> {
+    if !success {
+        return None;
+    }
+    let combined = format!("{stdout}\n{stderr}");
+    if let Some(v) = extract_semver(&combined) {
+        return Some(v);
+    }
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && line.bytes().any(|b| b.is_ascii_digit()))
+        .map(|line| tamma_core::redact::sanitize(line, 64))
+}
+
+fn extract_semver(text: &str) -> Option<String> {
+    for raw_token in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let token = raw_token.trim_matches(|c: char| matches!(c, '"' | '\'' | ':' | '[' | ']'));
+        let stripped = token
+            .strip_prefix('v')
+            .or_else(|| token.strip_prefix('V'))
+            .unwrap_or(token);
+        if is_semver(stripped) {
+            return Some(stripped.to_owned());
+        }
+    }
+    None
+}
+
+fn is_semver(s: &str) -> bool {
+    let core = s.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let digits = |p: &str| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit());
+    if !(digits(major) && digits(minor) && digits(patch)) {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+fn read_probe_stream(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut r)
+            .take(PROBE_OUTPUT_LIMIT as u64)
+            .read_to_end(&mut buf);
+        let _ = std::io::copy(&mut r, &mut std::io::sink());
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+/// Runs a bounded probe command with `MISE_OFFLINE=1` and `CREATE_NO_WINDOW` (Windows).
+pub fn run_probe_command(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> std::io::Result<ProbeOutput> {
+    let mut probe_env: BTreeMap<String, String> = env.iter().cloned().collect();
+    probe_env.insert("MISE_OFFLINE".into(), "1".into());
+    let env_vec: Vec<(String, String)> = probe_env.into_iter().collect();
+
+    let mut cmd = build_command_no_window(program, args, &env_vec);
+    cmd.env_clear()
+        .envs(env_vec.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+    let out = child.stdout.take().map(read_probe_stream);
+    let err = child.stderr.take().map(read_probe_stream);
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = out.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(ProbeOutput {
+        success: status.success() && !timed_out,
+        code: status.code(),
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+fn extract_json_auth_fields(stdout: &str) -> (Option<String>, Option<String>) {
+    let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return (None, None);
+    };
+    let email = ["email", "accountEmail", "account_email"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('@') && s.len() <= 128)
+        .map(str::to_owned);
+    let plan = ["subscriptionType", "subscription_type", "plan"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .map(str::to_owned);
+    (email, plan)
+}
+
+fn interpret_opencode_auth_list(out: &ProbeOutput) -> AuthStatus {
+    if out.timed_out {
+        return AuthStatus::new(AuthState::Unknown, "OpenCode auth check timed out");
+    }
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    let lc = combined.to_ascii_lowercase();
+    if lc.contains("no credentials")
+        || lc.contains("0 credentials")
+        || lc.contains("no providers")
+        || lc.contains("not logged in")
+    {
+        return AuthStatus::new(AuthState::Required, "no OpenCode providers signed in");
+    }
+    if out.success && !out.stdout.trim().is_empty() {
+        let mut st = AuthStatus::new(AuthState::Authenticated, "OpenCode credentials configured");
+        st.method = Some("opencode".into());
+        return st;
+    }
+    interpret_status(out.success, out.timed_out, &out.stdout, &out.stderr)
+}
+
+fn check_gemini_auth(env: &[(String, String)]) -> AuthStatus {
+    let candidates: Vec<PathBuf> = [
+        env_lookup(env, "GEMINI_HOME").map(PathBuf::from),
+        home_from_env(env, cfg!(windows)).map(|h| h.join(".gemini")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    for dir in candidates {
+        for file in ["oauth_creds.json", "google_accounts.json"] {
+            let p = dir.join(file);
+            if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() > 2) {
+                let mut st = AuthStatus::new(
+                    AuthState::Authenticated,
+                    "signed in via Gemini CLI credentials",
+                );
+                st.method = Some("google".into());
+                return st;
+            }
+        }
+    }
+    AuthStatus::new(
+        AuthState::Required,
+        "not signed in — run `gemini` in a terminal to sign in",
+    )
+}
+
+/// Probes a CLI driver for real binary path, version, and authentication state.
+pub fn detect_driver(
+    driver: &DriverKind,
+    binary_override: Option<&str>,
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    now_ms: i64,
+) -> DriverDetection {
+    let candidates = driver_binary_candidates(driver);
+    let override_clean = binary_override.map(str::trim).filter(|s| !s.is_empty());
+    let default_name = candidates.first().copied().unwrap_or("");
+
+    let (binary_name, resolved_path) = if let Some(ov) = override_clean {
+        (
+            ov.to_owned(),
+            resolve_executable_in_env(ov, env, cfg!(windows)),
+        )
+    } else {
+        let found = candidates.iter().find_map(|cand| {
+            resolve_executable_in_env(cand, env, cfg!(windows)).map(|p| ((*cand).to_owned(), p))
+        });
+        match found {
+            Some((name, path)) => (name, Some(path)),
+            None => (default_name.to_owned(), None),
+        }
+    };
+
+    let login_command = driver_login_args(driver).and_then(|args| {
+        let prog = resolved_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| (!binary_name.is_empty()).then_some(binary_name.clone()))?;
+        let mut cmd = Vec::with_capacity(args.len() + 1);
+        cmd.push(prog);
+        cmd.extend(args.iter().map(|s| (*s).to_owned()));
+        Some(cmd)
+    });
+
+    let Some(resolved) = resolved_path else {
+        let detail = if binary_name.is_empty() {
+            "No CLI binary configured for this driver.".to_owned()
+        } else {
+            format!("`{binary_name}` was not found on PATH.")
+        };
+        return DriverDetection {
+            driver: driver.wire(),
+            binary_name,
+            binary_path: None,
+            installed: false,
+            version: None,
+            auth_state: AuthState::Unknown,
+            auth_method: None,
+            auth_email: None,
+            auth_detail: detail,
+            login_command,
+            checked_at_ms: now_ms,
+        };
+    };
+
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    let version_out = run_probe_command(
+        &resolved_str,
+        &["--version".to_owned()],
+        env,
+        cwd,
+        VERSION_PROBE_TIMEOUT,
+    );
+    let (installed, version, version_err) = match version_out {
+        Ok(out) => {
+            let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
+            let err = if out.timed_out {
+                Some("Version check timed out.".to_owned())
+            } else if !out.success {
+                Some(format!("`--version` exited with {:?}.", out.code))
+            } else {
+                None
+            };
+            (true, v, err)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            false,
+            None,
+            Some(format!("`{binary_name}` was not found on PATH.")),
+        ),
+        Err(e) => (
+            true,
+            None,
+            Some(format!("Could not run `{binary_name}`: {}.", e.kind())),
+        ),
+    };
+
+    if !installed {
+        return DriverDetection {
+            driver: driver.wire(),
+            binary_name,
+            binary_path: None,
+            installed: false,
+            version: None,
+            auth_state: AuthState::Unknown,
+            auth_method: None,
+            auth_email: None,
+            auth_detail: version_err.unwrap_or_else(|| "CLI not found.".to_owned()),
+            login_command,
+            checked_at_ms: now_ms,
+        };
+    }
+
+    let mut auth_email = None;
+    let auth: AuthStatus = if let Some(err) = version_err {
+        AuthStatus::new(AuthState::Unknown, err)
+    } else if matches!(driver, DriverKind::Gemini) {
+        check_gemini_auth(env)
+    } else if let Some(status_args) = driver_status_args(driver) {
+        let owned_args: Vec<String> = status_args.iter().map(|s| (*s).to_owned()).collect();
+        match run_probe_command(&resolved_str, &owned_args, env, cwd, AUTH_PROBE_TIMEOUT) {
+            Ok(out) => {
+                if matches!(driver, DriverKind::OpenCode) {
+                    interpret_opencode_auth_list(&out)
+                } else {
+                    let (email, plan) = extract_json_auth_fields(&out.stdout);
+                    auth_email = email;
+                    let mut st =
+                        interpret_status(out.success, out.timed_out, &out.stdout, &out.stderr);
+                    if st.method.is_none() {
+                        st.method = plan;
+                    }
+                    st
+                }
+            }
+            Err(e) => AuthStatus::new(
+                AuthState::Unknown,
+                format!("Could not check sign-in status: {}.", e.kind()),
+            ),
+        }
+    } else {
+        AuthStatus::new(
+            AuthState::Unknown,
+            "Installed. Sign in via the terminal when needed.",
+        )
+    };
+
+    DriverDetection {
+        driver: driver.wire(),
+        binary_name,
+        binary_path: Some(resolved_str),
+        installed,
+        version,
+        auth_state: auth.state,
+        auth_method: auth.method,
+        auth_email,
+        auth_detail: auth.detail,
+        login_command,
+        checked_at_ms: now_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_semver_versions_and_rejects_failures() {
+        assert_eq!(
+            parse_cli_version("2.1.42 (Claude Code)\n", "", true).as_deref(),
+            Some("2.1.42")
+        );
+        assert_eq!(
+            parse_cli_version("codex-cli 0.159.0-alpha.1\n", "", true).as_deref(),
+            Some("0.159.0-alpha.1")
+        );
+        assert_eq!(
+            parse_cli_version("v1.4.0\n", "", true).as_deref(),
+            Some("1.4.0")
+        );
+        // Non-zero exit code must never report a wrapper's version.
+        assert_eq!(parse_cli_version("mise 2025.1.0\n", "", false), None);
+    }
+
+    #[test]
+    fn expands_home_prefix() {
+        let home = Path::new("/tmp/fake-home");
+        assert_eq!(
+            expand_home_path("~/.local/bin/claude", Some(home)),
+            PathBuf::from("/tmp/fake-home/.local/bin/claude")
+        );
+        assert_eq!(
+            expand_home_path("~", Some(home)),
+            PathBuf::from("/tmp/fake-home")
+        );
+        assert_eq!(
+            expand_home_path("/usr/bin/codex", Some(home)),
+            PathBuf::from("/usr/bin/codex")
+        );
+    }
+
+    #[test]
+    fn windows_shim_candidates_respect_pathext_and_detect_batch_shims() {
+        let env = vec![("PATHEXT".into(), ".EXE;.CMD;.BAT".into())];
+        let exts = windows_pathext(&env);
+        let cands = candidate_filenames("claude", &exts, true);
+        assert_eq!(cands[0], "claude.exe");
+        assert_eq!(cands[1], "claude.cmd");
+        assert_eq!(cands[2], "claude.bat");
+        // Already has an extension -> keep exact name only.
+        assert_eq!(
+            candidate_filenames("codex.cmd", &exts, true),
+            vec!["codex.cmd"]
+        );
+        assert!(is_windows_batch_shim(Path::new("C:\\npm\\claude.cmd")));
+        assert!(is_windows_batch_shim(Path::new("C:\\npm\\codex.BAT")));
+        assert!(!is_windows_batch_shim(Path::new("C:\\bin\\claude.exe")));
+    }
+
+    #[test]
+    fn resolves_windows_cmd_and_exe_shims_in_temp_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let npm_dir = tmp.path().join("npm");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+        let shim = npm_dir.join("codex.cmd");
+        std::fs::write(&shim, "@echo off\r\necho codex-cli 0.120.0\r\n").unwrap();
+
+        let env = vec![
+            ("PATH".into(), npm_dir.to_string_lossy().into_owned()),
+            ("PATHEXT".into(), ".EXE;.CMD;.BAT".into()),
+        ];
+        let found = resolve_executable_in_env("codex", &env, true);
+        assert_eq!(found, Some(shim));
+
+        // Explicit `.exe` takes precedence over `.cmd` per PATHEXT order.
+        let exe = npm_dir.join("codex.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let found_exe = resolve_executable_in_env("codex", &env, true);
+        assert_eq!(found_exe, Some(exe));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_real_script_binary_version_and_json_auth() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("claude");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.3.4 (Claude Code)\"\n  exit 0\nfi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"dev@example.com\"}'\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = vec![
+            ("PATH".into(), tmp.path().to_string_lossy().into_owned()),
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+        ];
+        let result = detect_driver(&DriverKind::ClaudeAgent, None, &env, Some(tmp.path()), 42);
+        assert!(result.installed);
+        assert_eq!(result.version.as_deref(), Some("2.3.4"));
+        assert_eq!(result.auth_state, AuthState::Authenticated);
+        assert_eq!(result.auth_method.as_deref(), Some("claude.ai"));
+        assert_eq!(result.auth_email.as_deref(), Some("dev@example.com"));
+        assert_eq!(
+            result.binary_path.as_deref(),
+            Some(bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(result.checked_at_ms, 42);
+    }
+
+    #[test]
+    fn detects_missing_binary_honestly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = vec![
+            ("PATH".into(), tmp.path().to_string_lossy().into_owned()),
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+        ];
+        let result = detect_driver(
+            &DriverKind::ClaudeAgent,
+            Some("/nonexistent/path/to/claude-missing"),
+            &env,
+            Some(tmp.path()),
+            99,
+        );
+        assert!(!result.installed);
+        assert!(result.binary_path.is_none());
+        assert!(result.version.is_none());
+        assert_eq!(result.auth_state, AuthState::Unknown);
+    }
+}

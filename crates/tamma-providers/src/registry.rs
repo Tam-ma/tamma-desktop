@@ -121,6 +121,27 @@ pub struct InstanceSpec {
     pub plan_limits: Vec<PlanLimit>,
 }
 
+/// Fields accepted when updating an existing provider instance.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceUpdateSpec {
+    pub instance_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// `Some("")` clears the accent color; `Some("#rrggbb")` sets it; `None` leaves unchanged.
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    /// `Some("")` clears the custom binary path override; `Some(path)` sets `config.binary`.
+    #[serde(default)]
+    pub binary: Option<String>,
+    #[serde(default)]
+    pub models: Option<Vec<String>>,
+}
+
 /// The persisted registry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Registry {
@@ -257,6 +278,111 @@ impl Registry {
         }
     }
 
+    /// Updates mutable display/runtime fields on a live instance (compare-and-set on
+    /// `config_generation`).
+    pub fn update(&mut self, spec: InstanceUpdateSpec) -> Result<&ProviderInstance, HubError> {
+        self.check_generation(&spec.instance_id, spec.expected_generation)?;
+        if let Some(name) = &spec.display_name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(HubError::invalid("`display_name` must not be empty"));
+            }
+            bounded("display_name", trimmed, 128)?;
+        }
+        if let Some(color) = &spec.accent_color {
+            let trimmed = color.trim();
+            if !trimmed.is_empty() {
+                let hex_ok = trimmed.len() == 7
+                    && trimmed.starts_with('#')
+                    && trimmed.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit);
+                if !hex_ok {
+                    return Err(HubError::invalid(
+                        "`accent_color` must be `#rrggbb` or empty to clear",
+                    ));
+                }
+            }
+        }
+        if let Some(bin) = &spec.binary {
+            let trimmed = bin.trim();
+            if !trimmed.is_empty() {
+                bounded("binary", trimmed, 1024)?;
+                if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+                    return Err(HubError::invalid("`binary` must not contain `..`"));
+                }
+            }
+        }
+        if let Some(models) = &spec.models {
+            if models.len() > 256 {
+                return Err(HubError::invalid("at most 256 models per account"));
+            }
+            for m in models {
+                if m.trim().is_empty() {
+                    return Err(HubError::invalid("model ids must be non-empty"));
+                }
+                bounded("models[]", m.trim(), 128)?;
+            }
+        }
+        let inst = self.live_mut(&spec.instance_id)?;
+        let mut changed = false;
+        if let Some(name) = spec.display_name {
+            let trimmed = name.trim().to_owned();
+            if inst.display_name != trimmed {
+                inst.display_name = trimmed;
+                changed = true;
+            }
+        }
+        if let Some(enabled) = spec.enabled {
+            let effective = inst.driver.is_known() && enabled;
+            if inst.enabled != effective {
+                inst.enabled = effective;
+                changed = true;
+            }
+        }
+        if let Some(color) = spec.accent_color {
+            let trimmed = color.trim();
+            let next = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            };
+            if inst.accent_color != next {
+                inst.accent_color = next;
+                changed = true;
+            }
+        }
+        if let Some(bin) = spec.binary {
+            let trimmed = bin.trim();
+            let current = inst.config.get("binary").and_then(Value::as_str);
+            if trimmed.is_empty() {
+                if current.is_some() {
+                    if let Some(obj) = inst.config.as_object_mut() {
+                        obj.remove("binary");
+                    }
+                    changed = true;
+                }
+            } else if current != Some(trimmed) {
+                if !inst.config.is_object() {
+                    inst.config = serde_json::json!({});
+                }
+                if let Some(obj) = inst.config.as_object_mut() {
+                    obj.insert("binary".into(), Value::String(trimmed.to_owned()));
+                }
+                changed = true;
+            }
+        }
+        if let Some(models) = spec.models {
+            let clean: Vec<String> = models.into_iter().map(|m| m.trim().to_owned()).collect();
+            if inst.models != clean {
+                inst.models = clean;
+                changed = true;
+            }
+        }
+        if changed {
+            inst.config_generation += 1;
+        }
+        Ok(inst)
+    }
+
     /// Retires an instance: closes admission, drops credential bindings and leaves a tombstone.
     /// Profile cleanup is the caller's job and is tracked by `pending_cleanup`.
     pub fn tombstone(
@@ -336,5 +462,65 @@ mod tests {
         let mut s = spec("api", "anthropicApi");
         s.env.insert("anthropic_api_key".into(), "x".into());
         assert!(r.create(s, 1).is_err());
+    }
+
+    #[test]
+    fn updates_display_enabled_accent_binary_and_models_with_cas() {
+        let mut r = Registry::default();
+        r.create(spec("claude-work", "claudeAgent"), 1).unwrap();
+        let updated = r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                expected_generation: Some(1),
+                display_name: Some("Claude Work".into()),
+                enabled: Some(false),
+                accent_color: Some("#2563EB".into()),
+                binary: Some("/opt/homebrew/bin/claude".into()),
+                models: Some(vec!["claude-sonnet-4-6".into()]),
+            })
+            .unwrap();
+        assert_eq!(updated.display_name, "Claude Work");
+        assert!(!updated.enabled);
+        assert_eq!(updated.accent_color.as_deref(), Some("#2563eb"));
+        assert_eq!(
+            updated.config.get("binary").and_then(Value::as_str),
+            Some("/opt/homebrew/bin/claude")
+        );
+        assert_eq!(updated.models, vec!["claude-sonnet-4-6"]);
+        assert_eq!(updated.config_generation, 2);
+
+        // Stale generation is rejected.
+        assert!(r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                expected_generation: Some(1),
+                display_name: Some("Stale".into()),
+                ..Default::default()
+            })
+            .is_err());
+
+        // Invalid hex accent color is rejected.
+        assert!(r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                expected_generation: Some(2),
+                accent_color: Some("not-a-hex".into()),
+                ..Default::default()
+            })
+            .is_err());
+
+        // Empty strings clear accent color and binary override.
+        let cleared = r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                expected_generation: Some(2),
+                accent_color: Some("".into()),
+                binary: Some("".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cleared.accent_color, None);
+        assert_eq!(cleared.config.get("binary"), None);
+        assert_eq!(cleared.config_generation, 3);
     }
 }

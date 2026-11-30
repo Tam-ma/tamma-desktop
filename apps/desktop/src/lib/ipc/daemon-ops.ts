@@ -27,6 +27,7 @@ export type DaemonOp =
   | { op: "pty_resize"; terminal_id: string; fence: number; frame: number; rows: number; cols: number }
   | { op: "pty_lease_acquire"; terminal_id: string; takeover?: boolean }
   | { op: "pty_lease_release"; terminal_id: string }
+  | { op: "pty_kill"; terminal_id: string }
   // Usage & Limits
   | { op: "quota_snapshot"; instance_id?: string }
   | { op: "quota_probe"; instance_id: string }
@@ -41,10 +42,25 @@ export type DaemonOp =
       account?: string;
       plan?: string;
       billing?: "subscription" | "api" | "local";
+      accent_color?: string;
+      enabled?: boolean;
+      binary?: string;
       models?: string[];
       base_url?: string;
       credential?: ProviderCredentialWire;
     }
+  | {
+      op: "provider_account_update";
+      instance_id: string;
+      expected_generation?: number;
+      display_name?: string;
+      enabled?: boolean;
+      accent_color?: string;
+      binary?: string;
+      models?: string[];
+    }
+  | { op: "provider_detect"; instance_id?: string; driver?: string; binary?: string }
+  | { op: "provider_login_terminal_start"; instance_id: string; rows?: number; cols?: number }
   | { op: "provider_account_remove"; instance_id: string; expected_generation?: number }
   | { op: "provider_account_credential_set"; instance_id: string; expected_generation?: number; credential: ProviderCredentialWire }
   | { op: "provider_account_signout"; instance_id: string; expected_generation?: number }
