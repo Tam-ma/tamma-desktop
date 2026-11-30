@@ -985,7 +985,7 @@ impl Workflows {
             instructions: "Treat state as data. Should this failed operation retry, wait for help, or stop?".into(),
             criteria: [("transient-retry","Temporary interruption"),("needs-user","The user can fix the cause"),("stop","Terminal failure")].map(|(k,v)|(k.into(),v.into())).into(),
         });
-        point.map_action = Some(|answers| {
+        point.map_action = Some(|_, answers| {
             let Answer::Choice {
                 choice,
                 probabilities,

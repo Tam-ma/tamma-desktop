@@ -285,7 +285,7 @@ impl ApprovalHint {
     }
 
     fn evidence(self) -> f64 {
-        self.ask.max(self.refuse)
+        (self.ask + self.refuse).min(1.0)
     }
 }
 
@@ -338,7 +338,7 @@ impl ApprovalReview {
                 criteria: options.map(|(key, label)| (key.into(), label.into())).into(),
             },
         );
-        point.map_action = Some(candidate);
+        point.map_action = Some(|_, answers| candidate(answers));
         // Shell arguments can contain inline file bodies and credentials. Share only a
         // recognized operation and the local policy outcome, never literal arguments.
         let operation = match req.tool_name.as_str() {
@@ -607,7 +607,7 @@ mod tests {
                                         let expected = if mode == Act
                                             && baseline == Run
                                             && action == "ask"
-                                            && ask.max(refuse) >= t
+                                            && 1.0 - run >= t
                                         {
                                             Ask
                                         } else {
@@ -656,4 +656,15 @@ mod tests {
             assert!(candidate(&answers).is_none());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn d12_split_non_run_evidence() {
+    let hint = ApprovalHint {
+        run: 0.25,
+        ask: 0.375,
+        refuse: 0.375,
+    };
+    assert_eq!(hint.evidence(), 0.75);
 }

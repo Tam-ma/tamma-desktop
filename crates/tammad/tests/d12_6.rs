@@ -63,7 +63,7 @@ impl DecisionEngine for Prediction {
                 .into(),
             },
         );
-        let candidate = point.map_action.unwrap()(&evaluation.answers).unwrap();
+        let candidate = point.map_action.unwrap()(point, &evaluation.answers).unwrap();
         if candidate.probability >= point.thresholds["ask"] {
             evaluation.chosen_action = candidate.action;
         }

@@ -169,7 +169,7 @@ fn timeout_and_size() {
 fn mapped_action_requires_supporting_threshold() {
     let mut p = point();
     p.mode = DecisionMode::Act;
-    p.map_action = Some(|answers| match &answers["intent"] {
+    p.map_action = Some(|_, answers| match &answers["intent"] {
         Answer::Choice {
             confidence,
             probabilities,
@@ -188,4 +188,118 @@ fn mapped_action_requires_supporting_threshold() {
     p.thresholds.insert("answer".into(), 0.75);
     let (e, _) = replay(&p, &[(200, 0, None)]);
     assert_eq!(e.chosen_action, "answer");
+}
+
+use tamma_connectors::{http::HttpResponse, testing::Scripted};
+
+fn scripted(p: &DecisionPoint, responses: Vec<HttpResponse>) -> (Evaluation, usize) {
+    let wire = Arc::new(Scripted::new());
+    for response in responses {
+        wire.on("POST", "systemone", response);
+    }
+    let engine =
+        JevEngine::gated(true, Some(Secret::new("fixture").unwrap()), wire.clone()).unwrap();
+    (
+        engine.evaluate(p, &StateBuilder::default().build().unwrap()),
+        wire.requests().len(),
+    )
+}
+
+#[test]
+fn d12_model_pin_retains_usage() {
+    let mut response: Value = serde_json::from_str(OK).unwrap();
+    response["model"] = json!("other-model");
+    for answers in [response["answers"].clone(), json!({"unexpected": "shape"})] {
+        response["answers"] = answers;
+        let (e, _) = scripted(&point(), vec![HttpResponse::json(200, &response)]);
+        assert_eq!(e.input_tokens, 120);
+        assert!(e.cost_usd > 0.0);
+        assert_eq!(e.model.as_deref(), Some("other-model"));
+        assert_eq!(e.fallback_reason.as_deref(), Some("model_mismatch"));
+        assert!(e.answers.is_empty());
+    }
+}
+
+#[test]
+fn d12_choice_requires_winner() {
+    let (e, _) = scripted(
+        &point(),
+        vec![HttpResponse::new(
+            200,
+            OK.replace(r#""choice":"chat""#, r#""choice":"work""#),
+        )],
+    );
+    assert_eq!(e.fallback_reason.as_deref(), Some("invalid_response"));
+    assert!(e.answers.is_empty());
+}
+
+#[test]
+fn d12_single_level_score_rejected_before_send() {
+    let mut p = point();
+    let Question::Score { criteria, .. } = p.questions.get_mut("level").unwrap() else {
+        unreachable!()
+    };
+    criteria.truncate(1);
+    let (e, calls) = scripted(&p, vec![]);
+    assert_eq!(
+        (e.fallback_reason.as_deref(), calls),
+        (Some("invalid_point"), 0)
+    );
+}
+
+#[test]
+fn d12_retry_ms_precedes_seconds() {
+    let retry = HttpResponse::new(429, "")
+        .with_header("retry-after-ms", "80.5")
+        .with_header("retry-after", "60");
+    let (e, calls) = scripted(&point(), vec![retry, HttpResponse::new(200, OK)]);
+    assert_eq!((e.engine.as_str(), calls), ("jev", 2));
+    assert!(e.latency_ms >= 80);
+}
+
+#[test]
+fn noul_boundaries_follow_point_policy() {
+    let mut p = point();
+    for (probability, verdict) in [
+        (0.3, Some(false)),
+        (0.301, None),
+        (0.699, None),
+        (0.7, Some(true)),
+    ] {
+        assert_eq!(p.noul_verdict(probability), verdict);
+    }
+    p.thresholds.insert("noul_certainty".into(), 0.8);
+    assert_eq!(p.noul_verdict(0.25), None);
+    assert_eq!(p.noul_verdict(0.75), None);
+    assert_eq!(p.noul_verdict(0.2), Some(false));
+    assert_eq!(p.noul_verdict(0.8), Some(true));
+}
+
+#[test]
+fn invalid_retry_ms_uses_seconds_and_terminal_statuses_never_retry() {
+    for ms in ["NaN", "inf", "-5", "invalid"] {
+        let retry = HttpResponse::new(529, "")
+            .with_header("retry-after-ms", ms)
+            .with_header("retry-after", "2");
+        let (e, calls) = scripted(&point(), vec![retry]);
+        assert_eq!((e.fallback_reason.as_deref(), calls), (Some("deadline"), 1));
+    }
+    for status in [400, 401, 413, 415, 422] {
+        let (_, calls) = scripted(&point(), vec![HttpResponse::new(status, "")]);
+        assert_eq!(calls, 1);
+    }
+    let mut p = point();
+    p.deadline = Duration::from_secs(3);
+    let (e, calls) = scripted(
+        &p,
+        vec![HttpResponse::new(429, "").with_header("retry-after-ms", "1600")],
+    );
+    assert_eq!((e.fallback_reason.as_deref(), calls), (Some("deadline"), 1));
+}
+
+#[test]
+fn rounded_choice_tie_is_accepted() {
+    let response = OK.replace(r#""work":0.1,"chat":0.9"#, r#""work":0.502,"chat":0.498"#);
+    let (e, _) = scripted(&point(), vec![HttpResponse::new(200, response)]);
+    assert_eq!(e.choice("intent"), Some("chat"));
 }

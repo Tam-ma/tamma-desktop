@@ -18,7 +18,7 @@ use tamma_connectors::{
 use tamma_core::{ErrorCode, EventType, NewEvent};
 use tamma_decide::{
     DecisionEngine, DecisionMode, DecisionPoint, DecisionState, Evaluation, JevEngine, RulesEngine,
-    DECISION_EVALUATED,
+    DECISION_EVALUATED, DEFAULT_NOUL_CERTAINTY,
 };
 use tamma_store::{AppendRequest, Store};
 
@@ -169,6 +169,11 @@ impl DecisionEngine for DecisionService {
                 .deadline
                 .min(std::time::Duration::from_millis(policy.deadline_ms));
             effective.retry_budget = effective.retry_budget.min(policy.retry_budget);
+            // Both the request snapshot and the current policy govern this decision.
+            // An omitted Noul threshold has a real default on either side.
+            let certainty = "noul_certainty";
+            let requested = point.thresholds.get(certainty);
+            let current = policy.thresholds.get(certainty);
             effective
                 .thresholds
                 .retain(|action, value| match policy.thresholds.get(action) {
@@ -178,6 +183,15 @@ impl DecisionEngine for DecisionService {
                     }
                     None => false,
                 });
+            if requested.is_some() || current.is_some() {
+                effective.thresholds.insert(
+                    certainty.into(),
+                    requested
+                        .copied()
+                        .unwrap_or(DEFAULT_NOUL_CERTAINTY)
+                        .max(current.copied().unwrap_or(DEFAULT_NOUL_CERTAINTY)),
+                );
+            }
             Ok(engine)
         });
         let mut result = match configured {
