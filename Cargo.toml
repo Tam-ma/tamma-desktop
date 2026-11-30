@@ -6,6 +6,7 @@ members = [
     "crates/tamma-computer-use",
     "crates/tamma-connectors",
     "crates/tamma-core",
+    "crates/tamma-decide",
     "crates/tamma-git",
     "crates/tamma-lawh",
     "crates/tamma-mcp",
@@ -32,6 +33,7 @@ tamma-brain-client = { path = "crates/tamma-brain-client" }
 tamma-computer-use = { path = "crates/tamma-computer-use" }
 tamma-connectors = { path = "crates/tamma-connectors" }
 tamma-core = { path = "crates/tamma-core" }
+tamma-decide = { path = "crates/tamma-decide" }
 tamma-git = { path = "crates/tamma-git" }
 tamma-lawh = { path = "crates/tamma-lawh" }
 tamma-mcp = { path = "crates/tamma-mcp" }
