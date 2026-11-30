@@ -200,7 +200,7 @@ async fn golden_path(revise: bool, remote: bool) {
     .await;
     let proposal = &chat["tool_results"][0];
     assert_eq!(chat["tool_results"].as_array().unwrap().len(), 1);
-    assert_eq!(proposal["flow_title"], "Issue to merged PR");
+    assert_eq!(proposal["flow_title"], "Fix and merge");
     assert_eq!(proposal["status"], "approval_required", "{chat}");
     progress("approving start proposal");
     let started = host(

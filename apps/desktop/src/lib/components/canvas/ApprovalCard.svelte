@@ -4,8 +4,17 @@
   answers Allow once / Allow for this session / Deny through
   `provider.turn.approval.respond`; an unanswered request is denied by tammad
   when its bound passes (fail closed), which the card states plainly.
+
+  Edit / MultiEdit / Write / apply_patch requests render a project-relative
+  file path and a truncated unified diff preview, keeping raw JSON behind
+  "Details" so absolute worktree paths never clutter the summary.
 -->
 <script lang="ts">
+  import {
+    EDIT_PREVIEW_MAX_LINES,
+    buildEditApprovalPreview,
+    flattenEditPreview,
+  } from "../../approvals/edit-preview";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { ApprovalDecisionWire } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
@@ -16,17 +25,37 @@
   let {
     approval,
     now,
+    projectName = null,
+    projectRoot = null,
     onResolved,
-  }: { approval: PendingApproval; now: number; onResolved?: (decision: ApprovalDecisionWire) => void } = $props();
+  }: {
+    approval: PendingApproval;
+    now: number;
+    projectName?: string | null;
+    projectRoot?: string | null;
+    onResolved?: (decision: ApprovalDecisionWire) => void;
+  } = $props();
 
   const headingId = $props.id();
   let sending = $state<ApprovalDecisionWire | null>(null);
   let error = $state<string | null>(null);
   let collapsed = $state(false);
+  let showFullDiff = $state(false);
   let copied = $state(false);
 
   const fullText = $derived(approval.detail || approval.summary);
-  const isLong = $derived(fullText.length > 100 || fullText.includes("\n"));
+  const editPreview = $derived(
+    buildEditApprovalPreview(approval.toolName, approval.detail, {
+      projectName,
+      projectRoot,
+    }),
+  );
+  const diffRows = $derived(editPreview ? flattenEditPreview(editPreview) : []);
+  const isTruncatedDiff = $derived(diffRows.length > EDIT_PREVIEW_MAX_LINES);
+  const visibleDiffRows = $derived(
+    showFullDiff || !isTruncatedDiff ? diffRows : diffRows.slice(0, EDIT_PREVIEW_MAX_LINES),
+  );
+  const isLong = $derived(!editPreview && (fullText.length > 100 || fullText.includes("\n")));
 
   async function copyCommand(): Promise<void> {
     if (!fullText) return;
@@ -76,7 +105,63 @@
       </button>
     {/if}
   </div>
-  {#if fullText}
+  {#if editPreview}
+    <div class="mt-1.5 overflow-hidden rounded-md border border-line bg-bg" data-testid="approval-edit-preview">
+      <div class="flex items-center gap-2 border-b border-line bg-surface px-2.5 py-1.5 text-[11px]">
+        <Icon name="fileDiff" size={12} class="shrink-0 text-faint" />
+        <span class="min-w-0 flex-1 truncate font-mono font-medium text-fg" data-testid="approval-edit-path" title={editPreview.summaryPath}>
+          {editPreview.summaryPath}
+        </span>
+        {#if editPreview.totalAdditions > 0}
+          <span class="font-mono text-ok">+{editPreview.totalAdditions}</span>
+        {/if}
+        {#if editPreview.totalDeletions > 0}
+          <span class="font-mono text-danger">−{editPreview.totalDeletions}</span>
+        {/if}
+      </div>
+      {#if visibleDiffRows.length > 0}
+        <div class="max-h-60 overflow-auto py-1 font-mono text-[11px] leading-relaxed select-text" data-testid="approval-edit-diff">
+          {#each visibleDiffRows as row (row.id)}
+            {#if row.kind === "file"}
+              <div class="flex items-center gap-2 border-y border-line bg-surface-2 px-2.5 py-0.5 text-2xs text-fg">
+                <span class="min-w-0 flex-1 truncate font-medium">{row.text}</span>
+                {#if row.additions}<span class="text-ok">+{row.additions}</span>{/if}
+                {#if row.deletions}<span class="text-danger">−{row.deletions}</span>{/if}
+              </div>
+            {:else if row.kind === "hunk"}
+              <div class="truncate bg-info/10 px-2.5 py-0.5 text-info">{row.text}</div>
+            {:else}
+              <div class="flex px-2.5 {row.kind === 'add' ? 'bg-ok/10 text-fg' : row.kind === 'del' ? 'bg-danger/10 text-fg' : 'text-muted'}">
+                <span class="w-4 shrink-0 select-none {row.kind === 'add' ? 'text-ok' : row.kind === 'del' ? 'text-danger' : 'text-faint'}">
+                  {row.kind === "add" ? "+" : row.kind === "del" ? "−" : " "}
+                </span>
+                <span class="min-w-0 flex-1 break-all whitespace-pre-wrap">{row.text}</span>
+              </div>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+      {#if isTruncatedDiff}
+        <div class="border-t border-line bg-surface px-2.5 py-1">
+          <button
+            type="button"
+            class="text-2xs font-medium text-accent hover:underline"
+            aria-expanded={showFullDiff}
+            onclick={() => (showFullDiff = !showFullDiff)}
+            data-testid="approval-show-full"
+          >
+            {showFullDiff ? i18n.t("approval.showLess") : i18n.t("approval.showFullDiff")}
+          </button>
+        </div>
+      {/if}
+    </div>
+    {#if fullText}
+      <details class="mt-1.5 text-2xs text-muted" data-testid="approval-raw-details">
+        <summary class="cursor-pointer select-none hover:text-fg">{i18n.t("approval.details")}</summary>
+        <pre class="mt-1 max-h-48 overflow-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg select-text" data-testid="approval-raw-json">{fullText}</pre>
+      </details>
+    {/if}
+  {:else if fullText}
     {#if collapsed}
       <p class="mt-1.5 truncate font-mono text-muted" title={approval.summary} data-testid="approval-summary">{approval.summary}</p>
     {:else}

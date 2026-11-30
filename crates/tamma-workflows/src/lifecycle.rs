@@ -1076,7 +1076,7 @@ impl Workflows {
                     if doc.envelope.revision > 1 {title.push_str(&format!(" (revision {})", doc.envelope.revision));}
                     title
                 },
-                summary: format!("Review the {} and decide whether work should continue.", key.name().to_lowercase()),
+                summary: acceptance_summary(key),
                 subject: json!({"kind": "document", "id": doc.envelope.document_id, "revision": doc.envelope.revision.to_string()}),
                 action_key: key.action_key(),
                 reason: if resolved.decision == Decision::Denied { "action disabled by policy".into() } else { "below autonomy threshold".into() },
@@ -1393,12 +1393,36 @@ impl Workflows {
     }
 }
 
+fn acceptance_summary(key: DocumentTypeKey) -> String {
+    match key {
+        DocumentTypeKey::Review => {
+            "Check the reviewer's verdict and decide whether work should continue.".to_owned()
+        }
+        _ => format!(
+            "Review the {} and decide whether work should continue.",
+            key.name().to_lowercase()
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn v(s: &str) -> Option<(String, bool)> {
         Some((s.to_owned(), false))
+    }
+
+    #[test]
+    fn acceptance_summary_uses_plain_wording_for_reviews() {
+        assert_eq!(
+            acceptance_summary(DocumentTypeKey::Review),
+            "Check the reviewer's verdict and decide whether work should continue."
+        );
+        assert_eq!(
+            acceptance_summary(DocumentTypeKey::Plan),
+            "Review the plan and decide whether work should continue."
+        );
     }
 
     #[test]

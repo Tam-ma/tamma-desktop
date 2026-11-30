@@ -26,6 +26,38 @@ export function providerLabel(p: string): string {
   return (PROVIDER_LABEL as Record<string, string>)[p] ?? p;
 }
 
+function cleanLabelPart(v: string | null | undefined): string {
+  const t = v?.trim() ?? "";
+  return t === "" || t === "—" || t === "-" ? "" : t;
+}
+
+/**
+ * Formats a provider + account display name without repeating the provider
+ * prefix (e.g. `("claude", "Claude Code")` → `"Claude Code"`).
+ */
+export function formatProviderAccountLabel(
+  provider: string | null | undefined,
+  account: string | null | undefined,
+): string {
+  const rawProvider = cleanLabelPart(provider);
+  const acct = cleanLabelPart(account);
+  const prettyProvider = rawProvider ? providerLabel(rawProvider.toLowerCase() === rawProvider ? rawProvider : rawProvider) : "";
+  const resolvedProvider =
+    rawProvider && rawProvider.toLowerCase() in PROVIDER_LABEL
+      ? providerLabel(rawProvider.toLowerCase())
+      : prettyProvider;
+  if (!acct) return resolvedProvider;
+  if (!rawProvider) return acct;
+  const acctLower = acct.toLowerCase();
+  if (
+    acctLower.includes(rawProvider.toLowerCase()) ||
+    (resolvedProvider && acctLower.includes(resolvedProvider.toLowerCase()))
+  ) {
+    return acct;
+  }
+  return `${resolvedProvider} ${acct}`;
+}
+
 export const USAGE_RANGES = ["24h", "7d", "30d", "90d"] as const;
 export type UsageRange = (typeof USAGE_RANGES)[number];
 

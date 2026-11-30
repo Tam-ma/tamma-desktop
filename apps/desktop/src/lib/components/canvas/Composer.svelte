@@ -15,6 +15,7 @@
   import { isMacPlatform } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { formatProviderAccountLabel } from "../../usage/model";
 
   const SEND_HINT = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent) ? "⌘↵" : "Ctrl ↵";
   const COMMANDS = [{ name: "/usage-limits" }] as const;
@@ -29,20 +30,16 @@
   let menuDismissed = $state(false);
   let box = $state<HTMLTextAreaElement | null>(null);
 
-  const clean = (v: string | null | undefined): string => {
-    const t = v?.trim() ?? "";
-    return t === "" || t === "—" || t === "-" ? "" : t;
-  };
   const quota = $derived(daemon.state.quota);
   const providerLabel = $derived.by(() => {
-    const qp = clean(quota.provider);
-    if (qp) return [qp, clean(quota.account)].filter(Boolean).join(" ");
+    const fromQuota = formatProviderAccountLabel(quota.provider, quota.account);
+    if (fromQuota) return fromQuota;
     const active = daemon.activeAccount;
     if (active) {
-      const ap = clean(active.provider);
-      if (ap) return [ap, clean(active.account)].filter(Boolean).join(" ");
+      const fromActive = formatProviderAccountLabel(active.provider, active.account);
+      if (fromActive) return fromActive;
     }
-    return clean(daemon.chatProvider);
+    return formatProviderAccountLabel(daemon.chatProvider, null);
   });
 
   // Grow with the text. Skipped where there is no layout to measure.
