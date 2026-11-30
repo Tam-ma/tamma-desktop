@@ -62,7 +62,7 @@ export function shownText(source: string): string[] {
     if (/\S\s+\S/.test(raw)) out.push(raw);
   }
   // 3. Text between tags, with `{expressions}` removed.
-  const markup = s.replace(/<script\b[\s\S]*?<\/script\s*>/gi, " ").replace(/<style\b[\s\S]*?<\/style\s*>/gi, " ");
+  const markup = s.replace(/<script\b[\s\S]*?<\/script\b[^>]*>/gi, " ").replace(/<style\b[\s\S]*?<\/style\b[^>]*>/gi, " ");
   let depth = 0;
   let flat = "";
   for (const ch of markup) {

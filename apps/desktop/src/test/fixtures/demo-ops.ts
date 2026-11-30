@@ -49,7 +49,8 @@ export class DemoOps {
   private redeemed = new Set<string>();
   private reviews: { sha: string; body: string; comments: number }[] = [];
   private generation = 4;
-  private localConfig = new Map<string, boolean | number | string>();
+  private localConfig = new Map<string, unknown>();
+  private orders: import("../../lib/ipc/daemon-ops").SettingsOrder[] = [];
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
@@ -232,6 +233,12 @@ export class DemoOps {
           price_book_version: "demo-2026-11",
           note: "imputed_subscription_value_usd is informational and never counts against cash budgets",
         };
+      case "routing_order_set":
+        this.orders = op.orders;
+        return { revision: 1 };
+      case "routing_order_get":
+        return {revision: this.orders.length ? 1 : 0, automatic: !this.orders.length, chain: this.orders.find(o => o.role === op.role)};
+      case "governance_dial_get": return { value: this.state().autonomy };
       case "routing_simulate":
         return this.simulate(op.role ?? "coder");
       case "thread_list":
@@ -269,7 +276,8 @@ export class DemoOps {
         };
         return {
           digest: "sha256:demo",
-          generation: 3,
+          studio: this.localConfig.get("config.studio") ?? this.state().config,
+          generation: this.generation,
           valid: true,
           diagnostics: [],
           layers: ["builtin", "global", "repo", "local"],
@@ -279,7 +287,7 @@ export class DemoOps {
       case "config_layers":
         return { layers: [{ layer: "builtin" }, { layer: "global" }, { layer: "repo" }, { layer: "local" }], order: ["builtin", "global", "repo", "local"] };
       case "config_validate":
-        return validateDemoToml(op.content);
+        return op.json ? {valid:true, diagnostics:[]} : validateDemoToml(op.content);
       case "config_provenance":
         return demoProvenance(op.path);
       case "config_set_local": {
@@ -586,6 +594,7 @@ export function validateDemoToml(content: string): unknown {
 }
 
 const PROVENANCE: Record<string, { layer: string; value: unknown }[]> = {
+  "config.autonomy": [{layer:"builtin", value:75}],
   autonomy: [
     { layer: "builtin", value: 80 },
     { layer: "global", value: 75 },

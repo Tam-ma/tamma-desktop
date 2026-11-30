@@ -51,11 +51,7 @@
     }
     pending = v;
     try {
-      const receipt = await daemon.setAutonomy(v, surface);
-      if (receipt.state !== "committed") {
-        error = receipt.reason ?? i18n.t("dial.notCommitted");
-        announcer.announce("error", { message: error });
-      }
+      await daemon.setAutonomy(v, surface);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
       announcer.announce("error", { message: error });
@@ -108,7 +104,7 @@
   >
     <Icon name="sliders" size={13} class="text-muted" />
     <span class="text-muted">{i18n.t("dial.short")}</span>
-    <span class="font-mono font-semibold tabular-nums">{committed}</span>
+    <span class="font-mono font-semibold tabular-nums">{daemon.policyReadError ? "—" : committed}</span>
     <span class="relative h-1 w-10 overflow-hidden rounded-full bg-meter" aria-hidden="true">
       <span class="absolute inset-y-0 start-0 bg-fg" style:width="{((committed - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100}%"></span>
     </span>
@@ -120,7 +116,7 @@
         <span class="text-sm font-semibold">{i18n.t("dial.title")}</span>
         <span class="font-mono text-2xl font-semibold tabular-nums">{shown}</span>
       </div>
-      <p class="mt-1 mb-3 text-xs leading-relaxed text-muted" data-testid="dial-help">{i18n.t("dial.help")}</p>
+      <p class="mt-1 mb-3 text-xs leading-relaxed text-muted" data-testid="dial-help">{i18n.t("dial.explanation")}</p>
       <Slider.Root
         type="single"
         min={AUTONOMY_MIN}
@@ -188,7 +184,7 @@
           {/each}
         </ol>
       {/if}
-      {#if error}<p class="mt-2 text-danger" role="alert">{error}</p>{/if}
+      {#if error || daemon.policyReadError}<p class="mt-2 text-danger" role="alert">{error ?? daemon.policyReadError}</p>{/if}
       {#if surface !== "settings"}
         <button type="button" class="btn btn-sm btn-ghost mt-1" data-testid="dial-open-settings" onclick={() => { ui.dialOpen = false; ui.showSettings("agents", "autonomy"); }}><Icon name="settings" size={13} />Open in Settings</button>
       {/if}

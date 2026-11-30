@@ -231,7 +231,11 @@ impl ChainConfig {
         }
         let mut seen = std::collections::BTreeSet::new();
         for (i, e) in chain.entries.iter().enumerate() {
-            if !valid_ref(&e.model) {
+            let harness_default = e.model.is_empty()
+                && registry
+                    .get(&e.instance_id)
+                    .is_some_and(|i| i.models.is_empty() && i.billing == Billing::Subscription);
+            if !harness_default && !valid_ref(&e.model) {
                 errors.push(format!("entries[{i}]: model must be 1-128 bytes"));
             }
             if !seen.insert((e.instance_id.to_ascii_lowercase(), e.model.clone())) {

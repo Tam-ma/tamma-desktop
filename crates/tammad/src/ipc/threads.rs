@@ -113,3 +113,46 @@ pub(crate) async fn dispatch(
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "thread task failed")),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod settings_tests {
+    use super::ThreadGovernance;
+    use std::sync::Arc;
+    use tamma_threads::Governance;
+
+    #[tokio::test]
+    async fn thread_governance_reads_the_policy_saved_by_desktop() {
+        let temp = tempfile::Builder::new().prefix("td").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(temp.path()).unwrap();
+        let daemon = crate::start(crate::DaemonConfig::new(root.clone()))
+            .await
+            .unwrap();
+        let mut client = crate::Client::connect_and_hello(daemon.endpoint(), "desktop-test")
+            .await
+            .unwrap();
+        let requests: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/desktop-settings.json"))
+                .unwrap();
+        let request = &requests["dial"];
+        client
+            .call(
+                request["method"].as_str().unwrap(),
+                request["params"].clone(),
+            )
+            .await
+            .unwrap();
+        daemon.shutdown().await;
+
+        let policies = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::for_state_root(&root),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        let port = ThreadGovernance(Arc::downgrade(&policies));
+        assert_eq!(port.decide("effect:forge.pr.create"), "automated");
+        assert_eq!(port.decide("effect:forge.pr.merge"), "human");
+    }
+}

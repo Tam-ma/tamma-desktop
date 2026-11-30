@@ -788,6 +788,65 @@ async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
 }
 
 #[tokio::test]
+async fn desktop_settings_reach_dispatch_and_catalog() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    let role = json!({"role":"implementer"});
+    for (id, driver, model) in [
+        ("claude-work", "claude", "claude-test"),
+        ("codex-work", "codex", "gpt-test"),
+    ] {
+        register(
+            &mut c,
+            json!({"instance_id":id,"driver":driver,"models":[model]}),
+        )
+        .await;
+        let auto = c
+            .call("provider.routing.chain.get", role.clone())
+            .await
+            .unwrap();
+        assert_eq!(auto["automatic"], true);
+        assert!(auto["chain"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["instance_id"] == id));
+        assert_eq!(auto["revision"], 0);
+    }
+    let cases: Value =
+        serde_json::from_str(include_str!("fixtures/desktop-settings.json")).unwrap();
+    for name in ["order", "config", "dial"] {
+        let req = &cases[name];
+        c.call(req["method"].as_str().unwrap(), req["params"].clone())
+            .await
+            .unwrap();
+    }
+    for role in ["implementer", "tester"] {
+        let req = json!({"role":role});
+        let saved = c
+            .call("provider.routing.chain.get", req.clone())
+            .await
+            .unwrap();
+        assert_eq!(saved["automatic"], false);
+        assert_eq!(saved["chain"]["policy"]["preemptive_threshold_pct"], 88.0);
+        let sim = c.call("provider.routing.simulate", req).await.unwrap();
+        assert_eq!(sim["dry_run"], true);
+        assert_eq!(sim["selected"]["instance_id"], "codex-work");
+    }
+    daemon.shutdown().await;
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    let config = c.call("config.resolve", json!({})).await.unwrap();
+    assert_eq!(config["studio"]["review"]["minApprovals"], 2);
+    assert_eq!(config["value"]["config"]["autonomy"], 87);
+    let dial = c.call("governance.dial.get", json!({})).await.unwrap();
+    assert_eq!(dial["value"], 87);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn threshold_and_return_apply_to_other_companies_and_paid_keys() {
     for driver in ["codex", "anthropicApi"] {
         let home = Home::new();

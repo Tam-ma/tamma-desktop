@@ -387,8 +387,9 @@ link back to their page here.
   sentence, then the content. Panels that already carry their own title row get the
   breadcrumb only.
 - **No long scrolls.** Every page is sized to fit a 1440 × 900 window. Big panels are
-  split into pages or tabs rather than stacked; only lists (connector accounts, the
-  notification preview table, keyboard shortcuts) may scroll, inside their own area.
+  split into pages or tabs rather than stacked. Connector accounts are paged four at a
+  time; the notification preview table and keyboard shortcuts scroll inside their own
+  area.
 - One primary button per page.
 
 **The map** (`lib/settings/pages.ts` is the source; the list, the search, the command
@@ -397,13 +398,13 @@ palette and the tests all read it)
 | Section | Page | What it holds | Came from |
 |---------|------|---------------|-----------|
 | Providers | Accounts | Provider accounts; each account has **Sign-in** and **Models** tabs | Settings → Providers; the sidebar's "Providers" item (removed) |
-| | When one runs out | Switching rules and a try-it-out simulator | Config Studio "Model switching" + "Simulate routing" |
+| | When one runs out | Switching rules, the saved fallback order and what would be used next | Config Studio "Model switching" + "Fallback order" |
 | | Models for each task | Ordered model choices per task | Config Studio "Per-task model priority" |
 | | Rules for each role | Allow / deny per role | Config Studio "Role allow / deny" |
 | Git & worktrees | Projects | Known repositories | Settings → "Projects & Worktrees" |
 | | Worktrees | Working copies and their branches | same panel, second half |
-| Connectors | — | GitHub / Linear / Jira accounts, branch stacks, publishing (its own three tabs) | the standalone Connectors view |
-| Agents | Autonomy | The autonomy level with its plain-language explanation | the status-bar dial (which stays as a quick control) |
+| Connectors | — | GitHub / Linear / Jira accounts (four per page, with sync results), branch stacks, publishing (its own three tabs) | the standalone Connectors view |
+| Agents | Autonomy | The one autonomy control, with its plain-language explanation | the status-bar dial (which stays as a quick control on the same value); the second slider in Config Studio is not shown in Settings |
 | | Approvals | What always needs a person; required reviews | Config Studio "General" |
 | | Messaging | Whether agents may message other threads | Config Studio (it was embedded there) |
 | Mobile devices | Paired devices | Pair a phone, approve requests, remove devices | Settings → Devices |

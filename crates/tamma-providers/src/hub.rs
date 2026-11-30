@@ -355,6 +355,8 @@ pub const RESTRICTIONS_UNENFORCED: &str = "provider_turn.restrictions_unenforced
 pub struct ChainSetSpec {
     pub chain: ProviderChain,
     #[serde(default)]
+    pub additional_chains: Vec<ProviderChain>,
+    #[serde(default)]
     pub tiers: Option<Vec<ModelTier>>,
     #[serde(default)]
     pub expected_revision: Option<u64>,
@@ -2012,18 +2014,32 @@ impl ProviderHub {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let chain_id = spec.chain.id.clone();
-        let revision = inner.state.chains.upsert(
+        let mut updated = inner.state.chains.clone();
+        updated.upsert(
             spec.chain,
             spec.tiers,
             spec.expected_revision,
             &inner.state.registry,
         )?;
-        self.save(inner)?;
+        let mut ids = vec![chain_id.clone()];
+        for chain in spec.additional_chains {
+            if ids.contains(&chain.id) {
+                return Err(HubError::invalid("duplicate fallback order"));
+            }
+            ids.push(chain.id.clone());
+            updated.upsert(chain, None, None, &inner.state.registry)?;
+        }
+        let revision = updated.revision;
+        let previous = std::mem::replace(&mut inner.state.chains, updated);
+        if let Err(error) = self.save(inner) {
+            inner.state.chains = previous;
+            return Err(error);
+        }
         let chain = inner.state.chains.chains.get(&chain_id).cloned();
-        self.emit(vec![ProviderEvent::new(
+        self.emit(ids.iter().map(|id| ProviderEvent::new(
             ev::CHAIN_UPDATED,
-            json!({"chainId": chain_id, "revision": revision, "chain": chain, "tiers": inner.state.chains.tiers}),
-        )]);
+            json!({"chainId": id, "revision": revision, "chain": inner.state.chains.chains.get(id), "tiers": inner.state.chains.tiers}),
+        )).collect());
         Ok(json!({"revision": revision, "chain": chain, "tiers": inner.state.chains.tiers}))
     }
 
@@ -2067,6 +2083,14 @@ impl ProviderHub {
             entries,
             policy: Default::default(),
         })
+    }
+
+    pub fn effective_chain(&self, spec: RouteSpec) -> Value {
+        let req = spec.request();
+        let fallback = self.default_chain(&req);
+        let inner = self.lock();
+        let configured = inner.state.chains.resolve(&req);
+        json!({"chain": configured.or(fallback.as_ref()), "automatic": configured.is_none(), "revision": inner.state.chains.revision})
     }
 
     /// `provider.routing.simulate`: a dry-run episode on a copy of the state.

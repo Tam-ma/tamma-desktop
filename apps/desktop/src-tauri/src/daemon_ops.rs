@@ -69,6 +69,19 @@ const MAX_STEER: usize = 16 * 1024;
 
 /// The complete set of operations the desktop may run against tammad.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsOrder {
+    role: String,
+    entries: Vec<SettingsEntry>,
+}
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsEntry {
+    instance_id: String,
+    model: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonOp {
     OrcChat {
@@ -336,6 +349,21 @@ pub enum DaemonOp {
         workflow_id: String,
         target_instance_id: String,
     },
+    GovernanceDialGet,
+    GovernanceDialSet {
+        value: u8,
+        surface: Option<String>,
+    },
+    RoutingOrderGet {
+        role: String,
+    },
+    RoutingOrderSet {
+        orders: Vec<SettingsOrder>,
+        threshold: u8,
+        within_tier: bool,
+        switch_back: bool,
+        expected_revision: u64,
+    },
     RoutingSimulate {
         #[serde(default)]
         role: Option<String>,
@@ -383,6 +411,8 @@ pub enum DaemonOp {
     },
     ConfigValidate {
         content: String,
+        #[serde(default)]
+        json: bool,
         #[serde(default)]
         repo_path: Option<String>,
     },
@@ -918,9 +948,24 @@ fn digest(v: &str) -> Result<String, CommandError> {
     Ok(v.trim().to_ascii_lowercase())
 }
 
-/// Sync resources are `linear`, `jira:<key>` or `github_project:<id>` style selectors.
+/// Forge resources carry a slash-delimited repository path, including GitLab subgroups.
 fn resource(v: &str) -> Result<String, CommandError> {
     let t = v.trim();
+    if let Some(path) = t.strip_prefix("repo:") {
+        let valid = path.len() <= 256
+            && path.contains('/')
+            && path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            });
+        return if valid {
+            Ok(t.to_owned())
+        } else {
+            Err(bad("invalid repository sync selector"))
+        };
+    }
     let ok = !t.is_empty()
         && t.len() <= MAX_ID
         && t.chars()
@@ -1491,6 +1536,43 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             );
             "provider.handoff.plan"
         }
+        DaemonOp::GovernanceDialGet => "governance.dial.get",
+        DaemonOp::GovernanceDialSet { value, surface } => {
+            if !(70..=100).contains(value) {
+                return Err(bad("autonomy must be between 70 and 100"));
+            }
+            m.insert("value".into(), json!(value));
+            put(&mut m, "surface", opt_id("surface", surface)?);
+            "governance.dial.set"
+        }
+        DaemonOp::RoutingOrderGet { role } => {
+            m.insert("role".into(), json!(id("role", role)?));
+            "provider.routing.chain.get"
+        }
+        DaemonOp::RoutingOrderSet {
+            orders,
+            threshold,
+            within_tier,
+            switch_back,
+            expected_revision,
+        } => {
+            if orders.is_empty() || orders.len() > 8 || !(50..=100).contains(threshold) {
+                return Err(bad("invalid fallback order or threshold"));
+            }
+            let mut chains = Vec::new();
+            for order in orders {
+                let role = id("role", &order.role)?;
+                if order.entries.is_empty() || order.entries.len() > 64 {
+                    return Err(bad("choose 1–64 models per role"));
+                }
+                chains.push(json!({"id": format!("desktop-{role}"), "scope": {"role":role}, "entries":order.entries,
+                    "policy":{"mode":if *within_tier {"auto_within_tier"} else {"auto_any_in_chain"}, "auto_return_on_recovery":switch_back, "preemptive_threshold_pct":threshold}}));
+            }
+            m.insert("chain".into(), chains.remove(0));
+            m.insert("additional_chains".into(), json!(chains));
+            m.insert("expected_revision".into(), json!(expected_revision));
+            "provider.routing.chain.set"
+        }
         DaemonOp::RoutingSimulate {
             role,
             task_type,
@@ -1563,12 +1645,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "config.layers"
         }
-        DaemonOp::ConfigValidate { content, repo_path } => {
+        DaemonOp::ConfigValidate {
+            content,
+            repo_path,
+            json,
+        } => {
             m.insert(
                 "content".into(),
                 json!(text("content", content, MAX_CONFIG)?),
             );
-            m.insert("format".into(), json!("toml"));
+            m.insert("format".into(), json!(if *json { "json" } else { "toml" }));
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "config.validate"
         }
@@ -2028,14 +2114,13 @@ where
     Ok((method, params))
 }
 
-/// Machine-code families tammad's Tamma AI and Saqr methods report in `data.code`; these are
-/// surfaced verbatim so the UI can show entitlement / retirement / pairing guidance. Everything
-/// else keeps the transport-level code.
-const SURFACED_CODE_FAMILIES: [&str; 8] = [
+/// Daemon error families surfaced to the UI for account, connector and pairing guidance.
+const SURFACED_CODE_FAMILIES: [&str; 9] = [
     "ENTITLEMENT.",
     "WORKFLOW.",
     "CELL.",
     "BRAIN.",
+    "CONNECTOR.",
     "PAIRING.",
     "DEVICE.",
     "REMOTE.",
@@ -2093,8 +2178,34 @@ mod tests {
     }
 
     #[test]
+    fn settings_requests_match_real_daemon_integration_inputs() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../../crates/tammad/tests/fixtures/desktop-settings.json"
+        ))
+        .unwrap();
+        for case in cases.as_object().unwrap().values() {
+            let (method, params) = plan(&op(case["op"].clone()).unwrap()).unwrap();
+            assert_eq!(method, case["method"]);
+            assert_eq!(params, case["params"]);
+        }
+    }
+
+    #[test]
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
+            (json!({"op":"governance_dial_get"}), "governance.dial.get"),
+            (
+                json!({"op":"governance_dial_set","value":80}),
+                "governance.dial.set",
+            ),
+            (
+                json!({"op":"routing_order_get","role":"implementer"}),
+                "provider.routing.chain.get",
+            ),
+            (
+                json!({"op":"routing_order_set","threshold":90,"within_tier":true,"switch_back":true,"expected_revision":0,"orders":[{"role":"implementer","entries":[{"instance_id":"a","model":"model"}]}]}),
+                "provider.routing.chain.set",
+            ),
             (
                 json!({"op":"orc_chat","project_id":"p","text":"hi"}),
                 "orc.chat",
@@ -2539,6 +2650,11 @@ mod tests {
         assert!(plan(&none).is_err());
         let kind = op(json!({"op": "document_list", "document_type": "novel"})).unwrap();
         assert!(plan(&kind).is_err(), "only the 17 typed kinds");
+        assert_eq!(
+            resource("repo:group/sub/repo").unwrap(),
+            "repo:group/sub/repo"
+        );
+        assert!(resource("repo:group/../repo").is_err());
         let sel = op(json!({"op": "connector_sync_run", "resource": "linear; rm -rf"})).unwrap();
         assert!(plan(&sel).is_err());
         let conn = op(json!({"op": "connector_account_list", "kind": "svn"})).unwrap();

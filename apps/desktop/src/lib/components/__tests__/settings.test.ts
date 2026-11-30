@@ -238,6 +238,33 @@ describe("Settings: one home, two levels", () => {
     expect(within(studio).queryByRole("textbox", { name: "Config TOML" })).toBeNull();
   });
 
+  it("autonomy has one control: Agents → Approvals no longer carries a second slider", async () => {
+    await renderShell();
+    ui.showSettings("agents", "approvals");
+    const studio = await screen.findByTestId("config-studio");
+    const approvals = await within(studio).findByRole("region", { name: "General" });
+    expect(within(approvals).getByRole("switch", { name: "Humans approve breaking changes" })).toBeInTheDocument();
+    // The draft slider is still in the DOM for the unpaged studio, but not shown or reachable here.
+    expect(within(approvals).queryByRole("slider")).toBeNull();
+    ui.setSettingsSection("agents", "autonomy");
+    expect(await screen.findByTestId("settings-dial-trigger")).toBeInTheDocument();
+  });
+
+  it("Connectors shows accounts a page at a time", async () => {
+    await renderShell();
+    ui.showSettings("connectors");
+    const view = await screen.findByTestId("connectors-view");
+    const pager = await within(view).findByTestId("connectors-pager");
+    const cards = () => within(view).queryAllByTestId(/^connector-/).filter((el) => el.tagName === "LI");
+    expect(cards().length).toBe(4);
+    const first = cards()[0]?.getAttribute("data-testid");
+    expect(within(pager).getByRole("button", { name: "Previous" })).toBeDisabled();
+    await userEvent.click(within(pager).getByRole("button", { name: "Next" }));
+    expect(cards().length).toBeGreaterThan(0);
+    expect(cards()[0]?.getAttribute("data-testid")).not.toBe(first);
+    expect(within(pager).getByRole("button", { name: "Previous" })).toBeEnabled();
+  });
+
   it("a provider account is two short tabs, not one long form", async () => {
     await renderShell();
     ui.showSettings("providers", "accounts");

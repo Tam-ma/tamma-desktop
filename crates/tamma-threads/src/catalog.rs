@@ -448,13 +448,23 @@ impl Threads {
             ));
         }
         let repo = repo_of(p.repo_path.as_ref())?;
+        let mut edits = Vec::new();
+        if p.path == "config.studio" {
+            if let Some(value) = p.value.get("autonomy") {
+                edits.push(Edit {
+                    path: "config.autonomy".into(),
+                    value: Some(value.clone()),
+                });
+            }
+        }
+        edits.push(Edit {
+            path: p.path,
+            value: Some(p.value),
+        });
         self.apply(
             repo.as_deref(),
             p.scope.as_deref(),
-            vec![Edit {
-                path: p.path,
-                value: Some(p.value),
-            }],
+            edits,
             p.expected_generation,
         )
     }

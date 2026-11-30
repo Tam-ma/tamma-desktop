@@ -34,7 +34,7 @@
     type WorkDocument,
   } from "../../connectors/model";
   import { i18n } from "../../i18n/i18n.svelte";
-  import type { DaemonOp } from "../../ipc/daemon-ops";
+  import { arr, obj, type DaemonOp } from "../../ipc/daemon-ops";
   import { redactSecrets } from "../../redact";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -50,9 +50,22 @@
   // -- accounts -------------------------------------------------------------------
   let accounts = $state<ConnectorAccount[] | null>(null);
   let accountsError = $state<string | null>(null);
+  /** Accounts show a few at a time so the page fits one window (visual system §5.5). */
+  const ACCOUNTS_PER_PAGE = 4;
+  let accountPage = $state(0);
+  const accountPages = $derived(Math.max(1, Math.ceil((accounts?.length ?? 0) / ACCOUNTS_PER_PAGE)));
+  const accountPageIndex = $derived(Math.min(accountPage, accountPages - 1));
+  const shownAccounts = $derived((accounts ?? []).slice(accountPageIndex * ACCOUNTS_PER_PAGE, (accountPageIndex + 1) * ACCOUNTS_PER_PAGE));
   let statuses = $state<Record<string, AccountStatus>>({});
   let probing = $state<string | null>(null);
   let syncing = $state<string | null>(null);
+  let initialResources = $state<Record<string, string>>({});
+
+  function resourceHint(account: ConnectorAccount): string {
+    if (account.kind === "jira") return "jira_project:KEY";
+    if (account.kind === "github_projects") return "github_project:PROJECT_ID";
+    return "repo:owner/repository";
+  }
 
   async function loadAccounts(): Promise<void> {
     accountsError = null;
@@ -74,14 +87,29 @@
       if (probe) probing = null;
     }
   }
-  async function syncNow(resource: string, accountId: string): Promise<void> {
-    syncing = resource;
+  function syncError(code: unknown, provider: string, fallback: string): string {
+    if (code === "CONNECTOR.OFFLINE") return i18n.t("connectors.unreachable", { provider });
+    if (code === "CONNECTOR.AUTH.EXPIRED") return i18n.t("connectors.reconnect", { provider });
+    if (code === "CONNECTOR.THROTTLED") return i18n.t("connectors.throttled", { provider });
+    return fallback;
+  }
+  async function syncNow(resource: string, account: ConnectorAccount): Promise<void> {
+    const provider = i18n.t(`connectors.kind.${account.kind}`);
+    syncing = account.id;
     try {
-      await call({ op: "connector_sync_run", resource, account_id: accountId });
-      await loadStatus(accountId, false);
-      announcer.announce("transport", { state: i18n.t("connectors.synced", { resource }) });
+      const report = obj(await call({ op: "connector_sync_run", resource, account_id: account.id }));
+      await loadStatus(account.id, false);
+      if (report["partial"] === true) {
+        const first = obj(arr(report["errors"])[0]);
+        ui.notice = { level: "error", message: syncError(first["code"], provider, i18n.t("connectors.partial", { resource })) };
+        return;
+      }
+      const count = report["changed"];
+      const result = typeof count === "number" ? i18n.t("connectors.changed", { resource, count }) : i18n.t("connectors.synced", { resource });
+      ui.notice = { level: "info", message: result };
+      announcer.announce("transport", { state: result });
     } catch (e) {
-      ui.notice = { level: "error", message: message(e) };
+      ui.notice = { level: "error", message: syncError(obj(e)["code"], provider, message(e)) };
     } finally {
       syncing = null;
     }
@@ -185,7 +213,7 @@
   const DEST_ICON: Record<PublishDestination, IconName> = { linear: "ticket", reading_room: "book", forge: "branch" };
 </script>
 
-<div class="mx-auto flex max-w-5xl flex-col gap-4 p-5" data-testid="connectors-view">
+<div class="mx-auto flex max-w-5xl flex-col gap-3 px-6 pb-6" data-testid="connectors-view">
   <div class="seg self-start" role="tablist" aria-label={i18n.t("connectors.tabs")}>
     {#each TABS as t (t.id)}
       <button type="button" role="tab" aria-selected={tab === t.id} onclick={() => (tab = t.id)} data-testid="connectors-tab-{t.id}"><Icon name={t.icon} size={13} />{i18n.t(`connectors.tab.${t.id}`)}</button>
@@ -200,7 +228,7 @@
         <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>
       {:else}
         <ul class="flex flex-col gap-2">
-          {#each accounts as a (a.id)}
+          {#each shownAccounts as a (a.id)}
             {@const st = statuses[a.id] ?? null}
             {@const h = healthOf(a, st)}
             <li class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-{a.id}" data-health={h}>
@@ -211,13 +239,19 @@
                 <span class="ms-auto flex items-center gap-1 {HEALTH[h].cls}"><Icon name={HEALTH[h].icon} size={13} />{i18n.t(`connectors.health.${h}`)}</span>
               </div>
               {#if !a.writable}<p class="text-2xs text-muted">{i18n.t("connectors.readOnly", { reason: a.writeReason ?? "—" })}</p>{/if}
-              {#if st?.probe && !st.probe.ok}<p class="text-2xs text-danger">{st.probe.reason}</p>{/if}
+              {#if st?.probe && !st.probe.ok}<p class="text-2xs text-danger">{syncError(st.probe.code, i18n.t(`connectors.kind.${a.kind}`), st.probe.reason ?? "")}</p>{/if}
               {#if st}
                 <div class="flex flex-wrap items-center gap-2 text-2xs text-muted">
+                  {#if st.sync.length === 0}
+                    {#if a.kind !== "linear"}
+                      <input class="field !h-7 !w-56" aria-label={i18n.t("connectors.resource")} placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
+                    {/if}
+                    <button type="button" class="btn btn-sm btn-ghost" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                  {/if}
                   {#each st.sync as c (c.resource)}
                     <span class="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 {c.stale ? 'text-warn' : ''}">
                       <span class="font-mono">{c.resource}</span>· {c.syncedAt ? i18n.t("connectors.syncedAt", { time: i18n.time(c.syncedAt) }) : i18n.t("connectors.neverSynced")}
-                      <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing === c.resource} onclick={() => void syncNow(c.resource, a.id)}>{syncing === c.resource ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                      <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing !== null} onclick={() => void syncNow(c.resource, a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
                     </span>
                   {/each}
                   {#if st.budget}<span>{i18n.t("connectors.budget", { remaining: st.budget.remaining, limit: st.budget.limit })}</span>{/if}
@@ -234,6 +268,13 @@
             </li>
           {/each}
         </ul>
+        {#if accountPages > 1}
+          <nav class="flex items-center justify-end gap-2 text-xs text-muted" aria-label={i18n.t("connectors.accounts.title")} data-testid="connectors-pager">
+            <span class="tabular-nums" aria-live="polite">{accountPageIndex * ACCOUNTS_PER_PAGE + 1}–{Math.min((accountPageIndex + 1) * ACCOUNTS_PER_PAGE, accounts.length)} / {accounts.length}</span>
+            <button type="button" class="icon-btn" aria-label={i18n.t("common.previous")} disabled={accountPageIndex === 0} onclick={() => (accountPage = accountPageIndex - 1)}><Icon name="chevronRight" size={14} class="rotate-180 rtl:rotate-0" /></button>
+            <button type="button" class="icon-btn" aria-label={i18n.t("common.next")} disabled={accountPageIndex >= accountPages - 1} onclick={() => (accountPage = accountPageIndex + 1)}><Icon name="chevronRight" size={14} class="rtl:rotate-180" /></button>
+          </nav>
+        {/if}
       {/if}
     </section>
   {:else if tab === "stacks"}

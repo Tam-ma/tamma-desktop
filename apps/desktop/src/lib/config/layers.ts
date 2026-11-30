@@ -103,11 +103,11 @@ export function normalizeProvenance(raw: unknown): Provenance {
 
 /** Fields shown with provenance badges in Simple mode (dotted catalog keys). */
 export const PROVENANCE_FIELDS: readonly { path: string; label: string }[] = [
-  { path: "autonomy", label: "Autonomy" },
-  { path: "switching.failover_at_pct", label: "Failover at" },
-  { path: "switching.auto_return_on_recovery", label: "Auto switch-back" },
-  { path: "review.min_reviewers", label: "Min reviewers" },
-  { path: "routing.default", label: "Default route" },
+  { path: "config.autonomy", label: "Autonomy" },
+  { path: "config.studio.switching.failoverAtPct", label: "Switch to a different provider at" },
+  { path: "config.studio.switching.autoReturnOnRecovery", label: "Return from a different provider" },
+  { path: "config.studio.review.minApprovals", label: "Min reviewers" },
+  { path: "config.studio.preset", label: "Preset" },
 ];
 
 /** Diagnostics grouped by line (for the Power TOML gutter). */
