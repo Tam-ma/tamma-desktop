@@ -257,6 +257,15 @@ export class DemoOps {
               cross_project: this.localConfig.get("agents.messaging.cross_project") ?? false,
             },
           },
+          remote: {
+            lan: {
+              enabled: this.localConfig.get("remote.lan.enabled") ?? false,
+            },
+            relay: {
+              enabled: this.localConfig.get("remote.relay.enabled") ?? false,
+              url: this.localConfig.get("remote.relay.url") ?? "",
+            },
+          },
         };
         return {
           digest: "sha256:demo",
@@ -335,6 +344,52 @@ export class DemoOps {
       case "browser_profile_delete":
         // Kernel-verified consent needs the live tammad and this Desktop as its consent surface.
         throw new TransportError("CONSENT.UNAVAILABLE", "native consent actions need a live tammad");
+      case "saqr_status":
+      case "remote_status":
+        return {
+          protocol: 1,
+          hostId: "host_test",
+          signingFingerprint: "",
+          noiseFingerprint: "",
+          routes: [],
+          activeRoute: null,
+          routeGeneration: 0,
+          sessions: 0,
+          devices: { active: 0, revoked: 0, repairRequired: 0, pending: 0 },
+          remotePty: false,
+        };
+      case "remote_config_get":
+        return {
+          lan: {
+            enabled: this.localConfig.get("remote.lan.enabled") ?? false,
+            bind: "0.0.0.0",
+            port: 47321,
+          },
+          relay: {
+            enabled: this.localConfig.get("remote.relay.enabled") ?? false,
+            url: this.localConfig.get("remote.relay.url") ?? "https://tamma-relay.tamma.workers.dev",
+          },
+        };
+      case "remote_config_set":
+        this.localConfig.set("remote.lan.enabled", op.lan_enabled);
+        this.localConfig.set("remote.relay.enabled", op.relay_enabled);
+        if (op.relay_url !== undefined) this.localConfig.set("remote.relay.url", op.relay_url);
+        return {
+          lan: { enabled: op.lan_enabled, bind: op.lan_bind ?? "0.0.0.0", port: op.lan_port ?? 47321 },
+          relay: { enabled: op.relay_enabled, url: op.relay_url ?? "https://tamma-relay.tamma.workers.dev" },
+        };
+      case "saqr_host_bundle":
+        throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");
+      case "device_pair_start":
+        throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");
+      case "device_pair_pending":
+        return { pending: [] };
+      case "device_pair_approve":
+      case "device_pair_reject":
+      case "device_revoke":
+        throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");
+      case "device_list":
+        return { devices: [] };
     }
   }
 

@@ -3,6 +3,7 @@
 mod brain;
 pub mod codec;
 mod connectors;
+pub(crate) mod gateway;
 mod health;
 mod lawh;
 mod native;

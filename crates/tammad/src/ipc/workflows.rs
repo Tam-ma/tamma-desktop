@@ -48,7 +48,12 @@ fn rpc_error(e: WorkflowError) -> RpcError {
     }
 }
 
-fn call(wf: &Workflows, principal: &str, method: &str, raw: Value) -> Result<Value, WorkflowError> {
+pub(super) fn call(
+    wf: &Workflows,
+    principal: &str,
+    method: &str,
+    raw: Value,
+) -> Result<Value, WorkflowError> {
     match method {
         "document.register" => wf.document_register(raw),
         "document.validate" => wf.document_validate(raw),

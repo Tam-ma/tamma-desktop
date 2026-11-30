@@ -99,4 +99,31 @@ object TammaIcons {
         moveTo(10.5f, 4f); arcTo(6.5f, 6.5f, 0f, true, true, 10.49f, 4f)
         moveTo(15.5f, 15.5f); lineTo(20f, 20f)
     }
+
+    val Plus: ImageVector = icon("Plus") {
+        moveTo(12f, 5f); lineTo(12f, 19f)
+        moveTo(5f, 12f); lineTo(19f, 12f)
+    }
+
+    val ChevronRight: ImageVector = icon("ChevronRight", autoMirror = true) {
+        moveTo(9f, 6f); lineTo(15f, 12f); lineTo(9f, 18f)
+    }
+
+    val ChevronDown: ImageVector = icon("ChevronDown") {
+        moveTo(6f, 9f); lineTo(12f, 15f); lineTo(18f, 9f)
+    }
+
+    val MoreHoriz: ImageVector = icon("MoreHoriz") {
+        moveTo(6f, 12f); lineTo(6.01f, 12f)
+        moveTo(12f, 12f); lineTo(12.01f, 12f)
+        moveTo(18f, 12f); lineTo(18.01f, 12f)
+    }
+
+    /** Diff document: +/- change summary (never a terminal glyph). */
+    val Diff: ImageVector = icon("Diff") {
+        moveTo(5f, 4f); lineTo(19f, 4f); lineTo(19f, 20f); lineTo(5f, 20f); close()
+        moveTo(12f, 8f); lineTo(12f, 12f)
+        moveTo(10f, 10f); lineTo(14f, 10f)
+        moveTo(10f, 15.5f); lineTo(14f, 15.5f)
+    }
 }

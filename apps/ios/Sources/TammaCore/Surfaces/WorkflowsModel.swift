@@ -75,6 +75,8 @@ public final class WorkflowsModel {
     public private(set) var diffs: [String: TurnDiff] = [:]
     public var selectedWorkflowId: String?
     /// Diff reader position, preserved across size-class changes.
+    public var collapsedFiles: Set<String> = []
+    public var viewedFiles: Set<String> = []
     public var pageIndex = 0
     public var scrollAnchor: String?
     /// Stop is live-only and always confirmed.
@@ -86,6 +88,9 @@ public final class WorkflowsModel {
         self.workflows = workflows
         for d in diffs { self.diffs[d.workflowId] = d }
     }
+
+    public var stopThread: ((String, String) throws -> Void)?
+    public func replace(_ rows: [Workflow]) { workflows = rows }
 
     public func upsert(_ workflow: Workflow) {
         if let i = workflows.firstIndex(where: { $0.id == workflow.id }) { workflows[i] = workflow } else { workflows.append(workflow) }
@@ -113,6 +118,8 @@ public final class WorkflowsModel {
     public func confirmStop() throws -> String? {
         guard stopConfirmation != nil else { return nil }
         defer { stopConfirmation = nil }
-        return try outbox.sendLive(method: "orc.stop")
+        let command = try outbox.sendLive(method: "orc.stop")
+        if let workflow = stopConfirmation { try stopThread?(workflow, command) }
+        return command
     }
 }

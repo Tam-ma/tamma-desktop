@@ -22,6 +22,10 @@ tamma-saqr.workspace = true
 tamma-computer-use.workspace = true
 tamma-brain-client.workspace = true
 bytes.workspace = true
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+if-addrs = "0.14"
+mdns-sd = "0.17"
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
