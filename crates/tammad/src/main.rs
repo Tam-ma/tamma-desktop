@@ -33,6 +33,7 @@ struct Args {
     log_stderr: bool,
     consent_executable: Option<PathBuf>,
     version: bool,
+    desktop_child: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -54,6 +55,7 @@ fn parse_args_from(
         log_stderr: false,
         consent_executable: None,
         version: false,
+        desktop_child: false,
     };
     let mut flag_consent = None;
     let mut it = argv.into_iter();
@@ -70,6 +72,7 @@ fn parse_args_from(
             a if a.starts_with("--consent-executable=") => {
                 flag_consent = Some(PathBuf::from(&a["--consent-executable=".len()..]));
             }
+            "--desktop-child" => args.desktop_child = true,
             "--log-stderr" => args.log_stderr = true,
             "-h" | "--help" => return Err(String::new()),
             "-V" | "--version" => args.version = true,
@@ -132,7 +135,7 @@ fn main() -> ExitCode {
             }
             let config =
                 DaemonConfig::new(root).with_native_consent_executable(args.consent_executable);
-            runtime.block_on(run(config))
+            runtime.block_on(run(config, args.desktop_child))
         }
     }
 }
@@ -211,7 +214,7 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run(config: DaemonConfig) -> ExitCode {
+async fn run(config: DaemonConfig, desktop_child: bool) -> ExitCode {
     let root = config.state_root.clone();
     let daemon = match tammad::start(config).await {
         Ok(d) => d,
@@ -233,7 +236,18 @@ async fn run(config: DaemonConfig) -> ExitCode {
         _ = shutdown_signal() => token.cancel(),
         _ = token.cancelled() => {}
     }
-    daemon.wait().await;
+    if desktop_child {
+        // After a desktop relaunch there is no child handle. Bound our own
+        // drain here so the desktop never needs to signal a numeric PID.
+        if tokio::time::timeout(Duration::from_secs(15), daemon.wait())
+            .await
+            .is_err()
+        {
+            std::process::exit(i32::from(EXIT_SOFTWARE));
+        }
+    } else {
+        daemon.wait().await;
+    }
     ExitCode::SUCCESS
 }
 

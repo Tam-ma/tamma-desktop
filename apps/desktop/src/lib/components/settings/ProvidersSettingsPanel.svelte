@@ -265,9 +265,9 @@
     >
       <Icon name="alert" size={16} class="shrink-0 text-warn" />
       <div class="min-w-0 flex-1">
-        <p class="font-semibold text-fg">Local daemon (tammad) is offline</p>
+        <p class="font-semibold text-fg">The background service is offline</p>
         <p class="text-muted">
-          {daemon.state.live?.reason ?? "Reconnect tammad to add, edit, or sign in to providers."}
+          Reconnect to add, edit, or sign in to providers.
         </p>
       </div>
       <button

@@ -13,7 +13,7 @@
   import Icon from "./lib/components/primitives/Icon.svelte";
   import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
   import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
-  import StopDaemonDialog from "./lib/components/shell/StopDaemonDialog.svelte";
+  import QuitDialog from "./lib/components/shell/QuitDialog.svelte";
   import LiveRegion from "./lib/components/a11y/LiveRegion.svelte";
   import ActionHistoryDrawer from "./lib/components/status/ActionHistoryDrawer.svelte";
   import StatusBar from "./lib/components/status/StatusBar.svelte";
@@ -59,8 +59,15 @@
     };
   });
 
+  import { requestQuit } from "./lib/shell/quit";
+
   function onKeydown(e: KeyboardEvent): void {
     if (e.defaultPrevented) return;
+    if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "q") {
+      e.preventDefault();
+      if (!e.repeat) void requestQuit();
+      return;
+    }
     const action = ui.keys.resolve(e, isMac);
     if (!action) return;
     e.preventDefault();
@@ -108,5 +115,5 @@
 <UndoChip />
 <ActionHistoryDrawer />
 <CommandPalette />
-<StopDaemonDialog />
+<QuitDialog />
 <NewWorkflowConfirm />

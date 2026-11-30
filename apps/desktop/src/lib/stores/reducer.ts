@@ -52,6 +52,8 @@ export type RightTab = "lawh" | "browser" | "simulator" | "diff";
 
 export type Effect =
   | { type: "attention"; tab: RightTab }
+  | { type: "quit_prompt"; count: number }
+  | { type: "thread"; id: string }
   | { type: "menu"; action: MenuAction }
   | { type: "route"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { type: "notice"; level: "info" | "error"; message: string }
@@ -550,6 +552,12 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     case "shell.deep_link_rejected":
       effects.push({ type: "notice", level: "error", message: `Link rejected: ${event.message}` });
       return;
+    case "shell.quit_prompt":
+      effects.push({type: "quit_prompt", count: event.count});
+      break;
+    case "shell.thread":
+      effects.push({type: "thread", id: event.id});
+      break;
     case "shell.menu":
       effects.push({ type: "menu", action: event.action });
       return;

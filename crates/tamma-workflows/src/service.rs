@@ -250,6 +250,17 @@ impl Workflows {
     }
 
     /// Runs a read-only closure against the connection.
+    /// Number of active executions for the desktop quit decision.
+    pub fn running_workflow_count(&self) -> Result<u64> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM workflows WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = lock(&self.conn);
         f(&conn)

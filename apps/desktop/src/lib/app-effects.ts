@@ -4,6 +4,8 @@
  * wiring is unit-testable and registered exactly once.
  */
 import type { DaemonStore } from "./stores/daemon.svelte";
+import { openThread } from "./threads/navigate";
+import { newWorkflow } from "./shell/quit";
 import type { Effect } from "./stores/reducer";
 import type { UiStore } from "./stores/ui.svelte";
 import { applyWorkflowRoute, openInTerminal } from "./shell/actions";
@@ -29,6 +31,12 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       ui.policyToast = running.length ? { change: effect.change, workflows: running } : null;
       return;
     }
+    case "quit_prompt":
+      ui.quitCount = effect.count;
+      return;
+    case "thread":
+      openThread(effect.id);
+      return;
     case "menu":
       switch (effect.action) {
         case "command_palette":
@@ -40,11 +48,8 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
         case "inbox":
           ui.view = "inbox";
           return;
-        case "stop_daemon":
-          ui.stopDaemonOpen = true;
-          return;
         case "new_workflow":
-          ui.notice = { level: "info", message: "Type your request in the orc composer to start a workflow." };
+          newWorkflow();
           return;
         case "open_in_terminal": {
           const id = daemon.state.activeProjectId;

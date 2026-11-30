@@ -133,7 +133,7 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
       status: "running",
       lines: [
         { id: "a-1", who: "tool", text: "cargo test — 31 passed", at: t(25) },
-        { id: "a-2", who: "agent", text: "Wiring tray menu: Quit UI vs Stop daemon are separate items.", at: t(5) },
+        { id: "a-2", who: "agent", text: "Adding Quit Tamma to the tray menu.", at: t(5) },
       ],
     },
     {

@@ -123,6 +123,7 @@
   {/if}
   <div class="rounded-xl border border-border bg-surface focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15">
   <textarea
+    id="workflow-composer"
     class="block max-h-40 min-h-14 w-full resize-none rounded-t-xl bg-transparent px-3 pt-2.5 pb-1 text-sm placeholder:text-faint focus:outline-none"
     {placeholder}
     aria-label="Message orc"

@@ -6,6 +6,16 @@
  * decision / escalation / error, which always speak.
  */
 export const en = {
+  "app.quit": "Quit Tamma",
+  "app.confirm": "Quit",
+  "app.background": "Keep running in background",
+  "app.one": "1 agent is still working.",
+  "app.many": "{count} agents are still working.",
+  "app.unknown": "Tamma could not check whether agents are still working.",
+  "app.keepOnClose": "Keep running when the window is closed",
+  "app.settingError": "Could not save this setting.",
+  "app.open": "Open Tamma",
+  "app.new": "New workflow",
   "common.dismiss": "Dismiss",
   "common.close": "Close",
   "common.cancel": "Cancel",
