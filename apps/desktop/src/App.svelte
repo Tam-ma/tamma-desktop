@@ -2,6 +2,11 @@
   Locked 4-zone focus-first layout (DESKTOP-UI-UX-DESIGN §2):
   Left Nav (⌘B, 0 px when hidden) · Center orc canvas (+ bottom dock ⌘J) ·
   Right pane (⌘⇧B). Zen (⌘\) hides left + right + bottom together.
+
+  The sidebar runs the full window height; the title bar (the window's only
+  top row — the OS title bar is off) spans the centre and right zones, so the
+  window buttons always sit in the window's top corner
+  (DESKTOP-VISUAL-SYSTEM §6).
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -14,6 +19,7 @@
   import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
   import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
   import StopDaemonDialog from "./lib/components/shell/StopDaemonDialog.svelte";
+  import TitleBar from "./lib/components/shell/TitleBar.svelte";
   import LiveRegion from "./lib/components/a11y/LiveRegion.svelte";
   import ActionHistoryDrawer from "./lib/components/status/ActionHistoryDrawer.svelte";
   import StatusBar from "./lib/components/status/StatusBar.svelte";
@@ -25,10 +31,12 @@
   import { isMacPlatform } from "./lib/keybindings";
   import { daemon } from "./lib/stores/daemon.svelte";
   import { LOCKED_SIZES, ui } from "./lib/stores/ui.svelte";
+  import { nativeWindowController, windowChrome, type WindowController } from "./lib/shell/window-chrome.svelte";
 
   // `firstRun` is passed only by the real entry point (main.ts): the welcome
   // flow opens until it has been finished or skipped once (D6-1 AC1).
-  let { transport = undefined, firstRun = false }: { transport?: Transport; firstRun?: boolean } = $props();
+  // `chrome` lets tests and the screenshot harness stand in for the native window.
+  let { transport = undefined, firstRun = false, chrome = undefined }: { transport?: Transport; firstRun?: boolean; chrome?: WindowController } = $props();
 
   let innerWidth = $state(1440);
   let innerHeight = $state(900);
@@ -37,11 +45,15 @@
   // Locked px defaults expressed as percentages of the current window.
   const pct = (px: number) => Math.min(45, Math.max(8, (px / Math.max(innerWidth, 1)) * 100));
   const leftPct = $derived(pct(LOCKED_SIZES.leftPx));
-  const rightPct = $derived(pct(LOCKED_SIZES.rightPx));
-  const centerMinPct = $derived(Math.min(80, (LOCKED_SIZES.centerMinPx / Math.max(innerWidth, 1)) * 100));
+  // The centre and right zones share the width left over by the sidebar.
+  const mainWidth = $derived(Math.max(innerWidth - (ui.showLeft ? LOCKED_SIZES.leftPx : 0), 1));
+  const rightPct = $derived(Math.min(45, Math.max(8, (LOCKED_SIZES.rightPx / mainWidth) * 100)));
+  const centerMinPct = $derived(Math.min(80, (LOCKED_SIZES.centerMinPx / mainWidth) * 100));
+  const mainMinPct = $derived(Math.min(80, (LOCKED_SIZES.centerMinPx / Math.max(innerWidth, 1)) * 100));
 
   onMount(() => {
     const offEffects = wireEffects(daemon, ui);
+    const offChrome = windowChrome.attach(chrome ?? nativeWindowController());
     i18n.apply();
     if (firstRun) {
       let storage: Storage | null = null;
@@ -55,6 +67,7 @@
     void daemon.start(transport ?? selectTransport());
     return () => {
       offEffects();
+      offChrome();
       daemon.stop();
     };
   });
@@ -70,7 +83,7 @@
 
 <svelte:window bind:innerWidth bind:innerHeight onkeydown={onKeydown} />
 
-<div class="flex h-full flex-col" data-testid="app-shell" data-zen={ui.zen}>
+<div class="flex h-full flex-col" data-testid="app-shell" data-zen={ui.zen} data-platform={windowChrome.platform}>
   <div class="min-h-0 flex-1">
     <PaneGroup direction="horizontal">
       {#if ui.showLeft}
@@ -79,15 +92,24 @@
         </Pane>
         <PaneResizer />
       {/if}
-      <Pane id="zone-center" order={2} minSize={centerMinPct}>
-        <CenterCanvas heightPx={innerHeight} />
+      <Pane id="zone-main" order={2} minSize={mainMinPct}>
+        <div class="flex h-full min-h-0 min-w-0 flex-col">
+          <TitleBar />
+          <div class="min-h-0 flex-1">
+            <PaneGroup direction="horizontal">
+              <Pane id="zone-center" order={1} minSize={centerMinPct}>
+                <CenterCanvas heightPx={innerHeight} />
+              </Pane>
+              {#if ui.showRight}
+                <PaneResizer />
+                <Pane id="zone-right" order={2} defaultSize={rightPct} minSize={15} maxSize={55}>
+                  <div class="h-full" data-focus-region="right" aria-label="Right inspector" role="region" tabindex="-1"><RightPane /></div>
+                </Pane>
+              {/if}
+            </PaneGroup>
+          </div>
+        </div>
       </Pane>
-      {#if ui.showRight}
-        <PaneResizer />
-        <Pane id="zone-right" order={3} defaultSize={rightPct} minSize={15} maxSize={55}>
-          <div class="h-full" data-focus-region="right" aria-label="Right inspector" role="region" tabindex="-1"><RightPane /></div>
-        </Pane>
-      {/if}
     </PaneGroup>
   </div>
 
@@ -95,11 +117,11 @@
 
   {#if ui.notice}
     <div
-      class="fixed end-4 bottom-10 z-50 flex max-w-sm items-start gap-2 rounded-lg border px-3 py-2.5 text-xs shadow-xl {ui.notice.level === 'error' ? 'border-danger/50 bg-surface text-danger' : 'border-line bg-surface'}"
+      class="pop-surface fixed end-4 bottom-10 z-50 flex max-w-sm items-start gap-2 px-3 py-2.5 text-xs {ui.notice.level === 'error' ? 'text-danger' : ''}"
       role={ui.notice.level === "error" ? "alert" : "status"}
     >
       <span class="flex-1">{ui.notice.message}</span>
-      <button type="button" class="-m-1 flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-2 hover:text-fg" aria-label="Dismiss" onclick={() => (ui.notice = null)}><Icon name="x" size={14} /></button>
+      <button type="button" class="icon-btn -m-1 !size-6" aria-label="Dismiss" onclick={() => (ui.notice = null)}><Icon name="x" size={14} /></button>
     </div>
   {/if}
 </div>

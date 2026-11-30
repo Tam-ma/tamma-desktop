@@ -1,14 +1,16 @@
 <!--
-  Left Navigation, Quiet Studio (⌘B collapses to 0 px — the parent simply
-  stops rendering it, so no icon rail remains). Jump bar (⌘K), Scratch,
-  Active Projects (one main orc thread each), the manually flagged Completed
-  section and the 4 global-view buttons in the bottom bar (19 px stroke icons).
+  Sidebar (visual system §5.1). ⌘B collapses it to 0 px — the parent simply
+  stops rendering it, so no icon rail remains. Top to bottom: a header that is
+  part of the window's title-bar row (drag region; on macOS it leaves room for
+  the traffic lights), search (⌘K), Scratch, projects, the manually flagged
+  Completed section and the app-level destinations pinned at the bottom.
 -->
 <script lang="ts">
   import { Collapsible } from "bits-ui";
   import { SHORTCUT_LABELS } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { windowChrome } from "../../shell/window-chrome.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import ProjectRow from "./ProjectRow.svelte";
 
@@ -27,7 +29,7 @@
     {
       id: "providers-settings",
       label: "Providers",
-      title: "Manage your local providers",
+      title: "The AI accounts Tamma works through",
       icon: "cpu",
       badge: 0,
       active: inSettings && ui.settingsSection === "providers",
@@ -45,7 +47,7 @@
     {
       id: "tasks",
       label: "Tasks",
-      title: "Tasks · Linear / GitHub / Jira",
+      title: "Tasks from Linear, GitHub and Jira",
       icon: "tasks",
       badge: 0,
       active: ui.view === "tasks",
@@ -54,7 +56,7 @@
     {
       id: "inbox",
       label: "Reading",
-      title: "Reading Room inbox",
+      title: "Decisions waiting for you",
       icon: "book",
       badge: daemon.pendingDecisions.length,
       active: ui.view === "inbox",
@@ -63,7 +65,7 @@
     {
       id: "settings",
       label: "Settings",
-      title: "Settings · Providers, Routing, Appearance & Keybindings",
+      title: "Settings",
       icon: "settings",
       badge: daemon.pendingProposals.length,
       active: inSettings && ui.settingsSection !== "providers",
@@ -74,24 +76,35 @@
 </script>
 
 <nav class="flex h-full min-h-0 flex-col bg-chrome" aria-label="Projects" data-testid="left-nav">
-  <div class="shrink-0 px-2.5 pt-2.5 pb-1">
+  <div class="flex shrink-0 items-center gap-2 pe-1.5 {windowChrome.trafficLights ? '' : 'ps-3.5'}" style:height="var(--titlebar-height)" data-testid="sidebar-header" data-tauri-drag-region>
+    {#if windowChrome.trafficLights}
+      <span class="shrink-0 self-stretch" style:width="var(--traffic-light-inset)" data-testid="traffic-light-inset" data-tauri-drag-region></span>
+    {:else}
+      <span class="text-[13px] font-semibold tracking-tight" data-tauri-drag-region>Tamma</span>
+    {/if}
+    <span class="flex-1 self-stretch" data-tauri-drag-region></span>
+    <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Hide sidebar · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>
+  </div>
+
+  <div class="shrink-0 px-2 pb-1">
     <button
       type="button"
-      class="flex h-[30px] w-full items-center gap-2 rounded-lg border border-line bg-surface-2 pr-1.5 pl-2.5 text-[13px] text-faint transition-colors hover:border-border hover:text-muted"
+      class="nav-row !text-faint hover:!text-fg"
       onclick={() => (ui.paletteOpen = true)}
       aria-label="Jump to project, thread or command ({SHORTCUT_LABELS.openPalette})"
     >
-      <Icon name="search" size={14} />
-      <span class="flex-1 text-left">Jump to…</span>
+      <Icon name="search" size={15} />
+      <span class="flex-1 text-start">Search</span>
       <span class="kbd">{SHORTCUT_LABELS.openPalette}</span>
     </button>
   </div>
 
-  <div class="min-h-0 flex-1 overflow-y-auto px-2 pt-1.5 pb-2.5">
+  <div class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
     {#if daemon.scratch}
       <button
         type="button"
-        class="flex h-[30px] w-full items-center gap-[9px] rounded-[7px] px-2 text-left text-[13px] transition-colors {scratchActive ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'}"
+        class="nav-row"
+        data-active={scratchActive}
         aria-current={scratchActive ? "page" : undefined}
         onclick={() => {
           if (daemon.scratch) daemon.selectProject(daemon.scratch.id);
@@ -100,25 +113,25 @@
       >
         <Icon name="circleDashed" size={15} />
         <span class="font-medium">Scratch</span>
-        <span class="ml-auto text-2xs text-faint">no repo</span>
+        <span class="ms-auto text-2xs text-faint">no project</span>
       </button>
     {/if}
 
-    <h2 class="eyebrow mt-3.5 flex h-7 items-center gap-1.5 px-2">
-      Active projects <span class="font-medium text-dim tabular-nums">{daemon.activeProjects.length}</span>
+    <h2 class="eyebrow mt-4 flex h-7 items-center gap-1.5 px-2">
+      Projects <span class="text-dim tabular-nums">{daemon.activeProjects.length}</span>
     </h2>
     <ul class="space-y-px">
       {#each daemon.activeProjects as project (project.id)}
         <ProjectRow {project} />
       {:else}
         <li class="px-2 py-1.5 text-xs text-dim">
-          {daemon.isLive ? "No projects in tammad yet — start one from the orc composer or the CLI." : "No active projects."}
+          {daemon.isLive ? "No projects yet. Start one from the message box or the command line." : "No active projects."}
         </li>
       {/each}
     </ul>
 
-    <Collapsible.Root open={ui.completedOpen} onOpenChange={(o) => ui.setCompletedOpen(o)} class="mt-3.5">
-      <Collapsible.Trigger class="eyebrow flex h-7 w-full items-center gap-1.5 rounded-md px-2 hover:text-muted">
+    <Collapsible.Root open={ui.completedOpen} onOpenChange={(o) => ui.setCompletedOpen(o)} class="mt-4">
+      <Collapsible.Trigger class="eyebrow flex h-7 w-full items-center gap-1.5 rounded-control px-2 transition-colors hover:text-fg">
         <Icon name="chevronRight" size={12} class="transition-transform duration-200 {ui.completedOpen ? 'rotate-90' : ''}" />
         Completed ({daemon.completedProjects.length})
       </Collapsible.Trigger>
@@ -127,18 +140,18 @@
           {#each daemon.completedProjects as project (project.id)}
             <ProjectRow {project} />
           {:else}
-            <li class="px-2 py-1.5 text-xs text-dim">Flag a project as completed to file it here.</li>
+            <li class="px-2 py-1.5 text-xs text-dim">Mark a project as completed to file it here.</li>
           {/each}
         </ul>
       </Collapsible.Content>
     </Collapsible.Root>
   </div>
 
-  <div class="flex shrink-0 flex-col gap-0.5 border-t border-line px-2 py-2" role="toolbar" aria-label="Global views">
+  <div class="flex shrink-0 flex-col gap-px border-t border-line px-2 py-2" role="toolbar" aria-label="Global views">
     {#each utilities as u (u.id)}
       <button
         type="button"
-        class="nb-row"
+        class="nav-row"
         data-active={u.active}
         aria-pressed={u.active}
         title={u.title}
@@ -148,48 +161,9 @@
         <Icon name={u.icon} size={15} stroke={1.75} />
         <span class="min-w-0 flex-1 truncate text-start">{u.label}</span>
         {#if u.badge > 0}
-          <span class="nb-badge" aria-hidden="true">{u.badge}</span>
+          <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent px-1.5 text-2xs leading-none font-semibold text-on-accent tabular-nums" aria-hidden="true">{u.badge}</span>
         {/if}
       </button>
     {/each}
   </div>
 </nav>
-
-<style>
-  .nb-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    height: 29px;
-    padding: 0 8px;
-    border-radius: 7px;
-    font-size: 12.5px;
-    font-weight: 500;
-    color: var(--color-muted);
-    transition:
-      background 140ms ease,
-      color 140ms ease;
-  }
-  .nb-row:hover {
-    background: var(--color-hover);
-    color: var(--color-fg);
-  }
-  .nb-row[data-active="true"] {
-    background: color-mix(in srgb, var(--color-accent) 16%, transparent);
-    color: var(--color-accent-2);
-  }
-  .nb-badge {
-    display: grid;
-    place-items: center;
-    min-width: 17px;
-    height: 17px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--color-accent);
-    color: #fff;
-    font-size: 10px;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-  }
-</style>

@@ -6,6 +6,7 @@ import { mount } from "svelte";
 import App from "../../App.svelte";
 import "../../app.css";
 import { daemon } from "../../lib/stores/daemon.svelte";
+import type { ChromePlatform, WindowController } from "../../lib/shell/window-chrome.svelte";
 import { ui, type SettingsSection, type ThemePref } from "../../lib/stores/ui.svelte";
 import { DemoTransport } from "../fixtures/demo-transport";
 
@@ -19,8 +20,26 @@ ui.setTheme(theme);
 
 const target = document.getElementById("app");
 if (!target) throw new Error("#app mount point missing");
-const props: Record<string, unknown> = { transport: new DemoTransport({ replyDelayMs: 0 }) };
-mount(App as never, { target, props });
+/** Stand-in window so the title bar can be drawn for each platform in a browser. */
+function previewWindow(platform: ChromePlatform): WindowController {
+  let maximized = query.get("maximized") === "true";
+  return {
+    platform,
+    minimize: async () => {},
+    toggleMaximize: async () => {
+      maximized = !maximized;
+    },
+    close: async () => {},
+    isMaximized: async () => maximized,
+    isFullscreen: async () => false,
+  };
+}
+
+const chrome = query.get("chrome") as ChromePlatform | null;
+mount(App, {
+  target,
+  props: { transport: new DemoTransport({ replyDelayMs: 0 }), ...(chrome ? { chrome: previewWindow(chrome) } : {}) },
+});
 
 function applyScene(): void {
   if (scene.startsWith("settings-")) ui.openSettings(scene.slice("settings-".length) as SettingsSection);
