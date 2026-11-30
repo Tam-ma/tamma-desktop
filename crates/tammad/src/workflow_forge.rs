@@ -106,6 +106,16 @@ impl Forge for WorkflowForge {
                 .map_err(git_error)?;
             return Ok(json!({"merged": true, "mode": "local", "base": base, "head": head}));
         }
+        // A later binding change must never publish a PR for an unpushed branch.
+        let push = req
+            .previous
+            .as_ref()
+            .filter(|_| req.action_key == "effect:forge.pr.create");
+        if push.is_some_and(|v| v["mode"] == "local") {
+            return Ok(
+                json!({"mode":"local","skipped":req.action_key,"reason":"push was local only"}),
+            );
+        }
         let remote = git
             .cmd(repo)
             .args(["remote", "get-url", "--push", "origin"])
@@ -145,6 +155,15 @@ impl Forge for WorkflowForge {
         } else {
             None
         };
+        if let Some(pushed) = push.filter(|v| v["mode"] == "github") {
+            if !binding.as_ref().is_some_and(|(_, slug, id)| {
+                pushed["repo"] == *slug && pushed["account_id"] == *id && pushed["head"] == head
+            }) {
+                return Err(PortError::fatal(
+                    "GitHub binding or target changed since push",
+                ));
+            }
+        }
         let Some((svc, slug, account)) = binding else {
             return Ok(
                 json!({"mode": "local", "skipped": req.action_key, "reason": "no GitHub origin with a project-bound GitHub account", "head": head}),
@@ -153,7 +172,7 @@ impl Forge for WorkflowForge {
         match req.action_key.as_str() {
             "effect:git.push" => {
                 svc.push_workflow_branch(&account,slug,&wt,branch,head,base).map_err(|e| PortError::fatal(e.to_string()))?;
-                Ok(json!({"mode": "github", "pushed": branch, "head": head}))
+                Ok(json!({"mode": "github", "repo":slug, "account_id":account, "pushed": branch, "head": head}))
             }
             "effect:forge.pr.create" => svc.call("forge.pr.create", "workflow", json!({
                 "account_id": account, "repo": slug, "head": branch.trim_start_matches("refs/heads/"),

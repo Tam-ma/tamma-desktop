@@ -391,10 +391,10 @@ pub struct RunArgs {
     /// Repository path the workflow operates on.
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
-    /// Test command and arguments, e.g. --test-command cargo test.
+    /// Test command and arguments, e.g. --test-command "node --test".
     #[arg(long, num_args=1.., value_name="ARG")]
     pub test_command: Vec<String>,
-    /// Lint command and arguments, e.g. --lint-command cargo clippy.
+    /// Lint command and arguments, e.g. --lint-command "cargo clippy --all-targets".
     #[arg(long, num_args=1.., value_name="ARG")]
     pub lint_command: Vec<String>,
     /// Issue id to work on.

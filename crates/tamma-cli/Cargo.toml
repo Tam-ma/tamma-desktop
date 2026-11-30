@@ -25,6 +25,7 @@ clap.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
 ratatui.workspace = true
+shell-words = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

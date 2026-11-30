@@ -467,6 +467,9 @@ async fn open_workflows(
     let mut cfg = config.workflows.clone();
     if !config.workflow_ports_injected {
         cfg.ports = tamma_workflows::Ports::default();
+        cfg.ports.runner = Arc::new(tamma_workflows::ports::ProcessRunner {
+            terminate_tree: Some(tamma_pty::process::terminate_tree),
+        });
         if let Some(ws) = &workspace {
             cfg.ports.forge = Arc::new(crate::workflow_forge::WorkflowForge {
                 workspace: ws.clone(),

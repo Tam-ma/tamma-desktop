@@ -564,7 +564,10 @@ pub trait CommandRunner: Send + Sync + Debug {
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
 /// environment limited to toolchain paths, stdin closed, bounded output tail, hard timeout.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ProcessRunner;
+pub struct ProcessRunner {
+    /// Optional host process-tree termination before reaping a timed-out child.
+    pub terminate_tree: Option<fn(u32, Duration)>,
+}
 
 const TAIL_BYTES: usize = 8 * 1024;
 
@@ -651,7 +654,9 @@ impl CommandRunner for ProcessRunner {
             match child.try_wait() {
                 Ok(Some(status)) => break (status.code(), false),
                 Ok(None) if Instant::now() >= deadline => {
-                    tamma_pty::process::terminate_tree(child.id(), Duration::from_millis(100));
+                    if let Some(terminate) = self.terminate_tree {
+                        terminate(child.id(), Duration::from_millis(100));
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break (None, true);
@@ -987,9 +992,9 @@ mod tests {
     #[test]
     fn process_runner_runs_argv_without_a_shell_and_times_out() {
         let dir = std::env::temp_dir();
-        let ok = ProcessRunner.run(&dir, &["true".into()], Duration::from_secs(5));
+        let ok = ProcessRunner::default().run(&dir, &["true".into()], Duration::from_secs(5));
         assert!(ok.passed());
-        let slow = ProcessRunner.run(
+        let slow = ProcessRunner::default().run(
             &dir,
             &["sleep".into(), "5".into()],
             Duration::from_millis(100),

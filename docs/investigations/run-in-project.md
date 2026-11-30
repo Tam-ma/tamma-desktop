@@ -11,11 +11,11 @@
 ## After
 
 - `crates/tamma-cli/src/ops.rs:92` sends the explicit repository and verification argv. For an interactive ADL run, it shows discovered commands for confirmation. Scripts can pass `--test-command cargo test --lint-command cargo clippy` or persist the argv with `tamma config set project.test_command '["cargo","test"]' --repo .`. Discoveries are available from `config.resolve` with `section: "project"` (`crates/tamma-threads/src/config/commands.rs:7`).
-- `crates/tamma-workflows/src/engine.rs:498` resolves missing commands from the project catalog, and line 968 selects the stage's managed checkout or the selected repo. `crates/tamma-workflows/src/orc.rs:436` resolves the project folder from its root thread or its previous workflow.
+- `crates/tamma-workflows/src/engine.rs:508` resolves missing commands from the project catalog, and line 978 selects the stage's managed checkout or the selected repo. `crates/tamma-workflows/src/orc.rs:439` resolves the project folder from its root thread or its previous workflow.
 - `crates/tamma-providers/src/hub.rs:311` exposes `TurnSpec.cwd: Option<PathBuf>` to trusted in-process callers. Supply the canonical authorized project root or managed worktree path. Both streaming and synchronous dispatch validate it at line 2244 and set driver context and prompt. The field is excluded from IPC deserialization.
-- `crates/tammad/src/daemon.rs:481` binds the implementer. `crates/tamma-workflows/src/ports.rs:436` routes each editing phase through the live provider registry. `crates/tamma-workflows/src/engine.rs:1091` executes verification in the worktree and seals the checkpoint.
+- `crates/tammad/src/daemon.rs:484` binds the implementer. `crates/tamma-workflows/src/ports.rs:436` routes each editing phase through the live provider registry. `crates/tamma-workflows/src/engine.rs:1101` executes verification in the worktree and seals the checkpoint.
 - `crates/tammad/src/workflow_forge.rs:25` advances the managed branch to the reviewed checkpoint and fast-forwards the checked-out, pinned base. With a GitHub origin and a project forge account, `crates/tamma-connectors/src/service/git_push.rs:34` sends the reviewed commit using authenticated HTTPS, and the normal forge PR adapter opens the PR. Local-only workflow outputs record why push and PR were skipped.
-- `crates/tamma-workflows/src/engine.rs:852` computes the entire dry-run structure before dispatch. Line 699 cancels the drive's provider control, which covers current and subsequently registered turns until the driver releases its claim.
+- `crates/tamma-workflows/src/engine.rs:862` computes the entire dry-run structure before dispatch. Line 709 cancels the drive's provider control, which covers current and subsequently registered turns until the driver releases its claim.
 
 ## Shared daemon test fixture
 

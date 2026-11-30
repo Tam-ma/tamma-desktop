@@ -110,7 +110,16 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
         ("lint_command", &args.lint_command),
     ] {
         if !argv.is_empty() {
-            params[key] = json!(argv);
+            // A quoted command is convenient for flags (e.g. "node --test").
+            // Multiple argv elements and an existing executable path are already literal.
+            let parsed = match argv.as_slice() {
+                [one] if one.chars().any(char::is_whitespace) && !Path::new(one).is_file() => {
+                    shell_words::split(one)
+                        .map_err(|_| CliError::usage(format!("unbalanced quoting in {key}")))?
+                }
+                _ => argv.clone(),
+            };
+            params[key] = json!(parsed);
         }
     }
     if args.definition == "adl.issue-to-pr"

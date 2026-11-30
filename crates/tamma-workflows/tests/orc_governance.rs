@@ -168,6 +168,10 @@ fn orc_cannot_choose_commands_or_paths_for_a_workflow() {
                 tool: "workflow.start".into(),
                 args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9", "occurrence_id": "occ-forged"}),
             },
+            ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id":"adl.issue-to-pr", "project_id":"another-project"}),
+            },
         ],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 9,
@@ -179,7 +183,7 @@ fn orc_cannot_choose_commands_or_paths_for_a_workflow() {
         )
         .unwrap();
     let results = r["tool_results"].as_array().unwrap();
-    assert_eq!(results.len(), 2, "{r}");
+    assert_eq!(results.len(), 3, "{r}");
     for t in results {
         assert_eq!(t["status"], "failed", "{t}");
         assert!(t["reason"].as_str().unwrap().contains("cannot set"), "{t}");

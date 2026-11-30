@@ -240,9 +240,12 @@ fn orc_start_args(args: &Value, project: &str) -> Result<Value> {
     }
     let mut out = args.clone();
     out["wait"] = json!(false);
-    if out.get("project_id").is_none() {
-        out["project_id"] = json!(project);
+    if out.get("project_id").is_some_and(|p| p != project) {
+        return Err(WorkflowError::invalid(
+            "the orchestrator cannot set another project on workflow.start",
+        ));
     }
+    out["project_id"] = json!(project);
     Ok(out)
 }
 

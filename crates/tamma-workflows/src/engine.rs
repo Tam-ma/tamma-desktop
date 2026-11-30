@@ -477,6 +477,16 @@ impl Workflows {
                 stable_id(field, v)?;
             }
         }
+        // A retry returns its original run even if the repo was moved or the catalog edited.
+        if let Some(cid) = &p.command_id {
+            if let (_, Some(previous)) =
+                self.read(|c| receipt_lookup(c, "workflow.start", cid, &normalized))?
+            {
+                let mut status = self.workflow_status(previous)?;
+                status["replayed"] = json!(true);
+                return Ok(status);
+            }
+        }
         if p.repo_path.is_none() {
             p.repo_path = self
                 .known_project_folder(p.project_id.as_deref().unwrap_or("default"))?

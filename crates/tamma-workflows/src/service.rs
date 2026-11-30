@@ -73,7 +73,7 @@ impl Default for Ports {
         Ports {
             agent: Arc::new(UnavailableAgent),
             implementer: Arc::new(UnavailableImplementer),
-            runner: Arc::new(ProcessRunner),
+            runner: Arc::new(ProcessRunner::default()),
             forge: Arc::new(NoForge),
             chat: Arc::new(LocalChat),
             workspace: None,
