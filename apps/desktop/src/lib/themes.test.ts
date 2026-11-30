@@ -44,13 +44,24 @@ describe("theme contrast gates", () => {
     expect(contrast("#777777", "#777777")).toBeCloseTo(1, 5);
   });
 
-  it.each(["dark", "light"] as const)("%s Quiet Studio meets AA for text and 3:1 for UI", (name) => {
+  it.each(["dark", "light"] as const)("%s Quiet Studio meets AA for all text tokens and 3:1 for UI", (name) => {
     const t = THEMES[name];
-    for (const [fg, bg] of [["fg", "bg"], ["fg", "surface"], ["muted", "bg"], ["accent", "bg"]] as const) {
+    for (const [fg, bg] of [
+      ["fg", "bg"],
+      ["fg", "surface"],
+      ["muted", "bg"],
+      ["muted", "surface"],
+      ["faint", "bg"],
+      ["faint", "surface"],
+      ["dim", "bg"],
+      ["dim", "surface"],
+      ["accent", "bg"],
+      ["accent", "surface"],
+    ] as const) {
       expect(contrast(t[fg] ?? "", t[bg] ?? ""), `${name} ${fg}/${bg}`).toBeGreaterThanOrEqual(4.5);
     }
     for (const state of ["ok", "warn", "danger", "info", "steer"] as const) {
-      expect(contrast(t[state] ?? "", t["bg"] ?? ""), `${name} ${state}`).toBeGreaterThanOrEqual(3);
+      expect(contrast(t[state] ?? "", t["bg"] ?? ""), `${name} ${state}`).toBeGreaterThanOrEqual(4.5);
     }
     // Filled buttons: label on accent is held to the 3:1 UI-component bar (WCAG 1.4.11).
     expect(contrast(t["on-accent"] ?? "", t["accent"] ?? ""), `${name} on-accent`).toBeGreaterThanOrEqual(3);
