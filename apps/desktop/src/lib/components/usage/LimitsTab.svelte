@@ -22,9 +22,9 @@
 
 <div class="flex flex-col gap-4" data-testid="limits-tab">
   {#if usage.pools.length === 0}
-    <div class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border p-6 text-center text-[13px] text-muted">
+    <div class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-line p-6 text-center text-[13px] text-muted">
       <p>No AI providers configured yet. Add a CLI subscription, API key, or local model server to start.</p>
-      <button type="button" class="btn btn-sm btn-primary" onclick={() => ui.openSettings("providers")}>
+      <button type="button" class="btn btn-sm btn-primary" onclick={() => ui.showSettings("providers", "accounts")}>
         <Icon name="plus" size={13} />Configure AI providers
       </button>
     </div>
@@ -35,11 +35,11 @@
       {/each}
     </div>
   {/if}
-  <p class="-mt-2 text-[11px] text-faint">
+  <p class="-mt-2 text-2xs text-faint">
     Hatched accent previews what the next reset hands back. Hatched grey is unknown, never 0%. When a weekly window is exhausted the session window reads 0% until the weekly reset.
   </p>
   {#if daemon.state.context}
-    <section class="rounded-xl border border-border bg-surface-2 p-3.5" aria-label="Thread context window"><ContextBar context={daemon.state.context} /></section>
+    <section class="rounded-xl border border-line bg-surface-2 p-3.5" aria-label="Thread context window"><ContextBar context={daemon.state.context} /></section>
   {/if}
   <FailoverChain {now} />
   <ProvidersDashboard />

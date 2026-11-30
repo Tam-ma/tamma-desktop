@@ -1,0 +1,20 @@
+<!doctype html>
+<!--
+  Screenshot harness (development only). Served by `pnpm dev` at
+  /src/test/screenshots/index.html and never part of `pnpm build`, whose only
+  entry is the root index.html. It mounts the real App on the test fixtures so
+  documentation screenshots show populated screens without a running engine.
+  Query: ?theme=dark|light|high-contrast&scene=<name>&chrome=windows|macos|linux
+-->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Tamma screenshot harness</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="./harness.ts"></script>
+  </body>
+</html>

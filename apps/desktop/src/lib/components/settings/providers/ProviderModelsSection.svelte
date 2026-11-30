@@ -145,7 +145,7 @@
       {#if builtInModels.length > 0}
         <button
           type="button"
-          class="btn btn-sm btn-ghost !h-6 text-[11px] text-muted"
+          class="btn btn-sm btn-ghost !h-6 text-2xs text-muted"
           onclick={() => onHiddenModelsChange(nextHiddenModelsForBulkToggle(models, hiddenModels))}
         >
           {allBuiltInHidden ? "Show all" : "Hide all"}
@@ -181,7 +181,7 @@
 
   {#if isAdding}
     <form
-      class="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface-2 p-2"
+      class="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface-2 p-2"
       onsubmit={(e) => {
         e.preventDefault();
         handleAdd();
@@ -216,13 +216,13 @@
   {/if}
 
   {#if visibleModels.length === 0}
-    <p class="rounded-lg border border-dashed border-border/70 px-3 py-3 text-xs text-muted">
+    <p class="rounded-lg border border-dashed border-line px-3 py-3 text-xs text-muted">
       {isFiltering
         ? "No models match your filter."
         : "No models discovered yet. Refresh models after signing in, or add a model slug manually."}
     </p>
   {:else}
-    <div class="max-h-60 overflow-y-auto rounded-lg border border-border/70 divide-y divide-border/40">
+    <div class="max-h-60 overflow-y-auto rounded-lg border border-line divide-y divide-line">
       {#each visibleModels as model, index (`${instanceId}:${model.slug}`)}
         {@const group = modelGroupOf(model, favoriteSet, hiddenSet)}
         {@const isFav = group === "favorite"}
@@ -233,7 +233,7 @@
         {@const canDown = !isFiltering && !isHid && next !== undefined && modelGroupOf(next, favoriteSet, hiddenSet) === group}
 
         {#if startsGroup(index, model) && ((favoriteCount > 0 && group === "favorite") || (favoriteCount > 0 && group === "visible") || group === "hidden")}
-          <div class="bg-surface-2/60 px-2.5 py-1 text-[10.5px] font-medium uppercase tracking-wide text-faint">
+          <div class="bg-surface-2/60 px-2.5 py-1 text-2xs font-medium text-faint">
             {group === "favorite" ? "Favorites" : group === "hidden" ? "Hidden from picker" : "All models"}
           </div>
         {/if}
@@ -254,10 +254,10 @@
             </svg>
           </button>
 
-          <span class="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">{model.slug}</span>
+          <span class="min-w-0 flex-1 truncate font-mono text-xs text-fg">{model.slug}</span>
 
           {#if model.isCustom}
-            <span class="chip !h-5 text-[10px] text-muted">custom</span>
+            <span class="chip !h-5 text-2xs text-muted">custom</span>
           {/if}
 
           {#if !isHid && !isFiltering}
@@ -296,7 +296,7 @@
               role="switch"
               aria-checked={!isHid}
               aria-label="Show {model.name} in model picker"
-              class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {!isHid ? 'bg-accent' : 'bg-raised ring-1 ring-border-strong'}"
+              class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {!isHid ? 'bg-accent' : 'bg-raised ring-1 ring-border'}"
               onclick={() => handleSetHidden(model.slug, !isHid)}
             >
               <span class="block size-3 rounded-full bg-white shadow transition-transform {!isHid ? 'translate-x-3.5' : 'translate-x-0.5'}"></span>

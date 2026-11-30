@@ -54,7 +54,7 @@
       <p class="eyebrow">Switch-back</p>
       {#if lastRecovery}
         <p class="mt-1 flex items-center gap-1.5 text-sm text-ok"><Icon name="swap" size={14} />Back on {name(lastRecovery.to)} · {time(lastRecovery.at)}</p>
-        <p class="text-[11px] text-muted">PROVIDER.QUOTA.RECOVERED</p>
+        <p class="text-2xs text-muted">PROVIDER.QUOTA.RECOVERED</p>
       {:else}
         <p class="mt-1 text-sm text-muted">No recovery yet</p>
       {/if}
@@ -65,11 +65,11 @@
   <section aria-label="Accounts">
     <div class="mb-2 flex items-center justify-between">
       <h2 class="text-sm font-semibold">Subscriptions</h2>
-      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.openView("config")}><Icon name="settings" size={13} />Routing policy</button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.showSettings("providers", "fallback")}><Icon name="settings" size={13} />What happens when one runs out</button>
     </div>
     {#if accounts.length === 0}
       <div class="card p-6 text-center text-sm text-muted">
-        {daemon.isLive ? "tammad has not reported any provider accounts yet (PROVIDER.QUOTA.UPDATED)." : "No provider accounts configured."}
+        {daemon.isLive ? "No provider accounts have reported in yet." : "No provider accounts configured."}
       </div>
     {:else}
       <div class="grid gap-3 md:grid-cols-2">
@@ -88,12 +88,12 @@
               <Meter label="Passive" pct={a.passive.pct} detail={ago(a.passive.observedAt)} />
               <Meter label="Plan cap" pct={capPct(a)} detail={a.planCap ? `${a.planCap.used.toLocaleString()} / ${a.planCap.cap.toLocaleString()} ${a.planCap.unit}` : "not published"} />
             </div>
-            <div class="flex flex-wrap items-center gap-1.5 border-t border-border pt-3">
+            <div class="flex flex-wrap items-center gap-1.5 border-t border-line pt-3">
               {#each tiersFor(a) as t (t.id)}
-                <span class="chip text-[11px] text-muted"><Icon name="layers" size={11} />{t.label}</span>
+                <span class="chip text-2xs text-muted"><Icon name="layers" size={11} />{t.label}</span>
               {/each}
               {#each a.models as m (m)}
-                <span class="chip bg-surface-2 text-[11px]">{modelLabel(m)}</span>
+                <span class="chip bg-surface-2 text-2xs">{modelLabel(m)}</span>
               {/each}
             </div>
           </article>
@@ -105,7 +105,7 @@
   <div class="grid gap-4 lg:grid-cols-2">
     <!-- Tiers -->
     <section class="card p-4" aria-label="Compatible model tiers">
-      <h2 class="mb-1 flex items-center gap-2 text-sm font-semibold"><Icon name="layers" size={15} class="text-accent" />Compatible Model Tiers</h2>
+      <h2 class="mb-1 flex items-center gap-2 text-sm font-semibold"><Icon name="layers" size={15} class="text-faint" />Compatible Model Tiers</h2>
       <p class="mb-3 text-xs text-muted">Models the router may swap within a tier before falling to the next priority.</p>
       {#each daemon.state.tiers as tier (tier.id)}
         <div class="mb-3 last:mb-0">
@@ -114,7 +114,7 @@
             {#each tier.models as m (m)}
               {@const served = accounts.filter((a) => a.models.includes(m))}
               <span class="chip {served.some((a) => a.status === 'active') ? 'border-ok/40 text-ok' : served.length ? '' : 'text-faint line-through'}" title={served.length ? `served by ${served.map((a) => name(a.id)).join(", ")}` : "no account serves this model"}>
-                {modelLabel(m)}<span class="text-[10px] text-muted">×{served.length}</span>
+                {modelLabel(m)}<span class="text-2xs text-muted">×{served.length}</span>
               </span>
             {/each}
           </div>
@@ -126,11 +126,11 @@
 
     <!-- Failover trail -->
     <section class="card p-4" aria-label="Failover trail" data-testid="failover-trail">
-      <h2 class="mb-3 flex items-center gap-2 text-sm font-semibold"><Icon name="swap" size={15} class="text-accent" />Failover trail</h2>
+      <h2 class="mb-3 flex items-center gap-2 text-sm font-semibold"><Icon name="swap" size={15} class="text-faint" />Failover trail</h2>
       {#if trail.length === 0}
         <p class="text-xs text-muted">No failovers — every task ran on its primary account.</p>
       {:else}
-        <ol class="relative ml-1.5 space-y-3 border-l border-border pl-4">
+        <ol class="relative ml-1.5 space-y-3 border-l border-line pl-4">
           {#each trail as f (f.id)}
             <li class="relative text-xs">
               <span class="absolute top-1 -left-[21px] size-2.5 rounded-full ring-2 ring-surface {f.reason === 'recovered' ? 'bg-ok' : f.reason === 'exhausted' ? 'bg-danger' : 'bg-warn'}"></span>

@@ -19,18 +19,18 @@
 
 <AlertDialog.Root open={pending !== null} onOpenChange={(o) => !o && (ui.pendingNewWorkflow = null)}>
   <AlertDialog.Portal>
-    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
-    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[460px] max-w-[90vw] -translate-x-1/2 rounded-lg border border-border bg-surface p-5 shadow-2xl">
+    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
+    <AlertDialog.Content class="dialog-surface fixed top-1/3 left-1/2 z-50 w-[460px] max-w-[90vw] -translate-x-1/2 p-6">
       <AlertDialog.Title class="text-base font-semibold">Open link from {pending?.source ?? "an external app"}?</AlertDialog.Title>
-      <AlertDialog.Description class="mt-2 text-sm text-muted">
-        This link wants to start a new workflow. Nothing runs until you review and send it from the composer.
+      <AlertDialog.Description class="mt-3 text-sm leading-relaxed text-muted">
+        This link wants to start a new task. Nothing runs until you review the message and send it yourself.
       </AlertDialog.Description>
       {#if pending?.prompt}
-        <pre class="mt-3 max-h-40 overflow-auto rounded bg-bg p-2 text-xs whitespace-pre-wrap">{pending.prompt}</pre>
+        <pre class="mt-3 max-h-40 overflow-auto rounded-control border border-line bg-bg p-3 text-xs whitespace-pre-wrap">{pending.prompt}</pre>
       {/if}
-      <div class="mt-5 flex justify-end gap-2">
-        <AlertDialog.Cancel class="rounded-md border border-border px-3 py-1.5 text-sm">Ignore</AlertDialog.Cancel>
-        <AlertDialog.Action class="rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-on-accent" onclick={stage}>Stage in composer</AlertDialog.Action>
+      <div class="mt-6 flex justify-end gap-2">
+        <AlertDialog.Cancel class="btn">Ignore</AlertDialog.Cancel>
+        <AlertDialog.Action class="btn btn-primary" onclick={stage}>Put it in the message box</AlertDialog.Action>
       </div>
     </AlertDialog.Content>
   </AlertDialog.Portal>

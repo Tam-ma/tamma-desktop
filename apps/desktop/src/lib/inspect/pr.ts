@@ -184,7 +184,7 @@ export function restoreGuard(cp: Checkpoint | null, worktree: WorktreeView | nul
   if (!cp) return { allowed: false, reason: "Select a checkpoint", expectedGeneration: null };
   if (cp.state === "open") return { allowed: false, reason: "The turn is still open — wait for its checkpoint to seal", expectedGeneration: null };
   if (cp.state !== "sealed") return { allowed: false, reason: `Checkpoint is ${cp.state}`, expectedGeneration: null };
-  if (!worktree) return { allowed: false, reason: live ? "Worktree not found in tammad" : "Worktree generation unknown", expectedGeneration: null };
+  if (!worktree) return { allowed: false, reason: live ? "The project files were not found" : "The state of the project files is unknown", expectedGeneration: null };
   if (worktree.ownership !== "active") return { allowed: false, reason: `Worktree is ${worktree.ownership}`, expectedGeneration: null };
   return { allowed: true, reason: null, expectedGeneration: worktree.generation };
 }

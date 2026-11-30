@@ -84,22 +84,22 @@
 
 <div class="flex h-full min-h-0" data-testid="thread-tree">
   <div class="flex min-w-0 flex-1 flex-col">
-    <div class="flex h-9 shrink-0 items-center gap-2 border-b border-border px-2 text-xs">
+    <div class="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2 text-xs">
       <Icon name="threads" size={14} class="text-faint" />
-      <select class="field !h-7 !w-auto max-w-64 !py-0 text-[12px]" bind:value={rootId} onchange={() => void loadTree()} aria-label="Root thread">
+      <select class="field !h-7 !w-auto max-w-64 !py-0 text-xs" bind:value={rootId} onchange={() => void loadTree()} aria-label="Root thread">
         {#each roots as r (r.id)}
           <option value={r.id}>{r.title}</option>
         {/each}
       </select>
       <button type="button" class="icon-btn ml-auto" aria-label="Refresh thread tree" onclick={() => void loadTree()}><Icon name="refresh" size={14} /></button>
     </div>
-    {#if error}<p class="px-3 py-1 text-[11.5px] text-danger" role="alert">{error}</p>{/if}
-    {#if notice}<p class="px-3 py-1 text-[11.5px] text-ok" role="status">{notice}</p>{/if}
+    {#if error}<p class="px-3 py-1 text-xs text-danger" role="alert">{error}</p>{/if}
+    {#if notice}<p class="px-3 py-1 text-xs text-ok" role="status">{notice}</p>{/if}
     <ul class="min-h-0 flex-1 overflow-y-auto py-1" role="tree" aria-label="Thread tree">
       {#each rows as r (r.node.id)}
         {@const a = actionsFor(r.node, r.depth === 0)}
         <li role="treeitem" aria-selected={ui.treeSelection === r.node.id} aria-expanded={r.hasChildren ? !collapsed.has(r.node.id) : undefined} data-testid="tree-node" data-thread={r.node.id}>
-          <div class="group flex items-center gap-1.5 py-1 pr-2 text-[12px] {ui.treeSelection === r.node.id ? 'bg-active' : 'hover:bg-hover'}" style:padding-left="{8 + r.depth * 16}px">
+          <div class="group flex items-center gap-1.5 py-1 pr-2 text-xs {ui.treeSelection === r.node.id ? 'bg-active' : 'hover:bg-hover'}" style:padding-left="{8 + r.depth * 16}px">
             {#if r.hasChildren}
               <button type="button" class="text-faint" aria-label="{collapsed.has(r.node.id) ? 'Expand' : 'Collapse'} {r.node.title}" onclick={() => toggle(r.node.id)}><Icon name={collapsed.has(r.node.id) ? "chevronRight" : "chevronDown"} size={12} /></button>
             {:else}
@@ -124,10 +124,10 @@
                 ></span>
               {/if}
             </button>
-            <span class="text-[10.5px] text-faint">{r.node.role}</span>
-            {#if r.node.workspaceMode === "worktree"}<span class="chip !h-5 font-mono text-[10px]" title={r.node.branch ?? "worktree"}><Icon name="branch" size={10} />worktree</span>{/if}
-            {#if r.node.provider}<span class="chip !h-5 text-[10px]" title={r.node.model ?? ""}>{r.node.provider}</span>{/if}
-            <span class="w-24 truncate text-right text-[10.5px] {stateTone(r.node.workState)}">{r.node.workState.replace(/_/g, " ")}</span>
+            <span class="text-2xs text-faint">{r.node.role}</span>
+            {#if r.node.workspaceMode === "worktree"}<span class="chip !h-5 font-mono text-2xs" title={r.node.branch ?? "worktree"}><Icon name="branch" size={10} />worktree</span>{/if}
+            {#if r.node.provider}<span class="chip !h-5 text-2xs" title={r.node.model ?? ""}>{r.node.provider}</span>{/if}
+            <span class="w-24 truncate text-right text-2xs {stateTone(r.node.workState)}">{r.node.workState.replace(/_/g, " ")}</span>
             <span class="flex gap-0.5">
               <button type="button" class="icon-btn !size-6" disabled={!a.fork} aria-label="Fork {r.node.title}" title="Fork" onclick={() => (forkFor = forkFor === r.node.id ? null : r.node.id)}><Icon name="fork" size={13} /></button>
               <button type="button" class="icon-btn !size-6" disabled={!a.mergeBack} aria-label="Merge back {r.node.title}" title="Merge back into parent" onclick={() => void act(`Merged ${r.node.title} back`, { op: "thread_merge_back", thread_id: r.node.id })}><Icon name="merge" size={13} /></button>
@@ -136,10 +136,10 @@
           </div>
           {#if forkFor === r.node.id}
             <form class="flex items-center gap-1.5 py-1 pr-2" style:padding-left="{28 + r.depth * 16}px" onsubmit={(e) => void fork(e, r.node.id)} aria-label="Fork {r.node.title}">
-              <select class="field !h-7 !w-auto !py-0 text-[11.5px]" bind:value={forkRole} aria-label="Fork role">
+              <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={forkRole} aria-label="Fork role">
                 <option value="coder">coder</option><option value="reviewer">reviewer</option><option value="tester">tester</option><option value="researcher">researcher</option>
               </select>
-              <input class="field !h-7 flex-1 text-[12px]" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
+              <input class="field !h-7 flex-1 text-xs" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
               <button type="submit" class="btn btn-sm">Fork</button>
             </form>
           {/if}
@@ -149,17 +149,17 @@
       {/each}
     </ul>
   </div>
-  <aside class="w-72 shrink-0 overflow-y-auto border-l border-border p-2.5 text-[12px]" aria-label="Review panels" data-testid="panel-matrix">
+  <aside class="w-72 shrink-0 overflow-y-auto border-l border-line p-2.5 text-xs" aria-label="Review panels" data-testid="panel-matrix">
     <h4 class="eyebrow mb-1.5">Review panels</h4>
     {#each matrix as m (m.panelId)}
-      <div class="mb-2 rounded-lg border border-border p-2">
+      <div class="mb-2 rounded-lg border border-line p-2">
         <p class="mb-1 truncate font-medium">{m.title}</p>
-        <table class="w-full text-[11.5px]">
+        <table class="w-full text-xs">
           <tbody>
             {#each m.columns as c (c.threadId)}
               <tr>
                 <td class="py-0.5">{c.provider}</td>
-                <td class="truncate py-0.5 font-mono text-[10.5px] text-faint">{c.model}</td>
+                <td class="truncate py-0.5 font-mono text-2xs text-faint">{c.model}</td>
                 <td class="py-0.5 text-right {stateTone(c.status)}">{c.status.replace(/_/g, " ")}</td>
               </tr>
             {/each}
@@ -171,7 +171,7 @@
     {/each}
     {#if selected}
       <h4 class="eyebrow mt-3 mb-1">Selected</h4>
-      <dl class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[11.5px]">
+      <dl class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
         {#if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
         <dt class="text-faint">Thread</dt><dd class="truncate font-mono">{selected.id}</dd>
         <dt class="text-faint">Model</dt><dd class="truncate">{selected.model ?? "—"}</dd>

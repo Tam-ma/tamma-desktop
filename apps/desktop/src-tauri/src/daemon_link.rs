@@ -201,7 +201,7 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
 /// consent automatically.
 fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
     let bin = find_tammad_binary().ok_or_else(|| {
-        "bundled tammad binary not found next to TammaDesktop or on PATH".to_owned()
+        "A part of Tamma is missing from this installation. Reinstalling should fix it".to_owned()
     })?;
     let _ = std::fs::create_dir_all(root);
 
@@ -396,9 +396,9 @@ impl DaemonLink {
                 let missing = matches!(&e, ClientError::Io(io)
                     if matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused));
                 g.last_error = Some(match spawn_err {
-                    Some(se) => format!("tammad is not running ({se})"),
-                    None if missing => "tammad is not running".into(),
-                    None => format!("could not attach to tammad ({e})"),
+                    Some(se) => format!("Tamma isn't running ({se})"),
+                    None if missing => "Tamma isn't running".into(),
+                    None => format!("Tamma could not connect ({e})"),
                 });
                 drop(g);
             }
@@ -513,7 +513,7 @@ impl DaemonLink {
                 if g.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
                     g.client = None;
                     g.notes = None;
-                    g.last_error = Some("tammad closed the connection".into());
+                    g.last_error = Some("Tamma closed the connection".into());
                 }
             }
             if let Some(state) = app.try_state::<BridgeState>() {
@@ -524,7 +524,7 @@ impl DaemonLink {
                 &BridgeEvent::Connection {
                     state: ConnectionState::Disconnected,
                     daemon: None,
-                    reason: Some("tammad closed the connection".into()),
+                    reason: Some("Tamma closed the connection".into()),
                 },
             );
         });
@@ -538,9 +538,9 @@ impl DaemonLink {
             .client
             .clone()
             .filter(|c| !c.is_closed())
-            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad is not connected"))?;
+            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "Tamma isn't connected"))?;
         let info = info_for(&client, g.endpoint.as_ref())
-            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad handshake incomplete"))?;
+            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "Tamma is still connecting"))?;
         let notes = g.notes.take();
         drop(g);
         match notes {
@@ -565,7 +565,7 @@ impl DaemonLink {
         let client = self
             .client()
             .await
-            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "tammad is not connected"))?;
+            .ok_or_else(|| err("DAEMON.NOT_CONNECTED", "Tamma isn't connected"))?;
         let (command_id, result) = client.submit(vec![event]).await;
         Ok(receipt_for(command_id, result))
     }

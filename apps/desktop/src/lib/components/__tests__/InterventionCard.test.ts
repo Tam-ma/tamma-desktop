@@ -32,6 +32,6 @@ describe("InterventionCard", () => {
 
   it("is honest about orc token cost when @orc was addressed", () => {
     render(InterventionCard, { props: { card: card({ silent: false, orcTokens: 412 }) } });
-    expect(screen.getByRole("button", { name: /Sent to @astra · orchestrator notified · Orchestrator used 412 tokens/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Sent to @astra · Tamma was told · Tamma used 412 tokens/ })).toBeInTheDocument();
   });
 });

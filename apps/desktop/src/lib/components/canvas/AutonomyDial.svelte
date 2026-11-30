@@ -17,6 +17,11 @@
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
+  // Mounted in the status bar (quick control) and in Settings → Agents → Autonomy.
+  // Both read and write the same committed value; only the popover's open flag differs.
+  let { surface = "status-bar" }: { surface?: "status-bar" | "settings" } = $props();
+  let settingsOpen = $state(false);
+
   let draft = $state<number | null>(null);
   let pending = $state<number | null>(null);
   let typed = $state("");
@@ -46,7 +51,7 @@
     }
     pending = v;
     try {
-      await daemon.setAutonomy(v, "status-bar");
+      await daemon.setAutonomy(v, surface);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
       announcer.announce("error", { message: error });
@@ -90,27 +95,28 @@
   }
 </script>
 
-<Popover.Root bind:open={ui.dialOpen}>
+<Popover.Root bind:open={() => (surface === "settings" ? settingsOpen : ui.dialOpen), (v) => (surface === "settings" ? (settingsOpen = v) : (ui.dialOpen = v))}>
   <Popover.Trigger
-    class="flex h-6 items-center gap-1.5 rounded-md px-2 text-[11.5px] transition-colors hover:bg-surface-2 data-[state=open]:bg-raised"
+    class="flex h-6 items-center gap-1.5 rounded-control px-2 text-xs transition-colors hover:bg-hover data-[state=open]:bg-active"
     aria-label={i18n.t("dial.trigger", { value: committed })}
-    data-testid="dial-trigger"
+    title={i18n.t("dial.help")}
+    data-testid={surface === "settings" ? "settings-dial-trigger" : "dial-trigger"}
   >
     <Icon name="sliders" size={13} class="text-muted" />
     <span class="text-muted">{i18n.t("dial.short")}</span>
     <span class="font-mono font-semibold tabular-nums">{daemon.policyReadError ? "—" : committed}</span>
-    <span class="relative h-1 w-10 overflow-hidden rounded-full bg-raised" aria-hidden="true">
-      <span class="absolute inset-y-0 start-0 bg-accent" style:width="{((committed - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100}%"></span>
+    <span class="relative h-1 w-10 overflow-hidden rounded-full bg-meter" aria-hidden="true">
+      <span class="absolute inset-y-0 start-0 bg-fg" style:width="{((committed - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100}%"></span>
     </span>
-    {#if pending !== null}<span class="text-[10px] text-warn">{i18n.t("dial.pending")}</span>{/if}
+    {#if pending !== null}<span class="text-2xs text-warn">{i18n.t("dial.pending")}</span>{/if}
   </Popover.Trigger>
   <Popover.Portal>
-    <Popover.Content side="top" sideOffset={8} align="start" class="z-50 w-[22rem] rounded-xl border border-border bg-surface p-4 text-xs shadow-[var(--shadow-pop)]" data-testid="dial-popover">
-      <div class="mb-3 flex items-baseline justify-between">
+    <Popover.Content side={surface === "settings" ? "bottom" : "top"} sideOffset={8} align="start" class="z-50 w-[22rem] pop-surface p-4 text-xs" data-testid={surface === "settings" ? "settings-dial-popover" : "dial-popover"}>
+      <div class="flex items-baseline justify-between">
         <span class="text-sm font-semibold">{i18n.t("dial.title")}</span>
         <span class="font-mono text-2xl font-semibold tabular-nums">{shown}</span>
       </div>
-      <p class="text-xs text-muted">{i18n.t("dial.explanation")}</p>
+      <p class="mt-1 mb-3 text-xs leading-relaxed text-muted" data-testid="dial-help">{i18n.t("dial.explanation")}</p>
       <Slider.Root
         type="single"
         min={AUTONOMY_MIN}
@@ -126,14 +132,14 @@
           <Slider.Range class="absolute h-full rounded-full bg-accent" />
         </span>
         {#each ticks as tk (tk.at)}
-          <span class="pointer-events-none absolute top-1/2 h-3 w-0.5 -translate-y-1/2 rounded {tk.reached ? 'bg-accent-2' : 'bg-border-strong'}" style:inset-inline-start="{tk.pos}%" data-testid="dial-tick" data-at={tk.at}></span>
+          <span class="pointer-events-none absolute top-1/2 h-3 w-0.5 -translate-y-1/2 rounded {tk.reached ? 'bg-accent-2' : 'bg-border'}" style:inset-inline-start="{tk.pos}%" data-testid="dial-tick" data-at={tk.at}></span>
         {/each}
         <Slider.Thumb index={0} aria-label={i18n.t("dial.slider")} aria-valuetext={i18n.t("dial.valuetext", { value: shown })} class="block size-4.5 rounded-full border-2 border-accent bg-bg shadow" />
       </Slider.Root>
-      <div class="mt-1.5 flex justify-between text-[11px] text-muted"><span>{i18n.t("dial.min")}</span><span>{i18n.t("dial.max")}</span></div>
+      <div class="mt-1.5 flex justify-between text-2xs text-muted"><span>{i18n.t("dial.min")}</span><span>{i18n.t("dial.max")}</span></div>
 
       <form class="mt-2 flex items-center gap-2" onsubmit={onTyped}>
-        <label class="text-[11px] text-muted" for="dial-typed">{i18n.t("dial.typed")}</label>
+        <label class="text-2xs text-muted" for="dial-typed">{i18n.t("dial.typed")}</label>
         <input id="dial-typed" class="field !h-7 !w-16 font-mono" inputmode="numeric" bind:value={typed} onfocus={() => (draft = draft ?? committed)} onblur={() => (draft = null)} />
         <button type="submit" class="btn btn-sm">{i18n.t("dial.set")}</button>
       </form>
@@ -157,7 +163,7 @@
         {/if}
       {/if}
 
-      <p class="mt-2 flex items-start gap-1.5 rounded-lg border border-border px-2.5 py-2 text-muted" data-testid="dial-midrun">
+      <p class="mt-2 flex items-start gap-1.5 rounded-lg border border-line px-2.5 py-2 text-muted" data-testid="dial-midrun">
         <Icon name="activity" size={13} class="mt-px shrink-0" />
         <span>{i18n.t("dial.midRun")}{#if running.length} {i18n.t("dial.runningNow", { list: running.join(", ") })}{/if}</span>
       </p>
@@ -168,7 +174,7 @@
       {#if showHistory}
         <ol class="mt-1 max-h-40 overflow-y-auto" aria-label={i18n.t("dial.historyLabel")} data-testid="dial-history">
           {#each history as c (c.id)}
-            <li class="flex items-center gap-2 py-0.5 font-mono text-[11px]">
+            <li class="flex items-center gap-2 py-0.5 font-mono text-2xs">
               <span class="text-faint">{i18n.time(c.at)}</span>
               <span>{c.old ?? "—"} → {c.new}</span>
               <span class="ms-auto font-sans text-muted">{surfaceLabel(c.surface)} · {c.actor}</span>
@@ -179,6 +185,9 @@
         </ol>
       {/if}
       {#if error || daemon.policyReadError}<p class="mt-2 text-danger" role="alert">{error ?? daemon.policyReadError}</p>{/if}
+      {#if surface !== "settings"}
+        <button type="button" class="btn btn-sm btn-ghost mt-1" data-testid="dial-open-settings" onclick={() => { ui.dialOpen = false; ui.showSettings("agents", "autonomy"); }}><Icon name="settings" size={13} />Open in Settings</button>
+      {/if}
     </Popover.Content>
   </Popover.Portal>
 </Popover.Root>

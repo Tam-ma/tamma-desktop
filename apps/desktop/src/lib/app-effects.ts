@@ -43,14 +43,14 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
     case "menu":
       switch (effect.action) {
         case "check_updates":
-          ui.openSettings("general");
+          ui.showSettings("updates");
           void updates.check();
           return;
         case "command_palette":
           ui.openPalette();
           return;
         case "settings":
-          ui.openSettings("providers");
+          ui.showSettings(ui.settingsSection, ui.settingsPage);
           return;
         case "inbox":
           ui.view = "inbox";
@@ -88,7 +88,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           ui.openRight("lawh");
           return;
         case "settings":
-          ui.openSettings("providers");
+          ui.showSettings(ui.settingsSection, ui.settingsPage);
           return;
         case "pair":
           ui.openPairing(r.sessionId);

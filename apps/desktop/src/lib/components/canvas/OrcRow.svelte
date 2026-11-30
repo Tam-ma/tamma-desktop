@@ -13,29 +13,35 @@
 </script>
 
 {#if item.kind === "divider"}
-  <div class="flex items-center gap-3 px-4 py-3 text-[11px] tracking-wide text-muted uppercase" role="separator" data-task-id={item.taskId}>
-    <span class="h-px flex-1 bg-border"></span>
+  <div class="thread-col flex items-center gap-3 pt-5 pb-3 text-xs text-faint" role="separator" data-task-id={item.taskId}>
+    <span class="h-px flex-1 bg-line"></span>
     <span>{item.label} · {time(item.at)}</span>
-    <span class="h-px flex-1 bg-border"></span>
+    <span class="h-px flex-1 bg-line"></span>
   </div>
 {:else if item.kind === "message" && item.senderKind === "agent"}
-  <AgentMessageBubble message={item} />
+  <div class="thread-col py-1.5"><AgentMessageBubble message={item} /></div>
+{:else if item.kind === "message" && item.role === "user"}
+  <!-- Your message: a soft bubble on the end edge (visual system §5.2). -->
+  <article class="group thread-col flex flex-col items-end pt-2" aria-label="{item.author} message" data-role={item.role}>
+    <p class="max-w-[85%] rounded-bubble bg-bubble px-4 py-2.5 text-prose break-words whitespace-pre-wrap">{item.text}</p>
+    <span class="mt-0.5 px-1 text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
+  </article>
 {:else if item.kind === "message"}
-  <article class="flex gap-3 px-4 py-1.5" aria-label="{item.author === "orc" ? i18n.t("chat.assistant") : item.author} message">
-    <span class="w-8 shrink-0 pt-0.5 text-right text-xs font-semibold {item.role === 'orc' ? 'text-accent' : 'text-muted'}">{item.author === "orc" ? i18n.t("chat.assistant") : item.author}</span>
-    <div class="min-w-0 flex-1">
-      <p class="leading-relaxed break-words whitespace-pre-wrap">{item.failure ? i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable") : item.text}{#if item.streaming}<span class="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent align-middle"></span>{/if}</p>
-      <span class="text-[11px] text-muted">{time(item.at)}</span>
-    </div>
+  <!-- The reply: plain prose, no bubble and no author gutter. -->
+  <article class="group thread-col pt-2" aria-label="{item.author === "orc" ? i18n.t("chat.assistant") : item.author} message" data-role={item.role}>
+    <p class="text-prose break-words whitespace-pre-wrap {item.failure ? 'text-muted' : ''}">{item.failure ? i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable") : item.text}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
+    <span class="mt-0.5 block text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
   </article>
 {:else if item.kind === "agent_sent" || item.kind === "agent_wait"}
-  <AgentMessageRow {item} />
+  <div class="thread-col py-1"><AgentMessageRow {item} /></div>
 {:else if item.kind === "intervention"}
-  <InterventionCard card={item} />
+  <div class="thread-col"><InterventionCard card={item} /></div>
 {:else if item.kind === "decision"}
-  <div class="mx-4 my-1.5 ml-14 flex items-center gap-3 rounded-md border px-3 py-2 text-xs {item.severity === 'always_escalate' ? 'border-danger/60 bg-danger/5' : 'border-warn/50 bg-warn/5'}">
-    <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={14} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
-    <span class="min-w-0 flex-1">{item.title}</span>
-    <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }}><Icon name="vote" size={13} />Decide in Lawh</button>
+  <div class="thread-col py-1.5">
+    <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">
+      <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={15} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
+      <span class="min-w-0 flex-1">{item.title}</span>
+      <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }}><Icon name="vote" size={13} />Review and decide</button>
+    </div>
   </div>
 {/if}

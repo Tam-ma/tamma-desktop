@@ -1,6 +1,6 @@
 /**
- * Wave 14C against the demo daemon: the Tamma AI panel switches between Free (Basic Local
- * Orchestrator) and Tamma AI, shows device identity, registers / revokes the device, and
+ * Wave 14C against the demo daemon: the Tamma AI panel switches between "On this computer"
+ * (free) and Tamma AI, shows device identity, registers / revokes the device, and
  * surfaces ENTITLEMENT.TAMMA_AI_REQUIRED / WORKFLOW.VERSION_RETIRED guidance. No credential
  * and no workflow definition ever crosses the WebView, which the op spy asserts.
  */
@@ -64,9 +64,9 @@ describe("Wave 14C Tamma AI panel", () => {
     const spy = vi.spyOn(daemon, "request");
     render(TammaAiPanel);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "free_basic_local"));
-    expect(screen.getByRole("radio", { name: "Basic Local Orchestrator" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("runs locally with your own provider subscriptions");
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not connected (Local mode)");
+    expect(screen.getByRole("radio", { name: "On this computer" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("Tamma plans and runs everything here with your own provider subscriptions");
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not connected (running on this computer)");
     expect(screen.getByTestId("tamma-ai-device")).toHaveTextContent("dev-demo0c0ffee");
     expect(screen.queryByTestId("tamma-ai-register")).toBeNull();
 
@@ -76,7 +76,7 @@ describe("Wave 14C Tamma AI panel", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Register this device" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Yes"));
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to the Workflow Brain");
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to Tamma AI");
 
     await userEvent.click(screen.getByRole("button", { name: "Revoke device" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("No"));
@@ -109,7 +109,7 @@ describe("Wave 14C Tamma AI panel", () => {
   it("renders in Arabic (RTL) with translated mode labels", async () => {
     i18n.setLocale("ar");
     render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByRole("radio", { name: "المنسّق المحلي الأساسي" })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("radio", { name: "على هذا الحاسوب" })).toBeInTheDocument());
     expect(document.documentElement.dir).toBe("rtl");
     i18n.setLocale("en");
   });
@@ -117,7 +117,7 @@ describe("Wave 14C Tamma AI panel", () => {
   it("shows the mode pill in the status bar and opens preferences", async () => {
     render(StatusBar);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-pill")).toHaveAttribute("data-mode", "free_basic_local"));
-    expect(screen.getByTestId("tamma-ai-pill")).toHaveTextContent("Local");
-    expect(screen.getByRole("button", { name: /Orchestration mode: Local/ })).toBeInTheDocument();
+    expect(screen.getByTestId("tamma-ai-pill")).toHaveTextContent("This computer");
+    expect(screen.getByRole("button", { name: /Tamma plans on: This computer/ })).toBeInTheDocument();
   });
 });

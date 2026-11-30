@@ -12,19 +12,19 @@
 
   let { card }: { card: InterventionItem } = $props();
   let expanded = $state(false);
-  const lead = $derived(card.silent ? `Sent directly to @${card.agent}` : `Sent to @${card.agent} · orchestrator notified`);
+  const lead = $derived(card.silent ? `Sent directly to @${card.agent}` : `Sent to @${card.agent} · Tamma was told`);
   const tokens = $derived(card.silent ? null : card.orcTokens > 0 ? card.orcTokens : null);
 </script>
 
-<div class="steer-stripes my-1.5 ml-10 overflow-hidden rounded-r-lg border-l-2 border-steer text-xs" data-testid="intervention-card" data-silent={card.silent || undefined}>
+<div class="steer-stripes my-1.5 overflow-hidden rounded-control border-l-2 border-steer text-xs" data-testid="intervention-card" data-silent={card.silent || undefined}>
   <button
     type="button"
-    class="flex w-full items-center gap-2 px-3 py-1.5 text-left"
+    class="flex w-full items-center gap-2 px-3 py-2 text-start"
     aria-expanded={expanded}
     onclick={() => (expanded = !expanded)}
   >
     <Icon name="corner" size={13} class="shrink-0 text-steer" />
-    <span class="shrink-0 font-medium text-steer">{lead}{#if tokens !== null}{" · "}<span class="ml-0.5 inline-flex h-4 items-center rounded bg-steer px-1.5 text-[10px] font-semibold text-on-steer tabular-nums" data-testid="orc-token-badge">Orchestrator used {tokens.toLocaleString()} tokens</span>{/if}</span>
+    <span class="shrink-0 font-medium text-steer">{lead}{#if tokens !== null}{" · "}<span class="ml-0.5 inline-flex h-4 items-center rounded bg-steer px-1.5 text-2xs font-semibold text-on-steer tabular-nums" data-testid="orc-token-badge">Tamma used {tokens.toLocaleString()} tokens</span>{/if}</span>
     {#if !expanded}<span class="min-w-0 truncate text-muted">“{card.userText}”</span>{/if}
     <Icon name={expanded ? "chevronDown" : "chevronRight"} size={13} class="ml-auto shrink-0 text-muted" />
   </button>

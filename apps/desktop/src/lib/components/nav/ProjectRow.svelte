@@ -32,20 +32,19 @@
 </script>
 
 <li class="group relative">
-  {#if active}<span class="absolute top-2.5 bottom-2.5 -left-[5px] w-0.5 rounded-full bg-accent" aria-hidden="true"></span>{/if}
   <button
     type="button"
-    class="flex w-full items-start gap-2.5 rounded-lg py-[7px] pr-2 pl-2 text-left {project.scratch ? '' : 'group-focus-within:pr-9 group-hover:pr-9'} transition-colors {active ? 'bg-active' : 'hover:bg-hover'}"
+    class="flex w-full items-start gap-2.5 rounded-control px-2 py-1.5 text-start {project.scratch ? '' : 'group-focus-within:pe-9 group-hover:pe-9'} transition-colors {active ? 'bg-active' : 'hover:bg-hover'}"
     aria-current={active ? "page" : undefined}
     onclick={() => {
       daemon.selectProject(project.id);
       ui.closeView();
     }}
   >
-    <span class="pt-1.5"><StatusDot {tone} label={statusLabel} /></span>
+    <span class="pt-[5px]"><StatusDot {tone} label={statusLabel} /></span>
     <span class="min-w-0 flex-1">
       <span class="flex items-center gap-1.5">
-        <span class="min-w-0 flex-1 truncate text-[13px] font-[550] {project.completed ? 'font-medium text-muted' : ''}" title={project.name}>{project.name}</span>
+        <span class="min-w-0 flex-1 truncate text-[13px] font-medium {project.completed || !active ? 'text-muted' : 'text-fg'}" title={project.name}>{project.name}</span>
         {#if hasUnreadAgent}
           <span
             class="inline-block size-2 shrink-0 rounded-full bg-agent-msg"
@@ -58,12 +57,12 @@
       </span>
       {#if project.currentTask || project.activeSubThreads > 0 || project.pendingDecisions > 0}
         <span class="mt-0.5 flex items-center gap-1.5">
-          <span class="min-w-0 flex-1 truncate text-[11.5px] {active ? 'text-muted' : 'text-faint'}">{project.currentTask ?? ""}</span>
+          <span class="min-w-0 flex-1 truncate text-xs {active ? 'text-muted' : 'text-faint'}">{project.currentTask ?? ""}</span>
           {#if project.activeSubThreads > 0}
-            <span class="shrink-0 rounded-md bg-surface-2 px-1.5 text-[10px] leading-4 font-medium text-muted" title="{project.activeSubThreads} active sub-threads">{project.activeSubThreads}</span>
+            <span class="inline-flex shrink-0 items-center gap-0.5 text-2xs leading-4 text-faint tabular-nums" title="{project.activeSubThreads} sub-agents working"><Icon name="threads" size={10} stroke={2} />{project.activeSubThreads}</span>
           {/if}
           {#if project.pendingDecisions > 0}
-            <span class="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent/15 px-1.5 text-[10px] leading-4 font-semibold text-accent-2" title="{project.pendingDecisions} pending decisions">
+            <span class="inline-flex shrink-0 items-center gap-0.5 text-2xs leading-4 font-semibold text-warn tabular-nums" title="{project.pendingDecisions} decisions waiting for you">
               <Icon name="vote" size={10} stroke={2.25} />{project.pendingDecisions}
             </span>
           {/if}
@@ -74,12 +73,12 @@
   {#if !project.scratch}
     <button
       type="button"
-      class="icon-btn absolute top-1.5 right-1 !h-7 !w-7 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+      class="icon-btn absolute end-1 top-1 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
       aria-label={project.completed ? `Re-activate ${project.name}` : `Mark ${project.name} completed`}
       title={project.completed ? "Re-activate (move back to Active)" : "Mark completed"}
       disabled={busy}
       onclick={() => void toggleCompleted()}
     ><Icon name={project.completed ? "rotateCcw" : "checkCircle"} size={16} /></button>
   {/if}
-  {#if error}<p class="px-2.5 pb-1 text-[11px] text-danger" role="alert">{error}</p>{/if}
+  {#if error}<p class="px-2.5 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
 </li>

@@ -26,7 +26,7 @@
 </script>
 
 <section class="card flex flex-col gap-3 p-4" aria-labelledby="prefs-tamma-ai" data-testid="tamma-ai-panel">
-  <h2 id="prefs-tamma-ai" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sparkles" size={15} class="text-accent" />{i18n.t("tammaAi.title")}</h2>
+  <h2 id="prefs-tamma-ai" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sparkles" size={15} class="text-faint" />{i18n.t("tammaAi.title")}</h2>
   <p class="text-xs text-muted">{i18n.t("tammaAi.body")}</p>
 
   {#if st}
@@ -43,17 +43,23 @@
       <dd data-testid="tamma-ai-connection">
         {#if !paid}{i18n.t("tammaAi.conn.off")}{:else if !st.signedIn}{i18n.t("tammaAi.conn.signedOut")}{:else if !st.registered}{i18n.t("tammaAi.conn.unregistered")}{:else}<span class="text-ok">{i18n.t("tammaAi.conn.ready")}</span>{/if}
       </dd>
-      <dt class="text-muted">{i18n.t("tammaAi.url")}</dt>
-      <dd class="truncate font-mono" dir="ltr" title={st.brainUrl}>{st.brainUrl}</dd>
-      <dt class="text-muted">{i18n.t("tammaAi.device")}</dt>
-      <dd class="truncate font-mono" dir="ltr" data-testid="tamma-ai-device">{st.deviceId}</dd>
-      <dt class="text-muted">{i18n.t("tammaAi.thumbprint")}</dt>
-      <dd class="font-mono" dir="ltr" title={st.thumbprint}>{shortThumb(st.thumbprint)}</dd>
       <dt class="text-muted">{i18n.t("tammaAi.registered")}</dt>
       <dd data-testid="tamma-ai-registered">{st.registered ? i18n.t("tammaAi.yes") : i18n.t("tammaAi.no")}</dd>
     </dl>
+    <!-- Technical identifiers: useful for support and self-hosting, out of the way otherwise. -->
+    <details class="text-xs" data-testid="tamma-ai-advanced">
+      <summary class="cursor-pointer select-none text-muted">{i18n.t("tammaAi.advanced")}</summary>
+      <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
+        <dt class="text-muted">{i18n.t("tammaAi.url")}</dt>
+        <dd class="truncate font-mono" dir="ltr" title={st.brainUrl}>{st.brainUrl}</dd>
+        <dt class="text-muted">{i18n.t("tammaAi.device")}</dt>
+        <dd class="truncate font-mono" dir="ltr" data-testid="tamma-ai-device">{st.deviceId}</dd>
+        <dt class="text-muted">{i18n.t("tammaAi.thumbprint")}</dt>
+        <dd class="font-mono" dir="ltr" title={st.thumbprint}>{shortThumb(st.thumbprint)}</dd>
+      </dl>
+    </details>
 
-    <div class="flex flex-col gap-2 rounded-md border border-border p-3" data-testid="tamma-ai-account" aria-labelledby="prefs-tamma-ai-account">
+    <div class="flex flex-col gap-2 rounded-md border border-line p-3" data-testid="tamma-ai-account" aria-labelledby="prefs-tamma-ai-account">
       <h3 id="prefs-tamma-ai-account" class="text-xs font-semibold">{i18n.t("tammaAi.account")}</h3>
       {#if st.signedIn}
         <p class="text-xs" data-testid="tamma-ai-signed-in" data-tier={st.seatTier}>{i18n.t("tammaAi.signedIn", { tier: i18n.t(`tammaAi.tier.${st.seatTier}`) })}</p>
@@ -103,7 +109,7 @@
 
   {#if tammaAi.failure}
     {@const g = tammaAi.failure.guidance}
-    <div class="flex items-start gap-2 rounded-md border border-border bg-surface-2 p-2.5 text-xs" role="alert" data-testid="tamma-ai-guidance" data-code={tammaAi.failure.code}>
+    <div class="flex items-start gap-2 rounded-md border border-line bg-surface-2 p-2.5 text-xs" role="alert" data-testid="tamma-ai-guidance" data-code={tammaAi.failure.code}>
       <Icon name="info" size={14} class="mt-px shrink-0 text-warn" />
       <p>{g ? i18n.t(`tammaAi.guide.${g}`) : i18n.t("tammaAi.guide.generic", { message: tammaAi.failure.message })}</p>
     </div>

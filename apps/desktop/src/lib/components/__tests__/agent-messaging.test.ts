@@ -239,7 +239,7 @@ describe("AgentMessageBubble", () => {
 });
 
 describe("AgentMessageRow", () => {
-  it("renders `Sent to <title> · queued|steered` and links to the target thread", async () => {
+  it("renders `Sent to <title> · queued|delivered right away` and links to the target thread", async () => {
     const opened: string[] = [];
     const sentQueued: AgentMessageSentItem = {
       kind: "agent_sent",
@@ -269,7 +269,7 @@ describe("AgentMessageRow", () => {
       outcome: "steered",
     };
     render(AgentMessageRow, { props: { item: sentSteered } });
-    expect(screen.getByTestId("agent-message-row")).toHaveTextContent(/Sent to\s+UI worker\s*·\s*steered/);
+    expect(screen.getByTestId("agent-message-row")).toHaveTextContent(/Sent to\s+UI worker\s*·\s*delivered right away/);
   });
 
   it("renders `Waiting on <title>…` while waiting and resolved status once finished", () => {

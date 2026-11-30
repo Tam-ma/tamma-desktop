@@ -14,12 +14,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "TammaDesktop",
+        "title": "Tamma",
         "width": 1440,
         "height": 900,
         "minWidth": 960,
         "minHeight": 600,
-        "resizable": true
+        "resizable": true,
+        "decorations": false,
+        "shadow": true
       }
     ],
     "security": {

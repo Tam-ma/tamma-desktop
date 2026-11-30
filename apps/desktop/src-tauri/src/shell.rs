@@ -270,6 +270,19 @@ mod tests {
         assert!(!is_allowed_navigation(&u("http://localhost:8080/"), true));
     }
 
+    /// The only window permissions the in-app title bar needs (drag, double-click
+    /// maximize, minimize, maximize/restore, close request, and reading the
+    /// maximized / full-screen state). Anything else under `core:window` is refused.
+    const TITLE_BAR_WINDOW_PERMISSIONS: [&str; 7] = [
+        "core:window:allow-start-dragging",
+        "core:window:allow-internal-toggle-maximize",
+        "core:window:allow-minimize",
+        "core:window:allow-toggle-maximize",
+        "core:window:allow-close",
+        "core:window:allow-is-maximized",
+        "core:window:allow-is-fullscreen",
+    ];
+
     #[test]
     fn capability_grants_no_generic_privileged_plugins() {
         let cap: serde_json::Value =
@@ -281,7 +294,7 @@ mod tests {
             .map(|p| p.as_str().expect("permissions are plain identifiers"))
             .collect();
         for p in &perms {
-            if *p == "process:allow-restart" {
+            if TITLE_BAR_WINDOW_PERMISSIONS.contains(p) || *p == "process:allow-restart" {
                 continue;
             }
             for banned in [
@@ -305,6 +318,62 @@ mod tests {
             }
         }
         assert!(perms.contains(&"core:event:allow-listen"));
+    }
+
+    #[test]
+    fn capability_grants_exactly_the_title_bar_window_permissions() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/main-window.json")).unwrap();
+        let mut granted: Vec<&str> = cap["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.as_str())
+            .filter(|p| p.starts_with("core:window"))
+            .collect();
+        granted.sort_unstable();
+        let mut expected = TITLE_BAR_WINDOW_PERMISSIONS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(granted, expected);
+        // The close button raises a close request the host can intercept; it must
+        // never be able to tear the window down or exit the process directly.
+        for forbidden in ["core:window:allow-destroy", "core:window:default"] {
+            assert!(
+                !granted.iter().any(|p| p.contains(forbidden)),
+                "{forbidden} must stay ungranted"
+            );
+        }
+    }
+
+    #[test]
+    fn window_chrome_is_drawn_by_the_app() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let win = &conf["app"]["windows"][0];
+        assert_eq!(win["title"], "Tamma");
+        // Windows / Linux: no OS title bar; the app draws its own and stays resizable.
+        assert_eq!(win["decorations"], false);
+        assert_eq!(win["resizable"], true);
+
+        // macOS keeps native traffic lights over the app surface, with no title text.
+        let mac: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.macos.conf.json")).unwrap();
+        let mac_win = &mac["app"]["windows"][0];
+        assert_eq!(mac_win["label"], win["label"]);
+        assert_eq!(mac_win["decorations"], true);
+        assert_eq!(mac_win["titleBarStyle"], "Overlay");
+        assert_eq!(mac_win["hiddenTitle"], true);
+        // The override replaces the whole window entry, so sizes must stay in step.
+        for key in [
+            "width",
+            "height",
+            "minWidth",
+            "minHeight",
+            "resizable",
+            "title",
+        ] {
+            assert_eq!(mac_win[key], win[key], "{key} differs on macOS");
+        }
     }
 
     #[test]

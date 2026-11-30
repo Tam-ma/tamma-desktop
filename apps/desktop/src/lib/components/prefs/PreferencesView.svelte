@@ -26,8 +26,13 @@
     finally { loaded = true; }
   }
   import Icon from "../primitives/Icon.svelte";
+  import Toggle from "../primitives/Toggle.svelte";
 
-  let { notifications = false }: { notifications?: boolean } = $props();
+  // Settings shows this one page at a time; without `page` it keeps the older two-way split.
+  let { notifications = false, page = undefined }: { notifications?: boolean; page?: "theme" | "window" | "notifications" } = $props();
+  const showNotifications = $derived(page === undefined ? notifications : page === "notifications");
+  const showTheme = $derived(page === undefined ? !notifications : page === "theme");
+  const showWindow = $derived(page === undefined ? !notifications : page === "window");
 
   const SAMPLE: Record<AnnounceFamily, Record<string, string | number>> = {
     workflow: { name: "tamma-desktop", status: "running" },
@@ -53,52 +58,63 @@
   }
 </script>
 
-<div class="mx-auto flex max-w-3xl flex-col gap-5 p-5" data-testid="preferences">
-  {#if !notifications}
-  {#if daemon.connection.native}
-    <label class="card flex items-center gap-3 p-4 text-sm text-fg">
-      <input type="checkbox" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget.checked)} />
+<div class="mx-auto flex max-w-[44rem] flex-col gap-4 {page === undefined ? 'p-6' : 'px-6 pb-6'}" data-testid="preferences">
+  {#if !showNotifications}
+  {#if showWindow && daemon.connection.native}
+    <label class="card flex cursor-pointer items-center gap-3 p-4 text-[13px] font-medium">
+      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget.checked)} />
       {i18n.t("app.keepOnClose")}
     </label>
   {/if}
-  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-theme">
-    <h2 id="prefs-theme" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sun" size={15} class="text-accent" />{i18n.t("prefs.theme")}</h2>
+  {#if page === "window"}
+    <section class="card px-4 py-2.5" data-testid="prefs-panels">
+      <Toggle label="Open the side panel by itself" hint="When there is a new decision, preview or simulator to look at. Never in focus mode." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+    </section>
+    <section class="card flex items-center justify-between gap-4 p-4">
+      <span class="text-[13px]">Go through the first-run setup again</span>
+      <button type="button" class="btn btn-sm" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
+    </section>
+  {/if}
+  {#if showTheme}
+  <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-theme">
+    <h2 id="prefs-theme" class="text-[13px] font-semibold">{i18n.t("prefs.theme")}</h2>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
       {#each THEMES as th (th)}
         <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
       {/each}
     </div>
-    <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
+    {#if page === undefined}<button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>{/if}
   </section>
 
-  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-lang">
-    <h2 id="prefs-lang" class="flex items-center gap-2 text-sm font-semibold"><Icon name="languages" size={15} class="text-accent" />{i18n.t("prefs.language")}</h2>
+  <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-lang">
+    <h2 id="prefs-lang" class="text-[13px] font-semibold">{i18n.t("prefs.language")}</h2>
     <p class="text-xs text-muted">{i18n.t("prefs.languageBody")}</p>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.language")}>
       {#each LOCALES as l (l)}
         <button type="button" role="radio" aria-checked={i18n.locale === l} lang={l} onclick={() => i18n.setLocale(l as Locale)} data-testid="locale-{l}">{i18n.t(`prefs.lang.${l}`)}</button>
       {/each}
     </div>
-    <p class="text-[11px] text-faint">{i18n.t("prefs.direction", { dir: i18n.dir.toUpperCase() })}</p>
+    <p class="text-2xs text-faint">{i18n.t("prefs.direction", { dir: i18n.dir.toUpperCase() })}</p>
   </section>
+  {/if}
 
   {:else}
-  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-sr">
-    <h2 id="prefs-sr" class="flex items-center gap-2 text-sm font-semibold"><Icon name="message" size={15} class="text-accent" />{i18n.t("prefs.verbosity")}</h2>
+  <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-sr">
+    <h2 id="prefs-sr" class="text-[13px] font-semibold">{i18n.t("prefs.verbosity")}</h2>
     <p class="text-xs text-muted">{i18n.t("prefs.verbosityBody")}</p>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.verbosity")}>
       {#each VERBOSITIES as v (v)}
         <button type="button" role="radio" aria-checked={announcer.verbosity === v} onclick={() => { announcer.setVerbosity(v); previewLevel = v; }} data-testid="verbosity-{v}">{i18n.t(`prefs.verbosity.${v}`)}</button>
       {/each}
     </div>
-    <div class="mt-2 overflow-x-auto">
-      <table class="w-full text-start text-[11px]" data-testid="verbosity-preview">
+    <div class="mt-2 max-h-64 overflow-auto">
+      <table class="w-full text-start text-2xs" data-testid="verbosity-preview">
         <caption class="mb-1 text-start text-muted">{i18n.t("prefs.previewCaption")}</caption>
         <thead><tr><th scope="col" class="py-1 pe-2 text-start font-medium">{i18n.t("prefs.family")}</th>{#each VERBOSITIES as v (v)}
 <th scope="col" class="py-1 pe-2 text-start font-medium">{i18n.t(`prefs.verbosity.${v}`)}</th>{/each}</tr></thead>
         <tbody>
           {#each ANNOUNCE_FAMILIES as f (f)}
-            <tr class="border-t border-border align-top">
+            <tr class="border-t border-line align-top">
               <th scope="row" class="py-1 pe-2 text-start font-mono font-normal text-muted">{f}</th>
               {#each VERBOSITIES as v (v)}
                 {@const text = announcer.render(f, SAMPLE[f], v)}

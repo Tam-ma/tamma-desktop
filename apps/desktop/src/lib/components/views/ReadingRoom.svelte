@@ -58,10 +58,10 @@
 
 <div class="mx-auto flex max-w-3xl flex-col gap-4 p-5" data-testid="reading-room">
   <div class="flex flex-wrap items-center gap-2">
-    <div class="inline-flex rounded-lg border border-border bg-surface p-0.5" role="group" aria-label={i18n.t("reading.filterLabel")}>
+    <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="group" aria-label={i18n.t("reading.filterLabel")}>
       {#each FILTERS as f (f.id)}
         <button type="button" class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {filter === f.id ? 'bg-raised' : 'text-muted hover:text-fg'}" aria-pressed={filter === f.id} onclick={() => (filter = f.id)}>
-          {i18n.t(f.key)}<span class="font-mono text-[10px] text-muted">{counts[f.id]}</span>
+          {i18n.t(f.key)}<span class="font-mono text-2xs text-muted">{counts[f.id]}</span>
         </button>
       {/each}
     </div>
@@ -70,15 +70,15 @@
 
   {#if selected}
     <div class="card p-3" data-testid="reading-content">
-      <p class="mb-2 flex items-center gap-2 text-xs font-medium"><Icon name="book" size={13} class="text-accent" />{selected.title}</p>
+      <p class="mb-2 flex items-center gap-2 text-xs font-medium"><Icon name="book" size={13} class="text-faint" />{selected.title}</p>
       <LawhFrame contentUrl={selected.contentUrl} title={selected.title} />
     </div>
   {/if}
 
   {#if snoozed.length}
-    <button type="button" class="flex items-center gap-2 rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted hover:bg-surface-2" aria-expanded={showSnoozed} onclick={() => (showSnoozed = !showSnoozed)} data-testid="snoozed-strip">
+    <button type="button" class="flex items-center gap-2 rounded-lg border border-dashed border-line px-3 py-2 text-xs text-muted hover:bg-surface-2" aria-expanded={showSnoozed} onclick={() => (showSnoozed = !showSnoozed)} data-testid="snoozed-strip">
       <Icon name="clock" size={13} />{i18n.t("reading.snoozedStrip", { count: snoozed.length, time: nextWake ? i18n.time(nextWake) : "—" })}
-      <span class="ms-auto text-[11px]">{i18n.t("reading.badgeStays")}</span>
+      <span class="ms-auto text-2xs">{i18n.t("reading.badgeStays")}</span>
     </button>
     {#if showSnoozed}
       {#each snoozed as d (d.id)}

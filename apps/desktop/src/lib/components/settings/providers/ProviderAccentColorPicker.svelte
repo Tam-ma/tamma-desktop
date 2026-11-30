@@ -48,7 +48,7 @@
   <Popover.Trigger
     type="button"
     {disabled}
-    class="inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-border transition-colors hover:border-border-strong disabled:opacity-50"
+    class="inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-line transition-colors hover:border-border disabled:opacity-50"
     style={normalized ? `background-color: ${normalized}; border-color: ${normalized};` : undefined}
     aria-label={normalized ? `Change accent color for ${displayName}` : `Add accent color for ${displayName}`}
     title={normalized ? `Accent color ${normalized}` : "Set accent color"}
@@ -63,10 +63,10 @@
       side="bottom"
       align="start"
       sideOffset={6}
-      class="z-50 w-56 rounded-lg border border-border bg-pop p-3 shadow-xl"
+      class="z-50 w-56 pop-surface p-3"
       data-testid="provider-accent-popover"
     >
-      <p class="mb-2 text-[11px] font-medium text-muted">Accent color</p>
+      <p class="mb-2 text-2xs font-medium text-muted">Accent color</p>
       <div class="grid grid-cols-8 gap-1.5">
         {#each ACCENT_COLOR_PRESETS as preset (preset)}
           <button
@@ -96,7 +96,7 @@
         <button type="submit" class="btn btn-sm !h-7" disabled={!normalizeAccentColor(hexDraft)}>Set</button>
       </form>
       {#if normalized}
-        <div class="mt-2 border-t border-border pt-2">
+        <div class="mt-2 border-t border-line pt-2">
           <button
             type="button"
             class="btn btn-sm btn-ghost w-full justify-start text-xs text-muted"
