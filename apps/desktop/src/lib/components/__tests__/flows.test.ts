@@ -140,7 +140,10 @@ describe("Global views & interactive panes", () => {
     expect(screen.queryByTestId("subthread-dock")).toBeNull();
     expect(screen.queryByTestId("dock-strip")).toBeNull();
     expect(screen.getByRole("button", { name: /Toggle sub-agent panel/ })).toBeDisabled();
-    // The saved layout is untouched; only its display is suspended.
+    // The saved layout is untouched; only its display is suspended, and the
+    // panel shortcut cannot change it behind the page.
+    expect(ui.dockMode).toBe("open");
+    ui.toggleDock();
     expect(ui.dockMode).toBe("open");
 
     await userEvent.click(screen.getByRole("button", { name: /Back to chat/ }));

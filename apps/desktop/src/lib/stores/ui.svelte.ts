@@ -270,6 +270,8 @@ export class UiStore {
   }
 
   toggleDock(): void {
+    // Settings is a full page with no sub-agent panel; the shortcut waits until you are back.
+    if (this.settingsOpen) return;
     this.leaveZen();
     this.dockMode = this.dockMode === "collapsed" ? "open" : "collapsed";
     this.save();
