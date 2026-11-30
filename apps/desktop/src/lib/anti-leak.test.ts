@@ -93,8 +93,10 @@ describe("anti-leak architecture", () => {
   });
 
   it("never uses svelte transitions on streaming rows", () => {
-    const rows = sources.filter((s) => /(OrcRow|VirtualStream|SubThreadView|InterventionCard)\.svelte$/.test(s.path));
-    expect(rows.length).toBe(4);
+    const rows = sources.filter((s) =>
+      /(OrcRow|VirtualStream|SubThreadView|InterventionCard|AgentMessageBubble|AgentMessageRow)\.svelte$/.test(s.path),
+    );
+    expect(rows.length).toBe(6);
     for (const r of rows) expect(r.text).not.toMatch(/\b(transition|in|out|animate):/);
   });
 

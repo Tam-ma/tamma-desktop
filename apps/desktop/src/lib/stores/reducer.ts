@@ -4,30 +4,35 @@
  * the store) and returns UI effects (auto-open, menu, routes) for the shell.
  */
 import { DEFAULT_CONFIG, type StudioConfig } from "../config/studio";
-import type {
-  ActionClassThreshold,
-  ConfigProposal,
-  DaemonEvent,
-  DaemonInfo,
-  DeepLinkRoute,
-  FailoverEntry,
-  LawhDecision,
-  LifecycleState,
-  LiveConnectionState,
-  MenuAction,
-  Milestone,
-  ModelTier,
-  OrcItem,
-  PolicyChange,
-  PreviewState,
-  Project,
-  ProviderAccount,
-  QuotaState,
-  SimulatorState,
-  StoredEvent,
-  SubThread,
-  TaskItem,
-  TurnDiff,
+import {
+  DEFAULT_AGENT_MESSAGING_SETTINGS,
+  type ActionClassThreshold,
+  type AgentMessagingSettings,
+  type AgentMessageSentItem,
+  type AgentWaitItem,
+  type ConfigProposal,
+  type DaemonEvent,
+  type DaemonInfo,
+  type DeepLinkRoute,
+  type FailoverEntry,
+  type LawhDecision,
+  type LifecycleState,
+  type LiveConnectionState,
+  type MenuAction,
+  type Milestone,
+  type ModelTier,
+  type OrcItem,
+  type PolicyChange,
+  type PreviewState,
+  type Project,
+  type ProviderAccount,
+  type QuotaState,
+  type SenderKind,
+  type SimulatorState,
+  type StoredEvent,
+  type SubThread,
+  type TaskItem,
+  type TurnDiff,
 } from "../ipc/types";
 import type { AnnounceFamily } from "../a11y/announcer.svelte";
 import type { Checkpoint } from "../inspect/pr";
@@ -82,6 +87,12 @@ export interface DaemonState {
   actionCatalog: ActionClassThreshold[];
   /** Audited dial changes (`POLICY.AUTONOMY.CHANGED`), newest last. */
   policyHistory: PolicyChange[];
+  /** Unread agent-sent message IDs keyed by target thread/project ID. */
+  unreadAgentMessages: Record<string, string[]>;
+  /** Known thread titles learned from events or RPC lookups, keyed by thread ID. */
+  threadTitles: Record<string, string>;
+  /** Local catalog settings under `agents.messaging` (`config.set_local`). */
+  agentMessaging: AgentMessagingSettings;
   /** Live tammad link (null in demo sessions). */
   live: { state: LiveConnectionState; daemon: DaemonInfo | null; reason: string | null } | null;
   /** Bounded raw DCB log + cursor (live sessions). */
@@ -116,6 +127,9 @@ export function initialDaemonState(): DaemonState {
     context: null,
     actionCatalog: [],
     policyHistory: [],
+    unreadAgentMessages: {},
+    threadTitles: {},
+    agentMessaging: { ...DEFAULT_AGENT_MESSAGING_SETTINGS },
     live: null,
     dcb: [],
     lastSeq: "0",
@@ -154,6 +168,181 @@ export function recordPolicyChange(state: DaemonState, change: PolicyChange, eff
   capTail(state.policyHistory, MAX_POLICY_HISTORY);
   state.autonomy = change.new;
   effects.push({ type: "policy", change });
+}
+
+export function rememberThreadTitle(state: DaemonState, threadId: string | null | undefined, title: string | null | undefined): void {
+  if (threadId && title && title.trim().length > 0) state.threadTitles[threadId] = title.trim();
+}
+
+function addUnread(state: DaemonState, key: string, messageId: string): void {
+  if (!key || key === state.activeProjectId) return;
+  const list = (state.unreadAgentMessages[key] ??= []);
+  if (!list.includes(messageId)) list.push(messageId);
+}
+
+export function markUnreadAgentThread(state: DaemonState, threadId: string, messageId: string, projectId?: string | null): void {
+  addUnread(state, threadId, messageId);
+  if (projectId && projectId !== threadId) addUnread(state, projectId, messageId);
+  const sub = state.subThreads.find((s) => s.id === threadId);
+  if (sub && sub.projectId !== threadId) addUnread(state, sub.projectId, messageId);
+}
+
+export interface AgentInboundInput {
+  threadId: string;
+  projectId?: string | null;
+  messageId: string;
+  text?: string | null;
+  senderKind: SenderKind;
+  senderThreadId?: string | null;
+  senderAttemptId?: string | null;
+  senderThreadTitle?: string | null;
+  hop: number;
+  at: number;
+}
+
+export function recordAgentMessageInbound(state: DaemonState, input: AgentInboundInput): void {
+  rememberThreadTitle(state, input.senderThreadId, input.senderThreadTitle);
+  if (input.senderKind !== "agent") return;
+  markUnreadAgentThread(state, input.threadId, input.messageId, input.projectId);
+  if (!input.text) return;
+
+  const sub = state.subThreads.find((s) => s.id === input.threadId);
+  if (sub) {
+    upsertById(sub.lines, {
+      id: input.messageId,
+      who: "agent",
+      text: input.text,
+      at: input.at,
+      senderKind: "agent",
+      senderThreadId: input.senderThreadId ?? null,
+      senderAttemptId: input.senderAttemptId ?? null,
+      senderThreadTitle: input.senderThreadTitle ?? null,
+      hop: input.hop,
+    });
+    capTail(sub.lines, MAX_SUBTHREAD_LINES);
+  }
+
+  const timelineKey = input.projectId ?? (sub ? null : input.threadId);
+  if (timelineKey) {
+    const thread = threadFor(state, timelineKey);
+    upsertById(thread, {
+      kind: "message",
+      id: input.messageId,
+      role: "user",
+      author: input.senderThreadTitle ?? input.senderThreadId ?? "agent",
+      text: input.text,
+      at: input.at,
+      streaming: false,
+      senderKind: "agent",
+      senderThreadId: input.senderThreadId ?? null,
+      senderAttemptId: input.senderAttemptId ?? null,
+      senderThreadTitle: input.senderThreadTitle ?? null,
+      hop: input.hop,
+    });
+    capTail(thread, MAX_THREAD_ITEMS);
+  }
+}
+
+export interface AgentSentInput {
+  fromThreadId: string;
+  toThreadId: string;
+  fromThreadTitle?: string | null;
+  toThreadTitle?: string | null;
+  messageId: string;
+  mode: string;
+  outcome: string;
+  at: number;
+  senderProjectId?: string | null;
+  targetProjectId?: string | null;
+}
+
+export function recordAgentMessageSent(state: DaemonState, input: AgentSentInput): void {
+  rememberThreadTitle(state, input.fromThreadId, input.fromThreadTitle);
+  rememberThreadTitle(state, input.toThreadId, input.toThreadTitle);
+  const senderKey = input.senderProjectId ?? input.fromThreadId;
+  const thread = threadFor(state, senderKey);
+  const item: AgentMessageSentItem = {
+    kind: "agent_sent",
+    id: `agent-sent-${input.messageId}`,
+    fromThreadId: input.fromThreadId,
+    toThreadId: input.toThreadId,
+    toThreadTitle: input.toThreadTitle ?? null,
+    messageId: input.messageId,
+    mode: input.mode,
+    outcome: input.outcome,
+    at: input.at,
+  };
+  upsertById(thread, item);
+  capTail(thread, MAX_THREAD_ITEMS);
+  markUnreadAgentThread(state, input.toThreadId, input.messageId, input.targetProjectId);
+}
+
+export interface AgentWaitStartInput {
+  id: string;
+  fromThreadId: string;
+  targetThreadId: string;
+  targetThreadTitle?: string | null;
+  at: number;
+  senderProjectId?: string | null;
+}
+
+export function recordAgentWaitStarted(state: DaemonState, input: AgentWaitStartInput): void {
+  rememberThreadTitle(state, input.targetThreadId, input.targetThreadTitle);
+  const senderKey = input.senderProjectId ?? input.fromThreadId;
+  const thread = threadFor(state, senderKey);
+  const item: AgentWaitItem = {
+    kind: "agent_wait",
+    id: input.id,
+    fromThreadId: input.fromThreadId,
+    targetThreadId: input.targetThreadId,
+    targetThreadTitle: input.targetThreadTitle ?? null,
+    status: "waiting",
+    at: input.at,
+  };
+  upsertById(thread, item);
+  capTail(thread, MAX_THREAD_ITEMS);
+}
+
+export interface AgentWaitFinishInput {
+  id?: string | null;
+  fromThreadId: string;
+  targetThreadId: string;
+  targetThreadTitle?: string | null;
+  timedOut: boolean;
+  at: number;
+  senderProjectId?: string | null;
+}
+
+export function recordAgentWaitFinished(state: DaemonState, input: AgentWaitFinishInput): void {
+  rememberThreadTitle(state, input.targetThreadId, input.targetThreadTitle);
+  const senderKey = input.senderProjectId ?? input.fromThreadId;
+  const thread = threadFor(state, senderKey);
+  for (let i = thread.length - 1; i >= 0; i--) {
+    const row = thread[i];
+    if (
+      row?.kind === "agent_wait" &&
+      ((input.id && row.id === input.id) || (row.targetThreadId === input.targetThreadId && row.status === "waiting"))
+    ) {
+      row.status = input.timedOut ? "timed_out" : "finished";
+      row.timedOut = input.timedOut;
+      row.finishedAt = input.at;
+      if (input.targetThreadTitle) row.targetThreadTitle = input.targetThreadTitle;
+      return;
+    }
+  }
+  const fallback: AgentWaitItem = {
+    kind: "agent_wait",
+    id: input.id ?? `agent-wait-${input.fromThreadId}-${input.targetThreadId}-${input.at}`,
+    fromThreadId: input.fromThreadId,
+    targetThreadId: input.targetThreadId,
+    targetThreadTitle: input.targetThreadTitle ?? null,
+    status: input.timedOut ? "timed_out" : "finished",
+    timedOut: input.timedOut,
+    at: input.at,
+    finishedAt: input.at,
+  };
+  upsertById(thread, fallback);
+  capTail(thread, MAX_THREAD_ITEMS);
 }
 
 export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effect[]): void {
@@ -282,6 +471,65 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     case "diff":
       upsertById(state.diffs, event.diff);
       effects.push({ type: "attention", tab: "diff" });
+      return;
+    case "thread.message.queued":
+      recordAgentMessageInbound(state, {
+        threadId: event.threadId,
+        projectId: event.projectId ?? null,
+        messageId: event.messageId,
+        text: event.text ?? null,
+        senderKind: event.senderKind ?? "user",
+        senderThreadId: event.senderThreadId ?? null,
+        senderAttemptId: event.senderAttemptId ?? null,
+        senderThreadTitle: event.senderThreadTitle ?? null,
+        hop: event.hop ?? 0,
+        at: event.at ?? Date.now(),
+      });
+      return;
+    case "thread.steer.applied":
+      recordAgentMessageInbound(state, {
+        threadId: event.threadId,
+        projectId: event.projectId ?? null,
+        messageId: event.steerId,
+        text: event.text ?? null,
+        senderKind: event.senderKind ?? "user",
+        senderThreadId: event.senderThreadId ?? null,
+        senderAttemptId: event.senderAttemptId ?? null,
+        senderThreadTitle: event.senderThreadTitle ?? null,
+        hop: event.hop ?? 0,
+        at: event.at ?? Date.now(),
+      });
+      return;
+    case "thread.agent_message.sent":
+      recordAgentMessageSent(state, {
+        fromThreadId: event.fromThreadId,
+        toThreadId: event.toThreadId,
+        fromThreadTitle: event.fromThreadTitle ?? null,
+        toThreadTitle: event.toThreadTitle ?? null,
+        messageId: event.messageId,
+        mode: event.mode,
+        outcome: event.outcome,
+        at: event.at ?? Date.now(),
+      });
+      return;
+    case "thread.agent_wait.started":
+      recordAgentWaitStarted(state, {
+        id: event.id ?? `agent-wait-${event.fromThreadId}-${event.targetThreadId}`,
+        fromThreadId: event.fromThreadId,
+        targetThreadId: event.targetThreadId,
+        targetThreadTitle: event.targetThreadTitle ?? null,
+        at: event.at ?? Date.now(),
+      });
+      return;
+    case "thread.agent_wait.finished":
+      recordAgentWaitFinished(state, {
+        id: event.id ?? null,
+        fromThreadId: event.fromThreadId,
+        targetThreadId: event.targetThreadId,
+        targetThreadTitle: event.targetThreadTitle ?? null,
+        timedOut: event.timedOut,
+        at: event.at ?? Date.now(),
+      });
       return;
     case "tammad.connection":
       state.live = { state: event.state, daemon: event.daemon ?? state.live?.daemon ?? null, reason: event.reason ?? null };

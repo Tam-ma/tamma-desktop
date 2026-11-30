@@ -57,10 +57,15 @@ describe("theme contrast gates", () => {
       ["dim", "surface"],
       ["accent", "bg"],
       ["accent", "surface"],
+      ["agent-msg", "bg"],
+      ["agent-msg", "surface"],
+      ["agent-msg", "agent-msg-surface"],
+      ["fg", "agent-msg-surface"],
+      ["muted", "agent-msg-surface"],
     ] as const) {
       expect(contrast(t[fg] ?? "", t[bg] ?? ""), `${name} ${fg}/${bg}`).toBeGreaterThanOrEqual(4.5);
     }
-    for (const state of ["ok", "warn", "danger", "info", "steer"] as const) {
+    for (const state of ["ok", "warn", "danger", "info", "steer", "agent-msg"] as const) {
       expect(contrast(t[state] ?? "", t["bg"] ?? ""), `${name} ${state}`).toBeGreaterThanOrEqual(4.5);
     }
     // Filled buttons: label on accent is held to the 3:1 UI-component bar (WCAG 1.4.11).
@@ -70,8 +75,16 @@ describe("theme contrast gates", () => {
 
   it("high-contrast mode meets AAA (7:1) for every text and state token", () => {
     const t = THEMES["high-contrast"];
-    for (const k of ["fg", "muted", "faint", "accent", "accent-2", "steer", "ok", "warn", "danger", "info"]) {
+    for (const k of ["fg", "muted", "faint", "accent", "accent-2", "steer", "agent-msg", "ok", "warn", "danger", "info"]) {
       expect(contrast(t[k] ?? "", t["bg"] ?? ""), k).toBeGreaterThanOrEqual(7);
+    }
+    for (const [fg, bg] of [
+      ["agent-msg", "agent-msg-surface"],
+      ["fg", "agent-msg-surface"],
+      ["muted", "agent-msg-surface"],
+      ["agent-msg-border", "bg"],
+    ] as const) {
+      expect(contrast(t[fg] ?? "", t[bg] ?? ""), `high-contrast ${fg}/${bg}`).toBeGreaterThanOrEqual(7);
     }
     expect(contrast(t["on-accent"] ?? "", t["accent"] ?? "")).toBeGreaterThanOrEqual(7);
     expect(contrast(t["on-steer"] ?? "", t["steer"] ?? "")).toBeGreaterThanOrEqual(7);

@@ -2,6 +2,8 @@
   import Icon from "../primitives/Icon.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { ui } from "../../stores/ui.svelte";
+  import AgentMessageBubble from "./AgentMessageBubble.svelte";
+  import AgentMessageRow from "./AgentMessageRow.svelte";
   import InterventionCard from "./InterventionCard.svelte";
 
   let { item }: { item: OrcItem } = $props();
@@ -15,6 +17,8 @@
     <span>{item.label} · {time(item.at)}</span>
     <span class="h-px flex-1 bg-border"></span>
   </div>
+{:else if item.kind === "message" && item.senderKind === "agent"}
+  <AgentMessageBubble message={item} />
 {:else if item.kind === "message"}
   <article class="flex gap-3 px-4 py-1.5" aria-label="{item.author} message">
     <span class="w-8 shrink-0 pt-0.5 text-right text-xs font-semibold {item.role === 'orc' ? 'text-accent' : 'text-muted'}">{item.author}</span>
@@ -23,6 +27,8 @@
       <span class="text-[11px] text-muted">{time(item.at)}</span>
     </div>
   </article>
+{:else if item.kind === "agent_sent" || item.kind === "agent_wait"}
+  <AgentMessageRow {item} />
 {:else if item.kind === "intervention"}
   <InterventionCard card={item} />
 {:else if item.kind === "decision"}

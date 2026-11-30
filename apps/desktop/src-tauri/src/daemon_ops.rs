@@ -294,6 +294,16 @@ pub enum DaemonOp {
         #[serde(default)]
         repo_path: Option<String>,
     },
+    ConfigSetLocal {
+        path: String,
+        value: Value,
+        #[serde(default)]
+        repo_path: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        expected_generation: Option<i64>,
+    },
     ImportLegacy {
         archive_path: String,
         #[serde(default)]
@@ -1134,6 +1144,37 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "config.provenance"
         }
+        DaemonOp::ConfigSetLocal {
+            path,
+            value,
+            repo_path,
+            scope,
+            expected_generation,
+        } => {
+            let p = path.trim();
+            if p.is_empty()
+                || p.len() > 256
+                || !p
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            {
+                return Err(bad("path must be a dotted config key"));
+            }
+            if value.is_null() {
+                return Err(bad("value must not be null"));
+            }
+            m.insert("path".into(), json!(p));
+            m.insert("value".into(), value.clone());
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            if let Some(sc) = scope.as_deref() {
+                if sc != "local" && sc != "runtime" {
+                    return Err(bad("scope must be `local` or `runtime`"));
+                }
+                m.insert("scope".into(), json!(sc));
+            }
+            put(&mut m, "expected_generation", *expected_generation);
+            "config.set_local"
+        }
         DaemonOp::ImportLegacy {
             archive_path,
             dry_run,
@@ -1628,6 +1669,10 @@ mod tests {
             (
                 json!({"op": "config_provenance", "path": "routing.default"}),
                 "config.provenance",
+            ),
+            (
+                json!({"op": "config_set_local", "path": "agents.messaging.enabled", "value": false}),
+                "config.set_local",
             ),
             (
                 json!({"op": "import_legacy", "archive_path": "/tmp/export.tar", "dry_run": true}),

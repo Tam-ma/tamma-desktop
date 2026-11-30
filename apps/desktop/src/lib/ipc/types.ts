@@ -137,6 +137,86 @@ export interface Project {
   completed: boolean;
 }
 
+export type SenderKind = "user" | "agent" | "system";
+
+/** A durable thread message (`thread.messages` / DB row) with sender provenance. */
+export interface ThreadMessage {
+  id: string;
+  threadId: string;
+  text: string;
+  at: number;
+  ordinal?: number;
+  mode?: "queue" | "steer" | "auto" | string;
+  senderKind: SenderKind;
+  senderThreadId?: string | null;
+  senderAttemptId?: string | null;
+  senderThreadTitle?: string | null;
+  hop: number;
+}
+
+/** Local catalog settings under `agents.messaging` (`config.set_local`). */
+export interface AgentMessagingSettings {
+  enabled: boolean;
+  crossProject: boolean;
+}
+
+export const DEFAULT_AGENT_MESSAGING_SETTINGS: AgentMessagingSettings = {
+  enabled: true,
+  crossProject: false,
+};
+
+const SENDER_KINDS: readonly SenderKind[] = ["user", "agent", "system"];
+
+/** Parse a `ThreadMessage` from either snake_case daemon JSON or camelCase event payloads. */
+export function normalizeThreadMessage(raw: unknown): ThreadMessage | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const strField = (...keys: string[]): string | null => {
+    for (const k of keys) {
+      const v = o[k];
+      if (typeof v === "string" && v.length > 0) return v;
+    }
+    return null;
+  };
+  const id = strField("id", "message_id", "messageId");
+  const threadId = strField("threadId", "thread_id");
+  const text = typeof o["text"] === "string" ? o["text"] : typeof o["body"] === "string" ? o["body"] : null;
+  if (!id || !threadId || text === null) return null;
+
+  const rawKind = o["senderKind"] ?? o["sender_kind"];
+  const senderKind: SenderKind =
+    typeof rawKind === "string" && (SENDER_KINDS as readonly string[]).includes(rawKind) ? (rawKind as SenderKind) : "user";
+  const senderThreadId = strField("senderThreadId", "sender_thread_id");
+  const senderAttemptId = strField("senderAttemptId", "sender_attempt_id");
+  const senderThreadTitle = strField("senderThreadTitle", "sender_thread_title");
+  const rawHop = o["hop"];
+  const hop = typeof rawHop === "number" && Number.isFinite(rawHop) && rawHop >= 0 ? Math.trunc(rawHop) : 0;
+  const rawOrdinal = o["ordinal"];
+  const ordinal = typeof rawOrdinal === "number" && Number.isFinite(rawOrdinal) ? rawOrdinal : undefined;
+  const mode = strField("mode") ?? undefined;
+  const rawAt = o["at"] ?? o["created_at"] ?? o["createdAt"];
+  let at = 0;
+  if (typeof rawAt === "number" && Number.isFinite(rawAt)) at = rawAt;
+  else if (typeof rawAt === "string") {
+    const parsed = Date.parse(rawAt);
+    at = Number.isNaN(parsed) ? 0 : parsed;
+  }
+
+  return {
+    id,
+    threadId,
+    text,
+    at,
+    ...(ordinal !== undefined ? { ordinal } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    senderKind,
+    senderThreadId,
+    senderAttemptId,
+    senderThreadTitle,
+    hop,
+  };
+}
+
 export interface MessageItem {
   kind: "message";
   id: string;
@@ -145,6 +225,35 @@ export interface MessageItem {
   text: string;
   at: number;
   streaming: boolean;
+  senderKind?: SenderKind;
+  senderThreadId?: string | null;
+  senderAttemptId?: string | null;
+  senderThreadTitle?: string | null;
+  hop?: number;
+}
+
+export interface AgentMessageSentItem {
+  kind: "agent_sent";
+  id: string;
+  fromThreadId: string;
+  toThreadId: string;
+  toThreadTitle?: string | null;
+  messageId: string;
+  mode: "auto" | "queue" | "steer" | string;
+  outcome: "queued" | "steered" | string;
+  at: number;
+}
+
+export interface AgentWaitItem {
+  kind: "agent_wait";
+  id: string;
+  fromThreadId: string;
+  targetThreadId: string;
+  targetThreadTitle?: string | null;
+  status: "waiting" | "finished" | "timed_out";
+  timedOut?: boolean;
+  at: number;
+  finishedAt?: number;
 }
 
 export interface DividerItem {
@@ -178,7 +287,13 @@ export interface DecisionItem {
   at: number;
 }
 
-export type OrcItem = MessageItem | DividerItem | InterventionItem | DecisionItem;
+export type OrcItem =
+  | MessageItem
+  | DividerItem
+  | InterventionItem
+  | DecisionItem
+  | AgentMessageSentItem
+  | AgentWaitItem;
 
 export type SubThreadStatus = "running" | "waiting" | "error" | "done";
 
@@ -187,6 +302,11 @@ export interface SubThreadLine {
   who: "agent" | "user" | "tool";
   text: string;
   at: number;
+  senderKind?: SenderKind;
+  senderThreadId?: string | null;
+  senderAttemptId?: string | null;
+  senderThreadTitle?: string | null;
+  hop?: number;
 }
 
 export interface SubThreadMeta {
@@ -450,6 +570,61 @@ export type DaemonEvent =
   | { kind: "config.proposal"; proposal: ConfigProposal }
   | { kind: "task.upsert"; task: TaskItem }
   | { kind: "diff"; diff: TurnDiff }
+  | {
+      kind: "thread.message.queued";
+      threadId: string;
+      projectId?: string;
+      messageId: string;
+      text?: string;
+      mode?: string;
+      senderKind?: SenderKind;
+      senderThreadId?: string | null;
+      senderAttemptId?: string | null;
+      senderThreadTitle?: string | null;
+      hop?: number;
+      at?: number;
+    }
+  | {
+      kind: "thread.steer.applied";
+      threadId: string;
+      projectId?: string;
+      steerId: string;
+      text?: string;
+      senderKind?: SenderKind;
+      senderThreadId?: string | null;
+      senderAttemptId?: string | null;
+      senderThreadTitle?: string | null;
+      hop?: number;
+      at?: number;
+    }
+  | {
+      kind: "thread.agent_message.sent";
+      fromThreadId: string;
+      toThreadId: string;
+      fromThreadTitle?: string;
+      toThreadTitle?: string;
+      messageId: string;
+      mode: string;
+      outcome: string;
+      at?: number;
+    }
+  | {
+      kind: "thread.agent_wait.started";
+      id?: string;
+      fromThreadId: string;
+      targetThreadId: string;
+      targetThreadTitle?: string;
+      at?: number;
+    }
+  | {
+      kind: "thread.agent_wait.finished";
+      id?: string;
+      fromThreadId: string;
+      targetThreadId: string;
+      targetThreadTitle?: string;
+      timedOut: boolean;
+      at?: number;
+    }
   | { kind: "tammad.connection"; state: LiveConnectionState; daemon?: DaemonInfo; reason?: string }
   | { kind: "tammad.events"; events: StoredEvent[]; highWater: string; reset: boolean }
   | { kind: "shell.lifecycle"; state: LifecycleState }

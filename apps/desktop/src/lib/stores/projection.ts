@@ -7,23 +7,35 @@
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
-import type {
-  AccountStatus,
-  DecisionOption,
-  FailoverReason,
-  LawhDecision,
-  OrcItem,
-  Project,
-  ProviderAccount,
-  StoredEvent,
-  SubThreadStatus,
-  TaskItem,
-  TaskPriority,
-  TaskStatus,
-  UsageMeter,
+import {
+  DEFAULT_AGENT_MESSAGING_SETTINGS,
+  type AccountStatus,
+  type DecisionOption,
+  type FailoverReason,
+  type LawhDecision,
+  type OrcItem,
+  type Project,
+  type ProviderAccount,
+  type SenderKind,
+  type StoredEvent,
+  type SubThreadStatus,
+  type TaskItem,
+  type TaskPriority,
+  type TaskStatus,
+  type UsageMeter,
 } from "../ipc/types";
 import { checkpointFromEvent } from "../inspect/pr";
-import { MAX_CHECKPOINTS, MAX_USAGE_RECORDS, recordPolicyChange, type DaemonState, type Effect } from "./reducer";
+import {
+  MAX_CHECKPOINTS,
+  MAX_USAGE_RECORDS,
+  recordAgentMessageInbound,
+  recordAgentMessageSent,
+  recordAgentWaitFinished,
+  recordAgentWaitStarted,
+  recordPolicyChange,
+  type DaemonState,
+  type Effect,
+} from "./reducer";
 
 /** Event types the desktop projects (documented contract for tammad producers). */
 export const PROJECTED_TYPES = [
@@ -37,6 +49,11 @@ export const PROJECTED_TYPES = [
   "SUBTHREAD.OUTPUT.APPENDED",
   "SUBTHREAD.STEER.SUBMITTED",
   "SUBTHREAD.STEER.REPLIED",
+  "THREAD.MESSAGE.QUEUED",
+  "THREAD.STEER.APPLIED",
+  "THREAD.AGENT_MESSAGE.SENT",
+  "THREAD.AGENT_WAIT.STARTED",
+  "THREAD.AGENT_WAIT.FINISHED",
   "POLICY.AUTONOMY.CHANGED",
   "PROVIDER.QUOTA.UPDATED",
   "PROVIDER.QUOTA.EXHAUSTED",
@@ -223,6 +240,12 @@ export function asStudioConfig(v: unknown): StudioConfig | null {
 const SUB_STATUSES: readonly SubThreadStatus[] = ["running", "waiting", "error", "done"];
 const TASK_STATUSES: readonly TaskStatus[] = ["backlog", "todo", "in_progress", "in_review", "done"];
 const PRIORITIES: readonly TaskPriority[] = ["urgent", "high", "medium", "low", "none"];
+const SENDER_KINDS: readonly SenderKind[] = ["user", "agent", "system"];
+
+function tag(ev: StoredEvent, key: string): string | null {
+  const hit = ev.tags?.find((t) => t.key === key);
+  return hit && typeof hit.value === "string" && hit.value.length > 0 ? hit.value : null;
+}
 
 export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects: Effect[]): void {
   const p: Payload = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
@@ -329,6 +352,85 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         const card = thread.find((x) => x.kind === "intervention" && (steerId ? x.id === `iv-${steerId}` : x.subThreadId === sub.id && !x.agentReply));
         if (card && card.kind === "intervention") card.agentReply = text;
       }
+      return;
+    }
+    case "THREAD.MESSAGE.QUEUED":
+    case "THREAD.STEER.APPLIED": {
+      const threadId = str(p, "threadId") ?? str(p, "thread_id") ?? tag(ev, "threadId");
+      if (!threadId) return;
+      const senderKind = oneOf(p["senderKind"] ?? p["sender_kind"], SENDER_KINDS) ?? "user";
+      const senderThreadId = str(p, "senderThreadId") ?? str(p, "sender_thread_id");
+      const senderAttemptId = str(p, "senderAttemptId") ?? str(p, "sender_attempt_id");
+      const senderThreadTitle = str(p, "senderThreadTitle") ?? str(p, "sender_thread_title");
+      const hop = num(p, "hop") ?? 0;
+      const messageId =
+        str(p, "messageId") ?? str(p, "message_id") ?? str(p, "steerId") ?? str(p, "steer_id") ?? ev.event_id;
+      const text = str(p, "text") ?? str(p, "body");
+      const projectId = str(p, "projectId") ?? str(p, "project_id") ?? tag(ev, "projectId");
+      recordAgentMessageInbound(state, {
+        threadId,
+        projectId,
+        messageId,
+        text,
+        senderKind,
+        senderThreadId,
+        senderAttemptId,
+        senderThreadTitle,
+        hop,
+        at: at(ev),
+      });
+      return;
+    }
+    case "THREAD.AGENT_MESSAGE.SENT": {
+      const fromThreadId = str(p, "fromThreadId") ?? str(p, "from_thread_id") ?? tag(ev, "threadId");
+      const toThreadId = str(p, "toThreadId") ?? str(p, "to_thread_id") ?? tag(ev, "targetThreadId");
+      if (!fromThreadId || !toThreadId) return;
+      const messageId = str(p, "messageId") ?? str(p, "message_id") ?? ev.event_id;
+      const mode = str(p, "mode") ?? "auto";
+      const outcome = str(p, "outcome") ?? (mode === "steer" ? "steered" : "queued");
+      recordAgentMessageSent(state, {
+        fromThreadId,
+        toThreadId,
+        fromThreadTitle: str(p, "fromThreadTitle") ?? str(p, "senderThreadTitle"),
+        toThreadTitle: str(p, "toThreadTitle") ?? str(p, "targetThreadTitle"),
+        messageId,
+        mode,
+        outcome,
+        at: at(ev),
+        senderProjectId: str(p, "projectId") ?? tag(ev, "projectId"),
+        targetProjectId: str(p, "targetProjectId") ?? tag(ev, "targetProjectId"),
+      });
+      return;
+    }
+    case "THREAD.AGENT_WAIT.STARTED": {
+      const fromThreadId = str(p, "fromThreadId") ?? str(p, "threadId") ?? tag(ev, "threadId");
+      const targetThreadId = str(p, "targetThreadId") ?? str(p, "toThreadId") ?? tag(ev, "targetThreadId");
+      if (!fromThreadId || !targetThreadId) return;
+      const id = str(p, "waitId") ?? str(p, "wait_id") ?? ev.event_id;
+      recordAgentWaitStarted(state, {
+        id,
+        fromThreadId,
+        targetThreadId,
+        targetThreadTitle: str(p, "targetThreadTitle") ?? str(p, "toThreadTitle"),
+        at: at(ev),
+        senderProjectId: str(p, "projectId") ?? tag(ev, "projectId"),
+      });
+      return;
+    }
+    case "THREAD.AGENT_WAIT.FINISHED": {
+      const fromThreadId = str(p, "fromThreadId") ?? str(p, "threadId") ?? tag(ev, "threadId");
+      const targetThreadId = str(p, "targetThreadId") ?? str(p, "toThreadId") ?? tag(ev, "targetThreadId");
+      if (!fromThreadId || !targetThreadId) return;
+      const timedOut = bool(p, "timedOut") ?? bool(p, "timed_out") ?? false;
+      recordAgentWaitFinished(state, {
+        id: str(p, "waitId") ?? str(p, "wait_id"),
+        fromThreadId,
+        targetThreadId,
+        targetThreadTitle: str(p, "targetThreadTitle") ?? str(p, "toThreadTitle"),
+        timedOut,
+        at: at(ev),
+        senderProjectId: str(p, "projectId") ?? tag(ev, "projectId"),
+      });
       return;
     }
     case "POLICY.AUTONOMY.CHANGED": {
@@ -578,6 +680,9 @@ export function resetLiveProjection(state: DaemonState): void {
   state.context = null;
   state.policyHistory = [];
   state.actionCatalog = [];
+  state.unreadAgentMessages = {};
+  state.threadTitles = {};
+  state.agentMessaging = { ...DEFAULT_AGENT_MESSAGING_SETTINGS };
   state.preview = null;
   state.simulator = null;
   state.config = structuredClone(DEFAULT_CONFIG);

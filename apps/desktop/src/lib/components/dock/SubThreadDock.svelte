@@ -41,6 +41,7 @@
   };
 
   function select(id: string, e?: MouseEvent): void {
+    daemon.markAgentMessagesRead(id);
     if (ui.dockSplit && e?.altKey) ui.dockSplitTab = id;
     else ui.dockTab = id;
   }
@@ -64,6 +65,15 @@
         onclick={(e) => select(sub.id, e)}
       >
         <StatusDot tone={tone[sub.status]} label={statusLabel[sub.status]} />@{sub.agent}
+        {#if daemon.hasUnreadAgentMessages(sub.id)}
+          <span
+            class="inline-block size-2 shrink-0 rounded-full bg-agent-msg"
+            data-testid="unread-agent-dot"
+            role="img"
+            aria-label="Unread message from agent"
+            title="Unread message from agent"
+          ></span>
+        {/if}
       </button>
     {/each}
     {#if tabs.length === 0}<span class="flex items-center gap-1.5 px-2 text-xs text-muted"><Icon name="terminal" size={14} />No active sub-threads</span>{/if}
