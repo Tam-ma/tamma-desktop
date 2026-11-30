@@ -21,7 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -328,6 +328,29 @@ pub fn open(path: &Path) -> Result<Connection> {
             CREATE INDEX messages_sender_time ON thread_messages(sender_thread_id,created_at);
             CREATE TABLE agent_tokens(token_hash TEXT PRIMARY KEY,thread_id TEXT NOT NULL,attempt_id TEXT UNIQUE NOT NULL,project_id TEXT NOT NULL,hop INTEGER NOT NULL,expires_at INTEGER NOT NULL);
             CREATE TRIGGER revoke_attempt AFTER UPDATE OF state ON thread_attempts WHEN NEW.state != 'running' BEGIN DELETE FROM agent_tokens WHERE attempt_id=NEW.attempt_id; END;")?;
+    }
+    if (1..=2).contains(&version) {
+        // Commit sequence provides an immutable cursor even for simultaneous messages
+        // and attempt completions. The index keeps pagination independent of history size.
+        tx.execute_batch("
+            CREATE TABLE thread_transcript (
+                ordinal INTEGER PRIMARY KEY, thread_id TEXT NOT NULL,
+                kind TEXT NOT NULL, entry_id TEXT NOT NULL
+            );
+            CREATE INDEX transcript_page ON thread_transcript(thread_id,ordinal);
+            INSERT INTO thread_transcript(thread_id,kind,entry_id)
+              SELECT thread_id,kind,id FROM (
+                SELECT thread_id,'message' AS kind,message_id AS id,created_at AS ts FROM thread_messages
+                UNION ALL
+                SELECT thread_id,'attempt',attempt_id,finished_at FROM thread_attempts WHERE finished_at IS NOT NULL
+              ) ORDER BY julianday(ts),id;
+            CREATE TRIGGER index_message AFTER INSERT ON thread_messages BEGIN
+              INSERT INTO thread_transcript(thread_id,kind,entry_id) VALUES(NEW.thread_id,'message',NEW.message_id);
+            END;
+            CREATE TRIGGER index_attempt AFTER UPDATE OF finished_at ON thread_attempts
+            WHEN OLD.finished_at IS NULL AND NEW.finished_at IS NOT NULL BEGIN
+              INSERT INTO thread_transcript(thread_id,kind,entry_id) VALUES(NEW.thread_id,'attempt',NEW.attempt_id);
+            END;")?;
     } else if version != SCHEMA_VERSION {
         return Err(crate::error::ThreadsError::internal(
             "unsupported thread schema version",

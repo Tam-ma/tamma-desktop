@@ -303,6 +303,34 @@ fn live_steer_advances_depth_before_the_provider_reads_it() {
 }
 
 #[test]
+fn a_transcript_cursor_survives_new_arrivals() {
+    let h = Harness::new("human");
+    let thread = h.root("p");
+    let queue = |body| {
+        ok(
+            &h.t,
+            "thread.queue",
+            json!({"thread_id":thread,"text":body}),
+        )
+    };
+    let first = queue("first")["message_id"].clone();
+    queue("second");
+    let page = ok(
+        &h.t,
+        "thread.messages",
+        json!({"thread_id":thread,"limit":1}),
+    );
+    queue("third");
+    let earlier = ok(
+        &h.t,
+        "thread.messages",
+        json!({"thread_id":thread,"before_ordinal":page["messages"][0]["ordinal"]}),
+    );
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(earlier["messages"][0]["message_id"], first);
+}
+
+#[test]
 fn migration_upgrades_existing_message() {
     let h = Harness::new("human");
     let a = h.root("p");
@@ -313,7 +341,7 @@ fn migration_upgrades_existing_message() {
     );
     drop(h.t);
     let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
-    db.execute_batch("DROP TRIGGER revoke_attempt; DROP TABLE agent_tokens; DROP INDEX messages_sender_time;
+    db.execute_batch("DROP TRIGGER index_message; DROP TRIGGER index_attempt; DROP TABLE thread_transcript; DROP TRIGGER revoke_attempt; DROP TABLE agent_tokens; DROP INDEX messages_sender_time;
         ALTER TABLE thread_messages DROP COLUMN sender_kind; ALTER TABLE thread_messages DROP COLUMN sender_thread_id;
         ALTER TABLE thread_messages DROP COLUMN sender_attempt_id; ALTER TABLE thread_messages DROP COLUMN hop;
         UPDATE meta SET value='1' WHERE key='schema_version';").unwrap();

@@ -359,44 +359,55 @@ impl Threads {
         if !(1..=100).contains(&limit) {
             return Err(ThreadsError::invalid("limit must be 1–100"));
         }
-        self.read(|c|{
-            load_thread(c,&p.thread_id)?;
-            let mut stmt=c.prepare("WITH items AS (
-              SELECT created_at AS at,'message' AS kind,message_id AS id,body,state,sender_kind,sender_thread_id,sender_attempt_id,hop,mode FROM thread_messages WHERE thread_id=?1
-              UNION ALL SELECT finished_at,'attempt',attempt_id,output,state,NULL,NULL,NULL,0,NULL FROM thread_attempts WHERE thread_id=?1 AND finished_at IS NOT NULL
-            ), numbered AS (SELECT *,row_number() OVER (ORDER BY at,id) AS ordinal FROM items)
-            SELECT ordinal,at,kind,id,body,state,sender_kind,sender_thread_id,sender_attempt_id,hop,mode FROM numbered WHERE ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
-            let rows = stmt.query_map(params![p.thread_id, p.before_ordinal.unwrap_or(i64::MAX), limit], |r| {
-                let kind: String = r.get(2)?;
-                let id: String = r.get(3)?;
-                let body: Option<String> = r.get(4)?;
-                let mut item = json!({
-                    "thread_id":p.thread_id,
-                    "ordinal":r.get::<_,i64>(0)?,
-                    "created_at":r.get::<_,String>(1)?,
-                    "kind":kind,
-                    "state":r.get::<_,String>(5)?,
-                });
-                if kind=="message" {
-                    item["message_id"] = json!(id);
-                    item["body"] = json!(clip(body.as_deref().unwrap_or_default(),32768));
-                    item["sender_kind"] = json!(r.get::<_,String>(6)?);
-                    item["sender_thread_id"] = json!(r.get::<_,Option<String>>(7)?);
-                    item["sender_attempt_id"] = json!(r.get::<_,Option<String>>(8)?);
-                    item["hop"] = json!(r.get::<_,i64>(9)?);
-                    item["mode"] = json!(r.get::<_,String>(10)?);
-                } else {
-                    item["attempt_id"] = json!(id);
-                    item["output"] = json!(clip(body.as_deref().unwrap_or_default(),4096));
-                }
-                Ok(item)
-            })?;
-            let mut items=Vec::new();
-            let mut size=0;
+        self.read(|c| {
+            load_thread(c, &p.thread_id)?;
+            let mut stmt = c.prepare(
+                "SELECT t.ordinal,COALESCE(m.created_at,a.finished_at),t.kind,t.entry_id,
+                        COALESCE(m.body,a.output),COALESCE(m.state,a.state),m.sender_kind,
+                        m.sender_thread_id,m.sender_attempt_id,m.hop,m.mode,s.title
+                 FROM thread_transcript t
+                 LEFT JOIN thread_messages m ON t.kind='message' AND m.message_id=t.entry_id
+                 LEFT JOIN thread_attempts a ON t.kind='attempt' AND a.attempt_id=t.entry_id
+                 LEFT JOIN threads s ON s.thread_id=m.sender_thread_id
+                 WHERE t.thread_id=?1 AND t.ordinal<?2 ORDER BY t.ordinal DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![p.thread_id, p.before_ordinal.unwrap_or(i64::MAX), limit],
+                |r| {
+                    let kind: String = r.get(2)?;
+                    let id: String = r.get(3)?;
+                    let body: Option<String> = r.get(4)?;
+                    let mut item = json!({
+                        "thread_id":p.thread_id,
+                        "ordinal":r.get::<_,i64>(0)?,
+                        "created_at":r.get::<_,String>(1)?,
+                        "kind":kind,
+                        "state":r.get::<_,String>(5)?,
+                    });
+                    if kind == "message" {
+                        item["message_id"] = json!(id);
+                        item["body"] = json!(clip(body.as_deref().unwrap_or_default(), 32768));
+                        item["sender_kind"] = json!(r.get::<_, String>(6)?);
+                        item["sender_thread_id"] = json!(r.get::<_, Option<String>>(7)?);
+                        item["sender_attempt_id"] = json!(r.get::<_, Option<String>>(8)?);
+                        item["hop"] = json!(r.get::<_, i64>(9)?);
+                        item["sender_thread_title"] = json!(r.get::<_, Option<String>>(11)?);
+                        item["mode"] = json!(r.get::<_, String>(10)?);
+                    } else {
+                        item["attempt_id"] = json!(id);
+                        item["output"] = json!(clip(body.as_deref().unwrap_or_default(), 4096));
+                    }
+                    Ok(item)
+                },
+            )?;
+            let mut items = Vec::new();
+            let mut size = 0;
             for row in rows {
-                let row=row?;
-                size+=serde_json::to_vec(&row)?.len();
-                if size>192*1024 && !items.is_empty(){break;}
+                let row = row?;
+                size += serde_json::to_vec(&row)?.len();
+                if size > 192 * 1024 && !items.is_empty() {
+                    break;
+                }
                 items.push(row);
             }
             Ok(json!({"messages":items}))
