@@ -1,0 +1,338 @@
+//! Agent-messaging MCP surface: what an agent can reach through `tamma mcp`.
+//!
+//! Complements `stdio.rs` (protocol round trips, scrubbing, gating) with the write-tool
+//! contract: client-supplied identity fields are refused before the daemon is contacted,
+//! argument boundaries match the daemon contract, the wait deadline is extended, daemon
+//! errors keep their stable code and retry hint, and the credential is never echoed.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::VecDeque;
+
+use serde_json::{json, Value};
+use tamma_mcp::{ControlPlane, McpServer, ToolPolicy};
+
+/// A real-shaped credential so the shared redactor recognises it.
+const TOKEN: &str = "tamma_agent_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[derive(Debug, Default)]
+struct Plane {
+    calls: Vec<(String, Value)>,
+    timeouts: Vec<u64>,
+    replies: VecDeque<Result<Value, String>>,
+}
+
+impl ControlPlane for Plane {
+    fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: u64,
+    ) -> Result<Value, String> {
+        self.calls.push((method.to_owned(), params));
+        self.timeouts.push(timeout);
+        self.replies
+            .pop_front()
+            .unwrap_or_else(|| Ok(json!({"ok": true})))
+    }
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_timeout(method, params, 30_000)
+    }
+}
+
+fn run(server: &mut McpServer<Plane>, requests: &[Value]) -> Vec<Value> {
+    let mut input = String::new();
+    for r in requests {
+        input.push_str(&r.to_string());
+        input.push('\n');
+    }
+    let mut out = Vec::new();
+    server.serve(input.as_bytes(), &mut out).unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn init_requests() -> Vec<Value> {
+    vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "tamma-test", "version": "test"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ]
+}
+
+fn call_request(id: i64, name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments}})
+}
+
+fn tool_text(result: &Value) -> String {
+    result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn tool_names(server: &mut McpServer<Plane>) -> Vec<String> {
+    let frames = run(
+        server,
+        &[json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list"})],
+    );
+    frames[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn write_tools_are_absent_without_a_credential_in_the_environment() {
+    // `McpServer::new` reads TAMMA_AGENT_CONFIG / TAMMA_AGENT_TOKEN from the environment;
+    // neither is set here, so even the agent profile narrows to read-only tools.
+    let mut server = McpServer::new(Plane::default(), ToolPolicy::agent());
+    let names = tool_names(&mut server);
+    assert!(names.contains(&"tamma_thread_messages".to_owned()));
+    assert!(
+        !names.contains(&"tamma_thread_send".to_owned()),
+        "no credential, no write tools: {names:?}"
+    );
+    assert!(!names.contains(&"tamma_thread_wait".to_owned()));
+    let write = server.handle(call_request(
+        1,
+        "tamma_thread_send",
+        json!({"thread_id": "t", "text": "hi"}),
+    ));
+    assert_eq!(write.unwrap()["error"]["code"], -32602);
+    assert!(server.into_plane().calls.is_empty());
+}
+
+#[test]
+fn client_supplied_identity_fields_are_refused_before_the_daemon_is_contacted() {
+    let mut server = McpServer::with_token(
+        Plane::default(),
+        ToolPolicy::agent(),
+        Some(TOKEN.to_owned()),
+    );
+    let mut requests = init_requests();
+    for args in [
+        json!({"thread_id": "t1", "text": "hi", "sender_thread_id": "th-9"}),
+        json!({"thread_id": "t1", "text": "hi", "sender_kind": "agent"}),
+        json!({"thread_id": "t1", "text": "hi", "sender_attempt_id": "att-1"}),
+        json!({"thread_id": "t1", "text": "hi", "agent_token": TOKEN}),
+        json!({"thread_id": "t1", "text": "hi", "hop": 3}),
+    ] {
+        requests.push(call_request(
+            requests.len() as i64,
+            "tamma_thread_send",
+            args,
+        ));
+    }
+    let responses = run(&mut server, &requests);
+    for response in &responses[1..] {
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(
+            tool_text(response).starts_with("unknown argument `"),
+            "arguments are allowlisted: {}",
+            tool_text(response)
+        );
+    }
+    let plane = server.into_plane();
+    assert!(plane.calls.is_empty(), "no spoofed call reached the daemon");
+}
+
+#[test]
+fn argument_boundaries_match_the_daemon_contract() {
+    let mut server = McpServer::with_token(
+        Plane::default(),
+        ToolPolicy::agent(),
+        Some(TOKEN.to_owned()),
+    );
+    let oversized = "x".repeat(32 * 1024 + 1);
+    let mut requests = init_requests();
+    let push = |requests: &mut Vec<Value>, id: i64, name: &str, args: Value| {
+        requests.push(call_request(id, name, args));
+    };
+    // Exactly 32 KiB of text is forwarded verbatim.
+    push(
+        &mut requests,
+        3,
+        "tamma_thread_send",
+        json!({
+        "thread_id": "t1", "text": "x".repeat(32 * 1024), "mode": "auto"}),
+    );
+    // One byte over, restart mode, and out-of-range wait timeouts and page limits are tool
+    // errors that never reach the daemon.
+    push(
+        &mut requests,
+        4,
+        "tamma_thread_send",
+        json!({
+        "thread_id": "t1", "text": oversized}),
+    );
+    push(
+        &mut requests,
+        5,
+        "tamma_thread_send",
+        json!({
+        "thread_id": "t1", "text": "hi", "mode": "restart"}),
+    );
+    push(
+        &mut requests,
+        6,
+        "tamma_thread_wait",
+        json!({
+        "thread_id": "t1", "timeout_ms": 999}),
+    );
+    push(
+        &mut requests,
+        7,
+        "tamma_thread_wait",
+        json!({
+        "thread_id": "t1", "timeout_ms": 600_001}),
+    );
+    push(
+        &mut requests,
+        8,
+        "tamma_thread_messages",
+        json!({
+        "thread_id": "t1", "limit": 0}),
+    );
+    push(
+        &mut requests,
+        9,
+        "tamma_thread_messages",
+        json!({
+        "thread_id": "t1", "limit": 101}),
+    );
+    // The exact bounds are accepted and forwarded, with the wait deadline extended by 10 s.
+    push(
+        &mut requests,
+        10,
+        "tamma_thread_wait",
+        json!({
+        "thread_id": "t1", "timeout_ms": 1000}),
+    );
+    push(
+        &mut requests,
+        11,
+        "tamma_thread_wait",
+        json!({
+        "thread_id": "t1", "timeout_ms": 600_000}),
+    );
+    push(
+        &mut requests,
+        12,
+        "tamma_thread_messages",
+        json!({
+        "thread_id": "t1", "limit": 100}),
+    );
+
+    let responses = run(&mut server, &requests);
+    for id in [4, 5, 6, 7, 8, 9] {
+        let response = &responses[(id - 2) as usize];
+        assert_eq!(response["result"]["isError"], true, "id {id}: {response}");
+        assert!(
+            tool_text(response).contains("invalid value"),
+            "id {id}: {}",
+            tool_text(response)
+        );
+    }
+    for id in [3, 10, 11, 12] {
+        let response = &responses[(id - 2) as usize];
+        assert_eq!(response["result"]["isError"], false, "id {id}: {response}");
+    }
+    let plane = server.into_plane();
+    let methods: Vec<&str> = plane.calls.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        methods,
+        vec![
+            "thread.send",
+            "thread.wait",
+            "thread.wait",
+            "thread.messages"
+        ]
+    );
+    assert_eq!(plane.calls[0].1["text"].as_str().unwrap().len(), 32 * 1024);
+    assert_eq!(plane.calls[0].1["agent_token"], TOKEN);
+    assert_eq!(plane.calls[1].1["timeout_ms"], 1000);
+    assert_eq!(plane.calls[2].1["timeout_ms"], 600_000);
+    assert_eq!(plane.timeouts[1], 11_000, "deadline is timeout + 10 s");
+    assert_eq!(plane.timeouts[2], 610_000);
+}
+
+#[test]
+fn daemon_errors_keep_their_stable_code_and_retry_hint() {
+    // A rate limit must reach the agent as the JSON the daemon forwards, so it can react
+    // instead of parsing a human sentence.
+    let rate_limited = tamma_mcp::rpc_error_text(
+        "agent send rate exceeded",
+        Some(&json!({"code": "AGENT_RATE_LIMITED", "retry_after_ms": 1500})),
+    );
+    let plain = tamma_mcp::rpc_error_text(
+        "invalid or expired agent token",
+        Some(&json!({
+        "code": "AGENT_TOKEN_INVALID", "internal": "secret-ish"})),
+    );
+    let plane = Plane {
+        replies: VecDeque::from([
+            Err(rate_limited),
+            Err(plain),
+            Ok(json!({"note": TOKEN, "ok": true})),
+        ]),
+        ..Plane::default()
+    };
+    let mut server = McpServer::with_token(plane, ToolPolicy::agent(), Some(TOKEN.to_owned()));
+    let mut requests = init_requests();
+    requests.push(call_request(
+        3,
+        "tamma_thread_send",
+        json!({"thread_id": "t1", "text": "hi"}),
+    ));
+    requests.push(call_request(
+        4,
+        "tamma_thread_send",
+        json!({"thread_id": "t1", "text": "hi"}),
+    ));
+    requests.push(call_request(
+        5,
+        "tamma_thread_list",
+        json!({"project_id": "p"}),
+    ));
+    let responses = run(&mut server, &requests);
+
+    let first: Value = serde_json::from_str(&tool_text(&responses[1])).unwrap();
+    assert_eq!(
+        first,
+        json!({"error": {"code": "AGENT_RATE_LIMITED",
+                         "message": "agent send rate exceeded",
+                         "retry_after_ms": 1500}}),
+        "the agent must see the code and the retry hint"
+    );
+    assert_eq!(responses[1]["result"]["isError"], true);
+
+    let second: Value = serde_json::from_str(&tool_text(&responses[2])).unwrap();
+    assert_eq!(second["error"]["code"], "AGENT_TOKEN_INVALID");
+    assert!(
+        second["error"].get("retry_after_ms").is_none(),
+        "only message-relevant data is forwarded: {second}"
+    );
+    assert!(
+        !second.to_string().contains("internal"),
+        "internal diagnostics never cross the boundary: {second}"
+    );
+
+    // Success payloads are scrubbed even when the daemon echoes the credential back.
+    let third = tool_text(&responses[3]);
+    assert!(
+        third.contains("[REDACTED]"),
+        "the token was echoed back: {third}"
+    );
+    assert!(!third.contains(TOKEN));
+
+    // And no frame ever carried the credential.
+    assert!(!serde_json::to_string(&responses).unwrap().contains(TOKEN));
+}
