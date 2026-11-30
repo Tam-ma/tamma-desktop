@@ -888,6 +888,8 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
     let repo = home.dir.path().join("role-models-repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Tamma Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
     std::fs::write(
         repo.join("original.test.js"),
