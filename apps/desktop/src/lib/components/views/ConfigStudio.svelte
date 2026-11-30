@@ -222,7 +222,17 @@
     return () => {active = false;};
   });
 
-  const TASK_LABEL: Record<TaskKind, string> = { planning: "Planning", coding: "Coding", review: "Review", testing: "Testing", docs: "Docs" };
+  const TASK_LABEL: Record<TaskKind, string> = {
+    research: "Research",
+    clarity: "Clarity check",
+    planning: "Plan",
+    testing: "Test plan",
+    coding: "Implement",
+    review: "Review",
+    debug: "Debug",
+    chat: "Chat",
+    docs: "Docs",
+  };
 </script>
 
 {#snippet sectionHead(title: string, hint: string, section: ConfigSection)}
@@ -334,7 +344,7 @@
           <div class="flex flex-col divide-y divide-line">
             {#each TASK_KINDS as kind (kind)}
               <div class="flex flex-wrap items-center gap-1.5 py-2.5" data-testid="priority-{kind}">
-                <span class="w-20 shrink-0 text-xs font-medium text-muted">{TASK_LABEL[kind]}</span>
+                <span class="w-24 shrink-0 text-xs font-medium text-muted">{TASK_LABEL[kind]}</span>
                 {#each draft.tasks[kind] as model, i (model)}
                   <span class="chip gap-0.5 bg-surface-2 pr-0.5">
                     <span class="mr-0.5 font-mono text-2xs text-faint">{i + 1}</span>{modelLabel(model)}
@@ -444,7 +454,7 @@
           <span class="w-12 text-muted">Task</span>
           <select class="field !h-7" aria-label="Simulated task" bind:value={simTask}>
             {#each TASK_KINDS as k (k)}
-              <option value={k}>{TASK_LABEL[k]} · {ROUTING_ROLE[k]}</option>
+              <option value={k}>{TASK_LABEL[k]}</option>
             {/each}
           </select>
         </label>

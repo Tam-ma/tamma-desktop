@@ -24,6 +24,7 @@ import {
   type RemoteStatus,
   type RemoteTransportSettings,
 } from "../devices/model";
+import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { asStudioConfig, pushThread } from "./projection";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
@@ -196,6 +197,33 @@ export class DaemonStore {
 
   private flush(batch: DaemonEvent[]): void {
     const effects = applyBatch(this.state, batch);
+    for (const item of batch) {
+      if (item.kind !== "tammad.events") continue;
+      for (const ev of item.events) {
+        if (ev.type !== "ORC.MESSAGE.APPENDED") continue;
+        const payload = ev.payload && typeof ev.payload === "object" ? (ev.payload as Record<string, unknown>) : null;
+        const projectId = typeof payload?.["projectId"] === "string" ? payload["projectId"] : null;
+        const text = typeof payload?.["text"] === "string" ? payload["text"] : "";
+        if (!projectId || !this.chatStreams[projectId]) continue;
+        const { preserve, next } = settleCommittedTurn(
+          projectId,
+          this.chatStreams[projectId],
+          this.chatSessions[projectId],
+          text,
+        );
+        if (preserve.length) {
+          const thread = (this.state.threads[projectId] ??= []);
+          const idx = thread.findIndex((row) => row.id === ev.event_id);
+          const fresh = preserve.filter((row) => !thread.some((existing) => existing.id === row.id));
+          if (fresh.length) {
+            if (idx >= 0) thread.splice(idx, 0, ...fresh);
+            else thread.push(...fresh);
+          }
+        }
+        if (next) this.chatStreams[projectId] = next;
+        else delete this.chatStreams[projectId];
+      }
+    }
     let hydratePending = false;
     let refreshLawh = false;
     for (const effect of effects) {
@@ -404,12 +432,21 @@ export class DaemonStore {
     if (!project_id) throw new Error(i18n.t("chat.select"));
     if (commandId) pushThread(this.state, project_id, { kind: "message", id: commandId, at: Date.now(), role: "user", author: "you", streaming: false, text });
     const echo = commandId ? this.state.threads[project_id]?.find(item => item.id === commandId) : undefined;
+    this.chatInFlight[project_id] = (this.chatInFlight[project_id] ?? 0) + 1;
+    this.wakeWatch?.();
     let result;
     try {
       result = obj(await this.request("daemon_call", { op: { op: "orc_chat", project_id, text, ...(commandId ? { command_id: commandId } : {}) } }));
     } catch (error) {
       if (echo) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item !== echo) ?? [];
       throw error;
+    } finally {
+      const remaining = (this.chatInFlight[project_id] ?? 1) - 1;
+      if (remaining > 0) this.chatInFlight[project_id] = remaining;
+      else delete this.chatInFlight[project_id];
+      if (!this.chatInFlight[project_id] && !this.chatSessions[project_id]) {
+        delete this.chatStreams[project_id];
+      }
     }
     return typeof result["reply"] === "string" ? result["reply"] : null;
   }
@@ -446,18 +483,57 @@ export class DaemonStore {
   chatSessions = $state<Record<string, string>>({});
   approvalTime = $state(Date.now());
 
-  chatStreams = $state<Record<string, { turn: string; after: number; text: string }>>({});
+  chatStreams = $state<Record<string, ChatStream>>({});
+  private chatInFlight = $state<Record<string, number>>({});
+  private wakeWatch: (() => void) | null = null;
 
   watchApprovals() {
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let running = false;
+    const drainedTurns = new Set<string>();
+    const schedule = () => {
+      if (stopped) return;
+      clearTimeout(timer);
+      const activeChat = Object.keys(this.chatSessions).length > 0 || Object.keys(this.chatInFlight).length > 0;
+      timer = setTimeout(() => void refresh(), activeChat ? 40 : 500);
+    };
     const refresh = async () => {
+      if (stopped || running) return;
+      running = true;
       try {
         const live = await this.liveTurns();
         if (stopped) return;
         this.chatSessions = Object.fromEntries(live.filter(t => typeof t["project_id"] === "string" && t["workflow_id"] === `orc-${t["project_id"]}` && !t["sub_thread_id"]).map(t => [String(t["project_id"]), String(t["turn_id"])]));
+        // Keep accumulated segments while a chat reply is still in flight across tool steps;
+        // drain any final buffered events of a just-finished turn once before a successor starts.
+        const drainTurns: { project: string; turn: string; after: number }[] = [];
         for (const project of Object.keys(this.chatStreams)) {
-          if (this.chatSessions[project] !== this.chatStreams[project]?.turn) delete this.chatStreams[project];
+          const prev = this.chatStreams[project];
+          if (!prev) continue;
+          const activeTurn = this.chatSessions[project];
+          if (activeTurn !== prev.turn) {
+            if (this.chatInFlight[project]) {
+              if (!drainedTurns.has(prev.turn)) {
+                drainedTurns.add(prev.turn);
+                drainTurns.push({ project, turn: prev.turn, after: prev.after });
+              }
+            } else if (!activeTurn) {
+              delete this.chatStreams[project];
+            }
+          }
+        }
+        if (drainTurns.length) {
+          await Promise.all(drainTurns.map(async ({ project, turn, after }) => {
+            try {
+              const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: 256, after_seq: after } }));
+              if (!stopped && this.chatStreams[project]?.turn === turn && page.events.length) {
+                this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
+              }
+            } catch {
+              // Finished turn may already have been pruned; keep accumulated text.
+            }
+          }));
         }
         const turns = live.filter(t => this.chatSessions[String(t["project_id"])] === t["turn_id"] || Number(t["pending_approvals"]) > 0);
         const pages = await Promise.all(turns.map(async t => {
@@ -465,10 +541,10 @@ export class DaemonStore {
           const turn = String(t["turn_id"]);
           const chat = this.chatSessions[project] === turn;
           const prev = this.chatStreams[project];
-          const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(prev && chat ? { after_seq: prev.after } : {}) } }));
+          const after_seq = prev && prev.turn === turn ? prev.after : undefined;
+          const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(after_seq !== undefined ? { after_seq } : {}) } }));
           if (chat && !stopped) {
-            const text = (prev?.text ?? "") + page.events.map(e => e.text ?? "").join("");
-            this.chatStreams[project] = { turn, text, after: page.nextAfterSeq };
+            this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
           }
           return page.approvals.map(a => ({ ...a, projectId: String(t["project_id"] ?? ""), subThreadId: typeof t["sub_thread_id"] === "string" ? t["sub_thread_id"] : null }));
         }));
@@ -476,14 +552,28 @@ export class DaemonStore {
       } catch {
         // The live snapshot is rebuilt on the next successful poll.
       } finally {
+        running = false;
         if (!stopped) {
           this.approvalTime = Date.now();
-          timer = setTimeout(() => void refresh(), Object.keys(this.chatSessions).length ? 100 : 500);
+          schedule();
         }
       }
     };
+    this.wakeWatch = () => {
+      if (stopped) return;
+      clearTimeout(timer);
+      void refresh();
+    };
     void refresh();
-    return () => { stopped = true; clearTimeout(timer); this.approvals = []; this.chatSessions = {}; this.chatStreams = {}; };
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      this.wakeWatch = null;
+      this.approvals = [];
+      this.chatSessions = {};
+      this.chatStreams = {};
+      this.chatInFlight = {};
+    };
   }
 
   call(op: DaemonOp) {

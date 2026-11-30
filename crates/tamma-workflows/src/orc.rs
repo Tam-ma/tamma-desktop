@@ -481,14 +481,23 @@ impl Workflows {
             _ => Value::Null,
         };
         self.read(|c| {
-            let pending: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE state = 'pending'", [], |r| r.get(0))?;
-            let running: i64 = c.query_row("SELECT COUNT(*) FROM workflows WHERE status IN ('running','waiting')", [], |r| r.get(0))?;
+            let pending: i64 = c.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND state = 'pending'",
+                [project],
+                |r| r.get(0),
+            )?;
+            let running: i64 = c.query_row(
+                "SELECT COUNT(*) FROM workflows WHERE project_id = ?1 AND status IN ('running','waiting')",
+                [project],
+                |r| r.get(0),
+            )?;
             let dial = crate::policy::load_policy(c)?.global_dial;
             let mut out = format!(
                 "You are Tamma. Speak in everyday language. Keep tool names and internal identifiers out of your replies. \
                  When asked to fix code, propose the change and call workflow.start with definition_id adl.issue-to-pr and the request in brief. \
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command as argument arrays for human confirmation. \
-                 Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal.\n\
+                 Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
+                 Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated.\n\
                  Active project: {project}. {running} active runs, {pending} pending decisions, autonomy dial {dial}.\n\
                  Tools (reply with one JSON object per line: {{\"tool\": name, \"args\": {{…}}}}):\n"
             );
@@ -511,14 +520,85 @@ impl Workflows {
             }
             out.push_str("Recent context (oldest first):\n");
             let mut stmt = c.prepare(
-                "SELECT channel, kind, body FROM (SELECT seq, channel, kind, body FROM orc_messages
+                "SELECT channel, kind, body, state FROM (SELECT seq, channel, kind, body, state FROM orc_messages
                  WHERE project_id = ?1 ORDER BY seq DESC LIMIT 12) ORDER BY seq",
             )?;
-            for r in stmt.query_map([project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-                let (channel, kind, body) = r?;
+            for r in stmt.query_map([project], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })? {
+                let (channel, kind, body, state) = r?;
                 let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 let line = body["text"].as_str().map_or_else(|| body.to_string(), str::to_owned);
-                out.push_str(&format!("[{channel}/{kind}] {}\n", line.chars().take(400).collect::<String>()));
+                let tag = if kind == "start.proposal" && state != "recorded" {
+                    format!("{channel}/{kind} ({state})")
+                } else {
+                    format!("{channel}/{kind}")
+                };
+                out.push_str(&format!("[{tag}] {}\n", line.chars().take(400).collect::<String>()));
+            }
+            let mut run_stmt = c.prepare(
+                "SELECT workflow_id, definition_id, status, stage_index, graph, params, updated_at
+                 FROM workflows
+                 WHERE project_id = ?1
+                 ORDER BY updated_at DESC, created_at DESC, workflow_id DESC
+                 LIMIT 8",
+            )?;
+            let runs: Vec<String> = run_stmt
+                .query_map([project], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|(wf_id, def_id, status, stage_idx, graph_raw, params_raw, updated_at)| {
+                    let stage = serde_json::from_str::<Vec<crate::engine::StageDef>>(&graph_raw)
+                        .ok()
+                        .and_then(|g| usize::try_from(stage_idx).ok().and_then(|i| g.get(i).map(|s| s.id().to_owned())));
+                    let state_label = match status.as_str() {
+                        "running" | "waiting" => match stage {
+                            Some(s) => format!("active ({status}, stage: {s})"),
+                            None => format!("active ({status})"),
+                        },
+                        "completed" | "dry_run_completed" => "completed".to_owned(),
+                        "failed" => "failed".to_owned(),
+                        "rejected" => "failed (rejected)".to_owned(),
+                        "cancelled" => "cancelled".to_owned(),
+                        other => other.to_owned(),
+                    };
+                    let params: Value = serde_json::from_str(&params_raw).unwrap_or(Value::Null);
+                    let summary = params["title"]
+                        .as_str()
+                        .or_else(|| params["brief"].as_str())
+                        .map(|s| {
+                            let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                            one_line.chars().take(120).collect::<String>()
+                        })
+                        .filter(|s| !s.is_empty());
+                    match summary {
+                        Some(s) => format!("- {wf_id} ({def_id}, \"{s}\"): {state_label} (updated {updated_at})\n"),
+                        None => format!("- {wf_id} ({def_id}): {state_label} (updated {updated_at})\n"),
+                    }
+                })
+                .collect();
+            if runs.is_empty() {
+                out.push_str("Current runs for this project (live store state): none.\n");
+            } else {
+                out.push_str("Current runs for this project (live store state — supersedes earlier chat messages):\n");
+                for line in runs {
+                    out.push_str(&line);
+                }
             }
             out.push_str(&format!("User: {text}\n"));
             Ok(out)
@@ -739,6 +819,7 @@ impl Workflows {
         let mut tool_results = Vec::new();
         let mut provider = None;
         let mut tokens = 0_u64;
+        let mut emitted_step_text = false;
         let (reply_text, failure) = loop {
             let reply = match self.cfg.ports.chat.reply(&req) {
                 Ok(reply) => reply,
@@ -759,6 +840,32 @@ impl Workflows {
                     "I reached the limit for actions in this reply.".into(),
                     None,
                 );
+            }
+            let step_text = reply.text.trim();
+            if !step_text.is_empty() {
+                self.tx(|tx| {
+                    let step_id = record_message(
+                        tx,
+                        &OrcMessage {
+                            channel: "chat",
+                            direction: "outbound",
+                            project_id: &project,
+                            kind: "orc",
+                            body: json!({"text": step_text, "step": true}),
+                            correlation_id: p.command_id.as_deref(),
+                            causation_id: Some(&message_id),
+                        },
+                        &self.now(),
+                    )?;
+                    ev(
+                        "ORC.MESSAGE.APPENDED",
+                        json!({"projectId": project, "text": step_text, "author": "orc", "failure": Value::Null, "messageId": step_id, "inReplyTo": message_id}),
+                    )
+                    .tag("projectId", &project)
+                    .tag("orcId", &orc_id)
+                    .emit(tx)
+                })?;
+                emitted_step_text = true;
             }
             req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
             for call in reply
@@ -809,19 +916,24 @@ impl Workflows {
                     last_provider = COALESCE(?2, last_provider), updated_at = ?3 WHERE id = 1",
                 params![i64::try_from(tokens).unwrap_or(i64::MAX), provider, now],
             )?;
-            let reply_id = record_message(tx, &OrcMessage {
-                channel: "chat",
-                direction: "outbound",
-                project_id: &project,
-                kind: if failure.is_none() { "orc" } else { "orc.unavailable" },
-                body: json!({"text": reply_text, "tool_results": tool_results.len()}),
-                correlation_id: p.command_id.as_deref(),
-                causation_id: Some(&message_id),
-            }, &now)?;
-            ev("ORC.MESSAGE.APPENDED", json!({"projectId": project, "text": reply_text, "author": "orc", "failure": failure, "messageId": reply_id, "inReplyTo": message_id}))
-                .tag("projectId", &project)
-                .tag("orcId", &orc_id)
-                .emit(tx)?;
+            let reply_id = if !reply_text.trim().is_empty() || failure.is_some() || !emitted_step_text {
+                let id = record_message(tx, &OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: &project,
+                    kind: if failure.is_none() { "orc" } else { "orc.unavailable" },
+                    body: json!({"text": reply_text, "tool_results": tool_results.len()}),
+                    correlation_id: p.command_id.as_deref(),
+                    causation_id: Some(&message_id),
+                }, &now)?;
+                ev("ORC.MESSAGE.APPENDED", json!({"projectId": project, "text": reply_text, "author": "orc", "failure": failure, "messageId": id, "inReplyTo": message_id}))
+                    .tag("projectId", &project)
+                    .tag("orcId", &orc_id)
+                    .emit(tx)?;
+                id
+            } else {
+                new_id()
+            };
             let row = orc_row(tx)?;
             let response = json!({
                 "message_id": message_id,

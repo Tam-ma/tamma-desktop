@@ -39,7 +39,19 @@ export function resolveModels(token: string): string[] {
 
 function taskOf(word: string): TaskKind | null {
   const w = word.toLowerCase();
-  const alias: Record<string, TaskKind> = { code: "coding", tests: "testing", test: "testing", plan: "planning", reviews: "review", documentation: "docs", doc: "docs" };
+  const alias: Record<string, TaskKind> = {
+    code: "coding",
+    implement: "coding",
+    tests: "testing",
+    test: "testing",
+    plan: "planning",
+    reviews: "review",
+    documentation: "docs",
+    doc: "docs",
+    ambiguity: "clarity",
+    clarify: "clarity",
+    debugging: "debug",
+  };
   if ((TASK_KINDS as readonly string[]).includes(w)) return w as TaskKind;
   return alias[w] ?? null;
 }
