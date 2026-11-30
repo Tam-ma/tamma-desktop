@@ -958,9 +958,18 @@ impl Workflows {
         if point.mode == tamma_decide::DecisionMode::Off {
             return Ok(None);
         }
-        let evaluation = self.cfg.ports.decisions.evaluate_built(&point, StateBuilder {
-            plan_summary:Some(json!({"stage":stage.id(),"code":code,"retryable": data["retryable"],"outcome_unknown":data["outcome_unknown"]}).to_string()), ..Default::default()
-        }.build());
+        let summary = json!({
+            "stage": stage.id(),
+            "code": code,
+            "retryable": data["retryable"],
+            "outcome_unknown": data["outcome_unknown"]
+        });
+        let state = StateBuilder {
+            plan_summary: Some(summary.to_string()),
+            ..Default::default()
+        }
+        .build();
+        let evaluation = self.cfg.ports.decisions.evaluate_built(&point, state);
         if point.mode != tamma_decide::DecisionMode::Act {
             return Ok(None);
         }
@@ -984,23 +993,52 @@ impl Workflows {
             return Ok(None);
         }
         self.tx(|tx| {
-            let cur = load_workflow(tx,&wf.workflow_id)?;
-            if cur.generation != wf.generation || cur.stage_index != wf.stage_index || cur.status != "running" { return Ok(None); }
-            let key = json!([wf.workflow_id,stage.id(),wf.generation,op]);
-            let (digest,prior) = receipt_lookup(tx,"workflow.failure.triage",op,&key)?;
-            if prior.is_some() {return Ok(None);}
-            let message = tamma_core::redact::sanitize(&error.message,1024);
-            receipt_store(tx,"workflow.failure.triage",op,&digest,&json!({"code":code,"message":message}))?;
-            if retry {return Ok(Some("retry"));}
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation || cur.stage_index != wf.stage_index || cur.status != "running" {
+                return Ok(None);
+            }
+            let key = json!([wf.workflow_id, stage.id(), wf.generation, op]);
+            let (digest, prior) = receipt_lookup(tx, "workflow.failure.triage", op, &key)?;
+            if prior.is_some() {
+                return Ok(None);
+            }
+            let message = tamma_core::redact::sanitize(&error.message, 1024);
+            let failure = json!({"code": code, "message": message});
+            receipt_store(tx, "workflow.failure.triage", op, &digest, &failure)?;
+            if retry {
+                return Ok(Some("retry"));
+            }
             let now = self.now();
-            let gate = Gate {workflow_id:&wf.workflow_id,generation:wf.generation,gate:"failure",subject_id:stage.id(),subject_revision:op,attempt:0};
-            let (bm,_) = open_bookmark(tx,&gate,&json!({"code":code,"message":message}),"escalation-decision/v1",&now)?;
-            create_task(tx,&bm.bookmark_id,&NewTask{
-                kind:"escalation", workflow_id:wf.workflow_id.clone(),issue_id:wf.issue_id.clone(),project_id:wf.project_id.clone(),
-                title:"A workflow step needs your help".into(), summary:message, subject:json!({"stage_id":stage.id()}),action_key:stage.action_key(),reason:code.into(),always_escalate:false,
-            },&now)?;
-            tx.execute("UPDATE workflows SET status='waiting', escalation=?2, updated_at=?3 WHERE workflow_id=?1",params![wf.workflow_id,json!({"failure_bookmark":bm.bookmark_id}).to_string(),now])?;
-            wf_event(tx,"WORKFLOW.RUN.WAITING",wf,"waiting",json!({"stage_id":stage.id(),"bookmark_id":bm.bookmark_id,"gate":"failure"}))?;
+            let gate = Gate {
+                workflow_id: &wf.workflow_id,
+                generation: wf.generation,
+                gate: "failure",
+                subject_id: stage.id(),
+                subject_revision: op,
+                attempt: 0,
+            };
+            let (bm, _) = open_bookmark(tx, &gate, &failure, "escalation-decision/v1", &now)?;
+            let task = NewTask {
+                kind: "escalation",
+                workflow_id: wf.workflow_id.clone(),
+                issue_id: wf.issue_id.clone(),
+                project_id: wf.project_id.clone(),
+                title: "A workflow step needs your help".into(),
+                summary: message,
+                subject: json!({"stage_id": stage.id()}),
+                action_key: stage.action_key(),
+                reason: code.into(),
+                always_escalate: false,
+            };
+            create_task(tx, &bm.bookmark_id, &task, &now)?;
+            let escalation = json!({"failure_bookmark": bm.bookmark_id});
+            tx.execute(
+                "UPDATE workflows SET status='waiting', escalation=?2, updated_at=?3 WHERE workflow_id=?1",
+                params![wf.workflow_id, escalation.to_string(), now],
+            )?;
+            wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({
+                "stage_id": stage.id(), "bookmark_id": bm.bookmark_id, "gate": "failure"
+            }))?;
             Ok(Some("waiting"))
         })
     }
@@ -1974,12 +2012,21 @@ impl Workflows {
                     )?;
                     Ok(())
                 })?;
-                let v = self.cfg.ports.forge.perform(&req).map_err(|e| {
-                    WorkflowError::coded(
+                let v = self.cfg.ports.forge.perform(&req).or_else(|error| {
+                    let mut point = tamma_decide::DecisionPoint::new("P6");
+                    self.cfg.ports.decisions.configure(&mut point);
+                    if error.outcome_unknown && point.mode == tamma_decide::DecisionMode::Act {
+                        // Read the existing receipt. An absent receipt cannot authorize
+                        // a second push, merge, or pull request.
+                        if let Some(result) = self.cfg.ports.forge.reconcile(&effect_key) {
+                            return Ok(result);
+                        }
+                    }
+                    Err(WorkflowError::coded(
                         tamma_core::ErrorCode::Conflict,
                         "EFFECT.DISPATCH.FAILED",
-                        e.message,
-                    )
+                        error.message,
+                    ))
                 })?;
                 self.cfg.faults.hit("effect.after_dispatch")?;
                 v

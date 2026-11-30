@@ -103,14 +103,8 @@ pub(crate) fn needs_round(
     }
     .build();
     let evaluation = engine.evaluate_built(&point, state);
-    mandatory
-        || if point.mode != tamma_decide::DecisionMode::Act {
-            baseline
-        } else {
-            match evaluation.chosen_action.as_str() {
-                "accept_nits" => false,
-                "review_again" => true,
-                _ => baseline,
-            }
-        }
+    if mandatory || baseline || point.mode != tamma_decide::DecisionMode::Act {
+        return mandatory || baseline;
+    }
+    evaluation.chosen_action == "review_again"
 }

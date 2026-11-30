@@ -249,3 +249,32 @@ async fn duplicate_events_reuse_a_decision_and_approval_always_notifies() {
         daemon.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn mixed_run_retries_a_turn_but_only_observes_the_review() {
+    let home = Home::new();
+    let agent = ScriptedAgent::new();
+    agent.push(K::Findings, failure("rate_limited", false));
+    agent.push(K::Review,Scripted::Review {
+        verdict:"approve".into(),issues:vec![json!({"id":"n","severity":"nit","category":"style","description":"Shorten the label.","proposedAction":"Rename it."})]
+    });
+    let d = decisions(
+        &[("P5", DecisionMode::Observe), ("P6", DecisionMode::Act)],
+        &[("P6", "retry_once"), ("P5", "review_again")],
+    );
+    let daemon = start(&home, d.clone(), agent.clone()).await;
+    let mut c = client(&daemon).await;
+    call(&mut c, "governance.dial.set", json!({"value":100})).await;
+    let wf = call(&mut c, "workflow.start", request("adl.plan")).await;
+    assert_eq!(wf["status"], "completed");
+    assert_eq!(
+        agent
+            .calls()
+            .iter()
+            .filter(|r| r.document_type == K::Review)
+            .count(),
+        1
+    );
+    d.script.assert_exhausted();
+    daemon.shutdown().await;
+}
