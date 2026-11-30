@@ -6,6 +6,16 @@
 import type { MessageKey } from "./catalog.en";
 
 export const ar: Record<MessageKey, string> = {
+  "app.quit": "إنهاء Tamma",
+  "app.confirm": "إنهاء",
+  "app.background": "متابعة التشغيل في الخلفية",
+  "app.one": "لا يزال وكيل واحد يعمل.",
+  "app.many": "عدد الوكلاء الذين ما زالوا يعملون: {count}.",
+  "app.unknown": "تعذّر التحقق مما إذا كان الوكلاء ما زالوا يعملون.",
+  "app.keepOnClose": "متابعة التشغيل عند إغلاق النافذة",
+  "app.settingError": "تعذّر حفظ هذا الإعداد.",
+  "app.open": "فتح Tamma",
+  "app.new": "سير عمل جديد",
   "common.dismiss": "إغلاق",
   "common.close": "إغلاق",
   "common.cancel": "إلغاء",

@@ -1,0 +1,24 @@
+<script lang="ts">
+  import { AlertDialog } from "bits-ui";
+  import { i18n } from "../../i18n/i18n.svelte";
+  import { requestQuit } from "../../shell/quit";
+  import { ui } from "../../stores/ui.svelte";
+  const count = $derived(ui.quitCount ?? 0);
+</script>
+
+<AlertDialog.Root open={ui.quitCount !== null} onOpenChange={(open) => { if (!open) ui.quitCount = null; }}>
+  <AlertDialog.Portal>
+    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
+    <AlertDialog.Content class="dialog-surface fixed top-1/3 left-1/2 z-50 w-[480px] max-w-[90vw] -translate-x-1/2 p-6 text-fg">
+      <AlertDialog.Title class="text-base font-semibold">{i18n.t("app.quit")}</AlertDialog.Title>
+      <AlertDialog.Description class="mt-3 text-sm leading-relaxed text-muted">
+        {i18n.t(count < 0 ? "app.unknown" : count === 1 ? "app.one" : "app.many", { count })}
+      </AlertDialog.Description>
+      <div class="mt-6 flex flex-wrap justify-end gap-2">
+        <AlertDialog.Cancel class="btn">{i18n.t("common.cancel")}</AlertDialog.Cancel>
+        <AlertDialog.Action class="btn" onclick={() => void requestQuit("background")}>{i18n.t("app.background")}</AlertDialog.Action>
+        <AlertDialog.Action class="btn btn-danger" onclick={() => void requestQuit("quit")}>{i18n.t("app.confirm")}</AlertDialog.Action>
+      </div>
+    </AlertDialog.Content>
+  </AlertDialog.Portal>
+</AlertDialog.Root>

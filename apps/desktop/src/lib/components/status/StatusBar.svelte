@@ -6,6 +6,7 @@
   directly — snooze/pin/archive cannot affect it. Do not make it conditional.
 -->
 <script lang="ts">
+  import { requestQuit } from "../../shell/quit";
   import { i18n } from "../../i18n/i18n.svelte";
   import { reversible } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
@@ -129,6 +130,9 @@
   </button>
 
   <span class="ms-auto"></span>
+  {#if daemon.connection.native}
+    <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" onclick={() => void requestQuit()}>{i18n.t("app.quit")}</button>
+  {/if}
   <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" aria-label={i18n.t("history.title")} onclick={() => { ui.rememberFocus(); reversible.historyOpen = true; }} data-testid="history-button">
     <Icon name="rotateCcw" size={13} /><span class="font-mono tabular-nums">{reversible.history.length}</span>
   </button>

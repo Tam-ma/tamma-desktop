@@ -71,12 +71,12 @@ describe("Global views & interactive panes", () => {
     await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
     await userEvent.click(screen.getByTestId("settings-nav-routing"));
     const studio = await screen.findByTestId("config-studio");
-    expect(within(studio).getByTestId("config-status")).toHaveTextContent("In sync with tammad");
+    expect(within(studio).getByTestId("config-status")).toHaveTextContent("All changes saved");
 
     await userEvent.click(within(studio).getByRole("radio", { name: /Full Auto/ }));
     expect(within(studio).getByTestId("config-status")).toHaveTextContent(/unapplied change/);
     await userEvent.click(within(studio).getByRole("button", { name: /^Apply$/ }));
-    await waitFor(() => expect(within(studio).getByTestId("config-status")).toHaveTextContent("In sync with tammad"));
+    await waitFor(() => expect(within(studio).getByTestId("config-status")).toHaveTextContent("All changes saved"));
     // The daemon's committed autonomy follows the preset.
     await waitFor(() => expect(screen.getByRole("button", { name: /Autonomy dial 100/ })).toBeInTheDocument());
     expect(within(studio).getByRole("button", { name: /Undo/ })).toBeEnabled();
@@ -104,7 +104,7 @@ describe("Global views & interactive panes", () => {
     await userEvent.click(screen.getByTestId("settings-nav-routing"));
     const studio = await screen.findByTestId("config-studio");
     await userEvent.type(within(studio).getByRole("textbox", { name: "Describe the config change" }), "use astra 6.2 instead of sol and never assign coding to glm");
-    await userEvent.click(within(studio).getByRole("button", { name: /Ask orc/ }));
+    await userEvent.click(within(studio).getByRole("button", { name: /Ask Tamma/ }));
     const card = await within(studio).findByTestId("config-proposal");
     expect(card).toHaveTextContent(/Astra/i);
     await userEvent.click(within(card).getByRole("button", { name: "Apply" }));

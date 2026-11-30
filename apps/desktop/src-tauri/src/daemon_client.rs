@@ -907,6 +907,7 @@ pub(crate) mod tests {
             pub root: PathBuf,
             pub socket: PathBuf,
             pub shutdown_seen: Arc<AtomicBool>,
+            pub activity: Arc<std::sync::atomic::AtomicUsize>,
         }
 
         async fn write(w: &mut (impl AsyncWrite + Unpin), v: Value) -> std::io::Result<()> {
@@ -928,6 +929,8 @@ pub(crate) mod tests {
             )
             .unwrap();
             let shutdown_seen = Arc::new(AtomicBool::new(false));
+            let activity = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = activity.clone();
             let flag = shutdown_seen.clone();
             tokio::spawn(async move {
                 let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![json!({
@@ -939,6 +942,7 @@ pub(crate) mod tests {
                 })]));
                 while let Ok((stream, _)) = listener.accept().await {
                     let events = events.clone();
+                    let count = count.clone();
                     let flag = flag.clone();
                     tokio::spawn(async move {
                         let (mut r, mut w) = tokio::io::split(stream);
@@ -965,10 +969,11 @@ pub(crate) mod tests {
                                 continue;
                             }
                             let result = match method.as_str() {
+                                "daemon.activity" => json!(count.load(Ordering::SeqCst)),
                                 "daemon.ping" => json!({"pong": true}),
                                 "daemon.status" => {
                                     let head = events.lock().unwrap().len();
-                                    json!({"pid": 1, "version": "0.1.0-mock", "head": head.to_string(), "connections": 1})
+                                    json!({"pid": 1, "instance_id": "current", "version": "0.1.0-mock", "head": head.to_string(), "connections": 1})
                                 }
                                 "daemon.shutdown" => {
                                     flag.store(true, Ordering::SeqCst);
@@ -1032,6 +1037,7 @@ pub(crate) mod tests {
                 root,
                 socket,
                 shutdown_seen,
+                activity,
             }
         }
     }

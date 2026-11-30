@@ -47,7 +47,7 @@ function applyScene(): void {
   else if (scene === "usage") ui.openUsage("limits");
   else if (scene === "welcome") ui.openView("welcome");
   else if (scene === "inbox") ui.openView("inbox");
-  else if (scene === "stop") ui.stopDaemonOpen = true;
+  else if (scene === "quit") ui.quitCount = 3;
   else if (scene === "right") ui.openRight("lawh");
   else if (scene === "empty" && daemon.scratch) daemon.selectProject(daemon.scratch.id);
   else if (scene === "zen") ui.toggleZen();

@@ -166,6 +166,7 @@
     <div class="rounded-composer border border-border bg-surface shadow-composer transition-colors duration-150 hover:border-border-strong focus-within:border-accent">
       <textarea
         bind:this={box}
+        id="workflow-composer"
         rows="1"
         class="block max-h-60 min-h-11 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-sm leading-6 placeholder:text-faint focus:outline-none disabled:cursor-not-allowed"
         {placeholder}

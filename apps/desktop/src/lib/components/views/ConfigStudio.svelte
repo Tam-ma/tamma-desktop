@@ -30,7 +30,7 @@
     type StudioConfig,
     type TaskKind,
   } from "../../config/studio";
-  import type { CloseBehavior, ConfigProposal } from "../../ipc/types";
+  import type { ConfigProposal } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import AgentsMessagingSection from "./AgentsMessagingSection.svelte";
@@ -170,7 +170,7 @@
     try {
       const r = await daemon.askOrcToConfigure(text);
       if (r.state === "committed") prompt = "";
-      else message = { level: "error", text: r.reason ?? "orc did not receive the request" };
+      else message = { level: "error", text: r.reason ?? "Tamma did not receive the request" };
     } catch (e) {
       message = { level: "error", text: e instanceof Error ? e.message : String(e) };
     } finally {
@@ -179,19 +179,7 @@
   }
 
   async function applyProposal(p: ConfigProposal): Promise<void> {
-    if (await apply(p.config, `orc: ${p.prompt}`.slice(0, 200))) dismissed = [...dismissed, p.id];
-  }
-
-  // -- desktop app prefs (native) ----------------------------------------------
-  let closeMsg = $state<string | null>(null);
-  async function setClose(behavior: CloseBehavior): Promise<void> {
-    closeMsg = null;
-    try {
-      const applied = await daemon.request("set_close_behavior", { behavior });
-      closeMsg = `Closing the window will now ${applied === "hide" ? "hide it" : "destroy the webview"}; work keeps running.`;
-    } catch (e) {
-      closeMsg = e instanceof Error ? e.message : String(e);
-    }
+    if (await apply(p.config, `Tamma: ${p.prompt}`.slice(0, 200))) dismissed = [...dismissed, p.id];
   }
 
   const TASK_LABEL: Record<TaskKind, string> = { planning: "Planning", coding: "Coding", review: "Review", testing: "Testing", docs: "Docs" };
@@ -221,7 +209,7 @@
       </button>
     </div>
     <span class="text-xs {dirty ? 'text-warn' : 'text-muted'}" data-testid="config-status">
-      {dirty ? `${changes.length} unapplied change${changes.length === 1 ? "" : "s"}` : "In sync with tammad"}
+      {dirty ? `${changes.length} unapplied change${changes.length === 1 ? "" : "s"}` : "All changes saved"}
     </span>
     <div class="ml-auto flex items-center gap-2">
       <button type="button" class="btn btn-sm" disabled={history.length === 0 || applying} onclick={() => void undo()} title="Re-apply the config before your last change">
@@ -352,14 +340,6 @@
         <section class="card p-4" aria-label="Desktop app">
           <h3 class="mb-2 text-sm font-semibold">Desktop app</h3>
           <Toggle label="Auto-open the right pane" hint="On new Lawh decisions, previews and simulators (never in Zen)." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
-          {#if daemon.connection.native}
-            <div class="mt-2 flex flex-wrap items-center gap-2">
-              <span class="text-[13px]">When I close the window</span>
-              <button type="button" class="btn btn-sm" onclick={() => void setClose("hide")}>Hide (instant reopen)</button>
-              <button type="button" class="btn btn-sm" onclick={() => void setClose("destroy")}>Destroy webview (save memory)</button>
-            </div>
-            {#if closeMsg}<p class="mt-1 text-xs text-muted" role="status">{closeMsg}</p>{/if}
-          {/if}
         </section>
       {:else}
         <section class="card flex min-h-[28rem] flex-col p-0" aria-label="Power TOML">
@@ -447,10 +427,10 @@
         </div>
       </section>
 
-      <section class="card p-4" aria-label="Ask orc to configure">
+      <section class="card p-4" aria-label="Ask Tamma to configure">
         <div class="mb-2 flex items-center gap-2">
           <Icon name="sparkles" size={15} class="text-steer" />
-          <h3 class="text-sm font-semibold">Ask <span class="font-mono">orc</span> to configure</h3>
+          <h3 class="text-sm font-semibold">Ask Tamma to configure</h3>
         </div>
         <form
           class="flex flex-col gap-2"
@@ -460,7 +440,7 @@
           }}
         >
           <textarea class="field !h-16 resize-none py-2" placeholder="e.g. use astra 6.2 instead of sol and never assign coding to glm" aria-label="Describe the config change" bind:value={prompt}></textarea>
-          <button type="submit" class="btn btn-sm self-end" disabled={!prompt.trim() || asking}><Icon name="send" size={13} />{asking ? "Asking…" : "Ask orc"}</button>
+          <button type="submit" class="btn btn-sm self-end" disabled={!prompt.trim() || asking}><Icon name="send" size={13} />{asking ? "Asking…" : "Ask Tamma"}</button>
         </form>
         {#each proposals as p (p.id)}
           <article class="mt-3 rounded-lg border border-steer/40 bg-steer/5 p-3 text-xs" data-testid="config-proposal">
@@ -490,7 +470,7 @@
       <ConfigLayersPanel toml={tomlText || toToml(draft)} />
 
       <section class="card p-4" aria-label="Pending changes">
-        <h3 class="mb-2 text-sm font-semibold">Changes vs tammad</h3>
+        <h3 class="mb-2 text-sm font-semibold">Unsaved changes</h3>
         {#if changes.length === 0}
           <p class="text-xs text-muted">Nothing to apply. Layers: Built-in → ~/.tamma → .tamma → <span class="text-fg">desktop (this)</span>.</p>
         {:else}

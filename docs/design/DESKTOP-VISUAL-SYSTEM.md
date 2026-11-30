@@ -80,7 +80,7 @@ References are to `main` at `d03eaec`.
 6. **Honest.** No placeholder data and no controls that do nothing. Unknown is shown as
    unknown.
 7. **Plain words.** User-visible text avoids internal names ("orc", "daemon", "UI").
-   The assistant is "Tamma"; the background service is "the Tamma engine".
+   The assistant is "Tamma"; what runs the work is "the background service".
 8. **Accessible by construction.** Every text/surface pair is checked in
    `apps/desktop/src/lib/themes.test.ts`; focus is always visible; motion respects
    `prefers-reduced-motion`.
@@ -416,8 +416,8 @@ inspector.
 1. macOS only, when the sidebar is hidden: 78 px inset for the traffic lights.
 2. "Show sidebar" button when the sidebar is hidden.
 3. Thread title: project name (13 px semibold) and a quiet branch / pull-request chip.
-4. Connection state — shown only when the engine is offline or winding down, with a
-   Reconnect button.
+4. Connection state — shown only when the background service is offline or winding
+   down, with a Reconnect button.
 5. Flexible drag space.
 6. Open in terminal, limits meter, panel toggles (dock, inspector, focus mode), theme.
 7. Windows and Linux only: minimize, maximize/restore, close.
@@ -440,8 +440,8 @@ inspector.
   - Real `<button>`s in tab order, with `aria-label`s "Minimize", "Maximize" /
     "Restore" and "Close", and the standard focus ring (inset so it is not clipped).
 - **Close calls `getCurrentWindow().close()`**, which raises the normal close request
-  so the host can ask about running agents. The app never calls `destroy()` or exits
-  the process from this button.
+  so the host's quit flow (`QuitDialog`, "agents are still working") runs. The app
+  never calls `destroy()` or exits the process from this button.
 
 ### 6.3 macOS
 
@@ -512,4 +512,4 @@ empty inset at the top-left is where the native traffic lights sit.
 | Settings → Appearance | `before-settings-general-{dark,light}.png` | `after-settings-general-{dark,light}-windows.png` |
 | Usage & Limits | `before-usage-{dark,light}.png` | `after-usage-{dark,light}-windows.png` |
 | Command palette | `before-palette-{dark,light}.png` | `after-palette-{dark,light}-windows.png` |
-| Stop dialog | `before-stop-{dark,light}.png` | `after-stop-{dark,light}-windows.png` |
+| Quit dialog | `before-stop-{dark,light}.png` (the stop dialog it replaced on `main`) | `after-quit-{dark,light}-windows.png` |

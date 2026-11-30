@@ -30,8 +30,8 @@
       heading: "General",
       items: [
         { id: "providers", label: "Providers", icon: "cpu", keywords: "subscriptions claude code codex gemini cli local models" },
-        { id: "general", label: "Appearance", icon: "sun", keywords: "theme dark light high contrast language locale" },
-        { id: "projects", label: "Projects", icon: "branch", keywords: "repositories git branches workspace" },
+        { id: "general", label: "General & Appearance", icon: "sun", keywords: "theme dark light high contrast language locale close background quit" },
+        { id: "projects", label: "Projects", icon: "branch", keywords: "repositories git branches workspace worktrees" },
         { id: "notifications", label: "Notifications", icon: "message", keywords: "announcements screen reader verbosity accessibility" },
         { id: "routing", label: "Advanced", icon: "sliders", keywords: "models routing configuration presets failover autonomy toml roles" },
         { id: "about", label: "About", icon: "info", keywords: "desktop version daemon tammad" },
@@ -129,7 +129,7 @@
         <h2 class="text-base font-semibold">About Tamma</h2>
         <dl class="card divide-y divide-line text-[13px]">
           <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">App version</dt><dd class="font-mono text-xs">{version}</dd></div>
-          <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">Tamma engine</dt><dd class="font-mono text-xs">{daemon.state.live?.daemon?.version ?? "Not running"}</dd></div>
+          <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">Background service</dt><dd class="font-mono text-xs">{daemon.state.live?.daemon?.version ?? "Not running"}</dd></div>
         </dl>
       </section>
     {:else if ui.settingsSection === "routing"}
