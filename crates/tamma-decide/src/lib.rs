@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt::Debug, time::Duration};
 
 pub const DECISION_EVALUATED: &str = "DECISION.EVALUATED";
+/// Three-segment wire name required by the DCB envelope. The logical kind is DECISION_EVALUATED.
+pub const DECISION_EVENT_TYPE: &str = "DECISION.EVALUATE.COMPLETED";
 pub const MODEL: &str = "jev-1.14.0";
 pub const POINT_IDS: [&str; 7] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
 
@@ -60,6 +62,10 @@ pub struct DecisionPoint {
     pub questions: BTreeMap<String, Question>,
     pub thresholds: BTreeMap<String, f64>,
     pub mode: DecisionMode,
+    #[serde(skip)]
+    pub correlation_id: Option<uuid::Uuid>,
+    #[serde(skip)]
+    pub map_action: Option<ActionMapping>,
     pub deadline: Duration,
     pub retry_budget: u8,
 }
@@ -71,6 +77,8 @@ impl DecisionPoint {
             thresholds: BTreeMap::new(),
             mode: DecisionMode::Off,
             deadline: Duration::from_millis(1500),
+            correlation_id: None,
+            map_action: None,
             retry_budget: 1,
         }
     }
@@ -155,6 +163,17 @@ impl Evaluation {
 /// Object-safe port shared by provider and workflow callers. Accessors read the same batch without additional I/O.
 pub trait DecisionEngine: Debug + Send + Sync {
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
+    /// Includes builder rejection in the decision audit without retaining rejected bytes.
+    fn evaluate_built(
+        &self,
+        point: &DecisionPoint,
+        state: Result<DecisionState, &'static str>,
+    ) -> Evaluation {
+        match state {
+            Ok(state) => self.evaluate(point, &state),
+            Err(_) => RulesEngine::rejected_state(point),
+        }
+    }
     fn noul(&self, batch: &Evaluation, name: &str) -> Option<f64> {
         batch.noul(name)
     }
@@ -167,6 +186,14 @@ pub trait DecisionEngine: Debug + Send + Sync {
 }
 #[derive(Default, Debug)]
 pub struct RulesEngine;
+impl RulesEngine {
+    pub fn rejected_state(point: &DecisionPoint) -> Evaluation {
+        let mut evaluation = RulesEngine.evaluate(point, &DecisionState(BTreeMap::new()));
+        evaluation.inputs_hash.clear();
+        evaluation.fallback_reason = Some("oversize_state".into());
+        evaluation
+    }
+}
 impl DecisionEngine for RulesEngine {
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
         let bytes = serde_json::to_vec(&(state, point)).expect("serializable decision input");
@@ -182,6 +209,51 @@ impl DecisionEngine for RulesEngine {
             latency_ms: 0,
             input_tokens: 0,
             cost_usd: 0.0,
+        }
+    }
+}
+
+mod jev;
+pub use jev::{Candidate, JevEngine};
+
+/// Caller-defined mapping from a complete batch to a governed action and its weakest supporting evidence.
+pub type ActionMapping = fn(&BTreeMap<String, Answer>) -> Option<Candidate>;
+
+#[cfg(feature = "test-fixtures")]
+pub mod test_support {
+    use super::*;
+    use std::{collections::VecDeque, sync::Mutex};
+    /// FIFO expectations for downstream point integrations. A missing or extra call fails the test.
+    #[derive(Debug)]
+    pub struct ScriptedEngine {
+        expected: Mutex<VecDeque<Evaluation>>,
+        pub captured: Mutex<Vec<(String, DecisionState)>>,
+    }
+    impl ScriptedEngine {
+        pub fn new(expected: impl IntoIterator<Item = Evaluation>) -> Self {
+            Self {
+                expected: Mutex::new(expected.into_iter().collect()),
+                captured: Mutex::default(),
+            }
+        }
+        pub fn assert_exhausted(&self) {
+            assert!(self.expected.lock().expect("fixture lock").is_empty());
+        }
+    }
+    impl DecisionEngine for ScriptedEngine {
+        fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+            let result = self
+                .expected
+                .lock()
+                .expect("fixture lock")
+                .pop_front()
+                .expect("unexpected evaluation");
+            assert_eq!(result.point_id, point.id);
+            self.captured
+                .lock()
+                .expect("fixture lock")
+                .push((point.id.clone(), state.clone()));
+            result
         }
     }
 }

@@ -42,7 +42,28 @@ fn builder() -> ClientBuilder {
 }
 
 impl HttpsTransport {
-    fn request(&self, req: &HttpRequest, replayable: bool) -> Result<HttpResponse, TransportError> {
+    #[cfg(feature = "test-fixtures")]
+    pub fn loopback_fixture(
+        host: &str,
+        addr: std::net::SocketAddr,
+        root_der: &[u8],
+    ) -> Result<Self, reqwest::Error> {
+        assert!(addr.ip().is_loopback());
+        let client = builder()
+            .no_proxy()
+            .resolve(host, addr)
+            .add_root_certificate(reqwest::Certificate::from_der(root_der)?)
+            .build()?;
+        Ok(Self {
+            client: OnceLock::from(Ok(client)),
+        })
+    }
+    fn request(
+        &self,
+        req: &HttpRequest,
+        replayable: bool,
+        timeout: Option<Duration>,
+    ) -> Result<HttpResponse, TransportError> {
         let invalid = || TransportError::Offline("invalid provider request".into());
         let url = Url::parse(&req.url).map_err(|_| invalid())?;
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
@@ -60,6 +81,9 @@ impl HttpsTransport {
             .map_err(Clone::clone)?;
         for attempt in 0..=2 {
             let mut request = client.request(method.clone(), url.clone());
+            if let Some(timeout) = timeout {
+                request = request.timeout(timeout);
+            }
             for (name, value) in &req.headers {
                 request = request.header(name, value);
             }
@@ -118,11 +142,19 @@ impl HttpsTransport {
 
 impl HttpTransport for HttpsTransport {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        self.request(req, req.method == "GET")
+        self.request(req, req.method == "GET", None)
+    }
+
+    fn send_with_timeout(
+        &self,
+        req: &HttpRequest,
+        timeout: Duration,
+    ) -> Result<HttpResponse, TransportError> {
+        self.request(req, false, Some(timeout))
     }
 
     fn send_read(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        self.request(req, true)
+        self.request(req, true, None)
     }
 }
 

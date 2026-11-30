@@ -30,6 +30,7 @@ use crate::lock::{InstanceLock, LockError, PidInfo};
 /// Daemon settings.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
+    pub jev_enabled: bool,
     pub state_root: StateRoot,
     pub store: StoreConfig,
     /// Concurrent client connections; extra connections get `Overloaded` and are closed.
@@ -149,6 +150,12 @@ impl DaemonConfig {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
         DaemonConfig {
+            jev_enabled: tamma_core::experimental::parse_experimental_flags(
+                std::iter::empty::<String>(),
+                std::env::var("TAMMA_EXPERIMENTAL").ok().as_deref(),
+            )
+            .iter()
+            .any(|s| s == "jev"),
             store: StoreConfig::default(),
             max_connections: 64,
             drain_timeout: Duration::from_secs(10),
@@ -286,7 +293,21 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             provider_config.default_mcp_servers = vec![spec];
         }
     }
-    server_state.providers = open_providers(&store, provider_config).await;
+    let decisions = Arc::new(crate::decisions::DecisionService::new(
+        &config,
+        store.clone(),
+    ));
+    if config.jev_enabled {
+        let svc = decisions.clone();
+        if tokio::task::spawn_blocking(move || svc.initialize())
+            .await
+            .is_err()
+        {
+            tracing::warn!("decision key unavailable");
+        }
+    }
+    server_state.decisions = Some(decisions.clone());
+    server_state.providers = open_providers(&store, provider_config, decisions.clone()).await;
     let forge_connectors = Arc::new(std::sync::OnceLock::new());
     server_state.workflows = open_workflows(
         &store,
@@ -295,6 +316,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.providers.clone(),
         server_state.turns.clone(),
         forge_connectors.clone(),
+        decisions,
     )
     .await;
     server_state.connectors = open_connectors(
@@ -433,12 +455,16 @@ async fn open_workspace(
 async fn open_providers(
     store: &Store,
     config: tamma_providers::HubConfig,
+    decisions: Arc<dyn tamma_decide::DecisionEngine>,
 ) -> Option<Arc<tamma_providers::ProviderHub>> {
     let sink = crate::ipc::provider_event_sink(store.clone());
     match tokio::task::spawn_blocking(move || tamma_providers::ProviderHub::open(config, sink))
         .await
     {
-        Ok(Ok(hub)) => Some(Arc::new(hub)),
+        Ok(Ok(mut hub)) => {
+            hub.decisions = decisions;
+            Some(Arc::new(hub))
+        }
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "provider accounts disabled");
             None
@@ -459,6 +485,7 @@ async fn open_workflows(
     hub: Option<Arc<tamma_providers::ProviderHub>>,
     turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     connectors: Arc<std::sync::OnceLock<std::sync::Weak<tamma_connectors::Connectors>>>,
+    decisions: Arc<dyn tamma_decide::DecisionEngine>,
 ) -> Option<Arc<tamma_workflows::Workflows>> {
     let mut cfg = config.workflows.clone();
     if !config.workflow_ports_injected {
@@ -481,6 +508,9 @@ async fn open_workflows(
             cfg.ports.agent = agent;
             cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
         }
+    }
+    if !config.workflow_ports_injected {
+        cfg.ports.decisions = decisions;
     }
     if cfg.ports.workspace.is_none() {
         cfg.ports.workspace = workspace;

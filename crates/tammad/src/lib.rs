@@ -21,3 +21,5 @@ pub use daemon::{
     resolve_consent_executable, resolve_tamma_cli, start, tamma_mcp_spec, DaemonConfig,
     RunningDaemon, StartError, CONSENT_EXECUTABLE_ENV, TAMMA_CLI_ENV,
 };
+
+mod decisions;

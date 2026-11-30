@@ -44,6 +44,7 @@ impl Fx {
             chat: ScriptedChat::new(),
             workspace: None,
             hub: None,
+            ..Ports::default()
         };
         config.workflow_ports_injected = true;
         config.schedule_tick = None;

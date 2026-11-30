@@ -65,6 +65,7 @@ const EXTRA_FEATURES: &[&str] = &[
 /// Daemon-wide state shared by every connection.
 #[derive(Debug)]
 pub struct ServerState {
+    pub(crate) decisions: Option<Arc<crate::decisions::DecisionService>>,
     pub store: Store,
     pub state_root: StateRoot,
     pub started: Instant,
@@ -123,6 +124,7 @@ impl ServerState {
             super::provider_event_sink(store.clone()),
         ));
         ServerState {
+            decisions: None,
             store,
             state_root,
             started: Instant::now(),
@@ -488,6 +490,7 @@ impl Conn {
                 || m == "command.submit"
                 || m.starts_with("worktree.")
                 || m.starts_with("pty.")
+                || m.starts_with("decision.key.")
                 || m.starts_with("provider.")
                 || super::workflows::handles(m)
                 || super::connectors::handles(m)
@@ -833,6 +836,9 @@ async fn dispatch(
     }
     if method.starts_with("pty.") {
         return super::terminal::dispatch(state, peer, conn_id, method, raw).await;
+    }
+    if method.starts_with("decision.key.") {
+        return crate::decisions::dispatch(state, method, raw).await;
     }
     if method.starts_with("provider.") {
         return super::providers::dispatch(state, method, raw).await;

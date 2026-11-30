@@ -32,6 +32,7 @@ struct Args {
     home: Option<PathBuf>,
     log_stderr: bool,
     consent_executable: Option<PathBuf>,
+    experimental: Vec<String>,
     version: bool,
     desktop_child: bool,
 }
@@ -54,6 +55,7 @@ fn parse_args_from(
         home: None,
         log_stderr: false,
         consent_executable: None,
+        experimental: Vec::new(),
         version: false,
         desktop_child: false,
     };
@@ -72,6 +74,15 @@ fn parse_args_from(
             a if a.starts_with("--consent-executable=") => {
                 flag_consent = Some(PathBuf::from(&a["--consent-executable=".len()..]));
             }
+            "--experimental" => args.experimental.push(
+                it.next()
+                    .ok_or("--experimental needs a value")?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            a if a.starts_with("--experimental=") => args
+                .experimental
+                .push(a["--experimental=".len()..].to_owned()),
             "--desktop-child" => args.desktop_child = true,
             "--log-stderr" => args.log_stderr = true,
             "-h" | "--help" => return Err(String::new()),
@@ -133,8 +144,14 @@ fn main() -> ExitCode {
             if let Err(e) = logging::init(&root, args.log_stderr) {
                 eprintln!("warning: logging disabled: {e}");
             }
-            let config =
+            let mut config =
                 DaemonConfig::new(root).with_native_consent_executable(args.consent_executable);
+            config.jev_enabled |= tamma_core::experimental::parse_experimental_flags(
+                std::iter::empty::<String>(),
+                Some(&args.experimental.join(",")),
+            )
+            .iter()
+            .any(|s| s == "jev");
             runtime.block_on(run(config, args.desktop_child))
         }
     }

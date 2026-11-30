@@ -213,6 +213,15 @@ fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
     if let Ok(exe) = std::env::current_exe() {
         cmd.arg("--consent-executable").arg(exe);
     }
+    let flags = tamma_core::experimental::parse_experimental_flags(
+        std::env::args_os()
+            .skip(1)
+            .filter_map(|s| s.into_string().ok()),
+        std::env::var("TAMMA_EXPERIMENTAL").ok().as_deref(),
+    );
+    if flags.iter().any(|s| s == "jev") {
+        cmd.arg("--experimental=jev");
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
