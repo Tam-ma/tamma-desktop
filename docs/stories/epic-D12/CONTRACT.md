@@ -1,0 +1,88 @@
+# Decision layer contract v1
+
+D12-1 owns the public exports of `crates/tamma-decide/src/lib.rs`, the engine implementations, policy, state builder and HTTP codec. Callers import from `tamma_decide`. The daemon supplies the engine and ledger sink. Workflow and provider crates must be able to use the trait without depending on tammad. Keep the HTTPS transport, vault and Usage adapter behind the daemon composition boundary if importing them would form a crate cycle.
+
+## Call boundary
+
+```rust
+pub trait DecisionEngine: Send + Sync {
+    fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
+}
+pub type Decision = Evaluation;
+```
+
+One evaluation is one independent question batch. RulesEngine selects the existing path (including a generative turn when the current path requires one). JevEngine handles the remote batch and policy. Never run the fallback eagerly just to obtain a label. Each caller builds its point outside locks, using the current catalog and configuration. The registering story owns its point factory and action mapping. Use a constant point ID, unique question names, a finite action vocabulary and an explicit mapping from answers to action and supporting probabilities. Options are identifiers, never free-form tool arguments.
+
+| ID | Questions registered by the caller | Candidate actions |
+|---|---|---|
+| P1 | intent; flow in a second batch for work requests | answer, propose_work, settings |
+| P2 | ambiguity (0–4); affected_file_named, expected_behavior_stated | plan, clarify, escalate |
+| P3 | complexity (ordered levels) | small, large |
+| P4 | disposition (run, ask, refuse) | ask; run/refuse are evidence only |
+| P5 | severity per issue; addresses_comment after a fix | review_again, accept_nits |
+| P6 | failure_kind (transient-retry, needs-user, stop) | retry_once, ask, stop |
+| P7 | notify_now | notify, quiet |
+
+Registration carries `id`, `questions: BTreeMap<String, Question>`, mode, per-action thresholds, end-to-end deadline (default 1500 ms), retry budget (number of additional attempts). Unknown point/action, invalid thresholds and missing required answers cannot select an act path. A missing calibrated threshold disables that action. Use the weakest required evidence when multiple answers must agree. Compare probabilities in [0,1] rather than the score’s expected level. Validate static definitions at registration and dynamic catalog options at evaluation.
+
+| Primitive | Typed question | Typed answer |
+|---|---|---|
+| Noul | instructions, optional true and false criteria | noul: f64 = probability of yes; no = 1 − noul |
+| Choice | instructions and 1–255 distinct named options with criteria | choice: String, confidence: f64, probabilities: map from option ID to f64 |
+| Score | instructions and 1–10 ordered levels with criteria | score: f64 (expected level), confidence: f64, probabilities per level |
+
+The question and answer enums distinguish Noul, Choice and Score. Typed accessors reject a mismatched kind. Validate finite values, distribution membership, bounds and complete labels. Shuffle Choice and preserve its wire order by question ID. Keep Score order fixed. Batch independent Nouls with a Score. Dependent evaluations share the logical point’s remaining time/retry allowance.
+
+## State and dispatch
+
+The proposed caller-facing builder is `StateBuilder::new().request_text(&str).build()`. Other allowlisted setters are `plan_summary`, `tool_name`, `tool_args` (an allowlisted summary), and `review_comment`. Carry safe categorical context such as role, event class or failure code in a summary; never dump arbitrary objects, command environments, file bodies or transcripts. Redact before clipping using the shared diagnostics redactor; bound the final serialized UTF-8 state (proposed cap 8 KiB including escaping). Truncate individual values on character boundaries, retaining valid JSON. Hash the exact sanitized state. Instructions mark state as untrusted data. Exclude state and credentials from events, errors and fixture metadata.
+
+Five-line caller pattern (point factory and dispatch functions belong to the story):
+
+```rust
+let point = chat_intent_point(settings);
+let state = StateBuilder::new().request_text(message).build();
+let result = decisions.evaluate(&point, &state);
+if result.chosen_action == "baseline" { return current_chat_loop(request); }
+dispatch_governed_chat_action(result, request)
+```
+
+The evaluation service emits one local DECISION.EVALUATED per evaluated batch, including fallbacks. Only Act can dispatch a different action. Observe records predictions without changing behavior or showing hints; Recommend can show a hint. Both execute baseline. Off performs no remote work. Require daemon flag membership (`--experimental=jev` or `TAMMA_EXPERIMENTAL=jev`), explicit consent, a vault key and an enabled point before transmission, including Observe. Re-read gates when settings change. Pin `jev-1.14.0`; capture the returned model. Apply retry-after/backoff for 429/529 only within budget and remaining deadline. Do not retry auth/validation failures. Missing key, disabled gates, transport errors, malformed answers, timeout, low evidence and budget exhaustion select baseline. Never hold a DB transaction, approval lock or hub mutex over HTTP.
+
+## Persistence and replay
+
+Proposed config namespace: `decisions.consent` (default false), `decisions.P1.mode` through `decisions.P7.mode` (off, observe, recommend, act; default off), `decisions.<point>.thresholds.<action>` (finite 0–1), `decisions.<point>.deadline_ms` and `decisions.<point>.retry_budget`. Default to zero retries unless configured. Store keys only through the connector vault; `decision.key.set/clear/check` expose write/delete/presence, never secret readback. Thresholds have a versioned calibration artifact in D12-2. Keep point opt-in independent of key presence.
+
+Proposed exact v1 payload, inside the existing event envelope (correlation and causation IDs belong to the envelope):
+
+```json
+{
+  "point_id": "P4",
+  "inputs_hash": "faefeca995ad312fef04b15d628c16ecacbf440e7034b53bd294c488502ad6cd",
+  "mode": "act",
+  "answers": {
+    "disposition": {
+      "type": "choice",
+      "choice": "ask",
+      "confidence": 0.96,
+      "probabilities": {"run": 0.03, "ask": 0.96, "refuse": 0.01}
+    }
+  },
+  "option_order": {"disposition": ["refuse", "run", "ask"]},
+  "chosen_action": "ask",
+  "engine": "jev",
+  "fallback_reason": null,
+  "model": "jev-1.14.0",
+  "latency_ms": 318,
+  "input_tokens": 211,
+  "cost_usd": 0.000008862
+}
+```
+
+Noul answers encode `{"type":"noul","noul":0.91}`; Score answers encode e.g. `{"type":"score","score":0.2,"confidence":0.8,"probabilities":{"0":0.8,"1":0.2}}`. Map keys refer to registered question IDs. Evaluation contains all fields shown. Engine identifies the selected decision source (rules or jev); retain available shadow/low-confidence answers, actual model, billed input tokens and elapsed milliseconds even when rules win. With no response, answers are empty, model null and unbilled tokens/cost zero. Fallback reason is a stable machine code or null, never provider prose. Output is free. Replay local policy from logged evidence and versioned point definitions; a hash alone cannot reconstruct original text. Join actual baseline action and subsequent outcome using the enclosing run/operation identifiers. Do not count a shadow evaluation as an accepted recommendation.
+
+## Tests and D12-1 handoff
+
+Use a test-only FIFO scripted implementation of DecisionEngine that accepts expected point and Evaluation pairs, captures sanitized requests, rejects unexpected calls, and asserts exhaustion. Inject into daemon composition for story tests. D12-1 owns recorded HTTP fixtures at the transport seam for 200 mixed answers, 401, 422, 429/529 with retry-after and timeout. Supply a fake clock/sleeper and deterministic option permutation. No live key or network in CI. Every consumer tests its baseline entry point, mode boundaries and replay.
+
+At first publication the remote D12-1 branch did not exist. The implementer confirmed synchronous evaluate, Evaluation, mixed BTreeMap batches, P1–P7 IDs, modes, key RPC names and core ledger fields. The alias, builder spelling, baseline sentinel, mode field, serde shape, threshold configuration and fixture helpers above are integration requests for D12-1. Reconcile them once against the implementation before merging dependent callers. Keep any compatibility shim in D12-1.
