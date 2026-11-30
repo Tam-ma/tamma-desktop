@@ -170,6 +170,18 @@ fn full_adl_cycle_in_an_isolated_worktree() {
         review["envelope"]["body"]["subject"]["revision"],
         implement["head"]
     );
+    assert_eq!(
+        git(
+            &repo,
+            &[
+                "show",
+                "-s",
+                "--format=%s",
+                implement["head"].as_str().unwrap()
+            ]
+        ),
+        "Add greeting"
+    );
     // A diagnosis document drove the fix.
     let diag = h
         .agent
@@ -369,4 +381,60 @@ fn rejected_and_exhausted_diff_reviews_block_publication() {
         );
         assert!(h.forge.performed().is_empty());
     }
+}
+
+#[test]
+fn reviewer_receives_only_post_approval_user_requirements_in_order() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":70}), "local:test")
+        .unwrap();
+    let run = adl(&wf, &repo, false);
+    let id = run["workflow_id"].as_str().unwrap();
+    let steer = |project: &str, thread: &str, text: &str| {
+        wf.orc_steer_mirror(json!({"project_id":project,"sub_thread_id":thread,"text":text}))
+            .unwrap();
+    };
+    let thread = format!("{id}:implement");
+    steer("proj", &thread, "before approval");
+    let mut task = pending_task(&wf, id);
+    while task["action_key"] != "agent-action:implement-task" {
+        assert!(task["task_id"].is_string(), "{task}");
+        respond(&wf, &task, "accept", json!({}));
+        task = pending_task(&wf, id);
+    }
+    steer("proj", &thread, "  Check  spacing.\nPreserve this line.  ");
+    steer("proj", &format!("{id}x:implement"), "other workflow");
+    steer("elsewhere", &thread, "other project");
+    steer("proj", &format!("{id}:test_spec"), "Also check Unicode.");
+    steer("proj", &thread, &"界".repeat(8000));
+    steer("proj", &thread, "overflow message");
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    respond(&wf, &task, "accept", json!({}));
+    let calls = h.agent.calls();
+    let brief = &calls
+        .iter()
+        .find(|r| r.action == "review-diff")
+        .unwrap()
+        .brief;
+    let (_, requirements) = brief
+        .split_once("Additional user requirements")
+        .expect("user requirements section");
+    assert!(requirements.contains("  Check  spacing.\nPreserve this line.  \nAlso check Unicode."));
+    for omitted in [
+        "before approval",
+        "other workflow",
+        "other project",
+        "overflow message",
+    ] {
+        assert!(!brief.contains(omitted));
+    }
+    let payload = requirements
+        .strip_prefix(" (in order):")
+        .unwrap()
+        .strip_suffix("…[truncated]")
+        .unwrap();
+    assert_eq!(payload.chars().count(), 8000);
+    assert!(payload.ends_with('界'));
 }

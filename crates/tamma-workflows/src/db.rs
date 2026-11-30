@@ -27,6 +27,11 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(delivered_at, id);
 
+CREATE INDEX IF NOT EXISTS outbox_plan_acceptance ON outbox(json_extract(payload, '$.workflow_id'), id)
+    WHERE event_type = 'DOCUMENT.ACCEPT.RECORDED' AND json_extract(payload, '$.document_type') = 'plan';
+CREATE INDEX IF NOT EXISTS outbox_steers ON outbox(json_extract(payload, '$.projectId'), id)
+    WHERE event_type = 'SUBTHREAD.STEER.SUBMITTED';
+
 CREATE TABLE IF NOT EXISTS receipts (
     scope TEXT NOT NULL,
     command_id TEXT NOT NULL,

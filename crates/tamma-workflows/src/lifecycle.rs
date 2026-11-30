@@ -422,15 +422,60 @@ impl Workflows {
         )))
     }
 
+    /// Mirrors and plan acceptance share one durable sequence, even when timestamps tie.
+    fn append_user_requirements(&self, req: &mut AgentRequest) -> Result<()> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT json_extract(payload, '$.text') FROM outbox
+                 WHERE event_type = 'SUBTHREAD.STEER.SUBMITTED'
+                   AND json_extract(payload, '$.projectId') = ?1
+                   AND json_extract(payload, '$.subThreadId') GLOB ?2
+                   AND id > (SELECT MIN(id) FROM outbox
+                             WHERE event_type = 'DOCUMENT.ACCEPT.RECORDED'
+                               AND json_extract(payload, '$.document_type') = 'plan'
+                               AND json_extract(payload, '$.workflow_id') = ?3)
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    req.project_id,
+                    format!("{}:*", req.workflow_id),
+                    req.workflow_id
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+            let mut remaining = crate::orc::MAX_TEXT_CHARS;
+            for (i, row) in rows.enumerate() {
+                let message = row?;
+                if i == 0 {
+                    req.brief
+                        .push_str("\nAdditional user requirements (in order):");
+                }
+                for ch in std::iter::once('\n').chain(message.chars()) {
+                    if remaining == 0 {
+                        req.brief.push_str("…[truncated]");
+                        return Ok(());
+                    }
+                    req.brief.push(ch);
+                    remaining -= 1;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn call_agent(
         &self,
         op_id: &str,
         run_id: &str,
         kind: &str,
-        req: &AgentRequest,
+        mut req: AgentRequest,
     ) -> Result<Value> {
         if let Some(out) = self.read(|c| op_output(c, op_id))? {
             return Ok(out);
+        }
+        if req.document_type == DocumentTypeKey::Review {
+            self.append_user_requirements(&mut req)?;
         }
         let now = self.now();
         let review_status = |tx: &Connection, status: &str, title: &str, failure: Option<Value>| {
@@ -459,7 +504,7 @@ impl Workflows {
             op_dispatch(tx, op_id, run_id, kind, &now)?;
             review_status(tx, "running", "Review", None)
         })?;
-        let output = self.cfg.ports.agent.run(req).map_err(|e| {
+        let output = self.cfg.ports.agent.run(&req).map_err(|e| {
             let code = e.reason.as_deref().unwrap_or("LIFECYCLE.PROVIDER.FAILED");
             WorkflowError::coded(
                 tamma_core::ErrorCode::Internal,
@@ -541,10 +586,10 @@ impl Workflows {
                     op_complete(tx, &op_id, &output, &now)
                 })?
             } else {
-                self.call_agent(&op_id, &run.run_id, "produce", &req)?
+                self.call_agent(&op_id, &run.run_id, "produce", req)?
             }
         } else {
-            self.call_agent(&op_id, &run.run_id, "produce", &req)?
+            self.call_agent(&op_id, &run.run_id, "produce", req)?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
@@ -762,7 +807,7 @@ impl Workflows {
                 attempt: 0,
                 round: run.round,
             };
-            let out = self.call_agent(&op_id, &run.run_id, "review", &req)?;
+            let out = self.call_agent(&op_id, &run.run_id, "review", req)?;
             let body = out.get("body").filter(|b| b.is_object()).cloned();
             let valid = body.as_ref().is_some_and(|b| {
                 validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok

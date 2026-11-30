@@ -361,7 +361,7 @@ async fn golden_path(revise: bool, remote: bool) {
     assert_eq!(git(&repo, &["rev-list", "--count", "main"]), "2");
     assert_eq!(
         git(&repo, &["log", "-1", "--format=%an <%ae>%n%s"]),
-        "Local Developer <local@example.invalid>\nImplement Mutex"
+        "Local Developer <local@example.invalid>\nImplement single-flight refresh with backoff."
     );
     assert!(git(&repo, &["log", "-1", "--format=%B"]).contains("Co-authored-by: Tamma"));
     assert!(git(&repo, &["log", "-1", "--format=%b"]).contains(request));

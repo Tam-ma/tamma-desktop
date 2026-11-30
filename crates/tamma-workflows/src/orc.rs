@@ -197,16 +197,15 @@ struct SteerParams {
 }
 
 fn bounded_text(text: &str) -> Result<String> {
-    let t = text.trim();
-    if t.is_empty() {
+    if text.trim().is_empty() {
         return Err(WorkflowError::invalid("`text` must not be empty"));
     }
-    if t.chars().count() > MAX_TEXT_CHARS {
+    if text.chars().count() > MAX_TEXT_CHARS {
         return Err(WorkflowError::invalid(format!(
             "`text` exceeds {MAX_TEXT_CHARS} characters"
         )));
     }
-    Ok(t.to_owned())
+    Ok(text.to_owned())
 }
 
 /// Model-selected inputs. Paths, execution mode and idempotency keys come from the daemon.
@@ -774,7 +773,7 @@ impl Workflows {
     ) -> Result<Value> {
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
-        let text = bounded_text(&p.text)?;
+        let text = bounded_text(p.text.trim())?;
         let project = p.project_id.clone().unwrap_or_else(|| "default".into());
         stable_id("project_id", &project)?;
         let root = match root {
