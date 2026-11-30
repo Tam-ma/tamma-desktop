@@ -51,11 +51,18 @@ impl Fx {
     }
 
     async fn start(&self) -> RunningDaemon {
+        self.start_with_runner(self.runner.clone()).await
+    }
+
+    async fn start_with_runner(
+        &self,
+        runner: Arc<dyn tamma_workflows::ports::CommandRunner>,
+    ) -> RunningDaemon {
         let mut config = self.home.config();
         config.workflows.ports = Ports {
             agent: self.agent.clone(),
             implementer: self.implementer.clone(),
-            runner: self.runner.clone(),
+            runner,
             forge: self.forge.clone(),
             chat: self.chat.clone(),
             workspace: None,
@@ -419,6 +426,126 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
     ] {
         assert!(types.iter().any(|t| t == ty), "{ty} not in store");
     }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn chat_lists_flows_and_starts_work_in_the_active_project() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
+    let fx = Fx::new();
+    let repo = fx.home.dir.path().join("shop");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"node regression.js","lint":"node --check sum.js"} }"#,
+    )
+    .unwrap();
+    let folder = std::fs::canonicalize(&repo).unwrap();
+    std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
+    );
+    fx.implementer.on(
+        ImplementPhase::Red,
+        &[(
+            "regression.js",
+            "require('assert').equal(require('./sum')(2,3),5);",
+        )],
+    );
+    fx.implementer.on(
+        ImplementPhase::Green,
+        &[("sum.js", "module.exports = (a,b) => a + b;")],
+    );
+    let daemon = fx
+        .start_with_runner(Arc::new(tamma_workflows::ports::ProcessRunner::default()))
+        .await;
+    let mut c = client(&daemon).await;
+    call(
+        &mut c,
+        "thread.create",
+        json!({"project_id":"shop", "title":"Shop utilities","repo_path":folder}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":100})).await;
+    call(&mut c,"config.set_local",json!({"repo_path":repo,"scope":"runtime","path":"project.lint_command","value":["node","--version"]})).await;
+    let text = "Fix pageCount so pageCount(25,10) returns 3";
+    for (tool, args) in [
+        ("workflow.list", json!({})),
+        (
+            "workflow.start",
+            json!({"definition_id":"adl.issue-to-pr","brief":text,"test_command":["npm","test"],"lint_command":["npm","run","lint"]}),
+        ),
+    ] {
+        fx.chat.push(ChatReply {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                tool: tool.into(),
+                args,
+            }],
+            provider_instance_id: None,
+            output_tokens: 3,
+        });
+    }
+    let chat = call(&mut c, "orc.chat", json!({"text":text,"project_id":"shop"})).await;
+    let calls = fx.chat.calls();
+    assert_eq!(calls[0].cwd.as_ref(), Some(&folder));
+    assert_eq!(calls[1].cwd.as_ref(), Some(&folder));
+    assert!(calls[0]
+        .prompt
+        .contains("Configured lint_command: [\"node\",\"--version\"]"));
+    assert!(calls[0].prompt.contains("Shop utilities"));
+    assert!(calls[0].prompt.contains("npm run test, npm run lint"));
+    assert!(calls[1].prompt.contains("Result: {"));
+    assert!(calls[1].prompt.contains("\"definitions\":["));
+    assert!(calls[1].prompt.contains("adl.issue-to-pr"));
+    let proposal = &chat["tool_results"][1];
+    assert_eq!(proposal["status"], "approval_required");
+    assert_eq!(proposal["flow_title"], "Issue to merged PR");
+    assert!(call(&mut c, "workflow.list", json!({})).await["workflows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let approve = json!({"proposal_id":proposal["proposal_id"],"project_id":"shop"});
+    let started = call(&mut c, "orc.approve_start", approve.clone()).await;
+    assert_eq!(started["project_id"], "shop");
+    // The public status deliberately omits execution parameters. Verify what the engine persisted.
+    let db =
+        rusqlite::Connection::open(fx.home.dir.path().join("workflows/workflows.sqlite")).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id=?1",
+            [started["workflow_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let params: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(params["repo_path"], json!(folder));
+    assert_eq!(params["test_command"], json!(["npm", "test"]));
+    assert_eq!(
+        params["input"]["lint_command"],
+        json!(["npm", "run", "lint"])
+    );
+    assert_eq!(
+        started["workflow_id"],
+        call(&mut c, "orc.approve_start", approve).await["workflow_id"]
+    );
+    assert_eq!(params["lint_command"], params["input"]["lint_command"]);
+    let finished = settle(&mut c, started["workflow_id"].as_str().unwrap()).await;
+    assert_eq!(finished["status"], "completed", "{finished}");
+    let stage = &finished["outputs"]["implement"];
+    assert_eq!(stage["red"]["passed"], false);
+    assert_eq!(stage["green"]["passed"], true);
+    assert!(stage["green"]["test"]["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("node regression.js"));
+    assert!(stage["green"]["lint"]["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("node --check sum.js"));
     daemon.shutdown().await;
 }
 

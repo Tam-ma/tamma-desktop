@@ -2,6 +2,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import type { OrcItem } from "../../ipc/types";
+  import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
   import AgentMessageRow from "./AgentMessageRow.svelte";
@@ -10,9 +11,30 @@
   let { item }: { item: OrcItem } = $props();
 
   const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  let actionText = $state("");
+  let busy = $state(false);
+  async function openAction() {
+    if (item.kind !== "activity" || busy) return;
+    busy = true;
+    try {
+      if (item.proposalId) await daemon.call({op:"orc_approve_start",project_id:item.projectId,proposal_id:item.proposalId});
+      else if (item.runId) {
+        const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]};
+        actionText = [run.status, ...run.stages.map(s => s.stage_id + " · " + s.state)].join("\n");
+      }
+    } catch { actionText = "Could not confirm the result. Try again."; }
+    finally { busy = false; }
+  }
 </script>
 
-{#if item.kind === "divider"}
+{#if item.kind === "activity"}
+  <div class="thread-col py-1 text-xs text-muted">
+    {item.label}
+    {#if item.details.length}<p class="whitespace-pre-wrap">{item.details.join("\n")}</p>{/if}
+    {#if item.proposalId || item.runId}<button class="btn btn-sm" disabled={busy} onclick={openAction}>{item.proposalId ? "Approve and start" : "View run"}</button>{/if}
+    {#if actionText}<p class="whitespace-pre-wrap">{actionText}</p>{/if}
+  </div>
+{:else if item.kind === "divider"}
   <div class="thread-col flex items-center gap-3 pt-5 pb-3 text-xs text-faint" role="separator" data-task-id={item.taskId}>
     <span class="h-px flex-1 bg-line"></span>
     <span>{item.label} · {time(item.at)}</span>

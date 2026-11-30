@@ -68,6 +68,7 @@ pub(super) fn call(
         "workflow.bookmarks" => wf.workflow_bookmarks(raw),
         "orc.chat" => wf.orc_chat(raw, principal),
         "orc.steer_mirror" => wf.orc_steer_mirror(raw),
+        "orc.approve_start" => wf.orc_approve_start(raw, principal),
         "orc.tools" => wf.orc_tools(),
         "orc.status" => wf.orc_status(),
         "governance.dial.get" => wf.governance_dial_get(),
@@ -104,7 +105,23 @@ pub(crate) async fn dispatch(
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();
     let raw = raw.unwrap_or(Value::Null);
-    match tokio::task::spawn_blocking(move || call(&wf, &principal, &method, raw)).await {
+    let threads = state.threads.clone();
+    match tokio::task::spawn_blocking(move || {
+        if method == "orc.chat" {
+            let project = raw["project_id"].as_str().unwrap_or("default");
+            let root = threads
+                .as_ref()
+                .map(|t| t.project_repository(project))
+                .transpose()
+                .map_err(|e| WorkflowError::new(ErrorCode::Internal, e.to_string()))?
+                .flatten();
+            wf.orc_project_chat(raw, &principal, root)
+        } else {
+            call(&wf, &principal, &method, raw)
+        }
+    })
+    .await
+    {
         Ok(r) => r.map_err(rpc_error),
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "workflow task failed")),
     }

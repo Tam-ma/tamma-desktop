@@ -466,6 +466,19 @@ struct BookmarkParams {
 impl Workflows {
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.start_workflow(raw, principal, false)
+    }
+
+    pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.start_workflow(raw, principal, true)
+    }
+
+    fn start_workflow(
+        &self,
+        raw: Value,
+        principal: &str,
+        approved_proposal: bool,
+    ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
         let normalized = serde_json::to_value(&p)?;
         let def = definition(&p.definition_id).ok_or_else(|| {
@@ -492,6 +505,13 @@ impl Workflows {
                 let mut status = self.workflow_status(previous)?;
                 status["replayed"] = json!(true);
                 return Ok(status);
+            }
+        }
+        if approved_proposal {
+            if let Some(lint) = p.input.as_ref().and_then(|input| input.get("lint_command")) {
+                p.lint_command = Some(serde_json::from_value(lint.clone()).map_err(|_| {
+                    WorkflowError::invalid("Lint command must be a list of arguments.")
+                })?);
             }
         }
         if p.repo_path.is_none() {

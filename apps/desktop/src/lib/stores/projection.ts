@@ -55,6 +55,7 @@ export const PROJECTED_TYPES = [
   "PROJECT.COMPLETION.FLAGGED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
+  "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
   "ORC.FOCUS.REQUESTED",
   "SUBTHREAD.SPAWN.RECORDED",
   "SUBTHREAD.STATUS.CHANGED",
@@ -106,6 +107,19 @@ export function seqGreater(a: string, b: string): boolean {
   return x.length !== y.length ? x.length > y.length : x > y;
 }
 
+const TOOL_ACTIVITY: Record<string, string> = {
+  "workflow.list": "Tamma looked up available flows",
+  "workflow.start": "Tamma started work",
+  "workflow.status": "Tamma checked progress",
+  "task.inbox": "Tamma checked pending decisions",
+  "document.lineage": "Tamma checked related documents",
+  "schedule.list": "Tamma checked schedules",
+  "governance.dial.get": "Tamma checked your autonomy settings",
+  "provider.accounts": "Tamma checked your AI accounts",
+  "workflow.cancel": "Tamma stopped a run",
+  "schedule.run_now": "Tamma started a scheduled run",
+};
+
 type Payload = Record<string, unknown>;
 const str = (p: Payload, k: string): string | null => (typeof p[k] === "string" && (p[k] as string).length > 0 ? (p[k] as string) : null);
 const num = (p: Payload, k: string): number | null => (typeof p[k] === "number" && Number.isFinite(p[k]) ? (p[k] as number) : null);
@@ -140,9 +154,10 @@ function ensureProject(state: DaemonState, id: string, name?: string | null): Pr
   return p;
 }
 
-function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
+export function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
   ensureProject(state, projectId);
-  const thread = (state.threads[projectId] ??= []);
+  state.threads[projectId] ??= [];
+  const thread = state.threads[projectId];
   const i = thread.findIndex((x) => x.id === item.id);
   if (i >= 0) thread[i] = item;
   else thread.push(item);
@@ -295,6 +310,31 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       ensureProject(state, id).completed = completed;
       return;
     }
+    case "ORC.TOOL.COMPLETED":
+    case "ORC.TOOL.APPROVAL_REQUIRED":
+    case "ORC.TOOL.DENIED":
+    case "ORC.TOOL.FAILED": {
+      const projectId = str(p, "projectId");
+      if (!projectId) return;
+      const proposalId = str(p, "proposalId");
+      const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
+      const proposal = (p["proposal"] ?? {}) as Payload;
+      const lint = (proposal["input"] as Payload | undefined)?.["lint_command"];
+      const details = [str(p, "flowTitle"), str(proposal, "title"), str(proposal, "brief"), str(proposal, "repo_path")].filter((v): v is string => v !== null);
+      if (Array.isArray(proposal["test_command"])) details.push("Test: " + JSON.stringify(proposal["test_command"]));
+      if (Array.isArray(lint)) details.push("Lint: " + JSON.stringify(lint));
+      const labels: Record<string, string> = {
+        "ORC.TOOL.APPROVAL_REQUIRED": "Approval needed",
+        "ORC.TOOL.DENIED": "Action blocked by your settings",
+        "ORC.TOOL.FAILED": "Tamma could not complete the action",
+      };
+      const label = labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
+      pushThread(state, projectId, {
+        kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
+        proposalId: pending ? proposalId : null, details, runId: str(p, "workflowId"),
+      });
+      return;
+    }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
       const projectId = str(p, "projectId");
@@ -303,7 +343,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
       pushThread(state, projectId, {
         kind: "message",
-        id: ev.event_id,
+        id: (!orc && str(p, "commandId")) || ev.event_id,
         failure: str(p, "failure"),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),

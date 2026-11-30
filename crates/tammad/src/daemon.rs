@@ -320,7 +320,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         let folder = threads.clone();
         wf.set_project_folder(Arc::new(move |project| {
             folder
-                .project_folder(project)
+                .project_repository(project)
+                .map(|root| root.map(|(_, path)| std::path::PathBuf::from(path)))
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
         let threads = threads.clone();

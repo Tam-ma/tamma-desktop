@@ -1,8 +1,7 @@
 <!--
   Main message box (visual system §5.3): one rounded surface floating at the
-  bottom of the conversation column that grows with its text. Sending is a
-  receipted command: the draft clears only on a committed receipt, and the
-  message renders when its event lands.
+  bottom of the conversation column that grows with its text. The draft clears on send. The local message and the
+  durable event share a command id.
 
   Typing `/` opens the local command menu. `/usage-limits` is never sent: it
   opens an inline limits card above the box that closes when dismissed or on
@@ -84,9 +83,10 @@
     sending = true;
     error = null;
     try {
-      await daemon.sendOrc(text);
-      if (ui.draftFor(pid).trim() === text) ui.setDraft(pid, "");
+      ui.setDraft(pid, "");
+      await daemon.sendOrc(text, crypto.randomUUID());
     } catch {
+      if (!ui.draftFor(pid)) ui.setDraft(pid, text);
       error = i18n.t("chat.uncertain");
     } finally {
       sending = false;
