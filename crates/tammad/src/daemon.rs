@@ -31,6 +31,7 @@ use crate::lock::{InstanceLock, LockError, PidInfo};
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub jev_enabled: bool,
+    pub decision_engine: Option<Arc<dyn tamma_decide::DecisionEngine>>,
     pub state_root: StateRoot,
     pub store: StoreConfig,
     /// Concurrent client connections; extra connections get `Overloaded` and are closed.
@@ -150,6 +151,7 @@ impl DaemonConfig {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
         DaemonConfig {
+            decision_engine: None,
             jev_enabled: tamma_core::experimental::parse_experimental_flags(
                 std::iter::empty::<String>(),
                 std::env::var("TAMMA_EXPERIMENTAL").ok().as_deref(),
@@ -297,7 +299,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         &config,
         store.clone(),
     ));
-    if config.jev_enabled {
+    if config.jev_enabled && config.decision_engine.is_none() {
         let svc = decisions.clone();
         if tokio::task::spawn_blocking(move || svc.initialize())
             .await
@@ -307,6 +309,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.decisions = Some(decisions.clone());
+    let decisions: Arc<dyn tamma_decide::DecisionEngine> =
+        config.decision_engine.clone().unwrap_or(decisions);
     server_state.providers = open_providers(&store, provider_config, decisions.clone()).await;
     let forge_connectors = Arc::new(std::sync::OnceLock::new());
     server_state.workflows = open_workflows(
@@ -338,6 +342,9 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.workflows.clone(),
     )
     .await;
+    if let (Some(service), Some(catalog)) = (&server_state.decisions, &server_state.threads) {
+        service.attach_catalog(catalog);
+    }
     if let (Some(wf), Some(threads)) = (&server_state.workflows, &server_state.threads) {
         let folder = threads.clone();
         wf.set_project_folder(Arc::new(move |project| {
@@ -509,7 +516,7 @@ async fn open_workflows(
             cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
         }
     }
-    if !config.workflow_ports_injected {
+    if !config.workflow_ports_injected || config.decision_engine.is_some() {
         cfg.ports.decisions = decisions;
     }
     if cfg.ports.workspace.is_none() {

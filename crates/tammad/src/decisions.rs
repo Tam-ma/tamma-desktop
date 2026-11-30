@@ -10,10 +10,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 use tamma_connectors::{
     http::HttpTransport,
     vault::{Secret, SecretRef, SecretVault},
@@ -31,7 +28,7 @@ pub(crate) struct DecisionService {
     vault: Arc<dyn SecretVault>,
     transport: Arc<dyn HttpTransport>,
     store: Store,
-    settings_path: PathBuf,
+    catalog: std::sync::OnceLock<std::sync::Weak<tamma_threads::Threads>>,
     engine: Mutex<Option<Arc<JevEngine>>>,
 }
 impl DecisionService {
@@ -43,9 +40,15 @@ impl DecisionService {
             vault: Arc::new(keychain::Keychain(scope)),
             transport: config.connectors.transport.clone(),
             store,
-            settings_path: root.join("decisions.json"),
+            catalog: Default::default(),
             engine: Mutex::default(),
         }
+    }
+    pub fn attach_catalog(&self, catalog: &Arc<tamma_threads::Threads>) {
+        let _ = self.catalog.set(Arc::downgrade(catalog));
+    }
+    fn settings(&self) -> Option<tamma_decide::DecisionSettings> {
+        self.catalog.get()?.upgrade()?.decision_settings()
     }
     fn key(&self) -> tamma_connectors::Result<Option<Secret>> {
         let r = SecretRef {
@@ -95,6 +98,17 @@ impl DecisionService {
     }
 }
 impl DecisionEngine for DecisionService {
+    fn configure(&self, point: &mut DecisionPoint) {
+        if self.enabled {
+            if let Some(settings) = self.settings().filter(|s| s.consent) {
+                if let Some(policy) = settings.points.get(&point.id) {
+                    policy.apply(point);
+                    return;
+                }
+            }
+        }
+        tamma_decide::PointPolicy::default().apply(point);
+    }
     fn evaluate_built(
         &self,
         point: &DecisionPoint,
@@ -124,20 +138,32 @@ impl DecisionEngine for DecisionService {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             if let Some(engine) = engine {
-                // Consent is user-local, outside the repo-controlled configuration layers.
-                #[derive(Deserialize)]
-                struct Settings {
-                    consent: bool,
-                }
-                let consent = std::fs::read(&self.settings_path)
-                    .ok()
-                    .and_then(|v| serde_json::from_slice::<Settings>(&v).ok())
-                    .is_some_and(|s| s.consent);
-                if consent {
-                    result = engine.evaluate(point, state);
-                    result.fallback_reason.take()
-                } else {
-                    Some("consent_required".into())
+                match self.settings() {
+                    Some(settings) if settings.consent => {
+                        let mut effective = point.clone();
+                        let policy = settings.points.get(&point.id);
+                        if let Some(policy) = policy {
+                            effective.mode = effective.mode.min(policy.mode);
+                            effective.deadline = effective
+                                .deadline
+                                .min(std::time::Duration::from_millis(policy.deadline_ms));
+                            effective.retry_budget =
+                                effective.retry_budget.min(policy.retry_budget);
+                            effective.thresholds.retain(|action, value| {
+                                if let Some(floor) = policy.thresholds.get(action) {
+                                    *value = value.max(*floor);
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            result = engine.evaluate(&effective, state);
+                            result.fallback_reason.take()
+                        } else {
+                            Some("invalid_point".into())
+                        }
+                    }
+                    _ => Some("consent_required".into()),
                 }
             } else {
                 Some("missing_key".into())
@@ -221,6 +247,11 @@ mod tests {
         let wire = Arc::new(Scripted::new());
         let mut service = DecisionService::new(&config, store.clone());
         service.vault = Arc::new(MemoryVault::default());
+        let catalog = Arc::new(
+            tamma_threads::Threads::open(config.threads.clone(), tamma_threads::null_sink())
+                .unwrap(),
+        );
+        service.attach_catalog(&catalog);
         service.transport = wire.clone();
         service.enabled = false;
         let mut point = DecisionPoint::new("P2");
@@ -256,7 +287,20 @@ mod tests {
             service.evaluate(&point, &state).fallback_reason.as_deref(),
             Some("consent_required")
         );
-        std::fs::write(&service.settings_path, br#"{"consent":true}"#).unwrap();
+        for (path, value) in [
+            ("decisions.consent", json!(true)),
+            ("decisions.P2.mode", json!("observe")),
+        ] {
+            catalog
+                .call(
+                    "config.set_local",
+                    "test",
+                    json!({"path":path,"value":value}),
+                )
+                .unwrap();
+        }
+        service.configure(&mut point);
+        assert_eq!(point.mode, DecisionMode::Observe);
         point.mode = DecisionMode::Off;
         assert_eq!(
             service.evaluate(&point, &state).fallback_reason.as_deref(),

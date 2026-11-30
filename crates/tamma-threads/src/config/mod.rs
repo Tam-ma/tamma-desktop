@@ -37,6 +37,7 @@ pub const SECTIONS: &[&str] = &[
     "chains",
     "governance",
     "connectors",
+    "decisions",
     "mcp",
     "roles",
     "prompts",
@@ -64,6 +65,7 @@ const FILES: &[(&str, &str)] = &[
     ("chains", "chains.toml"),
     ("governance", "governance.toml"),
     ("connectors", "connectors.toml"),
+    ("decisions", "decisions.toml"),
     ("mcp", "mcp.toml"),
 ];
 
@@ -1202,6 +1204,11 @@ pub fn render(template: &str, vars: &Map<String, Value>) -> Result<String, Strin
 /// Validates the full merged candidate.
 pub fn validate(v: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    if !serde_json::from_value::<tamma_decide::DecisionSettings>(v["decisions"].clone())
+        .is_ok_and(|s| s.valid())
+    {
+        out.push(Diagnostic::error("CONFIG.INVALID_VALUE","decisions","expected consent and valid P1–P7 modes, probability thresholds, positive deadlines and retry budgets"));
+    }
     for key in ["test_command", "lint_command"] {
         if !v["project"][key].as_array().is_some_and(|args| {
             args.len() <= 64

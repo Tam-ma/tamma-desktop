@@ -10,7 +10,7 @@ pub const DECISION_EVENT_TYPE: &str = "DECISION.EVALUATE.COMPLETED";
 pub const MODEL: &str = "jev-1.14.0";
 pub const POINT_IDS: [&str; 7] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum DecisionMode {
     #[default]
@@ -162,6 +162,8 @@ impl Evaluation {
 }
 /// Object-safe port shared by provider and workflow callers. Accessors read the same batch without additional I/O.
 pub trait DecisionEngine: Debug + Send + Sync {
+    /// Apply the effective catalog policy before building a batch or reserving its time budget.
+    fn configure(&self, _point: &mut DecisionPoint) {}
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
     /// Includes builder rejection in the decision audit without retaining rejected bytes.
     fn evaluate_built(
@@ -213,6 +215,8 @@ impl DecisionEngine for RulesEngine {
     }
 }
 
+mod policy;
+pub use policy::{DecisionSettings, PointPolicy};
 mod jev;
 pub use jev::{Candidate, JevEngine};
 

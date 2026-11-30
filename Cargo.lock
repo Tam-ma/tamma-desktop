@@ -3492,6 +3492,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2",
  "tamma-core",
+ "tamma-decide",
  "tamma-git",
  "tamma-providers",
  "tamma-store",
