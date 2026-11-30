@@ -63,7 +63,7 @@
       {/each}
     </ol>
     <p class="mt-2 text-2xs text-faint" data-testid="chain-status">
-      {sim.status === "switched" ? "Primary unavailable — would switch down the chain." : sim.status === "suspended" ? `Suspended: ${sim.suspension ?? "no eligible account"}` : "Primary selected."}
+      {sim.status === "switched" ? "First choice unavailable — would continue on the next account." : sim.status === "suspended" ? `Paused: ${sim.suspension ?? "no account is available"}` : "First choice selected."}
     </p>
   {/if}
 </section>
