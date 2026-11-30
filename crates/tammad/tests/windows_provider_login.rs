@@ -23,7 +23,10 @@ fn official_login_streams_visible_output() {
     let version = detection["version"].as_str().expect("working --version");
     let path = detection["binary_path"].as_str().unwrap();
     println!("{driver}: found {path}, version {version}");
-    let launch = hub.login_terminal_launch("smoke").unwrap();
+    let mut launch = hub.login_terminal_launch("smoke").unwrap();
+    // Supply an inert browser only to the test process. No browser override is
+    // inherited by production login terminals.
+    launch.env.push(("BROWSER".into(), "where.exe".into()));
     let supervisor = PtySupervisor::new(Default::default());
     let term = supervisor
         .spawn_login(
@@ -43,6 +46,9 @@ fn official_login_streams_visible_output() {
         if [
             "https://",
             "select provider",
+            "select an integration",
+            "select integration",
+            "choose an integration",
             "add credential",
             "select a provider",
             "choose a provider",

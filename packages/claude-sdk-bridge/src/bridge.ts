@@ -52,7 +52,7 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
     ]),
   );
   return {
-    model: start.model,
+    ...(start.model ? { model: start.model } : {}),
     includePartialMessages: start.includePartialMessages,
     canUseTool,
     abortController,

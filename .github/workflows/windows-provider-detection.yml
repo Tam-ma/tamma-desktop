@@ -23,6 +23,8 @@ jobs:
             package: native
           - driver: codex
             package: '@openai/codex'
+          - driver: codex
+            package: native-codex
           - driver: opencode
             package: opencode-ai
     steps:
@@ -32,7 +34,7 @@ jobs:
           node-version: 22
       - uses: Swatinem/rust-cache@v2
       - name: Install npm CLI to a prefix containing a space
-        if: matrix.package != 'native'
+        if: matrix.package != 'native' && matrix.package != 'native-codex'
         shell: pwsh
         env:
           CLI_PACKAGE: ${{ matrix.package }}
@@ -40,6 +42,17 @@ jobs:
           $prefix = Join-Path $env:RUNNER_TEMP 'CLI shims'
           npm install --global --prefix "$prefix" $env:CLI_PACKAGE
           "NPM_CONFIG_PREFIX=$prefix" >> $env:GITHUB_ENV
+      - name: Stage official Codex executable in the per-user installer location
+        if: matrix.package == 'native-codex'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'codex-source'
+          npm install --global --prefix "$prefix" '@openai/codex'
+          $exe = Get-ChildItem $prefix -Recurse -Filter codex.exe | Select-Object -First 1
+          if (!$exe) { throw 'The official npm distribution did not contain codex.exe' }
+          $dest = Join-Path $env:LOCALAPPDATA 'Programs/OpenAI/Codex/bin'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Copy-Item "$($exe.DirectoryName)/*" $dest -Recurse
       - name: Install native Claude
         if: matrix.package == 'native'
         shell: pwsh
@@ -47,5 +60,4 @@ jobs:
       - name: Detect and start official login
         env:
           SMOKE_DRIVER: ${{ matrix.driver }}
-          BROWSER: 'echo'
         run: cargo test -p tammad --test windows_provider_login -- --ignored --nocapture

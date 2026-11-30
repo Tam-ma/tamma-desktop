@@ -205,10 +205,14 @@ impl LaunchEnv {
         let system = instance.account_home == crate::registry::AccountHome::System;
         for (k, v) in ambient {
             let ku = upper(k);
+            let session_path = matches!(
+                ku.as_str(),
+                "DISPLAY" | "WAYLAND_DISPLAY" | "DBUS_SESSION_BUS_ADDRESS"
+            );
             let account_path = ISOLATION_VARS.contains(&ku.as_str())
                 && (!["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME"].contains(&ku.as_str())
                     || Some(ku.as_str()) == instance.driver.profile_env_var());
-            if (BASE_ALLOWLIST.contains(&ku.as_str()) || system && account_path)
+            if (BASE_ALLOWLIST.contains(&ku.as_str()) || system && (account_path || session_path))
                 && !v.contains('\0')
             {
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
