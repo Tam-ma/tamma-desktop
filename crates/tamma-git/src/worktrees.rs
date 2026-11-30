@@ -276,7 +276,7 @@ impl Workspace {
 
     /// Capture the current checkout, retaining its pins after removal. Refuse
     /// removal when the snapshot cannot represent all eligible working files.
-    pub fn archive_failed(&self, id: &str) -> Result<crate::TurnCheckpoint> {
+    pub fn capture_failed(&self, id: &str) -> Result<crate::TurnCheckpoint> {
         let rec = self.active(id)?;
         let last = self.checkpoints(id).pop();
         let cp = match last {
@@ -288,29 +288,30 @@ impl Workspace {
                 previous.as_ref().map(|p| p.checkpoint_id.as_str()),
             )?,
         };
-        let sealed = self.checkpoint_end(&cp.checkpoint_id)?;
-        let snap = sealed
-            .after
-            .as_ref()
-            .ok_or_else(|| GitError::Conflict("Missing failure snapshot".into()))?;
-        if !snap.skipped.is_empty() || snap.conflicted || snap.index_tree.is_none() {
-            return Err(GitError::Conflict("Incomplete failure snapshot".into()));
-        }
+        self.checkpoint_end(&cp.checkpoint_id)
+    }
+
+    /// Remove only the checkout represented by the durable recovery record.
+    pub fn remove_failed(&self, cp: &crate::TurnCheckpoint) -> Result<RemoveOutcome> {
         let opts = RemoveOptions {
             force: true,
-            expected_generation: Some(rec.generation),
+            expected_generation: Some(cp.generation),
         };
-        self.remove_inner(id, &opts, None, Some(&sealed))?;
-        Ok(sealed)
+        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp))
     }
 
     /// Recreate the same checkout and index when a failed workflow is resumed.
     pub fn resume_archived(&self, rec: &WorktreeRecord, checkpoint: &str) -> Result<()> {
         let _guard = self.lock_record(rec);
-        if self.get(&rec.worktree_id).is_ok() {
-            return Ok(());
-        }
         let cp = self.checkpoint(checkpoint)?;
+        if self.get(&rec.worktree_id).is_ok() {
+            return self.mutate(|m| {
+                if let Some(stored) = m.checkpoint_mut(checkpoint) {
+                    stored.turn_id = format!("failure-{checkpoint}");
+                }
+                Ok(())
+            });
+        }
         let snap = cp
             .after
             .as_ref()
@@ -378,7 +379,8 @@ impl Workspace {
                 after.tree == snap.tree
                     && after.index_tree == snap.index_tree
                     && after.head == snap.head
-            }) || snap.conflicted
+            }) || snap.index_tree.is_none()
+                || snap.conflicted
                 || !snap.skipped.is_empty()
                 || rec.branch.as_deref()
                     != Some(

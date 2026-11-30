@@ -36,22 +36,18 @@ impl ReadPolicy {
             "Edit" | "Write" | "MultiEdit" if self.worktree_edits => req.input["file_path"]
                 .as_str()
                 .is_some_and(|p| writable(&root, &cwd, p)),
-            "apply_patch" if self.worktree_edits && req.input.get("grantRoot").is_none() => {
+            "apply_patch" if self.worktree_edits && req.input["grantRoot"].is_null() => {
                 req.input["changes"].as_array().is_some_and(|changes| {
                     !changes.is_empty()
                         && changes.iter().all(|change| {
-                            change["path"]
-                                .as_str()
-                                .is_some_and(|p| writable(&root, &cwd, p))
-                                && match change
-                                    .pointer("/kind/move_path")
-                                    .or(change.pointer("/kind/movePath"))
-                                {
-                                    None | Some(serde_json::Value::Null) => true,
-                                    Some(path) => {
-                                        path.as_str().is_some_and(|p| writable(&root, &cwd, p))
-                                    }
-                                }
+                            let valid = |p: &serde_json::Value| {
+                                p.as_str().is_some_and(|path| writable(&root, &cwd, path))
+                            };
+                            valid(&change["path"])
+                                && ["move_path", "movePath"].iter().all(|key| {
+                                    let target = &change["kind"][*key];
+                                    target.is_null() || valid(target)
+                                })
                         })
                 })
             }
@@ -364,6 +360,15 @@ mod tests {
                     );
                 }
             }
+        }
+        req.tool_name = "apply_patch".into();
+        for input in [
+            json!({"changes":[]}),
+            json!({"changes":[{"path":"ok","kind":{"type":"update","movePath":"../outside"}}]}),
+            json!({"grantRoot":"..","changes":[{"path":"ok"}]}),
+        ] {
+            req.input = input;
+            assert!(!policy.allows(Some(&root), &req));
         }
         #[cfg(unix)]
         {

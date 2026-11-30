@@ -904,7 +904,7 @@ impl Workflows {
                 rows.into_iter()
                     .find(|row| row.workflow_id == wf.workflow_id)
             });
-        let message = worktree.as_ref().map_or_else(
+        let mut message = worktree.as_ref().map_or_else(
             || e.message.clone(),
             |row| {
                 e.message.replace(
@@ -913,11 +913,11 @@ impl Workflows {
                 )
             },
         );
-        let mut message = message;
+        let mut cleanup = None;
         let mut capture = None;
         let mut local_error = json!({});
         if let (Some(ws), Some(row)) = (&self.cfg.ports.workspace, worktree) {
-            match ws.archive_failed(&row.worktree_id) {
+            match ws.capture_failed(&row.worktree_id) {
                 Ok(cp) => {
                     message.push_str(&format!(
                         " Changes saved in checkpoint {}.",
@@ -930,6 +930,7 @@ impl Workflows {
                     capture = Some(payload);
                     local_error["checkpoint_id"] = json!(cp.checkpoint_id);
                     local_error["archived_worktree"] = json!(row);
+                    cleanup = Some((ws, cp, row.worktree_path));
                 }
                 Err(_) => {
                     local_error["worktree_path"] = json!(row.worktree_path);
@@ -943,6 +944,8 @@ impl Workflows {
         if let Some(path) = local_error["worktree_path"].as_str() {
             local_error["message"] = json!(format!("{message} Checkout retained at {path}."));
         }
+        // Commit the recovery handle before removing anything. An interrupted
+        // cleanup can leave a checkout, but cannot strand a failed run.
         self.tx(|tx| {
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting')",
@@ -958,7 +961,32 @@ impl Workflows {
                 sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "error", Some(&error))?;
             }
             Ok(())
-        })
+        })?;
+        if let Some((ws, cp, path)) = cleanup {
+            self.tx(|tx| {
+                let current = load_workflow(tx, &wf.workflow_id)?;
+                if current.status == "failed"
+                    && current
+                        .escalation
+                        .as_ref()
+                        .is_some_and(|e| e["checkpoint_id"] == cp.checkpoint_id)
+                {
+                    if let Err(err) = ws.remove_failed(&cp) {
+                        local_error["message"] = json!(format!(
+                            "{message} Cleanup needs attention at {}: {err}",
+                            path.display()
+                        ));
+                        local_error["worktree_path"] = json!(path);
+                        tx.execute(
+                            "UPDATE workflows SET escalation = ?2 WHERE workflow_id = ?1",
+                            params![wf.workflow_id, serde_json::to_string(&local_error)?],
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     fn finish_occurrence(
@@ -1046,13 +1074,13 @@ impl Workflows {
                         ws.active_path(id)
                             .map_err(|e| WorkflowError::conflict(e.to_string()))?,
                     );
-                    ctx.brief_extra.push(format!(
-                        "Review the exact commit {} against base {}. Inspect git diff {} {}.",
-                        output["head"].as_str().unwrap_or_default(),
-                        output["base_oid"].as_str().unwrap_or_default(),
-                        output["base_oid"].as_str().unwrap_or_default(),
-                        output["head"].as_str().unwrap_or_default()
-                    ));
+                    let head = output["head"]
+                        .as_str()
+                        .ok_or_else(|| WorkflowError::internal("Missing reviewed commit"))?;
+                    let base = output["base_oid"]
+                        .as_str()
+                        .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
+                    ctx.brief_extra.push(format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
                     ctx.review_authors =
                         serde_json::from_value(output["authors"].clone()).unwrap_or_default();
                 }
@@ -1551,11 +1579,17 @@ impl Workflows {
                     .filter(|p| !p.is_empty())
                     .map(|p| String::from_utf8_lossy(p).into_owned())
                     .collect();
+                let tests = if outcome.passed() { "passed" } else { "failed" };
+                let lint = lint_result.as_ref().map_or("not run", |r| {
+                    if r.passed() {
+                        "passed"
+                    } else {
+                        "failed"
+                    }
+                });
                 report.summary = format!(
-                    "Derived from {} changed files. Tests: {:?}. Lint: {:?}.",
-                    report.changed_files.len(),
-                    outcome.exit_code,
-                    lint_result.as_ref().map(|r| r.exit_code)
+                    "Derived from {} changed files. Tests {tests}. Lint {lint}.",
+                    report.changed_files.len()
                 );
             }
             let output_tail = lint_result
