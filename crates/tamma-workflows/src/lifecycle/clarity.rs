@@ -141,6 +141,8 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
             raw: String::new(),
             provider_instance_id: None,
             native_thread_id: None,
+            // Decided by the decision layer, not a provider account.
+            account_label: None,
             output_tokens: 0,
         })
 }
