@@ -145,13 +145,23 @@
     <h2 id="welcome-step-title" class="flex items-center gap-2 text-sm font-semibold"><Icon name={STEP_META[step].icon} size={16} class="text-faint" />{i18n.t(`welcome.step.${step}`)}</h2>
 
     {#if step === "daemon"}
-      <p class="text-xs text-muted">{i18n.t("welcome.daemonBody")}</p>
-      <ul>{@render itemRow({ ...daemonState, label: i18n.t("welcome.daemonLabel") })}</ul>
-      {#if daemonState.state === "checking"}<p class="text-xs text-muted" role="status">{i18n.t("welcome.daemonStarting")}</p>{/if}
-      {#if daemonState.state === "unavailable"}
-        <p class="text-xs text-warn">{i18n.t("welcome.daemonUnavailable")}</p>
-        {#if daemon.connection.native}<button type="button" class="btn btn-sm self-start" disabled={retrying} onclick={() => void retryDaemon()}><Icon name="refresh" size={13} />{i18n.t("welcome.retry")}</button>{/if}
-      {/if}
+      <!-- No architecture lesson here: say only what the person can see or do. -->
+      <div class="flex flex-col gap-2.5" data-testid="discovery-daemon" data-state={daemonState.state}>
+        {#if daemonState.state === "checking"}
+          <p class="text-[13px] text-muted" role="status">{i18n.t("welcome.daemonStarting")}</p>
+        {:else if daemonState.state === "unavailable"}
+          <p class="flex items-center gap-2 text-[13px] text-warn" role="alert"><Icon name="alert" size={14} class="shrink-0" />{i18n.t("welcome.daemonUnavailable")}</p>
+          {#if daemon.connection.native}<button type="button" class="btn btn-sm btn-primary self-start" disabled={retrying} onclick={() => void retryDaemon()}><Icon name="refresh" size={13} />{i18n.t("welcome.retry")}</button>{/if}
+          {#if daemonState.detail}
+            <details class="text-xs text-muted" data-testid="welcome-start-details">
+              <summary class="cursor-pointer select-none">{i18n.t("welcome.details")}</summary>
+              <p class="mt-1.5 rounded-control bg-surface-2 px-2.5 py-2 font-mono break-words">{daemonState.detail}</p>
+            </details>
+          {/if}
+        {:else}
+          <p class="flex items-center gap-2 text-[13px]"><Icon name="checkCircle" size={14} class="shrink-0 text-ok" />{i18n.t("welcome.daemonReady")}</p>
+        {/if}
+      </div>
     {:else if step === "repos"}
       <p class="text-xs text-muted">{i18n.t("welcome.reposBody")}</p>
       <ul class="flex flex-col gap-1.5">

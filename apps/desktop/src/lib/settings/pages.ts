@@ -87,7 +87,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     icon: "smartphone",
     group: "Work",
     pages: [
-      { id: "devices", label: "Paired devices", summary: "Pair a phone, approve pairing requests and remove devices.", keywords: "mobile phone companion qr pair approve revoke saqr devices" },
+      { id: "devices", label: "Paired devices", summary: "Pair a phone, approve pairing requests and remove devices.", keywords: "mobile phone companion qr pair approve revoke devices" },
       { id: "connection", label: "Connection", summary: "How phones reach this computer.", keywords: "mobile lan relay remote network transport connection" },
     ],
   },
@@ -146,7 +146,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     label: "About",
     icon: "info",
     group: "Advanced",
-    pages: [{ id: "main", label: "About", summary: "Versions of the app and its background service.", keywords: "about version background service" }],
+    pages: [{ id: "main", label: "About", summary: "Which version of Tamma you are running.", keywords: "about version build support" }],
   },
 ];
 

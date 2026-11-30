@@ -52,7 +52,7 @@ export class NativeTransport implements Transport {
         native: true,
         handshake: liveHandshake(status.daemon),
         daemonStatus: status,
-        note: `Connected to the background service ${status.daemon.version} · ${status.endpoint}`,
+        note: `Connected · Tamma ${status.daemon.version}`,
       };
     }
     this.live = false;
@@ -63,12 +63,12 @@ export class NativeTransport implements Transport {
         outcome: "rejected",
         error: {
           code: "IPC.HELLO.MALFORMED",
-          message: status.reason ?? "The background service is not running",
+          message: status.reason ?? "Tamma isn't running",
           server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
         },
       },
       daemonStatus: status,
-      note: status.reason ?? "The background service is offline",
+      note: status.reason ?? "Tamma is offline",
     };
   }
 
@@ -111,12 +111,12 @@ export class OfflineTransport implements Transport {
         outcome: "rejected",
         error: {
           code: "IPC.HELLO.MALFORMED",
-          message: "The background service is only available in the Tamma desktop app",
+          message: "This only works in the Tamma desktop app",
           server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
         },
       },
       daemonStatus: null,
-      note: "Not connected to the background service",
+      note: "Tamma isn't connected",
     };
   }
 
@@ -125,7 +125,7 @@ export class OfflineTransport implements Transport {
   }
 
   async request<K extends CommandName>(command: K, _args: CommandArgs<K>): Promise<CommandResult<K>> {
-    throw new TransportError("DAEMON.NOT_CONNECTED", `'${command}' needs a connection to the background service`);
+    throw new TransportError("DAEMON.NOT_CONNECTED", `'${command}' needs Tamma to be connected`);
   }
 
   close(): void {}

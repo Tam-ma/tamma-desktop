@@ -175,7 +175,7 @@
 
   async function createInstance(): Promise<void> {
     if (daemonOffline) {
-      error = "Reconnect to the background service before adding a provider.";
+      error = "Reconnect Tamma before adding a provider.";
       return;
     }
     if (instanceIdError) {

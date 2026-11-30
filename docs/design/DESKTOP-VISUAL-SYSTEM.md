@@ -79,10 +79,16 @@ References are to `main` at `d03eaec`.
 5. **Consistent geometry.** Sizes come from the scales in section 4, not ad-hoc values.
 6. **Honest.** No placeholder data and no controls that do nothing. Unknown is shown as
    unknown.
-7. **Plain words.** User-visible text avoids internal names ("orc", "daemon", "UI").
-   The assistant is "Tamma"; what runs the work is "the background service". This
-   holds in English and Arabic, and for the native error messages that surface in the
-   app. "Autonomy" carries a one-sentence explanation as a tooltip and in its popover.
+7. **Plain words, no architecture.** Text says what the person can see or do, never
+   how the app is built. The thing you talk to is "Tamma". The optional cloud feature
+   is "Tamma AI" (two words, always). These never appear in English or Arabic text:
+   "orc", "orchestrator", "daemon", "tammad", "Brain", "Lawh", "Saqr", "engine",
+   "background service", "UI". Decisions are "decisions" (the list is "Reading"); phones
+   are "mobile devices". When something is wrong the message is about Tamma ("Starting
+   Tamma…", "Tamma couldn't start", with the technical reason under Details).
+   `src/lib/copy-guard.test.ts` fails the build if an internal name reaches a catalogue
+   value or component text. "Autonomy" carries a one-sentence explanation as a tooltip,
+   in its popover and on its Settings page.
 8. **Accessible by construction.** Every text/surface pair is checked in
    `apps/desktop/src/lib/themes.test.ts`; focus is always visible; motion respects
    `prefers-reduced-motion`.
@@ -357,25 +363,74 @@ T3-style compact strip under the conversation. Hairline top edge, `chrome` heade
 with tabs (status dot + name); selected tab has `active` fill. The direct-message field
 is a single-line version of the composer. Teal marks direct steering only.
 
-### 5.5 Settings — `settings/SettingsView.svelte` and sections
+### 5.5 Settings — `settings/SettingsView.svelte`, `lib/settings/pages.ts`
 
-Pattern C8.
+Pattern C8. **Settings is the single home for every configuration surface.** Nothing
+that configures the app lives in the main sidebar or in a standalone view. Quick
+controls elsewhere (the Autonomy control and language button in the status bar, the
+theme button in the title bar, the first-run steps) read and write the same values and
+link back to their page here.
+
+**Layout**
 
 - Settings is a full page. While it is open the sub-agent panel (and its
   direct-message bar) and the collapsed strip are not shown, and the panel toggle in
   the title bar is disabled. The saved panel state is untouched, so "Back to chat"
   brings it back exactly as it was.
-- Section list on the left (208 px, `chrome`), grouped under 12 px labels; selected
-  item uses `active` fill. Filter field at the top.
-- Sections on `main`: Providers, Appearance, Projects, Notifications, Advanced, About,
-  Keyboard shortcuts, Connectors, Tamma AI. There is no Devices section on `main` yet;
-  when it lands it should use the same card-of-rows pattern.
-- Content is one page, `max-width: 44rem`, 24 px gutters. Each group is a `card`
-  (hairline, 12 px radius, no shadow) of rows: label and one-line description on the
-  start side, control on the end side.
-- One primary button per page (for example "Add provider").
-- Providers: the account list and the detail panel share the same card and row style;
-  toggles are the only filled accents.
+- A two-level list on the left (224 px, `chrome`): sections grouped under 12 px labels;
+  the open section lists its pages indented beneath it. Selected item uses `active`
+  fill. A section with one page is itself the page.
+- A search field above the list. Typing replaces the list with matching pages (it
+  searches section, page name, summary and keywords); choosing one jumps straight to
+  that page and clears the search.
+- The page: a breadcrumb (`Section › Page`), the page title (16 px semibold) and one
+  sentence, then the content. Panels that already carry their own title row get the
+  breadcrumb only.
+- **No long scrolls.** Every page is sized to fit a 1440 × 900 window. Big panels are
+  split into pages or tabs rather than stacked; only lists (connector accounts, the
+  notification preview table, keyboard shortcuts) may scroll, inside their own area.
+- One primary button per page.
+
+**The map** (`lib/settings/pages.ts` is the source; the list, the search, the command
+palette and the tests all read it)
+
+| Section | Page | What it holds | Came from |
+|---------|------|---------------|-----------|
+| Providers | Accounts | Provider accounts; each account has **Sign-in** and **Models** tabs | Settings → Providers; the sidebar's "Providers" item (removed) |
+| | When one runs out | Switching rules and a try-it-out simulator | Config Studio "Model switching" + "Simulate routing" |
+| | Models for each task | Ordered model choices per task | Config Studio "Per-task model priority" |
+| | Rules for each role | Allow / deny per role | Config Studio "Role allow / deny" |
+| Git & worktrees | Projects | Known repositories | Settings → "Projects & Worktrees" |
+| | Worktrees | Working copies and their branches | same panel, second half |
+| Connectors | — | GitHub / Linear / Jira accounts, branch stacks, publishing (its own three tabs) | the standalone Connectors view |
+| Agents | Autonomy | The autonomy level with its plain-language explanation | the status-bar dial (which stays as a quick control) |
+| | Approvals | What always needs a person; required reviews | Config Studio "General" |
+| | Messaging | Whether agents may message other threads | Config Studio (it was embedded there) |
+| Mobile devices | Paired devices | Pair a phone, approve requests, remove devices | Settings → Devices |
+| | Connection | How phones reach this computer | same panel, "Access & transport" |
+| Notifications | — | How much is announced, with a preview | Settings → Notifications |
+| Updates | — | Installed version, check / download / restart | top of "General & Appearance" |
+| Appearance | Theme & language | Theme and interface language | "General & Appearance" |
+| | Window & panels | Keep running on close; open the side panel by itself; re-run setup | "General & Appearance" and Config Studio "Desktop app" |
+| Keyboard shortcuts | — | Rebind shortcuts | Settings and the standalone Keybindings view |
+| Advanced | Presets | Ready-made configurations and what is waiting to be applied | Config Studio presets + "Unsaved changes" |
+| | Configuration file | The same configuration as text | Config Studio "Power TOML" |
+| | Layers | Where each value comes from; import an older setup | Config Studio "Layers & provenance" |
+| | Ask Tamma | Describe a change in words and review the proposal | Config Studio "Ask Tamma to configure" |
+| Tamma AI account | — | The optional cloud planning service and sign-in; server address and device identifiers under "Advanced" | Settings → Tamma AI |
+| About | — | Version | Settings → About |
+
+**How panels are split.** The panels keep their logic. The larger ones take an optional
+`page` prop and render one part at a time (`ConfigStudio`, `DevicesSettingsPanel`,
+`PreferencesView`, `ProjectsSection`); with no prop they render everything, as before.
+One `ConfigStudio` instance serves all of its pages and stays mounted for the whole
+Settings visit, so an unapplied change and its Apply bar survive a look at another page.
+
+**Entry points.** `ui.openSettings(section, page?)` and `ui.showSettings(section, page?)`
+take the ids above. The older ids still resolve (`general` → Appearance, `projects` →
+Git & worktrees, `routing` → Advanced → Presets), as do the former views
+(`openView("connectors" | "keybindings" | "preferences" | "config")`). The command
+palette has one "Settings · Section · Page" entry per page.
 
 ### 5.6 Controls
 
@@ -516,9 +571,8 @@ empty inset at the top-left is where the native traffic lights sit.
 | Conversation | `before-thread-{dark,light}.png` | `after-thread-{dark,light}-windows.png`, `after-thread-{dark,light}-macos.png`, `after-thread-high-contrast-windows.png` |
 | Empty conversation | `before-empty-{dark,light}.png` | `after-empty-{dark,light}-windows.png` |
 | Side panel open | `before-right-{dark,light}.png` | `after-right-{dark,light}-windows.png`, `after-right-{dark,light}-macos.png` |
-| Settings → Providers | `before-settings-providers-{dark,light}.png` | `after-settings-providers-{dark,light}-windows.png` |
-| Settings → Appearance | `before-settings-general-{dark,light}.png` | `after-settings-general-{dark,light}-windows.png` |
+| Settings (before: two of the old sections) | `before-settings-providers-{dark,light}.png`, `before-settings-general-{dark,light}.png` | `after-settings-<section>[-<page>]-{dark,light}-windows.png`, one per page in the map above (23 pages) |
 | Usage & Limits | `before-usage-{dark,light}.png` | `after-usage-{dark,light}-windows.png` |
 | Command palette | `before-palette-{dark,light}.png` | `after-palette-{dark,light}-windows.png` |
 | Quit dialog | `before-stop-{dark,light}.png` (the stop dialog it replaced on `main`) | `after-quit-{dark,light}-windows.png` |
-| Arabic (right-to-left) | — | `after-{thread,settings-general,welcome}-dark-windows-ar.png`, `after-thread-light-macos-ar.png` |
+| Arabic (right-to-left) | — | `after-{thread,settings-appearance-theme,welcome}-dark-windows-ar.png`, `after-thread-light-macos-ar.png` |

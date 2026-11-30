@@ -128,7 +128,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
   it("opens first-run welcome only for the real entry point, with honest discovery states", async () => {
     await renderShell({ firstRun: true });
     const welcome = await screen.findByTestId("welcome");
-    expect(within(welcome).getByTestId("discovery-daemon")).toHaveTextContent(/Unavailable|Ready|Checking/);
+    expect(within(welcome).getByTestId("discovery-daemon")).toHaveTextContent(/Tamma is ready|Starting Tamma|Tamma couldn't start/);
     await userEvent.click(within(welcome).getByTestId("welcome-skip"));
     expect(within(welcome).getByTestId("welcome-step")).toBeInTheDocument();
   });

@@ -237,9 +237,13 @@
       {:else}
         <section class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6" data-testid="settings-about">
           <dl class="card divide-y divide-line text-[13px]">
-            <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">App version</dt><dd class="font-mono text-xs">{version}</dd></div>
-            <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">Background service</dt><dd class="font-mono text-xs">{daemon.state.live?.daemon?.version ?? "Not running"}</dd></div>
+            <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">Version</dt><dd class="font-mono text-xs">{version}</dd></div>
           </dl>
+          <!-- For support only: the version of the part of Tamma that runs the work. -->
+          <details class="px-1 text-xs text-muted" data-testid="about-details">
+            <summary class="cursor-pointer select-none">Details</summary>
+            <p class="mt-1.5 font-mono">app {version} · core {daemon.state.live?.daemon?.version ?? "not running"}</p>
+          </details>
         </section>
       {/if}
     </div>

@@ -19,7 +19,7 @@
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
   const TABS: { id: RightTab; label: string; short: string; icon: IconName }[] = [
-    { id: "lawh", label: "Lawh Decisions", short: "Lawh", icon: "vote" },
+    { id: "lawh", label: "Decisions", short: "Decisions", icon: "vote" },
     { id: "browser", label: "Browser", short: "Browser", icon: "globe" },
     { id: "simulator", label: "Simulator", short: "Sim", icon: "smartphone" },
     { id: "diff", label: "Diff / PR", short: "Diff", icon: "fileDiff" },

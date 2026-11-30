@@ -693,7 +693,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     case "tammad.connection":
       state.live = { state: event.state, daemon: event.daemon ?? state.live?.daemon ?? null, reason: event.reason ?? null };
       if (event.state === "disconnected") {
-        effects.push({ type: "notice", level: "error", message: `Lost the connection to the background service${event.reason ? `: ${event.reason}` : ""}` });
+        effects.push({ type: "notice", level: "error", message: `Tamma lost its connection${event.reason ? `: ${event.reason}` : ""}` });
       }
       effects.push({ type: "announce", family: "transport", params: { state: event.state } });
       return;

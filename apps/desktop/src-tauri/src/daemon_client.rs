@@ -115,7 +115,7 @@ impl ClientError {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientError::Io(e) => write!(f, "background service connection failed: {e}"),
+            ClientError::Io(e) => write!(f, "Tamma lost its connection: {e}"),
             ClientError::TooLarge { len } => write!(
                 f,
                 "frame body of {len} bytes exceeds the {MAX_FRAME_BYTES} byte ceiling"
@@ -126,11 +126,11 @@ impl std::fmt::Display for ClientError {
             ClientError::BadKind { kind } => {
                 write!(f, "unsupported or unnegotiated frame kind 0x{kind:02x}")
             }
-            ClientError::Json(e) => write!(f, "unreadable reply from the background service: {e}"),
-            ClientError::Rpc(e) => write!(f, "background service error {}: {}", e.code, e.message),
-            ClientError::Closed => f.write_str("the background service closed the connection"),
-            ClientError::Timeout => f.write_str("timed out waiting for the background service"),
-            ClientError::Endpoint(m) => write!(f, "untrusted background service address: {m}"),
+            ClientError::Json(e) => write!(f, "Tamma sent a reply that could not be read: {e}"),
+            ClientError::Rpc(e) => write!(f, "Tamma reported an error {}: {}", e.code, e.message),
+            ClientError::Closed => f.write_str("Tamma closed the connection"),
+            ClientError::Timeout => f.write_str("Tamma took too long to respond"),
+            ClientError::Endpoint(m) => write!(f, "Tamma refused an untrusted address: {m}"),
         }
     }
 }

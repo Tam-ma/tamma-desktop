@@ -284,7 +284,7 @@
             <span class="mb-1 flex items-center justify-between text-[13px]">Autonomy dial <span class="font-mono font-semibold tabular-nums">{draft.autonomy}</span></span>
             <input type="range" min="70" max="100" step="1" value={draft.autonomy} aria-label="Autonomy" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.autonomy = Number(e.currentTarget.value)))} />
           </label>
-          <Toggle label="Humans approve breaking changes" hint="Escalates API/schema breaks regardless of the dial." checked={draft.review.humanOnBreaking} onchange={(v) => edit((c) => (c.review.humanOnBreaking = v))} />
+          <Toggle label="Humans approve breaking changes" hint="A person is always asked about breaking changes, whatever the autonomy level." checked={draft.review.humanOnBreaking} onchange={(v) => edit((c) => (c.review.humanOnBreaking = v))} />
           <div class="flex items-center justify-between gap-4 py-1.5">
             <span class="text-[13px]">Required review approvals</span>
             <div class="flex items-center gap-1">
@@ -298,9 +298,9 @@
 
         {#if show("fallback")}
         <section class="card p-4" aria-label="Model switching">
-          {@render sectionHead("Model switching", "How the router reacts when a subscription runs low.", "switching")}
-          <Toggle label="Stay within the tier first" hint="auto_within_tier — try compatible models before the next priority." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
-          <Toggle label="Switch back on recovery" hint="auto_return_on_recovery — return to the primary on PROVIDER.QUOTA.RECOVERED." checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
+          {@render sectionHead("Model switching", "What Tamma does when an account is close to its limit.", "switching")}
+          <Toggle label="Stay within the tier first" hint="Try similar models on the same account before moving to the next choice." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
+          <Toggle label="Switch back on recovery" hint="Go back to your first choice when its limit resets." checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
           <label class="mt-1 block">
             <span class="mb-1 flex items-center justify-between text-[13px]">Fail over at <span class="font-mono font-semibold tabular-nums">{draft.switching.failoverAtPct}%</span></span>
             <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label="Failover threshold" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
@@ -310,7 +310,7 @@
 
         {#if show("task-models")}
         <section class="card p-4" aria-label="Per-task model priority">
-          {@render sectionHead("Per-task model priority", "Ordered chains; the router takes the first eligible, available model.", "tasks")}
+          {@render sectionHead("Per-task model priority", "Tried in order: Tamma uses the first model that is allowed and available.", "tasks")}
           <div class="flex flex-col divide-y divide-line">
             {#each TASK_KINDS as kind (kind)}
               <div class="flex flex-wrap items-center gap-1.5 py-2.5" data-testid="priority-{kind}">
@@ -371,7 +371,7 @@
 
         <section class="card p-4" aria-label="Desktop app">
           <h3 class="mb-2 text-sm font-semibold">Desktop app</h3>
-          <Toggle label="Auto-open the right pane" hint="On new Lawh decisions, previews and simulators (never in Zen)." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+          <Toggle label="Auto-open the right pane" hint="On new decisions, previews and simulators (never in focus mode)." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
         </section>
         {/if}
       {:else}

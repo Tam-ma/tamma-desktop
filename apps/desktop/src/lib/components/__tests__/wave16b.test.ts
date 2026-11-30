@@ -110,7 +110,7 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
     await waitFor(() => expect(screen.getByTestId("tamma-ai-signed-in")).toHaveTextContent("Pro plan"));
     expect(tammaAi.login?.status).toBe("completed");
     expect(tammaAi.login?.deviceRegistered).toBe(true);
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to the Workflow Brain"));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to Tamma AI"));
     expect(screen.queryByTestId("tamma-ai-user-code")).toBeNull();
 
     const allowed = new Set(["op", "tamma_ai_enabled", "label", "device_id", "login_id"]);

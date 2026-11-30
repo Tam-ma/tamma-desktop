@@ -43,15 +43,21 @@
       <dd data-testid="tamma-ai-connection">
         {#if !paid}{i18n.t("tammaAi.conn.off")}{:else if !st.signedIn}{i18n.t("tammaAi.conn.signedOut")}{:else if !st.registered}{i18n.t("tammaAi.conn.unregistered")}{:else}<span class="text-ok">{i18n.t("tammaAi.conn.ready")}</span>{/if}
       </dd>
-      <dt class="text-muted">{i18n.t("tammaAi.url")}</dt>
-      <dd class="truncate font-mono" dir="ltr" title={st.brainUrl}>{st.brainUrl}</dd>
-      <dt class="text-muted">{i18n.t("tammaAi.device")}</dt>
-      <dd class="truncate font-mono" dir="ltr" data-testid="tamma-ai-device">{st.deviceId}</dd>
-      <dt class="text-muted">{i18n.t("tammaAi.thumbprint")}</dt>
-      <dd class="font-mono" dir="ltr" title={st.thumbprint}>{shortThumb(st.thumbprint)}</dd>
       <dt class="text-muted">{i18n.t("tammaAi.registered")}</dt>
       <dd data-testid="tamma-ai-registered">{st.registered ? i18n.t("tammaAi.yes") : i18n.t("tammaAi.no")}</dd>
     </dl>
+    <!-- Technical identifiers: useful for support and self-hosting, out of the way otherwise. -->
+    <details class="text-xs" data-testid="tamma-ai-advanced">
+      <summary class="cursor-pointer select-none text-muted">{i18n.t("tammaAi.advanced")}</summary>
+      <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
+        <dt class="text-muted">{i18n.t("tammaAi.url")}</dt>
+        <dd class="truncate font-mono" dir="ltr" title={st.brainUrl}>{st.brainUrl}</dd>
+        <dt class="text-muted">{i18n.t("tammaAi.device")}</dt>
+        <dd class="truncate font-mono" dir="ltr" data-testid="tamma-ai-device">{st.deviceId}</dd>
+        <dt class="text-muted">{i18n.t("tammaAi.thumbprint")}</dt>
+        <dd class="font-mono" dir="ltr" title={st.thumbprint}>{shortThumb(st.thumbprint)}</dd>
+      </dl>
+    </details>
 
     <div class="flex flex-col gap-2 rounded-md border border-line p-3" data-testid="tamma-ai-account" aria-labelledby="prefs-tamma-ai-account">
       <h3 id="prefs-tamma-ai-account" class="text-xs font-semibold">{i18n.t("tammaAi.account")}</h3>
