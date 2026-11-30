@@ -1,4 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { ui } from "../../stores/ui.svelte";
 import { afterEach, expect, it } from "vitest";
 import { readableOutput } from "../../lawh/document-view";
 import { daemon } from "../../stores/daemon.svelte";
@@ -22,7 +24,7 @@ it("renders the plan and review text with issue severity and verdict", () => {
   expect(review).toContain("Verdict\n• request changes");
 });
 
-it("keeps a finished stage active during a fix and exposes its approval to the conversation", () => {
+it("keeps a finished stage active during a fix and exposes its approval to the conversation", async () => {
   const sub = { id: "w:implement", agent: "implementer", projectId: "p", title: "Implement", status: "done" as const, lines: [] };
   daemon.state.subThreads = [sub];
   daemon.state.activeProjectId = "p";
@@ -33,6 +35,10 @@ it("keeps a finished stage active during a fix and exposes its approval to the c
   expect(daemon.doneSubThreads).toHaveLength(0);
   render(Approvals, { props: { projectId: "p" } });
   expect(screen.getByRole("button", { name: "Deny" })).toBeInTheDocument();
+  render(StatusBar);
+  await userEvent.click(screen.getByRole("button", { name: "Waiting on you (1)" }));
+  expect(screen.getByTestId("approval-card")).toContainElement(document.activeElement as HTMLElement);
+  expect(ui.dockTab).toBe(sub.id);
   render(SubThreadView, { props: { sub } });
   expect(screen.getByRole("textbox", { name: "Message @implementer" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Send to @implementer" })).toBeInTheDocument();

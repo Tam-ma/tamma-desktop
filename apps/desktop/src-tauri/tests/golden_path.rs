@@ -259,6 +259,7 @@ async fn golden_path() {
     let mut after = json!("0");
     let mut checkpoints = std::collections::BTreeSet::new();
     let mut delivered = false;
+    let mut replied = false;
     let mut billed = std::collections::BTreeSet::new();
     loop {
         let page = call(
@@ -277,6 +278,14 @@ async fn golden_path() {
             if p["event"]["type"] == "steer_delivered" && p["event"]["message_id"] == steer_id {
                 delivered = true;
             }
+            if p["event"]["consumed_steers"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&steer_id))
+            {
+                replied = p["event"]["result"]["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("Applied fixture edits"));
+            }
             if e["type"] == tamma_providers::events::TURN_COMPLETED
                 && p["workflowId"] == *id
                 && p["usage"]["output_tokens"].as_u64().unwrap_or(0) > 0
@@ -293,6 +302,7 @@ async fn golden_path() {
         billed.into_iter().collect::<Vec<_>>(),
         ["fixture", "fixture-reviewer"]
     );
+    assert!(replied, "missing correlated final reply");
     assert!(delivered, "missing driver acknowledgement");
     assert_eq!(checkpoints.len(), 2);
     assert!(checkpoints.contains(state["checkpoint_id"].as_str().unwrap()));
