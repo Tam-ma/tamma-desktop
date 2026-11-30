@@ -195,3 +195,185 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
     }
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text() {
+    #[cfg(unix)]
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let home = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(home.path()).unwrap();
+    let mut config = tammad::DaemonConfig::new(root);
+    config.workflows.ports.agent = tamma_workflows::ports::ScriptedAgent::new();
+    config.workflow_ports_injected = true;
+    config.inject_tamma_mcp = false;
+    let daemon = tammad::start(config).await.unwrap();
+    let endpoint = discover_endpoint(home.path()).unwrap();
+    let (client, _notifications) =
+        DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(5))
+            .await
+            .unwrap();
+
+    // Start `adl.plan` at default dial (75 < Plan threshold 85) so it pauses at "Accept Plan r1".
+    let started = client
+        .call(
+            "workflow.start",
+            json!({"definition_id": "adl.plan", "issue_id": "SHOP-1", "project_id": "shop-utils"}),
+        )
+        .await
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // Poll `task_inbox` through the desktop host op boundary until the plan acceptance gate appears.
+    let task = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let inbox = invoke(
+                &client,
+                json!({"op": "task_inbox", "state": "pending", "workflow_id": wf_id}),
+            )
+            .await;
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|t| t["kind"] == "acceptance"))
+            {
+                break t.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let task_id = task["task_id"].as_str().unwrap();
+    let doc_id = task["subject"]["id"].as_str().unwrap();
+
+    // `LAWH.DECISION.PUBLISHED` carries `source: "task"` and the plan document body for the UI.
+    let events = client.replay(0, 512).await.unwrap().events;
+    let published = events
+        .iter()
+        .find(|e| e["type"] == "LAWH.DECISION.PUBLISHED" && e["payload"]["decisionId"] == task_id)
+        .expect("LAWH.DECISION.PUBLISHED for plan task");
+    assert_eq!(published["payload"]["source"], "task");
+    assert_eq!(published["payload"]["taskKind"], "acceptance");
+    assert_eq!(published["payload"]["document"]["type"], "plan");
+    assert!(published["payload"]["document"]["body"]["tasks"]
+        .as_array()
+        .is_some_and(|t| !t.is_empty()));
+
+    // `document_get` host op also retrieves the plan body on demand.
+    let doc = invoke(
+        &client,
+        json!({"op": "document_get", "document_id": doc_id}),
+    )
+    .await;
+    assert_eq!(doc["envelope"]["documentType"], "plan");
+    assert!(doc["envelope"]["body"]["summary"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    // Approving through the desktop host op `task_respond` locks the task and resumes the run.
+    let responded = invoke(
+        &client,
+        json!({
+            "op": "task_respond",
+            "task_id": task_id,
+            "expected_revision": task["revision"],
+            "response": "accept"
+        }),
+    )
+    .await;
+    assert_eq!(responded["resumed"], true);
+    assert_eq!(responded["workflow"]["status"], "completed");
+
+    let after_events = client.replay(0, 512).await.unwrap().events;
+    assert!(
+        after_events.iter().any(|e| {
+            e["type"] == "LAWH.DECISION.LOCKED"
+                && e["payload"]["decisionId"] == task_id
+                && e["payload"]["optionId"] == "accept"
+        }),
+        "missing LAWH.DECISION.LOCKED after task_respond"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
+    #[cfg(unix)]
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let home = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(home.path()).unwrap();
+    let mut config = tammad::DaemonConfig::new(root);
+    let factory = ScriptedFactory::new();
+    config.providers.factory = factory.clone();
+    config.inject_tamma_mcp = false;
+    let daemon = tammad::start(config).await.unwrap();
+    let endpoint = discover_endpoint(home.path()).unwrap();
+    let (client, _notifications) =
+        DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(5))
+            .await
+            .unwrap();
+
+    // Register a subscription account with an empty model list (default model = "").
+    invoke(
+        &client,
+        json!({
+            "op": "provider_account_register",
+            "instance_id": "claude-sub",
+            "driver": "claude",
+            "billing": "subscription",
+            "models": []
+        }),
+    )
+    .await;
+    let driver = factory.account("claude-sub");
+    driver.next_turn(tamma_providers::driver::TurnOutcome {
+        output: "Done checking.".into(),
+        native_thread_id: Some("sess-1".into()),
+        usage: tamma_providers::driver::TokenUsage {
+            input_tokens: 28,
+            output_tokens: 4520,
+            cached_input_tokens: 334_000,
+            reasoning_tokens: 0,
+            cache_write_input_tokens: 61_000,
+        },
+        reported_cost_micros: Some(250_000),
+        headers: Vec::new(),
+        usage_id: Some("u-empty-model-1".into()),
+    });
+
+    let reply = invoke(
+        &client,
+        json!({"op": "orc_chat", "project_id": "work", "text": "Hello"}),
+    )
+    .await;
+    assert!(reply["reply"].as_str().unwrap().contains("Done checking."));
+
+    let events = client.replay(0, 512).await.unwrap().events;
+    let finish = events
+        .iter()
+        .find(|e| e["type"] == "PROVIDER_RUN.FINISH.SUCCEEDED")
+        .expect("PROVIDER_RUN.FINISH.SUCCEEDED emitted");
+    assert_eq!(finish["payload"]["accountId"], "claude-sub");
+    assert_eq!(finish["payload"]["model"], "");
+    assert_eq!(finish["payload"]["usage"]["input_tokens"], 28);
+    assert_eq!(finish["payload"]["usage"]["output_tokens"], 4520);
+    assert_eq!(finish["payload"]["usage"]["cached_input_tokens"], 334_000);
+    assert_eq!(
+        finish["payload"]["usage"]["cache_write_input_tokens"],
+        61_000
+    );
+
+    let budget = invoke(&client, json!({"op": "budget_status"})).await;
+    assert_eq!(
+        budget["totals"]["imputed_subscription_value_usd"]["micros"],
+        250_000
+    );
+    assert_eq!(
+        budget["totals"]["imputed_subscription_value_usd"]["usd"],
+        "0.250000"
+    );
+
+    daemon.shutdown().await;
+}

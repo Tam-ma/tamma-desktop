@@ -395,21 +395,43 @@ pub(crate) fn create_task(
     .tag("projectId", &t.project_id)
     .emit(conn)?;
     // Desktop decision inbox (`LAWH.DECISION.PUBLISHED` in apps/desktop PROJECTED_TYPES).
-    ev(
-        "LAWH.DECISION.PUBLISHED",
-        json!({
-            "decisionId": task_id,
-            "projectId": t.project_id,
-            "title": t.title,
-            "summary": t.summary,
-            "url": "",
-            "severity": severity,
-            "options": options_for(t.kind),
-        }),
-    )
-    .tag("workflowId", &t.workflow_id)
-    .tag("projectId", &t.project_id)
-    .emit(conn)?;
+    let document = if t.subject.get("kind").and_then(Value::as_str) == Some("document") {
+        t.subject
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|doc_id| crate::docs::get_document(conn, doc_id).ok().flatten())
+            .map(|doc| {
+                json!({
+                    "id": doc.envelope.document_id,
+                    "type": doc.envelope.document_type.wire(),
+                    "revision": doc.envelope.revision,
+                    "body": doc.envelope.body,
+                })
+            })
+    } else {
+        None
+    };
+    let mut decision_payload = json!({
+        "decisionId": task_id,
+        "projectId": t.project_id,
+        "title": t.title,
+        "summary": t.summary,
+        "url": "",
+        "severity": severity,
+        "options": options_for(t.kind),
+        "source": "task",
+        "taskKind": t.kind,
+        "revision": 1,
+        "workflowId": t.workflow_id,
+        "subject": t.subject,
+    });
+    if let Some(doc) = document {
+        decision_payload["document"] = doc;
+    }
+    ev("LAWH.DECISION.PUBLISHED", decision_payload)
+        .tag("workflowId", &t.workflow_id)
+        .tag("projectId", &t.project_id)
+        .emit(conn)?;
     get_task(conn, &task_id)?.ok_or_else(|| WorkflowError::internal("task vanished"))
 }
 

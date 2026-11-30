@@ -58,7 +58,9 @@ describe("Wave 13D provider setup normalizers", () => {
       pending_approvals: [{ request: { request_id: "r1", tool_name: "Bash", input: { command: "rm   -rf\n build" } }, expires_at_ms: 99 }, { request: {} }],
     });
     expect(page.events[0]).toEqual({ seq: 1, type: "text_delta", text: "hi" });
-    expect(page.approvals).toEqual([{ turnId: "t1", requestId: "r1", toolName: "Bash", summary: "rm -rf build", expiresAt: 99 }]);
+    expect(page.approvals).toEqual([
+      { turnId: "t1", requestId: "r1", toolName: "Bash", summary: "rm -rf build", detail: "rm   -rf\n build", expiresAt: 99 },
+    ]);
     expect(oneLine("x".repeat(500)).length).toBe(160);
     expect(summarizeInput({ file_path: "/a/b" })).toBe("/a/b");
   });
@@ -135,7 +137,7 @@ describe("Wave 13D Account Connection and Approval Card", () => {
   });
 
   it("states the fail-closed rule and surfaces a stale answer", async () => {
-    render(ApprovalCard, { props: { approval: { turnId: "nope", requestId: "r", toolName: "Write", summary: "", expiresAt: null }, now: 0 } });
+    render(ApprovalCard, { props: { approval: { turnId: "nope", requestId: "r", toolName: "Write", summary: "", detail: "", expiresAt: null }, now: 0 } });
     expect(screen.getByTestId("approval-expiry")).toHaveTextContent("Unanswered requests are denied.");
     await userEvent.click(screen.getByRole("button", { name: "Deny" }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/Could not confirm your answer/));

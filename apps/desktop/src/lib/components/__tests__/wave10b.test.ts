@@ -101,14 +101,21 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     expect(within(frame).queryAllByRole("button")).toHaveLength(0);
   });
 
-  it("switches EN ⇄ AR live: <html dir/lang>, catalog strings and the status bar", async () => {
+  it("hides the status-bar locale toggle by default and shows it when experimental arabic is enabled", async () => {
     await renderShell();
-    await userEvent.click(screen.getByTestId("locale-toggle"));
-    expect(document.documentElement.dir).toBe("rtl");
-    expect(document.documentElement.lang).toBe("ar");
-    expect(screen.getByRole("button", { name: /^مؤشر الاستقلالية/ })).toBeInTheDocument();
-    await userEvent.click(screen.getByTestId("locale-toggle"));
-    expect(document.documentElement.dir).toBe("ltr");
+    expect(screen.queryByTestId("locale-toggle")).toBeNull();
+    i18n.setExperimental(["arabic"]);
+    try {
+      const toggle = await screen.findByTestId("locale-toggle");
+      await userEvent.click(toggle);
+      expect(document.documentElement.dir).toBe("rtl");
+      expect(document.documentElement.lang).toBe("ar");
+      expect(screen.getByRole("button", { name: /^مؤشر الاستقلالية/ })).toBeInTheDocument();
+      await userEvent.click(toggle);
+      expect(document.documentElement.dir).toBe("ltr");
+    } finally {
+      i18n.setExperimental([]);
+    }
   });
 
   it("announces decisions through the assertive live region", async () => {

@@ -9,7 +9,7 @@
   import { ui, type ThemePref } from "../../stores/ui.svelte";
   import { SETTINGS_SECTIONS } from "../../settings/pages";
   import { VERBOSITIES, announcer } from "../../a11y/announcer.svelte";
-  import { i18n, LOCALES } from "../../i18n/i18n.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
   import { reversible } from "../../reversible/actions.svelte";
 
   import { requestQuit, newWorkflow } from "../../shell/quit";
@@ -62,7 +62,9 @@
       { id: "lineage", group: "Views", label: i18n.t("palette.lineage"), run: () => ui.openView("lineage") },
       { id: "dial", group: "Settings", label: i18n.t("palette.dial"), hint: key("openDial"), run: () => (ui.dialOpen = true) },
       { id: "history", group: "Settings", label: i18n.t("palette.history"), run: () => (reversible.historyOpen = true) },
-      ...LOCALES.map((l) => ({ id: `lang-${l}`, group: "Settings", label: i18n.t("palette.language", { lang: i18n.t(`prefs.lang.${l}`) }), hint: i18n.locale === l ? "current" : undefined, run: () => i18n.setLocale(l) })),
+      ...(i18n.availableLocales.length > 1
+        ? i18n.availableLocales.map((l) => ({ id: `lang-${l}`, group: "Settings", label: i18n.t("palette.language", { lang: i18n.t(`prefs.lang.${l}`) }), hint: i18n.locale === l ? "current" : undefined, run: () => i18n.setLocale(l) }))
+        : []),
       ...VERBOSITIES.map((v) => ({ id: `verbosity-${v}`, group: "Settings", label: i18n.t("palette.verbosity", { level: i18n.t(`prefs.verbosity.${v}`) }), hint: announcer.verbosity === v ? "current" : undefined, run: () => announcer.setVerbosity(v) })),
       { id: "open", group: "App", label: i18n.t("app.open"), run: () => ui.closeView() },
       { id: "new", group: "App", label: i18n.t("app.new"), run: newWorkflow },

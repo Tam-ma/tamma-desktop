@@ -383,6 +383,14 @@ pub enum DaemonOp {
         estimated_input_tokens: Option<u64>,
     },
     // -- D9-4 thread tree, config studio, legacy import -------------------------
+    ProjectAdd,
+    ProjectRename {
+        project_id: String,
+        name: String,
+    },
+    ProjectRemove {
+        project_id: String,
+    },
     ThreadList {
         #[serde(default)]
         project_id: Option<String>,
@@ -452,6 +460,9 @@ pub enum DaemonOp {
         requirement_id: String,
     },
     // -- D6-3 document lineage / D8-6 connectors, stacks and doc publishing ------
+    DocumentGet {
+        document_id: String,
+    },
     DocumentList {
         #[serde(default)]
         issue_id: Option<String>,
@@ -467,6 +478,27 @@ pub enum DaemonOp {
         document_id: Option<String>,
         #[serde(default)]
         issue_id: Option<String>,
+    },
+    TaskInbox {
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        workflow_id: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    TaskRespond {
+        task_id: String,
+        expected_revision: i64,
+        #[serde(default)]
+        command_id: Option<String>,
+        response: String,
+        #[serde(default)]
+        feedback: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        wait: Option<bool>,
     },
     ConnectorAccountList {
         #[serde(default)]
@@ -1639,6 +1671,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "estimated_input_tokens", *estimated_input_tokens);
             "provider.routing.simulate"
         }
+        DaemonOp::ProjectAdd => "project.add",
+        DaemonOp::ProjectRename { project_id, name } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("name".into(), json!(text("name", name, 200)?));
+            "project.rename"
+        }
+        DaemonOp::ProjectRemove { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.remove"
+        }
         DaemonOp::ThreadList { project_id, limit } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             put(&mut m, "limit", limit.map(|l| l.clamp(1, 500)));
@@ -1658,6 +1700,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 "parent_thread_id".into(),
                 json!(id("parent_thread_id", parent_thread_id)?),
             );
+            m.insert("confirmed".into(), json!(true));
             m.insert("role".into(), json!(id("role", role)?));
             m.insert("task".into(), json!(text("task", task.trim(), MAX_BODY)?));
             m.insert(
@@ -1779,6 +1822,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             );
             "import.reauth.complete"
         }
+        DaemonOp::DocumentGet { document_id } => {
+            m.insert("document_id".into(), json!(id("document_id", document_id)?));
+            "document.get"
+        }
         DaemonOp::DocumentList {
             issue_id,
             workflow_id,
@@ -1807,6 +1854,72 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "document_id", doc);
             put(&mut m, "issue_id", issue);
             "document.lineage"
+        }
+        DaemonOp::TaskInbox {
+            state,
+            workflow_id,
+            limit,
+        } => {
+            if let Some(st) = state.as_deref().map(str::trim) {
+                if !["pending", "resolved", "cancelled", "all"].contains(&st) {
+                    return Err(bad("state must be pending, resolved, cancelled, or all"));
+                }
+                m.insert("state".into(), json!(st));
+            }
+            put(&mut m, "workflow_id", opt_id("workflow_id", workflow_id)?);
+            put(&mut m, "limit", limit.map(|l| l.clamp(1, 200)));
+            "task.inbox"
+        }
+        DaemonOp::TaskRespond {
+            task_id,
+            expected_revision,
+            command_id,
+            response,
+            feedback,
+            reason,
+            wait,
+        } => {
+            if *expected_revision < 1 {
+                return Err(bad("expected_revision must be >= 1"));
+            }
+            let resp = response.trim();
+            if !["accept", "request_revision", "reject", "escalate"].contains(&resp) {
+                return Err(bad(
+                    "response must be accept, request_revision, reject, or escalate",
+                ));
+            }
+            let fb = match feedback {
+                Some(f) => {
+                    if f.chars().count() > 4000 {
+                        return Err(bad("feedback must be at most 4000 characters"));
+                    }
+                    Some(text("feedback", f, MAX_BODY)?)
+                }
+                None => None,
+            };
+            let rs = match reason {
+                Some(r) => {
+                    if r.chars().count() > 4000 {
+                        return Err(bad("reason must be at most 4000 characters"));
+                    }
+                    Some(text("reason", r, MAX_BODY)?)
+                }
+                None => None,
+            };
+            if resp == "request_revision" && !fb.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(bad("request_revision requires non-empty feedback"));
+            }
+            m.insert("task_id".into(), json!(id("task_id", task_id)?));
+            m.insert("expected_revision".into(), json!(expected_revision));
+            m.insert(
+                "command_id".into(),
+                json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
+            );
+            m.insert("response".into(), json!(resp));
+            put(&mut m, "feedback", fb);
+            put(&mut m, "reason", rs);
+            put(&mut m, "wait", *wait);
+            "task.respond"
         }
         DaemonOp::ConnectorAccountList { kind } => {
             if let Some(k) = kind.as_deref() {
@@ -2281,10 +2394,32 @@ pub async fn execute_with_client(
 
 /// Runs one typed op against the attached tammad.
 #[tauri::command]
-pub async fn daemon_call(link: Link<'_>, op: DaemonOp) -> Result<Value, CommandError> {
+pub async fn daemon_call(
+    app: tauri::AppHandle,
+    link: Link<'_>,
+    op: DaemonOp,
+) -> Result<Value, CommandError> {
     // The attestation never crosses into the WebView: it is read here, moved into the
     // outbound params, and the daemon strips it before anything is echoed back.
-    let (method, params) = prepare(&op, native_consent::read_current)?;
+    let (method, mut params) = prepare(&op, native_consent::read_current)?;
+    if matches!(op, DaemonOp::ProjectAdd) {
+        use tauri_plugin_dialog::DialogExt;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        app.dialog().file().pick_folder(move |folder| {
+            let _ = send.send(folder);
+        });
+        let folder = recv.await.map_err(|_| CommandError {
+            code: "DIALOG.CLOSED".into(),
+            message: "Folder picker closed".into(),
+        })?;
+        let Some(folder) = folder else {
+            return Ok(Value::Null);
+        };
+        params["path"] = json!(folder.into_path().map_err(|e| CommandError {
+            code: "DIALOG.PATH".into(),
+            message: e.to_string()
+        })?);
+    }
     let client = link.client().await.ok_or_else(|| CommandError {
         code: "DAEMON.NOT_CONNECTED".into(),
         message: "Tamma isn't connected".into(),
@@ -3208,6 +3343,60 @@ mod tests {
             data: Some(json!({"code": "PAIRING.SAS_MISMATCH"})),
         }));
         assert_eq!(err.code, "PAIRING.SAS_MISMATCH");
+    }
+
+    #[test]
+    fn validates_task_inbox_task_respond_and_document_get_ops() {
+        let (m, p) = plan(&op(json!({"op": "document_get", "document_id": "doc-1"})).unwrap())
+            .expect("document_get valid");
+        assert_eq!(m, "document.get");
+        assert_eq!(p["document_id"], "doc-1");
+
+        let (m, p) =
+            plan(&op(json!({"op": "task_inbox", "state": "pending", "limit": 500})).unwrap())
+                .expect("task_inbox valid");
+        assert_eq!(m, "task.inbox");
+        assert_eq!(p["state"], "pending");
+        assert_eq!(p["limit"], 200);
+        assert!(plan(&op(json!({"op": "task_inbox", "state": "bogus"})).unwrap()).is_err());
+
+        let (m, p) = plan(
+            &op(json!({
+                "op": "task_respond",
+                "task_id": "task-123",
+                "expected_revision": 1,
+                "response": "accept"
+            }))
+            .unwrap(),
+        )
+        .expect("task_respond accept valid");
+        assert_eq!(m, "task.respond");
+        assert_eq!(p["task_id"], "task-123");
+        assert_eq!(p["expected_revision"], 1);
+        assert_eq!(p["response"], "accept");
+        assert!(p["command_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // request_revision requires non-empty feedback; revision < 1 rejected.
+        assert!(plan(
+            &op(json!({
+                "op": "task_respond",
+                "task_id": "task-123",
+                "expected_revision": 1,
+                "response": "request_revision"
+            }))
+            .unwrap()
+        )
+        .is_err());
+        assert!(plan(
+            &op(json!({
+                "op": "task_respond",
+                "task_id": "task-123",
+                "expected_revision": 0,
+                "response": "accept"
+            }))
+            .unwrap()
+        )
+        .is_err());
     }
 }
 

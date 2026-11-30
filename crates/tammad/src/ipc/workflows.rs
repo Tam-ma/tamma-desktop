@@ -107,22 +107,30 @@ pub(crate) async fn dispatch(
     let raw = raw.unwrap_or(Value::Null);
     let threads = state.threads.clone();
     match tokio::task::spawn_blocking(move || {
-        if method == "orc.chat" {
+        let mut raw = raw;
+        if let Some(threads) = threads {
             let project = raw["project_id"].as_str().unwrap_or("default");
-            let root = threads
-                .as_ref()
-                .map(|t| t.project_repository(project))
-                .transpose()
-                .map_err(|e| WorkflowError::new(ErrorCode::Internal, e.to_string()))?
-                .flatten();
-            wf.orc_project_chat(raw, &principal, root)
-        } else {
-            call(&wf, &principal, &method, raw)
+            if method == "orc.chat" {
+                let root = threads
+                    .ensure_project_root(project, &principal)
+                    .map_err(|e| RpcError::new(e.code, e.message))?;
+                return wf
+                    .orc_project_chat(raw, &principal, root)
+                    .map_err(rpc_error);
+            } else if method == "workflow.start" && raw["repo_path"].is_null() {
+                if let Some(path) = threads
+                    .project_path(project)
+                    .map_err(|e| RpcError::new(e.code, e.message))?
+                {
+                    raw["repo_path"] = path.into();
+                }
+            }
         }
+        call(&wf, &principal, &method, raw).map_err(rpc_error)
     })
     .await
     {
-        Ok(r) => r.map_err(rpc_error),
+        Ok(r) => r,
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "workflow task failed")),
     }
 }

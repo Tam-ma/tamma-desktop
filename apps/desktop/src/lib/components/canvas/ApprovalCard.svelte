@@ -21,6 +21,24 @@
 
   let sending = $state<ApprovalDecisionWire | null>(null);
   let error = $state<string | null>(null);
+  let collapsed = $state(false);
+  let copied = $state(false);
+
+  const fullText = $derived(approval.detail || approval.summary);
+  const isLong = $derived(fullText.length > 100 || fullText.includes("\n"));
+
+  async function copyCommand(): Promise<void> {
+    if (!fullText) return;
+    try {
+      await navigator.clipboard?.writeText(fullText);
+      copied = true;
+      setTimeout(() => {
+        copied = false;
+      }, 1500);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  }
 
   async function respond(decision: ApprovalDecisionWire): Promise<void> {
     sending = decision;
@@ -41,11 +59,29 @@
 </script>
 
 <div class="my-1.5 rounded-lg border border-warn/50 bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby="approval-{approval.requestId}" data-testid="approval-card">
-  <p id="approval-{approval.requestId}" class="flex items-center gap-1.5 font-medium">
-    <Icon name="shield" size={13} class="shrink-0 text-warn" />
-    {i18n.t("approval.title", { tool: approval.toolName })}
-  </p>
-  {#if approval.summary}<p class="mt-1 truncate font-mono text-muted" title={approval.summary}>{approval.summary}</p>{/if}
+  <div class="flex items-center gap-1.5">
+    <p id="approval-{approval.requestId}" class="flex min-w-0 flex-1 items-center gap-1.5 font-medium">
+      <Icon name="shield" size={13} class="shrink-0 text-warn" />
+      {i18n.t("approval.title", { tool: approval.toolName })}
+    </p>
+    {#if fullText}
+      <button type="button" class="btn btn-sm btn-ghost !h-6 !px-2 text-2xs" onclick={() => void copyCommand()} data-testid="approval-copy">
+        {copied ? i18n.t("approval.copied") : i18n.t("approval.copy")}
+      </button>
+    {/if}
+    {#if isLong}
+      <button type="button" class="btn btn-sm btn-ghost !h-6 !px-2 text-2xs" aria-expanded={!collapsed} onclick={() => (collapsed = !collapsed)} data-testid="approval-toggle">
+        {collapsed ? i18n.t("approval.showFull") : i18n.t("approval.collapse")}
+      </button>
+    {/if}
+  </div>
+  {#if fullText}
+    {#if collapsed}
+      <p class="mt-1.5 truncate font-mono text-muted" title={approval.summary} data-testid="approval-summary">{approval.summary}</p>
+    {:else}
+      <pre class="mt-1.5 max-h-48 overflow-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg select-text" data-testid="approval-detail">{fullText}</pre>
+    {/if}
+  {/if}
   <div class="mt-2 flex flex-wrap items-center gap-2">
     <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
       {sending === "allow_once" ? i18n.t("approval.sending") : i18n.t("approval.allowOnce")}

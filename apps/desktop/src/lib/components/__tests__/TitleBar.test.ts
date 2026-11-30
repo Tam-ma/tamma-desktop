@@ -237,6 +237,7 @@ describe("title bar inside the app shell", () => {
   });
 
   it("macOS in a right-to-left language: the inset moves to the bar's end, the physical top-left", async () => {
+    i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
     try {
       await renderShell(fakeWindow("macos").controller);
@@ -247,6 +248,7 @@ describe("title bar inside the app shell", () => {
       expect(bar.lastElementChild).toBe(inset);
       expect(screen.getAllByTestId("traffic-light-inset")).toHaveLength(1);
     } finally {
+      i18n.setExperimental([]);
       i18n.setLocale("en");
     }
   });

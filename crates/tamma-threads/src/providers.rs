@@ -17,6 +17,7 @@ use crate::error::{codes, Result, ThreadsError};
 pub struct TurnRequest {
     /// The thread id (the hub route key).
     pub route: String,
+    pub cwd: Option<std::path::PathBuf>,
     pub role: String,
     pub project_id: String,
     pub task: String,
@@ -194,6 +195,7 @@ impl ProviderPort for HubProviders {
             "max_output_tokens": 8192,
         }))
         .map_err(|e| ThreadsError::invalid(format!("turn spec: {e}")))?;
+        spec.cwd = req.cwd.clone();
         if let Some(base) = self
             .hub
             .default_mcp_servers()

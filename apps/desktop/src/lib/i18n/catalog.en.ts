@@ -485,7 +485,9 @@ export const en = {
   "chat.inactive": "This agent is no longer working on this step.",
   "chat.uncertain": "Could not confirm delivery. Check the conversation before sending again.",
   "chat.queued": "Queued for the agent.",
-  "chat.unmirrored": "Queued for the agent. The copy for the main conversation could not be confirmed.",
+  "chat.delivered": "Delivered.",
+  "chat.pending": "Awaiting delivery to the running agent.",
+  "chat.unmirrored": "The copy for the main conversation could not be confirmed.",
   "chat.message": "Message Tamma",
   "chat.limits": "Show usage limits",
   "chat.thinking": "Thinking…",
@@ -669,6 +671,40 @@ export const en = {
   "devices.revoke.confirm": "Revoke access",
   "devices.palette": "Settings · Devices (Pair a phone)",
   "devices.dismissError": "Dismiss error",
+
+  "usage.defaultModel": "Default model",
+  "usage.checkedJustNow": "Checked just now",
+  "usage.checkedAgo": "Checked {time} ago",
+  "usage.justNow": "just now",
+  "usage.ago": "{time} ago",
+  "usage.empty": "No usage recorded in this range yet. Totals update automatically after each turn.",
+  "usage.emptyEnv": "No usage recorded in this range on {env} yet. Totals update automatically after each turn.",
+  "usage.ledgerUnavailable": "Usage totals haven't loaded yet — select Refresh to check.",
+
+  "approval.copy": "Copy",
+  "approval.copied": "Copied",
+  "approval.showFull": "Show full command",
+  "approval.collapse": "Collapse",
+
+  "tasks.emptyTitle": "No issues connected yet",
+  "tasks.emptyBody": "Connect Linear, GitHub, or Jira in Connectors to sync issues here.",
+  "tasks.syncedFrom": "{count} {unit} · synced from {sources}",
+  "tasks.countOnly": "{count} {unit}",
+  "tasks.issueSingular": "issue",
+  "tasks.issuePlural": "issues",
+  "tasks.connectAction": "Connect an issue tracker",
+
+  "chat.chooseProvider": "Choose a provider",
+
+  "decision.feedbackLabel": "What should change?",
+  "decision.feedbackPlaceholder": "Describe the revision you want before submitting…",
+  "decision.planLoading": "Loading details…",
+  "decision.planSummary": "Summary",
+  "decision.planTasks": "Planned steps",
+  "decision.planFiles": "Files",
+  "decision.planTestIntent": "Checks",
+  "decision.planDependsOn": "After",
+  "decision.notFound": "This decision could not be found.",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -133,12 +133,250 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     ]);
   });
 
+  it("reports a consumed steer as delivered and a boundary message as queued", async () => {
+    const store = new DaemonStore();
+    const request = vi.spyOn(store, "request");
+    const sub = { id: "child", projectId: "p", title: "Plan", agent: "planner", status: "running" as const, lines: [] };
+    request.mockResolvedValueOnce({message_id:"one",delivered:true}).mockResolvedValueOnce({});
+    expect(await store.steerSubThread(sub,"first")).toBe("Delivered.");
+    request.mockResolvedValueOnce({message_id:"two",mode:"queue"}).mockResolvedValueOnce({});
+    expect(await store.steerSubThread(sub,"second")).toBe("Queued for the agent.");
+  });
+
   it("does not mirror a failed thread delivery", async () => {
     const store = new DaemonStore();
     const request = vi.spyOn(store, "request").mockRejectedValue(new Error("offline"));
     const sub = { id: "child", projectId: "p", title: "Plan", agent: "planner", status: "running" as const, lines: [] };
     await expect(store.steerSubThread(sub, "hello")).rejects.toThrow("offline");
     expect(request.mock.calls).toEqual([["daemon_call", { op: { op: "thread_send", thread_id: "child", text: "hello" } }]]);
+  });
+
+  it("preserves the first and subsequent messages of a new conversation through the real reactive $state store", async () => {
+    const store = new DaemonStore();
+    const t = new FakeTransport();
+    await store.start(t);
+    t.sink?.({ kind: "tammad.events", reset: true, highWater: "0", events: [] });
+    store.flushNow();
+
+    // Path 1: live DCB stream (projection.ts:pushThread — ORC.MESSAGE.SUBMITTED -> ORC.MESSAGE.APPENDED)
+    expect(store.state.threads["fresh"]).toBeUndefined();
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "1",
+      events: [
+        {
+          seq: "1",
+          event_id: "e-1",
+          type: "ORC.MESSAGE.SUBMITTED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:00Z",
+          correlation_id: "c-1",
+          payload: { projectId: "fresh", text: "Fix pageCount bug", author: "you" },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.state.activeProjectId).toBe("fresh");
+    expect(store.activeThread.map((m) => (m.kind === "message" ? `${m.role}:${m.text}` : m.kind))).toEqual([
+      "user:Fix pageCount bug",
+    ]);
+
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "2",
+      events: [
+        {
+          seq: "2",
+          event_id: "e-2",
+          type: "ORC.MESSAGE.APPENDED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:07Z",
+          correlation_id: "c-1",
+          payload: { projectId: "fresh", text: "I will inspect the test suite.", author: "Tamma" },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.activeThread.map((m) => (m.kind === "message" ? `${m.role}:${m.text}` : m.kind))).toEqual([
+      "user:Fix pageCount bug",
+      "orc:I will inspect the test suite.",
+    ]);
+
+    // Path 2: reducer.ts:threadFor (orc.item on a brand-new thread with no array yet)
+    t.sink?.({
+      kind: "project.upsert",
+      project: {
+        id: "fresh-direct",
+        name: "Fresh Direct",
+        scratch: false,
+        branch: null,
+        pr: null,
+        status: "idle",
+        currentTask: "",
+        activeSubThreads: 0,
+        pendingDecisions: 0,
+        completed: false,
+      },
+    });
+    store.flushNow();
+    store.selectProject("fresh-direct");
+    expect(store.state.threads["fresh-direct"]).toBeUndefined();
+    expect(store.activeThread).toEqual([]);
+
+    t.sink?.({
+      kind: "orc.item",
+      projectId: "fresh-direct",
+      item: {
+        kind: "message",
+        id: "m-1",
+        role: "user",
+        author: "you",
+        text: "First direct message",
+        at: 1000,
+        streaming: false,
+      },
+    });
+    store.flushNow();
+    expect(store.activeThread.map((m) => (m.kind === "message" ? `${m.role}:${m.text}` : m.kind))).toEqual([
+      "user:First direct message",
+    ]);
+
+    t.sink?.({
+      kind: "orc.item",
+      projectId: "fresh-direct",
+      item: {
+        kind: "message",
+        id: "m-2",
+        role: "orc",
+        author: "Tamma",
+        text: "Second direct reply",
+        at: 2000,
+        streaming: false,
+      },
+    });
+    store.flushNow();
+    expect(store.activeThread.map((m) => (m.kind === "message" ? `${m.role}:${m.text}` : m.kind))).toEqual([
+      "user:First direct message",
+      "orc:Second direct reply",
+    ]);
+
+    // Path 3: reducer.ts:threadFor + addUnread (first agent inbound message on a background project)
+    expect(store.state.threads["fresh-bg"]).toBeUndefined();
+    expect(store.state.unreadAgentMessages["fresh-bg"]).toBeUndefined();
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "3",
+      events: [
+        {
+          seq: "3",
+          event_id: "e-3",
+          type: "THREAD.MESSAGE.QUEUED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:10Z",
+          correlation_id: "c-2",
+          payload: {
+            threadId: "t-bg",
+            projectId: "fresh-bg",
+            messageId: "bg-1",
+            senderKind: "agent",
+            senderThreadId: "t-sender",
+            senderThreadTitle: "Planner",
+            text: "First background note",
+          },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.state.threads["fresh-bg"]?.map((m) => (m.kind === "message" ? m.text : m.kind))).toEqual([
+      "First background note",
+    ]);
+    expect(store.unreadAgentMessageCount("fresh-bg")).toBe(1);
+
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "4",
+      events: [
+        {
+          seq: "4",
+          event_id: "e-4",
+          type: "THREAD.MESSAGE.QUEUED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:11Z",
+          correlation_id: "c-2",
+          payload: {
+            threadId: "t-bg",
+            projectId: "fresh-bg",
+            messageId: "bg-2",
+            senderKind: "agent",
+            senderThreadId: "t-sender",
+            senderThreadTitle: "Planner",
+            text: "Second background note",
+          },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.state.threads["fresh-bg"]?.map((m) => (m.kind === "message" ? m.text : m.kind))).toEqual([
+      "First background note",
+      "Second background note",
+    ]);
+    expect(store.unreadAgentMessageCount("fresh-bg")).toBe(2);
+    store.stop();
+  });
+
+  it("counts PROVIDER_RUN.FINISH.SUCCEEDED rows with empty model names in reactive usage state", async () => {
+    const store = new DaemonStore();
+    const t = new FakeTransport();
+    await store.start(t);
+    t.sink?.({ kind: "tammad.events", reset: true, highWater: "0", events: [] });
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "1",
+      events: [
+        {
+          seq: "1",
+          event_id: "u-1",
+          type: "PROVIDER_RUN.FINISH.SUCCEEDED",
+          schema_version: 1,
+          recorded_at: "2026-11-30T10:00:00Z",
+          correlation_id: "c-u1",
+          payload: {
+            workflowId: "wf-1",
+            accountId: "claude:default",
+            model: "",
+            usage: {
+              input_tokens: 28,
+              output_tokens: 4520,
+              cached_input_tokens: 334000,
+              cache_write_input_tokens: 61000,
+              reasoning_tokens: 0,
+            },
+          },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    expect(store.state.usage).toHaveLength(1);
+    expect(store.state.usage[0]).toMatchObject({
+      provider: "claude",
+      account: "claude:default",
+      model: "Default model",
+      input: 28,
+      output: 4520,
+      cacheRead: 334000,
+      cacheWrite: 61000,
+    });
+    store.stop();
   });
 
   it("sends orc messages as commands rather than optimistic rows", async () => {

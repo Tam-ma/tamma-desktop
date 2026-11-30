@@ -28,10 +28,11 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .manage(updates::PendingUpdate::default())
         .plugin(shell::navigation_guard())
-        .manage(ipc::BridgeState::default())
+        .manage(ipc::BridgeState::from_env_and_args())
         .manage(std::sync::Arc::new(daemon_link::DaemonLink::default()))
         .invoke_handler(tauri::generate_handler![
             updates::take_update_request,

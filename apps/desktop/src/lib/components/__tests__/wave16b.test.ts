@@ -146,17 +146,22 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
   });
 
   it("renders the sign-in flow in Arabic (RTL)", async () => {
+    i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
-    render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-signed-in")).toHaveTextContent("خطة احترافية"));
-    expect(screen.getByRole("button", { name: "تسجيل الخروج" })).toBeInTheDocument();
-    expect(screen.getByTestId("tamma-ai-manage-plan")).toHaveTextContent("إدارة الخطة");
-    await tammaAi.signOut();
-    tammaAi.pollMs = 60_000;
-    await userEvent.click(screen.getByRole("button", { name: "تسجيل الدخول إلى Tamma Desktop" }));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-sign-in-pending")).toHaveTextContent("أكمل تسجيل الدخول في متصفحك"));
-    expect(screen.getByTestId("tamma-ai-user-code")).toHaveAttribute("dir", "ltr");
-    expect(document.documentElement.dir).toBe("rtl");
-    i18n.setLocale("en");
+    try {
+      render(TammaAiPanel);
+      await waitFor(() => expect(screen.getByTestId("tamma-ai-signed-in")).toHaveTextContent("خطة احترافية"));
+      expect(screen.getByRole("button", { name: "تسجيل الخروج" })).toBeInTheDocument();
+      expect(screen.getByTestId("tamma-ai-manage-plan")).toHaveTextContent("إدارة الخطة");
+      await tammaAi.signOut();
+      tammaAi.pollMs = 60_000;
+      await userEvent.click(screen.getByRole("button", { name: "تسجيل الدخول إلى Tamma Desktop" }));
+      await waitFor(() => expect(screen.getByTestId("tamma-ai-sign-in-pending")).toHaveTextContent("أكمل تسجيل الدخول في متصفحك"));
+      expect(screen.getByTestId("tamma-ai-user-code")).toHaveAttribute("dir", "ltr");
+      expect(document.documentElement.dir).toBe("rtl");
+    } finally {
+      i18n.setExperimental([]);
+      i18n.setLocale("en");
+    }
   });
 });

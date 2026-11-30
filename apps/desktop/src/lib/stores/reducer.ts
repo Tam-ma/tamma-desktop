@@ -172,12 +172,8 @@ function capTail<T>(arr: T[], max: number): void {
 }
 
 function threadFor(state: DaemonState, projectId: string): OrcItem[] {
-  let thread = state.threads[projectId];
-  if (!thread) {
-    thread = [];
-    state.threads[projectId] = thread;
-  }
-  return thread;
+  if (!state.threads[projectId]) state.threads[projectId] = [];
+  return state.threads[projectId];
 }
 
 /** Insert or replace by id so reconnect/snapshot replays never duplicate rows. */
@@ -206,7 +202,8 @@ export function rememberThreadTitle(state: DaemonState, threadId: string | null 
 
 function addUnread(state: DaemonState, key: string, messageId: string): void {
   if (!key || key === state.activeProjectId) return;
-  const list = (state.unreadAgentMessages[key] ??= []);
+  if (!state.unreadAgentMessages[key]) state.unreadAgentMessages[key] = [];
+  const list = state.unreadAgentMessages[key];
   if (!list.includes(messageId)) list.push(messageId);
 }
 

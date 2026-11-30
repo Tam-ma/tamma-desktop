@@ -10,11 +10,12 @@
   import { emptyDiff, mergeDiffPage, readerRows, STATUS_LETTER, diffTotals, type DiffModel, type ReaderRow } from "../../inspect/diff";
   import { normalizeWorktrees, restoreGuard, type Checkpoint, type WorktreeView } from "../../inspect/pr";
   import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
   const PAGE_ROWS = 400;
-  const checkpoints = $derived(daemon.state.checkpoints.slice().sort((a, b) => b.at - a.at));
+  const checkpoints = $derived(daemon.state.checkpoints.filter(cp => (!cp.projectId || cp.projectId === daemon.state.activeProjectId)).sort((a, b) => Number(b.threadId === ui.treeSelection) - Number(a.threadId === ui.treeSelection) || b.at - a.at));
   let selectedId = $state<string | null>(null);
   const selected = $derived<Checkpoint | null>(checkpoints.find((c) => c.id === selectedId) ?? null);
   let model = $state<DiffModel>(emptyDiff());
@@ -32,6 +33,7 @@
 
   async function loadPage(reset: boolean): Promise<void> {
     if (!selected) return;
+    const requested = selected.id;
     loading = true;
     error = null;
     try {
@@ -40,6 +42,7 @@
       const raw = await daemon.request("daemon_call", {
         op: cursor ? { op: "diff_page", checkpoint_id: selected.id, cursor, max_rows: PAGE_ROWS } : { op: "diff_page", checkpoint_id: selected.id, max_rows: PAGE_ROWS },
       });
+      if (requested !== selected?.id) return;
       model = mergeDiffPage(base, raw);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -47,6 +50,12 @@
       loading = false;
     }
   }
+
+  $effect(() => {
+    if (selected?.state !== "open") return;
+    const timer = setInterval(() => { if (!loading) void loadPage(true); }, 2000);
+    return () => clearInterval(timer);
+  });
 
   async function loadWorktrees(): Promise<void> {
     try {

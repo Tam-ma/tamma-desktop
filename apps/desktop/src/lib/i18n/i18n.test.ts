@@ -10,7 +10,11 @@ const keys = Object.keys(en) as MessageKey[];
 const PRODUCT_NAME_KEYS = new Set<string>(["chat.assistant", "tammaAi.title", "tammaAi.paid", "tammaAi.pill.paid"]);
 
 describe("EN / AR catalog parity (D6-6)", () => {
-  afterEach(() => i18n.setLocale("en"));
+  afterEach(() => {
+    i18n.setExperimental([]);
+    i18n.setLocale("en");
+    localStorage.clear();
+  });
 
   it("both catalogs define exactly the same keys", () => {
     expect(Object.keys(ar).sort()).toEqual(keys.slice().sort());
@@ -46,8 +50,23 @@ describe("EN / AR catalog parity (D6-6)", () => {
     expect(format("{".repeat(10_000))).toHaveLength(10_000);
   });
 
-  it("switches direction and lang on <html> live and persists the choice", () => {
-    const store = new I18nStore(localStorage);
+  it("hides Arabic and coerces a saved ar locale to English/LTR when the experimental flag is off", () => {
+    localStorage.setItem(LOCALE_STORAGE_KEY, "ar");
+    const store = new I18nStore(localStorage, []);
+    expect(store.arabicEnabled).toBe(false);
+    expect(store.availableLocales).toEqual(["en"]);
+    expect(store.locale).toBe("en");
+    expect(document.documentElement.dir).toBe("ltr");
+    expect(document.documentElement.lang).toBe("en");
+    store.setLocale("ar");
+    expect(store.locale).toBe("en");
+    expect(document.documentElement.dir).toBe("ltr");
+  });
+
+  it("switches direction and lang on <html> live and persists the choice when arabic experimental flag is on", () => {
+    const store = new I18nStore(localStorage, ["arabic"]);
+    expect(store.arabicEnabled).toBe(true);
+    expect(store.availableLocales).toEqual(["en", "ar"]);
     store.setLocale("ar");
     expect(document.documentElement.dir).toBe("rtl");
     expect(document.documentElement.lang).toBe("ar");

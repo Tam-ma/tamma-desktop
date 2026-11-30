@@ -96,14 +96,66 @@ impl CommandError {
     }
 }
 
+/// Parses enabled experimental flags from CLI arguments (`--experimental=a,b` or
+/// `--experimental a,b`) and an optional `TAMMA_EXPERIMENTAL` environment variable.
+/// Returns a sorted, deduplicated lowercase list.
+pub fn parse_experimental_flags<I, S>(args: I, env_val: Option<&str>) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut set = std::collections::BTreeSet::new();
+    let mut ingest = |raw: &str| {
+        for part in raw.split(',') {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                set.insert(trimmed);
+            }
+        }
+    };
+    if let Some(v) = env_val {
+        ingest(v);
+    }
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let a = arg.as_ref();
+        if let Some(rest) = a.strip_prefix("--experimental=") {
+            ingest(rest);
+        } else if a == "--experimental" {
+            if let Some(next) = iter.next() {
+                ingest(next.as_ref());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
 #[derive(Debug, Default)]
 pub struct BridgeState {
     pub(crate) check_requested: std::sync::atomic::AtomicBool,
     lifecycle: Mutex<Option<LifecycleState>>,
     close_behavior: Mutex<CloseBehavior>,
+    experimental: Vec<String>,
 }
 
 impl BridgeState {
+    pub fn from_env_and_args() -> Self {
+        let env_val = std::env::var("TAMMA_EXPERIMENTAL").ok();
+        let experimental = parse_experimental_flags(std::env::args().skip(1), env_val.as_deref());
+        Self {
+            experimental,
+            ..Self::default()
+        }
+    }
+
+    pub fn experimental(&self) -> &[String] {
+        &self.experimental
+    }
+
     pub fn lifecycle(&self) -> LifecycleState {
         self.lifecycle
             .lock()
@@ -210,6 +262,7 @@ pub struct ShellInfo {
     pub event_channel: &'static str,
     pub close_behavior: CloseBehavior,
     pub lifecycle: LifecycleState,
+    pub experimental: Vec<String>,
 }
 
 #[tauri::command]
@@ -220,6 +273,7 @@ pub fn shell_info(state: State<'_, BridgeState>) -> ShellInfo {
         event_channel: EVENT_CHANNEL,
         close_behavior: state.close_behavior(),
         lifecycle: state.lifecycle(),
+        experimental: state.experimental().to_vec(),
     }
 }
 
@@ -348,6 +402,32 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_experimental_flags_from_cli_and_env() {
+        assert!(parse_experimental_flags::<[&str; 0], _>([], None).is_empty());
+        assert_eq!(
+            parse_experimental_flags(["--experimental=arabic"], None),
+            vec!["arabic"]
+        );
+        assert_eq!(
+            parse_experimental_flags(["--other", "--experimental", " Arabic , foo "], None),
+            vec!["arabic", "foo"]
+        );
+        assert_eq!(
+            parse_experimental_flags::<[&str; 0], _>([], Some("arabic,beta,arabic")),
+            vec!["arabic", "beta"]
+        );
+        assert_eq!(
+            parse_experimental_flags(["--experimental=beta"], Some("arabic")),
+            vec!["arabic", "beta"]
+        );
+        // Reject invalid characters in flag tokens.
+        assert_eq!(
+            parse_experimental_flags(["--experimental=arabic,bad flag,../nope"], None),
+            vec!["arabic"]
+        );
+    }
 
     #[test]
     fn menu_ids_round_trip_and_are_unique() {

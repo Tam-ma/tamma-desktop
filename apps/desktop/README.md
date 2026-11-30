@@ -92,6 +92,21 @@ TAMMA_DESKTOP_LIVE_HOME=/tmp/td-live cargo test --manifest-path apps/desktop/src
 - Windows and Linux use the same quit flow when the last window closes. macOS normally keeps the app in the menu bar. Settings → General & Appearance includes **Keep running when the window is closed** for an explicit preference. Reopen Tamma from the tray, dock, or launcher.
 - The tray offers **Open Tamma**, **New workflow**, **Settings**, and **Quit Tamma**.
 
+## Experimental (developer) flags
+
+Unfinished features are gated behind launch flags and hidden from the UI by default. Pass a comma-separated list on the command line or via environment variable when starting the desktop app:
+
+```bash
+# Enable Arabic and right-to-left layout
+tamma-desktop --experimental=arabic
+# or
+TAMMA_EXPERIMENTAL=arabic pnpm --filter @tamma/desktop tauri dev
+```
+
+| Flag | Effect |
+|---|---|
+| `arabic` | Exposes Arabic (`ar`) and right-to-left layout in the language picker, status bar, and command palette. Without it, the app stays in English/LTR even if `"ar"` was previously saved. |
+
 ## Not in this slice (tracked follow-ups)
 
 - **Producers for richer events.** tammad does not emit `PROVIDER.*`, `TASK.ISSUE.SYNCED`, `LAWH.DECISION.PUBLISHED` or the other projected types yet. Until it does, those live panels show honest empty states.
