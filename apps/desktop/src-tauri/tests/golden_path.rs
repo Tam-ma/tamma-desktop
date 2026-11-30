@@ -144,8 +144,11 @@ async fn golden_path() {
                 host(&desktop,json!({"op":"provider_approval_respond","turn_id":tid,"request_id":events["pending_approvals"][0]["request"]["request_id"],"decision":"allow_once"})).await;
                 break;
             }
-            let run = call(&mut operator,"workflow.status",json!({"workflow_id":id})).await;
-            assert!(matches!(run["status"].as_str(),Some("running"|"waiting")), "workflow ended before Write permission: {run}");
+            let run = call(&mut operator, "workflow.status", json!({"workflow_id":id})).await;
+            assert!(
+                matches!(run["status"].as_str(), Some("running" | "waiting")),
+                "workflow ended before Write permission: {run}"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
@@ -159,7 +162,7 @@ async fn golden_path() {
     );
     progress("waiting for independent reviews");
     for round in 0..2 {
-        progress(&format!("waiting for review round {}", round+1));
+        progress(&format!("waiting for review round {}", round + 1));
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["action_key"], "document-type:review");
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
@@ -175,7 +178,7 @@ async fn golden_path() {
             round == 1
         );
         assert_eq!(git(&repo, &["rev-parse", "main"]), state["base_oid"]);
-        progress(&format!("accepting review round {}", round+1));
+        progress(&format!("accepting review round {}", round + 1));
         call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"})).await;
     }
 
