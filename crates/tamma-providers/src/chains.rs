@@ -4,8 +4,7 @@
 //! role, task type, phase). The most specific matching chain wins:
 //! project+role+phase → project+role → … → global default (see [`ChainScope::specificity`]).
 //! Each chain carries a [`SwitchPolicy`]: the automatic-switch mode, a preemptive threshold,
-//! `auto_return_on_recovery`, and the ToS-safe guard that refuses to auto-rotate between two
-//! consumer subscriptions of the same vendor.
+//! and return on recovery. Switching subscriptions within one company requires real exhaustion.
 //!
 //! [`evaluate`] is pure: given an [`Oracle`] over registry/usage/budget state it returns one
 //! [`CandidateDecision`] per entry with every exclusion reason, so a selection episode is fully
@@ -61,10 +60,6 @@ pub struct SwitchPolicy {
     /// Return to the higher-priority entry at the next safe boundary after verified recovery.
     #[serde(default = "d_true")]
     pub auto_return_on_recovery: bool,
-    /// Opt-in to automatic rotation across consumer subscriptions of one vendor (off by
-    /// default: ToS-safe cross-provider failover).
-    #[serde(default)]
-    pub allow_same_vendor_rotation: bool,
     #[serde(default = "d_trip")]
     pub transient_failures_to_trip: u32,
     #[serde(default = "d_window")]
@@ -79,7 +74,6 @@ impl Default for SwitchPolicy {
             mode: SwitchMode::default(),
             preemptive_threshold_pct: d_threshold(),
             auto_return_on_recovery: true,
-            allow_same_vendor_rotation: false,
             transient_failures_to_trip: d_trip(),
             transient_window_secs: d_window(),
             cooldown_secs: d_cooldown(),
@@ -333,7 +327,8 @@ pub enum Exclusion {
     BudgetDenied {
         detail: String,
     },
-    SameVendorRotation {
+    #[serde(alias = "same_vendor_rotation")]
+    ActiveSubscriptionHasQuota {
         vendor: String,
     },
     /// The turn carries a tool allowlist / turn budget this account's driver cannot enforce.
@@ -384,11 +379,19 @@ pub trait Oracle {
     }
 }
 
+pub(crate) fn sibling_subscriptions(a: &ProviderInstance, b: &ProviderInstance) -> bool {
+    a.instance_id != b.instance_id
+        && a.billing == Billing::Subscription
+        && b.billing == Billing::Subscription
+        && a.driver.vendor() == b.driver.vendor()
+}
+
 /// Context of an automatic switch away from `from` (enables the vendor guard).
 #[derive(Debug, Clone)]
 pub struct SwitchContext<'a> {
     pub from: &'a ProviderInstance,
     pub from_tier: Option<String>,
+    pub exhausted: bool,
 }
 
 /// Evaluates every chain entry (pure).
@@ -438,6 +441,7 @@ pub fn evaluate(
                             ex.push(Exclusion::RoleDenied { role: role.clone() });
                         }
                     }
+                    let mut ignore_threshold = false;
                     if let Some(sw) = switch {
                         if policy.mode == SwitchMode::AutoWithinTier && tier != sw.from_tier {
                             ex.push(Exclusion::TierIncompatible {
@@ -445,12 +449,10 @@ pub fn evaluate(
                                 actual: tier.clone(),
                             });
                         }
-                        let same_vendor_subs = sw.from.instance_id != inst.instance_id
-                            && sw.from.billing == Billing::Subscription
-                            && inst.billing == Billing::Subscription
-                            && sw.from.driver.vendor() == inst.driver.vendor();
-                        if same_vendor_subs && !policy.allow_same_vendor_rotation {
-                            ex.push(Exclusion::SameVendorRotation {
+                        let same_vendor_subs = sibling_subscriptions(sw.from, inst);
+                        ignore_threshold = same_vendor_subs && sw.exhausted;
+                        if same_vendor_subs && !sw.exhausted {
+                            ex.push(Exclusion::ActiveSubscriptionHasQuota {
                                 vendor: inst.driver.vendor(),
                             });
                         }
@@ -478,7 +480,8 @@ pub fn evaluate(
                         if let Some(pct) =
                             u.max_pct(oracle.limits(&e.instance_id), Some(&e.model), now)
                         {
-                            if pct >= policy.preemptive_threshold_pct
+                            if !ignore_threshold
+                                && pct >= policy.preemptive_threshold_pct
                                 && u.blocks(Some(&e.model)).is_none()
                             {
                                 ex.push(Exclusion::OverThreshold {
@@ -711,17 +714,18 @@ mod tests {
         let sw = SwitchContext {
             from,
             from_tier: Some("frontier".into()),
+            exhausted: false,
         };
         let req = RoutingRequest {
             task_type: Some("coding".into()),
             ..RoutingRequest::default()
         };
         let d = evaluate(&cfg, &c, &req, &o, Some(&sw));
-        // Same-vendor consumer rotation refused by default.
+        // Another subscription requires exhaustion on the active account.
         assert!(d[1]
             .exclusions
             .iter()
-            .any(|x| matches!(x, Exclusion::SameVendorRotation { .. })));
+            .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. })));
         // Role deny.
         assert!(d[2]
             .exclusions
@@ -736,7 +740,7 @@ mod tests {
         assert!(!d[4]
             .exclusions
             .iter()
-            .any(|x| matches!(x, Exclusion::SameVendorRotation { .. })));
+            .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. })));
         assert!(d[4]
             .exclusions
             .iter()

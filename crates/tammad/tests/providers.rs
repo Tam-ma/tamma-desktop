@@ -664,7 +664,7 @@ async fn idempotent_explicit_credit_redemption() {
 }
 
 #[tokio::test]
-async fn all_candidates_unavailable_suspension_and_manual_switch() {
+async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     let home = Home::new();
     let factory = ScriptedFactory::new();
     let daemon = start(&home, &factory).await;
@@ -679,11 +679,17 @@ async fn all_candidates_unavailable_suspension_and_manual_switch() {
         json!({"instance_id": "claude-personal", "driver": "claude"}),
     )
     .await;
+    register(
+        &mut c,
+        json!({"instance_id":"claude-third", "driver":"claude"}),
+    )
+    .await;
     c.call(
         "provider.routing.chain.set",
         json!({"chain": {"id": "solo", "entries": [
             {"instance_id": "claude-work", "model": "claude-opus-5-5"},
-            {"instance_id": "claude-personal", "model": "claude-opus-5-5"}
+            {"instance_id": "claude-personal", "model": "claude-opus-5-5"},
+            {"instance_id": "claude-third", "model": "claude-opus-5-5"}
         ], "policy": {"mode": "auto_any_in_chain"}}}),
     )
     .await
@@ -695,72 +701,89 @@ async fn all_candidates_unavailable_suspension_and_manual_switch() {
     assert_eq!(sim["dry_run"], true);
     assert_eq!(sim["selected"]["instance_id"], "claude-work");
 
-    let resets = now_ms() + 3_600_000;
+    let turn = || json!({"workflow_id": "wf-x", "input": "continue"});
+    let work = factory.account("claude-work");
+    let checked = now_ms();
+    work.set_probe(Ok(weekly(95.0, checked)));
+    c.call(
+        "provider.quota.probe",
+        json!({"instance_id": "claude-work"}),
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        let r = c.call("provider.turn.run", turn()).await.unwrap();
+        assert_eq!(r["selected"]["instance_id"], "claude-work");
+    }
+
+    work.fail_next_turn(ProviderError::quota(
+        "weekly",
+        WindowKind::Weekly,
+        Some(checked + 3_600_000),
+    ));
+    let r = c.call("provider.turn.run", turn()).await.unwrap();
+    assert_eq!(r["status"], "completed");
+    assert_eq!(r["selected"]["instance_id"], "claude-personal");
+    work.set_probe(Ok(weekly(10.0, now_ms() + 1000)));
+    let p = c
+        .call(
+            "provider.quota.probe",
+            json!({"instance_id": "claude-work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p["recovered"], true);
+    for _ in 0..3 {
+        let r = c.call("provider.turn.run", turn()).await.unwrap();
+        assert_eq!(r["selected"]["instance_id"], "claude-personal");
+    }
     factory
-        .account("claude-work")
+        .account("claude-personal")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(checked + 3_600_000),
+        ));
+    assert_eq!(
+        c.call("provider.turn.run", turn()).await.unwrap()["selected"]["instance_id"],
+        "claude-third"
+    );
+    let sel = c
+        .call(
+            "provider.routing.select",
+            json!({"workflow_id": "wf-x", "target_instance_id": "claude-work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sel["switch"]["reason"], "manual");
+    assert_eq!(
+        c.call("provider.turn.run", turn()).await.unwrap()["selected"]["instance_id"],
+        "claude-work"
+    );
+
+    work.set_probe(Ok(weekly(100.0, now_ms() + 2000)));
+    c.call(
+        "provider.quota.probe",
+        json!({"instance_id": "claude-work"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        c.call("provider.turn.run", turn()).await.unwrap()["selected"]["instance_id"],
+        "claude-third"
+    );
+    let resets = checked + 3_600_000;
+    factory
+        .account("claude-third")
         .fail_next_turn(ProviderError::quota(
             "weekly",
             WindowKind::Weekly,
             Some(resets),
         ));
-    let r = c
-        .call(
-            "provider.turn.run",
-            json!({"workflow_id": "wf-x", "task": "refactor", "input": "go"}),
-        )
-        .await
-        .unwrap();
-    // The only alternative is another consumer subscription of the same vendor: not automatic.
-    assert_eq!(r["status"], "suspended", "{r}");
-    let s = &r["suspension"];
-    assert_eq!(s["reason"], "all_candidates_unavailable");
-    assert_eq!(s["next_eligible_at_ms"], resets);
-    let detail = s["detail"].as_str().unwrap();
-    assert!(
-        detail.contains("quota exhausted (weekly)") && detail.contains("same-vendor"),
-        "{detail}"
-    );
-    assert!(detail.contains("Next eligible retry"));
-    assert_eq!(factory.account("claude-personal").counters().turns, 0);
-
-    // An explicit user-initiated switch is allowed.
-    let sel = c
-        .call(
-            "provider.routing.select",
-            json!({"workflow_id": "wf-x", "target_instance_id": "claude-personal"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sel["selected"]["instance_id"], "claude-personal");
-    assert_eq!(sel["switch"]["reason"], "manual");
-    let r = c
-        .call(
-            "provider.turn.run",
-            json!({"workflow_id": "wf-x", "task": "refactor", "input": "continue"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r["status"], "completed");
-    assert_eq!(r["selected"]["instance_id"], "claude-personal");
-    assert!(
-        r["handoff"].is_null(),
-        "no prior completed runs to hand off"
-    );
-
-    let events = all_events(&mut c).await;
-    let susp = of_type(&events, "PROVIDER_FAILOVER.CHAIN.EXHAUSTED");
-    assert_eq!(susp.len(), 1);
-    assert_eq!(susp[0]["payload"]["nextEligibleAt"], resets);
-    let ex = of_type(&events, "PROVIDER.QUOTA.EXHAUSTED");
-    assert_eq!(ex.len(), 1);
-    assert!(
-        ex[0]["payload"]["to"].is_null(),
-        "no replacement on suspension"
-    );
-    let sw = of_type(&events, "PROVIDER.FAILOVER.SWITCHED");
-    assert_eq!(sw.len(), 1);
-    assert_eq!(sw[0]["payload"]["reason"], "manual");
-    assert_eq!(sw[0]["payload"]["from"], "claude-work");
+    let r = c.call("provider.turn.run", turn()).await.unwrap();
+    assert_eq!(r["status"], "suspended");
+    assert_eq!(r["suspension"]["reason"], "all_candidates_unavailable");
+    assert_eq!(r["suspension"]["next_eligible_at_ms"], resets);
     daemon.shutdown().await;
 }
 
@@ -821,4 +844,46 @@ async fn desktop_settings_reach_dispatch_and_catalog() {
     let dial = c.call("governance.dial.get", json!({})).await.unwrap();
     assert_eq!(dial["value"], 87);
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn threshold_and_return_apply_to_other_companies_and_paid_keys() {
+    for driver in ["codex", "anthropicApi"] {
+        let home = Home::new();
+        let factory = ScriptedFactory::new();
+        let daemon = start(&home, &factory).await;
+        let mut c = client(&daemon).await;
+        for (id, kind) in [("first", "claude"), ("second", driver)] {
+            let mut params =
+                json!({"instance_id": id, "driver": kind, "models": ["claude-sonnet-5-5"]});
+            if kind == "anthropicApi" {
+                params["credential"] = json!({"source":"inline", "value":SECRET});
+            }
+            register(&mut c, params).await;
+        }
+        c.call(
+            "provider.routing.chain.set",
+            json!({"chain": {"id": "test", "entries": [
+                {"instance_id": "first", "model": "claude-sonnet-5-5"}, {"instance_id": "second", "model": "claude-sonnet-5-5"}
+            ]}}),
+        )
+        .await
+        .unwrap();
+        let turn = || json!({"workflow_id":"wf", "input":"go", "max_output_tokens":64});
+        assert_eq!(
+            c.call("provider.turn.run", turn()).await.unwrap()["selected"]["instance_id"],
+            "first"
+        );
+        for (pct, expected) in [(95.0, "second"), (10.0, "first")] {
+            factory
+                .account("first")
+                .set_probe(Ok(weekly(pct, now_ms())));
+            c.call("provider.quota.probe", json!({"instance_id": "first"}))
+                .await
+                .unwrap();
+            let r = c.call("provider.turn.run", turn()).await.unwrap();
+            assert_eq!(r["selected"]["instance_id"], expected, "{driver}: {r}");
+        }
+        daemon.shutdown().await;
+    }
 }

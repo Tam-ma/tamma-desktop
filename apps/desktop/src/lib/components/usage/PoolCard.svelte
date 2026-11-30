@@ -65,7 +65,7 @@
         {#if !compact || w.nextResetAt !== null}
           <p class="mt-1 text-[11px] text-faint" data-testid="next-reset">
             {#if w.nextResetAt !== null}
-              Next reset in {formatCountdown(w.nextResetAt - now)} · hands back {Math.round(w.nextRestorePct)}% of the pool
+              Next reset in {formatCountdown(w.nextResetAt - now)} · hands back {Math.round(w.nextRestorePct)}% of total capacity
             {:else if w.leftPct === null}
               No reading yet
             {:else}

@@ -214,8 +214,7 @@ impl DriverKind {
         }
     }
 
-    /// The commercial vendor behind the driver. Automatic failover never rotates between two
-    /// consumer subscriptions of the same vendor (ToS-safe cross-provider guard).
+    /// The commercial company behind the driver, shared by its subscription and API drivers.
     pub fn vendor(&self) -> String {
         match self {
             DriverKind::ClaudeAgent | DriverKind::AnthropicApi => "anthropic".into(),

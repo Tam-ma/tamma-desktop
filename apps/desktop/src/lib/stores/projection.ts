@@ -178,6 +178,11 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
     state.accounts.push(a);
   }
   a.provider = str(p, "provider") ?? a.provider;
+  if ("vendor" in p && "billing" in p) {
+    const company = p["billing"] === "subscription" && str(p, "vendor");
+    if (company) a.subscriptionCompany = company;
+    else delete a.subscriptionCompany;
+  }
   a.account = str(p, "account") ?? a.account;
   a.plan = str(p, "plan") ?? a.plan;
   a.status = oneOf(p["status"], ACCOUNT_STATUSES) ?? a.status;
@@ -488,7 +493,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!from || !to) return;
       setStatus(state, from, "standby");
       setStatus(state, to, "active");
-      failover(state, ev, from, to, oneOf(p["reason"], ["exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
+      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
       syncQuotaPill(state);
       return;
     }

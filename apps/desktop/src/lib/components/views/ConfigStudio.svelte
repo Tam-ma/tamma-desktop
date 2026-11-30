@@ -274,12 +274,12 @@
         </section>
 
         <section class="card p-4" aria-label="Model switching">
-          {@render sectionHead("Model switching", "How the router reacts when a subscription runs low.", "switching")}
+          {@render sectionHead("Model switching", i18n.t("routing.switchingScope"), "switching")}
           <Toggle label="Switch only between compatible models" hint="When switching providers, use models in the same group." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
           <Toggle label={i18n.t("routing.return")} hint="" checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
           <label class="mt-1 block">
             <span class="mb-1 flex items-center justify-between text-[13px]">{i18n.t("routing.threshold")} <span class="font-mono font-semibold tabular-nums">{draft.switching.failoverAtPct}%</span></span>
-            <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label="Failover threshold" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
+            <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label={i18n.t("routing.threshold")} class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
           </label>
         </section>
 

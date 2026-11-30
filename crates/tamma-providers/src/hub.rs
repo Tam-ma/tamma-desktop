@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::chains::{
-    evaluate, CandidateDecision, ChainConfig, Exclusion, ModelTier, Oracle, ProviderChain,
-    RoutingRequest, SwitchContext, SwitchMode,
+    evaluate, sibling_subscriptions, CandidateDecision, ChainConfig, Exclusion, ModelTier, Oracle,
+    ProviderChain, RoutingRequest, SwitchContext, SwitchMode,
 };
 use crate::clock::{rfc3339, Clock, SystemClock};
 use crate::cost::{format_usd, Attribution, Bucket, CostLedger, Micros, Period, PriceBook};
@@ -144,7 +144,8 @@ impl SwitchReason {
     /// The Desktop `FailoverReason` wire value.
     pub fn wire(self) -> &'static str {
         match self {
-            SwitchReason::Exhausted | SwitchReason::Preemptive => "exhausted",
+            SwitchReason::Exhausted => "exhausted",
+            SwitchReason::Preemptive => "preemptive",
             SwitchReason::Recovered => "recovered",
             SwitchReason::Manual => "manual",
             SwitchReason::Error => "error",
@@ -551,8 +552,8 @@ fn exclusion_label(e: &Exclusion) -> String {
         ),
         Exclusion::BudgetDenied { detail } => format!("budget veto: {detail}"),
         Exclusion::CircuitOpen { until_ms } => format!("cooling down until {}", rfc3339(*until_ms)),
-        Exclusion::SameVendorRotation { vendor } => {
-            format!("same-vendor ({vendor}) subscription rotation is not automatic")
+        Exclusion::ActiveSubscriptionHasQuota { vendor } => {
+            format!("the active {vendor} subscription has not reached its limit")
         }
         Exclusion::TierIncompatible { required, .. } => format!(
             "outside compatible tier {}",
@@ -693,6 +694,7 @@ impl HubState {
             "provider_instance_id": inst.instance_id,
             "accountId": inst.instance_id,
             "provider": inst.driver.display_provider(),
+            "vendor": inst.driver.vendor(),
             "account": label,
             "plan": inst.plan,
             "status": self.account_status(inst, now),
@@ -736,6 +738,30 @@ impl HubState {
             .get(id)
             .filter(|i| i.state != InstanceState::Removed)
             .map(|i| self.account_event(ev::QUOTA_UPDATED, i, now, json!({})))
+    }
+
+    /// A threshold can favor another company or a paid key. Within a company, only the
+    /// first runnable subscription account participates in that comparison.
+    fn preferred<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a CandidateDecision>,
+    ) -> Option<&'a CandidateDecision> {
+        let mut accounts = BTreeMap::new();
+        for candidate in candidates.filter(|d| d.hard_eligible()) {
+            let inst = self.registry.get(&candidate.instance_id)?;
+            if inst.billing == Billing::Subscription {
+                let first = accounts
+                    .entry(inst.driver.vendor())
+                    .or_insert(&inst.instance_id);
+                if *first != &inst.instance_id {
+                    continue;
+                }
+            }
+            if candidate.eligible {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
@@ -822,6 +848,10 @@ impl HubState {
                     Some(&SwitchContext {
                         from: fi,
                         from_tier: cur.tier.clone(),
+                        exhausted: curd
+                            .exclusions
+                            .iter()
+                            .any(|e| matches!(e, Exclusion::QuotaExhausted { .. })),
                     }),
                 ),
                 None => plain.clone(),
@@ -829,7 +859,7 @@ impl HubState {
             decisions = sw.clone();
             if curd.hard_eligible() {
                 let back = (via_failover && policy.auto_return_on_recovery)
-                    .then(|| sw.iter().find(|d| d.position < cur.position && d.eligible))
+                    .then(|| self.preferred(sw.iter().take(cur.position)))
                     .flatten();
                 if let Some(b) = back {
                     Outcome::Switched(SwitchInfo {
@@ -838,7 +868,7 @@ impl HubState {
                         reason: Some(SwitchReason::Recovered),
                     })
                 } else if !curd.eligible && auto {
-                    match sw.iter().find(|d| d.position != cur.position && d.eligible) {
+                    match self.preferred(sw.iter().filter(|d| d.position != cur.position)) {
                         Some(t) => Outcome::Switched(SwitchInfo {
                             from: Some(cur),
                             to: Some(sel_of(t)),
@@ -857,9 +887,21 @@ impl HubState {
                 }
             } else {
                 let reason = reason_from(&curd.exclusions);
-                let candidate = sw
-                    .iter()
-                    .find(|d| d.position != cur.position && d.eligible)
+                let from = self.registry.get(&cur.instance_id);
+                let sibling = |d: &CandidateDecision| {
+                    from.zip(self.registry.get(&d.instance_id))
+                        .is_some_and(|(a, b)| sibling_subscriptions(a, b))
+                };
+                // Advance through this company's accounts before revisiting a recovered one.
+                let advance = reason == SwitchReason::Exhausted
+                    && sw[cur.position + 1..]
+                        .iter()
+                        .any(|d| d.eligible && sibling(d));
+                let candidate = self
+                    .preferred(sw.iter().filter(|d| {
+                        d.position != cur.position
+                            && !(advance && d.position < cur.position && sibling(d))
+                    }))
                     .or_else(|| {
                         sw.iter()
                             .find(|d| d.position != cur.position && d.hard_eligible())
@@ -895,9 +937,8 @@ impl HubState {
                 }
             }
         } else {
-            match plain
-                .iter()
-                .find(|d| d.eligible)
+            match self
+                .preferred(plain.iter())
                 .or_else(|| plain.iter().find(|d| d.hard_eligible()))
             {
                 Some(d) => Outcome::Switched(SwitchInfo {
@@ -1238,7 +1279,21 @@ impl ProviderHub {
         let layout = ProfileLayout::new(config.providers_dir.clone())?;
         let state_path = config.providers_dir.join("state.json");
         let mut state: HubState = match std::fs::read(&state_path) {
-            Ok(b) => serde_json::from_slice(&b)?,
+            Ok(b) => {
+                let mut saved: Value = serde_json::from_slice(&b)?;
+                if let Some(chains) = saved
+                    .pointer_mut("/chains/chains")
+                    .and_then(Value::as_object_mut)
+                {
+                    for chain in chains.values_mut() {
+                        if let Some(policy) = chain.get_mut("policy").and_then(Value::as_object_mut)
+                        {
+                            policy.remove("allow_same_vendor_rotation");
+                        }
+                    }
+                }
+                serde_json::from_value(saved)?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HubState {
                 version: STATE_VERSION,
                 ..HubState::default()

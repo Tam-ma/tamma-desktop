@@ -97,7 +97,7 @@
       <li class="flex items-center gap-2 text-[11.5px]" data-kind={kind}>
         <span class="w-11 font-mono text-[10.5px] text-faint">{i18n.time(f.at)}</span>
         <span class="chip !h-5 text-[10px] {kind === 'recovered' ? 'text-ok' : kind === 'manual' ? 'text-accent-2' : 'text-warn'}">{i18n.t(`switcher.kind.${kind}`)}</span>
-        <span class="min-w-0 flex-1 truncate">{nameOf(f.from)} → {nameOf(f.to)}</span>
+        <span class="min-w-0 flex-1 truncate">{f.reason === "exhausted" ? i18n.t("switcher.limitReached", { from: nameOf(f.from), to: nameOf(f.to) }) : `${nameOf(f.from)} → ${nameOf(f.to)}`}</span>
         <span class="truncate text-muted">{f.task}</span>
       </li>
     {:else}
