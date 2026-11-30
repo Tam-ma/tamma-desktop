@@ -11,6 +11,8 @@
 //! their consistent head, then deliver deltas strictly by seq, recovering any missed hints from
 //! the store itself.
 
+mod notifications;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,6 +68,7 @@ const EXTRA_FEATURES: &[&str] = &[
 #[derive(Debug)]
 pub struct ServerState {
     pub(crate) decisions: Option<Arc<crate::decisions::DecisionService>>,
+    notice_cache: notifications::Cache,
     pub store: Store,
     pub state_root: StateRoot,
     pub started: Instant,
@@ -124,6 +127,7 @@ impl ServerState {
             super::provider_event_sink(store.clone()),
         ));
         ServerState {
+            notice_cache: Default::default(),
             decisions: None,
             store,
             state_root,
@@ -487,6 +491,7 @@ impl Conn {
             m if m == "daemon.activity"
                 || m == "daemon.status"
                 || m == "events.replay"
+                || m == "notification.decide"
                 || m == "command.submit"
                 || m.starts_with("worktree.")
                 || m.starts_with("pty.")
@@ -906,6 +911,7 @@ async fn dispatch(
                 "store": diag,
             }))
         }
+        "notification.decide" => notifications::dispatch(state, raw).await,
         "events.replay" => {
             let query: EventQuery = params(raw)?;
             let store = state.store.clone();

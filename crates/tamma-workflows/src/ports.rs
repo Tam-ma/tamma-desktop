@@ -243,18 +243,7 @@ impl HubAgent {
                 ..PortError::retryable(e.message)
             })?;
         if v["status"] != "completed" {
-            return Err(PortError {
-                reason: None,
-                message: v["error"]["message"]
-                    .as_str()
-                    .or_else(|| v["suspension"]["reason"].as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        format!("provider turn {}", v["status"].as_str().unwrap_or("failed"))
-                    }),
-                retryable: true,
-                outcome_unknown: v["reconcile_required"] == true,
-            });
+            return Err(crate::engine::provider_failure(&v));
         }
         Ok(v)
     }

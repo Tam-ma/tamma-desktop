@@ -14,6 +14,7 @@
 //! their ordered violations, which feed the next repair turn.
 
 mod clarity;
+pub(crate) mod review_triage;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -442,6 +443,19 @@ impl Workflows {
             Ok(())
         };
         self.tx(|tx| {
+            // A retry reservation authorizes exactly one further dispatch. If its reply
+            // was lost, op_output above is the only proof of completion.
+            let reserved: Option<String> = tx.query_row(
+                "SELECT response FROM receipts WHERE scope='workflow.failure.triage' AND command_id=?1",
+                [op_id], |r| r.get(0)).optional()?;
+            if let Some(reserved) = reserved {
+                let (digest, prior) = crate::service::receipt_lookup(tx,"workflow.failure.dispatch",op_id,&json!(op_id))?;
+                if prior.is_some() {
+                    let failure: Value = serde_json::from_str(&reserved)?;
+                    return Err(WorkflowError::coded(tamma_core::ErrorCode::Conflict, failure["code"].as_str().unwrap_or("WORKFLOW.STAGE.FAILED"), failure["message"].as_str().unwrap_or("Stage failed.")));
+                }
+                crate::service::receipt_store(tx,"workflow.failure.dispatch",op_id,&digest,&json!(true))?;
+            }
             op_dispatch(tx, op_id, run_id, kind, &now)?;
             review_status(tx, "running", "Review", None)
         })?;
@@ -452,7 +466,7 @@ impl Workflows {
                 code,
                 format!("{kind} turn failed: {}", e.message),
             )
-            .with_data(json!({"code": code, "retryable": e.retryable, "op_id": op_id}))
+            .with_data(json!({"code": code, "retryable": e.retryable, "outcome_unknown": e.outcome_unknown, "op_id": op_id}))
         });
         let output = match output {
             Ok(output) => output,
@@ -768,7 +782,53 @@ impl Workflows {
                 _ => verdicts.push(None),
             }
         }
-        let verdict = aggregate(&verdicts);
+        let mut verdict = aggregate(&verdicts);
+        let mut triage_operations = Vec::new();
+        if matches!(verdict, Verdict::Approve | Verdict::RequestChanges) {
+            let prior = run
+                .last_review_id
+                .as_deref()
+                .map(|id| self.read(|c| require_document(c, id)))
+                .transpose()?;
+            let mut repeat = false;
+            let panel = bodies.len() > 1;
+            for (i, body) in bodies.iter_mut().enumerate() {
+                let prior = prior.as_ref().map(|d| {
+                    let mut previous = d.envelope.body.clone();
+                    if panel {
+                        let prefix = format!("r{}-", i + 1);
+                        if let Some(issues) = previous["issues"].as_array_mut() {
+                            issues.retain_mut(|issue| {
+                                if let Some(id) =
+                                    issue["id"].as_str().and_then(|id| id.strip_prefix(&prefix))
+                                {
+                                    issue["id"] = json!(id);
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                    }
+                    previous
+                });
+                repeat |= review_triage::needs_round(
+                    self.cfg.ports.decisions.as_ref(),
+                    || {
+                        let operation = uuid::Uuid::now_v7();
+                        triage_operations.push(operation);
+                        Some(operation)
+                    },
+                    body,
+                    prior.as_ref(),
+                );
+            }
+            verdict = if repeat {
+                Verdict::RequestChanges
+            } else {
+                Verdict::Approve
+            };
+        }
         let now = self.now();
         self.tx(|tx| {
             if verdict == Verdict::Undecidable {
@@ -839,12 +899,17 @@ impl Workflows {
                 None,
                 &now,
             )?;
+            let mut review_event =
+                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers, "projectId": ctx.project_id});
+            if !triage_operations.is_empty() {
+                review_event["triage_operation_ids"] = json!(triage_operations);
+            }
             emit_doc(
                 tx,
                 "DOCUMENT.REVIEW.RECORDED",
                 &env,
                 DocumentState::Validated,
-                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers, "projectId":ctx.project_id}),
+                review_event,
             )?;
             run.last_review_id = Some(env.document_id.clone());
             match verdict {
