@@ -1939,9 +1939,10 @@ impl Workflows {
             .as_ref()
             .ok_or_else(|| WorkflowError::conflict("Missing reviewed tree"))?
             .tree;
-        let title = plan
-            .pointer("/tasks/0/title")
-            .and_then(Value::as_str)
+        let title = [&wf.params["title"], &plan["summary"], &wf.params["brief"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|text| !text.trim().is_empty())
             .unwrap_or("the reviewed plan");
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
         let subject = match title
