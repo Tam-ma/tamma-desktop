@@ -64,9 +64,9 @@ describe("Wave 14C Tamma AI panel", () => {
     const spy = vi.spyOn(daemon, "request");
     render(TammaAiPanel);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "free_basic_local"));
-    expect(screen.getByRole("radio", { name: "Free — Basic Local Orchestrator" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("$0 cloud usage");
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not connected (Free mode)");
+    expect(screen.getByRole("radio", { name: "Basic Local Orchestrator" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("runs locally with your own provider accounts");
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not connected (Local mode)");
     expect(screen.getByTestId("tamma-ai-device")).toHaveTextContent("dev-demo0c0ffee");
     expect(screen.queryByTestId("tamma-ai-register")).toBeNull();
 
@@ -109,7 +109,7 @@ describe("Wave 14C Tamma AI panel", () => {
   it("renders in Arabic (RTL) with translated mode labels", async () => {
     i18n.setLocale("ar");
     render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByRole("radio", { name: "مجاني — المنسّق المحلي الأساسي" })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("radio", { name: "المنسّق المحلي الأساسي" })).toBeInTheDocument());
     expect(document.documentElement.dir).toBe("rtl");
     i18n.setLocale("en");
   });
@@ -117,7 +117,7 @@ describe("Wave 14C Tamma AI panel", () => {
   it("shows the mode pill in the status bar and opens preferences", async () => {
     render(StatusBar);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-pill")).toHaveAttribute("data-mode", "free_basic_local"));
-    expect(screen.getByTestId("tamma-ai-pill")).toHaveTextContent("Free");
-    expect(screen.getByRole("button", { name: /Orchestration mode: Free/ })).toBeInTheDocument();
+    expect(screen.getByTestId("tamma-ai-pill")).toHaveTextContent("Local");
+    expect(screen.getByRole("button", { name: /Orchestration mode: Local/ })).toBeInTheDocument();
   });
 });
