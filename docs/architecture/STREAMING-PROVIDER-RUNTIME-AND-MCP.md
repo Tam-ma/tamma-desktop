@@ -90,7 +90,7 @@ This file indirection prevents credential exposure in process arguments. Codex `
 
 ### Result safety and injection helper
 
-Results are scrubbed: credential-shaped keys (`*token*`, `*secret*`, `*password*`, `*credential*`, `api_key`, …) are replaced, and string values go through the shared redactor. Pretty-printed tool result text is bounded to 256 KiB. `tamma_thread_messages` additionally caps message bodies at 32,768 bytes, attempt outputs at 4,096 bytes, and its accumulated serialized page at 192 KiB; wait output is capped at 8,192 bytes. Daemon failures become tool errors formatted as `rpc error <number>: <message>`; the bridge does not forward the daemon error's `data` object, including stable `data.code` and rate-limit `retry_after_ms`.
+Results are scrubbed: credential-shaped keys (`*token*`, `*secret*`, `*password*`, `*credential*`, `api_key`, …) are replaced, and string values go through the shared redactor. Pretty-printed tool result text is bounded to 256 KiB. `tamma_thread_messages` additionally caps message bodies at 32,768 bytes, attempt outputs at 4,096 bytes, and its accumulated serialized page at 192 KiB; wait output is capped at 8,192 bytes. Daemon failures become tool errors whose text is `{"error": {"code", "message", "retry_after_ms"}}` (`rpc_error_text`): only the stable `data.code` and `retry_after_ms` are forwarded from the daemon error's `data`, so agents can branch on the code and back off correctly.
 
 `tamma_mcp::tamma_mcp_spec(tamma_exe, home, policy)` builds the `McpServerSpec` (`tamma --home <home> --no-bootstrap mcp [--tools …]`) for a `DriverContext` or `TurnRequest`.
 

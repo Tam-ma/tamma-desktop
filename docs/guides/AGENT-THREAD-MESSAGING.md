@@ -296,7 +296,7 @@ tamma config resolve --section agents
 |---|---|
 | Message size | `text` must contain 1–32,768 bytes after the daemon trims surrounding whitespace. |
 | Hop depth | A send may have hop 1 through 8. A send that would reach hop 9 fails with `AGENT_HOP_LIMIT`. |
-| Send rate | At most 30 sends per sender thread in a rolling 10-minute window. The next send fails with `AGENT_RATE_LIMITED`; daemon error data includes `retry_after_ms`, but MCP error text does not forward it. |
+| Send rate | At most 30 sends per sender thread in a rolling 10-minute window. The next send fails with `AGENT_RATE_LIMITED` and includes `retry_after_ms`. |
 | Wait deadline | 1,000–600,000 ms; default 120,000 ms. The MCP IPC deadline adds 10 seconds to the requested wait. |
 | Agent credential | 256 random bits. The daemon stores only its SHA-256 hash. It expires after 6 hours (21,600 seconds) and is revoked when the attempt leaves the running state. |
 | Credential transport | The credential is written to a fresh private MCP config under the provider profile's `run/` directory. The file is `0600` on Unix and is deleted after the provider dispatch. |
@@ -311,7 +311,13 @@ Tool results are scrubbed for credential-shaped fields and secret-looking string
 
 ## Errors and what to do
 
-At the daemon RPC layer, messaging conflicts use JSON-RPC code `-32010` and carry a stable code in `data.code`. The current MCP bridge returns daemon failures as tool results with `isError: true`, but formats them as `rpc error <number>: <message>` without the `data` object. Use the stable code when calling the daemon directly. Over MCP, use the numeric code and message text shown below.
+At the daemon RPC layer, messaging conflicts use JSON-RPC code `-32010` and carry a stable code in `data.code`. Over MCP, a daemon failure comes back as a tool result with `isError: true` whose text is JSON:
+
+```json
+{"error": {"code": "AGENT_RATE_LIMITED", "message": "agent send rate exceeded", "retry_after_ms": 41250}}
+```
+
+`code` is present when the daemon supplies a stable code, and `retry_after_ms` only for rate limits. No other `data` fields are forwarded. Branch on `code`, not on the message text.
 
 | Daemon `data.code` | Daemon message and meaning | What to do |
 |---|---|---|
@@ -320,7 +326,7 @@ At the daemon RPC layer, messaging conflicts use JSON-RPC code `-32010` and carr
 | `AGENT_SELF_SEND` | `cannot send to own thread`. | Send to a different thread or continue the work locally. |
 | `AGENT_SELF_WAIT` | `cannot wait on own thread`. | Remove the wait; waiting on yourself cannot produce a result. |
 | `AGENT_HOP_LIMIT` | `agent message exceeds hop limit`: the message would exceed hop 8. | Stop the forwarding chain. Summarize the state and ask the user or another thread to take the next explicit action. |
-| `AGENT_RATE_LIMITED` | `agent send rate exceeded`: the sender already made 30 sends in the rolling 10-minute window. | Daemon callers can wait for `retry_after_ms` in `data`. MCP does not forward that field, so do not retry immediately or start a tight retry loop. |
+| `AGENT_RATE_LIMITED` | `agent send rate exceeded`: the sender already made 30 sends in the rolling 10-minute window. | Wait at least `retry_after_ms` before sending again. Do not start a tight retry loop. |
 | `AGENT_MESSAGE_NEEDS_APPROVAL` | `cross-project messaging requires approval`: governance did not return `automated`. | Keep the work in one project or ask the user to resolve the governance policy. The send was not queued for later approval. |
 | `THREAD.TERMINAL` | ``thread is `<state>`; fork it to continue``: the target is `completed`, `failed`, or `cancelled`. | Choose a live thread or fork the terminal thread before sending more work. |
 | `THREAD.CANCEL_FENCED` | `the thread's subtree was cancelled`. | Choose a thread outside that cancelled subtree. |

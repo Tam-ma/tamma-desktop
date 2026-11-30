@@ -699,7 +699,8 @@ impl ControlPlane for DaemonControlPlane {
                 }
                 Err(e) if e.rpc().is_some() => {
                     self.client = Some(client);
-                    return Err(e.to_string());
+                    let rpc = e.rpc().expect("checked above");
+                    return Err(rpc_error_text(&rpc.message, rpc.data.as_ref()));
                 }
                 Err(e) if attempt == 1 || matches!(method, "thread.send" | "thread.wait") => {
                     return Err(format!("tammad connection failed: {e}"))
@@ -710,6 +711,24 @@ impl ControlPlane for DaemonControlPlane {
         }
         Err("tammad connection failed".into())
     }
+}
+
+/// Client-facing text for a daemon JSON-RPC error. Agents need the stable machine code
+/// (`data.code`, e.g. `AGENT_RATE_LIMITED`) and `retry_after_ms` to react correctly, so those
+/// two fields, and only those, are forwarded from `data` alongside the message.
+pub fn rpc_error_text(message: &str, data: Option<&Value>) -> String {
+    let mut err = Map::new();
+    if let Some(code) = data.and_then(|d| d.get("code")).and_then(Value::as_str) {
+        err.insert("code".into(), json!(code));
+    }
+    err.insert("message".into(), json!(message));
+    if let Some(ms) = data
+        .and_then(|d| d.get("retry_after_ms"))
+        .and_then(Value::as_u64)
+    {
+        err.insert("retry_after_ms".into(), json!(ms));
+    }
+    json!({ "error": err }).to_string()
 }
 
 /// Runs the server on this process's stdio against the daemon of `root`.
@@ -766,6 +785,18 @@ mod tests {
         );
         assert_eq!(v["nested"][0]["has_credential"], true, "booleans are kept");
         assert_eq!(v["nested"][0]["note"], "fine");
+    }
+
+    #[test]
+    fn rpc_errors_forward_only_code_message_and_retry() {
+        let data = json!({"code": "AGENT_RATE_LIMITED", "retry_after_ms": 1500, "internal": "x"});
+        let v: Value = serde_json::from_str(&rpc_error_text("slow down", Some(&data))).unwrap();
+        assert_eq!(
+            v,
+            json!({"error": {"code": "AGENT_RATE_LIMITED", "message": "slow down", "retry_after_ms": 1500}})
+        );
+        let bare: Value = serde_json::from_str(&rpc_error_text("nope", None)).unwrap();
+        assert_eq!(bare, json!({"error": {"message": "nope"}}));
     }
 
     #[test]
