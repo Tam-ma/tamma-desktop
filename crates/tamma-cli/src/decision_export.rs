@@ -51,11 +51,12 @@ fn options(point: &str) -> Result<&'static [&'static str], CliError> {
 fn reason(value: &Value) -> Value {
     match value.as_str() {
         Some(
-            code @ ("flag_off" | "point_off" | "no_consent" | "missing_key" | "oversize_state"
-            | "oversize_request" | "invalid_response" | "invalid_point" | "deadline"
-            | "unauthorized" | "invalid_request" | "http_error" | "rate_limited"
-            | "overloaded" | "transport_error" | "no_opinion" | "no_candidate"
-            | "below_threshold" | "missing_threshold"),
+            code @ ("flag_off" | "point_off" | "consent_required" | "ledger_unavailable"
+            | "offline" | "missing_key" | "oversize_state" | "oversize_request"
+            | "invalid_response" | "invalid_point" | "deadline" | "unauthorized"
+            | "invalid_request" | "http_error" | "rate_limited" | "overloaded"
+            | "transport_error" | "no_opinion" | "no_candidate" | "below_threshold"
+            | "missing_threshold"),
         ) => json!(code),
         None if value.is_null() => Value::Null,
         _ => json!("other"),

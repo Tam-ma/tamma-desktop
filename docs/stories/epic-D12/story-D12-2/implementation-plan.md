@@ -20,7 +20,7 @@ Run the existing desktop-to-daemon suite with `cargo test --manifest-path apps/d
 
 ## Ownership and dependencies
 
-Own the eval directory, script, its unit tests and the cross-point daemon test. Depend on D12-1 for emission and on each hook for complete live coverage. Do not patch runtime call sites, transport fixtures or UI. Use the [shared contract](../CONTRACT.md) and [merge plan](../PARALLEL-PLAN.md).
+Own the eval directory, script, its unit tests and the cross-point daemon test. Depend on D12-1 for emission and on each hook for complete live coverage. Do not patch runtime call sites, transport fixtures or UI. Use the [shared contract](https://github.com/Tam-ma/tamma-desktop/blob/docs/d12-implementation-plans/docs/stories/epic-D12/CONTRACT.md) and [merge plan](https://github.com/Tam-ma/tamma-desktop/blob/docs/d12-implementation-plans/docs/stories/epic-D12/PARALLEL-PLAN.md).
 
 ## Risks
 

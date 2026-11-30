@@ -35,6 +35,7 @@
       "observed": 0,
       "paired": 0,
       "permutations": 0,
+      "unmapped_predictions": 0,
       "vendor_latency_ms": {
         "p50": null,
         "p95": null
@@ -64,6 +65,7 @@
       "observed": 0,
       "paired": 0,
       "permutations": 0,
+      "unmapped_predictions": 0,
       "vendor_latency_ms": {
         "p50": null,
         "p95": null
@@ -93,6 +95,7 @@
       "observed": 0,
       "paired": 0,
       "permutations": 0,
+      "unmapped_predictions": 0,
       "vendor_latency_ms": {
         "p50": null,
         "p95": null
@@ -122,6 +125,7 @@
       "observed": 0,
       "paired": 0,
       "permutations": 0,
+      "unmapped_predictions": 0,
       "vendor_latency_ms": {
         "p50": null,
         "p95": null
@@ -151,6 +155,7 @@
       "observed": 0,
       "paired": 0,
       "permutations": 0,
+      "unmapped_predictions": 0,
       "vendor_latency_ms": {
         "p50": null,
         "p95": null
@@ -180,6 +185,7 @@
       "observed": 0,
       "paired": 0,
       "permutations": 0,
+      "unmapped_predictions": 0,
       "vendor_latency_ms": {
         "p50": null,
         "p95": null
@@ -209,6 +215,7 @@
       "observed": 0,
       "paired": 0,
       "permutations": 0,
+      "unmapped_predictions": 0,
       "vendor_latency_ms": {
         "p50": null,
         "p95": null

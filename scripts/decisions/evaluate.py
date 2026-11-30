@@ -69,10 +69,20 @@ def calibrate(rows):
             selected = [r for r in examples if r["probability"] >= cutoff]
             if sum(r["outcome"] == action for r in selected) / len(selected) < 0.9:
                 continue
-            held = [r for r in rows if r["split"] == "heldout" and r["action"] == action
-                    and r["probability"] >= cutoff and r["outcome"] is not None]
-            actions[action] = dict(cutoff=cutoff, tune_n=len(selected), heldout_n=len(held),
-                                   heldout_correct=sum(r["outcome"] == action for r in held))
+            held = [
+                r
+                for r in rows
+                if r["split"] == "heldout"
+                and r["action"] == action
+                and r["probability"] >= cutoff
+                and r["outcome"] is not None
+            ]
+            actions[action] = dict(
+                cutoff=cutoff,
+                tune_n=len(selected),
+                heldout_n=len(held),
+                heldout_correct=sum(r["outcome"] == action for r in held),
+            )
             break
     return actions
 
@@ -82,7 +92,10 @@ def evaluate(manifest, cases, pages):
     splits = {}
     for run in runs.values():
         split = run["split"]
-        if split not in ("tune", "heldout") or splits.setdefault(run["project"], split) != split:
+        if (
+            split not in ("tune", "heldout")
+            or splits.setdefault(run["project"], split) != split
+        ):
             raise ValueError("invalid split or project leaks across partitions")
 
     events = {}
@@ -101,8 +114,10 @@ def evaluate(manifest, cases, pages):
         seen.add(operation)
         if case["generation"] < 0 or case["schema"] != manifest["schema"]:
             raise ValueError("invalid generation or schema revision")
-        if any(a is not None and a not in case["options"]
-               for a in (case["baseline"], case["outcome"])):
+        if any(
+            a is not None and a not in case["options"]
+            for a in (case["baseline"], case["outcome"])
+        ):
             raise ValueError("unknown baseline or outcome action")
         run = runs[case["run"]]
         event = events.pop(operation, None)
@@ -110,8 +125,15 @@ def evaluate(manifest, cases, pages):
             raise ValueError("operation joined to the wrong point")
         by_point[case["point"]].append((case, run, event))
 
-    report = dict(dataset=manifest["revision"], schema=manifest["schema"], model=manifest["model"],
-                  source=manifest["source"], unmatched_events=len(events), points={}, runs={})
+    report = dict(
+        dataset=manifest["revision"],
+        schema=manifest["schema"],
+        model=manifest["model"],
+        source=manifest["source"],
+        unmatched_events=len(events),
+        points={},
+        runs={},
+    )
     tokens = Counter()
     measured = manifest["source"] == "observe-export"
     vendor_ms, fallback_ms = [], []
@@ -135,7 +157,17 @@ def evaluate(manifest, cases, pages):
             if measured and p["model"] == manifest["model"]:
                 point_vendor_ms.append(p["latency_ms"])
                 vendor_ms.append(p["latency_ms"])
-            if measured and p["fallback_reason"]:
+            if measured and p["fallback_reason"] in {
+                "deadline",
+                "overloaded",
+                "rate_limited",
+                "invalid_response",
+                "http_error",
+                "unauthorized",
+                "invalid_request",
+                "transport_error",
+                "offline",
+            }:
                 fallback_ms.append(p["latency_ms"])
             if p["fallback_reason"]:
                 reasons[p["fallback_reason"]] += 1
@@ -148,63 +180,119 @@ def evaluate(manifest, cases, pages):
                 matching.append(case["baseline"] == action)
             if p["model"] != manifest["model"]:
                 continue
-            rows.append(dict(**prediction, split=run["split"], outcome=case["outcome"],
-                             baseline=case["baseline"]))
+            rows.append(
+                dict(
+                    **prediction,
+                    split=run["split"],
+                    outcome=case["outcome"],
+                    baseline=case["baseline"],
+                )
+            )
             if run["split"] == "heldout":
                 seeds = set()
                 for trial in case.get("permutations", []):
                     q = trial["question"]
                     order = trial["order"]
-                    if (trial["seed"] in seeds or not order or
-                            sorted(order) != sorted(p["option_order"][q]) or
-                            trial["choice"] not in order or trial["action"] not in case["options"]):
+                    if (
+                        trial["seed"] in seeds
+                        or not order
+                        or sorted(order) != sorted(p["option_order"][q])
+                        or trial["choice"] not in order
+                        or trial["action"] not in case["options"]
+                    ):
                         raise ValueError("invalid recorded permutation")
                     seeds.add(trial["seed"])
                     bias_n += 1
                     first += trial["choice"] == order[0]
                     flips += trial["action"] != action
-        held = [r for r in rows if r["split"] == "heldout" and r["baseline"] is not None]
+        held = [
+            r for r in rows if r["split"] == "heldout" and r["baseline"] is not None
+        ]
         report["points"][point] = dict(
-            eligible=len(samples), observed=observed, missing_evaluations=len(samples)-observed,
-            coverage=percent(latency, len(samples)), missing_baselines=sum(
-                c["baseline"] is None for c, _, _ in samples),
+            eligible=len(samples),
+            observed=observed,
+            missing_evaluations=len(samples) - observed,
+            coverage=percent(latency, len(samples)),
+            missing_baselines=sum(c["baseline"] is None for c, _, _ in samples),
             missing_outcomes=sum(c["outcome"] is None for c, _, _ in samples),
-            abstentions=sum(event is not None and not case.get("candidate")
-                            for case, _, event in samples),
-            paired=len(matching), agreement=sum(matching)/len(matching) if matching else None,
-            heldout_paired=len(held), heldout_agreement=(
-                sum(r["action"] == r["baseline"] for r in held)/len(held) if held else None),
-            confusion=dict(confusion), fallbacks=dict(reasons),
-            latency_ms=dict(p50=quantile(latency, .50), p95=quantile(latency, .95)),
-            vendor_latency_ms=dict(p50=quantile(point_vendor_ms, .5), p95=quantile(point_vendor_ms, .95)),
-            input_tokens=total_tokens, cost_usd=total_tokens*RATE,
-            fitted_cutoffs=calibrate(rows), permutations=bias_n, action_flips=flips,
-            first_position_rate=first/bias_n if bias_n else None)
+            abstentions=sum(
+                event is not None and not event["payload"]["answers"]
+                for case, _, event in samples
+            ),
+            unmapped_predictions=sum(
+                event is not None
+                and bool(event["payload"]["answers"])
+                and not case.get("candidate")
+                for case, _, event in samples
+            ),
+            paired=len(matching),
+            agreement=sum(matching) / len(matching) if matching else None,
+            heldout_paired=len(held),
+            heldout_agreement=(
+                sum(r["action"] == r["baseline"] for r in held) / len(held)
+                if held
+                else None
+            ),
+            confusion=dict(confusion),
+            fallbacks=dict(reasons),
+            latency_ms=dict(p50=quantile(latency, 0.50), p95=quantile(latency, 0.95)),
+            vendor_latency_ms=dict(
+                p50=quantile(point_vendor_ms, 0.5), p95=quantile(point_vendor_ms, 0.95)
+            ),
+            input_tokens=total_tokens,
+            cost_usd=total_tokens * RATE,
+            fitted_cutoffs=calibrate(rows),
+            permutations=bias_n,
+            action_flips=flips,
+            first_position_rate=first / bias_n if bias_n else None,
+        )
     for key, run in runs.items():
         paired = run.get("paired_demo")
-        report["runs"][key] = dict(cost_usd=tokens[key]*RATE,
-            turns_saved=paired["off_turns"]-paired["act_turns"] if paired else None,
-            paired_demo=paired)
+        report["runs"][key] = dict(
+            cost_usd=tokens[key] * RATE,
+            turns_saved=paired["off_turns"] - paired["act_turns"] if paired else None,
+            paired_demo=paired,
+        )
     pairs = [r["paired_demo"] for r in report["runs"].values() if r["paired_demo"]]
-    complete = measured and not events and all(r["observed"] == r["eligible"]
-                                               for r in report["points"].values())
+    complete = (
+        measured
+        and not events
+        and all(run.get("complete_run") is True for run in runs.values())
+        and all(r["observed"] == r["eligible"] for r in report["points"].values())
+    )
+
     def gate(condition, available):
         return ("pass" if condition else "fail") if available else "pending"
+
     report["gates"] = {
-        "vendor_p95_under_1s": gate(bool(vendor_ms) and quantile(vendor_ms, .95) < 1000, vendor_ms),
-        "fallback_within_1500ms": gate(all(ms <= 1500 for ms in fallback_ms), fallback_ms),
-        "cost_under_cent_per_run": gate(all(r["cost_usd"] < .01 for r in report["runs"].values()),
-                                        complete and vendor_ms),
-        "three_turns_saved": gate(all(p["off_turns"] - p["act_turns"] >= 3 for p in pairs),
-                                  measured and pairs),
-        "outcome_quality": gate(all(p["act_failed"] <= p["off_failed"] and
-                                    p["act_review_rounds"] <= p["off_review_rounds"] for p in pairs),
-                                measured and pairs),
+        "vendor_p95_under_1s": gate(
+            bool(vendor_ms) and quantile(vendor_ms, 0.95) < 1000, vendor_ms
+        ),
+        "fallback_within_1500ms": gate(
+            all(ms <= 1500 for ms in fallback_ms), fallback_ms
+        ),
+        "cost_under_cent_per_run": gate(
+            all(r["cost_usd"] < 0.01 for r in report["runs"].values()),
+            complete and vendor_ms,
+        ),
+        "three_turns_saved": gate(
+            all(p["off_turns"] - p["act_turns"] >= 3 for p in pairs), measured and pairs
+        ),
+        "outcome_quality": gate(
+            all(
+                p["act_failed"] <= p["off_failed"]
+                and p["act_review_rounds"] <= p["off_review_rounds"]
+                for p in pairs
+            ),
+            measured and pairs,
+        ),
     }
     for point in ("P1", "P2"):
         agreement = report["points"][point]["heldout_agreement"]
         report["gates"][point + "_heldout_agreement"] = gate(
-            agreement is not None and agreement >= .9, measured and agreement is not None)
+            agreement is not None and agreement >= 0.9,
+            measured and agreement is not None,
+        )
     return report
 
 
@@ -212,16 +300,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", nargs="?", type=Path, default=DEFAULT)
     args = parser.parse_args()
+
     def read(name):
         return json.loads((args.dataset / name).read_text(encoding="utf-8"))
+
     if args.dataset.is_file():
         bundle = json.loads(args.dataset.read_text(encoding="utf-8"))
         bundle = bundle.get("dataset", bundle)
         report = evaluate(bundle["manifest"], bundle["cases"], bundle["pages"])
     else:
         report = evaluate(read("manifest.json"), read("cases.json"), read("pages.json"))
-    print(json.dumps(report,
-                     indent=2, sort_keys=True, allow_nan=False))
+    print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
 
 
 if __name__ == "__main__":
