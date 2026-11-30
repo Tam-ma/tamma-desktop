@@ -397,6 +397,7 @@ export interface UsageMeter {
 }
 
 export interface ProviderAccount {
+  subscriptionCompany?: string;
   id: string;
   provider: string;
   account: string;
@@ -418,7 +419,7 @@ export interface ModelTier {
   models: string[];
 }
 
-export type FailoverReason = "exhausted" | "recovered" | "manual" | "error";
+export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error";
 
 export interface FailoverEntry {
   id: string;

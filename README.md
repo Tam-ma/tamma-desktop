@@ -2,7 +2,7 @@
 
 > **Single-machine autonomous development workstation — CLI Mode, Native Desktop Mode, and Mobile Remote Companion.**
 
-TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-ma/tamma`)](https://github.com/Tam-ma/tamma) so that **Tamma** operates as a pure multi-tenant SaaS platform while **TammaDesktop** delivers Tamma's complete autonomous engineering engine locally on a single machine — unlocking **personal AI subscriptions & multi-account provider rotation** (Claude Max/Pro, ChatGPT Plus/Pro Codex, Antigravity, Kimi Code, GLM Agent, Cursor CLI, OpenCode, Gemini CLI, Pi, plus BYOK API keys) that cannot run in a multi-tenant cloud SaaS.
+TammaDesktop is the standalone, single-user product split out from [Tamma (`Tam-ma/tamma`)](https://github.com/Tam-ma/tamma) so that **Tamma** operates as a pure multi-tenant SaaS platform while **TammaDesktop** delivers Tamma's complete autonomous engineering engine locally on a single machine — unlocking **personal AI subscriptions & ordered provider accounts** (Claude Max/Pro, ChatGPT Plus/Pro Codex, Antigravity, Kimi Code, GLM Agent, Cursor CLI, OpenCode, Gemini CLI, Pi, plus BYOK API keys) that cannot run in a multi-tenant cloud SaaS.
 
 ![Tamma Desktop Quiet Studio 4-zone workspace](docs/media/workspace-dark.png)
 
