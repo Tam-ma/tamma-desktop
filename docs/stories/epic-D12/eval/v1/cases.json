@@ -1,0 +1,36 @@
+[
+  {
+    "point": "P3",
+    "run": "historical-1",
+    "phase": "research",
+    "generation": 0,
+    "schema": "d12-v1",
+    "operation_id": "historical-research",
+    "state": {
+      "plan_summary": "research stage"
+    },
+    "options": [
+      "small",
+      "large"
+    ],
+    "baseline": "large",
+    "outcome": null
+  },
+  {
+    "point": "P3",
+    "run": "historical-1",
+    "phase": "clarity",
+    "generation": 0,
+    "schema": "d12-v1",
+    "operation_id": "historical-clarity",
+    "state": {
+      "plan_summary": "clarity stage"
+    },
+    "options": [
+      "small",
+      "large"
+    ],
+    "baseline": "large",
+    "outcome": null
+  }
+]
