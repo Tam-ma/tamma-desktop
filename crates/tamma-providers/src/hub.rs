@@ -1551,6 +1551,18 @@ impl ProviderHub {
         Ok(view)
     }
 
+    /// Tool and account names suitable for a stored review by this instance.
+    pub fn reviewer_identity(&self, id: &str) -> Option<(String, String)> {
+        let inner = self.lock();
+        let account = inner.state.registry.get(id)?;
+        let label = if account.account_label.is_empty() {
+            &account.display_name
+        } else {
+            &account.account_label
+        };
+        Some((account.driver.display_provider(), label.clone()))
+    }
+
     /// `provider.account.list`.
     pub fn list(&self, include_removed: bool) -> Value {
         let inner = self.lock();

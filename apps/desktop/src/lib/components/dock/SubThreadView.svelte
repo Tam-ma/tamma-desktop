@@ -3,6 +3,7 @@
   import { normalizeTurnPage } from "../../usage/provider-setup";
   import { readableOutput } from "../../lawh/document-view";
   import { i18n } from "../../i18n/i18n.svelte";
+  import ReviewThread from "../review/ReviewThread.svelte";
   import Icon from "../primitives/Icon.svelte";
   import type { SubThread } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
@@ -31,11 +32,17 @@
   }
 
   const delivered = $derived(daemon.state.steerReceipts[daemon.lastSteerIds[sub.id] ?? ""] !== undefined);
+  const reviewKind = $derived(sub.workflowId && sub.agent.startsWith("reviewer") ? (sub.id.includes(":diff_review") ? "diff" : "plan") : null);
+  // Review turns often stream prose followed by a partial or fenced document.
+  // Keep direct exchanges and render the committed document once it is available.
+  function reviewProse(text: string): string {
+    return text.split(/```|[\{\[]/, 1)[0]?.trim() ?? "";
+  }
   let liveText = $state("");
   $effect(() => {
     const id = sub.id;
     const project = sub.projectId;
-    if (!daemon.isLive || sub.status === "done" || sub.status === "error") { liveText = ""; return; }
+    if (reviewKind || !daemon.isLive || sub.status === "done" || sub.status === "error") { liveText = ""; return; }
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     let turn = "";
@@ -57,6 +64,7 @@
     return () => {stopped=true; clearTimeout(timer);};
   });
 
+  const review = $derived(daemon.state.threads[sub.projectId]?.find(item => item.kind === "review" && item.workflowId === sub.workflowId && item.reviewKind === reviewKind));
   const whoTone = { agent: "text-fg", user: "text-steer", tool: "text-muted font-mono" } as const;
 </script>
 
@@ -72,12 +80,15 @@
       <details><summary>Details</summary><code>{sub.failure.code}</code><pre class="whitespace-pre-wrap">{JSON.stringify(sub.failure.details, null, 2)}</pre></details>
     </div>
   {/if}
+  {#if sub.workflowId && reviewKind}
+    <div class="min-h-0 flex-1 overflow-auto px-4"><ReviewThread workflowId={sub.workflowId} kind={reviewKind} version={review?.kind === "review" ? review.version : sub.status} expanded /></div>
+  {/if}
   <VirtualStream items={sub.lines} label="@{sub.agent} sub-thread output" class="flex-1 px-4 py-1" estimateSize={22}>
     {#snippet row(line)}
-      <p class="whitespace-pre-wrap py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{line.who === "agent" ? readableOutput(line.text) : line.text}</p>
+      <p class="whitespace-pre-wrap py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{reviewKind && line.who !== "user" ? reviewProse(line.text) : line.who === "agent" ? readableOutput(line.text) : line.text}</p>
     {/snippet}
   </VirtualStream>
-  {#if liveText}<pre class="min-h-0 max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{readableOutput(liveText, true)}</pre>{/if}
+  {#if liveText && !reviewKind}<pre class="min-h-0 max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{readableOutput(liveText, true)}</pre>{/if}
   {#if delivered || status}<p class="shrink-0 px-4 text-xs text-muted" role="status">{delivered ? i18n.t("chat.delivered") : status}</p>{/if}
   <form
     class="flex shrink-0 items-center gap-2 px-3 pt-1 pb-2.5"

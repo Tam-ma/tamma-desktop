@@ -1,6 +1,7 @@
 <script lang="ts">
   import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
+  import ReviewThread from "../review/ReviewThread.svelte";
   import Icon from "../primitives/Icon.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
@@ -28,7 +29,9 @@
   }
 </script>
 
-{#if item.kind === "activity"}
+{#if item.kind === "review"}
+  <div class="thread-col py-1"><ReviewThread workflowId={item.workflowId} kind={item.reviewKind} version={item.version} /></div>
+{:else if item.kind === "activity"}
   <div class="thread-col py-1 text-xs text-muted">
     {item.label}
     {#if item.details.length}<p class="whitespace-pre-wrap">{item.details.join("\n")}</p>{/if}

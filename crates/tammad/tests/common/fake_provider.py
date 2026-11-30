@@ -52,6 +52,11 @@ def respond(prompt, model=None):
         if kind == "review":
             match = re.search(r"Review subject: (\w+):([^@]+)@(\S+)", prompt)
             result.update(subject=dict(zip(["kind","id","revision"],match.groups())), verdict="approve", issues=[])
+    plan_review = script.get("plan_review")
+    if plan_review and result.get("subject", {}).get("kind") == "document" and result["subject"]["revision"] == "1":
+        result.update(verdict="request_changes", issues=plan_review["issues"])
+    if plan_review and "Role: planner" in prompt and "Review note:" in prompt:
+        result.update(summary="Updated the verification steps.", addressedComments=plan_review["responses"])
     review = script.get("diff_review")
     if review and result.get("subject", {}).get("kind") == "diff":
         if review["required_text"] not in Path(review["file"]).read_text():
@@ -67,7 +72,8 @@ if "app-server" in sys.argv:
             continue
         method = req["method"]
         if method.startswith("thread/"):
-            os.chdir(req["params"]["cwd"])
+            if req["params"].get("cwd"):
+                os.chdir(req["params"]["cwd"])
             if req["params"].get("model"):
                 thread_model = req["params"]["model"]
         response = {"thread": {"id": "fixture-thread"}} if method.startswith("thread/") else {}

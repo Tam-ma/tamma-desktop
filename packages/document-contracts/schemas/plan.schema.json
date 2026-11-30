@@ -4,6 +4,29 @@
   "additionalProperties": false,
   "description": "Body of the Plan Typed Work Document (document type 'plan').",
   "properties": {
+    "addressedComments": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "issueId": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "response": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "issueId",
+          "response"
+        ],
+        "type": "object"
+      },
+      "maxItems": 256,
+      "type": "array"
+    },
     "summary": {
       "maxLength": 8000,
       "minLength": 1,

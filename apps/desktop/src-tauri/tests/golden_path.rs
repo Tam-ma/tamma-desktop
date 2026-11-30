@@ -244,6 +244,29 @@ async fn golden_path(revise: bool, remote: bool) {
             }
         );
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
+        let reviews: Vec<_> = status["review_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "diff")
+            .collect();
+        assert_eq!(reviews.len(), round + 1);
+        assert_eq!(
+            reviews[round]["reviewers"][0]["account"],
+            "fixture-reviewer"
+        );
+        assert_eq!(
+            reviews[round]["verdict"],
+            if revise && round == 0 {
+                "request_changes"
+            } else {
+                "approve"
+            }
+        );
+        if round > 0 {
+            assert_eq!(reviews[0]["issues"][0]["description"], comment);
+            assert!(!reviews[0]["changes"].as_array().unwrap().is_empty());
+        }
         let trees = call(&mut c, "worktree.list", json!({})).await;
         wt = Some(
             tamma_core::paths::canonicalize(
