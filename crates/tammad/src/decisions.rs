@@ -98,6 +98,20 @@ impl DecisionService {
     }
 }
 impl DecisionEngine for DecisionService {
+    fn role_model_pair(&self, role: &str) -> Option<(String, String)> {
+        if !self.enabled
+            || self
+                .engine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+        {
+            return None;
+        }
+        let settings = self.settings().filter(|s| s.consent)?;
+        let pair = settings.points.get("P3")?.role_models.get(role)?;
+        Some((pair.small.clone(), pair.large.clone()))
+    }
     fn configure(&self, point: &mut DecisionPoint) {
         if self.enabled {
             if let Some(settings) = self.settings().filter(|s| s.consent) {
@@ -126,50 +140,53 @@ impl DecisionEngine for DecisionService {
         }
     }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
-        let mut result = RulesEngine.evaluate(point, state);
-        result.fallback_reason = if !self.enabled {
-            Some("flag_off".into())
-        } else if point.mode == DecisionMode::Off {
-            Some("point_off".into())
-        } else {
-            let engine = self
-                .engine
+        let start = std::time::Instant::now();
+        let mut effective = point.clone();
+        let attempt = || -> Result<Arc<JevEngine>, &'static str> {
+            if !self.enabled {
+                return Err("flag_off");
+            }
+            if point.mode == DecisionMode::Off {
+                return Err("point_off");
+            }
+            self.engine
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if let Some(engine) = engine {
-                match self.settings() {
-                    Some(settings) if settings.consent => {
-                        let mut effective = point.clone();
-                        let policy = settings.points.get(&point.id);
-                        if let Some(policy) = policy {
-                            effective.mode = effective.mode.min(policy.mode);
-                            effective.deadline = effective
-                                .deadline
-                                .min(std::time::Duration::from_millis(policy.deadline_ms));
-                            effective.retry_budget =
-                                effective.retry_budget.min(policy.retry_budget);
-                            effective.thresholds.retain(|action, value| {
-                                if let Some(floor) = policy.thresholds.get(action) {
-                                    *value = value.max(*floor);
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                            result = engine.evaluate(&effective, state);
-                            result.fallback_reason.take()
-                        } else {
-                            Some("invalid_point".into())
-                        }
+                .clone()
+                .ok_or("missing_key")
+        };
+        let configured = attempt().and_then(|engine| {
+            let settings = self
+                .settings()
+                .filter(|s| s.consent)
+                .ok_or("consent_required")?;
+            let policy = settings.points.get(&point.id).ok_or("invalid_point")?;
+            effective.mode = effective.mode.min(policy.mode);
+            effective.deadline = effective
+                .deadline
+                .min(std::time::Duration::from_millis(policy.deadline_ms));
+            effective.retry_budget = effective.retry_budget.min(policy.retry_budget);
+            effective
+                .thresholds
+                .retain(|action, value| match policy.thresholds.get(action) {
+                    Some(floor) => {
+                        *value = value.max(*floor);
+                        true
                     }
-                    _ => Some("consent_required".into()),
-                }
-            } else {
-                Some("missing_key".into())
+                    None => false,
+                });
+            Ok(engine)
+        });
+        let mut result = match configured {
+            Ok(engine) => engine.evaluate_since(&effective, state, start),
+            Err(reason) => {
+                let mut e = RulesEngine.evaluate(point, state);
+                e.fallback_reason = Some(reason.into());
+                e
             }
         };
-        if !self.record(point, &result) {
+        result.latency_ms = start.elapsed().as_millis() as u64;
+        if !self.record(&effective, &result) {
             tracing::warn!("decision ledger unavailable");
             result.chosen_action = "baseline".into();
             result.engine = "rules".into();
@@ -290,6 +307,10 @@ mod tests {
         for (path, value) in [
             ("decisions.consent", json!(true)),
             ("decisions.P2.mode", json!("observe")),
+            (
+                "decisions.P3.role_models.implementer",
+                json!({"small":"small-model","large":"large-model"}),
+            ),
         ] {
             catalog
                 .call(
@@ -299,6 +320,10 @@ mod tests {
                 )
                 .unwrap();
         }
+        assert_eq!(
+            service.role_model_pair("implementer"),
+            Some(("small-model".into(), "large-model".into()))
+        );
         service.configure(&mut point);
         assert_eq!(point.mode, DecisionMode::Observe);
         point.mode = DecisionMode::Off;

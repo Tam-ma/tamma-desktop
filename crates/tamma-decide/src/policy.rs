@@ -2,7 +2,15 @@
 use super::*;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RoleModelPair {
+    pub small: String,
+    pub large: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PointPolicy {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_models: BTreeMap<String, RoleModelPair>,
     pub mode: DecisionMode,
     pub thresholds: BTreeMap<String, f64>,
     pub deadline_ms: u64,
@@ -11,6 +19,7 @@ pub struct PointPolicy {
 impl Default for PointPolicy {
     fn default() -> Self {
         Self {
+            role_models: BTreeMap::new(),
             mode: DecisionMode::Off,
             thresholds: BTreeMap::default(),
             deadline_ms: 1500,
@@ -20,7 +29,11 @@ impl Default for PointPolicy {
 }
 impl PointPolicy {
     pub fn valid(&self) -> bool {
-        self.deadline_ms > 0
+        self.role_models.iter().all(|(role, pair)| {
+            !role.trim().is_empty()
+                && !pair.small.trim().is_empty()
+                && !pair.large.trim().is_empty()
+        }) && self.deadline_ms > 0
             && self
                 .thresholds
                 .iter()
@@ -54,8 +67,10 @@ impl Default for DecisionSettings {
 impl DecisionSettings {
     pub fn valid(&self) -> bool {
         self.points.len() == POINT_IDS.len()
-            && POINT_IDS
-                .iter()
-                .all(|id| self.points.get(*id).is_some_and(PointPolicy::valid))
+            && POINT_IDS.iter().all(|id| {
+                self.points
+                    .get(*id)
+                    .is_some_and(|p| p.valid() && (*id == "P3" || p.role_models.is_empty()))
+            })
     }
 }
