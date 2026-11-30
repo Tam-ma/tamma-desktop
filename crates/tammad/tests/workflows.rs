@@ -423,6 +423,68 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
 }
 
 #[tokio::test]
+async fn chat_lists_flows_and_starts_work_in_the_active_project() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
+    let fx = Fx::new();
+    let repo = fx.home.dir.path().join("shop");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let folder = std::fs::canonicalize(&repo).unwrap();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    call(
+        &mut c,
+        "thread.create",
+        json!({"project_id":"shop", "title":"Shop utilities","repo_path":folder}),
+    )
+    .await;
+    let text = "Fix pageCount so pageCount(25,10) returns 3";
+    for (tool, args) in [
+        ("workflow.list", json!({})),
+        (
+            "workflow.start",
+            json!({"definition_id":"adl.issue-to-pr","brief":text,"test_command":["npm","test"],"lint_command":["npm","run","lint"]}),
+        ),
+    ] {
+        fx.chat.push(ChatReply {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                tool: tool.into(),
+                args,
+            }],
+            provider_instance_id: None,
+            output_tokens: 3,
+        });
+    }
+    let chat = call(&mut c, "orc.chat", json!({"text":text,"project_id":"shop"})).await;
+    let calls = fx.chat.calls();
+    assert!(calls[0].prompt.contains("Shop utilities"));
+    assert!(calls[1].prompt.contains("Result: {"));
+    assert!(calls[1].prompt.contains("\"definitions\":["));
+    assert!(calls[1].prompt.contains("adl.issue-to-pr"));
+    let proposal = &chat["tool_results"][1];
+    assert_eq!(proposal["status"], "approval_required");
+    assert!(call(&mut c, "workflow.list", json!({})).await["workflows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let approve = json!({"proposal_id":proposal["proposal_id"],"project_id":"shop"});
+    let started = call(&mut c, "orc.approve_start", approve.clone()).await;
+    assert_eq!(started["project_id"], "shop");
+    assert_eq!(started["params"]["repo_path"], json!(folder));
+    assert_eq!(started["params"]["test_command"], json!(["npm", "test"]));
+    assert_eq!(
+        started["params"]["input"]["lint_command"],
+        json!(["npm", "run", "lint"])
+    );
+    assert_eq!(
+        started["workflow_id"],
+        call(&mut c, "orc.approve_start", approve).await["workflow_id"]
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn ac5_dial_floor_and_competing_task_view_cas() {
     let fx = Fx::new();
     let daemon = fx.start().await;

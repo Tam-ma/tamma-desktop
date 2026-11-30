@@ -30,6 +30,24 @@ describe("Global views & interactive panes", () => {
     vi.restoreAllMocks();
   });
 
+  it("shows the first request and partial reply while delivery is pending", async () => {
+    await renderShell();
+    daemon.state.threads["tamma-desktop"] = [];
+    let finish!: () => void;
+    vi.spyOn(daemon, "request").mockImplementation(() => new Promise(resolve => { finish = () => resolve({reply:"Working on it."}); }));
+    const box = screen.getByRole("textbox", {name:"Message Tamma"});
+    await fireEvent.input(box, {target:{value:"Fix pageCount"}});
+    await fireEvent.click(screen.getByRole("button", {name:"Send"}));
+    expect(box).toHaveValue("");
+    expect(await screen.findByText("Fix pageCount")).toBeVisible();
+    daemon.chatStreams["tamma-desktop"] = {turn:"one",after:1,text:"Working"};
+    expect(await screen.findByText("Working")).toBeVisible();
+    daemon.chatStreams["tamma-desktop"] = {turn:"one",after:2,text:"Working on it."};
+    expect(await screen.findByText("Working on it.")).toBeVisible();
+    finish();
+    daemon.chatStreams = {};
+  });
+
   it("left-nav utility buttons open each global view in the center zone and toggle back to orc", async () => {
     await renderShell();
     const cases = [

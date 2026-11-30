@@ -6,6 +6,9 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import Composer from "./Composer.svelte";
   import OrcRow from "./OrcRow.svelte";
+  const stream = $derived(daemon.chatProjectId ? daemon.chatStreams[daemon.chatProjectId] : null);
+  const prose = $derived(stream?.text.split("\n").filter(line => !line.trimStart().startsWith("{") && !line.startsWith("```")).join("\n").trim());
+  const items = $derived(stream && prose ? [...daemon.activeThread, {kind:"message" as const, id:stream.turn, role:"orc" as const, author:"Tamma", at:Date.now(), streaming:true, text:prose}] : daemon.activeThread);
 </script>
 
 <div class="flex h-full min-h-0 flex-col">
@@ -19,7 +22,7 @@
       {/if}
     </div>
   {:else}
-    <VirtualStream items={daemon.activeThread} label={i18n.t("chat.message")} class="flex-1 pt-2 pb-4" testId="orc-stream"
+    <VirtualStream {items} label={i18n.t("chat.message")} class="flex-1 pt-2 pb-4" testId="orc-stream"
       estimateSize={52}
       scrollToId={ui.jumpTarget}
       onScrolled={() => (ui.jumpTarget = null)}

@@ -134,7 +134,7 @@ export class DemoTransport implements Transport {
             if (receipt.state !== "committed") throw new Error(receipt.reason);
             return {value:this.state.autonomy, policy_generation:this.seq};
           }
-          if (op.op === "orc_chat") return this.orcSend({ projectId: op.project_id, text: op.text });
+          if (op.op === "orc_chat") return this.orcSend({ projectId: op.project_id, text: op.text, commandId: op.command_id });
           if (op.op === "thread_send") return { message_id: this.id("msg"), outcome: "queued" };
           if (op.op === "orc_steer_mirror") return this.steer({ subThreadId: op.sub_thread_id, text: op.text });
           if (op.op === "provider_turn_list") return { turns: [] };
@@ -169,7 +169,7 @@ export class DemoTransport implements Transport {
     this.timers.add(t);
   }
 
-  private orcSend({ projectId, text }: { projectId: string; text: string }): Receipt {
+  private orcSend({ projectId, text, commandId }: { projectId: string; text: string; commandId?: string | undefined }): Receipt {
     const trimmed = text.trim();
     if (!trimmed) return this.receipt("denied", "empty message");
     if (!this.state.projects.some((p) => p.id === projectId)) return this.receipt("denied", "unknown project");
@@ -177,7 +177,7 @@ export class DemoTransport implements Transport {
     this.emit({
       kind: "orc.item",
       projectId,
-      item: { kind: "message", id: this.id("u"), role: "user", author: "you", text: trimmed, at: now, streaming: false },
+      item: { kind: "message", id: commandId ?? this.id("u"), role: "user", author: "you", text: trimmed, at: now, streaming: false },
     });
     const replyId = this.id("orc");
     this.later(this.opts.replyDelayMs, () => {

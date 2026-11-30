@@ -55,6 +55,7 @@ export const PROJECTED_TYPES = [
   "PROJECT.COMPLETION.FLAGGED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
+  "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
   "ORC.FOCUS.REQUESTED",
   "SUBTHREAD.SPAWN.RECORDED",
   "SUBTHREAD.STATUS.CHANGED",
@@ -140,9 +141,10 @@ function ensureProject(state: DaemonState, id: string, name?: string | null): Pr
   return p;
 }
 
-function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
+export function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
   ensureProject(state, projectId);
-  const thread = (state.threads[projectId] ??= []);
+  state.threads[projectId] ??= [];
+  const thread = state.threads[projectId];
   const i = thread.findIndex((x) => x.id === item.id);
   if (i >= 0) thread[i] = item;
   else thread.push(item);
@@ -295,6 +297,28 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       ensureProject(state, id).completed = completed;
       return;
     }
+    case "ORC.TOOL.COMPLETED":
+    case "ORC.TOOL.APPROVAL_REQUIRED":
+    case "ORC.TOOL.DENIED":
+    case "ORC.TOOL.FAILED": {
+      const projectId = str(p, "projectId");
+      if (!projectId) return;
+      const names: Record<string, string> = {
+        "workflow.list": "Tamma looked up available flows", "workflow.start": "Tamma started work",
+        "workflow.status": "Tamma checked progress", "task.inbox": "Tamma checked pending decisions",
+        "document.lineage": "Tamma checked related documents", "schedule.list": "Tamma checked schedules",
+        "governance.dial.get": "Tamma checked your autonomy settings", "provider.accounts": "Tamma checked your AI accounts",
+        "workflow.cancel": "Tamma stopped a run", "schedule.run_now": "Tamma started a scheduled run",
+      };
+      const proposalId = str(p, "proposalId");
+      const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
+      const proposal = (p["proposal"] ?? {}) as Payload;
+      const lint = (proposal["input"] as Payload | undefined)?.["lint_command"];
+      const details = [proposal["title"], proposal["brief"], proposal["repo_path"], ...[proposal["test_command"], lint].filter(Array.isArray).map(v => JSON.stringify(v))].filter((x): x is string => typeof x === "string");
+      const label = pending ? "Approval needed" : ev.type === "ORC.TOOL.COMPLETED" ? names[String(p["tool"])] ?? "Tamma completed an action" : ev.type === "ORC.TOOL.DENIED" ? "Action blocked by your settings" : "Tamma could not complete the action";
+      pushThread(state, projectId, {kind:"activity", id:proposalId ?? ev.event_id, at:at(ev), label, projectId, proposalId: pending ? proposalId : null, details, runId:str(p,"workflowId")});
+      return;
+    }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
       const projectId = str(p, "projectId");
@@ -303,7 +327,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
       pushThread(state, projectId, {
         kind: "message",
-        id: ev.event_id,
+        id: (!orc && str(p, "commandId")) || ev.event_id,
         failure: str(p, "failure"),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),

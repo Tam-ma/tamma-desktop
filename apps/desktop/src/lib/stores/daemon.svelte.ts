@@ -24,7 +24,7 @@ import {
   type RemoteStatus,
   type RemoteTransportSettings,
 } from "../devices/model";
-import { asStudioConfig } from "./projection";
+import { asStudioConfig, pushThread } from "./projection";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
@@ -391,11 +391,17 @@ export class DaemonStore {
     return result;
   }
 
-  /** Not optimistic: the message appears when the daemon's event arrives. */
-  async sendOrc(text: string): Promise<string | null> {
+  async sendOrc(text: string, commandId?: string): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
-    const result = obj(await this.request("daemon_call", { op: { op: "orc_chat", project_id, text } }));
+    if (commandId) pushThread(this.state, project_id, { kind: "message", id: commandId, at: Date.now(), role: "user", author: "you", streaming: false, text });
+    let result;
+    try {
+      result = obj(await this.request("daemon_call", { op: { op: "orc_chat", project_id, text, ...(commandId ? {command_id: commandId} : {}) } }));
+    } catch (error) {
+      if (commandId) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item.id !== commandId) ?? [];
+      throw error;
+    }
     return typeof result["reply"] === "string" ? result["reply"] : null;
   }
 
@@ -427,6 +433,8 @@ export class DaemonStore {
   chatSessions = $state<Record<string, string>>({});
   approvalTime = $state(Date.now());
 
+  chatStreams = $state<Record<string, { turn: string; after: number; text: string }>>({});
+
   watchApprovals() {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -435,9 +443,20 @@ export class DaemonStore {
         const live = await this.liveTurns();
         if (stopped) return;
         this.chatSessions = Object.fromEntries(live.filter(t => typeof t["project_id"] === "string" && t["workflow_id"] === `orc-${t["project_id"]}` && !t["sub_thread_id"]).map(t => [String(t["project_id"]), String(t["turn_id"])]));
-        const turns = live.filter(t => Number(t["pending_approvals"]) > 0);
+        for (const project of Object.keys(this.chatStreams)) {
+          if (this.chatSessions[project] !== this.chatStreams[project]?.turn) delete this.chatStreams[project];
+        }
+        const turns = live.filter(t => this.chatSessions[String(t["project_id"])] === t["turn_id"] || Number(t["pending_approvals"]) > 0);
         const pages = await Promise.all(turns.map(async t => {
-          const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: String(t["turn_id"]), limit: 1 } }));
+          const project = String(t["project_id"]);
+          const turn = String(t["turn_id"]);
+          const chat = this.chatSessions[project] === turn;
+          const prev = this.chatStreams[project];
+          const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(prev && chat ? {after_seq:prev.after} : {}) } }));
+          if (chat && !stopped) {
+            const text = (prev?.text ?? "") + page.events.map(e => e.text ?? "").join("");
+            this.chatStreams[project] = { turn, text, after: page.nextAfterSeq };
+          }
           return page.approvals.map(a => ({ ...a, projectId: String(t["project_id"] ?? ""), subThreadId: typeof t["sub_thread_id"] === "string" ? t["sub_thread_id"] : null }));
         }));
         if (!stopped) this.approvals = pages.flat();
@@ -446,12 +465,12 @@ export class DaemonStore {
       } finally {
         if (!stopped) {
           this.approvalTime = Date.now();
-          timer = setTimeout(() => void refresh(), 1000);
+          timer = setTimeout(() => void refresh(), Object.keys(this.chatSessions).length ? 100 : 500);
         }
       }
     };
     void refresh();
-    return () => { stopped = true; clearTimeout(timer); this.approvals = []; this.chatSessions = {}; };
+    return () => { stopped = true; clearTimeout(timer); this.approvals = []; this.chatSessions = {}; this.chatStreams = {}; };
   }
 
   call(op: DaemonOp) {
