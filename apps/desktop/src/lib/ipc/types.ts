@@ -126,6 +126,8 @@ export interface Project {
   registered?: boolean;
   id: string;
   name: string;
+  /** Optional known repository root path (for relativizing edit approval paths). */
+  repoPath?: string;
   /** Project-less scratch workspace (promotable later, D5-2). */
   scratch: boolean;
   branch: string | null;

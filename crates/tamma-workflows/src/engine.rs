@@ -198,7 +198,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         WorkflowDefinition {
             id: "adl.issue-to-pr".into(),
             version: 1,
-            title: "Issue to merged PR".into(),
+            title: "Fix and merge".into(),
             description: "Research → ambiguity → plan → test spec → isolated worktree TDD (local CI/debug loop) → diff review → acceptance → governed push / PR / merge.".into(),
             stages: vec![
                 research.clone(),
@@ -383,6 +383,21 @@ impl Drop for DriveClaim<'_> {
 /// Upper bound a synchronous caller waits for another thread's drive of the same workflow.
 const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+fn stage_title(stage_id: &str) -> &str {
+    match stage_id {
+        "research" => "Research",
+        "ambiguity" => "Clarity check",
+        "plan" => "Plan",
+        "test_spec" => "Plan tests",
+        "implement" => "Implement",
+        "diff_review" => "Review changes",
+        "push" => "Push changes",
+        "pr" => "Open pull request",
+        "merge" => "Merge",
+        other => other,
+    }
+}
+
 fn sub_thread(
     conn: &Connection,
     wf: &WorkflowRow,
@@ -398,12 +413,7 @@ fn sub_thread(
             "subThreadId": id,
             "projectId": wf.project_id,
             "agent": stage.agent(),
-            "title": match stage.id() {
-                "research" => "Research", "ambiguity" => "Assess ambiguity", "plan" => "Plan",
-                "test_spec" => "Plan tests", "implement" => "Implement", "diff_review" => "Review changes",
-                "push" => "Push changes", "pr" => "Open pull request", "merge" => "Merge",
-                other => other,
-            },
+            "title": stage_title(stage.id()),
             "failure": failure,
             "status": status,
             "workflowId": wf.workflow_id,
@@ -2302,5 +2312,9 @@ mod tests {
                 "merge"
             ]
         );
+        assert_eq!(adl.title, "Fix and merge");
+        assert_eq!(stage_title("ambiguity"), "Clarity check");
+        assert_eq!(stage_title("research"), "Research");
+        assert_eq!(stage_title("diff_review"), "Review changes");
     }
 }

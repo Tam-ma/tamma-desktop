@@ -1,8 +1,13 @@
 <!--
   DecisionCard (D5-3 + D6-3): one component for Inbox rows, the right pane and
-  the Reading Room. Answers go to `tamma-lawh` via `lawh.decision_answer` (CAS on
-  revision + answer sequence); vote counts, confirmed vote, agreement and locked
-  state render strictly from daemon-confirmed data (never optimistic).
+  the Reading Room. Answers go to `tamma-lawh` via `lawh.decision_answer` or
+  `task.respond` (CAS on revision + answer sequence); vote counts, confirmed
+  vote, agreement and locked state render strictly from daemon-confirmed data
+  (never optimistic).
+  Single-choice decisions commit non-destructive options (such as Accept) in
+  one click while keeping an inline confirm/feedback step for destructive or
+  revision choices. Multi-voter decisions (quorum > 1) keep radio selection
+  plus explicit vote/lock submission.
   Always-escalate decisions need an explicit acknowledgement. A lost CAS race
   refreshes from the daemon and renders an honest conflict alert (role=alert).
   Pin / snooze / archive are reversible (8 s undo + history) and never touch
@@ -12,9 +17,11 @@
   import { DropdownMenu } from "bits-ui";
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
-  import type { LawhDecision } from "../../ipc/types";
+  import type { DecisionOption, LawhDecision } from "../../ipc/types";
+  import { decisionDetailRows, formatDecisionHeader } from "../../lawh/document-view";
   import { reversible, snoozePresets, type PerformOptions, type ReversibleKind } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
+  import { plainDecisionSummary } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
   import ReviewThread from "../review/ReviewThread.svelte";
@@ -23,40 +30,65 @@
   let { decision, compact = false, highlighted = false }: { decision: LawhDecision; compact?: boolean; highlighted?: boolean } = $props();
 
   let busy = $state(false);
+  let submittingId = $state<string | null>(null);
   let draft = $state<string | null>(null);
+  let pendingOption = $state<string | null>(null);
   let feedback = $state("");
   let error = $state<string | null>(null);
   let conflict = $state<string | null>(null);
   let ack = $state(false);
   let askConflict = $state<number | null>(null);
+
   const total = $derived(decision.options.reduce((n, o) => n + o.votes, 0));
   const locked = $derived(decision.lockedOption !== null || decision.lawhStatus === "withdrawn");
   const isTask = $derived(decision.source === "task" || decision.id.startsWith("task-"));
-  const selected = $derived(draft ?? decision.myVote);
-  const needsFeedback = $derived(isTask && selected === "request_revision");
-  const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
-  const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const quorum = $derived(decision.quorum ?? 1);
+  const isMultiVoter = $derived(!isTask && quorum > 1);
+  const selected = $derived(draft ?? decision.myVote);
+  const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
+  const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
+  const headerLabel = $derived(formatDecisionHeader(decision, project));
+  const displaySummary = $derived(plainDecisionSummary(decision.summary));
+  const detailRows = $derived(decisionDetailRows(decision));
+  const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
+  const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
+  const ackSatisfied = $derived(decision.severity !== "always_escalate" || ack);
   const willSettle = $derived(
     isTask ? selected !== "escalate" : quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
   );
   const canSubmit = $derived(
     !locked &&
       selected !== null &&
-      (decision.severity !== "always_escalate" || ack) &&
+      ackSatisfied &&
       (!needsFeedback || feedback.trim().length > 0) &&
       !busy &&
       !(decision.myVote !== null && selected === decision.myVote),
   );
+  const canConfirmPending = $derived(
+    !locked &&
+      pendingChoice !== null &&
+      ackSatisfied &&
+      (!needsFeedback || feedback.trim().length > 0) &&
+      !busy,
+  );
   const flags = $derived(reversible.flagsOf(decision.id));
   const snoozed = $derived(reversible.isSnoozed(decision.id));
+
+  function isDestructiveOption(o: DecisionOption): boolean {
+    return /^(reject|deny|cancel|abort|delete|discard)/i.test(o.id) || /^reject\b/i.test(o.label.trim());
+  }
+
+  function needsTwoStep(o: DecisionOption): boolean {
+    return o.id === "request_revision" || isDestructiveOption(o);
+  }
 
   $effect(() => {
     if (locked) {
       error = null;
       conflict = null;
       draft = null;
+      pendingOption = null;
       feedback = "";
     }
   });
@@ -68,8 +100,27 @@
     conflict = null;
   }
 
+  function clickSingleOption(option: DecisionOption): void {
+    if (locked || busy || !ackSatisfied) return;
+    error = null;
+    conflict = null;
+    if (needsTwoStep(option)) {
+      if (pendingOption === option.id) {
+        pendingOption = null;
+        feedback = "";
+      } else {
+        pendingOption = option.id;
+        feedback = "";
+      }
+      return;
+    }
+    pendingOption = null;
+    void submit(option.id);
+  }
+
   async function submit(optionId: string): Promise<void> {
     busy = true;
+    submittingId = optionId;
     error = null;
     conflict = null;
     try {
@@ -77,12 +128,14 @@
       const r = await daemon.answerDecision(decision.id, optionId, notes ? { notes } : {});
       if (r.state === "committed") {
         draft = null;
+        pendingOption = null;
         feedback = "";
         if (r.settled) {
           announcer.announce("decision", { title: decision.title, state: i18n.t("decision.locked") });
         }
       } else if (r.state === "conflict") {
         draft = null;
+        pendingOption = null;
         const by = decision.decidedBy;
         conflict = by
           ? i18n.t("decision.conflictBy", { who: by.who, surface: by.surface, time: i18n.time(by.at) })
@@ -95,6 +148,7 @@
       error = e instanceof Error ? e.message : String(e);
     } finally {
       busy = false;
+      submittingId = null;
     }
   }
 
@@ -121,7 +175,7 @@
     {/if}
     {#if flags.pinned}<span class="chip text-accent-2" data-testid="pinned-chip"><Icon name="target" size={11} />{i18n.t("decision.pinned")}</span>{/if}
     {#if snoozed && flags.snoozedUntil}<span class="chip text-muted" data-testid="snoozed-chip"><Icon name="clock" size={11} />{i18n.t("decision.snoozedUntil", { time: i18n.time(flags.snoozedUntil) })}</span>{/if}
-    <span class="ms-auto truncate text-muted">{project} · {decision.id}</span>
+    <span class="ms-auto truncate text-muted" data-testid="decision-header-meta">{headerLabel}</span>
     <DropdownMenu.Root>
       <DropdownMenu.Trigger class="icon-btn !size-6" aria-label={i18n.t("decision.more", { title: decision.title })}><Icon name="chevronDown" size={13} /></DropdownMenu.Trigger>
       <DropdownMenu.Portal>
@@ -150,12 +204,12 @@
   </div>
   <h3 id="decision-title-{decision.id}" class="mt-2 text-sm leading-snug font-semibold">{decision.title}</h3>
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
-  {#if decision.summary && (!compact || isTask)}<p class="mt-1 text-muted">{decision.summary}</p>{/if}
+  {#if displaySummary && (!compact || isTask)}<p class="mt-1 text-muted">{displaySummary}</p>{/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
       <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
     {/if}
-    <DocumentPreview {decision} maxHeight={compact ? "14rem" : "22rem"} />
+    <DocumentPreview {decision} projectName={project} maxHeight={compact ? "14rem" : "22rem"} />
   {/if}
 
   {#if askConflict !== null}
@@ -166,86 +220,169 @@
     </div>
   {/if}
 
-  {#if quorum > 1}
+  {#if isMultiVoter}
     <div class="mt-3" data-testid="agreement">
       <div class="flex justify-between text-2xs text-muted"><span>{i18n.t("decision.agreement")}</span><span class="font-mono tabular-nums">{i18n.t("decision.agreementCount", { count: Math.min(leading, quorum), quorum })}</span></div>
       <div class="mt-1 h-1 overflow-hidden rounded-full bg-raised" role="meter" aria-valuemin={0} aria-valuemax={quorum} aria-valuenow={Math.min(leading, quorum)} aria-label={i18n.t("decision.agreement")}>
         <div class="h-full bg-accent" style:width="{(Math.min(leading, quorum) / quorum) * 100}%"></div>
       </div>
     </div>
-  {/if}
 
-  {#if decision.options.length}
-    <div class="mt-3 flex flex-col gap-1.5" role="radiogroup" aria-label={i18n.t("decision.options", { title: decision.title })}>
-      {#each decision.options as o (o.id)}
-        {@const share = total === 0 ? 0 : Math.round((o.votes / total) * 100)}
-        {@const picked = selected === o.id}
-        {@const confirmedVote = decision.myVote === o.id}
-        {@const final = decision.lockedOption === o.id}
-        <button
-          type="button"
-          role="radio"
-          aria-checked={picked}
-          aria-label={i18n.t("decision.vote", { label: o.label })}
-          disabled={locked || busy}
-          class="relative overflow-hidden rounded-lg border px-3 py-2 text-start transition-colors {final ? 'border-ok bg-ok/5' : picked ? 'border-accent' : 'border-line hover:border-border'} disabled:cursor-default"
-          onclick={() => choose(o.id)}
-        >
-          <span class="absolute inset-y-0 start-0 bg-accent/10" style:width="{share}%" aria-hidden="true"></span>
-          <span class="relative flex items-center gap-2">
-            <Icon name={final ? "lock" : picked ? "checkCircle" : "circleDashed"} size={14} class={final ? "text-ok" : picked ? "text-accent" : "text-faint"} />
+    {#if decision.options.length}
+      <div class="mt-3 flex flex-col gap-1.5" role="radiogroup" aria-label={i18n.t("decision.options", { title: decision.title })}>
+        {#each decision.options as o (o.id)}
+          {@const share = total === 0 ? 0 : Math.round((o.votes / total) * 100)}
+          {@const picked = selected === o.id}
+          {@const confirmedVote = decision.myVote === o.id}
+          {@const final = decision.lockedOption === o.id}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={picked}
+            aria-label={i18n.t("decision.vote", { label: o.label })}
+            disabled={locked || busy}
+            class="relative overflow-hidden rounded-lg border px-3 py-2 text-start transition-colors {final ? 'border-ok bg-ok/5' : picked ? 'border-accent' : 'border-line hover:border-border'} disabled:cursor-default"
+            onclick={() => choose(o.id)}
+          >
+            <span class="absolute inset-y-0 start-0 bg-accent/10" style:width="{share}%" aria-hidden="true"></span>
+            <span class="relative flex items-center gap-2">
+              <Icon name={final ? "lock" : picked ? "checkCircle" : "circleDashed"} size={14} class={final ? "text-ok" : picked ? "text-accent" : "text-faint"} />
+              <span class="min-w-0 flex-1">
+                <span class="font-medium">{o.label}</span>
+                {#if o.recommended}<span class="ms-1 text-2xs text-accent">{i18n.t("decision.recommended")}</span>{/if}
+                {#if confirmedVote && !final}<span class="ms-1 text-2xs text-ok" data-testid="confirmed-vote">{i18n.t("decision.yourVote")}</span>{/if}
+                {#if o.detail && !compact}<span class="block text-2xs text-muted">{o.detail}</span>{/if}
+              </span>
+              <span class="font-mono text-muted tabular-nums">{o.votes}</span>
+            </span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if locked && decision.decidedBy}
+      <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
+    {/if}
+
+    {#if !locked && decision.options.length}
+      {#if decision.severity === "always_escalate"}
+        <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
+          <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
+          {i18n.t("decision.ack")}
+        </label>
+      {/if}
+      <div class="mt-3 flex items-center gap-2">
+        <span class="text-2xs text-muted">
+          {#if decision.myVote && selected === decision.myVote}
+            {i18n.t("decision.voteRecorded")}
+          {:else if selected}
+            {i18n.t("decision.confirmToRecord")}
+          {:else}
+            {i18n.t("decision.voteThenLock")}
+          {/if}
+        </span>
+        <button type="button" class="btn btn-sm btn-primary ms-auto" disabled={!canSubmit} onclick={() => selected && void submit(selected)} data-testid="decision-submit">
+          <Icon name={willSettle ? "lock" : "checkCircle"} size={13} />{busy ? i18n.t("decision.recording") : willSettle ? i18n.t("decision.lock") : i18n.t("decision.submitVote")}
+        </button>
+      </div>
+    {/if}
+  {:else if decision.options.length}
+    {#if locked}
+      <div class="mt-3 flex flex-col gap-1.5">
+        {#each decision.options as o (o.id)}
+          {@const final = decision.lockedOption === o.id}
+          <div class="flex items-center gap-2 rounded-lg border px-3 py-2 {final ? 'border-ok bg-ok/5' : 'border-line opacity-60'}">
+            <Icon name={final ? "lock" : "circleDashed"} size={14} class={final ? "text-ok" : "text-faint"} />
             <span class="min-w-0 flex-1">
               <span class="font-medium">{o.label}</span>
-              {#if o.recommended}<span class="ms-1 text-2xs text-accent">{i18n.t("decision.recommended")}</span>{/if}
-              {#if confirmedVote && !final}<span class="ms-1 text-2xs text-ok" data-testid="confirmed-vote">{i18n.t("decision.yourVote")}</span>{/if}
               {#if o.detail && !compact}<span class="block text-2xs text-muted">{o.detail}</span>{/if}
             </span>
-            <span class="font-mono text-muted tabular-nums">{o.votes}</span>
-          </span>
-        </button>
-      {/each}
-    </div>
+          </div>
+        {/each}
+      </div>
+      {#if decision.decidedBy}
+        <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
+      {/if}
+    {:else}
+      {#if decision.severity === "always_escalate"}
+        <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
+          <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
+          {i18n.t("decision.ack")}
+        </label>
+      {/if}
+      <div class="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: decision.title })} data-testid="decision-actions">
+        {#each decision.options as o (o.id)}
+          {@const primary = !needsTwoStep(o) && (o.recommended || o.id === "accept")}
+          {@const activePending = pendingOption === o.id}
+          <button
+            type="button"
+            class="btn btn-sm {primary ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
+            disabled={busy || !ackSatisfied}
+            title={o.detail}
+            data-testid="decision-option-{o.id}"
+            onclick={() => clickSingleOption(o)}
+          >
+            {busy && submittingId === o.id ? i18n.t("decision.recording") : o.label}
+          </button>
+        {/each}
+      </div>
+      {#if pendingChoice}
+        <div class="mt-2.5 rounded-lg border border-line bg-surface-2 p-2.5" data-testid="decision-confirm">
+          {#if needsFeedback}
+            <label class="flex flex-col gap-1 text-2xs text-muted">
+              <span>{i18n.t("decision.feedbackLabel")}</span>
+              <textarea
+                rows="2"
+                class="field h-auto w-full resize-y py-1.5 text-xs"
+                placeholder={i18n.t("decision.feedbackPlaceholder")}
+                bind:value={feedback}
+                disabled={busy}
+                data-testid="decision-feedback"
+              ></textarea>
+            </label>
+          {:else}
+            <p class="text-xs text-muted">{i18n.t("decision.confirmDestructive", { label: pendingChoice.label })}</p>
+          {/if}
+          <div class="mt-2 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              disabled={busy}
+              data-testid="decision-confirm-cancel"
+              onclick={() => {
+                pendingOption = null;
+                feedback = "";
+              }}
+            >
+              {i18n.t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm {isDestructiveOption(pendingChoice) ? 'btn-danger' : 'btn-primary'}"
+              disabled={!canConfirmPending}
+              data-testid="decision-confirm-submit"
+              onclick={() => void submit(pendingChoice.id)}
+            >
+              {busy ? i18n.t("decision.recording") : i18n.t("decision.confirmAction")}
+            </button>
+          </div>
+        </div>
+      {/if}
+    {/if}
   {/if}
 
-  {#if locked && decision.decidedBy}
-    <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
-  {/if}
-
-  {#if !locked && decision.options.length}
-    {#if needsFeedback}
-      <label class="mt-3 flex flex-col gap-1 text-2xs text-muted">
-        <span>{i18n.t("decision.feedbackLabel")}</span>
-        <textarea
-          rows="2"
-          class="field w-full resize-y text-xs"
-          placeholder={i18n.t("decision.feedbackPlaceholder")}
-          bind:value={feedback}
-          disabled={busy}
-          data-testid="decision-feedback"
-        ></textarea>
-      </label>
-    {/if}
-    {#if decision.severity === "always_escalate"}
-      <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
-        <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
-        {i18n.t("decision.ack")}
-      </label>
-    {/if}
-    <div class="mt-3 flex items-center gap-2">
-      <span class="text-2xs text-muted">
-        {#if decision.myVote && selected === decision.myVote}
-          {i18n.t("decision.voteRecorded")}
-        {:else if selected}
-          {i18n.t("decision.confirmToRecord")}
-        {:else}
-          {i18n.t("decision.voteThenLock")}
-        {/if}
-      </span>
-      <button type="button" class="btn btn-sm btn-primary ms-auto" disabled={!canSubmit} onclick={() => selected && void submit(selected)} data-testid="decision-submit">
-        <Icon name={willSettle ? "lock" : "checkCircle"} size={13} />{busy ? i18n.t("decision.recording") : willSettle ? i18n.t("decision.lock") : i18n.t("decision.submitVote")}
-      </button>
-    </div>
-  {/if}
   {#if !locked && conflict}<p class="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-danger" role="alert" data-testid="decision-conflict">{conflict}</p>{/if}
   {#if !locked && error}<p class="mt-2 text-danger" role="alert" data-testid="decision-error">{error}</p>{/if}
+
+  {#if detailRows.length > 0}
+    <details class="mt-2.5 text-2xs text-muted" data-testid="decision-details">
+      <summary class="cursor-pointer select-none hover:text-fg">{i18n.t("decision.details")}</summary>
+      <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
+        {#each detailRows as row (row.label)}
+          <dt class="text-faint">{row.label}</dt>
+          <dd class="truncate text-fg select-text" title={row.value}>{row.value}</dd>
+        {/each}
+      </dl>
+    </details>
+  {/if}
 </article>

@@ -134,12 +134,11 @@ describe("Desktop run bug regressions", () => {
     expect(screen.getByTestId("decision-document")).toHaveTextContent("Use Math.ceil in pageCount");
     expect(screen.getByTestId("decision-document")).toHaveTextContent("src/pagination.js");
 
-    // First click hits an error; then locking clears the stale error completely.
-    await userEvent.click(screen.getByRole("radio", { name: /Accept/ }));
-    await userEvent.click(screen.getByTestId("decision-submit"));
+    // First click hits an error; clicking Accept again commits and clears the stale error completely.
+    await userEvent.click(screen.getByTestId("decision-option-accept"));
     await waitFor(() => expect(screen.getByTestId("decision-error")).toHaveTextContent("transient network glitch"));
 
-    await userEvent.click(screen.getByTestId("decision-submit"));
+    await userEvent.click(screen.getByTestId("decision-option-accept"));
     await waitFor(() => expect(screen.getByText("Locked")).toBeInTheDocument());
     expect(screen.queryByTestId("decision-error")).toBeNull();
 
@@ -179,8 +178,7 @@ describe("Desktop run bug regressions", () => {
     vi.spyOn(daemon, "request").mockRejectedValueOnce(new Error("boom"));
 
     render(DecisionCard, { props: { decision: daemon.state.decisions[0]! } });
-    await userEvent.click(screen.getByRole("radio", { name: /Accept/ }));
-    await userEvent.click(screen.getByTestId("decision-submit"));
+    await userEvent.click(screen.getByTestId("decision-option-accept"));
     await waitFor(() => expect(screen.getByTestId("decision-error")).toBeInTheDocument());
 
     // Simulate acceptance arriving from CLI (`LAWH.DECISION.LOCKED`).

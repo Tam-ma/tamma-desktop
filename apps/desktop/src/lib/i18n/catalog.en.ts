@@ -685,6 +685,9 @@ export const en = {
   "approval.copy": "Copy",
   "approval.copied": "Copied",
   "approval.showFull": "Show full command",
+  "approval.showFullDiff": "Show full",
+  "approval.showLess": "Show less",
+  "approval.details": "Details",
   "approval.collapse": "Collapse",
 
   "tasks.emptyTitle": "No issues connected yet",
@@ -696,6 +699,7 @@ export const en = {
   "tasks.connectAction": "Connect an issue tracker",
 
   "chat.chooseProvider": "Choose a provider",
+  "chat.linkBody": "This link will open in your browser:",
 
   "decision.feedbackLabel": "What should change?",
   "decision.feedbackPlaceholder": "Describe the revision you want before submitting…",
@@ -706,6 +710,9 @@ export const en = {
   "decision.planTestIntent": "Checks",
   "decision.planDependsOn": "After",
   "decision.notFound": "This decision could not be found.",
+  "decision.details": "Details",
+  "decision.confirmDestructive": "Confirm {label}?",
+  "decision.confirmAction": "Confirm",
 } as const;
 
 export type MessageKey = keyof typeof en;
