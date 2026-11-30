@@ -135,6 +135,9 @@ pub const METHODS: &[&str] = &[
     "import.legacy_v1",
     "import.status",
     "import.reauth.complete",
+    "project.add",
+    "project.remove",
+    "project.rename",
     "thread.create",
     "thread.list",
     "thread.get",
@@ -162,11 +165,13 @@ pub const METHODS: &[&str] = &[
     "config.mounts",
 ];
 
+pub(crate) type LiveSteer = (String, std::sync::mpsc::Sender<()>);
+
 /// The thread runtime.
 pub struct Threads {
     pub(crate) cfg: ThreadsConfig,
     pub(crate) conn: Arc<Mutex<Connection>>,
-    pub(crate) steer_channels: Mutex<HashMap<String, std::sync::mpsc::Sender<String>>>,
+    pub(crate) steer_channels: Mutex<HashMap<String, std::sync::mpsc::Sender<LiveSteer>>>,
     pub(crate) changed: std::sync::Condvar,
     sink: EventSink,
     flush_lock: Mutex<()>,
@@ -262,6 +267,7 @@ impl Threads {
             "import.legacy_v1" => self.import_legacy_v1(raw),
             "import.status" => self.import_status(raw),
             "import.reauth.complete" => self.import_reauth_complete(raw),
+            "project.add" | "project.remove" | "project.rename" => self.project_change(method, raw),
             "thread.create" => self.thread_create(raw, principal),
             "thread.list" => self.thread_list(raw),
             "thread.wait" => self.thread_wait(raw),

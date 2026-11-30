@@ -625,3 +625,113 @@ async fn messaging_daemon_routes_preserve_user_provenance() {
     );
     daemon.shutdown().await;
 }
+
+#[path = "common/fake_provider.rs"]
+mod fake_provider;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_conversation_fork_review_and_merge() {
+    let fx = Fx::new();
+    let mut cfg = fx.home.config();
+    cfg.threads.auto_drive = false;
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let project = call(&mut c, "project.add", json!({"path":fx.repo})).await;
+    let id = project["project_id"].as_str().unwrap();
+    assert_eq!(project["name"], "repo");
+    assert!(c
+        .call("project.add", json!({"path":fx.home.dir.path()}))
+        .await
+        .is_err());
+    assert_eq!(
+        call(&mut c, "project.add", json!({"path":fx.repo})).await["project_id"],
+        id
+    );
+    fake_provider::register(
+        &mut c,
+        fx.home.dir.path(),
+        json!([
+            {"match":"Implement fixture edit","files":{"child.txt":"from child"}},
+            {"match":"","files":{}}
+        ]),
+    )
+    .await;
+    call(&mut c,"provider.routing.chain.set",json!({"chain":{"id":"project-test","scope":{"project":id},"entries":[{"instance_id":"fixture","model":"fixture-model"}]}})).await;
+    call(
+        &mut c,
+        "orc.chat",
+        json!({"project_id":id,"text":"Start conversation"}),
+    )
+    .await;
+    let roots = call(&mut c, "thread.list", json!({"project_id":id})).await;
+    let parent = &roots["threads"][0]["thread_id"];
+    let child=call(&mut c,"thread.delegate",json!({"parent_thread_id":parent,"fork_from":parent,"role":"coder","task":"Implement fixture edit","isolation":"worktree","confirmed":true})).await;
+    let child = &child["thread"];
+    let wt = PathBuf::from(child["worktree_path"].as_str().unwrap());
+    let thread = &child["thread_id"];
+    call(&mut c, "thread.drive", json!({"thread_id":thread})).await;
+    assert!(fake_provider::calls(fx.home.dir.path())
+        .iter()
+        .any(|c| c["cwd"] == json!(wt)));
+    assert_eq!(
+        std::fs::read_to_string(wt.join("child.txt")).unwrap(),
+        "from child"
+    );
+    assert!(!fx.repo.join("child.txt").exists());
+    let events = all_events(&mut c).await;
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "PROJECT.REGISTRATION.RECORDED" && e["payload"]["project_id"] == id));
+    let cp = events
+        .iter()
+        .find(|e| {
+            e["type"] == "CHECKPOINT.CAPTURE.SUCCEEDED"
+                && e["payload"]["state"] == "sealed"
+                && e["payload"]["thread_id"] == *thread
+        })
+        .unwrap();
+    let diff = call(
+        &mut c,
+        "worktree.diff",
+        json!({"checkpoint_id":cp["payload"]["checkpoint_id"]}),
+    )
+    .await;
+    assert!(diff.to_string().contains("from child"), "{diff}");
+    std::fs::write(fx.repo.join("child.txt"), "from parent").unwrap();
+    git(&fx.repo, &["add", "child.txt"]);
+    git(&fx.repo, &["commit", "-m", "Independent parent change"]);
+    let conflict = c
+        .call("thread.merge_back", json!({"thread_id":thread}))
+        .await
+        .unwrap_err();
+    assert!(conflict.rpc().unwrap().message.contains("child.txt"));
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("child.txt")).unwrap(),
+        "from parent"
+    );
+    git(&fx.repo, &["revert", "--no-edit", "HEAD"]);
+    let receipt = call(&mut c, "thread.merge_back", json!({"thread_id":thread})).await;
+    assert_eq!(receipt["diff"]["files"][0], "child.txt");
+    git(&fx.repo, &["cat-file", "-e", "HEAD:child.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("child.txt")).unwrap(),
+        "from child"
+    );
+    assert_eq!(
+        call(&mut c, "thread.merge_back", json!({"thread_id":thread})).await["replayed"],
+        true
+    );
+    call(
+        &mut c,
+        "project.rename",
+        json!({"project_id":id,"name":"Changed"}),
+    )
+    .await;
+    assert_eq!(
+        call(&mut c, "project.add", json!({"path":fx.repo})).await["name"],
+        "Changed"
+    );
+    call(&mut c, "project.remove", json!({"project_id":id})).await;
+    assert!(fx.repo.join(".git").exists());
+    daemon.shutdown().await;
+}

@@ -52,6 +52,7 @@ import {
 /** Event types the desktop projects (documented contract for tammad producers). */
 export const PROJECTED_TYPES = [
   "PROJECT.REGISTRATION.RECORDED",
+  "PROJECT.REGISTRATION.REMOVED",
   "PROJECT.COMPLETION.FLAGGED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
@@ -278,10 +279,17 @@ function tag(ev: StoredEvent, key: string): string | null {
 export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects: Effect[]): void {
   const p: Payload = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
   switch (ev.type) {
+    case "PROJECT.REGISTRATION.REMOVED": {
+      const id = str(p,"projectId");
+      state.projects = state.projects.filter(project => project.id !== id);
+      if (state.activeProjectId === id) state.activeProjectId = state.projects[0]?.id ?? null;
+      return;
+    }
     case "PROJECT.REGISTRATION.RECORDED": {
       const id = str(p, "projectId");
       if (!id) return;
       const proj = ensureProject(state, id, str(p, "name"));
+      if (p["registered"] === true) proj.registered = true;
       proj.name = str(p, "name") ?? proj.name;
       proj.branch = str(p, "branch") ?? proj.branch;
       proj.currentTask = str(p, "currentTask") ?? proj.currentTask;

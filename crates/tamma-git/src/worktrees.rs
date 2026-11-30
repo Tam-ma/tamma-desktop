@@ -315,7 +315,81 @@ impl Workspace {
         })
     }
 
-    /// `true` when the checkout has any tracked change or non-ignored untracked file.
+    /// Commit a managed child and merge its head into the original parent checkout.
+    pub fn merge_back(
+        &self,
+        id: &str,
+        parent: &Path,
+        expected_branch: Option<&str>,
+    ) -> Result<String> {
+        let rec = self.active(id)?;
+        let _guard = self.lock_record(&rec);
+        let child = rec.worktree_path.as_path();
+        let target = RepoIdentity::discover(&self.git, parent)?;
+        if target.common_dir != rec.repo_common_dir || target.toplevel != parent.canonicalize()? {
+            return Err(GitError::Conflict("Parent checkout changed".into()));
+        }
+        let branch = |path: &Path| {
+            self.git
+                .cmd(path)
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .run()
+                .map(|o| o.text())
+        };
+        if rec.branch.as_deref() != Some(branch(child)?.as_str())
+            || expected_branch.is_some_and(|b| branch(parent).ok().as_deref() != Some(b))
+        {
+            return Err(GitError::Conflict(
+                "Checkout branch changed since the fork".into(),
+            ));
+        }
+
+        if !self
+            .git
+            .cmd(parent)
+            .args(["status", "--porcelain=v1", "--untracked-files=no"])
+            .run()?
+            .stdout
+            .is_empty()
+        {
+            return Err(GitError::Conflict(
+                "Commit or stash the parent checkout changes before merging".into(),
+            ));
+        }
+        if self.is_dirty(child)? {
+            self.git.cmd(child).args(["add", "-A", "--", "."]).run()?;
+            self.git
+                .cmd(child)
+                .checkpoint_identity()
+                .args(["commit", "-m", "Commit delegated thread changes"])
+                .run()?;
+        }
+        let oid = self.git.resolve_commit(child, "HEAD")?.oid;
+        let out = self
+            .git
+            .cmd(parent)
+            .checkpoint_identity()
+            .args(["merge", "--no-edit", "--no-autostash", &oid])
+            .run_allow_fail()?;
+        if !out.success() {
+            let conflicts = self
+                .git
+                .cmd(parent)
+                .args(["diff", "--name-only", "--diff-filter=U", "--"])
+                .run()?
+                .text();
+            if !conflicts.is_empty() {
+                self.git.cmd(parent).args(["merge", "--abort"]).run()?;
+                return Err(GitError::Conflict(format!(
+                    "Merge conflicts in {conflicts}"
+                )));
+            }
+            return Err(GitError::Conflict(format!("Merge failed: {}", out.stderr)));
+        }
+        Ok(oid)
+    }
+
+    /// Whether the checkout contains tracked or non-ignored untracked changes.
     pub fn is_dirty(&self, worktree: &Path) -> Result<bool> {
         let out = self
             .git

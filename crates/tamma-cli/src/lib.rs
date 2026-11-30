@@ -77,6 +77,19 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 }
                 return Ok(None);
             }
+            Some(Command::Project {
+                action: cli::ProjectAction::Add { path },
+            }) => {
+                let mut s = ctx.session().await?;
+                let path = std::env::current_dir()?.join(path);
+                let result = s.client.call("project.add", json!({"path":path})).await?;
+                let name = ops::cell(&result, &["name"]);
+                Ok(Outcome::ok(
+                    "project.add",
+                    result,
+                    format!("Registered {name}"),
+                ))
+            }
             Some(Command::Status(args)) => commands::status(&ctx, args.workflow.as_deref()).await,
             Some(Command::Daemon { action }) => match action {
                 DaemonAction::Start => commands::daemon_start(&ctx).await,

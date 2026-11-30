@@ -5,6 +5,7 @@
   multi-provider review panel matrix (siblings sharing a panel_id).
 -->
 <script lang="ts">
+  import { obj } from "../../ipc/daemon-ops";
   import { untrack } from "svelte";
   import { actionsFor, flatten, normalizeTree, panels, rootsOf, type ThreadNode } from "../../threads/tree";
   import { daemon } from "../../stores/daemon.svelte";
@@ -27,8 +28,10 @@
 
   async function loadRoots(): Promise<void> {
     try {
-      roots = rootsOf(await daemon.request("daemon_call", { op: { op: "thread_list", limit: 50 } }));
       const pid = daemon.state.activeProjectId;
+      const matches = rootsOf(await daemon.request("daemon_call", { op: { op: "thread_list", ...(pid ? {project_id:pid} : {}), limit: 500 } }));
+      if (pid !== daemon.state.activeProjectId) return;
+      roots = matches.filter(r => !pid || r.projectId === pid);
       if (!roots.some((r) => r.id === rootId)) rootId = (roots.find((r) => r.projectId === pid) ?? roots[0])?.id ?? null;
       await loadTree();
     } catch (e) {
@@ -49,6 +52,9 @@
     }
   }
   $effect(() => {
+    void daemon.state.activeProjectId;
+    void daemon.projectSubThreads.length;
+    void daemon.activeThread.length;
     untrack(() => void loadRoots());
   });
 
@@ -63,8 +69,11 @@
     notice = null;
     error = null;
     try {
-      await daemon.request("daemon_call", { op });
-      notice = label;
+      const result = await daemon.request("daemon_call", { op });
+      const diff = obj(obj(result)["diff"]);
+      notice = op.op === "thread_merge_back" && Array.isArray(diff["files"])
+        ? `${label} · ${diff["files_changed"]} files · ${diff["files"].join(", ")}`
+        : label;
       await loadTree();
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -91,7 +100,7 @@
           <option value={r.id}>{r.title}</option>
         {/each}
       </select>
-      <button type="button" class="icon-btn ml-auto" aria-label="Refresh thread tree" onclick={() => void loadTree()}><Icon name="refresh" size={14} /></button>
+      <button type="button" class="icon-btn ml-auto" aria-label="Refresh thread tree" onclick={() => void loadRoots()}><Icon name="refresh" size={14} /></button>
     </div>
     {#if error}<p class="px-3 py-1 text-xs text-danger" role="alert">{error}</p>{/if}
     {#if notice}<p class="px-3 py-1 text-xs text-ok" role="status">{notice}</p>{/if}
@@ -144,9 +153,13 @@
             </form>
           {/if}
         </li>
-      {:else}
-        <li class="px-3 py-6 text-center text-xs text-faint">{error ? "" : "No threads yet."}</li>
       {/each}
+      {#each daemon.projectSubThreads.filter(s => s.workflowStage) as sub (sub.id)}
+        <li class="px-3 py-1 text-xs"><button onclick={() => {ui.dockTab = sub.id; ui.setDockPanel("threads");}}>{sub.title} · {sub.status}</button></li>
+      {/each}
+      {#if !rows.length && !daemon.projectSubThreads.some(s => s.workflowStage)}
+        <li class="px-3 py-6 text-center text-xs text-faint">{error ? "" : "No threads yet."}</li>
+      {/if}
     </ul>
   </div>
   <aside class="w-72 shrink-0 overflow-y-auto border-l border-line p-2.5 text-xs" aria-label="Review panels" data-testid="panel-matrix">

@@ -122,6 +122,7 @@ export interface PrPill {
 }
 
 export interface Project {
+  registered?: boolean;
   id: string;
   name: string;
   /** Project-less scratch workspace (promotable later, D5-2). */

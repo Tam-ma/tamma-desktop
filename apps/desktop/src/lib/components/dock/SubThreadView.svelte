@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { obj } from "../../ipc/daemon-ops";
+  import { normalizeTurnPage } from "../../usage/provider-setup";
   import Approvals from "../canvas/Approvals.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -28,6 +30,32 @@
     }
   }
 
+  let liveText = $state("");
+  $effect(() => {
+    const id = sub.id;
+    const project = sub.projectId;
+    if (!daemon.isLive || sub.status === "done" || sub.status === "error") { liveText = ""; return; }
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let turn = "";
+    let cursor = 0;
+    async function poll() {
+      try {
+        const turns = obj(await daemon.call({op:"provider_turn_list"}))["turns"];
+        const active = Array.isArray(turns) && turns.map(obj).find(t => t["status"] === "running" && t["sub_thread_id"] === id && t["project_id"] === project);
+        if (stopped || !active || typeof active["turn_id"] !== "string") return;
+        if (turn !== active["turn_id"]) { turn = active["turn_id"]; cursor=0; liveText=""; }
+        const page = normalizeTurnPage(await daemon.call({op:"provider_turn_events",turn_id:turn,after_seq:cursor,limit:200}));
+        if (stopped) return;
+        liveText = (liveText + page.events.map(e => e.text ?? "").join("")).slice(-65536);
+        cursor = page.nextAfterSeq;
+      } catch { /* Retry while this child is visible. */ }
+      finally { if (!stopped) timer=setTimeout(() => void poll(),500); }
+    }
+    void poll();
+    return () => {stopped=true; clearTimeout(timer);};
+  });
+
   const whoTone = { agent: "text-fg", user: "text-steer", tool: "text-muted font-mono" } as const;
 </script>
 
@@ -42,6 +70,7 @@
       <p class="py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{line.text}</p>
     {/snippet}
   </VirtualStream>
+  {#if liveText}<pre class="max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{liveText}</pre>{/if}
   <Approvals projectId={sub.projectId} subThreadId={sub.id} />
   <form
     class="flex shrink-0 items-center gap-2 px-3 pt-1 pb-2.5"

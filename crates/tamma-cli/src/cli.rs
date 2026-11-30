@@ -34,7 +34,17 @@ pub struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ProjectAction {
+    Add { path: PathBuf },
+}
+
+#[derive(Debug, clap::Subcommand)]
 pub enum Command {
+    /// Register a local Git project.
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
     /// Daemon/protocol health, autonomy, workflows and pending decisions.
     Status(StatusArgs),
     /// Manage the local tammad daemon.

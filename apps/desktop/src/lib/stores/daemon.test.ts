@@ -133,6 +133,16 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     ]);
   });
 
+  it("reports a consumed steer as delivered and a boundary message as queued", async () => {
+    const store = new DaemonStore();
+    const request = vi.spyOn(store, "request");
+    const sub = { id: "child", projectId: "p", title: "Plan", agent: "planner", status: "running" as const, lines: [] };
+    request.mockResolvedValueOnce({message_id:"one",delivered:true}).mockResolvedValueOnce({});
+    expect(await store.steerSubThread(sub,"first")).toBe("Delivered.");
+    request.mockResolvedValueOnce({message_id:"two",mode:"queue"}).mockResolvedValueOnce({});
+    expect(await store.steerSubThread(sub,"second")).toBe("Queued for the agent.");
+  });
+
   it("does not mirror a failed thread delivery", async () => {
     const store = new DaemonStore();
     const request = vi.spyOn(store, "request").mockRejectedValue(new Error("offline"));

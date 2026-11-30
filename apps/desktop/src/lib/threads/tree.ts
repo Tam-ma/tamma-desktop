@@ -84,7 +84,7 @@ export function actionsFor(node: ThreadNode, isRoot: boolean): NodeActions {
   const done = isTerminal(node);
   return {
     fork: !done,
-    mergeBack: !isRoot && node.workspaceMode === "worktree" && (node.workState === "completed" || node.workState === "idle"),
+    mergeBack: !isRoot && node.workspaceMode === "worktree" && node.workState === "completed",
     cancel: !isRoot && !done,
   };
 }

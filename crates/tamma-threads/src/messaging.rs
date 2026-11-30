@@ -150,7 +150,7 @@ impl Threads {
         thread: &str,
         attempt: &str,
     ) -> std::sync::Arc<tamma_providers::driver::TurnExecutionContext> {
-        let (send, recv) = std::sync::mpsc::channel::<String>();
+        let (send, recv) = std::sync::mpsc::channel::<crate::service::LiveSteer>();
         self.steer_channels
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -160,14 +160,19 @@ impl Threads {
         let attempt = attempt.to_owned();
         let exec = tamma_providers::driver::TurnExecutionContext::default().with_durable_steers(
             move || {
-                let id = recv
+                let (id, ack) = recv
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .try_recv()
                     .ok()?;
                 let mut db = conn.lock().unwrap_or_else(|p| p.into_inner());
                 match consume_steer(&mut db, &id, &attempt) {
-                    Ok(text) => text,
+                    Ok(text) => {
+                        if text.is_some() {
+                            let _ = ack.send(());
+                        }
+                        text
+                    }
                     Err(_) => {
                         tracing::warn!("could not claim pending steer");
                         None

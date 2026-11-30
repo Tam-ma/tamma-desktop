@@ -21,6 +21,7 @@ pub mod error;
 pub mod events;
 pub mod import;
 mod messaging;
+mod projects;
 pub mod providers;
 pub mod service;
 pub mod tree;

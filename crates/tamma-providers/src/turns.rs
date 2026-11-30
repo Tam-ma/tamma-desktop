@@ -175,7 +175,7 @@ struct TurnState {
     pending: HashMap<String, (PendingApproval, mpsc::Sender<ApprovalDecision>)>,
     /// Receivers of approvals announced (and answerable) before the driver blocks on them.
     parked: HashMap<String, mpsc::Receiver<ApprovalDecision>>,
-    steer: Option<mpsc::Sender<String>>,
+    steer: Option<mpsc::Sender<(String, mpsc::Sender<()>)>>,
     result: Option<Value>,
     finished_at_ms: Option<i64>,
 }
@@ -549,7 +549,14 @@ impl ActiveTurnRegistry {
             // Delegations accept input through the durable thread.send queue only.
             exec = exec.with_durable_steers(move || existing.try_steer());
         } else {
-            turn.lock().steer = Some(exec.steer_channel());
+            let (send, recv) = mpsc::channel::<(String, mpsc::Sender<()>)>();
+            turn.lock().steer = Some(send);
+            let recv = Mutex::new(recv);
+            exec = exec.with_durable_steers(move || {
+                let (text, ack) = recv.lock().ok()?.try_recv().ok()?;
+                let _ = ack.send(());
+                Some(text)
+            });
         }
         map.insert(turn_id.clone(), turn.clone());
         drop(map);
@@ -604,6 +611,7 @@ impl ActiveTurnRegistry {
             )));
         }
         let turn = self.get(turn_id)?;
+        let (ack, received) = mpsc::channel();
         let sent = {
             let st = turn.lock();
             if st.status != LiveTurnStatus::Running {
@@ -611,13 +619,14 @@ impl ActiveTurnRegistry {
             }
             st.steer
                 .as_ref()
-                .is_some_and(|tx| tx.send(input.to_owned()).is_ok())
+                .is_some_and(|tx| tx.send((input.to_owned(), ack)).is_ok())
         };
         if !sent {
             return Err(HubError::conflict("the turn no longer accepts steering"));
         }
         turn.push(json!({"type": "steer_queued", "bytes": input.len()}));
-        Ok(json!({"turn_id": turn_id, "queued": true}))
+        let delivered = received.recv_timeout(Duration::from_millis(350)).is_ok();
+        Ok(json!({"turn_id": turn_id, "queued": !delivered, "delivered":delivered}))
     }
 
     /// `provider.turn.cancel`.

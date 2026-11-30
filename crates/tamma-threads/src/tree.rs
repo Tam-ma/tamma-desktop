@@ -620,7 +620,7 @@ impl Threads {
                     .to_string_lossy()
                     .into_owned(),
             ),
-            None => None,
+            None => self.project_path(&project)?,
         };
         let resolved = self.resolve_for(repo.as_deref())?;
         let role_raw = p.role.clone().unwrap_or_else(|| "orchestrator".into());
@@ -844,6 +844,7 @@ impl Threads {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&p.thread_id);
+        let mut acknowledgement = None;
         let mut out = self.delivery_tx(receipt, |tx| {
             let mut row = load_thread(tx, &p.thread_id)?;
             let sender = self.message_sender(tx, p.agent_token.as_ref(), &row)?;
@@ -871,7 +872,10 @@ impl Threads {
                     {
                         // The consumer verifies the committed row under the connection mutex.
                         if let Some(id) = out["message_id"].as_str() {
-                            let _ = channel.send(id.to_owned());
+                            let (ack, rx) = std::sync::mpsc::channel();
+                            if channel.send((id.to_owned(), ack)).is_ok() {
+                                acknowledgement = Some(rx);
+                            }
                         }
                     }
                     Ok(out)
@@ -882,6 +886,11 @@ impl Threads {
                 )),
             }
         })?;
+        if let Some(rx) = acknowledgement {
+            out["delivered"] = json!(rx
+                .recv_timeout(std::time::Duration::from_millis(350))
+                .is_ok());
+        }
         if requested == "auto" {
             out["requested_mode"] = json!("auto");
         }
@@ -1306,7 +1315,25 @@ impl Threads {
             if self.faults().hit("drive.before_turn") {
                 return Ok(());
             }
-            let result = self.cfg.providers.turn(&intent.request);
+            let result = (|| {
+                let Some((ws, id)) = self.cfg.workspace.as_ref().zip(intent.worktree_id.as_ref())
+                else {
+                    return self.cfg.providers.turn(&intent.request);
+                };
+                // A crash between begin and end can leave this thread's previous capture open.
+                for prior in ws.checkpoints(id) {
+                    if prior.state == tamma_git::checkpoint::CheckpointState::Open
+                        && prior.run_id == thread_id
+                    {
+                        self.record_checkpoint(&ws.checkpoint_end(&prior.checkpoint_id)?, &intent)?;
+                    }
+                }
+                let cp = ws.checkpoint_begin(id, thread_id, &intent.attempt_id)?;
+                self.record_checkpoint(&cp, &intent)?;
+                let result = self.cfg.providers.turn(&intent.request);
+                self.record_checkpoint(&ws.checkpoint_end(&cp.checkpoint_id)?, &intent)?;
+                result
+            })();
             let stop = self.finish_attempt(&intent, result)?;
             self.process_wakes()?;
             if stop {
@@ -1314,6 +1341,20 @@ impl Threads {
             }
         }
         Ok(())
+    }
+
+    fn record_checkpoint(
+        &self,
+        cp: &tamma_git::TurnCheckpoint,
+        intent: &AttemptIntent,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            ev("CHECKPOINT.CAPTURE.SUCCEEDED", json!({
+                "checkpoint_id":cp.checkpoint_id, "worktree_id":cp.worktree_id, "turn_id":cp.turn_id,
+                "state":cp.state, "attribution":cp.attribution,"thread_id":intent.thread_id,
+                "label":intent.request.task, "projectId":intent.request.project_id
+            })).tag("threadId",&intent.thread_id).tag("projectId",&intent.request.project_id).emit(tx)
+        })
     }
 
     /// Commits an attempt intent (or settles a drained queue). `None` = nothing to run.
@@ -1408,7 +1449,13 @@ impl Threads {
                 generation: row.generation,
                 thread_id: row.thread_id.clone(),
                 steer_ids: steers.into_iter().map(|(id, _)| id).collect(),
+                worktree_id: row.worktree_id.clone(),
                 request: TurnRequest {
+                    cwd: match row.workspace_mode.as_str() {
+                        "worktree" => Some(row.worktree_path.as_ref().ok_or_else(|| ThreadsError::invalid("Missing delegated worktree"))?.into()),
+                        "scratch" => None,
+                        _ => row.repo_path.as_ref().map(Into::into),
+                    },
                     agent_token,
                     execution,
                     route: row.thread_id.clone(),
@@ -1824,7 +1871,7 @@ impl Threads {
                 ),
             ));
         }
-        let diff = self.turn_diff(&child);
+
         self.tx(|tx| {
             let parent_row = load_thread(tx, &parent)?;
             guard_live(&parent_row).map_err(|_| {
@@ -1848,6 +1895,7 @@ impl Threads {
                 v["replayed"] = json!(true);
                 return Ok(v);
             }
+            let diff = self.merge_workspace(&child, &parent_row)?;
             let documents = documents_of(tx, &child.thread_id)?;
             let transfer_id = Uuid::now_v7().to_string();
             let payload = json!({
@@ -1890,51 +1938,58 @@ impl Threads {
         })
     }
 
-    /// The child's turn diff (read-only Git inspection; never applies changes).
-    fn turn_diff(&self, child: &ThreadRow) -> Value {
-        let (Some(ws), Some(wt_id)) = (&self.cfg.workspace, &child.worktree_id) else {
-            return json!({"files_changed": 0, "files": [], "workspace_mode": child.workspace_mode});
-        };
-        let Ok(rec) = ws.get(wt_id) else {
-            return json!({"files_changed": 0, "files": [], "workspace_mode": child.workspace_mode});
-        };
-        let git = ws.git();
-        let mut files: Vec<String> = Vec::new();
-        if let Ok(out) = git
-            .cmd(&rec.worktree_path)
-            .args(["diff", "--name-only", &rec.resolved_base_oid, "--"])
-            .run_allow_fail()
-        {
-            files.extend(out.text().lines().map(str::to_owned));
+    fn merge_workspace(&self, child: &ThreadRow, parent: &ThreadRow) -> Result<Value> {
+        if child.workspace_mode != "worktree" {
+            return Ok(json!({"files_changed":0,"files":[],"workspace_mode":child.workspace_mode}));
         }
-        if let Ok(out) = git
+        let ws = self
+            .cfg
+            .workspace
+            .as_ref()
+            .ok_or_else(|| ThreadsError::invalid("Workspace unavailable"))?;
+        let id = child
+            .worktree_id
+            .as_deref()
+            .ok_or_else(|| ThreadsError::invalid("Missing child checkout"))?;
+        let parent_path = parent
+            .worktree_path
+            .as_ref()
+            .or(parent.repo_path.as_ref())
+            .ok_or_else(|| ThreadsError::invalid("Missing parent checkout"))?;
+        let target = child.options["target_branch"]
+            .as_str()
+            .or(parent.branch.as_deref());
+        let oid = ws.merge_back(id, std::path::Path::new(parent_path), target)?;
+        let rec = ws.get(id)?;
+        let paths = ws
+            .git()
             .cmd(&rec.worktree_path)
-            .args(["status", "--porcelain=v1", "--untracked-files=all"])
-            .run_allow_fail()
-        {
-            for line in out.text().lines() {
-                if let Some(f) = line.get(3..) {
-                    if !files.iter().any(|x| x == f) {
-                        files.push(f.to_owned());
-                    }
-                }
-            }
-        }
-        files.sort();
-        files.truncate(500);
-        json!({
-            "workspace_mode": child.workspace_mode,
-            "base_oid": rec.resolved_base_oid,
-            "branch": rec.branch,
-            "files_changed": files.len(),
-            "files": files,
-        })
+            .args([
+                "diff",
+                "--name-only",
+                "-z",
+                &rec.resolved_base_oid,
+                &oid,
+                "--",
+            ])
+            .run()?;
+        let mut files = tamma_git::runner::split_nul(&paths.stdout);
+        let shown: Vec<_> = files
+            .by_ref()
+            .take(500)
+            .map(String::from_utf8_lossy)
+            .collect();
+        Ok(
+            json!({"workspace_mode":"worktree","commit":oid,"branch":rec.branch,
+            "base_oid":rec.resolved_base_oid,"files_changed":shown.len()+files.count(),"files":shown}),
+        )
     }
 }
 
 /// An admitted attempt waiting for its provider turn.
 #[derive(Debug, Clone)]
 struct AttemptIntent {
+    worktree_id: Option<String>,
     attempt_id: String,
     ordinal: i64,
     generation: i64,

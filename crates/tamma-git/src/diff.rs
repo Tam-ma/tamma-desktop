@@ -147,9 +147,12 @@ struct RawEntry {
 impl Workspace {
     /// One page of a checkpoint's turn diff.
     pub fn turn_diff(&self, checkpoint_id: &str, req: &DiffRequest) -> Result<DiffPage> {
-        let cp = self.checkpoint(checkpoint_id)?;
+        let mut cp = self.checkpoint(checkpoint_id)?;
         let rec = self.get(&cp.worktree_id)?;
         let wt = rec.worktree_path.as_path();
+        if cp.state == crate::checkpoint::CheckpointState::Open {
+            cp.after = Some(self.snapshot(wt)?);
+        }
         let segs = segments(&cp);
         let mut entries = Vec::new();
         for seg in &segs {

@@ -139,6 +139,8 @@ export function postable(comments: readonly ReviewComment[], headSha: string): R
 // -- Turn checkpoints & guarded restore ----------------------------------------
 
 export interface Checkpoint {
+  projectId?: string;
+  threadId?: string;
   id: string;
   worktreeId: string;
   turnId: string;
@@ -199,9 +201,11 @@ export function checkpointFromEvent(p: Record<string, unknown>, at: number): Che
     id,
     worktreeId,
     turnId,
+    ...(typeof p["projectId"] === "string" ? {projectId:p["projectId"]} : {}),
+    ...(typeof p["thread_id"] === "string" ? {threadId:p["thread_id"]} : {}),
     state: s(p["state"], "sealed"),
     at,
-    label: turnId ? `Turn ${turnId}` : id,
+    label: s(p["label"]) || (turnId ? `Turn ${turnId}` : id),
     attributionClean: s(obj(p["attribution"])["status"], "clean") === "clean",
   };
 }

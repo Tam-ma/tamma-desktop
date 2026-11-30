@@ -433,7 +433,13 @@ impl Workflows {
     }
 
     /// The governed tool gateway (the only path from model output to an action).
-    fn orc_tool(&self, orc_id: &str, project: &str, call: &ToolCall) -> Value {
+    fn orc_tool(
+        &self,
+        orc_id: &str,
+        project: &str,
+        call: &ToolCall,
+        folder: Option<&std::path::Path>,
+    ) -> Value {
         let Some((name, action, _, _)) = TOOLS.iter().find(|(n, ..)| *n == call.tool) else {
             return json!({"tool": call.tool, "status": "denied", "reason": "not in the orchestrator toolset"});
         };
@@ -472,7 +478,13 @@ impl Workflows {
                 .as_ref()
                 .map_or_else(|| json!({"accounts": []}), |h| h.list(false))),
             "workflow.start" => match orc_start_args(&args, project) {
-                Ok(args) => self.workflow_start(args, &principal),
+                Ok(mut args) => {
+                    if let Some(path) = folder {
+                        args["repo_path"] = json!(path);
+                        args["project_id"] = json!(project);
+                    }
+                    self.workflow_start(args, &principal)
+                }
                 Err(e) => Err(e),
             },
             "workflow.cancel" => self.workflow_cancel(args, &principal),
@@ -492,6 +504,15 @@ impl Workflows {
 
     /// `orc.chat`: one user message → one orc turn (+ governed tool calls) → one reply.
     pub fn orc_chat(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.orc_chat_in_project(raw, principal, None)
+    }
+
+    pub fn orc_chat_in_project(
+        &self,
+        raw: Value,
+        principal: &str,
+        folder: Option<std::path::PathBuf>,
+    ) -> Result<Value> {
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
         let text = bounded_text(&p.text)?;
@@ -538,7 +559,7 @@ impl Workflows {
             [&project], |r| r.get::<_, String>(0),
         ).optional()?))?.map(std::path::PathBuf::from);
         let req = ChatRequest {
-            cwd,
+            cwd: folder.clone().or(cwd),
             message_id: message_id.clone(),
             project_id: project.clone(),
             prompt,
@@ -550,7 +571,7 @@ impl Workflows {
                     .tool_calls
                     .iter()
                     .take(MAX_TOOL_CALLS)
-                    .map(|call| self.orc_tool(&orc_id, &project, call))
+                    .map(|call| self.orc_tool(&orc_id, &project, call, folder.as_deref()))
                     .collect();
                 (reply.text, results, reply.provider_instance_id, reply.output_tokens, None)
             }
