@@ -52,9 +52,9 @@
       <button type="button" role="tab" id="limits-tab-btn" aria-selected={ui.usageTab === "limits"} aria-controls="usage-panel" onclick={() => (ui.usageTab = "limits")}>Limits <span class="kbd ml-1">L</span></button>
     </div>
     {#if ui.usageTab === "usage"}
-      <label class="ml-2 flex items-center gap-1.5 text-[12px] text-muted">
+      <label class="ml-2 flex items-center gap-1.5 text-xs text-muted">
         <Icon name="server" size={13} />
-        <select class="field !h-7 !w-auto !py-0 text-[12px]" bind:value={ui.usageEnv} aria-label="Environment">
+        <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={ui.usageEnv} aria-label="Environment">
           <option value="all">All environments</option>
           {#each envs as env (env)}
             <option value={env}>{env}</option>
@@ -67,12 +67,12 @@
         {/each}
       </div>
     {/if}
-    <span class="ml-auto text-[11px] text-faint" data-testid="checked-at">
+    <span class="ml-auto text-2xs text-faint" data-testid="checked-at">
       {usage.loading ? "Checking…" : usage.checkedAt ? `Checked ${formatCountdown(now - usage.checkedAt)} ago` : "Not checked yet"}
     </span>
     <button type="button" class="btn btn-sm" onclick={() => void refresh()} disabled={usage.loading} aria-label="Refresh usage and limits"><Icon name="refresh" size={13} />Refresh</button>
   </div>
-  {#if usage.error}<p class="text-[12px] text-warn" role="alert">Limits check failed: {usage.error} — showing the last reading.</p>{/if}
+  {#if usage.error}<p class="text-xs text-warn" role="alert">Limits check failed: {usage.error} — showing the last reading.</p>{/if}
 
   <div id="usage-panel" role="tabpanel" aria-labelledby={ui.usageTab === "usage" ? "usage-tab-btn" : "limits-tab-btn"}>
     {#if ui.usageTab === "usage"}

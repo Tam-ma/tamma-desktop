@@ -11,7 +11,7 @@
 </script>
 
 <div data-testid="context-window">
-  <div class="flex items-baseline gap-2 text-[12px]">
+  <div class="flex items-baseline gap-2 text-xs">
     <span class="text-muted">Context window</span>
     <span class="ml-auto tabular-nums">{fmtTokens(context.usedTokens)} / {fmtTokens(context.limitTokens)}</span>
   </div>
@@ -22,6 +22,6 @@
     {/if}
   </div>
   {#if context.compactAtTokens !== null}
-    <p class="mt-1 text-[11px] text-faint">Auto-compacts at {fmtTokens(context.compactAtTokens)} tokens</p>
+    <p class="mt-1 text-2xs text-faint">Auto-compacts at {fmtTokens(context.compactAtTokens)} tokens</p>
   {/if}
 </div>

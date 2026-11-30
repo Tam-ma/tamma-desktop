@@ -128,7 +128,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
   it("opens first-run welcome only for the real entry point, with honest discovery states", async () => {
     await renderShell({ firstRun: true });
     const welcome = await screen.findByTestId("welcome");
-    expect(within(welcome).getByTestId("discovery-daemon")).toHaveTextContent(/Unavailable|Ready|Checking/);
+    expect(within(welcome).getByTestId("discovery-daemon")).toHaveTextContent(/Tamma is ready|Starting Tamma|Tamma couldn't start/);
     await userEvent.click(within(welcome).getByTestId("welcome-skip"));
     expect(within(welcome).getByTestId("welcome-step")).toBeInTheDocument();
   });
@@ -154,6 +154,11 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
   it("reports a partial sync with a rejected Linear token", async () => {
     await renderShell();
     ui.openView("connectors");
+    // Accounts show four at a time; Linear is on the second page of the fixture list.
+    const view = await screen.findByTestId("connectors-view");
+    const pager = await within(view).findByTestId("connectors-pager");
+    expect(within(view).queryByTestId("connector-linear")).toBeNull();
+    await userEvent.click(within(pager).getByRole("button", { name: "Next" }));
     const card = await screen.findByTestId("connector-linear");
     const button = await within(card).findByRole("button", { name: "Sync now" });
     const call = vi.spyOn(daemon, "request").mockResolvedValueOnce({
@@ -206,7 +211,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     const target = daemon.state.accounts.find((a) => a.status !== "active")!;
     await userEvent.click(await screen.findByTestId(`switch-${target.id}`));
     const drawer = await screen.findByTestId("handoff-drawer");
-    expect(within(drawer).getByTestId("handoff-thread")).toHaveTextContent(/retained by daemon/);
+    expect(within(drawer).getByTestId("handoff-thread")).toHaveTextContent(/kept private/);
     expect(document.body.innerHTML).not.toContain("native-thread-7f3a9c2e41b8");
   });
 

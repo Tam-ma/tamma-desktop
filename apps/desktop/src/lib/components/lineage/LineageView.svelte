@@ -94,7 +94,7 @@
   {:else}
     <ul class="flex flex-wrap gap-1" aria-label={i18n.t("lineage.coverage")} data-testid="lineage-coverage">
       {#each coverage as c (c.type)}
-        <li class="chip !h-5 text-[10px] {c.count ? '' : 'text-muted'}" data-type={c.type}>{typeName(c.type)} <span class="font-mono">{c.count}</span></li>
+        <li class="chip !h-5 text-2xs {c.count ? '' : 'text-muted'}" data-type={c.type}>{typeName(c.type)} <span class="font-mono">{c.count}</span></li>
       {/each}
     </ul>
     <div class="flex gap-3 overflow-x-auto pb-2" role="list" aria-label={i18n.t("lineage.chain")}>
@@ -103,10 +103,10 @@
           <h3 class="eyebrow">{i18n.t("lineage.generation", { n: gi + 1 })}</h3>
           {#each col as d (d.id)}
             {@const phase = ringPhase(d.state)}
-            <button type="button" class="card flex flex-col items-start gap-0.5 p-2 text-start text-xs {ui.lineageDocument === d.id ? 'ring-2 ring-accent' : 'hover:border-border-strong'}" aria-pressed={ui.lineageDocument === d.id} onclick={() => void select(d.id)} data-testid="lineage-node-{d.id}">
-              <span class="flex w-full items-center gap-1.5"><span class="font-medium">{typeName(d.type)}</span><span class="ms-auto text-[10px] {RING[phase]}">{i18n.t(`lineage.phase.${phase}`)}</span></span>
-              <span class="w-full truncate text-[11px] text-muted">{d.title}</span>
-              <span class="font-mono text-[10px] text-faint">r{d.revision} · v{d.schemaVersion}</span>
+            <button type="button" class="card flex flex-col items-start gap-0.5 p-2 text-start text-xs {ui.lineageDocument === d.id ? 'ring-2 ring-accent' : 'hover:border-border'}" aria-pressed={ui.lineageDocument === d.id} onclick={() => void select(d.id)} data-testid="lineage-node-{d.id}">
+              <span class="flex w-full items-center gap-1.5"><span class="font-medium">{typeName(d.type)}</span><span class="ms-auto text-2xs {RING[phase]}">{i18n.t(`lineage.phase.${phase}`)}</span></span>
+              <span class="w-full truncate text-2xs text-muted">{d.title}</span>
+              <span class="font-mono text-2xs text-faint">r{d.revision} · v{d.schemaVersion}</span>
             </button>
           {/each}
         </div>
@@ -131,7 +131,7 @@
           <h3 class="eyebrow mb-1">{i18n.t("lineage.revisions")}</h3>
           <ol class="flex flex-col gap-1" data-testid="lineage-revisions">
             {#each detail.revisions as r (r.id)}
-              <li class="flex items-center gap-2 font-mono text-[11px]">
+              <li class="flex items-center gap-2 font-mono text-2xs">
                 {#if r.parentRevision}<span class="text-faint">r{r.parentRevision} →</span>{/if}
                 <span class="font-semibold">r{r.revision}</span>
                 <span class="text-muted">{r.state}</span>
@@ -146,9 +146,9 @@
               <h3 class="eyebrow mb-1">{i18n.t(group.key as "lineage.parents")}</h3>
               <ul class="flex flex-col gap-0.5">
                 {#each group.list as p (p.id)}
-                  <li><button type="button" class="text-start text-[11px] text-accent-2 hover:underline" onclick={() => void select(p.id)}>{typeName(p.type)} · r{p.revision}</button></li>
+                  <li><button type="button" class="text-start text-2xs text-accent-2 hover:underline" onclick={() => void select(p.id)}>{typeName(p.type)} · r{p.revision}</button></li>
                 {:else}
-                  <li class="text-[11px] text-faint">{i18n.t("lineage.none")}</li>
+                  <li class="text-2xs text-faint">{i18n.t("lineage.none")}</li>
                 {/each}
               </ul>
             </div>
@@ -157,7 +157,7 @@
         {#if detail.transitions.length}
           <div>
             <h3 class="eyebrow mb-1">{i18n.t("lineage.transitions")}</h3>
-            <ol class="flex flex-col gap-0.5 text-[11px]">
+            <ol class="flex flex-col gap-0.5 text-2xs">
               {#each detail.transitions as tr, i (i)}
                 <li class="flex gap-2"><span class="font-mono text-faint">{tr.at ? i18n.time(tr.at) : "—"}</span><span>{tr.from ?? "∅"} → {tr.to}</span><span class="text-muted">{tr.reason}</span></li>
               {/each}

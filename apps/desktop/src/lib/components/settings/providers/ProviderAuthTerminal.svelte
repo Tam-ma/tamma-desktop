@@ -266,19 +266,19 @@
 </script>
 
 <div
-  class="flex flex-col gap-2 rounded-lg border border-border bg-bg p-2.5"
+  class="flex flex-col gap-2 rounded-lg border border-line bg-bg p-2.5"
   data-testid="provider-auth-terminal"
   data-phase={phase}
 >
-  <div class="flex flex-wrap items-center gap-2 text-[11px]">
-    <Icon name="terminal" size={13} class="text-accent" />
+  <div class="flex flex-wrap items-center gap-2 text-2xs">
+    <Icon name="terminal" size={13} class="text-faint" />
     <span class="font-medium text-fg">{driverLabel} sign-in terminal</span>
     <code class="truncate font-mono text-faint">{commandText || loginCommandDisplay}</code>
     <div class="ms-auto flex items-center gap-1.5">
       {#if phase === "running"}
         <button
           type="button"
-          class="btn btn-sm !h-6 text-[11px]"
+          class="btn btn-sm !h-6 text-2xs"
           title="Send Enter"
           onclick={() => void writeRaw("\r")}
         >
@@ -286,14 +286,14 @@
         </button>
         <button
           type="button"
-          class="btn btn-sm !h-6 text-[11px]"
+          class="btn btn-sm !h-6 text-2xs"
           title="Send Ctrl+C"
           onclick={() => void writeRaw("\u0003")}
         >
           Ctrl+C
         </button>
       {/if}
-      <button type="button" class="btn btn-sm btn-ghost !h-6 text-[11px]" onclick={() => void cancelTerminal()}>
+      <button type="button" class="btn btn-sm btn-ghost !h-6 text-2xs" onclick={() => void cancelTerminal()}>
         {phase === "running" ? "Cancel" : "Close"}
       </button>
     </div>
@@ -310,7 +310,7 @@
       {#if verificationUrl}
         <button
           type="button"
-          class="btn btn-sm btn-primary !h-6 text-[11px]"
+          class="btn btn-sm btn-primary !h-6 text-2xs"
           data-testid="auth-open-browser"
           onclick={() => void openSignInLink()}
         >
@@ -322,7 +322,7 @@
 
   <div
     bind:this={viewport}
-    class="h-44 overflow-auto rounded-md border border-border/70 bg-chrome px-2.5 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-fg"
+    class="h-44 overflow-auto rounded-md border border-line bg-chrome px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-fg"
     role="log"
     aria-label="{driverLabel} sign-in output"
     data-testid="provider-auth-terminal-output"

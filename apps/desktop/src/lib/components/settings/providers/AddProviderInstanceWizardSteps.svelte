@@ -34,12 +34,12 @@
       class="flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-60 {isCurrent
         ? 'border-accent/60 bg-surface-2 text-fg'
         : isCompleted
-          ? 'border-border bg-surface text-fg hover:border-border-strong'
-          : 'border-border/60 bg-bg/40 text-muted hover:border-border'}"
+          ? 'border-line bg-surface text-fg hover:border-border'
+          : 'border-line bg-bg/40 text-muted hover:border-line'}"
       onclick={() => onStepClick(index)}
     >
       <span
-        class="flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold {isCurrent
+        class="flex size-5 shrink-0 items-center justify-center rounded-full text-2xs font-semibold {isCurrent
           ? 'bg-accent text-white'
           : isCompleted
             ? 'bg-ok/20 text-ok'
@@ -54,7 +54,7 @@
       <span class="min-w-0 flex-1">
         <span class="block truncate text-xs font-medium">{title}</span>
         {#if summary}
-          <span class="block truncate text-[10.5px] text-faint">{summary}</span>
+          <span class="block truncate text-2xs text-faint">{summary}</span>
         {/if}
       </span>
     </button>

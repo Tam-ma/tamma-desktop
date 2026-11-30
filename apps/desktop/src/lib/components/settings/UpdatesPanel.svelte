@@ -4,15 +4,15 @@
   import { updates } from "../../stores/updates.svelte";
 </script>
 
-<section class="mx-auto grid max-w-3xl gap-3 p-5" aria-labelledby="updates-title">
-  <h2 id="updates-title" class="text-lg font-semibold">{i18n.t("updates.title")}</h2>
-  <p>{i18n.t("updates.version", { version })}</p>
-  <div aria-live="polite" aria-atomic="true">
+<section class="card flex flex-col gap-2.5 p-4" aria-labelledby="updates-title">
+  <h2 id="updates-title" class="text-[13px] font-semibold">{i18n.t("updates.title")}</h2>
+  <p class="text-xs text-muted">{i18n.t("updates.version", { version })}</p>
+  <div class="text-[13px]" aria-live="polite" aria-atomic="true">
     {#if updates.phase === "current"}
       {i18n.t("updates.current")}
     {:else if updates.phase === "available" && updates.release}
       {i18n.t("updates.available", { version: updates.release.version })}
-      <p dir="auto" class="whitespace-pre-wrap break-words">{updates.release.notes ?? ""}</p>
+      <p dir="auto" class="mt-1 text-xs break-words whitespace-pre-wrap text-muted">{updates.release.notes ?? ""}</p>
     {:else if updates.phase === "error"}
       {i18n.t(`updates.error.${updates.failed}`)}
     {:else if updates.phase !== "confirm" && updates.phase !== "idle" && updates.phase !== "available"}

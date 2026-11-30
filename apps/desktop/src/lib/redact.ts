@@ -77,7 +77,7 @@ export function redactValue(v: unknown, depth = 0): unknown {
     for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
       const key = k.toLowerCase();
       if (SECRET_KEYS.has(key)) out[k] = REDACTED;
-      else if (NATIVE_SESSION_KEYS.has(key)) out[k] = x ? "[native session retained by daemon]" : x;
+      else if (NATIVE_SESSION_KEYS.has(key)) out[k] = x ? "[session kept private]" : x;
       else out[k] = redactValue(x, depth + 1);
     }
     return out;

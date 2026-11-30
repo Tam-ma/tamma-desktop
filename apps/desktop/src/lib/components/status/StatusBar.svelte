@@ -79,9 +79,9 @@
   }
 </script>
 
-<footer class="flex h-7 shrink-0 items-center gap-1 border-t border-border bg-chrome px-2 text-[11.5px]" aria-label={i18n.t("status.region")} data-testid="status-bar" data-focus-region="status" tabindex="-1">
-  <span class="flex items-center gap-1.5 px-1.5 {health === 'ok' ? 'text-ok' : health === 'offline' ? 'text-danger' : 'text-warn'}" data-testid="status-health" title={daemon.connection.note}>
-    <span class="size-1.5 rounded-full bg-current" aria-hidden="true"></span>
+<footer class="flex h-7 shrink-0 items-center gap-0.5 border-t border-line bg-chrome px-2 text-xs text-muted" aria-label={i18n.t("status.region")} data-testid="status-bar" data-focus-region="status" tabindex="-1">
+  <span class="flex items-center gap-1.5 px-1.5 {health === 'ok' ? 'text-muted' : health === 'offline' ? 'text-danger' : 'text-warn'}" data-testid="status-health" title={daemon.connection.note}>
+    <span class="size-1.5 rounded-full {health === 'ok' ? 'bg-ok' : 'bg-current'}" aria-hidden="true"></span>
     {i18n.t(`status.health.${health}`)}
   </span>
   <span class="px-1.5 font-mono {latencyTone}" data-testid="status-latency" title={i18n.t("status.latencyTitle")}>
@@ -91,17 +91,17 @@
     <button type="button" class="btn btn-sm btn-ghost !h-5" onclick={() => (ui.notice = { level: "info", message: i18n.t("status.diagnose", { ms: latency ?? 0 }) })}>{i18n.t("status.diagnoseAction")}</button>
   {/if}
 
-  <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
+  <span class="mx-1.5 h-3.5 w-px bg-line" aria-hidden="true"></span>
   <AutonomyDial />
 
   {#if tammaAi.status}
     <button
       type="button"
-      class="flex h-6 items-center gap-1 rounded-md px-2 transition-colors hover:bg-surface-2 {aiPaid ? 'text-accent' : 'text-muted'}"
+      class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg {aiPaid ? 'text-fg' : ''}"
       data-testid="tamma-ai-pill"
       data-mode={tammaAi.status.mode}
       aria-label={i18n.t("tammaAi.pill.label", { mode: aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free") })}
-      onclick={() => ui.openSettings("tamma-ai")}
+      onclick={() => ui.showSettings("tamma-ai")}
     >
       <Icon name="sparkles" size={13} />{aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free")}
     </button>
@@ -109,7 +109,7 @@
 
   <button
     type="button"
-    class="flex h-6 items-center gap-1 rounded-md px-2 font-medium transition-colors hover:bg-surface-2 {pending > 0 ? 'text-warn' : 'text-muted'}"
+    class="flex h-6 items-center gap-1 rounded-control px-2 font-medium transition-colors hover:bg-hover {pending > 0 ? 'text-warn' : 'text-muted'}"
     data-testid="escalation-badge"
     aria-label={i18n.t("status.badge", { count: pending })}
     onclick={openFirstPending}
@@ -119,7 +119,7 @@
 
   <button
     type="button"
-    class="flex h-6 items-center gap-1 rounded-md px-2 text-muted transition-colors hover:bg-surface-2"
+    class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg"
     data-testid="failover-indicator"
     aria-label={recovered && lastFailover ? i18n.t("status.recovered", { to: lastFailover.to }) : i18n.t("status.failovers", { count: failovers })}
     title={recovered && lastFailover ? i18n.t("status.recovered", { to: lastFailover.to }) : i18n.t("status.failovers", { count: failovers })}
@@ -131,20 +131,20 @@
 
   <span class="ms-auto"></span>
   {#if daemon.connection.native}
-    <button type="button" class="btn btn-sm btn-ghost" onclick={() => void requestQuit()}>{i18n.t("app.quit")}</button>
+    <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" onclick={() => void requestQuit()}>{i18n.t("app.quit")}</button>
   {/if}
-  <button type="button" class="flex h-6 items-center gap-1 rounded-md px-2 text-muted hover:bg-surface-2" aria-label={i18n.t("history.title")} onclick={() => { ui.rememberFocus(); reversible.historyOpen = true; }} data-testid="history-button">
+  <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" aria-label={i18n.t("history.title")} onclick={() => { ui.rememberFocus(); reversible.historyOpen = true; }} data-testid="history-button">
     <Icon name="rotateCcw" size={13} /><span class="font-mono tabular-nums">{reversible.history.length}</span>
   </button>
-  <button type="button" class="flex h-6 items-center gap-1 rounded-md px-2 text-muted hover:bg-surface-2" aria-label={i18n.t("status.language", { lang: i18n.t(i18n.locale === "en" ? "prefs.lang.ar" : "prefs.lang.en") })} onclick={toggleLocale} data-testid="locale-toggle">
+  <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" aria-label={i18n.t("status.language", { lang: i18n.t(i18n.locale === "en" ? "prefs.lang.ar" : "prefs.lang.en") })} onclick={toggleLocale} data-testid="locale-toggle">
     <Icon name="languages" size={13} />{i18n.locale === "en" ? "EN" : "AR"}
   </button>
 </footer>
 
 {#if ui.policyToast}
   {@const toast = ui.policyToast}
-  <div class="fixed bottom-9 start-3 z-50 flex max-w-md items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2.5 text-xs shadow-xl" role="status" data-testid="policy-toast">
-    <Icon name="sliders" size={14} class="mt-px shrink-0 text-accent" />
+  <div class="pop-surface fixed bottom-9 start-3 z-50 flex max-w-md items-start gap-2 px-3 py-2.5 text-xs" role="status" data-testid="policy-toast">
+    <Icon name="sliders" size={14} class="mt-px shrink-0 text-faint" />
     <div class="min-w-0 flex-1">
       <p class="font-medium">{i18n.t("policy.toastTitle", { old: toast.change.old ?? "—", new: toast.change.new, surface: toast.change.surface })}</p>
       <p class="mt-0.5 text-muted">{i18n.t("policy.toastBody", { list: toast.workflows.join(", ") })}</p>

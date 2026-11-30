@@ -160,13 +160,16 @@
         : [...modelPrefs.favoriteModels, slug],
     });
   }
+
+  /** Which half of the account editor is showing. */
+  let editorTab = $state<"account" | "models">("account");
 </script>
 
 {#if mode === "list"}
   <div
     class="flex items-center gap-2 rounded-lg border px-2.5 py-2 transition-colors {selected
       ? 'border-accent/60 bg-surface-2'
-      : 'border-border/70 bg-surface hover:border-border-strong hover:bg-hover'}"
+      : 'border-line bg-surface hover:border-border hover:bg-hover'}"
     data-testid="provider-list-item-{instance.instanceId}"
     data-selected={selected ? "true" : "false"}
   >
@@ -177,7 +180,7 @@
       onclick={() => onSelect?.()}
     >
       <span
-        class="flex size-7 shrink-0 items-center justify-center rounded-md border border-border/80 bg-surface-2 text-[11px] font-semibold text-accent"
+        class="flex size-7 shrink-0 items-center justify-center rounded-md border border-line bg-surface-2 text-2xs font-semibold text-accent"
         style={accentStyle}
       >
         {(meta?.shortLabel ?? instance.driver).slice(0, 2).toUpperCase()}
@@ -186,10 +189,10 @@
         <span class="flex items-center gap-1.5">
           <span class="truncate text-xs font-semibold text-fg">{instance.displayName}</span>
           {#if versionLabel}
-            <span class="shrink-0 font-mono text-[10px] text-faint">{versionLabel}</span>
+            <span class="shrink-0 font-mono text-2xs text-faint">{versionLabel}</span>
           {/if}
         </span>
-        <span class="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
+        <span class="mt-0.5 flex items-center gap-1.5 text-2xs text-muted">
           <span class="inline-block size-1.5 shrink-0 rounded-full {PROVIDER_STATUS_DOT_CLASS[statusKey]}"></span>
           <span class="truncate">{summary.headline}</span>
         </span>
@@ -205,7 +208,7 @@
       data-testid="provider-enable-toggle-{instance.instanceId}"
       class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 {instance.enabled
         ? 'bg-accent'
-        : 'bg-raised ring-1 ring-border-strong'}"
+        : 'bg-raised ring-1 ring-border'}"
       onclick={() => void toggleEnabled()}
     >
       <span
@@ -217,13 +220,13 @@
   </div>
 {:else}
   <article
-    class="card flex flex-col divide-y divide-border/70 overflow-hidden"
+    class="card flex flex-col divide-y divide-line overflow-hidden"
     data-testid="provider-editor-{instance.instanceId}"
   >
     <!-- Header -->
     <div class="flex flex-wrap items-start gap-3 p-4">
       <span
-        class="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-surface-2 text-xs font-semibold text-accent"
+        class="flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-2 text-xs font-semibold text-accent"
         style={accentStyle}
       >
         {(meta?.shortLabel ?? instance.driver).slice(0, 2).toUpperCase()}
@@ -231,10 +234,10 @@
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-2">
           <h3 class="text-sm font-semibold text-fg">{instance.displayName}</h3>
-          <span class="chip text-[11px] text-muted">{meta?.label ?? instance.driver}</span>
-          <span class="font-mono text-[11px] text-faint">{instance.instanceId}</span>
+          <span class="chip text-2xs text-muted">{meta?.label ?? instance.driver}</span>
+          <span class="font-mono text-2xs text-faint">{instance.instanceId}</span>
           {#if versionLabel}
-            <span class="chip font-mono text-[10.5px] text-muted">{versionLabel}</span>
+            <span class="chip font-mono text-2xs text-muted">{versionLabel}</span>
           {/if}
         </div>
         <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted">
@@ -283,10 +286,19 @@
       <div class="bg-danger/10 px-4 py-2 text-xs text-danger" role="alert">{sectionError}</div>
     {/if}
 
+    <!-- One account, two short pages instead of one long form. -->
+    <div class="px-4 py-2.5">
+      <div class="seg" role="tablist" aria-label="{instance.displayName} settings">
+        <button type="button" role="tab" aria-selected={editorTab === "account"} data-testid="provider-tab-account" onclick={() => (editorTab = "account")}>Sign-in</button>
+        <button type="button" role="tab" aria-selected={editorTab === "models"} data-testid="provider-tab-models" onclick={() => (editorTab = "models")}>Models <span class="ms-1 text-faint tabular-nums">{instance.models.length}</span></button>
+      </div>
+    </div>
+
+    {#if editorTab === "account"}
     <!-- Identity: Accent color + Display name + Enabled -->
     <div class="flex flex-wrap items-end gap-3 p-4">
       <div class="flex flex-col gap-1">
-        <span class="text-[11px] font-medium text-muted">Accent</span>
+        <span class="text-2xs font-medium text-muted">Accent</span>
         <ProviderAccentColorPicker
           displayName={instance.displayName}
           value={instance.accentColor}
@@ -296,7 +308,7 @@
       </div>
 
       <label class="flex min-w-44 flex-1 flex-col gap-1 text-xs">
-        <span class="text-[11px] font-medium text-muted">Display name</span>
+        <span class="text-2xs font-medium text-muted">Display name</span>
         <input
           type="text"
           class="field !h-8 text-xs"
@@ -323,7 +335,7 @@
           data-testid="provider-editor-enable-toggle"
           class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 {instance.enabled
             ? 'bg-accent'
-            : 'bg-raised ring-1 ring-border-strong'}"
+            : 'bg-raised ring-1 ring-border'}"
           onclick={() => void toggleEnabled()}
         >
           <span
@@ -351,7 +363,7 @@
       <div class="flex items-center justify-between gap-2">
         <div>
           <p class="text-xs font-medium text-fg">CLI binary</p>
-          <p class="text-[11.5px] text-muted">
+          <p class="text-xs text-muted">
             {#if detection?.installed && detection.binaryPath}
               Detected at <code class="font-mono text-fg">{detection.binaryPath}</code>
             {:else}
@@ -411,6 +423,7 @@
 
     </div>
 
+    {:else}
     <!-- Models -->
     <div class="flex flex-col gap-2 p-4">
       <p class="text-xs font-medium text-fg">Models</p>
@@ -431,5 +444,6 @@
         onModelOrderChange={(next) => onModelPrefsChange({ modelOrder: next })}
       />
     </div>
+    {/if}
   </article>
 {/if}

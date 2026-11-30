@@ -19,7 +19,7 @@
 </script>
 
 <figure class="m-0" data-testid="trend-chart">
-  <figcaption class="mb-1 flex items-center gap-3 text-[11px] text-faint">
+  <figcaption class="mb-1 flex items-center gap-3 text-2xs text-faint">
     <span class="flex items-center gap-1"><span class="inline-block size-2 rounded-sm bg-accent/60"></span>Tokens</span>
     <span class="flex items-center gap-1"><span class="inline-block h-0.5 w-3 bg-steer"></span>Est. cost</span>
     <span class="ml-auto tabular-nums">
@@ -42,7 +42,7 @@
     {/each}
     <path d={line} fill="none" stroke="var(--color-steer)" stroke-width="1.6" vector-effect="non-scaling-stroke" />
   </svg>
-  <div class="mt-0.5 flex justify-between text-[10px] text-dim tabular-nums">
+  <div class="mt-0.5 flex justify-between text-2xs text-dim tabular-nums">
     <span>{points[0]?.label ?? ""}</span><span>{points.at(-1)?.label ?? ""}</span>
   </div>
 </figure>

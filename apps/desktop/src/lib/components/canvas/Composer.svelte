@@ -1,19 +1,25 @@
 <!--
-  The assistant persists both sides of the conversation. Its events populate the transcript.
+  Main message box (visual system §5.3): one rounded surface floating at the
+  bottom of the conversation column that grows with its text. Sending is a
+  receipted command: the draft clears only on a committed receipt, and the
+  message renders when its event lands.
 
-  Typing `/` opens the local command menu. `/usage-limits` never reaches orc:
-  it opens an inline Limits snapshot card above the composer that closes when
-  dismissed or on the next send.
+  Typing `/` opens the local command menu. `/usage-limits` is never sent: it
+  opens an inline limits card above the box that closes when dismissed or on
+  the next send.
 -->
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import LimitsSnapshot from "../usage/LimitsSnapshot.svelte";
+  import { isMacPlatform } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
 
-  const SEND_HINT = "⌘↵";
+  const SEND_HINT = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent) ? "⌘↵" : "Ctrl ↵";
   const COMMANDS = [{ name: "/usage-limits" }] as const;
+  /** The box grows with its text up to this height, then scrolls. */
+  const MAX_HEIGHT_PX = 240;
   let { placeholder }: { placeholder?: string } = $props();
   const projectId = $derived(daemon.chatProjectId);
   const draft = $derived(ui.draftFor(projectId));
@@ -21,6 +27,42 @@
   let error = $state<string | null>(null);
   let menuIndex = $state(0);
   let menuDismissed = $state(false);
+  let box = $state<HTMLTextAreaElement | null>(null);
+
+  const quota = $derived(daemon.state.quota);
+  const providerLabel = $derived(`${quota.provider} ${quota.account}`.trim());
+
+  // Grow with the text. Skipped where there is no layout to measure.
+  function fit(): void {
+    const el = box;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) el.style.height = `${Math.min(el.scrollHeight, MAX_HEIGHT_PX)}px`;
+  }
+  $effect(() => {
+    void draft;
+    fit();
+  });
+  // Text re-wraps when the column changes width (pane drag, window resize), so re-measure then.
+  $effect(() => {
+    const el = box;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let width = -1;
+    const observer = new ResizeObserver((entries) => {
+      const next = entries[0]?.contentRect.width ?? width;
+      if (next === width) return;
+      width = next;
+      fit();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
+
+  function openCommands(): void {
+    if (!projectId || draft) return;
+    onInput("/");
+    box?.focus();
+  }
 
   const query = $derived(/^\/[\w-]*$/.test(draft.trim()) ? draft.trim().toLowerCase() : null);
   const matches = $derived(query === null || menuDismissed ? [] : COMMANDS.filter((c) => c.name.startsWith(query)));
@@ -95,64 +137,78 @@
 </script>
 
 <form
-  class="relative shrink-0 border-t border-border bg-bg px-3 py-2.5"
+  class="relative shrink-0 bg-bg pb-3"
   onsubmit={(e) => {
     e.preventDefault();
     void send();
   }}
   aria-label={i18n.t("chat.message")}
 >
-  {#if ui.usageCard}
-    <section class="mb-2 rounded-xl border border-border bg-surface-2 p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
-      <div class="mb-2 flex items-center gap-2">
-        <Icon name="usage" size={14} class="text-accent" />
-        <span class="text-[12.5px] font-semibold">Usage limits</span>
-        <span class="font-mono text-[11px] text-faint">/usage-limits</span>
-        <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={() => ui.openUsage("limits")}>Open full view</button>
-        <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)}><Icon name="x" size={14} /></button>
+  <div class="thread-col relative">
+    {#if ui.usageCard}
+      <section class="card mb-2 p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
+        <div class="mb-2 flex items-center gap-2">
+          <Icon name="usage" size={14} class="text-faint" />
+          <span class="text-[13px] font-semibold">Usage limits</span>
+          <span class="font-mono text-2xs text-faint">/usage-limits</span>
+          <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={() => ui.openUsage("limits")}>Open full view</button>
+          <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)}><Icon name="x" size={14} /></button>
+        </div>
+        <div class="max-h-72 overflow-y-auto"><LimitsSnapshot showContext /></div>
+      </section>
+    {/if}
+    {#if matches.length}
+      <div class="pop-surface absolute inset-x-6 bottom-full z-10 mb-1 p-1" role="listbox" aria-label="Commands" data-testid="slash-menu">
+        {#each matches as c, i (c.name)}
+          <button
+            type="button"
+            role="option"
+            aria-selected={i === menuIndex}
+            class="flex w-full items-center gap-2 rounded-control px-2.5 py-1.5 text-start text-[13px] {i === menuIndex ? 'bg-active' : 'hover:bg-hover'}"
+            onclick={() => runLocal(c.name)}
+          >
+            <span class="font-mono">{c.name}</span>
+            <span class="truncate text-xs text-faint">{i18n.t("chat.limits")}</span>
+          </button>
+        {/each}
       </div>
-      <div class="max-h-72 overflow-y-auto"><LimitsSnapshot showContext /></div>
-    </section>
-  {/if}
-  {#if matches.length}
-    <div class="absolute right-3 bottom-full left-3 mb-1 rounded-xl border border-border bg-pop p-1 shadow-[var(--shadow-pop)]" role="listbox" aria-label="Commands" data-testid="slash-menu">
-      {#each matches as c, i (c.name)}
+    {/if}
+    <div class="rounded-composer border border-border bg-surface shadow-composer transition-colors duration-150 hover:border-border-strong focus-within:border-accent">
+      <textarea
+        bind:this={box}
+        id="workflow-composer"
+        rows="1"
+        class="block max-h-60 min-h-11 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-sm leading-6 placeholder:text-faint focus:outline-none disabled:cursor-not-allowed"
+        placeholder={placeholder ?? i18n.t("chat.message")}
+        aria-label={i18n.t("chat.message")}
+        value={draft}
+        oninput={(e) => onInput(e.currentTarget.value)}
+        onkeydown={onKeydown}
+        disabled={!projectId}
+      ></textarea>
+      <div class="flex items-center gap-1 ps-2 pe-2 pb-2 text-2xs text-muted">
+        <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0} onclick={openCommands}><Icon name="slash" size={15} /></button>
         <button
           type="button"
-          role="option"
-          aria-selected={i === menuIndex}
-          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] {i === menuIndex ? 'bg-active' : 'hover:bg-hover'}"
-          onclick={() => runLocal(c.name)}
+          class="flex h-7 max-w-48 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg"
+          title="The AI account Tamma is using. Click to manage providers."
+          data-testid="composer-provider"
+          onclick={() => ui.showSettings("providers", "accounts")}
         >
-          <span class="font-mono text-accent-2">{c.name}</span>
-          <span class="truncate text-[11.5px] text-faint">{i18n.t("chat.limits")}</span>
+          <Icon name="cpu" size={13} class="shrink-0" /><span class="truncate">{providerLabel || "Choose a provider"}</span>
         </button>
-      {/each}
+        {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
+        <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
+        {#if session}<button class="btn btn-sm ms-1.5 shrink-0 !rounded-full" type="button" onclick={cancel}><Icon name="stop" size={11} />{i18n.t("chat.stop")}</button>{/if}
+        <button
+          type="submit"
+          class="ms-1.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-colors hover:bg-accent-2 disabled:cursor-not-allowed disabled:bg-raised disabled:text-faint"
+          aria-label={sending ? i18n.t("chat.thinking") : i18n.t("chat.send")}
+          aria-busy={sending}
+          title="{i18n.t("chat.send")} · {SEND_HINT}"
+          disabled={!draft.trim() || sending || !!session || !projectId}
+        ><Icon name="arrowUp" size={16} stroke={2.25} /></button>
+      </div>
     </div>
-  {/if}
-  <div class="rounded-xl border border-border bg-surface focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15">
-  <textarea
-    id="workflow-composer"
-    class="block max-h-40 min-h-14 w-full resize-none rounded-t-xl bg-transparent px-3 pt-2.5 pb-1 text-sm placeholder:text-faint focus:outline-none"
-    placeholder={placeholder ?? i18n.t("chat.message")}
-    aria-label={i18n.t("chat.message")}
-    value={draft}
-    oninput={(e) => onInput(e.currentTarget.value)}
-    onkeydown={onKeydown}
-    disabled={!projectId}
-  ></textarea>
-  <div class="flex items-center gap-1 px-1.5 pb-1.5 text-[11px] text-muted">
-    <span class="flex size-7 items-center justify-center rounded-md text-faint" title="Attach files (coming with D5-6)" aria-hidden="true"><Icon name="paperclip" size={15} /></span>
-    <span class="flex size-7 items-center justify-center rounded-md text-faint" title="Type @ to mention an agent" aria-hidden="true"><Icon name="at" size={15} /></span>
-    <span class="flex size-7 items-center justify-center rounded-md text-faint" title="Type / for commands" aria-hidden="true"><Icon name="slash" size={15} /></span>
-    {#if error}<span class="ml-1 truncate text-danger" role="alert">{error}</span>{/if}
-    <span class="ml-auto hidden sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
-    {#if session}<button class="btn btn-sm" type="button" onclick={cancel}>{i18n.t("chat.stop")}</button>{/if}
-    <button
-      type="submit"
-      class="btn btn-sm btn-primary ml-1.5"
-      disabled={!draft.trim() || sending || !!session || !projectId}
-    ><Icon name="send" size={13} />{sending ? i18n.t("chat.thinking") : i18n.t("chat.send")}</button>
-  </div>
   </div>
 </form>

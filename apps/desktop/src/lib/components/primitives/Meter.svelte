@@ -4,7 +4,7 @@
 -->
 <script lang="ts">
   let { label, pct, detail = "", testId = undefined }: { label: string; pct: number | null; detail?: string; testId?: string } = $props();
-  const tone = $derived(pct === null ? "" : pct >= 95 ? "bg-danger" : pct >= 90 ? "bg-warn" : "bg-accent");
+  const tone = $derived(pct === null ? "" : pct >= 95 ? "bg-danger" : pct >= 90 ? "bg-warn" : "bg-fg");
 </script>
 
 <div class="min-w-0" data-testid={testId}>
@@ -13,7 +13,7 @@
     <span class="font-mono font-medium tabular-nums">{pct === null ? "unknown" : `${pct}%`}</span>
   </div>
   <div
-    class="relative h-2 overflow-hidden rounded-full bg-raised"
+    class="relative h-1.5 overflow-hidden rounded-full bg-meter"
     role="meter"
     aria-label={label}
     aria-valuemin={0}
@@ -22,10 +22,10 @@
     aria-valuetext={pct === null ? "unknown" : `${pct}%`}
   >
     {#if pct === null}
-      <span class="absolute inset-0 bg-[repeating-linear-gradient(45deg,transparent_0_4px,var(--color-border-strong)_4px_8px)]"></span>
+      <span class="absolute inset-0 bg-[repeating-linear-gradient(45deg,transparent_0_4px,var(--color-bg)_4px_8px)]"></span>
     {:else}
       <span class="absolute inset-y-0 left-0 rounded-full {tone}" style:width="{pct}%"></span>
     {/if}
   </div>
-  {#if detail}<p class="mt-1 truncate text-[11px] text-muted">{detail}</p>{/if}
+  {#if detail}<p class="mt-1 truncate text-2xs text-muted">{detail}</p>{/if}
 </div>

@@ -2260,7 +2260,7 @@ pub async fn daemon_call(link: Link<'_>, op: DaemonOp) -> Result<Value, CommandE
     let (method, params) = prepare(&op, native_consent::read_current)?;
     let client = link.client().await.ok_or_else(|| CommandError {
         code: "DAEMON.NOT_CONNECTED".into(),
-        message: "tammad is not connected".into(),
+        message: "Tamma isn't connected".into(),
     })?;
     let result = if method == "orc.chat" {
         client

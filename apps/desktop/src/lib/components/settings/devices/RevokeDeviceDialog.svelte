@@ -31,9 +31,9 @@
 
 <AlertDialog.Root {open} onOpenChange={handleOpenChange}>
   <AlertDialog.Portal>
-    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
+    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <AlertDialog.Content
-      class="fixed top-1/3 left-1/2 z-50 w-[440px] max-w-[90vw] -translate-x-1/2 rounded-xl border border-border bg-surface p-5 shadow-2xl"
+      class="fixed top-1/3 left-1/2 z-50 w-[440px] max-w-[90vw] -translate-x-1/2 dialog-surface p-5"
       data-testid="revoke-device-dialog"
     >
       {#if device}

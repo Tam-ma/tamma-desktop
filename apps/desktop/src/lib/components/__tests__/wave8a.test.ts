@@ -110,7 +110,7 @@ describe("Wave 8A — Quiet Studio, Usage & Limits, D5-4 / D5-5 / D9-4", () => {
 
   it("/usage-limits opens an inline snapshot card without messaging orc; dismiss and next send close it", async () => {
     await renderShell();
-    const box = screen.getByRole("textbox", { name: "Message the assistant" });
+    const box = screen.getByRole("textbox", { name: "Message Tamma" });
     const before = daemon.activeThread.length;
     await userEvent.type(box, "/usage");
     expect(screen.getByTestId("slash-menu")).toHaveTextContent("/usage-limits");
@@ -203,7 +203,7 @@ describe("Wave 8A — Quiet Studio, Usage & Limits, D5-4 / D5-5 / D9-4", () => {
     await userEvent.click(within(astra).getByRole("button", { name: /^Cancel Rust shell/ }));
     await waitFor(() => expect(within(tree).getAllByTestId("tree-node").find((n) => n.dataset["thread"] === "th-astra")).toHaveTextContent("cancelled"));
 
-    ui.openView("config");
+    ui.showSettings("advanced", "layers");
     const layers = await screen.findByTestId("config-layers");
     await waitFor(() => expect(within(layers).getAllByTestId("provenance-badge").some((b) => b.textContent !== "unset")).toBe(true));
     const dry = screen.getByTestId("dry-run");

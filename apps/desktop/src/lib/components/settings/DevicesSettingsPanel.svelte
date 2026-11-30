@@ -29,6 +29,11 @@
   import QrCodeSvg from "./devices/QrCodeSvg.svelte";
   import RevokeDeviceDialog from "./devices/RevokeDeviceDialog.svelte";
 
+  // Settings splits this panel across two pages; without `page` everything shows, as before.
+  let { page = undefined }: { page?: "devices" | "connection" } = $props();
+  const showDevices = $derived(page === undefined || page === "devices");
+  const showConnection = $derived(page === undefined || page === "connection");
+
   const DEFAULT_RELAY_URL_PLACEHOLDER = "https://tamma-relay.tamma.workers.dev";
 
   let loading = $state(false);
@@ -261,7 +266,7 @@
   }
 </script>
 
-<div class="mx-auto flex max-w-3xl flex-col gap-6 p-5" data-testid="devices-settings">
+<div class="mx-auto flex max-w-3xl flex-col gap-6 {page === undefined ? 'p-5' : 'px-6 pb-6'}" data-testid="devices-settings" data-page={page}>
   <!-- Header -->
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
@@ -335,16 +340,16 @@
   {/if}
 
   <!-- Pending pairing approval queue (SAS verification) -->
-  {#if pendingPairings.length > 0}
+  {#if showDevices && pendingPairings.length > 0}
     <section class="space-y-2.5" aria-labelledby="devices-pending-heading" data-testid="pending-pairings-section">
       <div class="flex items-center justify-between px-1">
         <h3 id="devices-pending-heading" class="flex items-center gap-2 text-sm font-semibold text-fg">
-          <Icon name="shield" size={14} class="text-accent" />
+          <Icon name="shield" size={14} class="text-faint" />
           {i18n.t("devices.pending.heading")}
         </h3>
       </div>
 
-      <div class="card divide-y divide-border overflow-hidden">
+      <div class="card divide-y divide-line overflow-hidden">
         {#each pendingPairings as req (req.requestId)}
           {@const busy = decidingRequestId === req.requestId}
           {@const sasChars = req.sas ? formatSasChars(req.sas) : []}
@@ -355,7 +360,7 @@
                   <span class="text-sm font-semibold text-fg">{req.label}</span>
                   <span class="chip bg-surface-2 text-muted">{formatPlatform(req.platform)}</span>
                   {#if req.jktPrefix}
-                    <span class="font-mono text-[11px] text-faint">
+                    <span class="font-mono text-2xs text-faint">
                       {i18n.t("devices.pending.keyPrefix", { prefix: req.jktPrefix })}
                     </span>
                   {/if}
@@ -376,7 +381,7 @@
               data-testid="sas-verification-box"
             >
               <div class="space-y-1.5">
-                <p class="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                <p class="text-2xs font-semibold uppercase tracking-wider text-muted">
                   {i18n.t("devices.pending.codeLabel")}
                 </p>
                 {#if sasChars.length > 0}
@@ -427,7 +432,7 @@
   {/if}
 
   <!-- Active "Pair a phone" QR panel -->
-  {#if invitation}
+  {#if showDevices && invitation}
     <section class="space-y-2.5" aria-labelledby="devices-pair-heading" data-testid="pairing-qr-section">
       <div class="flex items-center justify-between px-1">
         <h3 id="devices-pair-heading" class="text-sm font-semibold text-fg">{i18n.t("devices.pair.heading")}</h3>
@@ -463,7 +468,7 @@
           </div>
         {:else}
           <div class="flex flex-col gap-5 sm:flex-row sm:items-start">
-            <div class="w-fit shrink-0 self-center rounded-xl border border-border bg-white p-3 sm:self-start">
+            <div class="w-fit shrink-0 self-center rounded-xl border border-line bg-white p-3 sm:self-start">
               <QrCodeSvg value={invitation.uri} size={184} level="M" margin={2} label={i18n.t("devices.pair.qrAlt")} />
             </div>
             <div class="flex min-w-0 flex-1 flex-col gap-3">
@@ -474,7 +479,7 @@
                   class="chip bg-surface-2 font-mono tabular-nums text-fg"
                   data-testid="pairing-countdown"
                 >
-                  <Icon name="clock" size={12} class="text-accent" />
+                  <Icon name="clock" size={12} class="text-faint" />
                   {i18n.t("devices.pair.expiresIn", { time: formatCountdown(invitation.expiresAt, nowTick) })}
                 </span>
                 <span class="text-xs text-faint">{i18n.t("devices.pair.waitingScan")}</span>
@@ -507,6 +512,7 @@
   {/if}
 
   <!-- Access & transport settings (grouped section, T3 Code style) -->
+  {#if showConnection}
   <section class="space-y-2.5" aria-labelledby="devices-transport-heading" data-testid="devices-transport-section">
     <div class="flex flex-wrap items-center justify-between gap-2 px-1">
       <h3 id="devices-transport-heading" class="text-sm font-semibold text-fg">
@@ -520,7 +526,7 @@
       {/if}
     </div>
 
-    <div class="card divide-y divide-border overflow-hidden">
+    <div class="card divide-y divide-line overflow-hidden">
       <div class="px-4 py-2.5">
         <Toggle
           label={i18n.t("devices.transport.lanLabel")}
@@ -541,7 +547,7 @@
         />
 
         {#if daemon.state.remoteSettings.relayEnabled}
-          <div class="mt-2.5 flex flex-col gap-1.5 border-t border-border/70 pt-3" data-testid="relay-url-row">
+          <div class="mt-2.5 flex flex-col gap-1.5 border-t border-line pt-3" data-testid="relay-url-row">
             <label for="remote-relay-url" class="text-xs font-medium text-fg">
               {i18n.t("devices.transport.relayUrlLabel")}
             </label>
@@ -570,7 +576,7 @@
                 {savingSetting === "relayUrl" ? i18n.t("devices.transport.relayUrlSaving") : i18n.t("devices.transport.relayUrlSave")}
               </button>
             </div>
-            <p class="text-[11px] text-faint">{i18n.t("devices.transport.relayUrlHint")}</p>
+            <p class="text-2xs text-faint">{i18n.t("devices.transport.relayUrlHint")}</p>
           </div>
         {/if}
       </div>
@@ -583,8 +589,10 @@
       <p class="px-1 text-xs text-danger" role="alert" data-testid="devices-transport-error">{settingError}</p>
     {/if}
   </section>
+  {/if}
 
   <!-- Paired devices list -->
+  {#if showDevices}
   <section class="space-y-2.5" aria-labelledby="devices-list-heading" data-testid="paired-devices-section">
     <div class="flex items-center justify-between px-1">
       <h3 id="devices-list-heading" class="text-sm font-semibold text-fg">
@@ -615,7 +623,7 @@
         </button>
       </div>
     {:else}
-      <div class="card divide-y divide-border overflow-hidden" data-testid="paired-devices-list">
+      <div class="card divide-y divide-line overflow-hidden" data-testid="paired-devices-list">
         {#each activeDevices as device (device.deviceId)}
           {@const isLive = device.activeSessions > 0}
           <div
@@ -674,7 +682,7 @@
         <summary class="cursor-pointer px-4 py-2.5 text-xs font-medium text-muted hover:text-fg">
           {i18n.t("devices.list.revokedHeading", { count: revokedDevices.length })}
         </summary>
-        <div class="divide-y divide-border border-t border-border">
+        <div class="divide-y divide-line border-t border-line">
           {#each revokedDevices as device (device.deviceId)}
             <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs text-muted">
               <div class="flex items-center gap-2">
@@ -690,6 +698,7 @@
       </details>
     {/if}
   </section>
+  {/if}
 
   <RevokeDeviceDialog
     bind:device={revokeTarget}

@@ -49,11 +49,11 @@
     <button type="button" class="btn btn-sm btn-ghost" onclick={() => { ui.resetBindings(); message = { level: "info", text: "All shortcuts reset to defaults." }; }}>Reset all</button>
   </div>
   {#if message}
-    <p class="mb-3 rounded-md border px-3 py-2 text-xs {message.level === 'error' ? 'border-danger/50 text-danger' : 'border-border text-muted'}" role={message.level === "error" ? "alert" : "status"} data-testid="keybinding-message">{message.text}</p>
+    <p class="mb-3 rounded-md border px-3 py-2 text-xs {message.level === 'error' ? 'border-danger/50 text-danger' : 'border-line text-muted'}" role={message.level === "error" ? "alert" : "status"} data-testid="keybinding-message">{message.text}</p>
   {/if}
   <table class="w-full text-sm">
     <thead>
-      <tr class="text-left text-[11px] tracking-wider text-muted uppercase">
+      <tr class="text-left text-2xs text-muted">
         <th class="py-1.5 font-semibold">Action</th>
         <th class="py-1.5 font-semibold">Shortcut</th>
         <th class="py-1.5"><span class="sr-only">Controls</span></th>
@@ -61,14 +61,14 @@
     </thead>
     <tbody>
       {#each rows as row (row.action)}
-        <tr class="border-t border-border" data-action={row.action}>
+        <tr class="border-t border-line" data-action={row.action}>
           <td class="py-2">{row.title}</td>
           <td class="py-2">
             {#if recording === row.action}
               <span class="kbd animate-pulse" aria-live="polite">Press keys…</span>
             {:else}
               <span class="kbd" data-testid="binding-{row.action}">{row.label}</span>
-              {#if row.custom}<span class="ml-1.5 text-[11px] text-muted">(default {row.fallback})</span>{/if}
+              {#if row.custom}<span class="ml-1.5 text-2xs text-muted">(default {row.fallback})</span>{/if}
             {/if}
           </td>
           <td class="py-2 text-right whitespace-nowrap">

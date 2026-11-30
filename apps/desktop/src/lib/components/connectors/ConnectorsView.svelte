@@ -50,6 +50,12 @@
   // -- accounts -------------------------------------------------------------------
   let accounts = $state<ConnectorAccount[] | null>(null);
   let accountsError = $state<string | null>(null);
+  /** Accounts show a few at a time so the page fits one window (visual system §5.5). */
+  const ACCOUNTS_PER_PAGE = 4;
+  let accountPage = $state(0);
+  const accountPages = $derived(Math.max(1, Math.ceil((accounts?.length ?? 0) / ACCOUNTS_PER_PAGE)));
+  const accountPageIndex = $derived(Math.min(accountPage, accountPages - 1));
+  const shownAccounts = $derived((accounts ?? []).slice(accountPageIndex * ACCOUNTS_PER_PAGE, (accountPageIndex + 1) * ACCOUNTS_PER_PAGE));
   let statuses = $state<Record<string, AccountStatus>>({});
   let probing = $state<string | null>(null);
   let syncing = $state<string | null>(null);
@@ -207,7 +213,7 @@
   const DEST_ICON: Record<PublishDestination, IconName> = { linear: "ticket", reading_room: "book", forge: "branch" };
 </script>
 
-<div class="mx-auto flex max-w-5xl flex-col gap-4 p-5" data-testid="connectors-view">
+<div class="mx-auto flex max-w-5xl flex-col gap-3 px-6 pb-6" data-testid="connectors-view">
   <div class="seg self-start" role="tablist" aria-label={i18n.t("connectors.tabs")}>
     {#each TABS as t (t.id)}
       <button type="button" role="tab" aria-selected={tab === t.id} onclick={() => (tab = t.id)} data-testid="connectors-tab-{t.id}"><Icon name={t.icon} size={13} />{i18n.t(`connectors.tab.${t.id}`)}</button>
@@ -222,23 +228,23 @@
         <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>
       {:else}
         <ul class="flex flex-col gap-2">
-          {#each accounts as a (a.id)}
+          {#each shownAccounts as a (a.id)}
             {@const st = statuses[a.id] ?? null}
             {@const h = healthOf(a, st)}
             <li class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-{a.id}" data-health={h}>
               <div class="flex flex-wrap items-center gap-2">
-                <span class="chip !h-5 font-mono text-[10px]">{i18n.t(`connectors.kind.${a.kind}`)}</span>
+                <span class="chip !h-5 font-mono text-2xs">{i18n.t(`connectors.kind.${a.kind}`)}</span>
                 <span class="font-medium">{a.id}</span>
                 <span class="text-muted">{a.login}@{a.host}</span>
                 <span class="ms-auto flex items-center gap-1 {HEALTH[h].cls}"><Icon name={HEALTH[h].icon} size={13} />{i18n.t(`connectors.health.${h}`)}</span>
               </div>
-              {#if !a.writable}<p class="text-[11px] text-muted">{i18n.t("connectors.readOnly", { reason: a.writeReason ?? "—" })}</p>{/if}
-              {#if st?.probe && !st.probe.ok}<p class="text-[11px] text-danger">{syncError(st.probe.code, i18n.t(`connectors.kind.${a.kind}`), st.probe.reason ?? "")}</p>{/if}
+              {#if !a.writable}<p class="text-2xs text-muted">{i18n.t("connectors.readOnly", { reason: a.writeReason ?? "—" })}</p>{/if}
+              {#if st?.probe && !st.probe.ok}<p class="text-2xs text-danger">{syncError(st.probe.code, i18n.t(`connectors.kind.${a.kind}`), st.probe.reason ?? "")}</p>{/if}
               {#if st}
-                <div class="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+                <div class="flex flex-wrap items-center gap-2 text-2xs text-muted">
                   {#if st.sync.length === 0}
                     {#if a.kind !== "linear"}
-                      <input class="input input-sm" aria-label={i18n.t("connectors.resource")} placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
+                      <input class="field !h-7 !w-56" aria-label={i18n.t("connectors.resource")} placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
                     {/if}
                     <button type="button" class="btn btn-sm btn-ghost" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
                   {/if}
@@ -262,6 +268,13 @@
             </li>
           {/each}
         </ul>
+        {#if accountPages > 1}
+          <nav class="flex items-center justify-end gap-2 text-xs text-muted" aria-label={i18n.t("connectors.accounts.title")} data-testid="connectors-pager">
+            <span class="tabular-nums" aria-live="polite">{accountPageIndex * ACCOUNTS_PER_PAGE + 1}–{Math.min((accountPageIndex + 1) * ACCOUNTS_PER_PAGE, accounts.length)} / {accounts.length}</span>
+            <button type="button" class="icon-btn" aria-label={i18n.t("common.previous")} disabled={accountPageIndex === 0} onclick={() => (accountPage = accountPageIndex - 1)}><Icon name="chevronRight" size={14} class="rotate-180 rtl:rotate-0" /></button>
+            <button type="button" class="icon-btn" aria-label={i18n.t("common.next")} disabled={accountPageIndex >= accountPages - 1} onclick={() => (accountPage = accountPageIndex + 1)}><Icon name="chevronRight" size={14} class="rtl:rotate-180" /></button>
+          </nav>
+        {/if}
       {/if}
     </section>
   {:else if tab === "stacks"}
@@ -275,10 +288,10 @@
         {#each stacks as st (st.id)}
           <article class="card p-3 text-xs" data-testid="stack-{st.id}" data-status={st.status}>
             <div class="flex flex-wrap items-center gap-2">
-              <Icon name="layers" size={14} class="text-accent" />
+              <Icon name="layers" size={14} class="text-faint" />
               <h3 class="font-semibold">{st.name}</h3>
               <span class="font-mono text-muted">{st.repo}</span>
-              <span class="chip !h-5 text-[10px]">{i18n.t(`connectors.stack.status.${st.status === "merged" || st.status === "interrupted" || st.status === "paused" ? st.status : "open"}`)}</span>
+              <span class="chip !h-5 text-2xs">{i18n.t(`connectors.stack.status.${st.status === "merged" || st.status === "interrupted" || st.status === "paused" ? st.status : "open"}`)}</span>
             </div>
             <ol class="mt-3 flex flex-col gap-1" aria-label={i18n.t("connectors.stack.legs")}>
               <li class="flex items-center gap-2 font-mono text-muted"><Icon name="branch" size={12} />{st.trunk}</li>
@@ -286,21 +299,21 @@
                 <li class="flex items-center gap-2" style:padding-inline-start="{(leg.position + 1) * 14}px" data-testid="leg-{leg.branch}" data-merge={leg.mergeState}>
                   <Icon name={leg.mergeState === "merged" ? "merge" : "branch"} size={12} class={leg.mergeState === "merged" ? "text-ok" : "text-muted"} />
                   <span class="font-mono">{leg.branch}</span>
-                  {#if leg.pr !== null}<span class="chip !h-5 text-[10px]">PR #{leg.pr}</span>{/if}
-                  <span class="text-[11px] {leg.mergeState === 'merged' ? 'text-ok' : 'text-muted'}">{i18n.t(leg.mergeState === "merged" ? "connectors.leg.merged" : "connectors.leg.pending")}</span>
-                  <span class="ms-auto font-mono text-[10.5px] text-faint">{leg.tip}</span>
+                  {#if leg.pr !== null}<span class="chip !h-5 text-2xs">PR #{leg.pr}</span>{/if}
+                  <span class="text-2xs {leg.mergeState === 'merged' ? 'text-ok' : 'text-muted'}">{i18n.t(leg.mergeState === "merged" ? "connectors.leg.merged" : "connectors.leg.pending")}</span>
+                  <span class="ms-auto font-mono text-2xs text-faint">{leg.tip}</span>
                 </li>
               {/each}
             </ol>
             {#if st.status !== "merged"}
-              <div class="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-2">
+              <div class="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-2">
                 {#if confirmMerge === st.id}
                   <span class="text-warn">{i18n.t("connectors.stack.confirm", { count: st.legs.filter((l) => l.mergeState !== "merged").length })}</span>
                   <button type="button" class="btn btn-sm btn-primary" disabled={merging === st.id} onclick={() => void merge(st)} data-testid="stack-merge-confirm">{i18n.t("connectors.stack.confirmAction")}</button>
                   <button type="button" class="btn btn-sm" onclick={() => (confirmMerge = null)}>{i18n.t("common.cancel")}</button>
                 {:else}
                   <button type="button" class="btn btn-sm" onclick={() => (confirmMerge = st.id)} data-testid="stack-merge">{stackResumable(st) ? i18n.t("connectors.stack.resume") : i18n.t("connectors.stack.merge")}</button>
-                  {#if stackResumable(st)}<span class="text-[11px] text-muted">{i18n.t("connectors.stack.resumeNote")}</span>{/if}
+                  {#if stackResumable(st)}<span class="text-2xs text-muted">{i18n.t("connectors.stack.resumeNote")}</span>{/if}
                 {/if}
               </div>
             {/if}
@@ -317,7 +330,7 @@
   {:else}
     <section aria-labelledby="conn-publish-title" class="flex flex-col gap-3" data-testid="publish-flow" data-step={flow.step}>
       <h2 id="conn-publish-title" class="text-sm font-semibold">{i18n.t("connectors.publish.title")}</h2>
-      <ol class="flex flex-wrap gap-1.5 text-[11px]" aria-label={i18n.t("connectors.publish.steps")}>
+      <ol class="flex flex-wrap gap-1.5 text-2xs" aria-label={i18n.t("connectors.publish.steps")}>
         {#each ["select", "destination", "preview", "receipt"] as const as s (s)}
           <li class="chip {flow.step === s || (s === 'receipt' && flow.step === 'publishing') ? 'border-accent text-accent' : ''}">{i18n.t(`connectors.publish.step.${s}`)}</li>
         {/each}
@@ -331,10 +344,10 @@
           <ul class="grid gap-1.5 sm:grid-cols-2">
             {#each documents as d (d.id)}
               <li>
-                <button type="button" class="card flex w-full items-center gap-2 p-2.5 text-start text-xs hover:border-border-strong" onclick={() => dispatch({ type: "select", documentId: d.id })} data-testid="publish-doc-{d.id}">
-                  <span class="chip !h-5 text-[10px]">{typeName(d.type)}</span>
+                <button type="button" class="card flex w-full items-center gap-2 p-2.5 text-start text-xs hover:border-border" onclick={() => dispatch({ type: "select", documentId: d.id })} data-testid="publish-doc-{d.id}">
+                  <span class="chip !h-5 text-2xs">{typeName(d.type)}</span>
                   <span class="min-w-0 flex-1 truncate">{d.title}</span>
-                  <span class="text-[10.5px] {d.state === 'accepted' ? 'text-ok' : 'text-muted'}">{d.state} · r{d.revision}</span>
+                  <span class="text-2xs {d.state === 'accepted' ? 'text-ok' : 'text-muted'}">{d.state} · r{d.revision}</span>
                 </button>
               </li>
             {:else}
@@ -347,9 +360,9 @@
         <div class="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label={i18n.t("connectors.publish.destination")}>
           {#each PUBLISH_DESTINATIONS as dest (dest)}
             {@const cap = destinationCapability(dest, accounts ?? [])}
-            <button type="button" role="radio" aria-checked={false} class="card flex flex-col items-start gap-1 p-3 text-start text-xs {cap.available ? 'hover:border-border-strong' : 'opacity-60'}" disabled={!cap.available} onclick={() => dispatch({ type: "destination", destination: dest })} data-testid="publish-dest-{dest}">
+            <button type="button" role="radio" aria-checked={false} class="card flex flex-col items-start gap-1 p-3 text-start text-xs {cap.available ? 'hover:border-border' : 'opacity-60'}" disabled={!cap.available} onclick={() => dispatch({ type: "destination", destination: dest })} data-testid="publish-dest-{dest}">
               <span class="flex items-center gap-1.5 font-medium"><Icon name={DEST_ICON[dest]} size={14} />{i18n.t(`connectors.dest.${dest}`)}</span>
-              {#if cap.reasonKey}<span class="text-[11px] text-muted">{i18n.t(cap.reasonKey as "connectors.publish.forgeUnavailable")}</span>{/if}
+              {#if cap.reasonKey}<span class="text-2xs text-muted">{i18n.t(cap.reasonKey as "connectors.publish.forgeUnavailable")}</span>{/if}
             </button>
           {/each}
         </div>
@@ -358,13 +371,13 @@
         {#if flow.destination === "linear"}
           <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("connectors.publish.linearProject")}</span><input class="field !h-7 !w-56 font-mono" bind:value={linearProject} /></label>
         {/if}
-        <div class="rounded-lg border border-border bg-bg font-mono text-[11px] leading-5" data-testid="publish-preview" dir="ltr">
+        <div class="rounded-lg border border-line bg-bg font-mono text-2xs leading-5" data-testid="publish-preview" dir="ltr">
           {#each preview as line, i (i)}
             <div class="flex {line.kind === 'add' ? 'bg-ok/10' : ''}"><span class="w-5 shrink-0 text-center text-faint select-none">{line.kind === "add" ? "+" : ""}</span><span class="min-w-0 flex-1 pe-3 break-all whitespace-pre-wrap">{line.text}</span></div>
           {/each}
         </div>
-        <p class="text-[11px] text-muted">{i18n.t("connectors.publish.redacted")}</p>
-        {#if selectedDoc && containsSecrets(selectedDoc)}<p class="text-[11px] text-warn" role="alert" data-testid="publish-blocked">{i18n.t("connectors.publish.blocked")}</p>{/if}
+        <p class="text-2xs text-muted">{i18n.t("connectors.publish.redacted")}</p>
+        {#if selectedDoc && containsSecrets(selectedDoc)}<p class="text-2xs text-warn" role="alert" data-testid="publish-blocked">{i18n.t("connectors.publish.blocked")}</p>{/if}
         <label class="flex items-start gap-2 text-xs">
           <input type="checkbox" class="mt-0.5" checked={flow.confirmed} onchange={(e) => dispatch({ type: "confirm", confirmed: e.currentTarget.checked })} data-testid="publish-confirm" />
           {i18n.t("connectors.publish.confirm", { destination: i18n.t(`connectors.dest.${flow.destination}`) })}

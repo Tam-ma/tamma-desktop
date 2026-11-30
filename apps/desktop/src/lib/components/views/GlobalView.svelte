@@ -18,15 +18,15 @@
   import { i18n } from "../../i18n/i18n.svelte";
 
   const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = $derived({
-    config: { title: "Settings", subtitle: "AI providers, models & routing, appearance, keybindings, connectors and optional cloud.", icon: "settings" },
-    providers: { title: "Usage & Limits", subtitle: "Tokens and API-equivalent cost, subscription limits and account order.", icon: "usage" },
-    tasks: { title: "Tasks", subtitle: "Synced issues and milestones — focus orc on any of them in one click.", icon: "kanban" },
-    inbox: { title: "Reading Room", subtitle: "Every Lawh decision waiting on a human, across projects.", icon: "book" },
+    config: { title: "Settings", subtitle: "Providers, appearance, projects, shortcuts and connections.", icon: "settings" },
+    providers: { title: "Usage & Limits", subtitle: "What you have used, what is left on each account and what Tamma switches to next.", icon: "usage" },
+    tasks: { title: "Tasks", subtitle: "Issues and milestones from your trackers. Point Tamma at any of them in one click.", icon: "kanban" },
+    inbox: { title: "Reading Room", subtitle: "Every decision waiting for you, across projects.", icon: "book" },
     keybindings: { title: "Keybindings", subtitle: "Rebind any shortcut; conflicts are refused and every change can be reset.", icon: "command" },
     welcome: { title: i18n.t("view.welcome.title"), subtitle: i18n.t("view.welcome.subtitle"), icon: "sparkles" },
     connectors: { title: i18n.t("view.connectors.title"), subtitle: i18n.t("view.connectors.subtitle"), icon: "branch" },
     lineage: { title: i18n.t("view.lineage.title"), subtitle: i18n.t("view.lineage.subtitle"), icon: "layers" },
-    preferences: { title: "Settings", subtitle: "AI providers, models & routing, appearance, keybindings, connectors and optional cloud.", icon: "settings" },
+    preferences: { title: "Settings", subtitle: "Providers, appearance, projects, shortcuts and connections.", icon: "settings" },
   });
   const view = $derived(ui.view === "orc" ? null : ui.view);
   const meta = $derived(view ? META[view] : null);
@@ -48,14 +48,13 @@
 
 {#if view && meta}
   <section class="flex h-full min-h-0 flex-col bg-bg" aria-label={meta.title} data-testid="global-view" data-view={view}>
-    <div class="flex shrink-0 items-center gap-3 border-b border-border px-5 py-3">
-      <span class="flex size-9 items-center justify-center rounded-lg bg-raised text-accent"><Icon name={meta.icon} size={20} /></span>
-      <div class="min-w-0 flex-1">
-        <h1 class="text-base leading-tight font-semibold">{meta.title}</h1>
-        <p class="truncate text-xs text-muted">{meta.subtitle}</p>
+    <div class="flex shrink-0 items-center gap-3 border-b border-line px-6 py-3">
+            <div class="min-w-0 flex-1">
+        <h1 class="text-lg leading-tight font-semibold">{meta.title}</h1>
+        <p class="mt-0.5 truncate text-xs text-muted">{meta.subtitle}</p>
       </div>
-      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.closeView()} aria-label="Back to orc thread (Esc)">
-        <Icon name="arrowLeft" size={14} class="rtl:-scale-x-100" />Back to orc <span class="kbd">Esc</span>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.closeView()} aria-label="Back to chat (Esc)">
+        <Icon name="arrowLeft" size={14} class="rtl:-scale-x-100" />Back to chat <span class="kbd">Esc</span>
       </button>
     </div>
     <div class="min-h-0 flex-1 {view === 'config' || view === 'preferences' ? 'overflow-hidden' : 'overflow-y-auto'}">
