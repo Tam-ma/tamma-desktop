@@ -56,7 +56,7 @@ pub struct DaemonConfig {
     /// Schedule ticker period (`None` disables the background ticker).
     pub schedule_tick: Option<Duration>,
     /// Connector runtime settings (default `TAMMA_HOME/connectors`). The provider transport
-    /// defaults to an offline stub; effects are governed by the D4 Action Catalog whenever the
+    /// uses HTTPS unless TAMMA_CONNECTORS_OFFLINE=1; effects are governed by the D4 Action Catalog whenever the
     /// workflow runtime is open.
     pub connectors: tamma_connectors::ConnectorsConfig,
     /// Thread runtime settings (default `TAMMA_HOME/threads`, global catalog layer
@@ -144,6 +144,10 @@ impl DaemonConfig {
     }
 
     pub fn new(state_root: StateRoot) -> Self {
+        let mut connectors = tamma_connectors::ConnectorsConfig::for_state_root(&state_root);
+        if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
+            connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
+        }
         DaemonConfig {
             store: StoreConfig::default(),
             max_connections: 64,
@@ -156,7 +160,7 @@ impl DaemonConfig {
             workflows: tamma_workflows::WorkflowsConfig::for_state_root(&state_root),
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
-            connectors: tamma_connectors::ConnectorsConfig::for_state_root(&state_root),
+            connectors,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),

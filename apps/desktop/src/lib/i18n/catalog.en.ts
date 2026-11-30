@@ -322,6 +322,12 @@ export const en = {
   "handoff.generator": "Generator",
   "handoff.summary": "Summary handed over",
 
+  "connectors.unreachable": "Couldn’t reach {provider}. Check your connection.",
+  "connectors.reconnect": "{provider} rejected the token. Reconnect the account.",
+  "connectors.throttled": "{provider} asked us to slow down. Try again after the rate limit resets.",
+  "connectors.partial": "Some streams for {resource} could not sync.",
+  "connectors.changed": "Synced {resource}. Changed items: {count}.",
+  "connectors.resource": "Resource to sync",
   "connectors.synced": "Synced {resource}",
   "connectors.stack.merged": "Stack merged ({count} legs reconciled)",
   "connectors.stack.paused": "Stack merge paused: {reason}",
