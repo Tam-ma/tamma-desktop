@@ -6,6 +6,7 @@
   generation so tammad rejects a stale restore.
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import { AlertDialog } from "bits-ui";
   import { emptyDiff, mergeDiffPage, readerRows, STATUS_LETTER, diffTotals, type DiffModel, type ReaderRow } from "../../inspect/diff";
   import { normalizeWorktrees, restoreGuard, type Checkpoint, type WorktreeView } from "../../inspect/pr";
@@ -17,7 +18,7 @@
   const PAGE_ROWS = 400;
   const checkpoints = $derived(daemon.state.checkpoints.filter(cp => (!cp.projectId || cp.projectId === daemon.state.activeProjectId)).sort((a, b) => Number(b.threadId === ui.treeSelection) - Number(a.threadId === ui.treeSelection) || b.at - a.at));
   let selectedId = $state<string | null>(null);
-  const selected = $derived<Checkpoint | null>(checkpoints.find((c) => c.id === selectedId) ?? null);
+  const selected = $derived<Checkpoint | null>(checkpoints.find((c) => c.id === selectedId) ?? checkpoints[0] ?? null);
   let model = $state<DiffModel>(emptyDiff());
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -45,9 +46,9 @@
       if (requested !== selected?.id) return;
       model = mergeDiffPage(base, raw);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (selected?.id === requested) error = e instanceof Error ? e.message : String(e);
     } finally {
-      loading = false;
+      if (selected?.id === requested) loading = false;
     }
   }
 
@@ -65,13 +66,16 @@
     }
   }
 
-  async function select(cp: Checkpoint): Promise<void> {
-    selectedId = cp.id;
-    onlyFile = null;
-    restoreMsg = null;
-    model = emptyDiff(cp.id);
-    await Promise.all([loadPage(true), loadWorktrees()]);
-  }
+  $effect(() => {
+    const id = selected?.id;
+    if (!id) return;
+    untrack(() => {
+      onlyFile = null;
+      restoreMsg = null;
+      model = emptyDiff(id);
+      void Promise.all([loadPage(true), loadWorktrees()]);
+    });
+  });
 
   async function restore(): Promise<void> {
     if (!selected || !guard.allowed || guard.expectedGeneration === null) return;
@@ -109,7 +113,7 @@
   <ol class="max-h-40 shrink-0 overflow-y-auto border-b border-line p-1.5" aria-label="Turn checkpoints">
     {#each checkpoints as cp (cp.id)}
       <li>
-        <button type="button" class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs {selectedId === cp.id ? 'bg-active' : 'hover:bg-hover'}" aria-pressed={selectedId === cp.id} onclick={() => void select(cp)} data-testid="checkpoint-row">
+        <button type="button" class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs {selected?.id === cp.id ? 'bg-active' : 'hover:bg-hover'}" aria-pressed={selected?.id === cp.id} onclick={() => (selectedId = cp.id)} data-testid="checkpoint-row">
           <Icon name="clock" size={13} class="shrink-0 text-faint" />
           <span class="min-w-0 flex-1 truncate">{cp.label}</span>
           {#if !cp.attributionClean}<span class="text-2xs text-warn" title="Attribution uncertain">uncertain</span>{/if}

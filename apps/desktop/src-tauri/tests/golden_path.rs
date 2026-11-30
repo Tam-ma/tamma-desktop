@@ -186,9 +186,9 @@ async fn golden_path(revise: bool, remote: bool) {
     fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
         {"match":"Use the tool results above","reply":{"message":"Ready for approval."}},
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
-        {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
+        {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
         {"match":"Implement the plan and make","approval":"Bash","command":"node regression.test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
-        {"match":comment,"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
+        {"match":comment,"approval":"Write","files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
 
@@ -212,42 +212,17 @@ async fn golden_path(revise: bool, remote: bool) {
     progress("waiting for plan acceptance");
     let task = pending_task(&mut c, id).await;
     assert_eq!(task["action_key"], "document-type:plan", "{task}");
-    assert_eq!(task["title"], "Accept Plan r1");
+    assert_eq!(task["title"], "Accept the plan");
     let mut operator = client(&daemon).await;
     progress("accepting plan and waiting for Write permission");
-    let approve = async {
-        if !revise {
-            return;
-        }
-        loop {
-            let turns = call(&mut operator, "provider.turn.list", json!({})).await;
-            if let Some(t) = turns["turns"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["pending_approvals"] == 1)
-            {
-                let tid = &t["turn_id"];
-                let events = call(
-                    &mut operator,
-                    "provider.turn.events",
-                    json!({"turn_id":tid}),
-                )
-                .await;
-                progress("sending Write permission");
-                host(&desktop,json!({"op":"provider_approval_respond","turn_id":tid,"request_id":events["pending_approvals"][0]["request"]["request_id"],"decision":"allow_once"})).await;
-                break;
+    let (steer_id, _) = tokio::join!(
+        async {
+            if revise {
+                approve_write(&mut operator, &desktop, id, true).await
+            } else {
+                Value::Null
             }
-            let run = call(&mut operator, "workflow.status", json!({"workflow_id":id})).await;
-            assert!(
-                matches!(run["status"].as_str(), Some("running" | "waiting")),
-                "workflow ended before Write permission: {run}"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    };
-    tokio::join!(
-        approve,
+        },
         call(
             &mut c,
             "task.respond",
@@ -260,8 +235,15 @@ async fn golden_path(revise: bool, remote: bool) {
         progress(&format!("waiting for review round {}", round + 1));
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["action_key"], "document-type:review");
+        assert_eq!(
+            task["title"],
+            if round == 0 {
+                "Accept the review"
+            } else {
+                "Accept the second review"
+            }
+        );
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
-        assert_eq!(task["title"], "Accept Review r1");
         let trees = call(&mut c, "worktree.list", json!({})).await;
         wt = Some(
             tamma_core::paths::canonicalize(
@@ -270,9 +252,23 @@ async fn golden_path(revise: bool, remote: bool) {
             .unwrap(),
         );
         let state = &status["outputs"]["implement"];
+        let mut cursor = 0;
+        let checkpoint = loop {
+            let page = desktop.replay(cursor, 256).await.unwrap();
+            if let Some(capture) = page.events.iter().find(|e| {
+                e["type"] == "CHECKPOINT.CAPTURE.SUCCEEDED"
+                    && e["payload"]["projectId"] == project_id
+                    && e["payload"]["checkpoint_id"] == state["checkpoint_id"]
+            }) {
+                assert_eq!(capture["payload"]["reviewed_commit"], state["head"]);
+                break capture["payload"]["checkpoint_id"].clone();
+            }
+            assert!(page.has_more, "missing checkpoint during review");
+            cursor = page.next_after_seq;
+        };
         let diff = host(
             &desktop,
-            json!({"op":"diff_page","checkpoint_id":state["checkpoint_id"]}),
+            json!({"op":"diff_page","checkpoint_id":checkpoint}),
         )
         .await;
         assert!(diff.to_string().contains("regression.test.js"), "{diff}");
@@ -282,7 +278,16 @@ async fn golden_path(revise: bool, remote: bool) {
         );
         assert_eq!(git(&repo, &["rev-parse", "main"]), state["base_oid"]);
         progress(&format!("accepting review round {}", round + 1));
-        call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"})).await;
+        let accept = call(
+            &mut c,
+            "task.respond",
+            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"}),
+        );
+        if revise && round == 0 {
+            tokio::join!(accept, approve_write(&mut operator, &desktop, id, false));
+        } else {
+            accept.await;
+        }
     }
 
     if remote {
@@ -392,6 +397,9 @@ async fn golden_path(revise: bool, remote: bool) {
         .unwrap()
         .success());
     let mut after = json!("0");
+    let mut checkpoints = std::collections::BTreeSet::new();
+    let mut delivered = false;
+    let mut replied = false;
     let mut billed = std::collections::BTreeSet::new();
     loop {
         let page = call(
@@ -403,6 +411,21 @@ async fn golden_path(revise: bool, remote: bool) {
         let events = page["events"].as_array().unwrap();
         for e in events {
             let p = &e["payload"];
+            if e["type"] == "CHECKPOINT.CAPTURE.SUCCEEDED" && p["projectId"] == project_id {
+                assert_eq!(p["state"], "sealed");
+                checkpoints.insert(p["checkpoint_id"].as_str().unwrap().to_owned());
+            }
+            if p["event"]["type"] == "steer_delivered" && p["event"]["message_id"] == steer_id {
+                delivered = true;
+            }
+            if p["event"]["consumed_steers"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&steer_id))
+            {
+                replied = p["event"]["result"]["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("Applied fixture edits"));
+            }
             if e["type"] == tamma_providers::events::TURN_COMPLETED
                 && p["workflowId"] == *id
                 && p["usage"]["output_tokens"].as_u64().unwrap_or(0) > 0
@@ -419,6 +442,26 @@ async fn golden_path(revise: bool, remote: bool) {
         billed.into_iter().collect::<Vec<_>>(),
         ["fixture", "fixture-reviewer"]
     );
+    if revise {
+        assert!(replied, "missing correlated final reply");
+        assert!(delivered, "missing driver acknowledgement");
+    }
+    assert_eq!(checkpoints.len(), if revise { 2 } else { 1 });
+    for checkpoint in &checkpoints {
+        let page = host(
+            &desktop,
+            json!({"op":"diff_page","checkpoint_id":checkpoint}),
+        )
+        .await;
+        assert!(page["files"].as_array().unwrap().iter().any(|f| f["path"]
+            == "regression.test.js"
+            && !f["hunks"].as_array().unwrap().is_empty()));
+        assert_eq!(
+            page.to_string().contains("Round up partial pages"),
+            revise && checkpoint == state["checkpoint_id"].as_str().unwrap()
+        );
+    }
+    assert!(checkpoints.contains(state["checkpoint_id"].as_str().unwrap()));
     progress("shutting down daemon");
     daemon.shutdown().await;
 }
@@ -435,5 +478,45 @@ async fn pending_task(c: &mut Client, id: &Value) -> Value {
             "{status}"
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+async fn approve_write(
+    operator: &mut Client,
+    desktop: &DaemonClient,
+    id: &Value,
+    steer: bool,
+) -> Value {
+    loop {
+        let turns = call(operator, "provider.turn.list", json!({})).await;
+        if let Some(t) = turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["pending_approvals"] == 1)
+        {
+            let tid = &t["turn_id"];
+            let events = call(operator, "provider.turn.events", json!({"turn_id":tid})).await;
+            assert_eq!(
+                t["sub_thread_id"],
+                format!("{}:implement", id.as_str().unwrap())
+            );
+            let sent = if steer {
+                host(desktop, json!({"op":"provider_turn_steer","turn_id":tid,"input":"Include a regression test."})).await
+            } else {
+                Value::Null
+            };
+            if steer {
+                assert_eq!(sent["delivered"], false);
+            }
+            host(desktop,json!({"op":"provider_approval_respond","turn_id":tid,"request_id":events["pending_approvals"][0]["request"]["request_id"],"decision":"allow_once"})).await;
+            break sent["message_id"].clone();
+        }
+        let run = call(operator, "workflow.status", json!({"workflow_id":id})).await;
+        assert!(
+            matches!(run["status"].as_str(), Some("running" | "waiting")),
+            "workflow ended before Write permission: {run}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }

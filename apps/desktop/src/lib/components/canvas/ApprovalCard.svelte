@@ -19,6 +19,7 @@
     onResolved,
   }: { approval: PendingApproval; now: number; onResolved?: (decision: ApprovalDecisionWire) => void } = $props();
 
+  const headingId = $props.id();
   let sending = $state<ApprovalDecisionWire | null>(null);
   let error = $state<string | null>(null);
   let collapsed = $state(false);
@@ -58,9 +59,9 @@
   const remaining = $derived(approval.expiresAt === null ? null : approval.expiresAt - now);
 </script>
 
-<div class="my-1.5 rounded-lg border border-warn/50 bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby="approval-{approval.requestId}" data-testid="approval-card">
+<div class="my-1.5 rounded-lg border border-warn/50 bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby={headingId} data-testid="approval-card" data-approval-turn={approval.turnId} data-approval-request={approval.requestId}>
   <div class="flex items-center gap-1.5">
-    <p id="approval-{approval.requestId}" class="flex min-w-0 flex-1 items-center gap-1.5 font-medium">
+    <p id={headingId} class="flex min-w-0 flex-1 items-center gap-1.5 font-medium">
       <Icon name="shield" size={13} class="shrink-0 text-warn" />
       {i18n.t("approval.title", { tool: approval.toolName })}
     </p>

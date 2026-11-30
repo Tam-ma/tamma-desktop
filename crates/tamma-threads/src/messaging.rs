@@ -123,6 +123,11 @@ fn consume_steer(db: &mut Connection, id: &str, attempt: &str) -> Result<Option<
         "UPDATE agent_tokens SET hop=MAX(hop,?1) WHERE attempt_id=?2",
         params![hop, attempt],
     )?;
+    ev(
+        "THREAD.MESSAGE.DELIVERED",
+        json!({"messageId": id, "attemptId": attempt}),
+    )
+    .emit(&tx)?;
     tx.commit()?;
     Ok(Some(input))
 }

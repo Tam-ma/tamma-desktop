@@ -24,6 +24,7 @@ import {
   type TaskStatus,
   type UsageMeter,
 } from "../ipc/types";
+import { obj } from "../ipc/daemon-ops";
 import { checkpointFromEvent } from "../inspect/pr";
 import {
   DEFAULT_REMOTE_TRANSPORT_SETTINGS,
@@ -85,6 +86,9 @@ export const PROJECTED_TYPES = [
   "PREVIEW.SERVER.STARTED",
   "SIMULATOR.DEVICE.BOOTED",
   "PROVIDER_RUN.FINISH.SUCCEEDED",
+  "WORKFLOW.EFFECT.COMPLETED",
+  "PROVIDER_RUN.TURN.STREAMED",
+  "THREAD.MESSAGE.DELIVERED",
   "CHECKPOINT.CAPTURE.SUCCEEDED",
   "CHECKPOINT.RESTORE.SUCCEEDED",
   "DEVICE.PAIRING.REQUESTED",
@@ -428,15 +432,16 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           subThreadId: sub.id,
           agent: sub.agent,
           userText: text,
-          agentReply: "",
+          agentReply: state.steerReceipts[lineId]?.reply ?? "",
           at: at(ev),
           silent: !loud,
           orcTokens: num(p, "orcTokens") ?? 0,
         });
-      } else if (ev.type === "SUBTHREAD.STEER.REPLIED") {
-        const steerId = str(p, "steerEventId");
+      } else if (ev.type === "SUBTHREAD.STEER.REPLIED" || str(p, "messageId")) {
+        const steerId = str(p, "steerEventId") ?? str(p, "messageId");
         const thread = state.threads[sub.projectId] ?? [];
         const card = thread.find((x) => x.kind === "intervention" && (steerId ? x.id === `iv-${steerId}` : x.subThreadId === sub.id && !x.agentReply));
+        if (steerId) state.steerReceipts[steerId] = { reply: text };
         if (card && card.kind === "intervention") card.agentReply = text;
       }
       return;
@@ -791,6 +796,34 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);
       return;
     }
+    case "WORKFLOW.EFFECT.COMPLETED": {
+      const project = str(p, "project_id");
+      const base = str(p, "local_merge_base");
+      if (project && base) state.localMergeBases[project] = base;
+      return;
+    }
+    case "THREAD.MESSAGE.DELIVERED": {
+      const id = str(p, "messageId");
+      if (id) state.steerReceipts[id] ??= {};
+      return;
+    }
+    case "PROVIDER_RUN.TURN.STREAMED": {
+      const event = obj(p["event"]);
+      if (event["type"] === "steer_delivered") {
+        const id = str(event, "message_id");
+        if (id) state.steerReceipts[id] ??= {};
+      } else if (event["type"] === "turn_finished") {
+        const reply = str(obj(event["result"]), "output");
+        for (const id of strList(event["consumed_steers"])) {
+          state.steerReceipts[id] = reply ? { reply } : {};
+          for (const thread of Object.values(state.threads)) {
+            const card = thread.find(item => item.id === `iv-${id}`);
+            if (card?.kind === "intervention" && reply) card.agentReply = reply;
+          }
+        }
+      }
+      return;
+    }
     case "CHECKPOINT.CAPTURE.SUCCEEDED": {
       const cp = checkpointFromEvent(p, at(ev));
       if (!cp) return;
@@ -910,6 +943,8 @@ export function resetLiveProjection(state: DaemonState): void {
   state.milestones = [];
   state.diffs = [];
   state.usage = [];
+  state.localMergeBases = {};
+  state.steerReceipts = {};
   state.checkpoints = [];
   state.context = null;
   state.policyHistory = [];

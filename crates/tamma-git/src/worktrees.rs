@@ -374,10 +374,11 @@ impl Workspace {
             }
         }
 
+        let retain = |cp: &crate::TurnCheckpoint| merged.is_some() && cp.after.is_some();
         let pins: Vec<String> = self.read(|m| {
             m.checkpoints
                 .iter()
-                .filter(|c| c.worktree_id == rec.worktree_id)
+                .filter(|c| c.worktree_id == rec.worktree_id && !retain(c))
                 .flat_map(|c| c.pin_refs())
                 .collect()
         });
@@ -391,7 +392,15 @@ impl Workspace {
         }
         self.mutate(|m| {
             m.worktrees.retain(|w| w.worktree_id != rec.worktree_id);
-            m.checkpoints.retain(|c| c.worktree_id != rec.worktree_id);
+            m.checkpoints
+                .retain(|c| c.worktree_id != rec.worktree_id || retain(c));
+            if m.checkpoints
+                .iter()
+                .any(|c| c.worktree_id == rec.worktree_id)
+            {
+                m.archived_repos
+                    .insert(rec.worktree_id.clone(), rec.repo_common_dir.clone());
+            }
             Ok(())
         })?;
         Ok(RemoveOutcome {

@@ -32,6 +32,8 @@ def respond(prompt):
             decision = json.loads(sys.stdin.readline())["response"]["response"]["behavior"]
             if decision != "allow":
                 sys.exit(1)
+        if rule.get("wait_for_steer"):
+            assert json.loads(sys.stdin.readline())["type"] == "user"
         for path, body in rule.get("files", {}).items():
             Path(path).write_text(body)
         result = rule.get("reply", {"changed_files": list(rule.get("files", {})), "summary": "Applied fixture edits"})

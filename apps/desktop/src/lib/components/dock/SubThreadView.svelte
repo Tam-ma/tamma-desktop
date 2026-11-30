@@ -1,7 +1,7 @@
 <script lang="ts">
   import { obj } from "../../ipc/daemon-ops";
   import { normalizeTurnPage } from "../../usage/provider-setup";
-  import Approvals from "../canvas/Approvals.svelte";
+  import { readableOutput } from "../../lawh/document-view";
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import type { SubThread } from "../../ipc/types";
@@ -30,6 +30,7 @@
     }
   }
 
+  const delivered = $derived(daemon.state.steerReceipts[daemon.lastSteerIds[sub.id] ?? ""] !== undefined);
   let liveText = $state("");
   $effect(() => {
     const id = sub.id;
@@ -63,7 +64,7 @@
   <div class="flex h-8 shrink-0 items-center gap-2 px-4 text-xs text-muted">
     <span class="font-semibold text-fg">@{sub.agent}</span>
     <span class="min-w-0 truncate">{sub.title}</span>
-    <span class="ml-auto shrink-0">{sub.status === "waiting" ? "waiting on you" : sub.status}</span>
+    <span class="ml-auto shrink-0">{sub.status === "waiting" ? "waiting on you" : sub.status === "running" ? "working" : sub.status}</span>
   </div>
   {#if sub.failure}
     <div class="px-4 py-2 text-xs" role="alert">
@@ -73,11 +74,11 @@
   {/if}
   <VirtualStream items={sub.lines} label="@{sub.agent} sub-thread output" class="flex-1 px-4 py-1" estimateSize={22}>
     {#snippet row(line)}
-      <p class="py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{line.text}</p>
+      <p class="whitespace-pre-wrap py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{line.who === "agent" ? readableOutput(line.text) : line.text}</p>
     {/snippet}
   </VirtualStream>
-  {#if liveText}<pre class="max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{liveText}</pre>{/if}
-  <Approvals projectId={sub.projectId} subThreadId={sub.id} />
+  {#if liveText}<pre class="min-h-0 max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{readableOutput(liveText, true)}</pre>{/if}
+  {#if delivered || status}<p class="shrink-0 px-4 text-xs text-muted" role="status">{delivered ? i18n.t("chat.delivered") : status}</p>{/if}
   <form
     class="flex shrink-0 items-center gap-2 px-3 pt-1 pb-2.5"
     onsubmit={(e) => {
@@ -91,8 +92,7 @@
       aria-label={i18n.t("chat.direct", { agent: sub.agent })}
       bind:value={text}
     />
-    <button type="submit" aria-label={i18n.t("chat.direct", { agent: sub.agent })} class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-steer/15 px-3.5 text-xs font-medium text-steer transition-colors hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim() || sending}><Icon name="send" size={13} />{i18n.t("chat.send")}</button>
+    <button type="submit" aria-label={i18n.t("chat.sendDirect", { agent: sub.agent })} class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-steer/15 px-3.5 text-xs font-medium text-steer transition-colors hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim() || sending}><Icon name="send" size={13} />{i18n.t("chat.send")}</button>
   </form>
-  {#if status}<p class="px-4 pb-1 text-xs text-muted" role="status">{status}</p>{/if}
   {#if error}<p class="px-4 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
 </div>

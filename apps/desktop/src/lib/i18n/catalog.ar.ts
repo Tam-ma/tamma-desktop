@@ -492,6 +492,7 @@ export const ar: Record<MessageKey, string> = {
   "chat.limits": "اعرض حدود الاستخدام",
   "chat.thinking": "جارٍ التفكير…",
   "chat.send": "إرسال",
+  "chat.sendDirect": "أرسل إلى @{agent}",
   "chat.direct": "راسل @{agent}",
   "chat.connecting": "جارٍ الاتصال…",
   "chat.empty": "أرسل رسالة لبدء المحادثة.",

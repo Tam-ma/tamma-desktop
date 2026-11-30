@@ -148,11 +148,23 @@ impl Workspace {
     /// One page of a checkpoint's turn diff.
     pub fn turn_diff(&self, checkpoint_id: &str, req: &DiffRequest) -> Result<DiffPage> {
         let mut cp = self.checkpoint(checkpoint_id)?;
-        let rec = self.get(&cp.worktree_id)?;
-        let wt = rec.worktree_path.as_path();
-        if cp.state == crate::checkpoint::CheckpointState::Open {
-            cp.after = Some(self.snapshot(wt)?);
-        }
+        let source = if cp.state == crate::checkpoint::CheckpointState::Open {
+            let wt = self.get(&cp.worktree_id)?.worktree_path;
+            cp.after = Some(self.snapshot(&wt)?);
+            wt
+        } else {
+            if let (Some(after), Some(reviewed)) = (&mut cp.after, &cp.reviewed_commit) {
+                after.commit.clone_from(reviewed);
+            }
+            self.read(|m| {
+                m.worktree(&cp.worktree_id)
+                    .map(|rec| &rec.repo_common_dir)
+                    .or_else(|| m.archived_repos.get(&cp.worktree_id))
+                    .cloned()
+            })
+            .ok_or_else(|| crate::GitError::NotFound(cp.worktree_id.clone()))?
+        };
+        let wt = source.as_path();
         let segs = segments(&cp);
         let mut entries = Vec::new();
         for seg in &segs {

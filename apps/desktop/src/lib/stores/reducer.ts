@@ -96,6 +96,8 @@ export interface DaemonState {
   milestones: Milestone[];
   diffs: TurnDiff[];
   usage: UsageRecord[];
+  localMergeBases: Record<string, string>;
+  steerReceipts: Record<string, { reply?: string }>;
   checkpoints: Checkpoint[];
   context: ContextWindow | null;
   /** D4 action-catalog thresholds (empty until the read model reports them). */
@@ -148,6 +150,8 @@ export function initialDaemonState(): DaemonState {
     milestones: [],
     diffs: [],
     usage: [],
+    localMergeBases: {},
+    steerReceipts: {},
     checkpoints: [],
     context: null,
     actionCatalog: [],

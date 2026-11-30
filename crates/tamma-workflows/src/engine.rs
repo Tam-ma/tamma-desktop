@@ -278,6 +278,7 @@ pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> 
 enum Step {
     RevisitImplementation,
     Done {
+        capture: Option<Value>,
         document_id: Option<String>,
         output: Option<Value>,
     },
@@ -294,6 +295,7 @@ impl From<StageOutcome> for Step {
     fn from(o: StageOutcome) -> Self {
         match o {
             StageOutcome::Accepted { document_id } => Step::Done {
+                capture: None,
                 document_id: Some(document_id),
                 output: None,
             },
@@ -1004,6 +1006,7 @@ impl Workflows {
         match step {
             Step::RevisitImplementation => Ok(None),
             Step::Done {
+                capture,
                 document_id,
                 output,
             } => {
@@ -1024,6 +1027,12 @@ impl Workflows {
                         "UPDATE workflows SET stage_index = stage_index + 1, accepted = ?2, outputs = ?3, updated_at = ?4 WHERE workflow_id = ?1",
                         params![wf.workflow_id, serde_json::to_string(&accepted)?, serde_json::to_string(&outputs)?, now],
                     )?;
+                    if let Some(payload) = capture {
+                        ev("CHECKPOINT.CAPTURE.SUCCEEDED", payload)
+                            .tag("projectId", &wf.project_id)
+                            .tag("workflowId", &wf.workflow_id)
+                            .emit(tx)?;
+                    }
                     wf_event(tx, "WORKFLOW.STAGE.COMPLETED", wf, "running", json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "document_id": document_id}))?;
                     sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
                     if let Some(next) = wf.graph.get(wf.stage_index + 1) {
@@ -1087,6 +1096,7 @@ impl Workflows {
         }
         if !needs_changes {
             return Ok(Step::Done {
+                capture: None,
                 document_id: Some(document_id),
                 output: None,
             });
@@ -1100,7 +1110,7 @@ impl Workflows {
         outputs[src]["review_round"] = json!(round + 1);
         outputs[src]["pending_review"] = review;
         self.tx(|tx| {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE workflows SET outputs=?2, stage_index=?3 WHERE workflow_id=?1
                  AND stage_index=?4 AND generation=?5 AND status='running'",
                 params![
@@ -1111,6 +1121,16 @@ impl Workflows {
                     wf.generation
                 ],
             )?;
+            if changed == 1 {
+                sub_thread(
+                    tx,
+                    wf,
+                    &wf.graph[index],
+                    "SUBTHREAD.STATUS.CHANGED",
+                    "running",
+                    None,
+                )?;
+            }
             Ok(())
         })?;
         Ok(Step::RevisitImplementation)
@@ -1586,7 +1606,17 @@ impl Workflows {
         state["checkpoint_id"] = json!(sealed.checkpoint_id);
         state["head"] = json!(head);
         state["subject"] = json!({"kind": "diff", "id": format!("wt-{worktree_id}").chars().take(128).collect::<String>(), "revision": head});
+        let mut capture = sealed.event_payload();
+        capture["reviewed_commit"] = json!(head);
+        capture["projectId"] = json!(wf.project_id);
+        capture["thread_id"] = json!(format!("{}:{stage_id}", wf.workflow_id));
+        capture["label"] = json!(if review_round == 0 {
+            "Implementation".to_owned()
+        } else {
+            format!("Review fixes {review_round}")
+        });
         Ok(Step::Done {
+            capture: Some(capture),
             document_id: None,
             output: Some(state),
         })
@@ -1665,6 +1695,7 @@ impl Workflows {
             }
         }
         Ok(Step::Done {
+            capture: None,
             document_id: None,
             output: Some(result),
         })
@@ -1783,7 +1814,7 @@ impl Workflows {
                  ON CONFLICT(effect_key) DO UPDATE SET state='done', result=excluded.result, updated_at=excluded.updated_at",
                 params![effect_key, wf.workflow_id, action_key, serde_json::to_string(&req)?, serde_json::to_string(&result)?, now],
             )?;
-            wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some()}))
+            wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some(), "local_merge_base": if result["mode"] == "local" && result["merged"] == true {result["base"].as_str()} else {None}}))
         })?;
         self.finish_effect(result)
     }

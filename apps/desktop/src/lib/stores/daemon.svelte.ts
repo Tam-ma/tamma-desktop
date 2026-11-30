@@ -85,9 +85,16 @@ export class DaemonStore {
 
   activeProject = $derived(this.state.projects.find((p) => p.id === this.state.activeProjectId) ?? null);
   activeThread = $derived(this.state.activeProjectId ? (this.state.threads[this.state.activeProjectId] ?? []) : []);
-  projectSubThreads = $derived(this.state.subThreads.filter((s) => s.projectId === this.state.activeProjectId));
+  liveChildren = $state<string[]>([]);
+  lastSteerIds = $state<Record<string, string>>({});
+  projectSubThreads = $derived(this.state.subThreads.filter(s => s.projectId === this.state.activeProjectId).map(sub => {
+    if (this.approvals.some(a => a.subThreadId === sub.id && a.projectId === sub.projectId)) return { ...sub, status: "waiting" as const };
+    if (this.liveChildren.includes(sub.id)) return { ...sub, status: "running" as const };
+    return sub;
+  }));
   activeSubThreads = $derived(this.projectSubThreads.filter((s) => s.status !== "done"));
   doneSubThreads = $derived(this.projectSubThreads.filter((s) => s.status === "done"));
+  registeredProjectCount = $derived(this.state.projects.filter(project => project.registered).length);
   activeProjects = $derived(this.state.projects.filter((p) => !p.scratch && !p.completed));
   completedProjects = $derived(this.state.projects.filter((p) => !p.scratch && p.completed));
   scratch = $derived(this.state.projects.find((p) => p.scratch) ?? null);
@@ -181,6 +188,8 @@ export class DaemonStore {
     this.transport?.close();
     this.transport = null;
     this.starting = null;
+    this.liveChildren = [];
+    this.approvals = [];
     this.connection.phase = "idle";
   }
 
@@ -426,6 +435,7 @@ export class DaemonStore {
       const active = (await this.liveTurns()).find(t => t["sub_thread_id"] === sub.id && t["project_id"] === sub.projectId);
       if (!active) throw new Error(i18n.t("chat.inactive"));
       const result = obj(await this.request("daemon_call", { op: { op: "provider_turn_steer", turn_id: String(active["turn_id"]), input: text } }));
+      if (typeof result["message_id"] === "string") source = result["message_id"];
       delivery = result["delivered"] === true ? "chat.delivered" : "chat.pending";
     } else {
       const response = obj(await this.request("daemon_call", { op: { op: "thread_send", thread_id: sub.id, text } }));
@@ -434,6 +444,8 @@ export class DaemonStore {
       if (response["delivered"] === true) delivery = "chat.delivered";
       else if (response["delivery"] === "mid_turn") delivery = "chat.pending";
     }
+    if (source) this.lastSteerIds[sub.id] = source;
+    else delete this.lastSteerIds[sub.id];
     try {
       await this.request("daemon_call", { op: { op: "orc_steer_mirror", project_id: sub.projectId, sub_thread_id: sub.id, text, ...(source ? { source_message_id: source } : {}) } });
       return i18n.t(delivery);
@@ -455,6 +467,7 @@ export class DaemonStore {
       try {
         const live = await this.liveTurns();
         if (stopped) return;
+        this.liveChildren = live.map(t => t["sub_thread_id"]).filter((id): id is string => typeof id === "string");
         this.chatSessions = Object.fromEntries(live.filter(t => typeof t["project_id"] === "string" && t["workflow_id"] === `orc-${t["project_id"]}` && !t["sub_thread_id"]).map(t => [String(t["project_id"]), String(t["turn_id"])]));
         for (const project of Object.keys(this.chatStreams)) {
           if (this.chatSessions[project] !== this.chatStreams[project]?.turn) delete this.chatStreams[project];
