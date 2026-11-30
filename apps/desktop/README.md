@@ -63,12 +63,9 @@ The following UI commands become validated DCB events. Each is submitted with a 
 
 | Command | Event |
 |---|---|
-| `set_autonomy` | `POLICY.AUTONOMY.CHANGED` |
 | `set_project_completed` | `PROJECT.COMPLETION.FLAGGED` |
 | `lawh_vote` | `LAWH.DECISION.VOTED` |
 | `lawh_lock` | `LAWH.DECISION.LOCKED` |
-| `config_apply` | `CONFIG.CHANGE.APPLIED` |
-| `config_ask_orc` | `CONFIG.ASSIST.REQUESTED` |
 | `task_focus` | `ORC.FOCUS.REQUESTED` |
 
 `src/lib/stores/projection.ts` projects committed events into UI state. The full list of types it understands is `PROJECTED_TYPES`. Payloads are type-checked field by field, events are de-duplicated by decimal `seq`, and unknown types appear only in the raw DCB log.
@@ -103,3 +100,5 @@ TAMMA_DESKTOP_LIVE_HOME=/tmp/td-live cargo test --manifest-path apps/desktop/src
 - **`WORKSPACE.DIFF.CAPTURED` blobs.** Resolving them waits for the D5-4 diff reader. Live diffs appear once they are projected.
 - **`tauri-specta` binding generation.** TS types still mirror the Rust serde shapes by hand, and Rust tests pin those shapes.
 - **Remaining platform work.** Signing, notarization and the updater; keychain brokering; native notifications; the embedded preview/simulator webviews.
+
+Settings use typed `daemon_call` operations for provider fallback orders, the governance dial and validated local config.

@@ -50,6 +50,23 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  it("shows the dial returned by policy readback, including a concurrent update", async () => {
+    const store = new DaemonStore();
+    const rpc = vi.spyOn(store, "call").mockResolvedValueOnce({value: 84}).mockResolvedValueOnce({value: 86});
+    expect(await store.setAutonomy(84, "welcome")).toBe(86);
+    expect(store.state.autonomy).toBe(86);
+    expect(rpc.mock.calls).toEqual([[{op:"governance_dial_set", value:84, surface:"welcome"}], [{op:"governance_dial_get"}]]);
+  });
+
+  it("rejects a daemon validation error before writing settings", async () => {
+    const store = new DaemonStore();
+    const rpc = vi.spyOn(store, "call").mockResolvedValue({
+      valid:false, diagnostics:[{severity:"error", path:"config.studio.switching.failoverAtPct", message:"invalid threshold"}],
+    });
+    await expect(store.applyConfig(store.state.config, 0, "[switching]\nfailover_at_pct = 90")).rejects.toThrow("L2");
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
   it("opens exactly one subscription even when started repeatedly", async () => {
     const store = new DaemonStore();
     const t = new FakeTransport();

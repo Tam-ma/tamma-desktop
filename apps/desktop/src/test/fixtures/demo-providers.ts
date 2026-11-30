@@ -214,6 +214,7 @@ export class DemoProviders {
     return {
       instance_id: i.instance_id,
       driver: i.driver,
+      vendor: i.driver === "claudeAgent" ? "anthropic" : i.driver === "codex" ? "openai" : i.driver,
       display_name: i.display_name,
       account: i.account,
       plan: i.plan,

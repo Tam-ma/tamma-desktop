@@ -69,8 +69,8 @@ export function providerOf(model: string): string {
 }
 
 export const PRESET_META: Record<PresetId, { label: string; blurb: string }> = {
-  "balanced-75": { label: "Balanced 75", blurb: "Dial 75, failover at 90%, auto switch-back. The safe default." },
-  "multi-sub": { label: "Multi-Sub Optimizer", blurb: "Spreads work across every subscription to stretch quotas." },
+  "balanced-75": { label: "Balanced 75", blurb: "Dial 75. Switch to a different provider at 90% usage and return when the preferred provider recovers." },
+  "multi-sub": { label: "Multi-Sub Optimizer", blurb: "Switch to a different provider at 85% usage." },
   "strict-review": { label: "Strict Review", blurb: "Dial 70, 2 approvals, cross-provider review, humans on breaking changes." },
   "full-auto": { label: "Full Auto", blurb: "Dial 100. Always-escalate actions still ask — that floor never moves." },
 };
