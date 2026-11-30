@@ -84,6 +84,21 @@ pub struct SettingsEntry {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonOp {
+    OrcChat {
+        project_id: String,
+        text: String,
+    },
+    ThreadSend {
+        thread_id: String,
+        text: String,
+    },
+    OrcSteerMirror {
+        project_id: String,
+        sub_thread_id: String,
+        text: String,
+        source_message_id: Option<String>,
+    },
+    ProviderTurnList,
     // -- D5-4 turn-scoped diffs, checkpoints, PR / CI / stacks -----------------
     WorktreeList {
         #[serde(default)]
@@ -832,6 +847,14 @@ fn text(field: &str, v: &str, max: usize) -> Result<String, CommandError> {
     Ok(v.to_owned())
 }
 
+fn message(input: &str) -> Result<Value, CommandError> {
+    let input = input.trim();
+    if input.is_empty() || input.chars().count() > 8000 || input.contains('\0') {
+        return Err(bad("Message must contain 1 to 8000 characters"));
+    }
+    Ok(json!(input))
+}
+
 fn abs_path(field: &str, v: &str) -> Result<String, CommandError> {
     let p = text(field, v.trim(), MAX_PATH)?;
     let absolute = p.starts_with('/') || (p.len() > 2 && p.as_bytes()[1] == b':');
@@ -942,6 +965,38 @@ fn resource(v: &str) -> Result<String, CommandError> {
 pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
     let mut m = Map::new();
     let method = match op {
+        DaemonOp::OrcChat { project_id, text } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("text".into(), message(text)?);
+            m.insert("command_id".into(), json!(new_command_id()));
+            "orc.chat"
+        }
+        DaemonOp::ThreadSend { thread_id, text } => {
+            m.insert("thread_id".into(), json!(id("thread_id", thread_id)?));
+            m.insert("text".into(), message(text)?);
+            "thread.send"
+        }
+        DaemonOp::OrcSteerMirror {
+            project_id,
+            sub_thread_id,
+            text,
+            source_message_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert(
+                "sub_thread_id".into(),
+                json!(id("sub_thread_id", sub_thread_id)?),
+            );
+            put(
+                &mut m,
+                "source_message_id",
+                opt_id("source_message_id", source_message_id)?,
+            );
+            m.insert("text".into(), message(text)?);
+            m.insert("command_id".into(), json!(new_command_id()));
+            "orc.steer_mirror"
+        }
+        DaemonOp::ProviderTurnList => "provider.turn.list",
         DaemonOp::WorktreeList { repo_path } => {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "worktree.list"
@@ -2088,9 +2143,14 @@ pub async fn daemon_call(link: Link<'_>, op: DaemonOp) -> Result<Value, CommandE
         code: "DAEMON.NOT_CONNECTED".into(),
         message: "tammad is not connected".into(),
     })?;
-    client
-        .call(method, params)
-        .await
+    let result = if method == "orc.chat" {
+        client
+            .call_with_timeout(method, params, std::time::Duration::from_secs(3600))
+            .await
+    } else {
+        client.call(method, params).await
+    };
+    result
         .map(|v| scrub_brain_secrets(method, v))
         .map_err(client_error)
 }
@@ -2132,6 +2192,19 @@ mod tests {
                 json!({"op":"routing_order_set","threshold":90,"within_tier":true,"switch_back":true,"expected_revision":0,"orders":[{"role":"implementer","entries":[{"instance_id":"a","model":"model"}]}]}),
                 "provider.routing.chain.set",
             ),
+            (
+                json!({"op":"orc_chat","project_id":"p","text":"hi"}),
+                "orc.chat",
+            ),
+            (
+                json!({"op":"thread_send","thread_id":"t","text":"hi"}),
+                "thread.send",
+            ),
+            (
+                json!({"op":"orc_steer_mirror","project_id":"p","sub_thread_id":"t","text":"hi"}),
+                "orc.steer_mirror",
+            ),
+            (json!({"op":"provider_turn_list"}), "provider.turn.list"),
             (json!({"op": "pty_list"}), "pty.list"),
             (json!({"op": "worktree_list"}), "worktree.list"),
             (
@@ -2865,3 +2938,7 @@ mod tests {
         assert_eq!(err.code, "PAIRING.SAS_MISMATCH");
     }
 }
+
+#[cfg(test)]
+#[path = "daemon_controls_test.rs"]
+mod daemon_controls_test;

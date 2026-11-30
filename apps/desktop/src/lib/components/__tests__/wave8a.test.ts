@@ -110,7 +110,7 @@ describe("Wave 8A — Quiet Studio, Usage & Limits, D5-4 / D5-5 / D9-4", () => {
 
   it("/usage-limits opens an inline snapshot card without messaging orc; dismiss and next send close it", async () => {
     await renderShell();
-    const box = screen.getByRole("textbox", { name: "Message orc" });
+    const box = screen.getByRole("textbox", { name: "Message the assistant" });
     const before = daemon.activeThread.length;
     await userEvent.type(box, "/usage");
     expect(screen.getByTestId("slash-menu")).toHaveTextContent("/usage-limits");

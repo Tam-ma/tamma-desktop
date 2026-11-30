@@ -34,8 +34,6 @@ const AUTOSPAWN_POLL: Duration = Duration::from_millis(150);
 /// in on demand; the renderer caps its own projections too).
 pub const HYDRATE_CAP: u64 = 5_000;
 
-const MAX_TEXT_CHARS: usize = 16_000;
-
 // ---------------------------------------------------------------------------
 // Wire shapes for the UI
 // ---------------------------------------------------------------------------
@@ -765,20 +763,6 @@ fn check_id(field: &str, value: &str) -> Result<(), CommandError> {
     }
 }
 
-fn check_text(field: &str, value: &str, max: usize) -> Result<String, CommandError> {
-    let t = value.trim();
-    if t.is_empty() {
-        return Err(err("COMMAND.INVALID_ARGUMENT", format!("{field} is empty")));
-    }
-    if t.chars().count() > max {
-        return Err(err(
-            "COMMAND.INVALID_ARGUMENT",
-            format!("{field} exceeds {max} characters"),
-        ));
-    }
-    Ok(t.to_owned())
-}
-
 fn event(event_type: &str, payload: Value, tags: &[(&str, &str)]) -> NewEvent {
     debug_assert!(daemon_client::valid_event_type(event_type));
     NewEvent {
@@ -793,30 +777,6 @@ fn event(event_type: &str, payload: Value, tags: &[(&str, &str)]) -> NewEvent {
             })
             .collect(),
     }
-}
-
-pub fn orc_send_event(project_id: &str, text: &str) -> Result<NewEvent, CommandError> {
-    check_id("projectId", project_id)?;
-    let text = check_text("message", text, MAX_TEXT_CHARS)?;
-    Ok(event(
-        "ORC.MESSAGE.SUBMITTED",
-        json!({"projectId": project_id, "text": text, "role": "user", "author": "you", "surface": "desktop"}),
-        &[("project", project_id)],
-    ))
-}
-
-pub fn steer_event(sub_thread_id: &str, text: &str) -> Result<NewEvent, CommandError> {
-    check_id("subThreadId", sub_thread_id)?;
-    let text = check_text("steer message", text, MAX_TEXT_CHARS)?;
-    let mentions_orc = text.split_whitespace().any(|w| {
-        w.trim_end_matches([',', '.', ':', '!', '?'])
-            .eq_ignore_ascii_case("@orc")
-    });
-    Ok(event(
-        "SUBTHREAD.STEER.SUBMITTED",
-        json!({"subThreadId": sub_thread_id, "text": text, "mentionsOrc": mentions_orc, "surface": "desktop"}),
-        &[("subthread", sub_thread_id)],
-    ))
 }
 
 pub fn completed_event(project_id: &str, completed: bool) -> Result<NewEvent, CommandError> {
@@ -874,24 +834,6 @@ pub async fn daemon_attach<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn orc_send(
-    link: Link<'_>,
-    project_id: String,
-    text: String,
-) -> Result<Receipt, CommandError> {
-    link.submit(orc_send_event(&project_id, &text)?).await
-}
-
-#[tauri::command]
-pub async fn subthread_steer(
-    link: Link<'_>,
-    sub_thread_id: String,
-    text: String,
-) -> Result<Receipt, CommandError> {
-    link.submit(steer_event(&sub_thread_id, &text)?).await
-}
-
-#[tauri::command]
 pub async fn set_project_completed(
     link: Link<'_>,
     project_id: String,
@@ -936,8 +878,6 @@ mod tests {
     #[test]
     fn builders_produce_daemon_valid_events() {
         for e in [
-            orc_send_event("tamma-desktop", " hi ").unwrap(),
-            steer_event("st-1", "go @orc.").unwrap(),
             completed_event("p1", true).unwrap(),
             lawh_vote_event("lawh-14", "opt-a").unwrap(),
             lawh_lock_event("lawh-14", "opt-a").unwrap(),
@@ -953,25 +893,10 @@ mod tests {
                 assert!(daemon_client::valid_tag(&t.key, &t.value));
             }
         }
-        assert_eq!(orc_send_event("p", " hi ").unwrap().payload["text"], "hi");
-        assert_eq!(
-            steer_event("st-1", "go @orc.").unwrap().payload["mentionsOrc"],
-            true
-        );
-        assert_eq!(
-            steer_event("st-1", "email me@orcs.dev").unwrap().payload["mentionsOrc"],
-            false
-        );
     }
 
     #[test]
     fn builders_reject_bad_input_without_echoing_it() {
-        assert_eq!(
-            orc_send_event("p", "   ").unwrap_err().code,
-            "COMMAND.INVALID_ARGUMENT"
-        );
-        let e = orc_send_event("../../etc/passwd", "x").unwrap_err();
-        assert!(!e.message.contains("passwd"));
         assert!(lawh_vote_event("lawh-1", "opt a").is_err());
     }
 
@@ -1104,7 +1029,7 @@ mod tests {
         link.inner.lock().await.client = Some(client.clone());
 
         let receipt = link
-            .submit(orc_send_event("tamma-desktop", "ship it").unwrap())
+            .submit(completed_event("test", true).unwrap())
             .await
             .unwrap();
         assert_eq!(receipt.state, ReceiptState::Committed);
@@ -1113,16 +1038,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let ev = &delta.params["events"][0];
-        assert_eq!(ev["type"], "ORC.MESSAGE.SUBMITTED");
+        assert_eq!(ev["type"], "PROJECT.COMPLETION.FLAGGED");
         assert_eq!(ev["command_id"], receipt.command_id.as_str());
-        assert_eq!(ev["payload"]["text"], "ship it");
+        assert_eq!(ev["payload"]["completed"], true);
         assert_eq!(ev["tags"][0]["key"], "project");
 
         // After the daemon goes away, commands fail with a structured error.
         assert!(client.shutdown().await.unwrap());
         client.closed().await;
         let e = link
-            .submit(orc_send_event("tamma-desktop", "late").unwrap())
+            .submit(completed_event("test", true).unwrap())
             .await
             .unwrap_err();
         assert_eq!(e.code, "DAEMON.NOT_CONNECTED");
@@ -1155,7 +1080,7 @@ mod tests {
         let link = DaemonLink::default();
         link.inner.lock().await.client = Some(client.clone());
         {
-            let e = orc_send_event("tamma-desktop", "smoke from TammaDesktop").unwrap();
+            let e = completed_event("smoke", true).unwrap();
             let r = link.submit(e).await.unwrap();
             assert_eq!(r.state, ReceiptState::Committed, "{r:?}");
         }
@@ -1164,7 +1089,10 @@ mod tests {
             .expect("delta in time")
             .expect("delta");
         assert_eq!(delta.method, "events.delta");
-        assert_eq!(delta.params["events"][0]["type"], "ORC.MESSAGE.SUBMITTED");
+        assert_eq!(
+            delta.params["events"][0]["type"],
+            "PROJECT.COMPLETION.FLAGGED"
+        );
         let page = client.replay(head, 128).await.unwrap();
         assert!(!page.events.is_empty());
         if std::env::var_os("TAMMA_DESKTOP_LIVE_SHUTDOWN").is_some() {

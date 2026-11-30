@@ -14,8 +14,6 @@ fn main() {
             "open_externally",
             "set_close_behavior",
             "daemon_attach",
-            "orc_send",
-            "subthread_steer",
             "set_project_completed",
             "lawh_vote",
             "lawh_lock",

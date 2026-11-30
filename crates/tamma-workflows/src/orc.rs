@@ -181,6 +181,7 @@ struct ChatParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SteerParams {
+    source_message_id: Option<String>,
     sub_thread_id: String,
     text: String,
     #[serde(default)]
@@ -380,7 +381,7 @@ impl Workflows {
                     "text": text,
                     "mentionsOrc": false,
                     "orcTokens": 0,
-                    "steerEventId": message_id,
+                    "steerEventId": p.source_message_id.as_ref().unwrap_or(&message_id),
                 }),
             )
             .tag("projectId", &project)
@@ -538,7 +539,7 @@ impl Workflows {
             prompt,
             text: text.clone(),
         };
-        let (reply_text, tool_results, provider, tokens, ok) = match self.cfg.ports.chat.reply(&req) {
+        let (reply_text, tool_results, provider, tokens, failure) = match self.cfg.ports.chat.reply(&req) {
             Ok(reply) => {
                 let results: Vec<Value> = reply
                     .tool_calls
@@ -546,9 +547,9 @@ impl Workflows {
                     .take(MAX_TOOL_CALLS)
                     .map(|call| self.orc_tool(&orc_id, &project, call))
                     .collect();
-                (reply.text, results, reply.provider_instance_id, reply.output_tokens, true)
+                (reply.text, results, reply.provider_instance_id, reply.output_tokens, None)
             }
-            Err(e) => (format!("The orchestrator model is unavailable right now ({}). Your message is recorded.", e.message), Vec::new(), None, 0, false),
+            Err(e) => (format!("The orchestrator model is unavailable right now ({}). Your message is recorded.", e.message), Vec::new(), None, 0, Some(e.reason.unwrap_or_else(|| "unavailable".into()))),
         };
         let now = self.now();
         self.tx(|tx| {
@@ -573,12 +574,12 @@ impl Workflows {
                 channel: "chat",
                 direction: "outbound",
                 project_id: &project,
-                kind: if ok { "orc" } else { "orc.unavailable" },
+                kind: if failure.is_none() { "orc" } else { "orc.unavailable" },
                 body: json!({"text": reply_text, "tool_results": tool_results.len()}),
                 correlation_id: p.command_id.as_deref(),
                 causation_id: Some(&message_id),
             }, &now)?;
-            ev("ORC.MESSAGE.APPENDED", json!({"projectId": project, "text": reply_text, "author": "orc", "messageId": reply_id, "inReplyTo": message_id}))
+            ev("ORC.MESSAGE.APPENDED", json!({"projectId": project, "text": reply_text, "author": "orc", "failure": failure, "messageId": reply_id, "inReplyTo": message_id}))
                 .tag("projectId", &project)
                 .tag("orcId", &orc_id)
                 .emit(tx)?;

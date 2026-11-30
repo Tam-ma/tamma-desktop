@@ -57,12 +57,12 @@ Every tab has **Open Externally ↗**, validated host-side (https anywhere, plai
 
 ### Live event contract
 
-UI commands become validated DCB events. Each is submitted with a UUIDv7 `command_id`, and the UI receipt is `committed`, `denied` or `unknown`.
+Chat calls `orc.chat`. Direct messages use `thread.send` for delegated threads and `provider.turn.steer` for live workflow stages, followed by `orc.steer_mirror`. Tool approvals use `provider.turn.approval.respond`.
+
+The following UI commands become validated DCB events. Each is submitted with a UUIDv7 `command_id`, and the UI receipt is `committed`, `denied` or `unknown`.
 
 | Command | Event |
 |---|---|
-| `orc_send` | `ORC.MESSAGE.SUBMITTED` |
-| `subthread_steer` | `SUBTHREAD.STEER.SUBMITTED` |
 | `set_project_completed` | `PROJECT.COMPLETION.FLAGGED` |
 | `lawh_vote` | `LAWH.DECISION.VOTED` |
 | `lawh_lock` | `LAWH.DECISION.LOCKED` |

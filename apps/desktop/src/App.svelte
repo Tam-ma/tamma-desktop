@@ -40,6 +40,10 @@
   const rightPct = $derived(pct(LOCKED_SIZES.rightPx));
   const centerMinPct = $derived(Math.min(80, (LOCKED_SIZES.centerMinPx / Math.max(innerWidth, 1)) * 100));
 
+  $effect(() => {
+    if (daemon.isLive) return daemon.watchApprovals();
+  });
+
   onMount(() => {
     const offEffects = wireEffects(daemon, ui);
     i18n.apply();

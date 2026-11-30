@@ -45,8 +45,6 @@ pub fn run() {
             ipc::open_externally,
             ipc::set_close_behavior,
             daemon_link::daemon_attach,
-            daemon_link::orc_send,
-            daemon_link::subthread_steer,
             daemon_link::set_project_completed,
             daemon_link::lawh_vote,
             daemon_link::lawh_lock,

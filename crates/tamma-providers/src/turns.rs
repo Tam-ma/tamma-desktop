@@ -180,6 +180,8 @@ struct TurnState {
 }
 
 struct LiveTurn {
+    project_id: Option<String>,
+    sub_thread_id: Option<String>,
     turn_id: String,
     workflow_id: String,
     started_at_ms: i64,
@@ -423,6 +425,62 @@ impl ActiveTurnRegistry {
         spec: TurnStartSpec,
         notify: Option<TurnNotifier>,
     ) -> Result<Value, HubError> {
+        let timeout = spec.approval_timeout();
+        let interactive = spec.interactive;
+        let spec = spec.turn_spec();
+        let (turn, exec) = self.register(&spec, None, interactive, timeout, None, notify)?;
+        let worker = turn.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tamma-provider-turn".into())
+            .spawn(move || {
+                let result = hub.run_turn_streaming(spec, &exec);
+                drop(exec);
+                Self::finish(&worker, &result);
+            });
+        if spawned.is_err() {
+            Self::finish(
+                &turn,
+                &Err(HubError::internal("cannot start the turn worker")),
+            );
+        }
+        Ok(json!({
+            "turn_id": turn.turn_id,
+            "workflow_id": turn.workflow_id,
+            "status": LiveTurnStatus::Running,
+            "started_at_ms": turn.started_at_ms,
+        }))
+    }
+
+    /// Run an existing chat or agent request with answerable approvals, preserving its route and tools.
+    pub fn run_owned(
+        &self,
+        hub: &ProviderHub,
+        spec: TurnSpec,
+        sub_thread_id: Option<&str>,
+        thread_execution: Option<Arc<TurnExecutionContext>>,
+    ) -> Result<Value, HubError> {
+        let (turn, exec) = self.register(
+            &spec,
+            sub_thread_id,
+            true,
+            DEFAULT_INTERACTIVE_APPROVAL_TIMEOUT,
+            thread_execution,
+            None,
+        )?;
+        let result = hub.run_turn_streaming(spec, &exec);
+        Self::finish(&turn, &result);
+        result
+    }
+
+    fn register(
+        &self,
+        spec: &TurnSpec,
+        sub_thread_id: Option<&str>,
+        interactive: bool,
+        timeout: Duration,
+        thread_execution: Option<Arc<TurnExecutionContext>>,
+        notify: Option<TurnNotifier>,
+    ) -> Result<(Arc<LiveTurn>, TurnExecutionContext), HubError> {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
@@ -444,11 +502,17 @@ impl ActiveTurnRegistry {
                 "too many live provider turns",
             ));
         }
+        let control = thread_execution
+            .as_ref()
+            .map(|e| e.cancel.clone())
+            .unwrap_or_default();
         let turn_id = uuid::Uuid::now_v7().to_string();
-        let control = TurnControl::new();
+
         let turn = Arc::new(LiveTurn {
             turn_id: turn_id.clone(),
             workflow_id: spec.workflow_id.clone(),
+            project_id: spec.project_id.clone(),
+            sub_thread_id: sub_thread_id.map(str::to_owned),
             started_at_ms: now_ms(),
             control: control.clone(),
             state: Mutex::new(TurnState {
@@ -466,53 +530,38 @@ impl ActiveTurnRegistry {
             notify: Mutex::new(notify),
             store: self.store.clone(),
         });
-        let timeout = spec.approval_timeout();
         let sink = RegistrySink {
             turn: turn.clone(),
-            approval_timeout: spec.interactive.then_some(timeout),
+            approval_timeout: interactive.then_some(timeout),
         };
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
-        if spec.interactive {
+        if interactive {
             exec = exec.with_approvals(Arc::new(RegistryApprovals {
                 turn: turn.clone(),
                 timeout,
             }));
         }
-        turn.lock().steer = Some(exec.steer_channel());
+        if let Some(existing) = thread_execution {
+            // Delegations accept input through the durable thread.send queue only.
+            exec = exec.with_durable_steers(move || existing.try_steer());
+        } else {
+            turn.lock().steer = Some(exec.steer_channel());
+        }
         map.insert(turn_id.clone(), turn.clone());
         drop(map);
         turn.push(json!({
             "type": "turn_started", "turn_id": turn_id, "workflow_id": spec.workflow_id,
-            "interactive": spec.interactive,
+            "interactive": interactive,
             "approval_timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         }));
-        let worker = turn.clone();
-        let spawned = std::thread::Builder::new()
-            .name("tamma-provider-turn".into())
-            .spawn(move || {
-                let result = hub.run_turn_streaming(spec.turn_spec(), &exec);
-                drop(exec);
-                Self::finish(&worker, result);
-            });
-        if spawned.is_err() {
-            Self::finish(
-                &turn,
-                Err(HubError::internal("cannot start the turn worker")),
-            );
-        }
-        Ok(json!({
-            "turn_id": turn_id,
-            "workflow_id": turn.workflow_id,
-            "status": LiveTurnStatus::Running,
-            "started_at_ms": turn.started_at_ms,
-        }))
+        Ok((turn, exec))
     }
 
-    fn finish(turn: &Arc<LiveTurn>, result: Result<Value, HubError>) {
-        let (status, payload) = match &result {
+    fn finish(turn: &Arc<LiveTurn>, result: &Result<Value, HubError>) {
+        let (status, payload) = match result {
             Ok(v) => {
                 let s = match v.get("status").and_then(Value::as_str) {
                     Some("completed") => LiveTurnStatus::Completed,
@@ -675,6 +724,7 @@ impl ActiveTurnRegistry {
                 let st = t.lock();
                 json!({
                     "turn_id": t.turn_id, "workflow_id": t.workflow_id, "status": st.status,
+                    "project_id": t.project_id, "sub_thread_id": t.sub_thread_id,
                     "started_at_ms": t.started_at_ms, "finished_at_ms": st.finished_at_ms,
                     "pending_approvals": st.pending.len(),
                 })

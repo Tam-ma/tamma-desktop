@@ -93,7 +93,18 @@ describe("Global views & interactive panes", () => {
     const sim = within(studio).getByTestId("simulate-routing");
     expect(within(sim).getByText("Saved order")).toBeInTheDocument();
     expect(within(sim).getAllByRole("listitem").length).toBeGreaterThan(0);
-    expect(within(studio).queryByRole("button", {name:"Ask Tamma"})).toBeNull();
+  });
+
+  it("sends a configuration question through project chat and displays the reply", async () => {
+    await renderShell();
+    await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
+    await userEvent.click(screen.getByTestId("settings-nav-routing"));
+    const studio = within(await screen.findByTestId("config-studio"));
+    const chat = vi.spyOn(daemon, "request").mockResolvedValueOnce({reply:"Select a second provider in Settings."});
+    await userEvent.type(studio.getByLabelText("Ask Tamma to configure"), "How do I add a fallback?");
+    await userEvent.click(studio.getByRole("button", {name:"Ask Tamma to configure"}));
+    expect(chat).toHaveBeenCalledWith("daemon_call", {op:{op:"orc_chat", project_id:"tamma-desktop", text:"Help me configure my desktop settings. How do I add a fallback?"}});
+    expect(await studio.findByText("Select a second provider in Settings.")).toBeInTheDocument();
   });
 
   it("Limits tab keeps 3-tier meters, tiers and the failover trail with switch-back", async () => {

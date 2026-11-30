@@ -1,21 +1,21 @@
 <!--
-  Main orc composer. Sending is a receipted command: the draft clears only on
-  a committed receipt, and the message renders when the daemon's event lands.
+  The assistant persists both sides of the conversation. Its events populate the transcript.
 
   Typing `/` opens the local command menu. `/usage-limits` never reaches orc:
   it opens an inline Limits snapshot card above the composer that closes when
   dismissed or on the next send.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import LimitsSnapshot from "../usage/LimitsSnapshot.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
 
   const SEND_HINT = "⌘↵";
-  const COMMANDS = [{ name: "/usage-limits", hint: "Show a Limits snapshot here (doesn't message orc)" }] as const;
-  let { placeholder = "Ask, steer, or command orc…" }: { placeholder?: string } = $props();
-  const projectId = $derived(daemon.state.activeProjectId);
+  const COMMANDS = [{ name: "/usage-limits" }] as const;
+  let { placeholder }: { placeholder?: string } = $props();
+  const projectId = $derived(daemon.chatProjectId);
   const draft = $derived(ui.draftFor(projectId));
   let sending = $state(false);
   let error = $state<string | null>(null);
@@ -36,19 +36,28 @@
   async function send(): Promise<void> {
     const pid = projectId;
     const text = draft.trim();
-    if (!pid || !text || sending) return;
+    if (!pid || !text || sending || session) return;
     if (runLocal(text.toLowerCase())) return;
     ui.usageCard = false;
     sending = true;
     error = null;
     try {
-      const receipt = await daemon.sendOrc(text);
-      if (receipt.state === "committed") ui.setDraft(pid, "");
-      else error = receipt.reason ?? `not sent (${receipt.state})`;
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      await daemon.sendOrc(text);
+      if (ui.draftFor(pid).trim() === text) ui.setDraft(pid, "");
+    } catch {
+      error = i18n.t("chat.uncertain");
     } finally {
       sending = false;
+    }
+  }
+
+  const session = $derived(projectId ? daemon.chatSessions[projectId] : undefined);
+  async function cancel() {
+    if (!session) return;
+    try {
+      await daemon.request("daemon_call", { op: { op: "provider_turn_cancel", turn_id: session } });
+    } catch {
+      error = i18n.t("chat.cancelFailed");
     }
   }
 
@@ -91,7 +100,7 @@
     e.preventDefault();
     void send();
   }}
-  aria-label="Main orc composer"
+  aria-label={i18n.t("chat.message")}
 >
   {#if ui.usageCard}
     <section class="mb-2 rounded-xl border border-border bg-surface-2 p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
@@ -116,7 +125,7 @@
           onclick={() => runLocal(c.name)}
         >
           <span class="font-mono text-accent-2">{c.name}</span>
-          <span class="truncate text-[11.5px] text-faint">{c.hint}</span>
+          <span class="truncate text-[11.5px] text-faint">{i18n.t("chat.limits")}</span>
         </button>
       {/each}
     </div>
@@ -125,8 +134,8 @@
   <textarea
     id="workflow-composer"
     class="block max-h-40 min-h-14 w-full resize-none rounded-t-xl bg-transparent px-3 pt-2.5 pb-1 text-sm placeholder:text-faint focus:outline-none"
-    {placeholder}
-    aria-label="Message orc"
+    placeholder={placeholder ?? i18n.t("chat.message")}
+    aria-label={i18n.t("chat.message")}
     value={draft}
     oninput={(e) => onInput(e.currentTarget.value)}
     onkeydown={onKeydown}
@@ -138,11 +147,12 @@
     <span class="flex size-7 items-center justify-center rounded-md text-faint" title="Type / for commands" aria-hidden="true"><Icon name="slash" size={15} /></span>
     {#if error}<span class="ml-1 truncate text-danger" role="alert">{error}</span>{/if}
     <span class="ml-auto hidden sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
+    {#if session}<button class="btn btn-sm" type="button" onclick={cancel}>{i18n.t("chat.stop")}</button>{/if}
     <button
       type="submit"
       class="btn btn-sm btn-primary ml-1.5"
-      disabled={!draft.trim() || sending || !projectId}
-    ><Icon name="send" size={13} />{sending ? "Sending…" : "Send"}</button>
+      disabled={!draft.trim() || sending || !!session || !projectId}
+    ><Icon name="send" size={13} />{sending ? i18n.t("chat.thinking") : i18n.t("chat.send")}</button>
   </div>
   </div>
 </form>

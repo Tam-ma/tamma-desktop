@@ -149,6 +149,24 @@
   let entries = $state<string[]>([]);
   let automatic = $state(false);
   let selected = $state("");
+  let question = $state("");
+  let answer = $state("");
+  let chatError = $state("");
+  let asking = $state(false);
+  async function askTamma() {
+    const request = question.trim();
+    if (!request || asking) return;
+    asking = true;
+    answer = "";
+    chatError = "";
+    try {
+      answer = await daemon.sendOrc(i18n.t("routing.askPrompt", { request })) ?? i18n.t("routing.sent");
+    } catch {
+      chatError = i18n.t("chat.uncertain");
+    } finally {
+      asking = false;
+    }
+  }
   let previewError = $state("");
   const providerEvent = $derived(daemon.state.dcb.slice().reverse().find(e => /^PROVIDER[._](ACCOUNT|AUTH|LOGIN|MODELS|FAILOVER)/.test(e.type))?.event_id);
 
@@ -407,6 +425,16 @@
         {#if selected}<p data-testid="sim-result">{i18n.t("routing.next", {name:selected})}</p>{/if}
         {#if previewError}<p role="alert">{previewError}</p>{/if}
       </section>
+
+      <form class="card space-y-2 p-4" onsubmit={(event) => { event.preventDefault(); void askTamma(); }}>
+        <label class="block text-sm font-semibold" for="settings-question">{i18n.t("routing.ask")}</label>
+        <textarea id="settings-question" class="field min-h-16" bind:value={question} placeholder={i18n.t("routing.askHint")}></textarea>
+        <button type="submit" class="btn btn-sm" disabled={asking || !question.trim() || !daemon.chatProjectId}>
+          {i18n.t(asking ? "routing.asking" : "routing.ask")}
+        </button>
+        {#if answer}<p class="whitespace-pre-wrap text-sm" role="status">{answer}</p>{/if}
+        {#if chatError}<p class="text-sm text-danger" role="alert">{chatError}</p>{/if}
+      </form>
 
       <ConfigLayersPanel toml={mode === "power" ? tomlText : toToml(draft)} />
 
