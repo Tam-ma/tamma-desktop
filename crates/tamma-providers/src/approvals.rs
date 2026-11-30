@@ -1,7 +1,7 @@
 //! Narrow approval rules for a daemon-owned project turn.
 use crate::driver::ApprovalRequest;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use tamma_decide::{
     Answer, Candidate, DecisionEngine, DecisionMode, DecisionPoint, Evaluation, Question,
@@ -85,70 +85,115 @@ impl ReadPolicy {
     }
 
     fn allows_shell(&self, root: &Path, cwd: &Path, command: &str, posix: bool) -> bool {
-        let segments = if posix {
-            let Some(stages) = pipeline(command) else {
-                return false;
-            };
-            stages
-        } else {
-            command.split('|').collect()
+        let Some(list) = command_list(command, posix) else {
+            return false;
         };
-        let piped = posix && segments.len() > 1;
-        segments.into_iter().all(|segment| {
-            let plain = segment
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b" ./_-'\"".contains(&b));
-            if !plain && (!posix || segment == command) {
-                return false;
-            }
-            let Some(argv) = shlex::split(segment) else {
-                return false;
+        let compound = list.len() > 1;
+        // Keep the possible directories for each exit status separately. A failed
+        // cd leaves cwd unchanged, and a skipped pipeline preserves its status.
+        let mut success = BTreeSet::from([cwd.to_owned()]);
+        let mut failure = BTreeSet::new();
+        for (condition, stages) in list {
+            let active = match condition {
+                Condition::Always => {
+                    success.append(&mut failure);
+                    std::mem::take(&mut success)
+                }
+                Condition::OnSuccess => std::mem::take(&mut success),
+                Condition::OnFailure => std::mem::take(&mut failure),
             };
-            let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
-            if !words.is_empty()
-                && cwd == root
-                && segment == command
-                && plain
-                && self.commands.contains(&argv)
-                && !matches!(
-                    words[0],
-                    "git"
-                        | "rm"
-                        | "mv"
-                        | "cp"
-                        | "curl"
-                        | "wget"
-                        | "ssh"
-                        | "tee"
-                        | "sh"
-                        | "bash"
-                        | "sudo"
-                        | "xargs"
-                        | "sed"
-                        | "awk"
-                        | "find"
-                )
-                && !words
-                    .iter()
-                    .any(|w| matches!(*w, "install" | "uninstall" | "--fix"))
-            {
-                return words.iter().all(|word| {
-                    let path = cwd.join(word);
-                    if word.contains('/') || path.exists() || path.is_symlink() {
-                        contained(root, cwd, word)
-                    } else {
-                        true
+            let piped = stages.len() > 1;
+            let mut destinations = None;
+            for segment in stages {
+                let plain = segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" ./_-'\"".contains(&b));
+                if !plain && (!posix || segment == command) {
+                    return false;
+                }
+                let Some(argv) = shlex::split(segment) else {
+                    return false;
+                };
+                let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
+                if let ["cd", path] = words.as_slice() {
+                    if !posix || !compound || piped || path.is_empty() || path.starts_with('-') {
+                        return false;
                     }
-                });
+                    let dirs: Option<BTreeSet<_>> = active
+                        .iter()
+                        .map(|dir| scoped_path(root, dir, path).filter(|p| p.is_dir()))
+                        .collect();
+                    let Some(dirs) = dirs else {
+                        return false;
+                    };
+                    destinations = Some(dirs);
+                    continue;
+                }
+                let configured = plain
+                    && command == segment
+                    && cwd == root
+                    && self.commands.contains(&argv)
+                    && Self::configured_command(root, &words);
+                if !configured
+                    && !(posix && piped && pipeline_filter(&words))
+                    && !active.iter().all(|dir| read_command(&words, root, dir))
+                {
+                    return false;
+                }
             }
-            read_command(&words, root, cwd) || (piped && pipeline_filter(&words))
-        })
+            failure.extend(active.iter().cloned());
+            success.extend(destinations.unwrap_or(active));
+            // Bound filesystem work on long lists with branching cd commands.
+            if success.len() + failure.len() > 64 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn configured_command(root: &Path, words: &[&str]) -> bool {
+        !words.is_empty()
+            && !matches!(
+                words[0],
+                "git"
+                    | "cd"
+                    | "rm"
+                    | "mv"
+                    | "cp"
+                    | "curl"
+                    | "wget"
+                    | "ssh"
+                    | "tee"
+                    | "sh"
+                    | "bash"
+                    | "sudo"
+                    | "xargs"
+                    | "sed"
+                    | "awk"
+                    | "find"
+            )
+            && !words
+                .iter()
+                .any(|w| matches!(*w, "install" | "uninstall" | "--fix"))
+            && words.iter().all(|word| {
+                let path = root.join(word);
+                !word.contains('/') && !path.exists() && !path.is_symlink()
+                    || contained(root, root, word)
+            })
     }
 }
 
-/// Return the argv portion of each stage. Only literal words, a pipe, and
-/// three exact trailing redirect tokens are part of this grammar.
-fn pipeline(command: &str) -> Option<Vec<&str>> {
+#[derive(Clone, Copy)]
+enum Condition {
+    Always,
+    OnSuccess,
+    OnFailure,
+}
+
+/// Collect literal argv slices by pipeline, stripping only recognized trailing redirects.
+fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<&str>)>> {
+    let mut list = Vec::new();
+    let mut condition = Condition::Always;
     let mut stages = Vec::new();
     let mut start = 0;
     let mut end = None;
@@ -157,10 +202,13 @@ fn pipeline(command: &str) -> Option<Vec<&str>> {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if quote.is_none() && (i == start || bytes[i - 1] == b' ') {
+        if posix && quote.is_none() && (i == start || bytes[i - 1] == b' ') {
             if let Some(redir) = ["2>&1", "2>/dev/null", ">/dev/null"].iter().find(|r| {
                 bytes[i..].starts_with(r.as_bytes())
-                    && matches!(bytes.get(i + r.len()), None | Some(b' ' | b'|'))
+                    && matches!(
+                        bytes.get(i + r.len()),
+                        None | Some(b' ' | b'|' | b';' | b'&')
+                    )
             }) {
                 end.get_or_insert(i);
                 i += redir.len();
@@ -168,24 +216,38 @@ fn pipeline(command: &str) -> Option<Vec<&str>> {
             }
         }
         match b {
-            b'|' if quote.is_none() => {
-                stages.push(&command[start..end.unwrap_or(i)]);
+            b'|' | b';' | b'&' if quote.is_none() => {
+                stages.push(&command[start..end.take().unwrap_or(i)]);
+                let next = match (b, bytes.get(i + 1)) {
+                    (b';', _) => Some(Condition::Always),
+                    (b'&', Some(b'&')) => Some(Condition::OnSuccess),
+                    (b'|', Some(b'|')) => Some(Condition::OnFailure),
+                    (b'|', _) => None,
+                    _ => return None,
+                };
+                if let Some(next) = next {
+                    list.push((condition, std::mem::take(&mut stages)));
+                    condition = next;
+                    if b != b';' {
+                        i += 1;
+                    }
+                }
                 start = i + 1;
-                end = None;
             }
             b' ' => {}
             _ if end.is_some() => return None,
             b if quote == Some(b) => quote = None,
             b'\'' | b'"' if quote.is_none() => quote = Some(b),
             b if b.is_ascii_alphanumeric() || b"./_-'\"".contains(&b) => {}
-            b'|' if quote.is_some() => {}
+            b'|' | b';' | b'&' if posix && quote.is_some() => {}
             b'{' | b'}' | b'$' if quote == Some(b'\'') => {}
             _ => return None,
         }
         i += 1;
     }
     stages.push(&command[start..end.unwrap_or(i)]);
-    quote.is_none().then_some(stages)
+    list.push((condition, stages));
+    quote.is_none().then_some(list)
 }
 
 /// Stdin filters have their own positive argv grammars. In particular, uniq's
@@ -532,6 +594,59 @@ mod tests {
     }
 
     #[test]
+    fn command_lists_respect_each_possible_working_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::write(root.join("src/data"), "").unwrap();
+        std::fs::write(root.join("root-only"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path(), root.join("src/link")).unwrap();
+        let policy = ReadPolicy {
+            dial: 75,
+            ..Default::default()
+        };
+        for (command, expected) in [
+            // The first list is the original positive regression case from main.
+            ("git status && git diff; git log --oneline", true),
+            ("git status; git log --oneline | head", true),
+            ("ls 2>&1&&grep 'x;y && z' .||rg \"x||y\" | wc -l", true),
+            ("cd src && ls", true),
+            ("cd src && cat data | head", true),
+            ("cd src && cd nested && ls", true),
+            ("cd src || cat root-only", true),
+            ("cd src && cat root-only", false),
+            ("ls || cd src; cat root-only", false),
+            ("cd src; cat data", false),
+            ("cd src && cd link && ls", false),
+            ("cd src/link || ls", false),
+            ("cd .. && ls", false),
+            ("cd missing; ls", false),
+            ("cd - && ls", false),
+            ("cd '' && ls", false),
+            ("cd root-only && ls", false),
+            ("cd src | head; cat root-only", false),
+            ("ls && rm x", false),
+            ("ls || git reset", false),
+            ("git status; ls > out | head", false),
+            ("ls 2>&1& ls", false),
+            ("ls; ; ls", false),
+            ("ls ||", false),
+            ("ls &&& ls", false),
+            ("ls |& head", false),
+        ] {
+            let req = ApprovalRequest {
+                request_id: "id".into(),
+                tool_name: "Bash".into(),
+                input: json!({"command":command}),
+                tool_use_id: None,
+                suggestions: None,
+            };
+            assert_eq!(policy.allows(Some(&root), &req), expected, "{command}");
+        }
+    }
+
+    #[test]
     fn unspecified_windows_shell_keeps_literal_reader_grammar() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -542,7 +657,7 @@ mod tests {
             ("ls >/dev/null", false),
             ("ls | sort", false),
             ("rg 'a|b' | head", false),
-            ("ls && ls", false),
+            ("ls && ls", true),
         ] {
             assert_eq!(
                 policy.allows_shell(root, root, cmd, false),
@@ -590,6 +705,11 @@ mod tests {
                     "ls | awk '{print $1}'",
                     "ls | sed -n '1p'",
                     "cat 'sample file' | jq '.name'",
+                    "git status && git diff; git log --oneline",
+                    "ls; ls",
+                    "ls && ls",
+                    "ls | head -50 || ls",
+                    "ls || ls",
                     "git show HEAD",
                     "cargo test",
                 ],
@@ -597,9 +717,6 @@ mod tests {
             (
                 false,
                 vec![
-                    "git status && git diff; git log --oneline",
-                    "ls; ls",
-                    "ls && ls",
                     "ls & ls",
                     "ls |",
                     "| ls",
@@ -646,7 +763,6 @@ mod tests {
                     "ls >/dev/null/out",
                     "ls | head\nls",
                     "ls | head -50 > out",
-                    "ls | head -50 || ls",
                     "cat ../outside",
                     "ls link/outside",
                     "cat 'sample file' > out",
@@ -662,7 +778,6 @@ mod tests {
                     "rg --pre cmd data .",
                     "git diff --output file",
                     "git status\nls",
-                    "ls || ls",
                     "env ls",
                     "git -C / status",
                 ],
