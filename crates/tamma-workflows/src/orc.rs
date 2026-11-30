@@ -566,6 +566,12 @@ impl Workflows {
                     {
                         self.workflow_start(args, &principal)
                     } else {
+                        let Some(definition) = args["definition_id"]
+                            .as_str()
+                            .and_then(crate::engine::definition)
+                        else {
+                            return json!({"tool":name,"status":"failed","reason":"Choose a flow from the catalog."});
+                        };
                         args["command_id"] = json!(new_id());
                         match self.tx(|tx| {
                             record_message(
@@ -583,7 +589,7 @@ impl Workflows {
                             )
                         }) {
                             Ok(id) => {
-                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"proposal":args,"action_key":"platform-task:workflow.control"})
+                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"proposal":args,"flow_title":definition.title,"action_key":"platform-task:workflow.control"})
                             }
                             Err(e) => Err(e),
                         }
@@ -752,7 +758,7 @@ impl Workflows {
                         body: json!({"tool":r["tool"], "status":r["status"], "workflow_id":r["result"]["workflow_id"], "reason":r["reason"]}),
                         correlation_id: p.command_id.as_deref(), causation_id: Some(&message_id),
                     }, &self.now())?;
-                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "workflowId":r["result"]["workflow_id"]}))
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "flowTitle":r["flow_title"], "workflowId":r["result"]["workflow_id"]}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)
                         .emit(tx)

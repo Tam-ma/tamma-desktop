@@ -11,7 +11,7 @@
 ## After the change
 
 - crates/tamma-workflows/src/orc.rs:469 builds the prompt from the shipped catalog and a project root resolved by crates/tammad/src/ipc/workflows.rs:114. The latest folder-bearing root thread supplies its title and canonical folder.
-- crates/tamma-workflows/src/orc.rs:702 feeds each tool result into the following model step. Each user request gets four tool calls and one final response opportunity.
-- crates/tamma-workflows/src/orc.rs:224 pins start arguments to the active project. A human decision or a proposed command creates a stored proposal. At line 614 the desktop approval rechecks policy and starts that exact proposal using an idempotent command.
+- crates/tamma-workflows/src/orc.rs:708 feeds each tool result into the following model step. Each user request gets four tool calls and one final response opportunity.
+- crates/tamma-workflows/src/orc.rs:224 pins start arguments to the active project. A human decision or a proposed command creates a stored proposal. At line 620 the desktop approval rechecks policy and starts that exact proposal using an idempotent command.
 - On this base the engine reads test argv from `test_command`. Confirmed lint argv is preserved in `input.lint_command` for the run. Executing lint and selecting the coding provider's working directory belong to the project execution change.
 - apps/desktop/src/lib/stores/daemon.svelte.ts:394 echoes the request with a client command id. At line 439 the desktop reads incremental text and cancellation handles from the active provider turn. apps/desktop/src/lib/stores/projection.ts:313 folds tool events into activity rows, including approvals and run details.

@@ -320,7 +320,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
       const proposal = (p["proposal"] ?? {}) as Payload;
       const lint = (proposal["input"] as Payload | undefined)?.["lint_command"];
-      const details = [str(proposal, "title"), str(proposal, "brief"), str(proposal, "repo_path")].filter((v): v is string => v !== null);
+      const details = [str(p, "flowTitle"), str(proposal, "title"), str(proposal, "brief"), str(proposal, "repo_path")].filter((v): v is string => v !== null);
       if (Array.isArray(proposal["test_command"])) details.push("Test: " + JSON.stringify(proposal["test_command"]));
       if (Array.isArray(lint)) details.push("Lint: " + JSON.stringify(lint));
       const labels: Record<string, string> = {

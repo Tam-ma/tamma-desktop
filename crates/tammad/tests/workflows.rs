@@ -470,6 +470,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     assert!(calls[1].prompt.contains("adl.issue-to-pr"));
     let proposal = &chat["tool_results"][1];
     assert_eq!(proposal["status"], "approval_required");
+    assert_eq!(proposal["flow_title"], "Issue to merged PR");
     assert!(call(&mut c, "workflow.list", json!({})).await["workflows"]
         .as_array()
         .unwrap()
