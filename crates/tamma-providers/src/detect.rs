@@ -308,7 +308,7 @@ pub fn build_command_no_window(
         .unwrap_or_else(|| expand_home_path(program, home_from_env(env, cfg!(windows)).as_deref()));
 
     #[cfg(windows)]
-    let mut cmd = {
+    let cmd = {
         use std::os::windows::process::CommandExt;
         let mut c = if is_windows_batch_shim(&resolved) {
             let comspec = env_lookup(env, "COMSPEC").unwrap_or("cmd.exe");

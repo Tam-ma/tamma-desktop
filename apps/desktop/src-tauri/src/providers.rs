@@ -314,7 +314,7 @@ pub fn is_windows_batch_shim(path: &Path) -> bool {
 
 fn build_command_no_window(program: &Path, args: &[&str], env: &[(String, String)]) -> Command {
     #[cfg(windows)]
-    let mut cmd = {
+    let cmd = {
         use std::os::windows::process::CommandExt;
         let mut c = if is_windows_batch_shim(program) {
             let comspec = env_lookup(env, "COMSPEC").unwrap_or("cmd.exe");
