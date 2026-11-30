@@ -17,7 +17,7 @@ Run the existing desktop-to-daemon suite with `cargo test --manifest-path apps/d
 
 ## Ownership and dependencies
 
-Own approvals.rs, turns.rs approval paths, ApprovalCard.svelte and P4-specific tests. Read driver.rs and D12-1 event adapters; coordinate any shared event additions with the adapter owner. D12-8 owns general explanations outside the card. Do not edit routing. Use the [shared contract](https://github.com/Tam-ma/tamma-desktop/blob/85814fbfeb6cfdf26992becca5f9345bba414b45/docs/stories/epic-D12/CONTRACT.md) and [merge plan](https://github.com/Tam-ma/tamma-desktop/blob/85814fbfeb6cfdf26992becca5f9345bba414b45/docs/stories/epic-D12/PARALLEL-PLAN.md).
+Own approvals.rs, turns.rs approval paths, ApprovalCard.svelte and P4-specific tests. Read driver.rs and D12-1 event adapters; coordinate any shared event additions with the adapter owner. D12-8 owns general explanations outside the card. Do not edit routing. Use the [shared contract](../CONTRACT.md) and [merge plan](../PARALLEL-PLAN.md).
 
 ## Risks
 
