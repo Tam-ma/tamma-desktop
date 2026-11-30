@@ -1900,7 +1900,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             }
             let mut relay = Map::new();
             relay.insert("enabled".into(), json!(relay_enabled));
-            if let Some(url) = relay_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(url) = relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if url.len() > 512
                     || url.chars().any(|c| c.is_control() || c.is_whitespace())
                     || !(url.starts_with("https://") || url.starts_with("wss://"))
@@ -1992,11 +1996,8 @@ fn surfaced_code(e: &ClientError) -> Option<String> {
         && code
             .chars()
             .all(|c| c.is_ascii_uppercase() || c == '.' || c == '_');
-    (well_formed
-        && SURFACED_CODE_FAMILIES
-            .iter()
-            .any(|f| code.starts_with(f)))
-    .then(|| code.to_owned())
+    (well_formed && SURFACED_CODE_FAMILIES.iter().any(|f| code.starts_with(f)))
+        .then(|| code.to_owned())
 }
 
 fn client_error(e: ClientError) -> CommandError {
