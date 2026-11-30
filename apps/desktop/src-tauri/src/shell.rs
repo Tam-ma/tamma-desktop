@@ -218,7 +218,10 @@ mod tests {
         Url::parse(s).unwrap()
     }
 
-    #[cfg(not(target_os = "macos"))]
+    // Linux only: on Windows the mock runtime pulls in comctl32 v6 entry points that the
+    // test harness (which has no app manifest) cannot resolve (STATUS_ENTRYPOINT_NOT_FOUND).
+    // Windows and Linux share this non-macOS code path.
+    #[cfg(target_os = "linux")]
     #[test]
     fn desktop_window_has_no_native_menu_bar() {
         let app = tauri::test::mock_app();
