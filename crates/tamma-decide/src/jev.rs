@@ -211,7 +211,17 @@ impl JevEngine {
 }
 impl DecisionEngine for JevEngine {
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
-        let start = Instant::now();
+        self.evaluate_since(point, state, Instant::now())
+    }
+}
+impl JevEngine {
+    /// Includes daemon gate and catalog lookup time in the same request deadline.
+    pub fn evaluate_since(
+        &self,
+        point: &DecisionPoint,
+        state: &DecisionState,
+        start: Instant,
+    ) -> Evaluation {
         let mut result = RulesEngine.evaluate(point, state);
         result.fallback_reason = self
             .run(point, state, &mut result, start)

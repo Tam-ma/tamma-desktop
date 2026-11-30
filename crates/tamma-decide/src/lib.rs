@@ -164,6 +164,10 @@ impl Evaluation {
 pub trait DecisionEngine: Debug + Send + Sync {
     /// Apply the effective catalog policy before building a batch or reserving its time budget.
     fn configure(&self, _point: &mut DecisionPoint) {}
+    /// The user-selected small and large models for this role within the selected provider.
+    fn role_model_pair(&self, _role: &str) -> Option<(String, String)> {
+        None
+    }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
     /// Includes builder rejection in the decision audit without retaining rejected bytes.
     fn evaluate_built(
@@ -216,7 +220,7 @@ impl DecisionEngine for RulesEngine {
 }
 
 mod policy;
-pub use policy::{DecisionSettings, PointPolicy};
+pub use policy::{DecisionSettings, PointPolicy, RoleModelPair};
 mod jev;
 pub use jev::{Candidate, JevEngine};
 
