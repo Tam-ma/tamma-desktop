@@ -25,3 +25,11 @@ Own the eval directory, script, its unit tests and the cross-point daemon test. 
 ## Risks
 
 Agreement can reward a bad baseline. Report outcome quality and manual labels alongside agreement. Prevent leakage between tuning and validation, and count unmatched joins.
+
+## Implementation investigation
+
+Implementation began on main at 82983f3. The daemon serializes replay cursors as decimal strings. D12-1 supplies DecisionPoint.correlation_id and preserves it in the stored envelope. Each batch needs a unique operation UUID in a local case index identifying its run, generation, point and phase. Reject ambiguous identities. No additional engine field is needed.
+
+The checked-in v0.1.5 real-tools summary contains baseline observations only. Keep unknown outcomes and missing evaluations visible. Vendor calibration, order-permutation captures and paired Off/Observe/Act runs require consented measurements. All-point runtime comparisons depend on the point-owner hooks. Keep replay transport coverage executable independently.
+
+The final D12-1 policy uses daemon-wide layered catalog settings through config.resolve/config.set_local. Following the integration owner's instruction, add a narrowly scoped tamma export-decisions command for permission-cleared local operations. Publish no private run logs. The initial corpus uses only the two already-published historical observations.

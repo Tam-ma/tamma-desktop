@@ -160,6 +160,11 @@ impl AgentRequest {
                 v.code, v.pointer, v.message
             ));
         }
+        if self.document_type == DocumentTypeKey::Plan && !self.review_notes.is_empty() {
+            out.push_str(
+                "In addressedComments give each issueId and a response explaining what changed.\n",
+            );
+        }
         for n in &self.review_notes {
             out.push_str(&format!("Review note: {n}\n"));
         }
@@ -171,6 +176,8 @@ impl AgentRequest {
 /// What a producer returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentOutput {
+    #[serde(default)]
+    pub account_label: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
     /// Parsed JSON body, or `None` when the model did not return a JSON object.
@@ -274,8 +281,14 @@ impl Agent for HubAgent {
         spec.approval_policy = req.approval_policy.clone();
         let v = self.run_owned(spec, &req.sub_thread_id)?;
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
+        let identity = v["selected"]["instance_id"]
+            .as_str()
+            .and_then(|id| self.hub.reviewer_identity(id));
         Ok(AgentOutput {
-            provider: v["provider"].as_str().map(str::to_owned),
+            account_label: identity.as_ref().map(|(_, account)| account.clone()),
+            provider: identity
+                .map(|(provider, _)| provider)
+                .or_else(|| v["provider"].as_str().map(str::to_owned)),
             body: extract_json_object(&raw),
             raw,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
@@ -410,6 +423,7 @@ impl Agent for ScriptedAgent {
             }
         };
         Ok(AgentOutput {
+            account_label: None,
             provider: None,
             body,
             raw,
@@ -450,6 +464,8 @@ pub struct ImplementRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplementReport {
+    #[serde(skip)]
+    pub derived: bool,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -470,6 +486,7 @@ impl Implementer for HubAgent {
                 "Write a failing regression test without changing the implementation."
             }
             ImplementPhase::Green => "Implement the plan and make the regression tests pass.",
+            ImplementPhase::Fix if req.diagnosis.as_ref().is_some_and(|d| d["issues"].is_array()) => "Address the review comments. In the summary, put each issue ID followed by ' - ' and what changed on its own line.",
             ImplementPhase::Fix => "Fix the diagnosed verification failure.",
         };
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
@@ -480,11 +497,37 @@ impl Implementer for HubAgent {
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
         let sub = format!("{}:implement", req.workflow_id);
-        let result = self.run_owned(spec, &sub)?;
-        let output = result["output"].as_str().unwrap_or_default();
-        let mut report: ImplementReport =
-            serde_json::from_value(extract_json_object(output).unwrap_or(Value::Null))
-                .map_err(|e| PortError::fatal(format!("invalid implementation report: {e}")))?;
+        spec.approval_policy.worktree_edits = true;
+        let result = self.run_owned(spec.clone(), &sub)?;
+        let parse = |r: &Value| -> Option<ImplementReport> {
+            serde_json::from_value(extract_json_object(r["output"].as_str()?)?).ok()
+        };
+        let mut report = match parse(&result) {
+            Some(report) => report,
+            None => {
+                spec.input = r#"Return ONLY the JSON report for your preceding edits: {"changed_files":["relative/path"],"summary":"short description"}. Do not edit files."#.into();
+                spec.required_session = result["selected"]["instance_id"]
+                    .as_str()
+                    .zip(result["native_thread_id"].as_str())
+                    .map(|(account, session)| (account.to_owned(), session.to_owned()));
+                let repaired = if spec.required_session.is_some() {
+                    match self.run_owned(spec, &sub) {
+                        Ok(repair) => parse(&repair),
+                        Err(e) if e.reason.as_deref() == Some("report_session_unavailable") => None,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                repaired.unwrap_or_else(|| ImplementReport {
+                    derived: true,
+                    changed_files: Vec::new(),
+                    summary: String::new(),
+                    provider: None,
+                    provider_instance_id: None,
+                })
+            }
+        };
         report.provider = result["provider"].as_str().map(str::to_owned);
         report.provider_instance_id = result["selected"]["instance_id"]
             .as_str()
@@ -564,6 +607,7 @@ impl Implementer for ScriptedImplementer {
             changed.push(rel);
         }
         Ok(ImplementReport {
+            derived: false,
             provider: Some("Scripted implementer".into()),
             provider_instance_id: Some("scripted-implementer".into()),
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),

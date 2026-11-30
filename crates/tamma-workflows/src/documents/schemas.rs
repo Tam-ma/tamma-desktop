@@ -197,6 +197,17 @@ fn decomposition() -> Shape {
 
 fn plan() -> Shape {
     obj(vec![
+        opt(
+            "addressedComments",
+            arr(
+                obj(vec![
+                    req("issueId", stable_id()),
+                    req("response", short_text()),
+                ]),
+                0,
+                256,
+            ),
+        ),
         req("summary", long_text()),
         req(
             "tasks",

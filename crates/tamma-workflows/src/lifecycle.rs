@@ -254,6 +254,8 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
     let stored = json!({
         "body": output.body,
         "raw_len": output.raw.len(),
+        "provider": output.provider,
+        "account_label": output.account_label,
         "provider_instance_id": output.provider_instance_id,
         "native_thread_id": output.native_thread_id,
         "output_tokens": output.output_tokens,
@@ -648,7 +650,7 @@ impl Workflows {
                 "DOCUMENT.PRODUCE.RECORDED",
                 &env,
                 DocumentState::Draft,
-                json!({"op_id": op_id, "round": run.round}),
+                json!({"op_id": op_id, "round": run.round, "projectId":ctx.project_id}),
             )?;
             set_state(
                 tx,
@@ -898,7 +900,7 @@ impl Workflows {
                 &now,
             )?;
             let mut review_event =
-                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers});
+                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers, "projectId": ctx.project_id});
             if !triage_operations.is_empty() {
                 review_event["triage_operation_ids"] = json!(triage_operations);
             }
@@ -955,7 +957,8 @@ impl Workflows {
                         .iter()
                         .map(|i| {
                             format!(
-                                "[{}] {} → {}",
+                                "{} [{}] {} → {}",
+                                i["id"].as_str().unwrap_or_default(),
                                 i["severity"].as_str().unwrap_or("note"),
                                 i["description"].as_str().unwrap_or_default(),
                                 i["proposedAction"].as_str().unwrap_or_default()
