@@ -163,7 +163,7 @@ export const en = {
   "decision.ack": "I understand this action can't be auto-approved and I'm deciding it myself.",
   "decision.voteIn": "Choose an option to vote.",
   "decision.voteThenLock": "Choose an option, then record your decision.",
-  "decision.confirmToRecord": "Confirm to record your answer with the daemon.",
+  "decision.confirmToRecord": "Confirm to save your answer.",
   "decision.voteRecorded": "Your vote is recorded — waiting for quorum, or pick another option to change it.",
   "decision.yourVote": "your vote",
   "decision.submitVote": "Submit vote",

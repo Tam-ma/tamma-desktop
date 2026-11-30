@@ -163,7 +163,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.ack": "أفهم أن هذا الإجراء لا يمكن الموافقة عليه تلقائيًا وأنني أحسمه بنفسي.",
   "decision.voteIn": "اختر خيارًا للتصويت.",
   "decision.voteThenLock": "اختر خيارًا ثم سجّل قرارك.",
-  "decision.confirmToRecord": "أكّد لتسجيل إجابتك لدى الخادم.",
+  "decision.confirmToRecord": "أكّد لحفظ إجابتك.",
   "decision.voteRecorded": "تم تسجيل تصويتك — بانتظار اكتمال النصاب أو اختر خيارًا آخر لتعديله.",
   "decision.yourVote": "تصويتك",
   "decision.submitVote": "إرسال التصويت",
