@@ -17,6 +17,8 @@
 //!
 //! [`ChatModel`]: crate::ports::ChatModel
 
+use std::{io::Read, path::Path};
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -274,6 +276,40 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
     Ok(out)
 }
 
+/// Read only manifest names and script keys. Command bodies never enter the prompt.
+fn suggested_checks(folder: &Path) -> Vec<String> {
+    let mut checks = Vec::new();
+    if folder.join("Cargo.toml").is_file() {
+        checks.extend(["cargo test".into(), "cargo clippy".into()]);
+    }
+    if folder.join("go.mod").is_file() {
+        checks.push("go test ./...".into());
+    }
+    let path = folder.join("package.json");
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024)
+    {
+        if let Ok(file) = std::fs::File::open(path) {
+            if let Ok(manifest) = serde_json::from_reader::<_, Value>(file.take(256 * 1024)) {
+                let manager = if folder.join("pnpm-lock.yaml").is_file() {
+                    "pnpm"
+                } else if folder.join("yarn.lock").is_file() {
+                    "yarn"
+                } else {
+                    "npm"
+                };
+                for script in ["test", "lint"] {
+                    if manifest["scripts"][script].is_string() {
+                        checks.push(format!("{manager} run {script}"));
+                    }
+                }
+            }
+        }
+    }
+    checks
+}
+
 impl Workflows {
     /// Restart hook: restores the resident orc (same id), counting the boot.
     pub(crate) fn orc_boot(&self) -> Result<Value> {
@@ -436,6 +472,9 @@ impl Workflows {
         text: &str,
         root: Option<&(String, String)>,
     ) -> Result<String> {
+        let checks = root
+            .map(|(_, path)| suggested_checks(Path::new(path)))
+            .unwrap_or_default();
         self.read(|c| {
             let pending: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE state = 'pending'", [], |r| r.get(0))?;
             let running: i64 = c.query_row("SELECT COUNT(*) FROM workflows WHERE status IN ('running','waiting')", [], |r| r.get(0))?;
@@ -450,10 +489,8 @@ impl Workflows {
             );
             if let Some((title, path)) = root {
                 out.push_str(&format!("Project name: {title}. Folder: {path}\n"));
-                for (file, commands) in [("Cargo.toml", "cargo test, cargo clippy"), ("package.json", "npm test"), ("go.mod", "go test ./...")] {
-                    if std::path::Path::new(path).join(file).is_file() {
-                        out.push_str(&format!("Suggested checks from {file}: {commands}. Confirm before use.\n"));
-                    }
+                if !checks.is_empty() {
+                    out.push_str(&format!("Suggested checks: {}. Confirm before use.\n", checks.join(", ")));
                 }
             }
             for def in crate::engine::catalog() {
@@ -589,7 +626,14 @@ impl Workflows {
             Ok(serde_json::from_str(&body)?)
         })?;
         let result = self.workflow_start(args, principal)?;
-        self.tx(|tx| ev("ORC.TOOL.COMPLETED",json!({"projectId":project,"tool":"workflow.start","proposalId":id,"workflowId":result["workflow_id"]})).tag("projectId",project).emit(tx))?;
+        self.tx(|tx| {
+            let changed = tx.execute("UPDATE orc_messages SET state='approved' WHERE message_id=?1 AND state='recorded'", [id])?;
+            if changed == 1 {
+                ev("ORC.TOOL.COMPLETED",json!({"projectId":project,"tool":"workflow.start","proposalId":id,"workflowId":result["workflow_id"]}))
+                    .tag("projectId",project).emit(tx)?;
+            }
+            Ok(())
+        })?;
         Ok(result)
     }
 
@@ -703,6 +747,11 @@ impl Workflows {
                         Some("denied") => "ORC.TOOL.DENIED",
                         _ => "ORC.TOOL.FAILED",
                     };
+                    record_message(tx, &OrcMessage {
+                        channel: "chat", direction: "outbound", project_id: &project, kind: "tool.result",
+                        body: json!({"tool":r["tool"], "status":r["status"], "workflow_id":r["result"]["workflow_id"], "reason":r["reason"]}),
+                        correlation_id: p.command_id.as_deref(), causation_id: Some(&message_id),
+                    }, &self.now())?;
                     ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "workflowId":r["result"]["workflow_id"]}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)

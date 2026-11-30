@@ -395,11 +395,12 @@ export class DaemonStore {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
     if (commandId) pushThread(this.state, project_id, { kind: "message", id: commandId, at: Date.now(), role: "user", author: "you", streaming: false, text });
+    const echo = commandId ? this.state.threads[project_id]?.find(item => item.id === commandId) : undefined;
     let result;
     try {
-      result = obj(await this.request("daemon_call", { op: { op: "orc_chat", project_id, text, ...(commandId ? {command_id: commandId} : {}) } }));
+      result = obj(await this.request("daemon_call", { op: { op: "orc_chat", project_id, text, ...(commandId ? { command_id: commandId } : {}) } }));
     } catch (error) {
-      if (commandId) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item.id !== commandId) ?? [];
+      if (echo) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item !== echo) ?? [];
       throw error;
     }
     return typeof result["reply"] === "string" ? result["reply"] : null;
@@ -452,7 +453,7 @@ export class DaemonStore {
           const turn = String(t["turn_id"]);
           const chat = this.chatSessions[project] === turn;
           const prev = this.chatStreams[project];
-          const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(prev && chat ? {after_seq:prev.after} : {}) } }));
+          const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(prev && chat ? { after_seq: prev.after } : {}) } }));
           if (chat && !stopped) {
             const text = (prev?.text ?? "") + page.events.map(e => e.text ?? "").join("");
             this.chatStreams[project] = { turn, text, after: page.nextAfterSeq };

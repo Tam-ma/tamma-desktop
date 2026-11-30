@@ -7,8 +7,15 @@
   import Composer from "./Composer.svelte";
   import OrcRow from "./OrcRow.svelte";
   const stream = $derived(daemon.chatProjectId ? daemon.chatStreams[daemon.chatProjectId] : null);
-  const prose = $derived(stream?.text.split("\n").filter(line => !line.trimStart().startsWith("{") && !line.startsWith("```")).join("\n").trim());
-  const items = $derived(stream && prose ? [...daemon.activeThread, {kind:"message" as const, id:stream.turn, role:"orc" as const, author:"Tamma", at:Date.now(), streaming:true, text:prose}] : daemon.activeThread);
+  // A proposed tool appears as its own activity row once the daemon accepts the JSON line.
+  function visibleText(line: string) {
+    const trimmed = line.trimStart();
+    return trimmed.length > 0 && !'{"tool"'.startsWith(trimmed) && !/^\{\s*"tool"\s*:/.test(trimmed);
+  }
+  const prose = $derived(stream?.text.split("\n").filter(visibleText).join("\n").trim());
+  const items = $derived(stream && prose
+    ? [...daemon.activeThread, { kind: "message" as const, id: stream.turn, role: "orc" as const, author: "Tamma", at: Date.now(), streaming: true, text: prose }]
+    : daemon.activeThread);
 </script>
 
 <div class="flex h-full min-h-0 flex-col">

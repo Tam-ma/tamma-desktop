@@ -429,6 +429,11 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     let repo = fx.home.dir.path().join("shop");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"node --test","lint":"eslint ."} }"#,
+    )
+    .unwrap();
     let folder = std::fs::canonicalize(&repo).unwrap();
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
@@ -459,6 +464,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     let chat = call(&mut c, "orc.chat", json!({"text":text,"project_id":"shop"})).await;
     let calls = fx.chat.calls();
     assert!(calls[0].prompt.contains("Shop utilities"));
+    assert!(calls[0].prompt.contains("npm run test, npm run lint"));
     assert!(calls[1].prompt.contains("Result: {"));
     assert!(calls[1].prompt.contains("\"definitions\":["));
     assert!(calls[1].prompt.contains("adl.issue-to-pr"));
@@ -471,10 +477,21 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     let approve = json!({"proposal_id":proposal["proposal_id"],"project_id":"shop"});
     let started = call(&mut c, "orc.approve_start", approve.clone()).await;
     assert_eq!(started["project_id"], "shop");
-    assert_eq!(started["params"]["repo_path"], json!(folder));
-    assert_eq!(started["params"]["test_command"], json!(["npm", "test"]));
+    // The public status deliberately omits execution parameters. Verify what the engine persisted.
+    let db =
+        rusqlite::Connection::open(fx.home.dir.path().join("workflows/workflows.sqlite")).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id=?1",
+            [started["workflow_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let params: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(params["repo_path"], json!(folder));
+    assert_eq!(params["test_command"], json!(["npm", "test"]));
     assert_eq!(
-        started["params"]["input"]["lint_command"],
+        params["input"]["lint_command"],
         json!(["npm", "run", "lint"])
     );
     assert_eq!(
