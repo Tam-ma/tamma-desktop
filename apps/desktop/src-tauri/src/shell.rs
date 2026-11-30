@@ -345,7 +345,14 @@ mod tests {
         assert_eq!(mac_win["titleBarStyle"], "Overlay");
         assert_eq!(mac_win["hiddenTitle"], true);
         // The override replaces the whole window entry, so sizes must stay in step.
-        for key in ["width", "height", "minWidth", "minHeight", "resizable", "title"] {
+        for key in [
+            "width",
+            "height",
+            "minWidth",
+            "minHeight",
+            "resizable",
+            "title",
+        ] {
             assert_eq!(mac_win[key], win[key], "{key} differs on macOS");
         }
     }

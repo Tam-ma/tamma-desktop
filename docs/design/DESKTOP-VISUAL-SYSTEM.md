@@ -142,7 +142,7 @@ themes the worst case is on `active`.
 | `hover` | `#292725` | — | |
 | `active` | `#34322f` | — | |
 | `bubble` | `#302e2b` | — | |
-| `line` | `#3b3835` | 1.26 – 1.55 vs surfaces | ≥ 1.15 (decorative) |
+| `line` | `#3b3835` | 1.16 (on `bubble`) – 1.55 vs surfaces | ≥ 1.15 (decorative) |
 | `border` | `#8e8982` | 3.68 | ≥ 3 |
 | `border-strong` | `#aba59d` | 5.23 | ≥ 3 |
 | `meter` | `#8e8982` | 3.68 | ≥ 3 |
@@ -158,12 +158,12 @@ themes the worst case is on `active`.
 | `danger` | `#ffa198` | 6.57 | ≥ 4.5 |
 | `info` | `#93c2ff` | 6.94 | ≥ 4.5 |
 | `steer` | `#62e2cf` | 8.09 | ≥ 4.5 |
-| `on-steer` | `#04201c` | 10.9 on `steer` | ≥ 4.5 |
+| `on-steer` | `#04201c` | 10.82 on `steer` | ≥ 4.5 |
 | `agent-msg` | `#86cdf5` | 8.81 on its surface | ≥ 4.5 |
 | `agent-msg-surface` | `#1c2630` | `fg` 13.72, `muted` 9.03 | ≥ 4.5 |
 | `agent-msg-border` | `#5687a8` | 3.96 | ≥ 3 |
 | `close` / `on-close` | `#c42b1c` / `#ffffff` | 5.66 | ≥ 4.5 |
-| on `bubble` | | `fg` 12.11, `muted` 7.97, `faint` 6.08, `accent` 6.76 | ≥ 4.5 |
+| on `bubble` | | `fg` 12.11, `muted` 7.97, `faint` 6.08, `dim` 5.48, `accent` 6.76; `border` 3.90 | ≥ 4.5 (text), ≥ 3 (edge) |
 
 **Light**
 
@@ -178,7 +178,7 @@ themes the worst case is on `active`.
 | `hover` | `#eae7e2` | — | |
 | `active` | `#e0ddd7` | — | |
 | `bubble` | `#eceae5` | — | |
-| `line` | `#dedad3` | 1.20 – 1.39 vs surfaces | ≥ 1.15 (decorative) |
+| `line` | `#dedad3` | 1.16 (on `bubble`) – 1.39 vs surfaces | ≥ 1.15 (decorative) |
 | `border` | `#7f7972` | 3.17 | ≥ 3 |
 | `border-strong` | `#57524c` | 5.70 | ≥ 3 |
 | `meter` | `#7f7972` | 3.17 | ≥ 3 |
@@ -199,7 +199,7 @@ themes the worst case is on `active`.
 | `agent-msg-surface` | `#edf5fb` | `fg` 15.59, `muted` 8.24 | ≥ 4.5 |
 | `agent-msg-border` | `#3f84b5` | 3.68 | ≥ 3 |
 | `close` / `on-close` | `#c42b1c` / `#ffffff` | 5.66 | ≥ 4.5 |
-| on `bubble` | | `fg` 14.29, `muted` 7.55, `faint` 5.95, `accent` 6.76 | ≥ 4.5 |
+| on `bubble` | | `fg` 14.29, `muted` 7.55, `faint` 5.95, `dim` 5.60, `accent` 6.76; `border` 3.58 | ≥ 4.5 (text), ≥ 3 (edge) |
 
 **System** resolves to dark or light from `prefers-color-scheme`. The light values are
 written twice in `app.css` (explicit and system); a test asserts the two blocks are
@@ -213,7 +213,7 @@ token exceeds AAA (7:1) on the canvas:
 | `fg` | `#ffffff` | 21.00 |
 | `muted` | `#e0e0e0` | 15.91 |
 | `faint` | `#c8c8c8` | 12.55 |
-| `dim` | `#b4b4b4` | 10.0 |
+| `dim` | `#b4b4b4` | 10.13 |
 | `accent` / `accent-2` | `#c4b8ff` / `#ddd5ff` | 11.65 / 15.04 |
 | `ok` / `warn` / `danger` / `info` | `#6dfcb0` / `#ffd166` / `#ff9aa5` / `#9fd0ff` | 16.20 / 14.56 / 10.42 / 12.94 |
 | `steer` / `agent-msg` | `#5ef0dc` / `#7ce8ff` | 14.97 / 14.84 |
@@ -324,7 +324,8 @@ Patterns C3, C4.
   end edge, at most 85 % of the column.
 - **Tamma's reply:** plain text at `text-prose`, no bubble, no author gutter. The
   streaming cursor is a 2 px `accent` bar.
-- **Time:** 11 px `faint`, under the message.
+- **Time:** 11 px `faint`, under the message, shown while the pointer is over it. The
+  task divider above always carries the time, so nothing is hidden for good.
 - **Task divider:** centred 12 px `faint` label between two hairlines, sentence case.
 - **Decision prompt:** a `surface` card with a hairline, a status-coloured icon, the
   question and one secondary button. Colour is carried by the icon, not the border.
@@ -360,6 +361,9 @@ Pattern C8.
 
 - Section list on the left (208 px, `chrome`), grouped under 12 px labels; selected
   item uses `active` fill. Filter field at the top.
+- Sections on `main`: Providers, Appearance, Projects, Notifications, Advanced, About,
+  Keyboard shortcuts, Connectors, Tamma AI. There is no Devices section on `main` yet;
+  when it lands it should use the same card-of-rows pattern.
 - Content is one page, `max-width: 44rem`, 24 px gutters. Each group is a `card`
   (hairline, 12 px radius, no shadow) of rows: label and one-line description on the
   start side, control on the end side.
@@ -492,7 +496,20 @@ ungranted; the Rust test in `src-tauri/src/shell.rs` pins this allowlist.
 | Window permission allowlist | `src-tauri/src/shell.rs` |
 | No fixtures in the product bundle | `src/lib/anti-leak.test.ts` |
 
-Screenshots (dark and light, before and after) are in `docs/media/desktop/`. They are
-produced by the development-only harness at
-`apps/desktop/src/test/screenshots/index.html`, which mounts the real app on the test
-fixtures and is not part of the production build.
+Screenshots are in `docs/media/desktop/`, 1440 × 900. They are produced by the
+development-only harness at `apps/desktop/src/test/screenshots/index.html`
+(`?theme=…&scene=…&chrome=windows|macos`), which mounts the real app on the test
+fixtures and is not part of the production build. The window buttons in the "after"
+set are the app's own; the browser used for capture has no OS frame, and on macOS the
+empty inset at the top-left is where the native traffic lights sit.
+
+| Screen | Before (`main`) | After |
+|--------|-----------------|-------|
+| Conversation | `before-thread-{dark,light}.png` | `after-thread-{dark,light}-windows.png`, `after-thread-{dark,light}-macos.png`, `after-thread-high-contrast-windows.png` |
+| Empty conversation | `before-empty-{dark,light}.png` | `after-empty-{dark,light}-windows.png` |
+| Side panel open | `before-right-{dark,light}.png` | `after-right-{dark,light}-windows.png`, `after-right-{dark,light}-macos.png` |
+| Settings → Providers | `before-settings-providers-{dark,light}.png` | `after-settings-providers-{dark,light}-windows.png` |
+| Settings → Appearance | `before-settings-general-{dark,light}.png` | `after-settings-general-{dark,light}-windows.png` |
+| Usage & Limits | `before-usage-{dark,light}.png` | `after-usage-{dark,light}-windows.png` |
+| Command palette | `before-palette-{dark,light}.png` | `after-palette-{dark,light}-windows.png` |
+| Stop dialog | `before-stop-{dark,light}.png` | `after-stop-{dark,light}-windows.png` |
