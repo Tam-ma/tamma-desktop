@@ -30,6 +30,7 @@ pub mod chains;
 pub mod clock;
 pub mod cost;
 pub mod credits;
+pub mod detect;
 pub mod driver;
 pub mod drivers;
 pub mod error;

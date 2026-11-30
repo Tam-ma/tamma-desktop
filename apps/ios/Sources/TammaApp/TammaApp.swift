@@ -10,7 +10,7 @@ import TammaSaqrFFI
 /// previews fall back to the pure-Swift reference bridge.
 @main
 struct TammaApp: App {
-    @State private var store = PreviewData.store(bridge: TammaApp.bridge)
+    @State private var store = CompanionStore(bridge: TammaApp.bridge)
 
     static var bridge: any SaqrBridge {
         #if canImport(TammaSaqrFFI)

@@ -175,7 +175,7 @@
 {@render itemRow(a)}{/each}</ul>
       {/if}
       <p class="flex items-start gap-1.5 text-[11px] text-muted"><Icon name="key" size={12} class="mt-px shrink-0" />{i18n.t("welcome.credentials")}</p>
-      <button type="button" class="btn btn-sm self-start" onclick={() => ui.openUsage("limits")}>{i18n.t("welcome.signIn")}</button>
+      <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => ui.openSettings("providers")}>{i18n.t("welcome.signIn")}</button>
     {:else if step === "scratch"}
       <p class="text-xs text-muted">{i18n.t("welcome.scratchBody")}</p>
       {#if daemon.scratch}

@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
-import { DemoTransport } from "../../ipc/demo-transport";
+import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 
@@ -33,7 +33,8 @@ describe("Global views & interactive panes", () => {
   it("left-nav utility buttons open each global view in the center zone and toggle back to orc", async () => {
     await renderShell();
     const cases = [
-      ["Settings", "Config Studio"],
+      ["Providers", "Settings"],
+      ["Settings", "Settings"],
       ["Usage", "Usage & Limits"],
       ["Tasks", "Tasks"],
       ["Reading", "Reading Room"],
@@ -68,6 +69,7 @@ describe("Global views & interactive panes", () => {
   it("Config Studio: preset → apply, Power TOML errors, simulate routing failover", async () => {
     await renderShell();
     await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
+    await userEvent.click(screen.getByTestId("settings-nav-routing"));
     const studio = await screen.findByTestId("config-studio");
     expect(within(studio).getByTestId("config-status")).toHaveTextContent("In sync with tammad");
 
@@ -99,6 +101,7 @@ describe("Global views & interactive panes", () => {
   it("Ask orc to configure returns a diff preview card that can be applied", async () => {
     await renderShell();
     await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
+    await userEvent.click(screen.getByTestId("settings-nav-routing"));
     const studio = await screen.findByTestId("config-studio");
     await userEvent.type(within(studio).getByRole("textbox", { name: "Describe the config change" }), "use astra 6.2 instead of sol and never assign coding to glm");
     await userEvent.click(within(studio).getByRole("button", { name: /Ask orc/ }));

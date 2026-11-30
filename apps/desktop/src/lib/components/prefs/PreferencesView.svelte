@@ -9,7 +9,8 @@
   import { i18n, LOCALES, type Locale } from "../../i18n/i18n.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
-  import TammaAiPanel from "./TammaAiPanel.svelte";
+
+  let { notifications = false }: { notifications?: boolean } = $props();
 
   const SAMPLE: Record<AnnounceFamily, Record<string, string | number>> = {
     workflow: { name: "tamma-desktop", status: "running" },
@@ -36,7 +37,16 @@
 </script>
 
 <div class="mx-auto flex max-w-3xl flex-col gap-5 p-5" data-testid="preferences">
-  <TammaAiPanel />
+  {#if !notifications}
+  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-theme">
+    <h2 id="prefs-theme" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sun" size={15} class="text-accent" />{i18n.t("prefs.theme")}</h2>
+    <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
+      {#each THEMES as th (th)}
+        <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
+      {/each}
+    </div>
+    <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
+  </section>
 
   <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-lang">
     <h2 id="prefs-lang" class="flex items-center gap-2 text-sm font-semibold"><Icon name="languages" size={15} class="text-accent" />{i18n.t("prefs.language")}</h2>
@@ -49,6 +59,7 @@
     <p class="text-[11px] text-faint">{i18n.t("prefs.direction", { dir: i18n.dir.toUpperCase() })}</p>
   </section>
 
+  {:else}
   <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-sr">
     <h2 id="prefs-sr" class="flex items-center gap-2 text-sm font-semibold"><Icon name="message" size={15} class="text-accent" />{i18n.t("prefs.verbosity")}</h2>
     <p class="text-xs text-muted">{i18n.t("prefs.verbosityBody")}</p>
@@ -83,14 +94,5 @@
       <button type="button" class="btn btn-sm" onclick={firePreview} data-testid="verbosity-fire"><Icon name="play" size={13} />{i18n.t("prefs.firePreview")}</button>
     </div>
   </section>
-
-  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-theme">
-    <h2 id="prefs-theme" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sun" size={15} class="text-accent" />{i18n.t("prefs.theme")}</h2>
-    <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
-      {#each THEMES as th (th)}
-        <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
-      {/each}
-    </div>
-    <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
-  </section>
+  {/if}
 </div>

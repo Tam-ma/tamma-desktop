@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ModelTier, ProviderAccount } from "../ipc/types";
-import { proposeConfig, resolveModels } from "./assist";
+import { proposeConfig, resolveModels } from "../../test/fixtures/assist";
 import { DEFAULT_CONFIG, cloneConfig, diffConfig, fromToml, presetConfig, PRESET_IDS, resetSection, simulateRouting, toToml, validateConfig } from "./studio";
 
 const acct = (id: string, models: string[], extra: Partial<ProviderAccount> = {}): ProviderAccount => ({

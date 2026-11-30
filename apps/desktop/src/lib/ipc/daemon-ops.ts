@@ -1,9 +1,7 @@
 /**
  * `daemon_call`: the closed set of typed tammad read/act operations (mirrors
  * `src-tauri/src/daemon_ops.rs`). Each op is pinned host-side to exactly one
- * tammad JSON-RPC method; there is no generic passthrough. When tammad is not
- * attached, the labelled demo daemon serves the same response shapes, so the
- * normalizers below run on both paths.
+ * tammad JSON-RPC method; there is no generic passthrough.
  */
 
 export interface DiffCursorWire {
@@ -29,15 +27,47 @@ export type DaemonOp =
   | { op: "pty_resize"; terminal_id: string; fence: number; frame: number; rows: number; cols: number }
   | { op: "pty_lease_acquire"; terminal_id: string; takeover?: boolean }
   | { op: "pty_lease_release"; terminal_id: string }
+  | { op: "pty_kill"; terminal_id: string }
   // Usage & Limits
   | { op: "quota_snapshot"; instance_id?: string }
   | { op: "quota_probe"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
-  // Wave 13D provider setup / official sign-in / streaming turns. Only ids and operator text
-  // cross the WebView: sign-in runs the provider's own flow inside tammad, never a credential.
+  // Wave 13D provider setup / official sign-in / streaming turns & BYOK account management.
+  | { op: "provider_account_list"; include_removed?: boolean }
+  | {
+      op: "provider_account_register";
+      instance_id: string;
+      driver: string;
+      display_name?: string;
+      account?: string;
+      plan?: string;
+      billing?: "subscription" | "api" | "local";
+      accent_color?: string;
+      enabled?: boolean;
+      binary?: string;
+      models?: string[];
+      base_url?: string;
+      credential?: ProviderCredentialWire;
+    }
+  | {
+      op: "provider_account_update";
+      instance_id: string;
+      expected_generation?: number;
+      display_name?: string;
+      enabled?: boolean;
+      accent_color?: string;
+      binary?: string;
+      models?: string[];
+    }
+  | { op: "provider_detect"; instance_id?: string; driver?: string; binary?: string }
+  | { op: "provider_login_terminal_start"; instance_id: string; rows?: number; cols?: number }
+  | { op: "provider_account_remove"; instance_id: string; expected_generation?: number }
+  | { op: "provider_account_credential_set"; instance_id: string; expected_generation?: number; credential: ProviderCredentialWire }
+  | { op: "provider_account_signout"; instance_id: string; expected_generation?: number }
   | { op: "provider_setup_check"; instance_id: string }
   | { op: "provider_login_start"; instance_id: string }
   | { op: "provider_login_status"; login_id?: string; instance_id?: string }
+  | { op: "provider_login_cancel"; login_id: string }
   | { op: "provider_models_refresh"; instance_id: string }
   | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }
   | { op: "provider_turn_steer"; turn_id: string; input: string }
@@ -99,6 +129,8 @@ export type DaemonOp =
   | { op: "brain_login_status"; login_id?: string }
   | { op: "brain_login_cancel"; login_id?: string }
   | { op: "brain_logout" };
+
+export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
 export type ApprovalDecisionWire = "allow_once" | "allow_session" | "deny";
 

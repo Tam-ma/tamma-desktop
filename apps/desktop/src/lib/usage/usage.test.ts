@@ -3,9 +3,9 @@
 // persistence, quota normalisation, pooling, weekly-exhaustion coupling and
 // the tammad ledger buckets.
 import { describe, expect, it } from "vitest";
-import { demoUsageHistory } from "../ipc/demo-history";
-import { DemoOps } from "../ipc/demo-ops";
-import { demoSnapshot } from "../ipc/demo-data";
+import { demoUsageHistory } from "../../test/fixtures/demo-history";
+import { DemoOps } from "../../test/fixtures/demo-ops";
+import { demoSnapshot } from "../../test/fixtures/demo-data";
 import {
   contextBar,
   formatCountdown,
@@ -37,6 +37,7 @@ import {
   type UsageRecord,
 } from "./model";
 
+const prices = { "claude-sonnet-5-5": { inputPerM: 3, outputPerM: 15, cacheReadPerM: 0.3, cacheWritePerM: 3.75, fastMultiplier: 2 } };
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const rec = (over: Partial<UsageRecord> = {}): UsageRecord => ({
   id: over.id ?? "r1",
@@ -70,7 +71,7 @@ function memStorage(): Storage {
 
 describe("pricing", () => {
   it("prices standard tokens and the fast premium separately", () => {
-    const p = resolvePrice("claude-sonnet-5-5", {}).price!;
+    const p = resolvePrice("claude-sonnet-5-5", {}, prices).price!;
     const std = costOf(rec(), p);
     // 1M in × $3 + 0.1M out × $15 + 3M cache read × $0.30
     expect(std.standard).toBeCloseTo(3 + 1.5 + 0.9, 6);
@@ -114,7 +115,7 @@ describe("pricing", () => {
 describe("aggregation", () => {
   it("summarizes tokens, cache hit rate, savings, sessions and unpriced models", () => {
     const records = [rec(), rec({ id: "r2", session: "s2", model: "mystery", reportedUsd: 1.25, cacheRead: 0 })];
-    const s = summarize(records);
+    const s = summarize(records, {}, prices);
     expect(s.tokens.input).toBe(2_000_000);
     expect(s.cacheHitRate).toBeCloseTo(3 / 5, 6);
     expect(s.cacheSavingsUsd).toBeCloseTo(3 * (3 - 0.3), 6);
@@ -144,7 +145,7 @@ describe("aggregation", () => {
     const records = [rec(), rec({ id: "p", model: "claude-sonnet-5-5-preview" })];
     expect(modelBreakdown(records)).toHaveLength(2);
     const o = sanitizeOverrides({ "claude-sonnet-5-5-preview": { mapTo: "claude-sonnet-5-5" } });
-    const rows = modelBreakdown(records, o);
+    const rows = modelBreakdown(records, o, prices);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.mappedFrom).toEqual(["claude-sonnet-5-5-preview"]);
     expect(rows[0]!.turns).toBe(2);

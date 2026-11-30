@@ -1,0 +1,530 @@
+<!--
+  3-step Add Provider wizard (Provider → Setup & Identity → Sign in), modeled on
+  T3 Code's AddProviderInstanceDialog. Supports adding multiple instances of the
+  same CLI driver, runs real binary/version/auth detection, and launches each
+  CLI's own login flow in an interactive terminal. Never asks for API keys.
+-->
+<script lang="ts">
+  import { Dialog } from "bits-ui";
+  import { daemon } from "../../../stores/daemon.svelte";
+  import Icon from "../../primitives/Icon.svelte";
+  import AddProviderInstanceWizardSteps from "./AddProviderInstanceWizardSteps.svelte";
+  import {
+    getProviderIdentityDraft,
+    resolveWizardNavigation,
+    updateProviderIdentityDraft,
+    type ProviderIdentityDraft,
+  } from "./AddProviderInstanceDialog.logic";
+  import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
+  import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
+  import {
+    ALL_CLI_DRIVERS,
+    FEATURED_DRIVERS,
+    getDriverMeta,
+    MORE_DRIVERS,
+    type ProviderDriverKind,
+  } from "./providerDriverMeta";
+  import {
+    deriveAvailableInstanceId,
+    validateInstanceId,
+  } from "./ProvidersSettingsPanel.logic";
+  import {
+    getProviderVersionLabel,
+    normalizeProviderInstance,
+    type ProviderDetection,
+    type ProviderInstance,
+  } from "./providerStatus";
+  import {
+    probeAllDrivers,
+    probeProviderCli,
+    providerSettingsStore,
+  } from "./providerStore.svelte";
+
+  let {
+    open = $bindable(false),
+    existingIds,
+    daemonOffline = false,
+    onCreated,
+  }: {
+    open?: boolean;
+    existingIds: ReadonlySet<string>;
+    daemonOffline?: boolean;
+    onCreated: (instance: ProviderInstance, detection: ProviderDetection | null) => void;
+  } = $props();
+
+  let step = $state(0);
+  let selectedDriver = $state<ProviderDriverKind>("claudeAgent");
+  let showMore = $state(false);
+  let drafts = $state<Record<string, ProviderIdentityDraft>>({});
+  let probingAll = $state(false);
+  let probingBinary = $state(false);
+  let probeResult = $state<ProviderDetection | null>(null);
+  let creating = $state(false);
+  let error = $state<string | null>(null);
+  let createdInstance = $state<ProviderInstance | null>(null);
+
+  const selectedMeta = $derived(getDriverMeta(selectedDriver) ?? FEATURED_DRIVERS[0]!);
+  const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
+  const resolvedInstanceId = $derived(
+    draft.instanceIdOverride !== null
+      ? draft.instanceIdOverride
+      : deriveAvailableInstanceId(selectedDriver, draft.label, selectedMeta.label, existingIds),
+  );
+  const instanceIdError = $derived(
+    createdInstance ? null : validateInstanceId(resolvedInstanceId, existingIds),
+  );
+  const activeDetection = $derived(
+    probeResult && probeResult.driver === selectedDriver
+      ? probeResult
+      : providerSettingsStore.detectionsByDriver[selectedDriver],
+  );
+  const stepSummaries = $derived<[string | null, string | null, string | null]>([
+    selectedMeta.label,
+    step >= 1 ? draft.label.trim() || resolvedInstanceId : null,
+    createdInstance
+      ? activeDetection?.authState === "authenticated"
+        ? "Signed in"
+        : "Optional"
+      : null,
+  ]);
+
+  function resetWizard(): void {
+    step = 0;
+    selectedDriver = "claudeAgent";
+    showMore = false;
+    drafts = {};
+    probeResult = null;
+    creating = false;
+    error = null;
+    createdInstance = null;
+  }
+
+  async function probeAll(): Promise<void> {
+    probingAll = true;
+    try {
+      const results = await probeAllDrivers(
+        ALL_CLI_DRIVERS.map((d) => d.driverKind),
+        !daemonOffline,
+      );
+      for (const det of results) {
+        providerSettingsStore.setDriverDetection(det.driver, det);
+      }
+    } finally {
+      probingAll = false;
+    }
+  }
+
+  async function probeSelected(binaryOverride?: string): Promise<void> {
+    probingBinary = true;
+    error = null;
+    try {
+      const det = await probeProviderCli({
+        instanceId: createdInstance?.instanceId,
+        driver: selectedDriver,
+        binary: binaryOverride ?? draft.binaryPath,
+        daemonOnline: !daemonOffline,
+      });
+      if (det) {
+        probeResult = det;
+        if (!(binaryOverride ?? draft.binaryPath).trim()) {
+          providerSettingsStore.setDriverDetection(det.driver, det);
+        }
+        if (createdInstance) {
+          providerSettingsStore.setInstanceDetection(createdInstance.instanceId, det);
+        }
+      }
+    } finally {
+      probingBinary = false;
+    }
+  }
+
+  $effect(() => {
+    if (open) {
+      resetWizard();
+      void probeAll();
+    }
+  });
+
+  function patchDraft(update: Partial<ProviderIdentityDraft>): void {
+    drafts = updateProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label, update);
+  }
+
+  function navigateTo(targetStep: number): void {
+    const res = resolveWizardNavigation(step, targetStep, {
+      instanceIdError,
+      createdInstanceId: createdInstance?.instanceId ?? null,
+    });
+    if (res.kind === "blocked") {
+      error = res.error;
+      step = res.step;
+      return;
+    }
+    error = null;
+    if (res.step === 2 && !createdInstance) {
+      void createInstance();
+      return;
+    }
+    step = res.step;
+    if (res.step === 1) {
+      probeResult = providerSettingsStore.detectionsByDriver[selectedDriver] ?? null;
+      void probeSelected(draft.binaryPath);
+    }
+  }
+
+  async function createInstance(): Promise<void> {
+    if (daemonOffline) {
+      error = "The local daemon (tammad) is offline. Reconnect tammad before adding a provider.";
+      return;
+    }
+    if (instanceIdError) {
+      error = instanceIdError;
+      return;
+    }
+    creating = true;
+    error = null;
+    const cleanId = resolvedInstanceId.trim();
+    const displayName = draft.label.trim() || selectedMeta.label;
+    const binary = draft.binaryPath.trim();
+    const accentColor = draft.accentColor.trim();
+    try {
+      const raw = await daemon.request("daemon_call", {
+        op: {
+          op: "provider_account_register",
+          instance_id: cleanId,
+          driver: selectedDriver,
+          display_name: displayName,
+          billing: "subscription",
+          enabled: true,
+          ...(accentColor ? { accent_color: accentColor } : {}),
+          ...(binary ? { binary } : {}),
+        },
+      });
+      const inst =
+        normalizeProviderInstance(raw) ?? {
+          instanceId: cleanId,
+          driver: selectedDriver,
+          displayName,
+          account: "",
+          plan: "",
+          enabled: true,
+          accentColor: accentColor || null,
+          binaryPath: binary || null,
+          models: [],
+          state: "active",
+          generation: 1,
+        };
+      createdInstance = inst;
+      step = 2;
+      const det = await probeProviderCli({
+        instanceId: inst.instanceId,
+        driver: inst.driver,
+        binary: inst.binaryPath,
+        daemonOnline: true,
+      });
+      if (det) {
+        probeResult = det;
+        providerSettingsStore.setInstanceDetection(inst.instanceId, det);
+      }
+      onCreated(inst, det);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      creating = false;
+    }
+  }
+
+  function finish(): void {
+    open = false;
+  }
+</script>
+
+<Dialog.Root bind:open>
+  <Dialog.Portal>
+    <Dialog.Overlay class="fixed inset-0 z-40 bg-black/55" />
+    <Dialog.Content
+      class="fixed top-1/2 left-1/2 z-50 flex max-h-[88vh] w-[620px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-surface shadow-2xl"
+      data-testid="add-provider-dialog"
+    >
+      <div class="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+        <div>
+          <Dialog.Title class="text-base font-semibold text-fg">Add provider</Dialog.Title>
+          <Dialog.Description class="mt-0.5 text-xs text-muted">
+            Connect a local CLI subscription. Tamma never stores API keys here — sign in directly through the provider's CLI.
+          </Dialog.Description>
+        </div>
+        <Dialog.Close class="icon-btn !size-7 text-muted" aria-label="Close">
+          <Icon name="x" size={14} />
+        </Dialog.Close>
+      </div>
+
+      <div class="border-b border-border/70 px-5 py-3">
+        <AddProviderInstanceWizardSteps
+          currentStep={step}
+          summaries={stepSummaries}
+          createdInstanceId={createdInstance?.instanceId ?? null}
+          onStepClick={(idx) => navigateTo(idx)}
+        />
+      </div>
+
+      <div class="flex-1 overflow-y-auto px-5 py-4">
+        {#if error}
+          <div class="mb-3 flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
+            <Icon name="alert" size={14} class="shrink-0" />
+            <span>{error}</span>
+          </div>
+        {/if}
+
+        {#if step === 0}
+          <div class="flex flex-col gap-3" data-testid="wizard-panel-provider">
+            <div class="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Choose a CLI provider">
+              {#each FEATURED_DRIVERS as item (item.driverKind)}
+                {@const det = providerSettingsStore.detectionsByDriver[item.driverKind]}
+                {@const ver = getProviderVersionLabel(det?.version)}
+                {@const isSelected = selectedDriver === item.driverKind}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  data-testid="wizard-driver-{item.driverKind}"
+                  class="flex flex-col items-start gap-1.5 rounded-lg border p-3 text-left transition-colors {isSelected
+                    ? 'border-accent bg-surface-2 ring-1 ring-accent/40'
+                    : 'border-border bg-bg/40 hover:border-border-strong hover:bg-hover'}"
+                  onclick={() => {
+                    selectedDriver = item.driverKind;
+                    error = null;
+                  }}
+                >
+                  <div class="flex w-full items-center gap-2">
+                    <span
+                      class="flex size-6 shrink-0 items-center justify-center rounded text-[10.5px] font-semibold"
+                      style="background-color: {item.defaultAccent}22; color: {item.defaultAccent};"
+                    >
+                      {item.shortLabel.slice(0, 2).toUpperCase()}
+                    </span>
+                    <span class="text-xs font-semibold text-fg">{item.label}</span>
+                    <span class="ms-auto flex items-center gap-1 text-[10.5px]">
+                      {#if det?.installed}
+                        <span class="inline-block size-1.5 rounded-full bg-ok"></span>
+                        <span class="font-mono text-ok">{ver ?? "Installed"}</span>
+                      {:else if det}
+                        <span class="inline-block size-1.5 rounded-full bg-faint"></span>
+                        <span class="text-faint">Not found</span>
+                      {:else if probingAll}
+                        <span class="text-faint">Checking…</span>
+                      {/if}
+                    </span>
+                  </div>
+                  <p class="text-[11.5px] leading-snug text-muted">{item.summary}</p>
+                </button>
+              {/each}
+            </div>
+
+            {#if MORE_DRIVERS.length > 0}
+              <div>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost text-xs text-muted"
+                  data-testid="wizard-show-more"
+                  onclick={() => (showMore = !showMore)}
+                >
+                  <Icon name={showMore ? "chevronDown" : "chevronRight"} size={12} />
+                  {showMore ? "Hide additional providers" : `Show more (${MORE_DRIVERS.length})`}
+                </button>
+                {#if showMore}
+                  <div class="mt-2 grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Additional CLI providers">
+                    {#each MORE_DRIVERS as item (item.driverKind)}
+                      {@const det = providerSettingsStore.detectionsByDriver[item.driverKind]}
+                      {@const ver = getProviderVersionLabel(det?.version)}
+                      {@const isSelected = selectedDriver === item.driverKind}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        data-testid="wizard-driver-{item.driverKind}"
+                        class="flex flex-col items-start gap-1.5 rounded-lg border p-3 text-left transition-colors {isSelected
+                          ? 'border-accent bg-surface-2 ring-1 ring-accent/40'
+                          : 'border-border bg-bg/40 hover:border-border-strong hover:bg-hover'}"
+                        onclick={() => {
+                          selectedDriver = item.driverKind;
+                          error = null;
+                        }}
+                      >
+                        <div class="flex w-full items-center gap-2">
+                          <span
+                            class="flex size-6 shrink-0 items-center justify-center rounded text-[10.5px] font-semibold"
+                            style="background-color: {item.defaultAccent}22; color: {item.defaultAccent};"
+                          >
+                            {item.shortLabel.slice(0, 2).toUpperCase()}
+                          </span>
+                          <span class="text-xs font-semibold text-fg">{item.label}</span>
+                          <span class="ms-auto flex items-center gap-1 text-[10.5px]">
+                            {#if det?.installed}
+                              <span class="inline-block size-1.5 rounded-full bg-ok"></span>
+                              <span class="font-mono text-ok">{ver ?? "Installed"}</span>
+                            {:else if det}
+                              <span class="text-faint">Not found</span>
+                            {/if}
+                          </span>
+                        </div>
+                        <p class="text-[11.5px] leading-snug text-muted">{item.summary}</p>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            <p class="text-[11.5px] text-faint">
+              You can add multiple instances of the same provider (for example, separate personal and work accounts).
+            </p>
+          </div>
+        {:else if step === 1}
+          <div class="flex flex-col gap-4" data-testid="wizard-panel-setup">
+            <!-- Binary detection -->
+            <div class="flex flex-col gap-2 rounded-lg border border-border bg-surface-2 p-3">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 text-xs">
+                  <span
+                    class="inline-block size-2 rounded-full {activeDetection?.installed ? 'bg-ok' : activeDetection ? 'bg-danger' : 'bg-muted'}"
+                  ></span>
+                  <span class="font-medium text-fg">
+                    {#if probingBinary}
+                      Checking {selectedMeta.defaultBinary}…
+                    {:else if activeDetection?.installed}
+                      {selectedMeta.label} detected{activeDetection.version ? ` (v${activeDetection.version})` : ""}
+                    {:else if activeDetection}
+                      {selectedMeta.defaultBinary} not found on PATH
+                    {:else}
+                      {selectedMeta.label} CLI
+                    {/if}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost !h-6 text-[11px]"
+                  disabled={probingBinary}
+                  data-testid="wizard-detect-btn"
+                  onclick={() => void probeSelected(draft.binaryPath)}
+                >
+                  <Icon name="refresh" size={11} />Detect
+                </button>
+              </div>
+              {#if activeDetection?.binaryPath}
+                <p class="truncate font-mono text-[11px] text-muted">{activeDetection.binaryPath}</p>
+              {:else if activeDetection && !activeDetection.installed}
+                <p class="text-[11.5px] text-muted">
+                  Install <code class="font-mono text-fg">{selectedMeta.defaultBinary}</code> or enter its full path below. You can still finish adding this instance now.
+                </p>
+              {/if}
+
+              <label class="mt-1 flex flex-col gap-1 text-xs">
+                <span class="text-[11px] font-medium text-muted">CLI binary path (optional override)</span>
+                <input
+                  type="text"
+                  class="field !h-8 font-mono text-xs"
+                  placeholder={activeDetection?.binaryPath ?? selectedMeta.defaultBinary}
+                  spellcheck="false"
+                  value={draft.binaryPath}
+                  data-testid="wizard-binary-input"
+                  oninput={(e) => patchDraft({ binaryPath: e.currentTarget.value })}
+                />
+              </label>
+            </div>
+
+            <!-- Identity -->
+            <div class="flex flex-wrap items-end gap-3">
+              <div class="flex flex-col gap-1">
+                <span class="text-[11px] font-medium text-muted">Accent</span>
+                <ProviderAccentColorPicker
+                  displayName={draft.label || selectedMeta.label}
+                  value={draft.accentColor}
+                  onCommit={(color) => patchDraft({ accentColor: color })}
+                />
+              </div>
+
+              <label class="flex min-w-48 flex-1 flex-col gap-1 text-xs">
+                <span class="text-[11px] font-medium text-muted">Display name</span>
+                <input
+                  type="text"
+                  class="field !h-8 text-xs"
+                  placeholder={selectedMeta.label}
+                  value={draft.label}
+                  data-testid="wizard-display-name"
+                  oninput={(e) => patchDraft({ label: e.currentTarget.value })}
+                />
+              </label>
+            </div>
+
+            <label class="flex flex-col gap-1 text-xs">
+              <span class="text-[11px] font-medium text-muted">Instance ID</span>
+              <input
+                type="text"
+                class="field !h-8 font-mono text-xs"
+                spellcheck="false"
+                value={resolvedInstanceId}
+                data-testid="wizard-instance-id"
+                oninput={(e) => patchDraft({ instanceIdOverride: e.currentTarget.value })}
+              />
+              {#if instanceIdError}
+                <span class="text-[11px] text-danger">{instanceIdError}</span>
+              {:else}
+                <span class="text-[11px] text-faint">
+                  Used to isolate this provider's profile and settings on disk.
+                </span>
+              {/if}
+            </label>
+          </div>
+        {:else if createdInstance}
+          <div class="flex flex-col gap-3" data-testid="wizard-panel-signin">
+            <div class="rounded-lg border border-ok/30 bg-ok/10 px-3 py-2 text-xs text-ok">
+              Added <strong>{createdInstance.displayName}</strong> (<code class="font-mono">{createdInstance.instanceId}</code>).
+            </div>
+
+            <ProviderAuthenticationSection
+              instance={createdInstance}
+              detection={activeDetection}
+              {daemonOffline}
+              autoOpenTerminal={true}
+              onRefreshDetection={() => probeSelected(createdInstance?.binaryPath ?? undefined)}
+            />
+          </div>
+        {/if}
+      </div>
+
+      <div class="flex items-center justify-between gap-2 border-t border-border px-5 py-3">
+        {#if step === 0}
+          <button type="button" class="btn btn-sm btn-ghost" onclick={() => (open = false)}>Cancel</button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            data-testid="wizard-next-btn"
+            onclick={() => navigateTo(1)}
+          >
+            Continue
+          </button>
+        {:else if step === 1}
+          <button type="button" class="btn btn-sm btn-ghost" onclick={() => navigateTo(0)}>Back</button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={creating || daemonOffline || instanceIdError !== null}
+            data-testid="wizard-create-btn"
+            onclick={() => void createInstance()}
+          >
+            {creating ? "Adding…" : "Add & sign in"}
+          </button>
+        {:else}
+          <span class="text-[11px] text-faint">You can also sign in or switch accounts later from Settings → Providers.</span>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            data-testid="wizard-done-btn"
+            onclick={finish}
+          >
+            {activeDetection?.authState === "authenticated" ? "Done" : "Finish"}
+          </button>
+        {/if}
+      </div>
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>

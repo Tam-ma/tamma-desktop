@@ -23,7 +23,7 @@ function block(selector: string): Record<string, string> {
 }
 
 function luminance(hex: string): number {
-  const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+  const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((x) => (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
   return 0.2126 * (c[0] ?? 0) + 0.7152 * (c[1] ?? 0) + 0.0722 * (c[2] ?? 0);
 }
 
@@ -46,26 +46,35 @@ describe("theme contrast gates", () => {
 
   it.each(["dark", "light"] as const)("%s Quiet Studio meets AA for all text tokens and 3:1 for UI", (name) => {
     const t = THEMES[name];
-    for (const [fg, bg] of [
-      ["fg", "bg"],
-      ["fg", "surface"],
-      ["muted", "bg"],
-      ["muted", "surface"],
-      ["faint", "bg"],
-      ["faint", "surface"],
-      ["dim", "bg"],
-      ["dim", "surface"],
-      ["accent", "bg"],
-      ["accent", "surface"],
-    ] as const) {
-      expect(contrast(t[fg] ?? "", t[bg] ?? ""), `${name} ${fg}/${bg}`).toBeGreaterThanOrEqual(4.5);
+    for (const bg of ["chrome", "bg", "surface", "surface-2", "raised", "pop", "hover", "active"]) {
+      for (const fg of ["fg", "muted", "faint", "dim", "accent", "accent-2", "ok", "warn", "danger", "info", "steer", "border", "border-strong", "meter"]) {
+        const minimum = fg.startsWith("border") || fg === "meter" ? 3 : 4.5;
+        expect(contrast(t[fg]!, t[bg]!), `${name} ${fg}/${bg}`).toBeGreaterThanOrEqual(minimum);
+      }
     }
-    for (const state of ["ok", "warn", "danger", "info", "steer"] as const) {
-      expect(contrast(t[state] ?? "", t["bg"] ?? ""), `${name} ${state}`).toBeGreaterThanOrEqual(4.5);
+    for (const [fg, bg] of [["on-accent", "accent"], ["on-accent", "accent-2"], ["on-accent", "danger"], ["on-steer", "steer"]] as const) {
+      expect(contrast(t[fg]!, t[bg]!), `${name} ${fg}/${bg}`).toBeGreaterThanOrEqual(4.5);
     }
-    // Filled buttons: label on accent is held to the 3:1 UI-component bar (WCAG 1.4.11).
-    expect(contrast(t["on-accent"] ?? "", t["accent"] ?? ""), `${name} on-accent`).toBeGreaterThanOrEqual(3);
-    expect(contrast(t["on-steer"] ?? "", t["steer"] ?? ""), `${name} on-steer`).toBeGreaterThanOrEqual(3);
+    expect(css).toContain("outline: 2px solid var(--color-accent)");
+  });
+
+  it("uses the same tokens for explicit light and system light", () => {
+    expect(block(":root:not([data-theme]) {")).toEqual(THEMES.light);
+  });
+
+  it.each(["dark", "light"] as const)("%s status labels remain readable on tinted controls", (name) => {
+    const t = THEMES[name];
+    for (const tone of ["steer", "ok", "warn", "danger", "info", "accent"]) {
+      const opacity = tone === "steer" ? 0.25 : 0.15;
+      for (const surface of ["bg", "surface", "surface-2", "raised"]) {
+        const channels = [1, 3, 5].map((i) => {
+          const ink = parseInt(t[tone]!.slice(i, i + 2), 16);
+          const base = parseInt(t[surface]!.slice(i, i + 2), 16);
+          return Math.round(ink * opacity + base * (1 - opacity)).toString(16).padStart(2, "0");
+        });
+        expect(contrast(t[tone]!, "#" + channels.join("")), `${name} ${tone} on tinted ${surface}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   });
 
   it("high-contrast mode meets AAA (7:1) for every text and state token", () => {

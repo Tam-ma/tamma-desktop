@@ -3,7 +3,9 @@
 
 use crate::ipc::{self, BridgeState, MenuAction, ShellEvent};
 use crate::lifecycle::{CloseBehavior, LifecycleEvent};
-use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
+#[cfg(target_os = "macos")]
+use tauri::menu::Submenu;
+use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, Window, WindowEvent};
 use url::Url;
@@ -25,7 +27,7 @@ pub fn navigation_guard<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
-/// The Tamma items shared by the tray menu and the app-menu submenu.
+/// Actions exposed by the tray icon.
 fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<MenuItemKind<R>>> {
     use MenuAction as A;
     let item = |a: MenuAction| -> tauri::Result<MenuItemKind<R>> {
@@ -82,6 +84,41 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
+    app.remove_menu()?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
+    let application = Submenu::with_items(
+        app,
+        "Tamma",
+        true,
+        &[
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+    let edit = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+    app.set_menu(Menu::with_items(app, &[&application, &edit])?)?;
+    Ok(())
+}
+
 pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
 
@@ -108,17 +145,11 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     if let Some(icon) = app.default_window_icon().cloned() {
         tray = tray.icon(icon);
     }
-    // Some Linux desktops have no tray; the app menu remains the fallback.
+    // The in-app actions remain available on desktops without a tray.
     if let Err(e) = tray.build(app) {
         eprintln!("tray unavailable on this desktop: {e}");
     }
-    // Keep the platform default app menu (Edit → copy/paste/select-all are
-    // required for text input on macOS) and add Tamma's items as a submenu.
-    let app_menu = Menu::default(app.handle())?;
-    let tamma = tamma_items(app)?;
-    app_menu.append(&Submenu::with_items(app, "Tamma", true, &as_refs(&tamma))?)?;
-    app.set_menu(app_menu)?;
-    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+    configure_window_menu(app)?;
 
     {
         use tauri_plugin_deep_link::DeepLinkExt;
@@ -185,6 +216,17 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    // Linux only: on Windows the mock runtime pulls in comctl32 v6 entry points that the
+    // test harness (which has no app manifest) cannot resolve (STATUS_ENTRYPOINT_NOT_FOUND).
+    // Windows and Linux share this non-macOS code path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_window_has_no_native_menu_bar() {
+        let app = tauri::test::mock_app();
+        configure_window_menu(&app).unwrap();
+        assert!(app.menu().is_none());
     }
 
     #[test]

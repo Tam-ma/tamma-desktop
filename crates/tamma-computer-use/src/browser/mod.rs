@@ -4,6 +4,7 @@
 pub mod backend;
 pub mod broker;
 pub mod external;
+#[cfg(feature = "test-fixtures")]
 pub mod fake;
 pub mod profile;
 
@@ -13,5 +14,6 @@ pub use backend::{
 };
 pub use broker::{BrowserBroker, BrowserCounts, OpenSession, ReaderSession, SessionView};
 pub use external::{AttachGrant, AttachRequest, ExternalBrowser};
+#[cfg(feature = "test-fixtures")]
 pub use fake::FakeBrowserBackend;
 pub use profile::{ProfileHandle, ProfileKind, ProfileRegistry};

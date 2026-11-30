@@ -42,7 +42,6 @@ fun SettingsScreen(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     LazyColumn(modifier.fillMaxSize()) {
         item { SectionHeader(stringResource(R.string.settings_route)) }
         item { KeyValue(vm.route.route.label, vm.route.label) }
-        item { SwitchRow("Simulate offline (demo host)", !vm.route.online) { vm.setOffline(it) } }
 
         item { SectionHeader(stringResource(R.string.settings_pairing)) }
         item { PairingSection(vm) }

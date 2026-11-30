@@ -196,7 +196,7 @@
           class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {ui.autoOpen ? 'bg-accent' : 'bg-raised ring-1 ring-border-strong'}"
           onclick={() => ui.setAutoOpen(!ui.autoOpen)}
         >
-          <span class="block size-3 rounded-full bg-white shadow transition-transform {ui.autoOpen ? 'translate-x-3.5' : 'translate-x-0.5'}"></span>
+          <span class="block size-3 rounded-full {ui.autoOpen ? 'bg-on-accent' : 'bg-fg'} shadow transition-transform {ui.autoOpen ? 'translate-x-3.5' : 'translate-x-0.5'}"></span>
         </button>
         Auto-open
       </label>

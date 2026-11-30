@@ -8,7 +8,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
-import app.tamma.companion.domain.contract.CommandReceipt
+import app.tamma.companion.domain.surfaces.AutonomyPolicy
+import app.tamma.companion.domain.surfaces.AutonomyDial
 import app.tamma.companion.domain.contract.CompanionSurface
 import app.tamma.companion.domain.contract.DeepLink
 import app.tamma.companion.domain.contract.DeepLinks
@@ -22,7 +23,6 @@ import app.tamma.companion.domain.foldable.WindowPostureInput
 import app.tamma.companion.domain.queue.OfflineQueue
 import app.tamma.companion.domain.surfaces.ComposerMode
 import app.tamma.companion.domain.surfaces.DecisionResponse
-import app.tamma.companion.domain.surfaces.DialResult
 import app.tamma.companion.domain.surfaces.DiffPager
 import app.tamma.companion.domain.surfaces.InboxViewModel
 import app.tamma.companion.domain.surfaces.OrcThreadsViewModel
@@ -42,14 +42,14 @@ import app.tamma.companion.platform.SaqrBridgeProvider
  * the UI without touching the session, the queue or the connection.
  */
 class CompanionViewModel(app: Application) : AndroidViewModel(app) {
-    private val gateway = DemoGateway()
+    private val gateway = OfflineGateway
 
-    val continuity = ContinuityController(CompanionSession(projectId = "p-tamma", threadId = "t-tamma"))
-    val inbox = InboxViewModel(gateway, DemoFixtures.decisions)
-    val orc = OrcThreadsViewModel(gateway, DemoFixtures.threads, DemoFixtures.policy)
-    val workflows = WorkflowsViewModel(gateway, DemoFixtures.workflows)
-    val settings = SettingsViewModel(gateway, PairingFlow(SaqrBridgeProvider.select(app)), DemoFixtures.devices)
-    val diffPager = DiffPager(DemoFixtures.turnDiff, DemoFixtures.hunks)
+    val continuity = ContinuityController(CompanionSession())
+    val inbox = InboxViewModel(gateway, emptyList())
+    val orc = OrcThreadsViewModel(gateway, emptyList(), AutonomyPolicy(AutonomyDial.MIN, emptyList()))
+    val workflows = WorkflowsViewModel(gateway, emptyList())
+    val settings = SettingsViewModel(gateway, PairingFlow(SaqrBridgeProvider.select(app)), emptyList())
+    val diffPager: DiffPager? = null
     val voice = VoicePrompt(onDeviceAvailable = onDeviceSpeech(app))
 
     /** Bumped after every domain mutation so Compose re-reads the (plain-Kotlin) view models. */
@@ -63,7 +63,7 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
 
     val session: CompanionSession get() = continuity.session
     val panes: PaneAssignment? get() = continuity.panes()
-    val route: RouteIndicator get() = RouteIndicator(gateway.route, if (gateway.route == RouteKind.Offline) null else 18, session.connectionGeneration)
+    val route: RouteIndicator get() = RouteIndicator(RouteKind.Offline, null, session.connectionGeneration)
 
     private fun bump() {
         // Mirror both surfaces' queues into the session so continuity snapshots carry them.
@@ -118,7 +118,7 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun sendDraft(source: PromptSource = PromptSource.Keyboard) {
-        val threadId = session.threadId ?: return
+        val threadId = session.threadId?.takeIf { id -> orc.threads.any { it.id == id } } ?: return
         val text = session.orcDraft
         if (text.isBlank()) return
         orc.sendPrompt(threadId, text, composerMode, source)
@@ -143,16 +143,7 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Live-only, never optimistic: the dial moves when the daemon's policy arrives. */
     fun setDial(value: Int) {
-        val r = orc.setDial(value)
-        if (r is DialResult.Receipt && r.receipt is CommandReceipt.Applied) {
-            // Demo host: the daemon's POLICY.CHANGED projection follows the applied receipt.
-            orc.applyPolicy(orc.policy.copy(value = value))
-        }
-        bump()
-    }
-
-    fun setOffline(offline: Boolean) {
-        gateway.route = if (offline) RouteKind.Offline else RouteKind.Lan
+        orc.setDial(value)
         bump()
     }
 

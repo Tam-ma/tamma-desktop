@@ -1,6 +1,6 @@
-import { DEFAULT_CONFIG } from "../config/studio";
+import { DEFAULT_CONFIG } from "../../lib/config/studio";
 import { demoCheckpoints, demoContext, demoUsageHistory } from "./demo-history";
-import type { DaemonSnapshot, DiffFile, DiffLine, Milestone, ModelTier, OrcItem, Project, ProviderAccount, SubThread, TaskItem } from "./types";
+import type { DaemonSnapshot, DiffFile, DiffLine, Milestone, ModelTier, OrcItem, Project, ProviderAccount, SubThread, TaskItem } from "../../lib/ipc/types";
 
 /** Build diff rows from a compact unified-diff body (stable ids for keyed rows). */
 function diffFile(path: string, status: DiffFile["status"], body: string): DiffFile {

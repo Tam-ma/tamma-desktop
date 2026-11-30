@@ -35,7 +35,8 @@ class CompanionViewModelContinuityTest {
     fun draftQueueSelectionAndDiffSurviveEveryFold() {
         val vm = CompanionViewModel(ApplicationProvider.getApplicationContext<Application>())
         vm.onWindow(input(DevicePosture.CompactSinglePane))
-        vm.setOffline(true)
+        vm.orc.replaceThreads(listOf(app.tamma.companion.domain.surfaces.OrcThread("thread", "project", "project", emptyList(), emptyList(), null)))
+        vm.selectThread("project", "thread")
         vm.setDraft("queued while folded")
         vm.sendDraft()
         vm.setDraft("half-typed steer")

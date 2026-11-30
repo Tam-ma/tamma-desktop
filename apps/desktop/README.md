@@ -6,7 +6,7 @@ locked 4-zone focus-first layout from
 
 ```bash
 pnpm install
-pnpm --filter @tamma/desktop dev        # browser dev server on :1420 (demo daemon)
+pnpm --filter @tamma/desktop dev        # browser dev server on :1420 (offline)
 pnpm --filter @tamma/desktop tauri dev  # native shell (needs the Rust toolchain)
 pnpm --filter @tamma/desktop typecheck && pnpm --filter @tamma/desktop test && pnpm --filter @tamma/desktop build
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
@@ -51,9 +51,9 @@ Every tab has **Open Externally ↗**, validated host-side (https anywhere, plai
 
 `selectTransport()` picks the data source:
 
-- **Native shell, `tammad` running.** On startup the Rust host discovers `TAMMA_HOME/daemon.pid` / `daemon.sock`. It verifies the endpoint (socket inside `TAMMA_HOME`, peer UID equals ours; on Windows, the pipe server PID matches the pid file). It then speaks tammad's framed JSON-RPC 2.0: a 4-byte big-endian length, a kind byte `0x01`, then JSON. The calls are `daemon.hello`, `ping`, `status`, `shutdown`, `events.subscribe`, `events.replay` and `command.submit`. The host hydrates recent history, subscribes from that cursor, and forwards everything on the single `tammad:events` channel. A live session starts from an **empty** projection with no demo rows. **Stop daemon** sends a real `daemon.shutdown` and reports *draining* only once tammad confirms.
-- **Native shell, `tammad` not running.** The UI uses the in-process `DemoTransport`, clearly labelled **Demo data — tammad is not running**, and **Connect** retries. Shell commands (quit, stop, Open Externally) still go to the host.
-- **Plain browser** (`pnpm dev`, tests). Only the demo transport runs, and native-only commands fail honestly with `DEMO.NATIVE_UNAVAILABLE`.
+- **Native shell, `tammad` running.** On startup the Rust host discovers `TAMMA_HOME/daemon.pid` / `daemon.sock`. It verifies the endpoint (socket inside `TAMMA_HOME`, peer UID equals ours; on Windows, the pipe server PID matches the pid file). It then speaks tammad's framed JSON-RPC 2.0: a 4-byte big-endian length, a kind byte `0x01`, then JSON. The calls are `daemon.hello`, `ping`, `status`, `shutdown`, `events.subscribe`, `events.replay` and `command.submit`. The host hydrates recent history, subscribes from that cursor, and forwards everything on the single `tammad:events` channel. A live session starts from an **empty** projection. **Stop daemon** sends a real `daemon.shutdown` and reports *draining* only once tammad confirms.
+- **Daemon offline.** The native shell attempts to start its bundled daemon. If the connection fails, the UI shows the reason and offers Reconnect. Shell commands remain available.
+- **Plain browser.** The frontend opens offline. Daemon commands report `DAEMON.NOT_CONNECTED`.
 
 ### Live event contract
 
@@ -86,7 +86,7 @@ TAMMA_DESKTOP_LIVE_HOME=/tmp/td-live cargo test --manifest-path apps/desktop/src
 - **Least privilege:** the CSP is restrictive and `capabilities/main-window.json` grants only `event:listen/unlisten` plus the app's own typed commands. No fs, shell, opener, keychain or deep-link plugin is exposed to the frontend. A navigation guard blocks any non-bundled origin.
 - **Single instance and deep links:** a second launch is forwarded to the running app. `tamma://` links are validated against a closed schema (`deep_link.rs`). `new` links only stage a composer draft after the user confirms.
 - **Detach on close:** closing the window detaches the UI (hide or destroy, configurable). **Quit UI** and **Stop daemon** are separate actions; only a confirmed stop requests a drain (`lifecycle.rs`).
-- **Tray and app menu:** items Open, New Workflow, Inbox, Palette, Settings, Open in Terminal, Stop Tamma Daemon… and Quit TammaDesktop UI (daemon keeps running).
+- **Tray actions:** items Open, New Workflow, Inbox, Palette, Settings, Open in Terminal, Stop Tamma Daemon… and Quit TammaDesktop UI (daemon keeps running). The macOS menu bar provides standard editing, hide and quit shortcuts.
 
 ## Not in this slice (tracked follow-ups)
 

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
 import { guidanceFor, normalizeBrainRun, normalizeBrainStatus, normalizeRunList, shortThumb } from "../../brain/tamma-ai";
 import { i18n } from "../../i18n/i18n.svelte";
-import { DemoTransport } from "../../ipc/demo-transport";
+import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
 import StatusBar from "../status/StatusBar.svelte";
@@ -65,7 +65,7 @@ describe("Wave 14C Tamma AI panel", () => {
     render(TammaAiPanel);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "free_basic_local"));
     expect(screen.getByRole("radio", { name: "Basic Local Orchestrator" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("runs locally with your own provider accounts");
+    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("runs locally with your own provider subscriptions");
     expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not connected (Local mode)");
     expect(screen.getByTestId("tamma-ai-device")).toHaveTextContent("dev-demo0c0ffee");
     expect(screen.queryByTestId("tamma-ai-register")).toBeNull();

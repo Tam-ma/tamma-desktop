@@ -1,7 +1,7 @@
 import Foundation
 import TammaCore
 
-/// Demo content for previews, screenshots and the macOS dev build (no workstation needed).
+/// Sample workstation state for the platform tests.
 @MainActor
 public enum PreviewData {
     public static func store(now: Date = Date(), bridge: any SaqrBridge = ReferenceSaqrBridge()) -> CompanionStore {

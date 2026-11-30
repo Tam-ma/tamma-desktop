@@ -82,7 +82,7 @@ export interface DaemonState {
   actionCatalog: ActionClassThreshold[];
   /** Audited dial changes (`POLICY.AUTONOMY.CHANGED`), newest last. */
   policyHistory: PolicyChange[];
-  /** Live tammad link (null in demo sessions). */
+  /** Live tammad link (null before discovery). */
   live: { state: LiveConnectionState; daemon: DaemonInfo | null; reason: string | null } | null;
   /** Bounded raw DCB log + cursor (live sessions). */
   dcb: StoredEvent[];
