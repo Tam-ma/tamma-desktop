@@ -10,7 +10,7 @@
 <script lang="ts">
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
-  import { SETTINGS_SECTIONS, searchSettings, settingsSection, type SettingsSectionDef, type SettingsSectionId } from "../../settings/pages";
+  import { searchSettings, settingsSection, settingsSections, type SettingsSectionDef, type SettingsSectionId } from "../../settings/pages";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
@@ -22,6 +22,7 @@
   import ConfigStudio from "../views/ConfigStudio.svelte";
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
+  import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
@@ -53,12 +54,19 @@
 
   let query = $state("");
 
-  const section = $derived(settingsSection(ui.settingsSection));
+  const sections = $derived(settingsSections(i18n.experimental));
+  const section = $derived(settingsSection(ui.settingsSection, i18n.experimental));
   const page = $derived(section.pages.find((p) => p.id === ui.settingsPage) ?? section.pages[0]!);
   const key = $derived(`${section.id}/${page.id}`);
   const studioPage = $derived(key in STUDIO_PAGES ? STUDIO_PAGES[key as StudioKey] : undefined);
-  const width = $derived(studioPage ? "max-w-5xl" : (WIDTH[section.id] ?? "max-w-[44rem]"));
-  const hits = $derived(searchSettings(query));
+  const width = $derived(
+    studioPage
+      ? "max-w-5xl"
+      : key === "advanced/fast-decisions"
+        ? "max-w-3xl"
+        : (WIDTH[section.id] ?? "max-w-[44rem]"),
+  );
+  const hits = $derived(searchSettings(query, i18n.experimental));
 
   function go(target: { section: SettingsSectionId; page?: string }): void {
     ui.setSettingsSection(target.section, target.page);
@@ -85,7 +93,7 @@
     buttons[next]?.focus();
   }
 
-  const inGroup = (group: (typeof GROUPS)[number]): SettingsSectionDef[] => SETTINGS_SECTIONS.filter((s) => s.group === group);
+  const inGroup = (group: (typeof GROUPS)[number]): SettingsSectionDef[] => sections.filter((s) => s.group === group);
 </script>
 
 <div class="flex h-full min-h-0" data-testid="settings-hub">
@@ -195,6 +203,8 @@
 
       {#if studioPage}
         <!-- rendered above -->
+      {:else if key === "advanced/fast-decisions" && i18n.jevEnabled}
+        <FastDecisionsPanel />
       {:else if key === "providers/accounts"}
         <ProvidersSettingsPanel />
       {:else if section.id === "git"}

@@ -394,6 +394,32 @@ mod tests {
     }
 
     #[test]
+    fn jev_flag_is_off_by_default_and_parses_cli_and_env() {
+        assert!(!parse_experimental_flags::<[&str; 0], _>([], None)
+            .iter()
+            .any(|f| f == "jev"));
+        assert!(!parse_experimental_flags(["--experimental=arabic"], None)
+            .iter()
+            .any(|f| f == "jev"));
+        assert_eq!(
+            parse_experimental_flags(["--experimental=jev"], None),
+            vec!["jev"]
+        );
+        assert_eq!(
+            parse_experimental_flags(["--experimental", " JEV "], None),
+            vec!["jev"]
+        );
+        assert_eq!(
+            parse_experimental_flags::<[&str; 0], _>([], Some("jev")),
+            vec!["jev"]
+        );
+        assert_eq!(
+            parse_experimental_flags(["--experimental=jev"], Some("arabic")),
+            vec!["arabic", "jev"]
+        );
+    }
+
+    #[test]
     fn menu_ids_round_trip_and_are_unique() {
         let mut ids: Vec<_> = MenuAction::ALL.iter().map(|a| a.id()).collect();
         for a in MenuAction::ALL {

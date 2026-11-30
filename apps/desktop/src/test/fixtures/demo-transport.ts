@@ -51,6 +51,8 @@ export interface DemoOptions {
   /** Base delay for scripted replies (ms). */
   replyDelayMs?: number;
   now?: () => number;
+  /** Optional host-supplied experimental flags (e.g. `["jev"]`). */
+  experimental?: string[];
 }
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -69,7 +71,7 @@ export class DemoTransport implements Transport {
   private timers = new Set<Timer>();
   private autoplayTimer: ReturnType<typeof setInterval> | null = null;
   private seq = 0;
-  private readonly opts: Required<DemoOptions>;
+  private readonly opts: { autoplay: boolean; replyDelayMs: number; now: () => number; experimental?: string[] };
 
   private readonly ops: DemoOps;
 
@@ -91,7 +93,14 @@ export class DemoTransport implements Transport {
     if (handshake.outcome !== "accepted") {
       throw new TransportError(handshake.error.code, handshake.error.message);
     }
-    return { source: "tammad", native: false, handshake, daemonStatus: null, note: "Test daemon" };
+    return {
+      source: "tammad",
+      native: false,
+      handshake,
+      daemonStatus: null,
+      note: "Test daemon",
+      ...(this.opts.experimental !== undefined ? { experimental: this.opts.experimental } : {}),
+    };
   }
 
   async subscribe(sink: EventSink): Promise<Unsubscribe> {
