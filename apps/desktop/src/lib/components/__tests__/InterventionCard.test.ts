@@ -20,9 +20,9 @@ const card = (over: Partial<InterventionItem> = {}): InterventionItem => ({
 describe("InterventionCard", () => {
   it("shows the silent direct-steer label collapsed by default and expands on click", async () => {
     render(InterventionCard, { props: { card: card() } });
-    const toggle = screen.getByRole("button", { name: /Direct → @astra · Sent directly, no orc turn/ });
+    const toggle = screen.getByRole("button", { name: /^Sent directly to @astra/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle.textContent).not.toMatch(/\b0 orc tokens|zero/i);
+    expect(toggle.textContent).not.toMatch(/tokens|turn|\borc\b|zero|free/i);
     expect(screen.queryByTestId("orc-token-badge")).toBeNull();
     expect(screen.queryByText("done, with tests", { exact: false })).toBeNull();
     await userEvent.click(toggle);
@@ -32,6 +32,6 @@ describe("InterventionCard", () => {
 
   it("is honest about orc token cost when @orc was addressed", () => {
     render(InterventionCard, { props: { card: card({ silent: false, orcTokens: 412 }) } });
-    expect(screen.getByRole("button", { name: /@orc notified · 412 orc tokens/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Sent to @astra · orchestrator notified · Orchestrator used 412 tokens/ })).toBeInTheDocument();
   });
 });
