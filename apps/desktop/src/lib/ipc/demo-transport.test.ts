@@ -32,7 +32,7 @@ describe("DemoTransport", () => {
     await expect(t.subscribe(vi.fn())).rejects.toThrow(/single/);
   });
 
-  it("mirrors a direct steer silently with zero orc tokens", async () => {
+  it("mirrors a direct steer silently without starting an orc turn", async () => {
     const t = new DemoTransport({ replyDelayMs: 10 });
     const events: DaemonEvent[] = [];
     await t.subscribe((e) => events.push(e));

@@ -1,7 +1,8 @@
 <!--
   One sub-thread: live virtualized output plus a direct steer composer. Steers
-  are silently mirrored into the main orc thread by the daemon (0 orc tokens
-  unless the message mentions @orc).
+  are mirrored into the main orc thread by the daemon without starting an orc
+  turn (unless the message mentions @orc). Steers still cost tokens: the
+  sub-agent acts on them and the mirrored text grows orc's context.
 -->
 <script lang="ts">
   import Icon from "../primitives/Icon.svelte";
@@ -49,12 +50,11 @@
   >
     <input
       class="h-8 min-w-0 flex-1 rounded-lg border border-border bg-bg px-2.5 text-xs placeholder:text-faint focus:border-steer focus:outline-none"
-      placeholder="Steer @{sub.agent} directly (silently mirrored to orc)…"
-      aria-label="Steer @{sub.agent}"
+      placeholder="Message @{sub.agent} directly…"
+      aria-label="Message @{sub.agent}"
       bind:value={text}
     />
-    <span class="hidden shrink-0 text-[10px] font-medium text-steer sm:inline" title="Direct steers bypass orc">0 orc tokens</span>
-    <button type="submit" class="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-steer/15 px-3 text-xs font-medium text-steer hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim()}><Icon name="send" size={13} />Steer</button>
+    <button type="submit" aria-label="Send to @{sub.agent}" class="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-steer/15 px-3 text-xs font-medium text-steer hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim()}><Icon name="send" size={13} />Send</button>
   </form>
   {#if error}<p class="px-3 pb-1 text-[11px] text-danger" role="alert">{error}</p>{/if}
 </div>

@@ -86,11 +86,11 @@ describe("Locked 4-zone shell", () => {
   it("direct sub-thread steering mirrors a silent intervention card into the orc thread", async () => {
     await renderShell();
     await userEvent.click(screen.getByRole("tab", { name: /@kimi/ }));
-    const input = screen.getByRole("textbox", { name: "Steer @kimi" });
+    const input = screen.getByRole("textbox", { name: "Message @kimi" });
     await userEvent.type(input, "yes, widen bursts to 33 ms{Enter}");
     await waitFor(() => {
       const cards = screen.getAllByTestId("intervention-card");
-      expect(cards.some((c) => /Direct → @kimi · Silent · 0 orc tokens/.test(c.textContent ?? ""))).toBe(true);
+      expect(cards.some((c) => /Sent directly to @kimi/.test(c.textContent ?? ""))).toBe(true);
     });
     expect(input).toHaveValue("");
   });

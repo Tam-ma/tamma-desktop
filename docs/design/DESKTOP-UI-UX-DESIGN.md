@@ -55,7 +55,7 @@ One persistent native window shell built on **Tauri 2 + Svelte 5 (Runes)** (`bit
 │ ◌ Scratch       │   Thread (Chat default; + Timeline / DAG / Docs)  │ Lawh │ Browser │   │
 │                 │   • Task/Session Dividers + ⌘K Jump               │ Sim  │ Diff        │
 │ ACTIVE PROJECTS │   • Distinct Silent Direct-Steer Cards            │                    │
-│ ● TammaDesktop  │     (↳ Direct → @astra · Silent · 0 orc tokens)   │ [✓ Auto-open]      │
+│ ● TammaDesktop  │     (↳ Direct → @astra · no orc turn)             │ [✓ Auto-open]      │
 │ ● Tamma SaaS    │                                                   │ [Open Externally ↗]│
 │ ● Lawh          │ ───────────────────────────────────────────────── │                    │
 │                 │  Main `orc` Composer (+ Attach · @ · / · Voice)   │ Interactive Lawh   │
@@ -100,7 +100,7 @@ Instead of burying sub-agents in a deep sidebar tree, active sub-threads live in
 
 - **Tabs:** One tab per active/needs-attention sub-thread (`● @astra`, `● @kimi`, `● @claude`) with live status dots (`running`, `waiting on you`, `error`). Completed sub-threads automatically move into a **`Done (N) ▾`** pill on the right of the tab bar so active tabs never clutter.
 - **Direct Interaction (T3 Code Parity):** Users can read live output and message/steer any sub-thread directly inside its tab.
-- **Silent Mirroring onto Main `orc` Thread (Owner Locked):** Every direct user↔sub-thread exchange is **silently injected into `orc`'s context** (burning **zero** extra `orc` turns/tokens unless the user explicitly mentions `@orc` or the sub-thread completes/escalates) and displayed inline in the main `orc` chat in a **visually distinct collapsible intervention card** (accent left border, `↳ Direct → @astra · Silent · 0 orc tokens`, collapsed to 1–2 lines by default, click to expand full sub-exchange).
+- **Silent Mirroring onto Main `orc` Thread (Owner Locked):** Every direct user↔sub-thread exchange is **silently injected into `orc`'s context** (no `orc` turn runs for the steer itself unless the user explicitly mentions `@orc` or the sub-thread completes/escalates; it is **not free**: the sub-agent spends tokens acting on it and the mirrored text makes `orc`'s next turn larger) and displayed inline in the main `orc` chat in a **visually distinct collapsible intervention card** (accent left border, `↳ Direct → @astra · Sent directly, no orc turn`; a token count appears only when orc actually spent tokens, collapsed to 1–2 lines by default, click to expand full sub-exchange).
 - **Power Controls:** Drag-resize height, **2-up Split (`⫿`)** to monitor two sub-threads side-by-side, **Maximize (`⤢`)** to swap into full center view, and **Collapse (`⌄` / `⌘J`)** into a 1-line live status bar.
 
 ---
