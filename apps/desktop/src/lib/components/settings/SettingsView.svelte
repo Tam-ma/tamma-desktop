@@ -1,5 +1,6 @@
 <script lang="ts">
   import { version } from "../../../../package.json";
+  import UpdatesPanel from "./UpdatesPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type SettingsSection } from "../../stores/ui.svelte";
@@ -30,7 +31,7 @@
       heading: "General",
       items: [
         { id: "providers", label: "Providers", icon: "cpu", keywords: "subscriptions claude code codex gemini cli local models" },
-        { id: "general", label: "General & Appearance", icon: "sun", keywords: "theme dark light high contrast language locale close background quit" },
+        { id: "general", label: "General & Appearance", icon: "sun", keywords: "updates appearance theme dark light high contrast language locale close background quit" },
         { id: "projects", label: "Projects", icon: "branch", keywords: "repositories git branches workspace worktrees" },
         { id: "notifications", label: "Notifications", icon: "message", keywords: "announcements screen reader verbosity accessibility" },
         { id: "routing", label: "Advanced", icon: "sliders", keywords: "models routing configuration presets failover autonomy toml roles" },
@@ -147,6 +148,7 @@
         <TammaAiPanel />
       </div>
     {:else}
+      <div class="px-6 pt-6 -mb-2"><UpdatesPanel /></div>
       <PreferencesView />
     {/if}
   </div>

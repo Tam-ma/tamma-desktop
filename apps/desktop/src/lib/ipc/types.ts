@@ -32,6 +32,7 @@ export type MenuAction =
   | "new_workflow"
   | "inbox"
   | "command_palette"
+  | "check_updates"
   | "settings"
   | "open_in_terminal"
   | "quit_ui";

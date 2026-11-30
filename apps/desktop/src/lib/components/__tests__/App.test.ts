@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { isMacPlatform } from "../../keybindings";
+import { updates } from "../../stores/updates.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 
@@ -99,6 +100,7 @@ describe("Locked 4-zone shell", () => {
     await renderShell();
     press("k");
     expect(await screen.findByPlaceholderText(/Type a command/)).toBeInTheDocument();
+    expect(screen.getByText("Check for updates", { selector: "span" })).toBeInTheDocument();
     expect(screen.getByText("Task · D5-1 native shell & 4-zone layout", { selector: "span" })).toBeInTheDocument();
   });
 
@@ -120,6 +122,26 @@ describe("Locked 4-zone shell", () => {
     expect(dialog.getByRole("button", {name: "Keep running in background"})).toBeInTheDocument();
     await userEvent.click(dialog.getByRole("button", {name: "Cancel"}));
     expect(ui.quitCount).toBeNull();
+  });
+
+  it("offers Later and Update in the shared working-agents dialog", async () => {
+    await renderShell();
+    const install = vi.spyOn(updates, "install").mockResolvedValue(undefined);
+    try {
+      updates.working = 2;
+      updates.phase = "confirm";
+      const dialog = within(await screen.findByRole("alertdialog"));
+      expect(dialog.getByText(/2 agents are still working/)).toBeInTheDocument();
+      await userEvent.click(dialog.getByRole("button", { name: "Later" }));
+      expect(updates.phase).toBe("ready");
+      expect(install).not.toHaveBeenCalled();
+      updates.phase = "confirm";
+      await userEvent.click(await screen.findByRole("button", { name: "Update" }));
+      expect(install).toHaveBeenCalledOnce();
+    } finally {
+      updates.phase = "idle";
+      install.mockRestore();
+    }
   });
 
   it("holds exactly one IPC subscription for the whole shell", async () => {

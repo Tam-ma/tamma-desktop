@@ -45,6 +45,10 @@
     ]
   },
   "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/Tam-ma/tamma-desktop/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMwNzIwREY5MkE3NTU1RjEKUldUeFZYVXErUTF5d0Jha1h4cE1jaTE5dFBJTGhIcCtLbDlmTkx6YzdjMnJtUmk5aVp5aGpnN1IK"
+    },
     "deep-link": {
       "desktop": {
         "schemes": ["tamma"]

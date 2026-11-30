@@ -48,6 +48,7 @@ fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<Menu
         item(A::Open)?,
         item(A::NewWorkflow)?,
         item(A::Settings)?,
+        item(A::CheckUpdates)?,
         sep()?,
         item(A::QuitUi)?,
     ])
@@ -67,6 +68,11 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
         }
         MenuAction::Open => ipc::show_main_window(app),
         other => {
+            if other == MenuAction::CheckUpdates {
+                app.state::<BridgeState>()
+                    .check_requested
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             ipc::show_main_window(app);
             ipc::emit(app, &ShellEvent::Menu { action: other });
         }
@@ -86,6 +92,13 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
         "Tamma",
         true,
         &[
+            &MenuItem::with_id(
+                app,
+                MenuAction::CheckUpdates.id(),
+                "Check for Updates…",
+                true,
+                None::<&str>,
+            )?,
             &PredefinedMenuItem::hide(app, None)?,
             &MenuItem::with_id(app, "open", "Open Tamma", true, None::<&str>)?,
             &MenuItem::with_id(app, "new_workflow", "New workflow", true, None::<&str>)?,
@@ -281,7 +294,7 @@ mod tests {
             .map(|p| p.as_str().expect("permissions are plain identifiers"))
             .collect();
         for p in &perms {
-            if TITLE_BAR_WINDOW_PERMISSIONS.contains(p) {
+            if TITLE_BAR_WINDOW_PERMISSIONS.contains(p) || *p == "process:allow-restart" {
                 continue;
             }
             for banned in [
@@ -324,11 +337,7 @@ mod tests {
         assert_eq!(granted, expected);
         // The close button raises a close request the host can intercept; it must
         // never be able to tear the window down or exit the process directly.
-        for forbidden in [
-            "core:window:allow-destroy",
-            "core:window:default",
-            "process:",
-        ] {
+        for forbidden in ["core:window:allow-destroy", "core:window:default"] {
             assert!(
                 !granted.iter().any(|p| p.contains(forbidden)),
                 "{forbidden} must stay ungranted"

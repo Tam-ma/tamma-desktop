@@ -24,16 +24,24 @@ pub enum MenuAction {
     Open,
     NewWorkflow,
     Settings,
+    CheckUpdates,
     QuitUi,
 }
 
 impl MenuAction {
-    pub const ALL: [Self; 4] = [Self::Open, Self::NewWorkflow, Self::Settings, Self::QuitUi];
+    pub const ALL: [Self; 5] = [
+        Self::Open,
+        Self::NewWorkflow,
+        Self::Settings,
+        Self::CheckUpdates,
+        Self::QuitUi,
+    ];
     pub fn id(self) -> &'static str {
         match self {
             Self::Open => "open",
             Self::NewWorkflow => "new_workflow",
             Self::Settings => "settings",
+            Self::CheckUpdates => "check_updates",
             Self::QuitUi => "quit_ui",
         }
     }
@@ -42,6 +50,7 @@ impl MenuAction {
             Self::Open => "Open Tamma",
             Self::NewWorkflow => "New workflow",
             Self::Settings => "Settings",
+            Self::CheckUpdates => "Check for updates",
             Self::QuitUi => "Quit Tamma",
         }
     }
@@ -89,6 +98,7 @@ impl CommandError {
 
 #[derive(Debug, Default)]
 pub struct BridgeState {
+    pub(crate) check_requested: std::sync::atomic::AtomicBool,
     lifecycle: Mutex<Option<LifecycleState>>,
     close_behavior: Mutex<CloseBehavior>,
 }
@@ -355,7 +365,13 @@ mod tests {
     fn quit_and_stop_labels_are_unambiguous() {
         assert_eq!(
             MenuAction::ALL.map(MenuAction::label),
-            ["Open Tamma", "New workflow", "Settings", "Quit Tamma"]
+            [
+                "Open Tamma",
+                "New workflow",
+                "Settings",
+                "Check for updates",
+                "Quit Tamma"
+            ]
         );
     }
 
