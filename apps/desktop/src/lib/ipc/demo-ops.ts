@@ -197,9 +197,15 @@ export class DemoOps {
       }
       case "quota_snapshot":
         return this.quotaSnapshot();
+      case "provider_account_list":
+      case "provider_account_register":
+      case "provider_account_remove":
+      case "provider_account_credential_set":
+      case "provider_account_signout":
       case "provider_setup_check":
       case "provider_login_start":
       case "provider_login_status":
+      case "provider_login_cancel":
       case "provider_models_refresh":
       case "provider_turn_start":
       case "provider_turn_steer":

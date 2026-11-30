@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { DemoTransport } from "./demo-transport";
 import { liveHandshake, NativeTransport } from "./select";
 import type { TauriShell } from "./tauri-transport";
 import type { DaemonInfo, DaemonStatus } from "./types";
@@ -46,7 +45,7 @@ describe("liveHandshake", () => {
 describe("NativeTransport", () => {
   it("goes live when the host attached to tammad: listener first, then daemon_attach", async () => {
     const { shell, calls } = fakeShell({ connected: true, daemon: info });
-    const t = new NativeTransport(shell, () => new DemoTransport());
+    const t = new NativeTransport(shell);
     const c = await t.connect();
     expect(c.source).toBe("tammad");
     expect(t.isLive).toBe(true);
@@ -56,19 +55,16 @@ describe("NativeTransport", () => {
     expect(calls.at(-1)).toBe("lawh_vote");
   });
 
-  it("falls back to clearly labelled demo data only when tammad is unavailable", async () => {
+  it("stays honestly offline with zero demo projects when tammad is unavailable", async () => {
     const { shell, calls } = fakeShell({ connected: false, reason: "tammad is not running" });
-    const t = new NativeTransport(shell, () => new DemoTransport({ autoplay: false }));
+    const t = new NativeTransport(shell);
     const c = await t.connect();
-    expect(c.source).toBe("demo");
+    expect(c.source).toBe("tammad");
     expect(c.native).toBe(true);
-    expect(c.note).toBe("Demo data — tammad is not running");
+    expect(t.isLive).toBe(false);
+    expect(c.note).toBe("tammad is not running");
     const off = await t.subscribe(() => {});
     expect(calls).not.toContain("daemon_attach");
-    // Data commands go to the demo daemon; shell commands still hit the host.
-    const r = await t.request("set_autonomy", { value: 80 });
-    expect(r.state).toBe("committed");
-    expect(calls).not.toContain("set_autonomy");
     await t.request("open_externally", { target: { kind: "url", url: "https://example.com" } });
     expect(calls).toContain("open_externally");
     off();
@@ -82,7 +78,7 @@ describe("NativeTransport", () => {
       if (cmd === "daemon_status") return { connected: true, endpoint: "e", reason: null, daemon: info };
       throw new Error("attach failed");
     });
-    const t = new NativeTransport(shell, () => new DemoTransport());
+    const t = new NativeTransport(shell);
     await t.connect();
     await expect(t.subscribe(() => {})).rejects.toThrow("attach failed");
     expect(calls).toContain("unsubscribe");

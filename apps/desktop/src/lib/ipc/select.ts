@@ -3,7 +3,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { DemoTransport, type DemoOptions } from "./demo-transport";
 import { TauriShell } from "./tauri-transport";
 import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "./transport";
-import { isShellCommand, type CommandArgs, type CommandName, type CommandResult, type DaemonInfo } from "./types";
+import type { CommandArgs, CommandName, CommandResult, DaemonInfo } from "./types";
 
 /** tammad wire features (`daemon.status`, …) → contract capability ids. */
 const FEATURE_CAPS: Record<string, string> = {
@@ -29,22 +29,19 @@ export function liveHandshake(info: DaemonInfo): ServerHello {
 }
 
 /**
- * Native shell + data source. Shell commands (quit, stop, open externally,
- * deep links, tray/menu events) always go to the Tauri host. Daemon data comes
- * from the live `tammad` the host attached to — or, ONLY when tammad is not
- * running, from the clearly labelled demo daemon. Either way the store holds
- * exactly one subscription: the host forwards tammad's stream onto the same
- * `tammad:events` channel as shell events.
+ * Native shell + daemon transport. Shell commands (quit, stop, open externally,
+ * deep links, tray/menu events) and daemon RPCs always go to the Tauri host.
+ *
+ * Native desktop builds NEVER silently fall back to fake demo projects when
+ * `tammad` is offline: if the bundled daemon has not connected yet, the UI
+ * stays cleanly in `source: "tammad"` with an honest disconnected badge and a
+ * Reconnect action (and zero fabricated projects).
  */
 export class NativeTransport implements Transport {
   readonly name = "native";
   private live = false;
-  private demo: Transport | null = null;
 
-  constructor(
-    private readonly shell: TauriShell,
-    private readonly makeDemo: () => Transport,
-  ) {}
+  constructor(private readonly shell: TauriShell) {}
 
   get isLive(): boolean {
     return this.live;
@@ -63,9 +60,20 @@ export class NativeTransport implements Transport {
       };
     }
     this.live = false;
-    this.demo = this.makeDemo();
-    const info = await this.demo.connect();
-    return { ...info, native: true, daemonStatus: status, note: `Demo data — ${status.reason ?? "tammad unavailable"}` };
+    return {
+      source: "tammad",
+      native: true,
+      handshake: {
+        outcome: "rejected",
+        error: {
+          code: "IPC.HELLO.MALFORMED",
+          message: status.reason ?? "tammad is not running",
+          server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
+        },
+      },
+      daemonStatus: status,
+      note: status.reason ?? "tammad is offline",
+    };
   }
 
   async subscribe(sink: EventSink): Promise<Unsubscribe> {
@@ -78,26 +86,19 @@ export class NativeTransport implements Transport {
         offShell();
         throw e;
       }
-      return offShell;
     }
-    const offData = this.demo ? await this.demo.subscribe(sink) : () => {};
-    return () => {
-      offShell();
-      offData();
-    };
+    return offShell;
   }
 
   request<K extends CommandName>(command: K, args: CommandArgs<K>): Promise<CommandResult<K>> {
-    if (isShellCommand(command) || this.live || !this.demo) return this.shell.request(command, args);
-    return this.demo.request(command, args);
+    return this.shell.request(command, args);
   }
 
   close(): void {
     this.shell.close();
-    this.demo?.close();
   }
 }
 
 export function selectTransport(demo: DemoOptions = { autoplay: true }): Transport {
-  return isTauri() ? new NativeTransport(new TauriShell(), () => new DemoTransport(demo)) : new DemoTransport(demo);
+  return isTauri() ? new NativeTransport(new TauriShell()) : new DemoTransport(demo);
 }

@@ -35,7 +35,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           ui.openPalette();
           return;
         case "settings":
-          ui.view = "preferences";
+          ui.openSettings("providers");
           return;
         case "inbox":
           ui.view = "inbox";
@@ -76,7 +76,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           ui.openRight("lawh");
           return;
         case "settings":
-          ui.view = "config";
+          ui.openSettings("providers");
           return;
         case "pair":
           ui.notice = { level: "info", message: "Mobile pairing arrives with epic D7." };

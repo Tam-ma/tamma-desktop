@@ -12,9 +12,15 @@ type ProviderOp = Extract<
   DaemonOp,
   {
     op:
+      | "provider_account_list"
+      | "provider_account_register"
+      | "provider_account_remove"
+      | "provider_account_credential_set"
+      | "provider_account_signout"
       | "provider_setup_check"
       | "provider_login_start"
       | "provider_login_status"
+      | "provider_login_cancel"
       | "provider_models_refresh"
       | "provider_turn_start"
       | "provider_turn_steer"
@@ -23,6 +29,21 @@ type ProviderOp = Extract<
       | "provider_turn_events";
   }
 >;
+
+interface DemoInstance {
+  instance_id: string;
+  driver: string;
+  display_name: string;
+  account: string;
+  plan: string;
+  billing: "subscription" | "api" | "local";
+  models: string[];
+  base_url: string | null;
+  credential_source: "inline" | "env" | null;
+  credential_env_var: string | null;
+  generation: number;
+  removed: boolean;
+}
 
 interface DemoLogin {
   login_id: string;
@@ -50,18 +71,95 @@ export class DemoProviders {
   private signedIn = new Set<string>(["claude-max"]);
   private logins = new Map<string, DemoLogin>();
   private turns = new Map<string, DemoTurn>();
+  private instances = new Map<string, DemoInstance>([
+    [
+      "claude-max",
+      {
+        instance_id: "claude-max",
+        driver: "claudeAgent",
+        display_name: "Claude Max",
+        account: "work",
+        plan: "Max 5x",
+        billing: "subscription",
+        models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        base_url: null,
+        credential_source: null,
+        credential_env_var: null,
+        generation: 1,
+        removed: false,
+      },
+    ],
+    [
+      "codex-pro",
+      {
+        instance_id: "codex-pro",
+        driver: "codex",
+        display_name: "Codex Pro",
+        account: "personal",
+        plan: "ChatGPT Pro",
+        billing: "subscription",
+        models: ["gpt-5.4", "o4-mini"],
+        base_url: null,
+        credential_source: null,
+        credential_env_var: null,
+        generation: 1,
+        removed: false,
+      },
+    ],
+  ]);
   private next = 1;
 
   constructor(private readonly now: () => number) {}
 
   handle(op: ProviderOp): unknown {
     switch (op.op) {
+      case "provider_account_list":
+        return [...this.instances.values()]
+          .filter((i) => op.include_removed || !i.removed)
+          .map((i) => this.instanceView(i));
+      case "provider_account_register":
+        return this.register(op);
+      case "provider_account_remove": {
+        const inst = this.instances.get(op.instance_id);
+        if (!inst || inst.removed) throw new TransportError("DAEMON.NOT_FOUND", `unknown instance \`${op.instance_id}\``);
+        inst.removed = true;
+        inst.generation += 1;
+        this.signedIn.delete(inst.instance_id);
+        return this.instanceView(inst);
+      }
+      case "provider_account_credential_set": {
+        const inst = this.instances.get(op.instance_id);
+        if (!inst || inst.removed) throw new TransportError("DAEMON.NOT_FOUND", `unknown instance \`${op.instance_id}\``);
+        inst.credential_source = op.credential.source;
+        inst.credential_env_var = op.credential.source === "env" ? op.credential.var : null;
+        inst.generation += 1;
+        this.signedIn.add(inst.instance_id);
+        return this.instanceView(inst);
+      }
+      case "provider_account_signout": {
+        const inst = this.instances.get(op.instance_id);
+        if (!inst || inst.removed) throw new TransportError("DAEMON.NOT_FOUND", `unknown instance \`${op.instance_id}\``);
+        this.signedIn.delete(inst.instance_id);
+        inst.credential_source = null;
+        inst.credential_env_var = null;
+        inst.generation += 1;
+        return this.instanceView(inst);
+      }
       case "provider_setup_check":
         return this.setup(op.instance_id);
       case "provider_login_start":
         return this.loginStart(op.instance_id);
       case "provider_login_status":
         return this.loginStatus(op.login_id, op.instance_id);
+      case "provider_login_cancel": {
+        const l = this.logins.get(op.login_id);
+        if (!l) throw new TransportError("DAEMON.NOT_FOUND", "unknown sign-in");
+        if (l.status === "pending") {
+          l.status = "cancelled";
+          l.detail = "cancelled by operator";
+        }
+        return { login: this.view(l) };
+      }
       case "provider_models_refresh":
         return { instance_id: op.instance_id, models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"], changed: false, config_generation: 1 };
       case "provider_turn_start":
@@ -111,25 +209,91 @@ export class DemoProviders {
     }
   }
 
+  private instanceView(i: DemoInstance): Record<string, unknown> {
+    const signedIn = this.signedIn.has(i.instance_id) || i.billing === "local";
+    return {
+      instance_id: i.instance_id,
+      driver: i.driver,
+      display_name: i.display_name,
+      account: i.account,
+      plan: i.plan,
+      billing: i.billing,
+      enabled: !i.removed,
+      state: i.removed ? "removed" : signedIn ? "active" : "auth_required",
+      models: i.models,
+      config: i.base_url ? { base_url: i.base_url } : {},
+      credential_configured: i.credential_source !== null,
+      credential_source: i.credential_source,
+      credential_env_var: i.credential_env_var,
+      generation: i.generation,
+    };
+  }
+
+  private register(op: Extract<ProviderOp, { op: "provider_account_register" }>): unknown {
+    const id = op.instance_id.trim().toLowerCase();
+    if (!id) throw new TransportError("DAEMON_OP.INVALID", "instance_id is required");
+    const existing = this.instances.get(id);
+    if (existing && !existing.removed) {
+      throw new TransportError("DAEMON.CONFLICT", `provider instance \`${id}\` already exists`);
+    }
+    const billing =
+      op.billing ??
+      (op.driver === "ollama" || op.driver === "lmstudio"
+        ? "local"
+        : op.driver === "anthropicApi" || op.driver === "openaiApi" || op.driver === "openrouter"
+          ? "api"
+          : "subscription");
+    const inst: DemoInstance = {
+      instance_id: id,
+      driver: op.driver,
+      display_name: op.display_name?.trim() || id,
+      account: op.account?.trim() || "default",
+      plan: op.plan?.trim() || (billing === "local" ? "Local" : billing === "api" ? "Pay-as-you-go API" : "Subscription"),
+      billing,
+      models: op.models ?? [],
+      base_url: op.base_url?.trim() || null,
+      credential_source: op.credential?.source ?? null,
+      credential_env_var: op.credential?.source === "env" ? op.credential.var : null,
+      generation: 1,
+      removed: false,
+    };
+    this.instances.set(id, inst);
+    if (op.credential || billing === "local") this.signedIn.add(id);
+    return this.instanceView(inst);
+  }
+
   private setup(id: string): unknown {
-    const signedIn = this.signedIn.has(id);
+    const inst = this.instances.get(id);
+    const driver = inst?.driver ?? "claudeAgent";
+    const billing = inst?.billing ?? "subscription";
+    const signedIn = this.signedIn.has(id) || billing === "local";
     const pending = [...this.logins.values()].find((l) => l.instance_id === id && l.status === "pending") ?? null;
     return {
       instance_id: id,
-      driver: "claudeAgent",
-      provider: "claude",
-      family: "subscription_cli",
-      binary: { program: "claude", installed: true, version: "2.1.0", detail: "found on the isolated PATH" },
+      driver,
+      provider: driver === "claudeAgent" ? "claude" : driver,
+      family: billing === "local" ? "local_inference" : billing === "api" ? "api_key" : "subscription_cli",
+      binary: billing === "subscription" ? { program: driver === "codex" ? "codex" : "claude", installed: true, version: "2.1.0", detail: "found on the isolated PATH" } : null,
       profile: { exists: true, writable: true },
-      auth: { state: signedIn ? "authenticated" : "required", method: signedIn ? "claude.ai" : null, detail: signedIn ? "signed in" : "not signed in" },
-      login: "official_cli",
-      models: 3,
+      auth: { state: billing === "local" ? "not_required" : signedIn ? "authenticated" : "required", method: signedIn ? (billing === "api" ? "api_key" : "claude.ai") : null, detail: signedIn ? "ready" : "not configured" },
+      login: billing === "local" ? "none" : billing === "api" ? "api_key" : "official_cli",
+      models: inst?.models.length || 3,
       ready: signedIn,
-      steps: [
-        { id: "binary", title: "Install the official CLI", detail: "claude 2.1.0", done: true },
-        { id: "profile", title: "Isolated profile", detail: "private to this account", done: true },
-        { id: "sign_in", title: "Sign in", detail: signedIn ? "signed in" : "run the official sign-in in the account's private profile", done: signedIn },
-      ],
+      steps:
+        billing === "api"
+          ? [
+              { id: "endpoint", title: "Configure endpoint", detail: inst?.base_url ?? "official vendor endpoint", done: true },
+              { id: "credential", title: "Bind API key", detail: signedIn ? "API key bound" : "Paste an API key or bind an environment variable", done: signedIn },
+            ]
+          : billing === "local"
+            ? [
+                { id: "endpoint", title: "Local server endpoint", detail: inst?.base_url ?? "http://127.0.0.1:11434", done: true },
+              ]
+            : [
+                { id: "binary", title: "Install the official CLI", detail: `${driver === "codex" ? "codex" : "claude"} 2.1.0`, done: true },
+                { id: "profile", title: "Isolated profile", detail: "private to this account", done: true },
+                { id: "sign_in", title: "Sign in", detail: signedIn ? "signed in" : "run the official sign-in in the account's private profile", done: signedIn },
+              ],
       instance_state: signedIn ? "active" : "auth_required",
       health: { status: "healthy", detail: "demo" },
       pending_login: pending ? this.view(pending) : null,

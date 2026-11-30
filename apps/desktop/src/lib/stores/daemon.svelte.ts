@@ -88,7 +88,11 @@ export class DaemonStore {
         // Lifecycle events emitted during connect precede our subscription.
         if (info.daemonStatus) this.state.lifecycle = info.daemonStatus.lifecycle;
         this.state.live =
-          info.source === "tammad" ? { state: "connected", daemon: info.daemonStatus?.daemon ?? null, reason: null } : null;
+          info.source === "tammad"
+            ? info.daemonStatus?.connected
+              ? { state: "connected", daemon: info.daemonStatus.daemon, reason: null }
+              : { state: "disconnected", daemon: null, reason: info.daemonStatus?.reason ?? info.note }
+            : null;
         if (info.handshake.outcome === "accepted") {
           this.connection.daemonVersion = info.handshake.daemon.version;
           this.connection.capabilities = info.handshake.capabilities;

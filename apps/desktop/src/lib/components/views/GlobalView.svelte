@@ -7,7 +7,6 @@
 <script lang="ts">
   import { ui, type GlobalView } from "../../stores/ui.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
-  import ConfigStudio from "./ConfigStudio.svelte";
   import UsageLimits from "./UsageLimits.svelte";
   import ReadingRoom from "./ReadingRoom.svelte";
   import TasksBoard from "./TasksBoard.svelte";
@@ -15,11 +14,11 @@
   import WelcomeView from "../welcome/WelcomeView.svelte";
   import ConnectorsView from "../connectors/ConnectorsView.svelte";
   import LineageView from "../lineage/LineageView.svelte";
-  import PreferencesView from "../prefs/PreferencesView.svelte";
+  import SettingsView from "../settings/SettingsView.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
 
   const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = $derived({
-    config: { title: "Config Studio", subtitle: "Presets, routing priorities and role policy — no TOML required.", icon: "settings" },
+    config: { title: "Settings", subtitle: "AI providers, models & routing, appearance, keybindings, connectors and optional cloud.", icon: "settings" },
     providers: { title: "Usage & Limits", subtitle: "Tokens and API-equivalent cost, pooled subscription windows and the failover chain.", icon: "usage" },
     tasks: { title: "Tasks", subtitle: "Synced issues and milestones — focus orc on any of them in one click.", icon: "kanban" },
     inbox: { title: "Reading Room", subtitle: "Every Lawh decision waiting on a human, across projects.", icon: "book" },
@@ -27,7 +26,7 @@
     welcome: { title: i18n.t("view.welcome.title"), subtitle: i18n.t("view.welcome.subtitle"), icon: "sparkles" },
     connectors: { title: i18n.t("view.connectors.title"), subtitle: i18n.t("view.connectors.subtitle"), icon: "branch" },
     lineage: { title: i18n.t("view.lineage.title"), subtitle: i18n.t("view.lineage.subtitle"), icon: "layers" },
-    preferences: { title: i18n.t("view.preferences.title"), subtitle: i18n.t("view.preferences.subtitle"), icon: "sliders" },
+    preferences: { title: "Settings", subtitle: "AI providers, models & routing, appearance, keybindings, connectors and optional cloud.", icon: "settings" },
   });
   const view = $derived(ui.view === "orc" ? null : ui.view);
   const meta = $derived(view ? META[view] : null);
@@ -59,9 +58,9 @@
         <Icon name="arrowLeft" size={14} class="rtl:-scale-x-100" />Back to orc <span class="kbd">Esc</span>
       </button>
     </div>
-    <div class="min-h-0 flex-1 overflow-y-auto">
-      {#if view === "config"}
-        <ConfigStudio />
+    <div class="min-h-0 flex-1 {view === 'config' || view === 'preferences' ? 'overflow-hidden' : 'overflow-y-auto'}">
+      {#if view === "config" || view === "preferences"}
+        <SettingsView />
       {:else if view === "providers"}
         <UsageLimits />
       {:else if view === "tasks"}
@@ -74,8 +73,6 @@
         <ConnectorsView />
       {:else if view === "lineage"}
         <LineageView />
-      {:else if view === "preferences"}
-        <PreferencesView />
       {:else}
         <ReadingRoom />
       {/if}

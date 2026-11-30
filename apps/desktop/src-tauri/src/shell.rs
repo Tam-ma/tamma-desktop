@@ -3,7 +3,9 @@
 
 use crate::ipc::{self, BridgeState, MenuAction, ShellEvent};
 use crate::lifecycle::{CloseBehavior, LifecycleEvent};
-use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
+#[cfg(target_os = "macos")]
+use tauri::menu::Submenu;
+use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, Window, WindowEvent};
 use url::Url;
@@ -112,13 +114,18 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     if let Err(e) = tray.build(app) {
         eprintln!("tray unavailable on this desktop: {e}");
     }
-    // Keep the platform default app menu (Edit → copy/paste/select-all are
-    // required for text input on macOS) and add Tamma's items as a submenu.
-    let app_menu = Menu::default(app.handle())?;
-    let tamma = tamma_items(app)?;
-    app_menu.append(&Submenu::with_items(app, "Tamma", true, &as_refs(&tamma))?)?;
-    app.set_menu(app_menu)?;
-    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+    // Only attach a native top menu bar on macOS (where it lives in the OS
+    // bar and is required for Cmd+C/V/A). On Windows and Linux, calling
+    // `app.set_menu` injects a native File/Edit/View bar inside the window
+    // chrome above our Quiet Studio titlebar; tray + in-app controls own it.
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = Menu::default(app.handle())?;
+        let tamma = tamma_items(app)?;
+        app_menu.append(&Submenu::with_items(app, "Tamma", true, &as_refs(&tamma))?)?;
+        app.set_menu(app_menu)?;
+        app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+    }
 
     {
         use tauri_plugin_deep_link::DeepLinkExt;

@@ -33,11 +33,27 @@ export type DaemonOp =
   | { op: "quota_snapshot"; instance_id?: string }
   | { op: "quota_probe"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
-  // Wave 13D provider setup / official sign-in / streaming turns. Only ids and operator text
-  // cross the WebView: sign-in runs the provider's own flow inside tammad, never a credential.
+  // Wave 13D provider setup / official sign-in / streaming turns & BYOK account management.
+  | { op: "provider_account_list"; include_removed?: boolean }
+  | {
+      op: "provider_account_register";
+      instance_id: string;
+      driver: string;
+      display_name?: string;
+      account?: string;
+      plan?: string;
+      billing?: "subscription" | "api" | "local";
+      models?: string[];
+      base_url?: string;
+      credential?: ProviderCredentialWire;
+    }
+  | { op: "provider_account_remove"; instance_id: string; expected_generation?: number }
+  | { op: "provider_account_credential_set"; instance_id: string; expected_generation?: number; credential: ProviderCredentialWire }
+  | { op: "provider_account_signout"; instance_id: string; expected_generation?: number }
   | { op: "provider_setup_check"; instance_id: string }
   | { op: "provider_login_start"; instance_id: string }
   | { op: "provider_login_status"; login_id?: string; instance_id?: string }
+  | { op: "provider_login_cancel"; login_id: string }
   | { op: "provider_models_refresh"; instance_id: string }
   | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }
   | { op: "provider_turn_steer"; turn_id: string; input: string }
@@ -99,6 +115,8 @@ export type DaemonOp =
   | { op: "brain_login_status"; login_id?: string }
   | { op: "brain_login_cancel"; login_id?: string }
   | { op: "brain_logout" };
+
+export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
 export type ApprovalDecisionWire = "allow_once" | "allow_session" | "deny";
 

@@ -172,6 +172,44 @@ pub enum DaemonOp {
     // -- Wave 13D provider setup / sign-in / streaming turns ---------------------------
     // Only instance / turn / request ids and operator text cross the webview: sign-in runs
     // the provider's official flow inside the daemon, so no credential is ever sent here.
+    ProviderAccountList {
+        #[serde(default)]
+        include_removed: bool,
+    },
+    ProviderAccountRegister {
+        instance_id: String,
+        driver: String,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        plan: Option<String>,
+        #[serde(default)]
+        billing: Option<String>,
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default)]
+        credential: Option<ProviderCredentialInput>,
+    },
+    ProviderAccountRemove {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
+    ProviderAccountCredentialSet {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        credential: ProviderCredentialInput,
+    },
+    ProviderAccountSignout {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
     ProviderSetupCheck {
         instance_id: String,
     },
@@ -183,6 +221,9 @@ pub enum DaemonOp {
         login_id: Option<String>,
         #[serde(default)]
         instance_id: Option<String>,
+    },
+    ProviderLoginCancel {
+        login_id: String,
     },
     ProviderModelsRefresh {
         instance_id: String,
@@ -560,6 +601,62 @@ pub struct PublishedDocument {
     pub body: Value,
 }
 
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProviderCredentialInput {
+    Inline { value: String },
+    Env { var: String },
+}
+
+impl std::fmt::Debug for ProviderCredentialInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProviderCredentialInput::Inline { .. } => f.write_str("Inline([REDACTED])"),
+            ProviderCredentialInput::Env { var } => write!(f, "Env({var})"),
+        }
+    }
+}
+
+fn validate_credential(c: &ProviderCredentialInput) -> Result<Value, CommandError> {
+    match c {
+        ProviderCredentialInput::Inline { value } => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.len() > 2_048 || trimmed.chars().any(char::is_control)
+            {
+                return Err(bad("credential value must be 1-2048 printable characters"));
+            }
+            Ok(json!({ "source": "inline", "value": trimmed }))
+        }
+        ProviderCredentialInput::Env { var } => {
+            let trimmed = var.trim();
+            let valid = !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !valid {
+                return Err(bad(
+                    "credential env var must be a valid environment variable name",
+                ));
+            }
+            Ok(json!({ "source": "env", "var": trimmed }))
+        }
+    }
+}
+
+fn validate_base_url(v: &str) -> Result<String, CommandError> {
+    let t = v.trim();
+    if t.is_empty()
+        || t.len() > 512
+        || t.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(t.starts_with("http://") || t.starts_with("https://"))
+    {
+        return Err(bad("base_url must be a plain http:// or https:// URL"));
+    }
+    Ok(t.to_owned())
+}
+
 fn one() -> u32 {
     1
 }
@@ -914,6 +1011,107 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.quota.probe"
         }
+        DaemonOp::ProviderAccountList { include_removed } => {
+            if *include_removed {
+                m.insert("include_removed".into(), json!(true));
+            }
+            "provider.account.list"
+        }
+        DaemonOp::ProviderAccountRegister {
+            instance_id,
+            driver,
+            display_name,
+            account,
+            plan,
+            billing,
+            models,
+            base_url,
+            credential,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            put(
+                &mut m,
+                "display_name",
+                display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| text("display_name", s, 128))
+                    .transpose()?,
+            );
+            put(
+                &mut m,
+                "account",
+                account
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| text("account", s, 128))
+                    .transpose()?,
+            );
+            put(
+                &mut m,
+                "plan",
+                plan.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| text("plan", s, 64))
+                    .transpose()?,
+            );
+            if let Some(b) = billing.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !matches!(b, "subscription" | "api" | "local") {
+                    return Err(bad("billing must be subscription, api, or local"));
+                }
+                m.insert("billing".into(), json!(b));
+            }
+            if !models.is_empty() {
+                if models.len() > 64 {
+                    return Err(bad("at most 64 models may be specified"));
+                }
+                let mut clean = Vec::with_capacity(models.len());
+                for model in models {
+                    clean.push(id("model", model)?);
+                }
+                m.insert("models".into(), json!(clean));
+            }
+            if let Some(url) = base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                m.insert(
+                    "config".into(),
+                    json!({ "base_url": validate_base_url(url)? }),
+                );
+            }
+            if let Some(cred) = credential {
+                m.insert("credential".into(), validate_credential(cred)?);
+            }
+            "provider.account.register"
+        }
+        DaemonOp::ProviderAccountRemove {
+            instance_id,
+            expected_generation,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            "provider.account.remove"
+        }
+        DaemonOp::ProviderAccountCredentialSet {
+            instance_id,
+            expected_generation,
+            credential,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            m.insert("credential".into(), validate_credential(credential)?);
+            "provider.account.credential.set"
+        }
+        DaemonOp::ProviderAccountSignout {
+            instance_id,
+            expected_generation,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            "provider.account.signout"
+        }
         DaemonOp::ProviderSetupCheck { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.account.setup.check"
@@ -932,6 +1130,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "login_id", opt_id("login_id", login_id)?);
             put(&mut m, "instance_id", opt_id("instance_id", instance_id)?);
             "provider.account.login.status"
+        }
+        DaemonOp::ProviderLoginCancel { login_id } => {
+            m.insert("login_id".into(), json!(id("login_id", login_id)?));
+            "provider.account.login.cancel"
         }
         DaemonOp::ProviderModelsRefresh { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
@@ -1569,6 +1771,26 @@ mod tests {
                 "provider.quota.probe",
             ),
             (
+                json!({"op": "provider_account_list"}),
+                "provider.account.list",
+            ),
+            (
+                json!({"op": "provider_account_register", "instance_id": "claude-main", "driver": "claudeAgent", "display_name": "Claude"}),
+                "provider.account.register",
+            ),
+            (
+                json!({"op": "provider_account_remove", "instance_id": "claude-main"}),
+                "provider.account.remove",
+            ),
+            (
+                json!({"op": "provider_account_credential_set", "instance_id": "openai-api", "credential": {"source": "env", "var": "OPENAI_API_KEY"}}),
+                "provider.account.credential.set",
+            ),
+            (
+                json!({"op": "provider_account_signout", "instance_id": "claude-main"}),
+                "provider.account.signout",
+            ),
+            (
                 json!({"op": "provider_setup_check", "instance_id": "a"}),
                 "provider.account.setup.check",
             ),
@@ -1579,6 +1801,10 @@ mod tests {
             (
                 json!({"op": "provider_login_status", "login_id": "l1"}),
                 "provider.account.login.status",
+            ),
+            (
+                json!({"op": "provider_login_cancel", "login_id": "l1"}),
+                "provider.account.login.cancel",
             ),
             (
                 json!({"op": "provider_models_refresh", "instance_id": "a"}),

@@ -7,20 +7,20 @@
  * ONE indigo-violet `orc` accent and teal reserved for silent direct-steer.
  */
 @theme {
-  --color-chrome: #090a0e;
-  --color-bg: #0f1117;
-  --color-surface: #161922;
-  --color-surface-2: #1e222e;
-  --color-raised: #282d3c;
-  --color-pop: #191d28;
-  --color-border: rgb(255 255 255 / 0.13);
-  --color-border-strong: rgb(255 255 255 / 0.22);
-  --color-fg: #f4f5f8;
-  --color-muted: #c2c6d4;
-  --color-faint: #989eb2;
-  --color-dim: #8289a0;
-  --color-accent: #8474fa;
-  --color-accent-2: #b4a7ff;
+  --color-chrome: #0a0b10;
+  --color-bg: #10131a;
+  --color-surface: #181c26;
+  --color-surface-2: #212635;
+  --color-raised: #2b3144;
+  --color-pop: #1b202d;
+  --color-border: rgb(255 255 255 / 0.17);
+  --color-border-strong: rgb(255 255 255 / 0.28);
+  --color-fg: #f8f9fc;
+  --color-muted: #d0d5e2;
+  --color-faint: #abb2c6;
+  --color-dim: #969eb5;
+  --color-accent: #8b7bff;
+  --color-accent-2: #bfb3ff;
   --color-on-accent: #ffffff;
   --color-steer: #2dd4bf;
   --color-on-steer: #041d1a;
@@ -28,12 +28,12 @@
   --color-warn: #fbbf24;
   --color-danger: #fb7185;
   --color-info: #60a5fa;
-  --color-meter: rgb(255 255 255 / 0.14);
-  --color-hover: rgb(255 255 255 / 0.075);
-  --color-active: rgb(255 255 255 / 0.12);
+  --color-meter: rgb(255 255 255 / 0.18);
+  --color-hover: rgb(255 255 255 / 0.085);
+  --color-active: rgb(255 255 255 / 0.14);
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
-  --shadow-pop: 0 20px 48px -12px rgb(0 0 0 / 0.78), 0 0 0 1px rgb(255 255 255 / 0.14);
+  --shadow-pop: 0 20px 48px -12px rgb(0 0 0 / 0.8), 0 0 0 1px rgb(255 255 255 / 0.18);
   --ease-quiet: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 

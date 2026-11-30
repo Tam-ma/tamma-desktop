@@ -14,6 +14,7 @@ export type ThemePref = "system" | "dark" | "light" | "high-contrast";
 export type ResolvedTheme = "dark" | "light" | "high-contrast";
 export type UsageTab = "usage" | "limits";
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
+export type SettingsSection = "providers" | "routing" | "general" | "keybindings" | "connectors" | "tamma-ai";
 
 export const LAYOUT_STORAGE_KEY = "tamma.desktop.layout.v1";
 
@@ -123,6 +124,7 @@ export class UiStore {
   lineageDocument = $state<string | null>(null);
   stopDaemonOpen = $state(false);
   view = $state<GlobalView>("orc");
+  settingsSection = $state<SettingsSection>("providers");
   pendingNewWorkflow = $state<PendingRoute | null>(null);
   notice = $state<{ level: "info" | "error"; message: string } | null>(null);
 
@@ -305,7 +307,27 @@ export class UiStore {
 
   /** Open a global view; selecting the active one again returns to orc. */
   openView(view: GlobalView): void {
-    this.view = this.view === view && view !== "orc" ? "orc" : view;
+    if (this.view === view && view !== "orc") {
+      this.view = "orc";
+      return;
+    }
+    if (view === "config") this.settingsSection = "routing";
+    else if (view === "preferences") this.settingsSection = "general";
+    this.view = view;
+  }
+
+  /** Open the unified Settings hub directly to a specific section. */
+  openSettings(section: SettingsSection = "providers"): void {
+    if ((this.view === "preferences" || this.view === "config") && this.settingsSection === section) {
+      this.view = "orc";
+      return;
+    }
+    this.settingsSection = section;
+    this.view = section === "routing" ? "config" : "preferences";
+  }
+
+  setSettingsSection(section: SettingsSection): void {
+    this.settingsSection = section;
   }
 
   closeView(): void {

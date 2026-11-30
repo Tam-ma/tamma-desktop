@@ -8,23 +8,67 @@
   import { Collapsible } from "bits-ui";
   import { SHORTCUT_LABELS } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
-  import { ui, type GlobalView } from "../../stores/ui.svelte";
+  import { ui } from "../../stores/ui.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import ProjectRow from "./ProjectRow.svelte";
 
   interface Utility {
-    view: Exclude<GlobalView, "orc">;
+    id: string;
     label: string;
     title: string;
     icon: IconName;
     badge: number;
+    active: boolean;
+    onClick: () => void;
   }
 
+  const inSettings = $derived(ui.view === "config" || ui.view === "preferences");
   const utilities = $derived<Utility[]>([
-    { view: "config", label: "Settings", title: "Settings · Config Studio", icon: "settings", badge: daemon.pendingProposals.length },
-    { view: "providers", label: "Usage", title: `Usage & Limits · ${SHORTCUT_LABELS.openUsage}`, icon: "usage", badge: 0 },
-    { view: "tasks", label: "Tasks", title: "Tasks · Linear / GitHub / Jira", icon: "tasks", badge: 0 },
-    { view: "inbox", label: "Reading", title: "Reading Room inbox", icon: "book", badge: daemon.pendingDecisions.length },
+    {
+      id: "providers-settings",
+      label: "Providers",
+      title: "Configure AI providers, API keys & local models",
+      icon: "cpu",
+      badge: 0,
+      active: inSettings && ui.settingsSection === "providers",
+      onClick: () => ui.openSettings("providers"),
+    },
+    {
+      id: "usage",
+      label: "Usage",
+      title: `Usage & Limits · ${SHORTCUT_LABELS.openUsage}`,
+      icon: "usage",
+      badge: 0,
+      active: ui.view === "providers",
+      onClick: () => ui.openView("providers"),
+    },
+    {
+      id: "tasks",
+      label: "Tasks",
+      title: "Tasks · Linear / GitHub / Jira",
+      icon: "tasks",
+      badge: 0,
+      active: ui.view === "tasks",
+      onClick: () => ui.openView("tasks"),
+    },
+    {
+      id: "inbox",
+      label: "Reading",
+      title: "Reading Room inbox",
+      icon: "book",
+      badge: daemon.pendingDecisions.length,
+      active: ui.view === "inbox",
+      onClick: () => ui.openView("inbox"),
+    },
+    {
+      id: "settings",
+      label: "Settings",
+      title: "Settings · Providers, Routing, Appearance & Keybindings",
+      icon: "settings",
+      badge: daemon.pendingProposals.length,
+      active: inSettings && ui.settingsSection !== "providers",
+      onClick: () => ui.openView("config"),
+    },
   ]);
   const scratchActive = $derived(daemon.scratch !== null && daemon.state.activeProjectId === daemon.scratch.id && ui.view === "orc");
 </script>
@@ -90,18 +134,19 @@
     </Collapsible.Root>
   </div>
 
-  <div class="flex shrink-0 items-center justify-between border-t border-border px-3.5 pt-2 pb-2.5" role="toolbar" aria-label="Global views">
-    {#each utilities as u (u.view)}
+  <div class="flex shrink-0 flex-col gap-0.5 border-t border-border px-2 py-2" role="toolbar" aria-label="Global views">
+    {#each utilities as u (u.id)}
       <button
         type="button"
-        class="nb"
-        data-active={ui.view === u.view}
-        aria-pressed={ui.view === u.view}
+        class="nb-row"
+        data-active={u.active}
+        aria-pressed={u.active}
         title={u.title}
         aria-label="{u.label}{u.badge > 0 ? ` (${u.badge} pending)` : ''}"
-        onclick={() => ui.openView(u.view)}
+        onclick={u.onClick}
       >
-        <Icon name={u.icon} size={19} stroke={1.65} />
+        <Icon name={u.icon} size={15} stroke={1.75} />
+        <span class="min-w-0 flex-1 truncate text-start">{u.label}</span>
         {#if u.badge > 0}
           <span class="nb-badge" aria-hidden="true">{u.badge}</span>
         {/if}
@@ -111,41 +156,40 @@
 </nav>
 
 <style>
-  .nb {
-    position: relative;
-    display: grid;
-    place-items: center;
-    width: 36px;
-    height: 36px;
-    border-radius: 9px;
-    color: var(--color-faint);
+  .nb-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 29px;
+    padding: 0 8px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--color-muted);
     transition:
       background 140ms ease,
       color 140ms ease;
   }
-  .nb:hover {
+  .nb-row:hover {
     background: var(--color-hover);
     color: var(--color-fg);
   }
-  .nb[data-active="true"] {
-    background: color-mix(in srgb, var(--color-accent) 14%, transparent);
+  .nb-row[data-active="true"] {
+    background: color-mix(in srgb, var(--color-accent) 16%, transparent);
     color: var(--color-accent-2);
   }
   .nb-badge {
-    position: absolute;
-    top: 3px;
-    right: 2px;
     display: grid;
     place-items: center;
-    min-width: 15px;
-    height: 15px;
-    padding: 0 4px;
-    border-radius: 8px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
     background: var(--color-accent);
     color: #fff;
-    font-size: 9.5px;
+    font-size: 10px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    box-shadow: 0 0 0 2px var(--color-chrome);
   }
 </style>

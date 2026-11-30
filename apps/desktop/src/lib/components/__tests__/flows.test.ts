@@ -33,7 +33,8 @@ describe("Global views & interactive panes", () => {
   it("left-nav utility buttons open each global view in the center zone and toggle back to orc", async () => {
     await renderShell();
     const cases = [
-      ["Settings", "Config Studio"],
+      ["Providers", "Settings"],
+      ["Settings", "Settings"],
       ["Usage", "Usage & Limits"],
       ["Tasks", "Tasks"],
       ["Reading", "Reading Room"],
