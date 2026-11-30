@@ -110,6 +110,10 @@ public class OrcThreadsViewModel(
         threads = next
     }
 
+    public fun replaceQueue(next: OfflineQueue) {
+        queue = next
+    }
+
     public fun threadFor(projectId: String): OrcThread? = threads.firstOrNull { it.projectId == projectId }
 
     public fun summaryLine(thread: OrcThread): String {

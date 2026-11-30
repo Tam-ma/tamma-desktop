@@ -36,11 +36,21 @@ import app.tamma.companion.ui.theme.QuietStudio
 fun WorkflowList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     vm.version
     LazyColumn(modifier.fillMaxSize()) {
+        item { SectionHeader("${vm.workflows.workflows.size} workflows · ${vm.route.label}") }
+        if (vm.workflows.workflows.isEmpty()) {
+            item {
+                SectionHeader(
+                    stringResource(if (vm.route.online) R.string.workflows_empty else R.string.workflows_offline),
+                )
+            }
+        }
         items(vm.workflows.workflows, key = { it.id }) { w ->
-            QuietCard(Modifier.clickable { vm.openDiff(w.id, "turn-12") }) {
+            QuietCard(Modifier.clickable { vm.openDiff(w.id, w.phase) }) {
                 Text(w.title, style = MaterialTheme.typography.titleMedium)
                 Text("${w.state.label} · ${w.phase} · ${WorkflowFormat.progress(w)}", style = MaterialTheme.typography.bodyMedium)
-                Text(WorkflowFormat.providerChain(w), style = MaterialTheme.typography.bodySmall)
+                if (w.providerChain.isNotEmpty()) {
+                    Text(WorkflowFormat.providerChain(w), style = MaterialTheme.typography.bodySmall)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     w.stages.forEach { s -> Chip(s.name, emphasis = s.status == StageStatus.Active) }
                 }
@@ -66,7 +76,7 @@ private fun StopDialog(vm: CompanionViewModel) {
             onDismissRequest = { vm.mutate { vm.workflows.cancelStop() } },
             title = { Text(flow.title) },
             text = { Text(flow.body) },
-            confirmButton = { TextButton(onClick = { vm.mutate { vm.workflows.confirmStop(target.id) } }) { Text(stringResource(R.string.workflow_stop_confirm), color = QuietStudio.Danger) } },
+            confirmButton = { TextButton(onClick = { vm.confirmWorkflowStop(target.id) }) { Text(stringResource(R.string.workflow_stop_confirm), color = QuietStudio.Danger) } },
             dismissButton = { TextButton(onClick = { vm.mutate { vm.workflows.cancelStop() } }) { Text(stringResource(R.string.workflow_keep_running)) } },
         )
         is StopFlow.Unreachable -> AlertDialog(
@@ -84,7 +94,12 @@ private fun StopDialog(vm: CompanionViewModel) {
 fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = Modifier) {
     vm.version
     val pager = vm.diffPager ?: run {
-        Text("No worktree diff available.")
+        val message = when {
+            vm.diffLoading -> "Loading worktree diff…"
+            vm.diffError != null -> "Could not load worktree diff (${vm.diffError})."
+            else -> "No worktree diff available."
+        }
+        SectionHeader(message, modifier)
         return
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = cursor.fileIndex, initialFirstVisibleItemScrollOffset = cursor.scrollOffsetPx)

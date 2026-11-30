@@ -47,6 +47,12 @@ import app.tamma.companion.ui.icons.TammaIcons
 fun OrcThreadList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
     vm.version
     LazyColumn(modifier.fillMaxSize()) {
+        item { SectionHeader("orc · ${vm.route.label}") }
+        if (vm.orc.threads.isEmpty()) {
+            item {
+                SectionHeader(stringResource(if (vm.route.online) R.string.orc_empty else R.string.orc_offline))
+            }
+        }
         items(vm.orc.threads, key = { it.id }) { t ->
             val needs = t.subThreads.count { it.status == SubThreadStatus.NeedsIntervention }
             QuietCard(Modifier.clickable { vm.selectThread(t.projectId, t.id) }) {

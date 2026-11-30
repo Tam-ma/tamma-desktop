@@ -8,12 +8,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
-import app.tamma.companion.domain.surfaces.AutonomyPolicy
-import app.tamma.companion.domain.surfaces.AutonomyDial
+import androidx.lifecycle.viewModelScope
+import app.tamma.companion.domain.contract.CommandKind
+import app.tamma.companion.domain.contract.CommandReceipt
 import app.tamma.companion.domain.contract.CompanionSurface
 import app.tamma.companion.domain.contract.DeepLink
 import app.tamma.companion.domain.contract.DeepLinks
-import app.tamma.companion.domain.contract.RouteKind
+import app.tamma.companion.domain.contract.OutgoingCommand
+import app.tamma.companion.domain.contract.SendOutcome
 import app.tamma.companion.domain.foldable.AdaptiveLayoutState
 import app.tamma.companion.domain.foldable.CompanionSession
 import app.tamma.companion.domain.foldable.ContinuityController
@@ -21,9 +23,17 @@ import app.tamma.companion.domain.foldable.DiffCursor
 import app.tamma.companion.domain.foldable.PaneAssignment
 import app.tamma.companion.domain.foldable.WindowPostureInput
 import app.tamma.companion.domain.queue.OfflineQueue
+import app.tamma.companion.domain.queue.QueueFailure
+import app.tamma.companion.domain.queue.QueueFailureCode
+import app.tamma.companion.domain.queue.QueueItem
+import app.tamma.companion.domain.queue.QueueState
+import app.tamma.companion.domain.saqr.UniFFISaqrBridge
+import app.tamma.companion.domain.surfaces.AutonomyDial
+import app.tamma.companion.domain.surfaces.AutonomyPolicy
 import app.tamma.companion.domain.surfaces.ComposerMode
 import app.tamma.companion.domain.surfaces.DecisionResponse
 import app.tamma.companion.domain.surfaces.DiffPager
+import app.tamma.companion.domain.surfaces.HunkPage
 import app.tamma.companion.domain.surfaces.InboxViewModel
 import app.tamma.companion.domain.surfaces.OrcThreadsViewModel
 import app.tamma.companion.domain.surfaces.PairingFlow
@@ -32,25 +42,91 @@ import app.tamma.companion.domain.surfaces.RouteIndicator
 import app.tamma.companion.domain.surfaces.SettingsViewModel
 import app.tamma.companion.domain.surfaces.VoicePrompt
 import app.tamma.companion.domain.surfaces.WorkflowsViewModel
+import app.tamma.companion.domain.transport.CompanionTransportSupervisor
+import app.tamma.companion.domain.transport.DaemonProjections
+import app.tamma.companion.domain.transport.DeviceIdentityHandle
+import app.tamma.companion.domain.transport.LiveSessionChannel
+import app.tamma.companion.domain.transport.PairingCoordinator
+import app.tamma.companion.domain.transport.PairingProgress
+import app.tamma.companion.domain.transport.QuotaProjection
+import app.tamma.companion.domain.transport.RpcCallResult
+import app.tamma.companion.domain.transport.SyncCursor
+import app.tamma.companion.domain.transport.TransportState
+import app.tamma.companion.domain.transport.UniFFISaqrCryptoProvider
 import app.tamma.companion.input.ShortcutAction
+import app.tamma.companion.platform.CompanionStorage
+import app.tamma.companion.platform.LanMdnsDiscovery
+import app.tamma.companion.platform.OkHttpSaqrWebSocketFactory
 import app.tamma.companion.platform.SaqrBridgeProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Owns the companion session for the Activity's whole life. Because the
- * Activity handles fold/unfold as a configuration change (no recreation) and
- * this ViewModel holds the [ContinuityController], a posture change re-lays out
- * the UI without touching the session, the queue or the connection.
+ * Owns the companion session, live Saqr transport, and all five surface models
+ * for the Activity's whole life. Because the Activity handles fold/unfold as a
+ * configuration change (no recreation) and this ViewModel holds the
+ * [ContinuityController], a posture change re-lays out the UI without touching
+ * the session, the offline queue, or the active transport connection.
  */
 class CompanionViewModel(app: Application) : AndroidViewModel(app) {
-    private val gateway = OfflineGateway
+    private val bridge = SaqrBridgeProvider.select(app)
+    private val storage = CompanionStorage(app)
+    private val wsFactory = OkHttpSaqrWebSocketFactory()
+    private val crypto = UniFFISaqrCryptoProvider
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private var deviceIdentity: DeviceIdentityHandle? = null
+    private var pairingJob: Job? = null
+    private var eventsPollJob: Job? = null
+
+    /** Retains outgoing payloads for items waiting in [OfflineQueue] so reconnect replays them with the same commandId. */
+    private val queuedCommands = ConcurrentHashMap<String, OutgoingCommand>()
+
+    private val supervisor = CompanionTransportSupervisor(
+        scope = viewModelScope,
+        wsFactory = wsFactory,
+        crypto = crypto,
+        bridge = bridge,
+        onConnected = ::onSessionConnected,
+        onSealedReceipt = ::onSealedReceipt,
+    )
+    private val gateway = LiveCommandGateway(supervisor)
+    private val mdns = LanMdnsDiscovery(
+        context = app,
+        onDiscovered = supervisor::onMdnsDiscovered,
+        onLost = supervisor::onMdnsLost,
+    )
 
     val continuity = ContinuityController(CompanionSession())
     val inbox = InboxViewModel(gateway, emptyList())
     val orc = OrcThreadsViewModel(gateway, emptyList(), AutonomyPolicy(AutonomyDial.MIN, emptyList()))
     val workflows = WorkflowsViewModel(gateway, emptyList())
-    val settings = SettingsViewModel(gateway, PairingFlow(SaqrBridgeProvider.select(app)), emptyList())
-    val diffPager: DiffPager? = null
+    val settings = SettingsViewModel(gateway, PairingFlow(bridge), emptyList())
     val voice = VoicePrompt(onDeviceAvailable = onDeviceSpeech(app))
+
+    var diffPager by mutableStateOf<DiffPager?>(null)
+        private set
+    var diffLoading by mutableStateOf(false)
+        private set
+    var diffError by mutableStateOf<String?>(null)
+        private set
+    var quotaProjection by mutableStateOf(QuotaProjection(emptyList(), emptyList(), emptyList(), 0L))
+        private set
+    var transportState by mutableStateOf<TransportState>(TransportState.Unpaired)
+        private set
+    var pairingProgress by mutableStateOf<PairingProgress>(PairingProgress.Idle)
+        private set
+    var pairedHostId by mutableStateOf<String?>(null)
+        private set
 
     /** Bumped after every domain mutation so Compose re-reads the (plain-Kotlin) view models. */
     var version by mutableIntStateOf(0)
@@ -63,7 +139,31 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
 
     val session: CompanionSession get() = continuity.session
     val panes: PaneAssignment? get() = continuity.panes()
-    val route: RouteIndicator get() = RouteIndicator(RouteKind.Offline, null, session.connectionGeneration)
+    val route: RouteIndicator get() = transportState.toRouteIndicator(session.connectionGeneration)
+
+    init {
+        viewModelScope.launch {
+            supervisor.state.collect { next ->
+                transportState = next
+                if (next is TransportState.Connected && next.generation != session.connectionGeneration) {
+                    continuity.update { it.copy(connectionGeneration = next.generation) }
+                }
+                version++
+            }
+        }
+        restorePairedSessionIfAvailable()
+    }
+
+    private fun restorePairedSessionIfAvailable() {
+        if (!UniFFISaqrBridge.isNativeAvailable) return
+        val savedHost = storage.loadPairedHost() ?: return
+        val savedKeys = storage.loadDeviceKeys() ?: return
+        val identity = runCatching { crypto.restoreDeviceKeys(savedKeys) }.getOrNull() ?: return
+        deviceIdentity = identity
+        pairedHostId = savedHost.hostId
+        mdns.start()
+        supervisor.start(identity, savedHost, storage.loadSyncCursor())
+    }
 
     private fun bump() {
         // Mirror both surfaces' queues into the session so continuity snapshots carry them.
@@ -89,11 +189,17 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
     fun selectThread(projectId: String, threadId: String?) {
         continuity.update { it.copy(surface = CompanionSurface.Orc, projectId = projectId, threadId = threadId) }
         bump()
+        if (threadId != null && supervisor.isOnline()) {
+            viewModelScope.launch(Dispatchers.IO) { refreshThreadDetail(threadId) }
+        }
     }
 
     fun openDiff(workflowId: String, turnId: String) {
         continuity.update { it.copy(surface = CompanionSurface.Workflows, diff = DiffCursor(workflowId, turnId, 0, 0)) }
         bump()
+        if (supervisor.isOnline()) {
+            viewModelScope.launch(Dispatchers.IO) { loadWorkflowAndDiff(workflowId, turnId) }
+        }
     }
 
     fun closeDetail() {
@@ -119,16 +225,94 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
 
     fun sendDraft(source: PromptSource = PromptSource.Keyboard) {
         val threadId = session.threadId?.takeIf { id -> orc.threads.any { it.id == id } } ?: return
-        val text = session.orcDraft
+        val text = session.orcDraft.trim()
         if (text.isBlank()) return
-        orc.sendPrompt(threadId, text, composerMode, source)
+        val mode = composerMode
         continuity.update { it.copy(orcDraft = "") }
+
+        if (!supervisor.isOnline()) {
+            val item = orc.sendPrompt(threadId, text, mode, source)
+            queuedCommands[item.commandId] = OutgoingCommand(
+                commandId = item.commandId,
+                kind = CommandKind.OrcPrompt,
+                payload = mapOf(
+                    "threadId" to threadId,
+                    "text" to text,
+                    "mode" to mode.name.lowercase(),
+                    "source" to source.wire,
+                ),
+            )
+            bump()
+            return
+        }
+
+        // Online: enqueue locally first for durability, then send off the main thread.
+        val commandId = gateway.newCommandId()
+        val item = QueueItem(commandId, CommandKind.OrcPrompt, "thread:$threadId", text, gateway.nowMs())
+        val cmd = OutgoingCommand(
+            commandId = commandId,
+            kind = CommandKind.OrcPrompt,
+            payload = mapOf(
+                "threadId" to threadId,
+                "text" to text,
+                "mode" to mode.name.lowercase(),
+                "source" to source.wire,
+            ),
+        )
+        queuedCommands[commandId] = cmd
+        orc.replaceQueue(orc.queue.enqueue(item).transition(commandId, QueueState.Sending))
         bump()
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val outcome = gateway.sendAsync(cmd)
+            withContext(Dispatchers.Main) {
+                applyOrcQueueOutcome(commandId, outcome)
+                bump()
+            }
+            if (outcome is SendOutcome.Receipt) {
+                refreshThreadDetail(threadId)
+            }
+        }
     }
 
     fun respond(decisionId: String, response: DecisionResponse) {
-        inbox.respond(decisionId, response)
-        bump()
+        if (!supervisor.isOnline()) {
+            val d = inbox.cards.firstOrNull { it.id == decisionId }
+            val result = inbox.respond(decisionId, response)
+            if (result is app.tamma.companion.domain.surfaces.RespondResult.Queued && d != null) {
+                val payload = buildMap {
+                    put("decisionId", d.id)
+                    put("action", response.wire)
+                    if (response is DecisionResponse.Vote) put("optionId", response.optionId)
+                    if (response is DecisionResponse.Reject) response.note?.let { put("note", it) }
+                }
+                queuedCommands[result.commandId] = OutgoingCommand(result.commandId, CommandKind.DecisionRespond, payload, d.revision)
+            }
+            bump()
+            return
+        }
+
+        val d = inbox.cards.firstOrNull { it.id == decisionId } ?: return
+        if (!d.pending) return
+        if (d.alwaysEscalateClass != null && d.id !in inbox.acknowledged) return
+        val commandId = gateway.newCommandId()
+        val payload = buildMap {
+            put("decisionId", d.id)
+            put("action", response.wire)
+            if (response is DecisionResponse.Vote) put("optionId", response.optionId)
+            if (response is DecisionResponse.Reject) response.note?.let { put("note", it) }
+        }
+        val cmd = OutgoingCommand(commandId, CommandKind.DecisionRespond, payload, d.revision)
+        viewModelScope.launch(Dispatchers.IO) {
+            val outcome = gateway.sendAsync(cmd)
+            withContext(Dispatchers.Main) {
+                if (outcome is SendOutcome.Receipt) {
+                    inbox.applyReceipt(decisionId, outcome.receipt)
+                }
+                bump()
+            }
+            refreshInbox()
+        }
     }
 
     fun acknowledge(decisionId: String) {
@@ -137,13 +321,139 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun bulkApprove() {
-        inbox.bulkApprove(inbox.view().filter { it.bulkSelectable }.map { it.card.id })
-        bump()
+        val ids = inbox.view().filter { it.bulkSelectable }.map { it.card.id }
+        if (!supervisor.isOnline()) {
+            inbox.bulkApprove(ids)
+            bump()
+            return
+        }
+        ids.forEach { id -> respond(id, DecisionResponse.Approve) }
     }
 
     /** Live-only, never optimistic: the dial moves when the daemon's policy arrives. */
     fun setDial(value: Int) {
-        orc.setDial(value)
+        if (!supervisor.isOnline()) {
+            orc.setDial(value)
+            bump()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            orc.setDial(value)
+            withContext(Dispatchers.Main) { bump() }
+        }
+    }
+
+    fun confirmWorkflowStop(workflowId: String) {
+        if (!supervisor.isOnline()) {
+            workflows.confirmStop(workflowId)
+            bump()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            workflows.confirmStop(workflowId)
+            withContext(Dispatchers.Main) { bump() }
+            refreshWorkflows()
+        }
+    }
+
+    fun revokeDevice(deviceId: String, typedName: String) {
+        if (!supervisor.isOnline()) {
+            settings.revoke(deviceId, typedName)
+            bump()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = settings.revoke(deviceId, typedName)
+            withContext(Dispatchers.Main) {
+                if (res is app.tamma.companion.domain.surfaces.RevokeResult.Receipt && res.revokedSelf) {
+                    unpair()
+                } else {
+                    bump()
+                }
+            }
+            refreshDevices()
+        }
+    }
+
+    /** Starts the live QR pairing flow (`Op 0x01` -> pin verify -> SAS -> `Op 0x02` -> approval poll `Op 0x03`). */
+    fun startPairing(qrUri: String) {
+        pairingJob?.cancel()
+        if (!UniFFISaqrBridge.isNativeAvailable) {
+            pairingProgress = PairingProgress.Failed(
+                "NATIVE.UNAVAILABLE",
+                "Native tamma_saqr_ffi library is not packaged in this debug build. Build jniLibs with scripts/build-jni-libs.sh.",
+            )
+            version++
+            return
+        }
+        pairingJob = viewModelScope.launch(Dispatchers.IO) {
+            val identity = deviceIdentity ?: run {
+                val loaded = storage.loadDeviceKeys()?.let { runCatching { crypto.restoreDeviceKeys(it) }.getOrNull() }
+                val created = loaded ?: crypto.generateDeviceKeys().also {
+                    storage.saveDeviceKeys(it.exportForKeystore())
+                }
+                deviceIdentity = created
+                created
+            }
+            val label = Build.MODEL.orEmpty().ifBlank { "Android Companion" }
+            val coordinator = PairingCoordinator(wsFactory, crypto, bridge)
+            val result = coordinator.pair(
+                device = identity,
+                qrUri = qrUri,
+                deviceLabel = label,
+                platform = "android",
+                onProgress = { progress ->
+                    viewModelScope.launch(Dispatchers.Main) {
+                        pairingProgress = progress
+                        version++
+                    }
+                },
+            )
+            if (result is PairingProgress.Paired) {
+                storage.savePairedHost(result.config)
+                withContext(Dispatchers.Main) {
+                    pairedHostId = result.config.hostId
+                    pairingProgress = result
+                    version++
+                }
+                mdns.start()
+                supervisor.start(identity, result.config, storage.loadSyncCursor())
+            }
+        }
+    }
+
+    fun cancelPairing() {
+        pairingJob?.cancel()
+        pairingJob = null
+        pairingProgress = PairingProgress.Idle
+        settings.pairing.cancel()
+        version++
+    }
+
+    fun reconnectNow() {
+        supervisor.reconnectNow()
+        if (supervisor.isOnline()) {
+            viewModelScope.launch(Dispatchers.IO) { refreshAll() }
+        }
+    }
+
+    fun unpair() {
+        pairingJob?.cancel()
+        eventsPollJob?.cancel()
+        mdns.stop()
+        supervisor.unpair()
+        deviceIdentity?.close()
+        deviceIdentity = null
+        storage.destroyAll()
+        queuedCommands.clear()
+        pairedHostId = null
+        pairingProgress = PairingProgress.Idle
+        inbox.replaceCards(emptyList())
+        orc.replaceThreads(emptyList())
+        workflows.replace(emptyList())
+        settings.replaceDevices(emptyList())
+        quotaProjection = QuotaProjection(emptyList(), emptyList(), emptyList(), 0L)
+        diffPager = null
         bump()
     }
 
@@ -179,7 +489,332 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         return true
     }
 
+    // -------------------------------------------------------------------------
+    // Live session sync, offline queue draining & events.resume loop
+    // -------------------------------------------------------------------------
+
+    private suspend fun onSessionConnected(channel: LiveSessionChannel, offeredCursor: SyncCursor?) {
+        // 1. Drain any locally queued commands oldest-first, preserving commandId.
+        drainOfflineQueues()
+
+        // 2. Measure live RTT via remote.ping.
+        val pingStart = System.currentTimeMillis()
+        if (supervisor.call("remote.ping", "{}") is RpcCallResult.Ok) {
+            val rtt = (System.currentTimeMillis() - pingStart).coerceAtLeast(0L).toInt()
+            supervisor.updateLatency(rtt)
+        }
+
+        // 3. Initial full projection hydration.
+        refreshAll()
+
+        // 4. Sequential events.resume polling while this channel stays active.
+        eventsPollJob?.cancel()
+        eventsPollJob = viewModelScope.launch(Dispatchers.IO) {
+            var cursor = offeredCursor ?: supervisor.currentCursor()
+            while (isActive && !channel.isClosed) {
+                val params = DaemonProjections.eventsResumeParams(cursor?.storeId, cursor?.seq ?: 0L)
+                when (val res = supervisor.call("events.resume", params)) {
+                    is RpcCallResult.Ok -> {
+                        val page = DaemonProjections.parseEventsResume(res.result, cursor?.storeId.orEmpty())
+                        if (page != null) {
+                            val nextCursor = SyncCursor(page.storeId, page.seq)
+                            if (nextCursor != cursor && page.storeId.isNotBlank()) {
+                                cursor = nextCursor
+                                supervisor.updateCursor(nextCursor)
+                                storage.saveSyncCursor(nextCursor)
+                            }
+                            if (page.snapshot) {
+                                refreshAll()
+                            } else if (page.events.isNotEmpty()) {
+                                handleResumedEvents(page.events.map { it.type })
+                            }
+                        }
+                    }
+                    is RpcCallResult.SaqrError -> {
+                        if (res.terminal) break
+                    }
+                    is RpcCallResult.TransportFailed -> break
+                    is RpcCallResult.HeldByRelay -> Unit
+                }
+                delay(EVENTS_POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private suspend fun handleResumedEvents(types: List<String>) {
+        val prefixes = types.map { it.substringBefore('.').uppercase() }.toSet()
+        if (prefixes.any { it in setOf("TASK", "BOOKMARK", "DECISION", "LAWH") }) refreshInbox()
+        if (prefixes.any { it in setOf("THREAD", "SUBTHREAD", "ORC", "POLICY", "GOVERNANCE") }) refreshThreads()
+        if (prefixes.any { it in setOf("WORKFLOW", "WORKTREE", "CHECKPOINT") }) refreshWorkflows()
+        if (prefixes.any { it in setOf("PROVIDER", "QUOTA", "BUDGET") }) refreshQuotas()
+        if ("DEVICE" in prefixes) refreshDevices()
+    }
+
+    private suspend fun refreshAll() {
+        refreshInbox()
+        refreshThreads()
+        refreshWorkflows()
+        refreshQuotas()
+        refreshDevices()
+    }
+
+    private suspend fun refreshInbox() {
+        val res = supervisor.call("inbox.list", "{}")
+        if (res is RpcCallResult.Ok) {
+            val cards = DaemonProjections.parseInbox(res.result, System.currentTimeMillis())
+            withContext(Dispatchers.Main) {
+                inbox.replaceCards(cards)
+                bump()
+            }
+        }
+    }
+
+    private suspend fun refreshThreads() {
+        val res = supervisor.call("thread.list", "{}")
+        if (res is RpcCallResult.Ok) {
+            val list = DaemonProjections.parseThreadList(res.result, orc.threads)
+            withContext(Dispatchers.Main) {
+                orc.replaceThreads(list)
+                bump()
+            }
+            val selected = session.threadId
+            if (selected != null && list.any { it.id == selected }) {
+                refreshThreadDetail(selected)
+            }
+        }
+    }
+
+    private suspend fun refreshThreadDetail(threadId: String) {
+        val res = supervisor.call("thread.read", DaemonProjections.threadReadParams(threadId))
+        if (res is RpcCallResult.Ok) {
+            val merged = DaemonProjections.mergeThreadDetail(orc.threads, res.result)
+            withContext(Dispatchers.Main) {
+                orc.replaceThreads(merged)
+                bump()
+            }
+        }
+    }
+
+    private suspend fun refreshWorkflows() {
+        val res = supervisor.call("workflow.list", "{}")
+        if (res is RpcCallResult.Ok) {
+            val list = DaemonProjections.parseWorkflowList(res.result, workflows.workflows)
+            withContext(Dispatchers.Main) {
+                workflows.replace(list)
+                bump()
+            }
+            session.diff?.let { cur ->
+                if (list.any { it.id == cur.workflowId }) {
+                    loadWorkflowAndDiff(cur.workflowId, cur.turnId)
+                }
+            }
+        }
+    }
+
+    private suspend fun loadWorkflowAndDiff(workflowId: String, turnId: String) {
+        withContext(Dispatchers.Main) {
+            diffLoading = true
+            diffError = null
+            version++
+        }
+        val wfDetail = supervisor.call("workflow.read", DaemonProjections.workflowReadParams(workflowId))
+        if (wfDetail is RpcCallResult.Ok) {
+            val merged = DaemonProjections.mergeWorkflowDetail(workflows.workflows, wfDetail.result)
+            withContext(Dispatchers.Main) {
+                workflows.replace(merged)
+                bump()
+            }
+        }
+        val diffRes = supervisor.call("diff.read", DaemonProjections.diffReadParams(checkpointId = turnId))
+        when (diffRes) {
+            is RpcCallResult.Ok -> {
+                val parsed = DaemonProjections.parseDiffPage(workflowId, turnId, diffRes.result)
+                withContext(Dispatchers.Main) {
+                    diffLoading = false
+                    if (parsed != null) {
+                        diffPager = DiffPager(parsed.turnDiff) { _, _, fileId, cursor, _ ->
+                            if (cursor == null) {
+                                DaemonProjections.toHunkPage(parsed.hunksByFileId[fileId].orEmpty(), parsed.nextCursorJson)
+                            } else {
+                                HunkPage(emptyList(), 0, null)
+                            }
+                        }
+                        diffError = null
+                    } else {
+                        diffPager = null
+                    }
+                    version++
+                }
+            }
+            is RpcCallResult.SaqrError -> {
+                withContext(Dispatchers.Main) {
+                    diffLoading = false
+                    diffError = diffRes.code
+                    version++
+                }
+            }
+            is RpcCallResult.TransportFailed -> {
+                withContext(Dispatchers.Main) {
+                    diffLoading = false
+                    diffError = diffRes.reason
+                    version++
+                }
+            }
+            is RpcCallResult.HeldByRelay -> Unit
+        }
+    }
+
+    private suspend fun refreshQuotas() {
+        val res = supervisor.call("quota.read", "{}")
+        if (res is RpcCallResult.Ok) {
+            val parsed = DaemonProjections.parseQuotas(res.result)
+            withContext(Dispatchers.Main) {
+                quotaProjection = parsed
+                version++
+            }
+        }
+    }
+
+    private suspend fun refreshDevices() {
+        val res = supervisor.call("device.list", "{}")
+        if (res is RpcCallResult.Ok) {
+            val list = DaemonProjections.parseDevices(res.result, deviceIdentity?.deviceId)
+            withContext(Dispatchers.Main) {
+                settings.replaceDevices(list)
+                bump()
+            }
+        }
+    }
+
+    private suspend fun drainOfflineQueues() {
+        val orcPending = orc.queue.items.filter { it.state == QueueState.QueuedLocal }
+        for (item in orcPending) {
+            val cmd = queuedCommands[item.commandId] ?: OutgoingCommand(
+                commandId = item.commandId,
+                kind = item.kind,
+                payload = mapOf(
+                    "threadId" to item.targetKey.removePrefix("thread:"),
+                    "text" to item.text,
+                    "mode" to "queue",
+                ),
+            )
+            withContext(Dispatchers.Main) {
+                if (orc.queue.get(item.commandId)?.state == QueueState.QueuedLocal) {
+                    orc.replaceQueue(orc.queue.transition(item.commandId, QueueState.Sending))
+                    bump()
+                }
+            }
+            val outcome = gateway.sendAsync(cmd)
+            withContext(Dispatchers.Main) {
+                applyOrcQueueOutcome(item.commandId, outcome)
+                bump()
+            }
+            if (outcome is SendOutcome.Unreachable) break
+        }
+
+        val inboxPending = inbox.queue.items.filter { it.state == QueueState.QueuedLocal }
+        for (item in inboxPending) {
+            val cmd = queuedCommands[item.commandId] ?: continue
+            withContext(Dispatchers.Main) {
+                if (inbox.queue.get(item.commandId)?.state == QueueState.QueuedLocal) {
+                    inbox.replaceQueue(inbox.queue.transition(item.commandId, QueueState.Sending))
+                    bump()
+                }
+            }
+            val outcome = gateway.sendAsync(cmd)
+            withContext(Dispatchers.Main) {
+                applyInboxQueueOutcome(item.commandId, outcome)
+                bump()
+            }
+            if (outcome is SendOutcome.Unreachable) break
+        }
+    }
+
+    private fun applyOrcQueueOutcome(commandId: String, outcome: SendOutcome) {
+        val current = orc.queue.get(commandId) ?: return
+        if (current.state != QueueState.Sending) return
+        val next = when (outcome) {
+            is SendOutcome.Receipt -> {
+                queuedCommands.remove(commandId)
+                when (val r = outcome.receipt) {
+                    is CommandReceipt.Applied -> orc.queue.transition(commandId, QueueState.Acked, receiptId = r.receiptId)
+                    is CommandReceipt.Accepted -> orc.queue.transition(commandId, QueueState.Delivered, receiptId = r.receiptId)
+                    is CommandReceipt.Conflict -> orc.queue.transition(
+                        commandId,
+                        QueueState.Failed,
+                        QueueFailure(QueueFailureCode.Conflict, r.reason, retryable = false, r.resolvedBy?.wire, r.resolvedAtMs),
+                    )
+                    is CommandReceipt.Rejected -> orc.queue.transition(
+                        commandId,
+                        QueueState.Failed,
+                        QueueFailure(QueueFailureCode.Rejected, r.reason, retryable = false),
+                    )
+                }
+            }
+            is SendOutcome.Held -> orc.queue.markHeld(commandId)
+            is SendOutcome.Unreachable -> orc.queue.transition(commandId, QueueState.QueuedLocal)
+        }
+        orc.replaceQueue(next)
+    }
+
+    private fun applyInboxQueueOutcome(commandId: String, outcome: SendOutcome) {
+        val current = inbox.queue.get(commandId) ?: return
+        if (current.state != QueueState.Sending) return
+        val next = when (outcome) {
+            is SendOutcome.Receipt -> {
+                queuedCommands.remove(commandId)
+                when (val r = outcome.receipt) {
+                    is CommandReceipt.Applied -> inbox.queue.transition(commandId, QueueState.Acked, receiptId = r.receiptId)
+                    is CommandReceipt.Accepted -> inbox.queue.transition(commandId, QueueState.Delivered, receiptId = r.receiptId)
+                    is CommandReceipt.Conflict -> inbox.queue.transition(
+                        commandId,
+                        QueueState.Failed,
+                        QueueFailure(QueueFailureCode.Conflict, r.reason, retryable = false, r.resolvedBy?.wire, r.resolvedAtMs),
+                    )
+                    is CommandReceipt.Rejected -> inbox.queue.transition(
+                        commandId,
+                        QueueState.Failed,
+                        QueueFailure(QueueFailureCode.Rejected, r.reason, retryable = false),
+                    )
+                }
+            }
+            is SendOutcome.Held -> inbox.queue.transition(commandId, QueueState.QueuedLocal)
+            is SendOutcome.Unreachable -> inbox.queue.transition(commandId, QueueState.QueuedLocal)
+        }
+        inbox.replaceQueue(next)
+    }
+
+    private fun onSealedReceipt(receiptJson: String) {
+        val obj = runCatching { json.parseToJsonElement(receiptJson).jsonObject }.getOrNull() ?: return
+        val commandId = obj["commandId"]?.jsonPrimitive?.content ?: return
+        val status = obj["status"]?.jsonPrimitive?.content ?: "committed"
+        viewModelScope.launch(Dispatchers.Main) {
+            val item = orc.queue.get(commandId) ?: return@launch
+            if (item.state == QueueState.Sending || item.state == QueueState.Delivered) {
+                val updated = if (status == "committed" || status == "applied") {
+                    orc.queue.transition(commandId, QueueState.Acked, receiptId = commandId)
+                } else {
+                    orc.queue.transition(commandId, QueueState.Failed, QueueFailure(QueueFailureCode.Rejected, status, retryable = false))
+                }
+                orc.replaceQueue(updated)
+                queuedCommands.remove(commandId)
+                bump()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        pairingJob?.cancel()
+        eventsPollJob?.cancel()
+        mdns.stop()
+        supervisor.stop()
+        deviceIdentity?.close()
+    }
+
     private companion object {
+        const val EVENTS_POLL_INTERVAL_MS = 2_500L
+
         fun onDeviceSpeech(app: Application): Boolean =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SpeechRecognizer.isOnDeviceRecognitionAvailable(app)
     }

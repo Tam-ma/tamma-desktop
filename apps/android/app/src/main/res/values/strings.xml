@@ -57,6 +57,21 @@
     <string name="settings_privacy">Relay privacy statement</string>
     <string name="settings_dynamic_color">Material You colours</string>
     <string name="settings_sas_prompt">Type the code shown on your desktop</string>
+    <string name="settings_reconnect">Reconnect / Sync now</string>
+    <string name="settings_unpair">Unpair workstation</string>
+    <string name="pairing_scan_button">Scan pairing QR</string>
+    <string name="pairing_scan_title">Scan desktop pairing QR</string>
+    <string name="pairing_camera_permission_hint">Grant camera permission to scan the QR code, or paste the pairing URI below.</string>
+    <string name="pairing_manual_label">Pairing URI</string>
+    <string name="pairing_connect_button">Pair</string>
+    <string name="pairing_sas_instruction">Confirm this code matches Tamma Desktop and click Approve.</string>
+    <string name="pairing_awaiting_approval">Waiting for desktop approval…</string>
+    <string name="pairing_retry">Try again</string>
+    <string name="workflows_empty">No workflows running</string>
+    <string name="workflows_offline">Connect a workstation to view workflows.</string>
+    <string name="orc_empty">No orchestrator threads yet</string>
+    <string name="orc_offline">Connect a workstation to message orc.</string>
+    <string name="quotas_empty">No provider accounts configured on the workstation.</string>
 
     <string name="detail_placeholder">Select an item</string>
     <string name="reading_room_open_link">Open this link outside Tamma?</string>
