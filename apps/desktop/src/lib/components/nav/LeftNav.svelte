@@ -28,15 +28,6 @@
   const inSettings = $derived(ui.view === "config" || ui.view === "preferences");
   const utilities = $derived<Utility[]>([
     {
-      id: "providers-settings",
-      label: "Providers",
-      title: "The AI accounts Tamma works through",
-      icon: "cpu",
-      badge: 0,
-      active: inSettings && ui.settingsSection === "providers",
-      onClick: () => ui.openSettings("providers"),
-    },
-    {
       id: "usage",
       label: "Usage",
       title: `Usage & Limits · ${SHORTCUT_LABELS.openUsage}`,
@@ -66,11 +57,11 @@
     {
       id: "settings",
       label: "Settings",
-      title: "Settings",
+      title: "Settings · providers, git, agents, appearance and more",
       icon: "settings",
       badge: daemon.pendingProposals.length,
-      active: inSettings && ui.settingsSection !== "providers",
-      onClick: () => ui.openSettings("general"),
+      active: inSettings,
+      onClick: () => (inSettings ? ui.closeView() : ui.showSettings(ui.settingsSection, ui.settingsPage)),
     },
   ]);
   // Traffic lights sit at the physical top-left: over this header only when the

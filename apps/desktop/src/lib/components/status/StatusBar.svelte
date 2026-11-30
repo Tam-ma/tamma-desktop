@@ -101,7 +101,7 @@
       data-testid="tamma-ai-pill"
       data-mode={tammaAi.status.mode}
       aria-label={i18n.t("tammaAi.pill.label", { mode: aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free") })}
-      onclick={() => ui.openSettings("tamma-ai")}
+      onclick={() => ui.showSettings("tamma-ai")}
     >
       <Icon name="sparkles" size={13} />{aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free")}
     </button>

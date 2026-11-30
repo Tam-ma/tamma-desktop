@@ -29,6 +29,11 @@
   import QrCodeSvg from "./devices/QrCodeSvg.svelte";
   import RevokeDeviceDialog from "./devices/RevokeDeviceDialog.svelte";
 
+  // Settings splits this panel across two pages; without `page` everything shows, as before.
+  let { page = undefined }: { page?: "devices" | "connection" } = $props();
+  const showDevices = $derived(page === undefined || page === "devices");
+  const showConnection = $derived(page === undefined || page === "connection");
+
   const DEFAULT_RELAY_URL_PLACEHOLDER = "https://tamma-relay.tamma.workers.dev";
 
   let loading = $state(false);
@@ -261,7 +266,7 @@
   }
 </script>
 
-<div class="mx-auto flex max-w-3xl flex-col gap-6 p-5" data-testid="devices-settings">
+<div class="mx-auto flex max-w-3xl flex-col gap-6 {page === undefined ? 'p-5' : 'px-6 pb-6'}" data-testid="devices-settings" data-page={page}>
   <!-- Header -->
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
@@ -335,7 +340,7 @@
   {/if}
 
   <!-- Pending pairing approval queue (SAS verification) -->
-  {#if pendingPairings.length > 0}
+  {#if showDevices && pendingPairings.length > 0}
     <section class="space-y-2.5" aria-labelledby="devices-pending-heading" data-testid="pending-pairings-section">
       <div class="flex items-center justify-between px-1">
         <h3 id="devices-pending-heading" class="flex items-center gap-2 text-sm font-semibold text-fg">
@@ -427,7 +432,7 @@
   {/if}
 
   <!-- Active "Pair a phone" QR panel -->
-  {#if invitation}
+  {#if showDevices && invitation}
     <section class="space-y-2.5" aria-labelledby="devices-pair-heading" data-testid="pairing-qr-section">
       <div class="flex items-center justify-between px-1">
         <h3 id="devices-pair-heading" class="text-sm font-semibold text-fg">{i18n.t("devices.pair.heading")}</h3>
@@ -507,6 +512,7 @@
   {/if}
 
   <!-- Access & transport settings (grouped section, T3 Code style) -->
+  {#if showConnection}
   <section class="space-y-2.5" aria-labelledby="devices-transport-heading" data-testid="devices-transport-section">
     <div class="flex flex-wrap items-center justify-between gap-2 px-1">
       <h3 id="devices-transport-heading" class="text-sm font-semibold text-fg">
@@ -583,8 +589,10 @@
       <p class="px-1 text-xs text-danger" role="alert" data-testid="devices-transport-error">{settingError}</p>
     {/if}
   </section>
+  {/if}
 
   <!-- Paired devices list -->
+  {#if showDevices}
   <section class="space-y-2.5" aria-labelledby="devices-list-heading" data-testid="paired-devices-section">
     <div class="flex items-center justify-between px-1">
       <h3 id="devices-list-heading" class="text-sm font-semibold text-fg">
@@ -690,6 +698,7 @@
       </details>
     {/if}
   </section>
+  {/if}
 
   <RevokeDeviceDialog
     bind:device={revokeTarget}

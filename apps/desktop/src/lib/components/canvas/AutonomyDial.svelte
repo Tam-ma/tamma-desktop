@@ -17,6 +17,11 @@
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
+  // Mounted in the status bar (quick control) and in Settings → Agents → Autonomy.
+  // Both read and write the same committed value; only the popover's open flag differs.
+  let { surface = "status-bar" }: { surface?: "status-bar" | "settings" } = $props();
+  let settingsOpen = $state(false);
+
   let draft = $state<number | null>(null);
   let pending = $state<number | null>(null);
   let typed = $state("");
@@ -46,7 +51,7 @@
     }
     pending = v;
     try {
-      const receipt = await daemon.setAutonomy(v, "status-bar");
+      const receipt = await daemon.setAutonomy(v, surface);
       if (receipt.state !== "committed") {
         error = receipt.reason ?? i18n.t("dial.notCommitted");
         announcer.announce("error", { message: error });
@@ -94,12 +99,12 @@
   }
 </script>
 
-<Popover.Root bind:open={ui.dialOpen}>
+<Popover.Root bind:open={() => (surface === "settings" ? settingsOpen : ui.dialOpen), (v) => (surface === "settings" ? (settingsOpen = v) : (ui.dialOpen = v))}>
   <Popover.Trigger
     class="flex h-6 items-center gap-1.5 rounded-control px-2 text-xs transition-colors hover:bg-hover data-[state=open]:bg-active"
     aria-label={i18n.t("dial.trigger", { value: committed })}
     title={i18n.t("dial.help")}
-    data-testid="dial-trigger"
+    data-testid={surface === "settings" ? "settings-dial-trigger" : "dial-trigger"}
   >
     <Icon name="sliders" size={13} class="text-muted" />
     <span class="text-muted">{i18n.t("dial.short")}</span>
@@ -110,7 +115,7 @@
     {#if pending !== null}<span class="text-2xs text-warn">{i18n.t("dial.pending")}</span>{/if}
   </Popover.Trigger>
   <Popover.Portal>
-    <Popover.Content side="top" sideOffset={8} align="start" class="z-50 w-[22rem] pop-surface p-4 text-xs" data-testid="dial-popover">
+    <Popover.Content side={surface === "settings" ? "bottom" : "top"} sideOffset={8} align="start" class="z-50 w-[22rem] pop-surface p-4 text-xs" data-testid={surface === "settings" ? "settings-dial-popover" : "dial-popover"}>
       <div class="flex items-baseline justify-between">
         <span class="text-sm font-semibold">{i18n.t("dial.title")}</span>
         <span class="font-mono text-2xl font-semibold tabular-nums">{shown}</span>
@@ -184,6 +189,9 @@
         </ol>
       {/if}
       {#if error}<p class="mt-2 text-danger" role="alert">{error}</p>{/if}
+      {#if surface !== "settings"}
+        <button type="button" class="btn btn-sm btn-ghost mt-1" data-testid="dial-open-settings" onclick={() => { ui.dialOpen = false; ui.showSettings("agents", "autonomy"); }}><Icon name="settings" size={13} />Open in Settings</button>
+      {/if}
     </Popover.Content>
   </Popover.Portal>
 </Popover.Root>

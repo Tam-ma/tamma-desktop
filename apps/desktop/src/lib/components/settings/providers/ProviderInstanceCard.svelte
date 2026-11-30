@@ -160,6 +160,9 @@
         : [...modelPrefs.favoriteModels, slug],
     });
   }
+
+  /** Which half of the account editor is showing. */
+  let editorTab = $state<"account" | "models">("account");
 </script>
 
 {#if mode === "list"}
@@ -283,6 +286,15 @@
       <div class="bg-danger/10 px-4 py-2 text-xs text-danger" role="alert">{sectionError}</div>
     {/if}
 
+    <!-- One account, two short pages instead of one long form. -->
+    <div class="px-4 py-2.5">
+      <div class="seg" role="tablist" aria-label="{instance.displayName} settings">
+        <button type="button" role="tab" aria-selected={editorTab === "account"} data-testid="provider-tab-account" onclick={() => (editorTab = "account")}>Sign-in</button>
+        <button type="button" role="tab" aria-selected={editorTab === "models"} data-testid="provider-tab-models" onclick={() => (editorTab = "models")}>Models <span class="ms-1 text-faint tabular-nums">{instance.models.length}</span></button>
+      </div>
+    </div>
+
+    {#if editorTab === "account"}
     <!-- Identity: Accent color + Display name + Enabled -->
     <div class="flex flex-wrap items-end gap-3 p-4">
       <div class="flex flex-col gap-1">
@@ -411,6 +423,7 @@
 
     </div>
 
+    {:else}
     <!-- Models -->
     <div class="flex flex-col gap-2 p-4">
       <p class="text-xs font-medium text-fg">Models</p>
@@ -431,5 +444,6 @@
         onModelOrderChange={(next) => onModelPrefsChange({ modelOrder: next })}
       />
     </div>
+    {/if}
   </article>
 {/if}

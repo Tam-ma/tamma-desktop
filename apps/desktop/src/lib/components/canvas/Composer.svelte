@@ -183,7 +183,7 @@
           class="flex h-7 max-w-48 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg"
           title="The AI account Tamma is using. Click to manage providers."
           data-testid="composer-provider"
-          onclick={() => ui.openSettings("providers")}
+          onclick={() => ui.showSettings("providers", "accounts")}
         >
           <Icon name="cpu" size={13} class="shrink-0" /><span class="truncate">{providerLabel || "Choose a provider"}</span>
         </button>

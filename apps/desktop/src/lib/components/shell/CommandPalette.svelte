@@ -7,6 +7,7 @@
   import { isHandoffId } from "../../shell/handoff";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
+  import { SETTINGS_SECTIONS } from "../../settings/pages";
   import { VERBOSITIES, announcer } from "../../a11y/announcer.svelte";
   import { i18n, LOCALES } from "../../i18n/i18n.svelte";
   import { reversible } from "../../reversible/actions.svelte";
@@ -22,12 +23,23 @@
     group: string;
     label: string;
     hint?: string | undefined;
+    /** Extra words the fuzzy search may match (not shown). */
+    keywords?: string | undefined;
     run: () => void;
   }
 
   const items = $derived.by((): PaletteItem[] => {
     const out: PaletteItem[] = [
-      { id: "check-updates", group: "Settings", label: i18n.t("updates.check"), run: () => { ui.openSettings("general"); void updates.check(); } },
+      { id: "check-updates", group: "Settings", label: i18n.t("updates.check"), run: () => { ui.showSettings("updates"); void updates.check(); } },
+      // Every Settings page is reachable by name; the list comes from the same map as the Settings sidebar.
+      ...SETTINGS_SECTIONS.flatMap((s) => s.pages.map((p) => ({
+        id: `settings-${s.id}-${p.id}`,
+        group: "Settings",
+        label: s.pages.length > 1 ? `Settings · ${s.label} · ${p.label}` : `Settings · ${s.label}`,
+        keywords: p.keywords,
+        run: () => ui.showSettings(s.id, p.id),
+      }))),
+      { id: "pair-phone", group: "Settings", label: i18n.t("devices.palette"), run: () => ui.showSettings("devices", "devices") },
       { id: "left", group: "Layout", label: "Show or hide the sidebar", hint: key("toggleLeft"), run: () => ui.toggleLeft() },
       { id: "dock", group: "Layout", label: "Show or hide the sub-agent panel", hint: key("toggleDock"), run: () => ui.toggleDock() },
       { id: "right", group: "Layout", label: "Show or hide the side panel", hint: key("toggleRight"), run: () => ui.toggleRight() },
@@ -36,13 +48,8 @@
       { id: "browser", group: "Panes", label: "Open browser preview", run: () => ui.openRight("browser") },
       { id: "sim", group: "Panes", label: "Open simulator", run: () => ui.openRight("simulator") },
       { id: "diff", group: "Panes", label: "Open diff / PR", run: () => ui.openRight("diff") },
-      { id: "settings-providers", group: "Settings", label: "Providers · Add or configure AI accounts", run: () => ui.openSettings("providers") },
-      { id: "settings-devices", group: "Settings", label: i18n.t("devices.palette"), run: () => ui.openSettings("devices") },
-      { id: "config", group: "Settings", label: "Settings · Models and routing", run: () => ui.openSettings("routing") },
       { id: "providers", group: "Views", label: "Usage & Limits", hint: key("openUsage"), run: () => ui.openUsage("usage") },
       { id: "usage-card", group: "Views", label: "Show usage limits in the chat", run: () => (ui.usageCard = true) },
-      { id: "keybindings", group: "Settings", label: "Settings · Keybindings…", run: () => ui.openSettings("keybindings") },
-      { id: "settings-tamma-ai", group: "Settings", label: "Settings · Tamma AI (optional)", run: () => ui.openSettings("tamma-ai") },
       { id: "limits", group: "Views", label: "Usage & Limits · Limits tab", run: () => ui.openUsage("limits") },
       { id: "dock-terminal", group: "Panes", label: "Open the terminal panel", run: () => { if (ui.settingsOpen) ui.closeView(); ui.setDockPanel("terminal"); if (!ui.showDock) ui.toggleDock(); } },
       { id: "dock-tree", group: "Panes", label: "Open the thread tree", run: () => { if (ui.settingsOpen) ui.closeView(); ui.setDockPanel("tree"); if (!ui.showDock) ui.toggleDock(); } },
@@ -52,9 +59,7 @@
       { id: "inbox", group: "Views", label: "Decisions waiting for you", run: () => ui.openView("inbox") },
       { id: "orc", group: "Views", label: "Back to chat", run: () => ui.closeView() },
       { id: "welcome", group: "Views", label: i18n.t("palette.welcome"), run: () => ui.openView("welcome") },
-      { id: "connectors", group: "Views", label: i18n.t("palette.connectors"), run: () => ui.openView("connectors") },
       { id: "lineage", group: "Views", label: i18n.t("palette.lineage"), run: () => ui.openView("lineage") },
-      { id: "preferences", group: "Settings", label: i18n.t("palette.preferences"), run: () => ui.openView("preferences") },
       { id: "dial", group: "Settings", label: i18n.t("palette.dial"), hint: key("openDial"), run: () => (ui.dialOpen = true) },
       { id: "history", group: "Settings", label: i18n.t("palette.history"), run: () => (reversible.historyOpen = true) },
       ...LOCALES.map((l) => ({ id: `lang-${l}`, group: "Settings", label: i18n.t("palette.language", { lang: i18n.t(`prefs.lang.${l}`) }), hint: i18n.locale === l ? "current" : undefined, run: () => i18n.setLocale(l) })),
@@ -81,6 +86,13 @@
 
   const groups = $derived([...new Set(items.map((i) => i.group))]);
 
+  /** A whole typed word that starts one of an item's keywords ranks it just below a label match. */
+  function keywordScore(search: string, keywords: string[] | undefined): number {
+    const words = search.trim().toLowerCase().split(/\s+/).filter((w) => w.length >= 3);
+    if (!keywords?.length || words.length === 0) return 0;
+    return words.every((w) => keywords.some((k) => k.startsWith(w))) ? 0.4 : 0;
+  }
+
   function run(item: PaletteItem): void {
     ui.paletteOpen = false;
     item.run();
@@ -97,7 +109,7 @@
       }}
       class="pop-surface fixed top-[14%] left-1/2 z-50 w-[560px] max-w-[90vw] -translate-x-1/2 overflow-hidden">
       <Dialog.Title class="sr-only">Command palette</Dialog.Title>
-      <Command.Root class="flex flex-col" label="Command palette" filter={(value, search) => fuzzyScore(search, value)}>
+      <Command.Root class="flex flex-col" label="Command palette" filter={(value, search, keywords) => Math.max(fuzzyScore(search, value), keywordScore(search, keywords))}>
         <Command.Input class="h-11 border-b border-line bg-transparent px-4 text-sm outline-none placeholder:text-faint" placeholder="Type a command, project or setting…" />
         <Command.List class="max-h-[22rem] overflow-y-auto p-1.5">
           <Command.Viewport>
@@ -107,7 +119,7 @@
                 <Command.GroupHeading class="px-2.5 pt-2.5 pb-1 text-xs font-medium text-faint">{group}</Command.GroupHeading>
                 <Command.GroupItems>
                   {#each items.filter((i) => i.group === group) as item (item.id)}
-                    <Command.Item value={`${group} ${item.label}`} onSelect={() => run(item)} class="flex h-8 cursor-default items-center rounded-control px-2.5 text-[13px] data-selected:bg-active">
+                    <Command.Item value={`${group} ${item.label}`} keywords={item.keywords?.split(" ") ?? []} onSelect={() => run(item)} class="flex h-8 cursor-default items-center rounded-control px-2.5 text-[13px] data-selected:bg-active">
                       <span>{item.label}</span>
                       {#if item.hint}<span class="ms-auto ps-3 font-mono text-2xs text-faint">{item.hint}</span>{/if}
                     </Command.Item>

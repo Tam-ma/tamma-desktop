@@ -6,6 +6,7 @@ import { mount } from "svelte";
 import App from "../../App.svelte";
 import "../../app.css";
 import { i18n } from "../../lib/i18n/i18n.svelte";
+import { SETTINGS_SECTIONS } from "../../lib/settings/pages";
 import { daemon } from "../../lib/stores/daemon.svelte";
 import type { ChromePlatform, WindowController } from "../../lib/shell/window-chrome.svelte";
 import { ui, type SettingsSection, type ThemePref } from "../../lib/stores/ui.svelte";
@@ -44,7 +45,13 @@ mount(App, {
 });
 
 function applyScene(): void {
-  if (scene.startsWith("settings-")) ui.openSettings(scene.slice("settings-".length) as SettingsSection);
+  if (scene.startsWith("settings-")) {
+    // settings-<section> or settings-<section>-<page>, e.g. settings-providers-fallback.
+    const rest = scene.slice("settings-".length);
+    const section = SETTINGS_SECTIONS.find((s) => rest === s.id || rest.startsWith(`${s.id}-`));
+    if (section) ui.showSettings(section.id, rest.slice(section.id.length + 1) || undefined);
+    else ui.showSettings(rest as SettingsSection);
+  }
   else if (scene === "palette") ui.paletteOpen = true;
   else if (scene === "usage") ui.openUsage("limits");
   else if (scene === "welcome") ui.openView("welcome");

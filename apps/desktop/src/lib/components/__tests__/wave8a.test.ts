@@ -203,7 +203,7 @@ describe("Wave 8A — Quiet Studio, Usage & Limits, D5-4 / D5-5 / D9-4", () => {
     await userEvent.click(within(astra).getByRole("button", { name: /^Cancel Rust shell/ }));
     await waitFor(() => expect(within(tree).getAllByTestId("tree-node").find((n) => n.dataset["thread"] === "th-astra")).toHaveTextContent("cancelled"));
 
-    ui.openView("config");
+    ui.showSettings("advanced", "layers");
     const layers = await screen.findByTestId("config-layers");
     await waitFor(() => expect(within(layers).getAllByTestId("provenance-badge").some((b) => b.textContent !== "unset")).toBe(true));
     const dry = screen.getByTestId("dry-run");

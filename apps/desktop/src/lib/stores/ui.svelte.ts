@@ -8,13 +8,16 @@ import type { HandoffReceipt } from "../shell/handoff";
 import type { PolicyChange } from "../ipc/types";
 import type { RightTab } from "./reducer";
 
+import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
+
 export type DockMode = "open" | "collapsed" | "maximized";
 export type DockPanel = "threads" | "terminal" | "tree";
 export type ThemePref = "system" | "dark" | "light" | "high-contrast";
 export type ResolvedTheme = "dark" | "light" | "high-contrast";
 export type UsageTab = "usage" | "limits";
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
-export type SettingsSection = "projects" | "devices" | "notifications" | "about" | "providers" | "routing" | "general" | "keybindings" | "connectors" | "tamma-ai";
+/** A Settings section: the two-level map's ids, plus the older ids that still resolve to a page. */
+export type SettingsSection = SettingsSectionId | LegacySettingsSection;
 
 export const LAYOUT_STORAGE_KEY = "tamma.desktop.layout.v1";
 
@@ -124,7 +127,9 @@ export class UiStore {
   lineageDocument = $state<string | null>(null);
   quitCount = $state<number | null>(null);
   view = $state<GlobalView>("orc");
-  settingsSection = $state<SettingsSection>("providers");
+  /** The open Settings section and page (docs/design/DESKTOP-VISUAL-SYSTEM.md §5.5). */
+  settingsSection = $state<SettingsSectionId>("providers");
+  settingsPage = $state<string>("accounts");
   /** Non-null when a `tamma://pair` deep link (or explicit action) asked to start/focus phone pairing. */
   pairingLaunch = $state<{ sessionId: string | null; nonce: number } | null>(null);
   private pairingNonce = 0;
@@ -314,33 +319,48 @@ export class UiStore {
 
   /** Open a global view; selecting the active one again returns to orc. */
   openView(view: GlobalView): void {
+    // Configuration lives in Settings only: the old standalone views are pages there now.
+    if (view === "config") return this.openSettings("advanced");
+    if (view === "preferences") return this.openSettings("appearance");
+    if (view === "keybindings") return this.openSettings("keybindings");
+    if (view === "connectors") return this.openSettings("connectors");
     if (this.view === view && view !== "orc") {
       this.view = "orc";
       return;
     }
-    if (view === "config") this.settingsSection = "routing";
-    else if (view === "preferences") this.settingsSection = "general";
     this.view = view;
   }
 
-  /** Open the unified Settings hub directly to a specific section. */
-  openSettings(section: SettingsSection = "providers"): void {
-    if ((this.view === "preferences" || this.view === "config") && this.settingsSection === section) {
+  /**
+   * Open Settings at a section (and optionally one of its pages). Asking for the
+   * page that is already showing closes Settings, so launchers work as toggles.
+   */
+  openSettings(section: SettingsSection = "providers", page?: string): void {
+    const target = resolveSettingsTarget(section, page);
+    if (this.settingsOpen && this.settingsSection === target.section && (page === undefined || this.settingsPage === target.page)) {
       this.view = "orc";
       return;
     }
-    this.settingsSection = section;
-    this.view = section === "routing" ? "config" : "preferences";
+    this.showSettings(section, page);
   }
 
-  setSettingsSection(section: SettingsSection): void {
-    this.settingsSection = section;
+  /** Go to a Settings page without the toggle behaviour (navigation inside Settings, deep links). */
+  showSettings(section: SettingsSection, page?: string): void {
+    const target = resolveSettingsTarget(section, page);
+    this.settingsSection = target.section;
+    this.settingsPage = target.page;
+    this.view = "preferences";
+  }
+
+  setSettingsSection(section: SettingsSection, page?: string): void {
+    const target = resolveSettingsTarget(section, page);
+    this.settingsSection = target.section;
+    this.settingsPage = target.page;
   }
 
   /** Navigate directly to Settings → Devices and trigger the phone-pairing flow (never toggles closed). */
   openPairing(sessionId?: string | null): void {
-    this.settingsSection = "devices";
-    this.view = "preferences";
+    this.showSettings("devices", "devices");
     this.pairingNonce += 1;
     this.pairingLaunch = { sessionId: sessionId ?? null, nonce: this.pairingNonce };
   }

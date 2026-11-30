@@ -1,58 +1,73 @@
+<!--
+  Settings: the single home for every configuration surface (visual system
+  §5.5). A two-level list on the left (section → page) and one short page on
+  the right; the map lives in `lib/settings/pages.ts`.
+
+  This file only decides which existing panel a page mounts. The panels keep
+  their own logic; the larger ones take a `page` prop so they render one part
+  at a time instead of one long scroll.
+-->
 <script lang="ts">
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
-  import UpdatesPanel from "./UpdatesPanel.svelte";
-  import ProjectsSection from "./ProjectsSection.svelte";
+  import { SETTINGS_SECTIONS, searchSettings, settingsSection, type SettingsSectionDef, type SettingsSectionId } from "../../settings/pages";
   import { daemon } from "../../stores/daemon.svelte";
-  import { ui, type SettingsSection } from "../../stores/ui.svelte";
-  import Icon, { type IconName } from "../primitives/Icon.svelte";
+  import { ui } from "../../stores/ui.svelte";
+  import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import ConnectorsView from "../connectors/ConnectorsView.svelte";
   import PreferencesView from "../prefs/PreferencesView.svelte";
   import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
+  import Icon from "../primitives/Icon.svelte";
+  import AgentsMessagingSection from "../views/AgentsMessagingSection.svelte";
   import ConfigStudio from "../views/ConfigStudio.svelte";
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
+  import ProjectsSection from "./ProjectsSection.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
+  import UpdatesPanel from "./UpdatesPanel.svelte";
 
-  interface NavItem {
-    id: SettingsSection;
-    label: string;
-    icon: IconName;
-    keywords: string;
-  }
+  /** Pages served by the configuration studio; one instance renders them all, so its draft carries across. */
+  const STUDIO_PAGES = {
+    "providers/fallback": "fallback",
+    "providers/task-models": "task-models",
+    "providers/roles": "roles",
+    "agents/approvals": "approvals",
+    "advanced/presets": "presets",
+    "advanced/file": "file",
+    "advanced/layers": "layers",
+    "advanced/assistant": "assistant",
+  } as const;
+  type StudioKey = keyof typeof STUDIO_PAGES;
 
-  interface NavGroup {
-    heading: string;
-    items: NavItem[];
-  }
+  /** Panels that already carry their own title row; Settings adds only the breadcrumb above them. */
+  const OWN_HEADING = new Set(["providers/accounts", "devices/devices", "devices/connection"]);
+  /** How wide the page's own layout is, so the heading lines up with it. */
+  const WIDTH: Partial<Record<SettingsSectionId, string>> = {
+    providers: "max-w-5xl",
+    connectors: "max-w-5xl",
+    advanced: "max-w-5xl",
+    devices: "max-w-3xl",
+    keybindings: "max-w-2xl",
+  };
+  const GROUPS = ["Work", "App", "Advanced"] as const;
 
   let query = $state("");
 
-  const groups = $derived<NavGroup[]>([
-    {
-      heading: "General",
-      items: [
-        { id: "providers", label: "Providers", icon: "cpu", keywords: "subscriptions claude code codex gemini cli local models" },
-        { id: "general", label: "General & Appearance", icon: "sun", keywords: "updates appearance theme dark light high contrast language locale close background quit" },
-        { id: "projects", label: "Projects", icon: "branch", keywords: "repositories git branches workspace worktrees" },
-        { id: "devices", label: i18n.t("devices.nav"), icon: "smartphone", keywords: "mobile phone companion qr pair remote lan relay saqr" },
-        { id: "notifications", label: "Notifications", icon: "message", keywords: "announcements screen reader verbosity accessibility" },
-        { id: "routing", label: "Advanced", icon: "sliders", keywords: "models routing configuration presets failover autonomy toml roles" },
-        { id: "about", label: "About", icon: "info", keywords: "desktop version daemon tammad" },
-      ],
-    },
-    {
-      heading: "Tools",
-      items: [
-        { id: "keybindings", label: "Keyboard shortcuts", icon: "command", keywords: "keybindings shortcuts hotkeys keyboard" },
-        { id: "connectors", label: "Connectors", icon: "branch", keywords: "github gitlab gitea linear jira sync stacks publish" },
-      ],
-    },
-    {
-      heading: "Account",
-      items: [{ id: "tamma-ai", label: "Tamma AI", icon: "sparkles", keywords: "account sign in cloud workflow" }],
-    },
-  ]);
+  const section = $derived(settingsSection(ui.settingsSection));
+  const page = $derived(section.pages.find((p) => p.id === ui.settingsPage) ?? section.pages[0]!);
+  const key = $derived(`${section.id}/${page.id}`);
+  const studioPage = $derived(key in STUDIO_PAGES ? STUDIO_PAGES[key as StudioKey] : undefined);
+  const width = $derived(studioPage ? "max-w-5xl" : (WIDTH[section.id] ?? "max-w-[44rem]"));
+  const hits = $derived(searchSettings(query));
+
+  function go(target: { section: SettingsSectionId; page?: string }): void {
+    ui.setSettingsSection(target.section, target.page);
+  }
+
+  function pick(target: { section: SettingsSectionId; page: string }): void {
+    go(target);
+    query = "";
+  }
 
   function moveFocus(event: KeyboardEvent): void {
     if (event.altKey || event.ctrlKey || event.metaKey || !(event.currentTarget instanceof HTMLButtonElement)) return;
@@ -70,96 +85,163 @@
     buttons[next]?.focus();
   }
 
-  const filteredGroups = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return groups;
-    return groups
-      .map((g) => ({
-        ...g,
-        items: g.items.filter((i) => i.label.toLowerCase().includes(q) || i.keywords.includes(q)),
-      }))
-      .filter((g) => g.items.length > 0);
-  });
+  const inGroup = (group: (typeof GROUPS)[number]): SettingsSectionDef[] => SETTINGS_SECTIONS.filter((s) => s.group === group);
 </script>
 
 <div class="flex h-full min-h-0" data-testid="settings-hub">
-  <aside class="flex w-52 shrink-0 flex-col border-e border-line bg-chrome p-2.5" aria-label="Settings sections">
-    <div class="relative mb-3">
+  <aside class="flex w-56 shrink-0 flex-col border-e border-line bg-chrome p-2.5" aria-label="Settings sections">
+    <div class="relative mb-2">
       <Icon name="search" size={13} class="pointer-events-none absolute top-1/2 start-2.5 -translate-y-1/2 text-faint" />
       <input
         type="search"
         class="field !h-8 !ps-8 text-xs"
-        placeholder="Filter settings…"
-        aria-label="Filter settings"
+        placeholder="Search settings…"
+        aria-label="Search settings"
         bind:value={query}
         data-testid="settings-search"
       />
     </div>
 
-    <nav class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto" aria-label="Settings navigation">
-      {#each filteredGroups as group (group.heading)}
-        <div class="flex flex-col gap-px">
-          <p class="eyebrow flex h-7 items-center px-2">{group.heading}</p>
-          {#each group.items as item (item.id)}
-            {@const active = ui.settingsSection === item.id}
+    <nav class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto" aria-label="Settings navigation">
+      {#if query.trim()}
+        <!-- Search jumps straight to a page. -->
+        <div class="flex flex-col gap-px" data-testid="settings-search-results">
+          {#each hits as hit (`${hit.section}/${hit.page}`)}
             <button
               type="button"
-              class="nav-row"
+              class="nav-row !h-auto min-h-8 flex-col !items-start !gap-0 py-1"
               onkeydown={moveFocus}
-              aria-current={active ? "page" : undefined}
-              data-testid="settings-nav-{item.id}"
-              onclick={() => ui.setSettingsSection(item.id)}
+              data-testid="settings-hit-{hit.section}-{hit.page}"
+              onclick={() => pick(hit)}
             >
-              <Icon name={item.icon} size={15} stroke={1.75} class="shrink-0" />
-              <span class="min-w-0 flex-1 truncate">{item.label}</span>
-              {#if item.id === "devices" && daemon.pendingPairingCount > 0}
-                <span class="rounded-full bg-accent px-1.5 py-0.5 font-mono text-[10px] font-semibold text-on-accent" data-testid="devices-nav-badge">
-                  {daemon.pendingPairingCount}
-                </span>
-              {/if}
+              <span class="truncate text-[13px] font-medium text-fg">{hit.pageLabel}</span>
+              {#if hit.pageLabel !== hit.sectionLabel}<span class="truncate text-2xs text-faint">{hit.sectionLabel}</span>{/if}
             </button>
+          {:else}
+            <p class="px-2 py-1 text-xs text-muted">No matching settings.</p>
           {/each}
         </div>
       {:else}
-        <p class="px-2 text-xs text-muted">No matching settings.</p>
-      {/each}
+        {#each GROUPS as group (group)}
+          <div class="flex flex-col gap-px">
+            <p class="eyebrow flex h-6 items-center px-2">{group}</p>
+            {#each inGroup(group) as s (s.id)}
+              {@const active = ui.settingsSection === s.id}
+              {@const multi = s.pages.length > 1}
+              <button
+                type="button"
+                class="nav-row font-medium"
+                onkeydown={moveFocus}
+                data-active={active && !multi}
+                aria-current={active && !multi ? "page" : undefined}
+                aria-expanded={multi ? active : undefined}
+                data-testid="settings-nav-{s.id}"
+                onclick={() => go({ section: s.id })}
+              >
+                <Icon name={s.icon} size={15} stroke={1.75} class="shrink-0" />
+                <span class="min-w-0 flex-1 truncate">{s.label}</span>
+                {#if s.id === "devices" && daemon.pendingPairingCount > 0}
+                  <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent px-1.5 text-2xs leading-none font-semibold text-on-accent tabular-nums" data-testid="devices-nav-badge">
+                    {daemon.pendingPairingCount}
+                  </span>
+                {/if}
+                {#if multi}<Icon name="chevronRight" size={12} class="shrink-0 text-faint transition-transform duration-150 {active ? 'rotate-90' : ''}" />{/if}
+              </button>
+              {#if active && multi}
+                <ul class="mb-1 flex flex-col gap-px ps-[1.4375rem]" aria-label="{s.label} pages">
+                  {#each s.pages as p (p.id)}
+                    {@const current = ui.settingsPage === p.id}
+                    <li>
+                      <button
+                        type="button"
+                        class="nav-row !h-7 text-xs"
+                        onkeydown={moveFocus}
+                        data-active={current}
+                        aria-current={current ? "page" : undefined}
+                        data-testid="settings-page-{s.id}-{p.id}"
+                        onclick={() => go({ section: s.id, page: p.id })}
+                      >
+                        <span class="min-w-0 flex-1 truncate">{p.label}</span>
+                      </button>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            {/each}
+          </div>
+        {/each}
+      {/if}
     </nav>
   </aside>
 
-  <div class="min-h-0 min-w-0 flex-1 overflow-y-auto" data-testid="settings-content" data-section={ui.settingsSection}>
-    {#if ui.settingsSection === "providers"}
-      <ProvidersSettingsPanel />
-    {:else if ui.settingsSection === "projects"}
-      <ProjectsSection />
-    {:else if ui.settingsSection === "devices"}
-      <DevicesSettingsPanel />
-    {:else if ui.settingsSection === "notifications"}
-      <PreferencesView notifications />
-    {:else if ui.settingsSection === "about"}
-      <section class="mx-auto flex max-w-[44rem] flex-col gap-4 p-6">
-        <h2 class="text-base font-semibold">About Tamma</h2>
-        <dl class="card divide-y divide-line text-[13px]">
-          <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">App version</dt><dd class="font-mono text-xs">{version}</dd></div>
-          <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">Background service</dt><dd class="font-mono text-xs">{daemon.state.live?.daemon?.version ?? "Not running"}</dd></div>
-        </dl>
-      </section>
-    {:else if ui.settingsSection === "routing"}
-      <ConfigStudio />
-    {:else if ui.settingsSection === "connectors"}
-      <ConnectorsView />
-    {:else if ui.settingsSection === "keybindings"}
-      <KeybindingsEditor />
-    {:else if ui.settingsSection === "tamma-ai"}
-      <div class="mx-auto flex max-w-[44rem] flex-col gap-4 p-6">
-        <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">
-          Tamma AI is an optional online service that plans how work gets split up. The work itself still runs on this computer through your own accounts, set up under
-          <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => ui.setSettingsSection("providers")}>Providers</button>.
+  <div class="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="settings-content" data-section={section.id} data-page={page.id}>
+    <header class="mx-auto w-full shrink-0 px-6 pt-5 {OWN_HEADING.has(key) ? 'pb-2' : 'pb-4'} {width}" data-testid="settings-page-header">
+      <nav class="flex items-center gap-1 text-xs text-faint" aria-label="Breadcrumb">
+        <span>{section.label}</span>
+        {#if section.pages.length > 1}
+          <Icon name="chevronRight" size={11} class="shrink-0 rtl:-scale-x-100" />
+          <span class="text-muted" aria-current="page">{page.label}</span>
+        {/if}
+      </nav>
+      {#if !OWN_HEADING.has(key)}
+        <h2 class="mt-1 text-base font-semibold" data-testid="settings-page-title">{page.label}</h2>
+        <p class="mt-0.5 text-xs text-muted">{page.summary}</p>
+      {/if}
+    </header>
+
+    <div class="min-h-0 flex-1 overflow-y-auto" data-testid="settings-page-body">
+      <!-- Mounted for the whole Settings visit so an unapplied draft survives a look at another page. -->
+      <div hidden={!studioPage}><ConfigStudio page={studioPage ?? "presets"} /></div>
+
+      {#if studioPage}
+        <!-- rendered above -->
+      {:else if key === "providers/accounts"}
+        <ProvidersSettingsPanel />
+      {:else if section.id === "git"}
+        <ProjectsSection show={page.id === "worktrees" ? "worktrees" : "projects"} />
+      {:else if section.id === "connectors"}
+        <ConnectorsView />
+      {:else if key === "agents/autonomy"}
+        <div class="mx-auto flex max-w-[44rem] flex-col gap-3 px-6 pb-6" data-testid="settings-autonomy">
+          <section class="card flex flex-wrap items-center justify-between gap-x-6 gap-y-3 p-4">
+            <div class="min-w-0 flex-1 basis-64">
+              <p class="text-[13px] font-medium">Autonomy level</p>
+              <p class="mt-0.5 text-xs leading-relaxed text-muted">{i18n.t("dial.help")}</p>
+            </div>
+            <AutonomyDial surface="settings" />
+          </section>
+          <p class="px-1 text-xs leading-relaxed text-muted">
+            {i18n.t("dial.min")} · {i18n.t("dial.max")}. The Autonomy control in the status bar changes this same value.
+          </p>
         </div>
-        <TammaAiPanel />
-      </div>
-    {:else}
-      <div class="mx-auto -mb-2 max-w-[44rem] px-6 pt-6"><UpdatesPanel /></div>
-      <PreferencesView />
-    {/if}
+      {:else if key === "agents/messaging"}
+        <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6"><AgentsMessagingSection /></div>
+      {:else if section.id === "devices"}
+        <DevicesSettingsPanel page={page.id === "connection" ? "connection" : "devices"} />
+      {:else if section.id === "notifications"}
+        <PreferencesView page="notifications" />
+      {:else if section.id === "updates"}
+        <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6"><UpdatesPanel /></div>
+      {:else if section.id === "appearance"}
+        <PreferencesView page={page.id === "window" ? "window" : "theme"} />
+      {:else if section.id === "keybindings"}
+        <KeybindingsEditor />
+      {:else if section.id === "tamma-ai"}
+        <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6">
+          <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">
+            Tamma AI is an optional online service that plans how work gets split up. The work itself still runs on this computer through your own accounts, set up under
+            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "providers", page: "accounts" })}>Providers</button>.
+          </div>
+          <TammaAiPanel />
+        </div>
+      {:else}
+        <section class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6" data-testid="settings-about">
+          <dl class="card divide-y divide-line text-[13px]">
+            <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">App version</dt><dd class="font-mono text-xs">{version}</dd></div>
+            <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">Background service</dt><dd class="font-mono text-xs">{daemon.state.live?.daemon?.version ?? "Not running"}</dd></div>
+          </dl>
+        </section>
+      {/if}
+    </div>
   </div>
 </div>

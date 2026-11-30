@@ -33,7 +33,6 @@ describe("Global views & interactive panes", () => {
   it("left-nav utility buttons open each global view in the center zone and toggle back to orc", async () => {
     await renderShell();
     const cases = [
-      ["Providers", "Settings"],
       ["Settings", "Settings"],
       ["Usage", "Usage & Limits"],
       ["Tasks", "Tasks"],
@@ -75,7 +74,8 @@ describe("Global views & interactive panes", () => {
   it("Config Studio: preset → apply, Power TOML errors, simulate routing failover", async () => {
     await renderShell();
     await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
-    await userEvent.click(screen.getByTestId("settings-nav-routing"));
+    await userEvent.click(screen.getByTestId("settings-nav-advanced"));
+    expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", "presets");
     const studio = await screen.findByTestId("config-studio");
     expect(within(studio).getByTestId("config-status")).toHaveTextContent("All changes saved");
 
@@ -87,8 +87,8 @@ describe("Global views & interactive panes", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: /Autonomy dial 100/ })).toBeInTheDocument());
     expect(within(studio).getByRole("button", { name: /Undo/ })).toBeEnabled();
 
-    // Power TOML: a bad value surfaces a line-numbered issue and blocks Apply.
-    await userEvent.click(within(studio).getByRole("tab", { name: /Power TOML/ }));
+    // The configuration file page: a bad value surfaces a line-numbered issue and blocks Apply.
+    await userEvent.click(screen.getByTestId("settings-page-advanced-file"));
     const toml = within(studio).getByRole("textbox", { name: "Config TOML" }) as HTMLTextAreaElement;
     expect(toml.value).toMatch(/autonomy = 100/);
     await fireEvent.input(toml, { target: { value: toml.value.replace("autonomy = 100", "autonomy = 12") } });
@@ -96,8 +96,10 @@ describe("Global views & interactive panes", () => {
     expect(within(studio).getByRole("button", { name: /^Apply$/ })).toBeDisabled();
     await userEvent.click(within(studio).getByRole("button", { name: "Discard" }));
 
-    // Simulate: exhaust the primary account → routing fails over.
-    const sim = within(studio).getByTestId("simulate-routing");
+    // Simulate (Providers → When one runs out): exhaust the primary account → routing fails over.
+    await userEvent.click(screen.getByTestId("settings-nav-providers"));
+    await userEvent.click(screen.getByTestId("settings-page-providers-fallback"));
+    const sim = await within(studio).findByTestId("simulate-routing");
     const before = within(sim).getByTestId("sim-result").textContent;
     await userEvent.click(within(sim).getByRole("button", { name: /Claude Max/ }));
     await waitFor(() => expect(within(sim).getByTestId("sim-result").textContent).not.toBe(before));
@@ -107,7 +109,8 @@ describe("Global views & interactive panes", () => {
   it("Ask orc to configure returns a diff preview card that can be applied", async () => {
     await renderShell();
     await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
-    await userEvent.click(screen.getByTestId("settings-nav-routing"));
+    await userEvent.click(screen.getByTestId("settings-nav-advanced"));
+    await userEvent.click(screen.getByTestId("settings-page-advanced-assistant"));
     const studio = await screen.findByTestId("config-studio");
     await userEvent.type(within(studio).getByRole("textbox", { name: "Describe the config change" }), "use astra 6.2 instead of sol and never assign coding to glm");
     await userEvent.click(within(studio).getByRole("button", { name: /Ask Tamma/ }));

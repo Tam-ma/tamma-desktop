@@ -65,7 +65,7 @@
   <section aria-label="Accounts">
     <div class="mb-2 flex items-center justify-between">
       <h2 class="text-sm font-semibold">Subscriptions</h2>
-      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.openView("config")}><Icon name="settings" size={13} />Routing policy</button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.showSettings("providers", "fallback")}><Icon name="settings" size={13} />What happens when one runs out</button>
     </div>
     {#if accounts.length === 0}
       <div class="card p-6 text-center text-sm text-muted">

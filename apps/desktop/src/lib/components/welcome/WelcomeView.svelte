@@ -175,7 +175,7 @@
 {@render itemRow(a)}{/each}</ul>
       {/if}
       <p class="flex items-start gap-1.5 text-2xs text-muted"><Icon name="key" size={12} class="mt-px shrink-0" />{i18n.t("welcome.credentials")}</p>
-      <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => ui.openSettings("providers")}>{i18n.t("welcome.signIn")}</button>
+      <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => ui.showSettings("providers", "accounts")}>{i18n.t("welcome.signIn")}</button>
     {:else if step === "scratch"}
       <p class="text-xs text-muted">{i18n.t("welcome.scratchBody")}</p>
       {#if daemon.scratch}
@@ -196,6 +196,7 @@
       </p>
       <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => void confirmDial()} data-testid="welcome-dial-confirm">{i18n.t("welcome.dialConfirm", { value: dial })}</button>
       {#if dialReceipt}<p class="text-xs text-muted" role="status">{dialReceipt}</p>{/if}
+      <button type="button" class="self-start text-xs text-accent underline underline-offset-2" onclick={() => ui.showSettings("agents", "autonomy")}>Change this any time in Settings → Agents → Autonomy</button>
     {:else if step === "theme"}
       <p class="text-xs text-muted">{i18n.t("welcome.themeBody")}</p>
       <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
@@ -203,6 +204,7 @@
           <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
         {/each}
       </div>
+      <button type="button" class="self-start text-xs text-accent underline underline-offset-2" onclick={() => ui.showSettings("appearance", "theme")}>Change this any time in Settings → Appearance</button>
     {/if}
 
     <div class="mt-2 flex items-center gap-2 border-t border-line pt-3">

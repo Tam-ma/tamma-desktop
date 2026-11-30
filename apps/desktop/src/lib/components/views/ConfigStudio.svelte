@@ -6,6 +6,7 @@
   from the daemon's event stream.
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     PRESET_IDS,
     PRESET_META,
@@ -37,6 +38,17 @@
   import ConfigLayersPanel from "./ConfigLayersPanel.svelte";
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
+
+  /**
+   * Settings shows the studio one page at a time (lib/settings/pages.ts). With no
+   * `page` it renders everything, as before. One instance serves every page, so
+   * the draft and its Apply bar carry across them.
+   */
+  type StudioPage = "presets" | "approvals" | "fallback" | "task-models" | "roles" | "file" | "layers" | "assistant";
+  let { page = undefined }: { page?: StudioPage } = $props();
+  const show = (...pages: StudioPage[]): boolean => page === undefined || pages.includes(page);
+  const editorPage = $derived(show("approvals", "fallback", "task-models", "roles", "file"));
+  const railPage = $derived(show("presets", "fallback", "task-models", "layers", "assistant"));
 
   const committed = $derived(daemon.state.config);
   let draft = $state<StudioConfig>(cloneConfig(daemon.state.config));
@@ -88,6 +100,15 @@
     if (next === "power") syncToml();
     mode = next;
   }
+
+  // The configuration-file page is the text editor; every other page is the visual one.
+  $effect(() => {
+    if (page === undefined) return;
+    const want = page === "file" ? "power" : "simple";
+    untrack(() => {
+      if (mode !== want) setMode(want);
+    });
+  });
 
   function onToml(text: string): void {
     tomlText = text;
@@ -197,10 +218,10 @@
   </div>
 {/snippet}
 
-<div class="mx-auto flex max-w-6xl flex-col gap-4 p-5" data-testid="config-studio">
+<div class="mx-auto flex {page === undefined ? 'max-w-6xl p-5' : 'max-w-5xl px-6 pb-6'} flex-col gap-4" data-testid="config-studio" data-page={page}>
   <!-- Toolbar -->
   <div class="flex flex-wrap items-center gap-2">
-    <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="tablist" aria-label="Editor mode">
+    <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="tablist" aria-label="Editor mode" hidden={page !== undefined}>
       <button type="button" role="tab" aria-selected={mode === "simple"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'simple' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("simple")}>
         <Icon name="sliders" size={14} />Simple Mode
       </button>
@@ -226,6 +247,7 @@
   {/if}
 
   <!-- Presets -->
+  {#if show("presets")}
   <div class="grid grid-cols-2 gap-2 xl:grid-cols-4" role="radiogroup" aria-label="Smart presets">
     {#each PRESET_IDS as id (id)}
       {@const selected = draft.preset === id}
@@ -249,11 +271,13 @@
   {:else if presetDrift === 0}
     <p class="-mt-2 text-xs text-muted">Using the {PRESET_META[draft.preset].label} defaults.</p>
   {/if}
+  {/if}
 
-  <div class="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(300px,380px)]">
+  <div class="grid gap-4 {editorPage && railPage ? 'lg:grid-cols-[minmax(0,1fr)_minmax(300px,380px)]' : ''}">
     <!-- Editor -->
-    <div class="flex min-w-0 flex-col gap-4">
+    <div class="flex min-w-0 flex-col gap-4" hidden={!editorPage && !(issues.length > 0 && mode === "simple")}>
       {#if mode === "simple"}
+        {#if show("approvals")}
         <section class="card p-4" aria-label="General">
           {@render sectionHead("General", "Autonomy and review gates.", "general")}
           <label class="block">
@@ -270,7 +294,9 @@
             </div>
           </div>
         </section>
+        {/if}
 
+        {#if show("fallback")}
         <section class="card p-4" aria-label="Model switching">
           {@render sectionHead("Model switching", "How the router reacts when a subscription runs low.", "switching")}
           <Toggle label="Stay within the tier first" hint="auto_within_tier — try compatible models before the next priority." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
@@ -280,7 +306,9 @@
             <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label="Failover threshold" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
           </label>
         </section>
+        {/if}
 
+        {#if show("task-models")}
         <section class="card p-4" aria-label="Per-task model priority">
           {@render sectionHead("Per-task model priority", "Ordered chains; the router takes the first eligible, available model.", "tasks")}
           <div class="flex flex-col divide-y divide-line">
@@ -305,7 +333,9 @@
             {/each}
           </div>
         </section>
+        {/if}
 
+        {#if show("roles")}
         <section class="card p-4" aria-label="Role policy">
           {@render sectionHead("Role allow / deny", "Chips name a provider (all its models) or one model.", "roles")}
           <div class="flex flex-col divide-y divide-line">
@@ -334,13 +364,16 @@
             {/each}
           </div>
         </section>
+        {/if}
 
+        {#if page === undefined}
         <AgentsMessagingSection />
 
         <section class="card p-4" aria-label="Desktop app">
           <h3 class="mb-2 text-sm font-semibold">Desktop app</h3>
           <Toggle label="Auto-open the right pane" hint="On new Lawh decisions, previews and simulators (never in Zen)." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
         </section>
+        {/if}
       {:else}
         <section class="card flex min-h-[28rem] flex-col p-0" aria-label="Power TOML">
           <div class="flex items-center gap-2 border-b border-line px-4 py-2 text-xs text-muted">
@@ -379,7 +412,8 @@
     </div>
 
     <!-- Side rail -->
-    <div class="flex min-w-0 flex-col gap-4">
+    <div class="flex min-w-0 flex-col gap-4" hidden={!railPage}>
+      {#if show("fallback", "task-models")}
       <section class="card p-4" aria-label="Simulate routing" data-testid="simulate-routing">
         <div class="mb-3 flex items-center gap-2">
           <Icon name="play" size={15} class="text-faint" />
@@ -426,7 +460,9 @@
           {#if sim.switchBack}<p class="mt-1 flex items-start gap-1.5 text-accent"><Icon name="swap" size={13} class="mt-px" />{sim.switchBack}</p>{/if}
         </div>
       </section>
+      {/if}
 
+      {#if show("assistant")}
       <section class="card p-4" aria-label="Ask Tamma to configure">
         <div class="mb-2 flex items-center gap-2">
           <Icon name="sparkles" size={15} class="text-steer" />
@@ -466,9 +502,13 @@
           </article>
         {/each}
       </section>
+      {/if}
 
+      {#if show("layers")}
       <ConfigLayersPanel toml={tomlText || toToml(draft)} />
+      {/if}
 
+      {#if show("presets")}
       <section class="card p-4" aria-label="Pending changes">
         <h3 class="mb-2 text-sm font-semibold">Unsaved changes</h3>
         {#if changes.length === 0}
@@ -481,6 +521,7 @@
           </ul>
         {/if}
       </section>
+      {/if}
     </div>
   </div>
 </div>
