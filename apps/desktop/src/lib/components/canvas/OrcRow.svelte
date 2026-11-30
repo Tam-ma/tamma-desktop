@@ -63,10 +63,16 @@
 {:else if item.kind === "intervention"}
   <div class="thread-col"><InterventionCard card={item} /></div>
 {:else if item.kind === "decision"}
+  {@const decision = daemon.state.decisions.find(d => item.kind === "decision" && d.id === item.decisionId)}
   <div class="thread-col py-1.5">
     <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">
       <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={15} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
-      <span class="min-w-0 flex-1">{item.title}</span>
+      <div class="min-w-0 flex-1">
+        {item.title}
+        {#if decision?.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
+          <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
+        {/if}
+      </div>
       <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }}><Icon name="vote" size={13} />Review and decide</button>
     </div>
   </div>

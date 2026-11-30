@@ -34,6 +34,24 @@ fn plan_changes(before: &Value, after: &Value) -> Vec<String> {
     changes
 }
 
+/// Capture per-comment replies from the implementer's existing plain-text fix summary.
+pub(crate) fn addressed_comments(review: &Value, summary: &Value) -> Vec<Value> {
+    let summary = summary.as_str().unwrap_or_default();
+    review["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| {
+            let id = issue["id"].as_str()?;
+            let reply = summary.lines().find_map(|line| {
+                let (key, text) = line.split_once(" - ")?;
+                (key.trim() == id && !text.trim().is_empty()).then_some(text.trim())
+            })?;
+            Some(json!({"issueId": id, "response": reply}))
+        })
+        .collect()
+}
+
 pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
     let mut stmt = conn.prepare("SELECT envelope FROM documents WHERE workflow_id=?1 AND document_type IN ('review','plan') ORDER BY ord")?;
     let rows = stmt.query_map([&wf.workflow_id], |r| r.get::<_, String>(0))?;
@@ -98,8 +116,16 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
                 .flatten()
                 .find(|f| f["review_id"] == review.document_id)
                 .or_else(|| legacy_fixes.next());
-            if let Some(summary) = fix.and_then(|f| f["verification"]["summary"].as_str()) {
-                changes.push(summary.into());
+            if let Some(fix) = fix {
+                responses = fix["addressedComments"].clone();
+                if responses
+                    .as_array()
+                    .is_none_or(|r| r.len() < review.body["issues"].as_array().map_or(0, Vec::len))
+                {
+                    if let Some(summary) = fix["verification"]["summary"].as_str() {
+                        changes.push(summary.into());
+                    }
+                }
             }
         }
         history.push(json!({"kind":if plan.is_some() {"plan"} else {"diff"}, "document_id":review.document_id,

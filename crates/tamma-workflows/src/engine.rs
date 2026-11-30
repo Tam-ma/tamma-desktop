@@ -1522,11 +1522,12 @@ impl Workflows {
             .as_object_mut()
             .and_then(|s| s.remove("pending_review"))
         {
-            let fix = implement(ImplementPhase::Fix, Some(feedback), 0)?;
+            let fix = implement(ImplementPhase::Fix, Some(feedback.clone()), 0)?;
+            let addressed = crate::review_history::addressed_comments(&feedback, &fix["summary"]);
             state["passed"] = fix["passed"].clone();
             state["last_failure"] = fix["output_tail"].clone();
             let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-            fixes.push(json!({"review_id":state["pending_review_id"],"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "verification":fix}));
+            fixes.push(json!({"review_id":state["pending_review_id"],"addressedComments":addressed,"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "verification":fix}));
             state["fixes"] = json!(fixes);
             self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
         }

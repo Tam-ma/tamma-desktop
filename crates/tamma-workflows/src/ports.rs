@@ -495,7 +495,7 @@ impl Implementer for HubAgent {
                 "Write a failing regression test without changing the implementation."
             }
             ImplementPhase::Green => "Implement the plan and make the regression tests pass.",
-            ImplementPhase::Fix if req.diagnosis.as_ref().is_some_and(|d| d["issues"].is_array()) => "Address the review comments. In the summary, explain what changed for each numbered comment.",
+            ImplementPhase::Fix if req.diagnosis.as_ref().is_some_and(|d| d["issues"].is_array()) => "Address the review comments. In the summary, put each issue ID followed by ' - ' and what changed on its own line.",
             ImplementPhase::Fix => "Fix the diagnosed verification failure.",
         };
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
