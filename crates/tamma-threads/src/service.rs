@@ -212,7 +212,7 @@ pub(crate) fn canonical_dir(raw: &str, what: &str) -> Result<PathBuf> {
             "{what} must be an absolute path"
         )));
     }
-    let c = std::fs::canonicalize(&p)
+    let c = tamma_core::paths::canonicalize(&p)
         .map_err(|_| ThreadsError::invalid(format!("{what} does not exist")))?;
     if !c.is_dir() {
         return Err(ThreadsError::invalid(format!("{what} is not a directory")));

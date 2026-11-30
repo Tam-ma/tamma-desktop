@@ -59,7 +59,8 @@ impl RepoIdentity {
         };
         let common_dir =
             std::fs::canonicalize(common.trim()).map_err(|e| not_repo(&e.to_string()))?;
-        let toplevel = std::fs::canonicalize(top.trim()).map_err(|e| not_repo(&e.to_string()))?;
+        let toplevel =
+            tamma_core::paths::canonicalize(top.trim()).map_err(|e| not_repo(&e.to_string()))?;
         Ok(RepoIdentity {
             repo_id: repo_id_for(&common_dir),
             common_dir,

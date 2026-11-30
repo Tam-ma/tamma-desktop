@@ -51,7 +51,9 @@ fn secure_dir(path: &Path) -> Result<(), HubError> {
 impl ProfileLayout {
     pub fn new(root: PathBuf) -> Result<Self, HubError> {
         secure_dir(&root)?;
-        Ok(ProfileLayout { root })
+        Ok(ProfileLayout {
+            root: tamma_core::paths::simplified(&root).to_owned(),
+        })
     }
 
     pub fn root(&self) -> &Path {

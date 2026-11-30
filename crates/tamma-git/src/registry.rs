@@ -90,12 +90,17 @@ impl Manifest {
     pub fn load(path: &Path) -> Result<Manifest> {
         match std::fs::read(path) {
             Ok(bytes) => {
-                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
                 if manifest.version != MANIFEST_VERSION {
                     return Err(GitError::Registry(format!(
                         "unsupported registry version {}",
                         manifest.version
                     )));
+                }
+                // Imported manifests may predate process-compatible worktree paths.
+                for worktree in &mut manifest.worktrees {
+                    worktree.worktree_path =
+                        tamma_core::paths::simplified(&worktree.worktree_path).to_owned();
                 }
                 Ok(manifest)
             }

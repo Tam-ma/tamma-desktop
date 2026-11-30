@@ -3438,10 +3438,9 @@ fn sanitize_catalog(models: &[String]) -> Vec<String> {
 /// The owner supplies its authorized canonical root. Reject a removed root, a file,
 /// or a new symlink redirecting the launch outside that root.
 fn validated_turn_root(root: &std::path::Path) -> Result<PathBuf, HubError> {
-    let path = root
-        .canonicalize()
+    let path = tamma_core::paths::canonicalize(root)
         .map_err(|e| HubError::invalid(format!("invalid turn directory: {e}")))?;
-    if !path.is_dir() || path != root {
+    if !path.is_dir() || path != tamma_core::paths::simplified(root) {
         return Err(HubError::invalid(
             "turn directory must be a canonical project or worktree root",
         ));
@@ -3456,7 +3455,9 @@ mod turn_directory_tests {
     fn accepts_only_existing_canonical_directories() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        assert_eq!(validated_turn_root(&root).unwrap(), root);
+        let normal = tamma_core::paths::simplified(&root);
+        assert_eq!(validated_turn_root(&root).unwrap(), normal);
+        assert_eq!(validated_turn_root(normal).unwrap(), normal);
         let file = root.join("file");
         std::fs::write(&file, b"x").unwrap();
         assert!(validated_turn_root(&file).is_err());

@@ -101,7 +101,7 @@ impl Workspace {
 
     pub fn open_with(git: Git, mut config: WorkspaceConfig) -> Result<Workspace> {
         std::fs::create_dir_all(&config.root)?;
-        config.root = std::fs::canonicalize(&config.root)?;
+        config.root = tamma_core::paths::canonicalize(&config.root)?;
         secure_dir(&config.root)?;
         let layout = Layout {
             root: config.root.clone(),
@@ -170,7 +170,7 @@ impl Workspace {
 
     /// The active managed worktree containing `path` (canonicalized), if any.
     pub fn worktree_containing(&self, path: &Path) -> Option<WorktreeRecord> {
-        let canonical = std::fs::canonicalize(path).ok()?;
+        let canonical = tamma_core::paths::canonicalize(path).ok()?;
         self.read(|m| {
             m.worktrees
                 .iter()

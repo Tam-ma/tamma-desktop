@@ -162,6 +162,17 @@ impl Workspace {
         run_id: &str,
         turn_id: &str,
     ) -> Result<TurnCheckpoint> {
+        self.begin_revision(worktree_id, run_id, turn_id, None)
+    }
+
+    /// Open a revised turn against the same baseline so its diff includes all revisions.
+    pub fn begin_revision(
+        &self,
+        worktree_id: &str,
+        run_id: &str,
+        turn_id: &str,
+        previous: Option<&str>,
+    ) -> Result<TurnCheckpoint> {
         validate_opaque_id(run_id)?;
         validate_opaque_id(turn_id)?;
         let rec = self.active(worktree_id)?;
@@ -177,7 +188,15 @@ impl Workspace {
             )));
         }
         let checkpoint_id = uuid::Uuid::now_v7().to_string();
-        let before = self.snapshot(&rec.worktree_path)?;
+        let before = if let Some(previous) = previous {
+            let cp = self.checkpoint(previous)?;
+            if cp.worktree_id != worktree_id || cp.run_id != run_id || cp.after.is_none() {
+                return Err(GitError::Conflict("invalid revision baseline".into()));
+            }
+            cp.before
+        } else {
+            self.snapshot(&rec.worktree_path)?
+        };
         self.pin(&rec, &checkpoint_id, "before", &before.commit)?;
         let mut attribution = Attribution::clean();
         if before.conflicted {

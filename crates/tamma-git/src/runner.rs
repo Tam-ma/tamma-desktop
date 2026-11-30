@@ -120,7 +120,7 @@ impl Git {
     pub fn cmd(&self, cwd: &Path) -> GitCmd<'_> {
         GitCmd {
             git: self,
-            cwd: cwd.to_path_buf(),
+            cwd: tamma_core::paths::simplified(cwd).to_owned(),
             args: Vec::new(),
             env: Vec::new(),
             stdin: None,
@@ -284,7 +284,7 @@ impl<'a> GitCmd<'a> {
 
     /// Uses a private index file instead of the worktree's real index.
     pub fn index_file(self, path: &Path) -> Self {
-        self.env("GIT_INDEX_FILE", path)
+        self.env("GIT_INDEX_FILE", tamma_core::paths::simplified(path))
     }
 
     /// Supplies the fixed checkpoint identity (author and committer).

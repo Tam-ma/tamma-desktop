@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::CoreError;
 
+/// Canonical paths for project folders, Git arguments and provider working directories.
+/// On Windows, ordinary drive paths keep the spelling understood by command-line tools.
+pub use dunce::{canonicalize, simplified};
+
 /// Environment variable overriding the state root.
 pub const TAMMA_HOME_ENV: &str = "TAMMA_HOME";
 
@@ -169,6 +173,29 @@ mod tests {
             let mode = std::fs::metadata(root.path()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn canonical_project_path_names_the_same_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project folder");
+        std::fs::create_dir(&project).unwrap();
+        let canonical = canonicalize(project.join(".")).unwrap();
+        assert_eq!(
+            canonical,
+            simplified(&std::fs::canonicalize(&project).unwrap())
+        );
+        assert_eq!(canonicalize(&canonical).unwrap(), canonical);
+        assert!(canonical.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plain_verbatim_drive_path_is_suitable_for_git() {
+        assert_eq!(
+            simplified(Path::new(r"\\?\C:\work tree\repo")),
+            Path::new(r"C:\work tree\repo")
+        );
     }
 
     #[test]

@@ -276,6 +276,7 @@ pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> 
 
 /// Result of one engine step.
 enum Step {
+    RevisitImplementation,
     Done {
         document_id: Option<String>,
         output: Option<Value>,
@@ -523,8 +524,7 @@ impl Workflows {
             .repo_path
             .as_ref()
             .map(|raw| {
-                let path = PathBuf::from(raw)
-                    .canonicalize()
+                let path = tamma_core::paths::canonicalize(raw)
                     .map_err(|e| WorkflowError::invalid(format!("invalid repository: {e}")))?;
                 if !path.is_dir() {
                     return Err(WorkflowError::invalid("repository must be a directory"));
@@ -937,7 +937,20 @@ impl Workflows {
                     ctx.review_authors =
                         serde_json::from_value(output["authors"].clone()).unwrap_or_default();
                 }
-                self.run_stage(&ctx, &spec)?.into()
+                let round = review_of
+                    .as_ref()
+                    .and_then(|src| wf.outputs[src]["review_round"].as_u64())
+                    .unwrap_or(0);
+                if round > 0 {
+                    spec.stage_id = format!("{}-r{round}", spec.stage_id);
+                }
+                let outcome = self.run_stage(&ctx, &spec)?;
+                match (review_of, outcome) {
+                    (Some(src), StageOutcome::Accepted { document_id }) => {
+                        self.apply_diff_verdict(wf, src, document_id, round)?
+                    }
+                    (_, outcome) => outcome.into(),
+                }
             }
             StageDef::Implement {
                 stage_id,
@@ -951,6 +964,7 @@ impl Workflows {
         };
         let now = self.now();
         match step {
+            Step::RevisitImplementation => Ok(None),
             Step::Done {
                 document_id,
                 output,
@@ -1006,6 +1020,62 @@ impl Workflows {
                 Ok(Some("rejected".into()))
             }
         }
+    }
+
+    fn apply_diff_verdict(
+        &self,
+        wf: &WorkflowRow,
+        src: &str,
+        document_id: String,
+        round: u64,
+    ) -> Result<Step> {
+        let review = self
+            .read(|c| require_document(c, &document_id))?
+            .envelope
+            .body;
+        let needs_changes = review["verdict"] == "request_changes"
+            || review["issues"]
+                .as_array()
+                .is_some_and(|issues| issues.iter().any(|i| i["severity"] == "blocking"));
+        if review["verdict"] == "reject"
+            || (needs_changes && round >= u64::from(self.cfg.limits.max_rounds))
+        {
+            return Ok(Step::Rejected {
+                reason: format!(
+                    "Diff review: {}",
+                    review["summary"].as_str().unwrap_or_default()
+                ),
+            });
+        }
+        if !needs_changes {
+            return Ok(Step::Done {
+                document_id: Some(document_id),
+                output: None,
+            });
+        }
+        let index = wf
+            .graph
+            .iter()
+            .position(|s| matches!(s, StageDef::Implement {stage_id,..} if stage_id == src))
+            .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
+        let mut outputs = wf.outputs.clone();
+        outputs[src]["review_round"] = json!(round + 1);
+        outputs[src]["pending_review"] = review;
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET outputs=?2, stage_index=?3 WHERE workflow_id=?1
+                 AND stage_index=?4 AND generation=?5 AND status='running'",
+                params![
+                    wf.workflow_id,
+                    serde_json::to_string(&outputs)?,
+                    index,
+                    wf.stage_index,
+                    wf.generation
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(Step::RevisitImplementation)
     }
 
     fn stage_ctx(
@@ -1228,10 +1298,21 @@ impl Workflows {
         };
         let root = ws.active_path(&worktree_id).map_err(git_err)?;
         let turn = format!("{stage_id}-g{}", wf.generation);
+        let review_round = state["review_round"].as_u64().unwrap_or(0);
+        let turn = if review_round > 0 {
+            format!("{turn}-r{review_round}")
+        } else {
+            turn
+        };
         let checkpoint = match ws.checkpoint_for_turn(&worktree_id, &turn) {
             Ok(cp) => cp,
             Err(_) => ws
-                .checkpoint_begin(&worktree_id, &wf.workflow_id, &turn)
+                .begin_revision(
+                    &worktree_id,
+                    &wf.workflow_id,
+                    &turn,
+                    state["checkpoint_id"].as_str(),
+                )
                 .map_err(git_err)?,
         };
         let (plan, test_spec) = self.read(|c| {
@@ -1319,6 +1400,18 @@ impl Workflows {
             state["green"] = green;
             self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
         }
+        if let Some(feedback) = state
+            .as_object_mut()
+            .and_then(|s| s.remove("pending_review"))
+        {
+            let fix = implement(ImplementPhase::Fix, Some(feedback), 0)?;
+            state["passed"] = fix["passed"].clone();
+            state["last_failure"] = fix["output_tail"].clone();
+            let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
+            fixes.push(json!({"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "verification":fix}));
+            state["fixes"] = json!(fixes);
+            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+        }
         // 4. Bounded diagnose → fix → verify loop.
         while state["passed"] != true {
             let attempt =
@@ -1353,7 +1446,8 @@ impl Workflows {
                 "Failing test output: {}",
                 state["last_failure"].as_str().unwrap_or_default()
             );
-            let ctx = self.stage_ctx(wf, &spec.input_stages, vec![failure])?;
+            let mut ctx = self.stage_ctx(wf, &spec.input_stages, vec![failure])?;
+            ctx.cwd = Some(root.clone());
             let diagnosis_id = match self.run_stage(&ctx, &spec)? {
                 StageOutcome::Accepted { document_id } => document_id,
                 other => return Ok(other.into()),
