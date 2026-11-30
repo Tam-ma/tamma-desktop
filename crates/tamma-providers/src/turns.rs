@@ -213,7 +213,12 @@ impl LiveTurn {
     /// races the driver reaching [`ApprovalHandler::decide`].
     fn park(&self, req: &ApprovalRequest, timeout: Duration) {
         let mut st = self.lock();
-        if st.pending.contains_key(&req.request_id) || st.status != LiveTurnStatus::Running {
+        // An operator can answer after the event is published but before decide takes
+        // the receiver. Keep that receiver and its already-delivered decision.
+        if st.parked.contains_key(&req.request_id)
+            || st.pending.contains_key(&req.request_id)
+            || st.status != LiveTurnStatus::Running
+        {
             return;
         }
         let (tx, rx) = mpsc::channel();
