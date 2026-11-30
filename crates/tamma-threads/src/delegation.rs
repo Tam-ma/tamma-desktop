@@ -167,7 +167,7 @@ fn insert_child(
             options_of(spec).to_string(),
             spec.workspace_mode,
             ws_state,
-            parent.repo_path,
+            parent.worktree_path.as_ref().or(parent.repo_path.as_ref()),
             spec.base_ref,
             i64::from(spec.autonomy),
             i64::from(parent.depth + 1),
@@ -563,6 +563,13 @@ impl Threads {
             .list(Some(std::path::Path::new(&repo)))
             .ok()
             .and_then(|l| l.into_iter().find(|w| w.workflow_id == row.thread_id));
+        let target_branch = ws
+            .git()
+            .cmd(std::path::Path::new(&repo))
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .run()
+            .ok()
+            .map(|o| o.text());
         let result = match existing {
             Some(rec) => Ok(rec),
             None => ws.create(&tamma_git::CreateRequest {
@@ -578,8 +585,8 @@ impl Threads {
                 Ok(rec) => {
                     let path = rec.worktree_path.to_string_lossy().into_owned();
                     tx.execute(
-                        "UPDATE threads SET workspace_state = 'ready', worktree_id = ?2, worktree_path = ?3, branch = ?4, updated_at = ?5 WHERE thread_id = ?1",
-                        params![row.thread_id, rec.worktree_id, path, rec.branch, now()],
+                        "UPDATE threads SET workspace_state = 'ready', worktree_id = ?2, worktree_path = ?3, branch = ?4, options=json_set(options,'$.target_branch',?6), updated_at = ?5 WHERE thread_id = ?1",
+                        params![row.thread_id, rec.worktree_id, path, rec.branch, now(),target_branch],
                     )?;
                     ev(
                         "THREAD.WORKSPACE.READY",

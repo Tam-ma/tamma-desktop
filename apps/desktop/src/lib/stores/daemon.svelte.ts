@@ -413,20 +413,24 @@ export class DaemonStore {
 
   async steerSubThread(sub: SubThread, text: string) {
     let source: string | undefined;
+    let delivery: "chat.delivered" | "chat.pending" | "chat.queued" = "chat.queued";
     if (sub.workflowStage) {
       const active = (await this.liveTurns()).find(t => t["sub_thread_id"] === sub.id && t["project_id"] === sub.projectId);
       if (!active) throw new Error(i18n.t("chat.inactive"));
-      await this.request("daemon_call", { op: { op: "provider_turn_steer", turn_id: String(active["turn_id"]), input: text } });
+      const result = obj(await this.request("daemon_call", { op: { op: "provider_turn_steer", turn_id: String(active["turn_id"]), input: text } }));
+      delivery = result["delivered"] === true ? "chat.delivered" : "chat.pending";
     } else {
       const response = obj(await this.request("daemon_call", { op: { op: "thread_send", thread_id: sub.id, text } }));
       if (typeof response["message_id"] !== "string") throw new Error(i18n.t("chat.uncertain"));
       source = response["message_id"];
+      if (response["delivered"] === true) delivery = "chat.delivered";
+      else if (response["delivery"] === "mid_turn") delivery = "chat.pending";
     }
     try {
       await this.request("daemon_call", { op: { op: "orc_steer_mirror", project_id: sub.projectId, sub_thread_id: sub.id, text, ...(source ? { source_message_id: source } : {}) } });
-      return i18n.t("chat.queued");
+      return i18n.t(delivery);
     } catch {
-      return i18n.t("chat.unmirrored");
+      return i18n.t(delivery) + " " + i18n.t("chat.unmirrored");
     }
   }
 

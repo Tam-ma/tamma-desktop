@@ -1,0 +1,109 @@
+//! Local folder-backed projects. Paths stay in the local registry.
+use std::path::Path;
+
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::{events::ev, Result, Threads, ThreadsError};
+
+impl Threads {
+    pub fn project_path(&self, id: &str) -> Result<Option<String>> {
+        self.read(|db| {
+            Ok(db
+                .query_row("SELECT path FROM projects WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn ensure_project_root(
+        &self,
+        id: &str,
+        principal: &str,
+    ) -> Result<Option<(String, String)>> {
+        let registered = self.read(|db| {
+            Ok(db
+                .query_row("SELECT name, path FROM projects WHERE id=?1", [id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?)
+        })?;
+        let Some((name, path)) = registered else {
+            return self.project_repository(id);
+        };
+        let title = Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(id);
+        self.thread_create(json!({"project_id":id,"repo_path":path,"title":title,"command_id":format!("project-root-{id}")}), principal)?;
+        Ok(Some((name, path)))
+    }
+
+    pub(crate) fn project_change(&self, method: &str, raw: Value) -> Result<Value> {
+        let field = |key: &str| {
+            raw[key]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| ThreadsError::invalid(format!("{key} is required")))
+        };
+        if method == "project.add" {
+            let path = crate::service::canonical_dir(field("path")?, "path")?;
+            let repo = tamma_git::RepoIdentity::discover(&tamma_git::Git::system()?, &path)?;
+            if path != repo.toplevel {
+                return Err(ThreadsError::invalid(
+                    "Select the root folder of a Git working tree",
+                ));
+            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| ThreadsError::invalid("Invalid folder name"))?;
+            let path = path
+                .to_str()
+                .ok_or_else(|| ThreadsError::invalid("Folder path must be UTF-8"))?;
+            return self.tx(|tx| {
+                // Adopt the pre-registration chat project once, retaining its history.
+                let first = tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('default_project_bound','1')", [])? == 1;
+                let candidate = if first { "default".to_owned() } else { Uuid::now_v7().to_string() };
+                tx.execute(
+                    "INSERT INTO projects(id,name,path) VALUES (?1,?2,?3) ON CONFLICT(path) DO NOTHING",
+                    params![candidate, name, path],
+                )?;
+                let (id, name): (String, String) = tx.query_row(
+                    "SELECT id,name FROM projects WHERE path=?1", [path],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                ev("PROJECT.REGISTRATION.RECORDED", json!({"project_id":id,"projectId":id,"name":name,"registered":true}))
+                    .tag("projectId", &id).emit(tx)?;
+                Ok(json!({"project_id":id,"name":name,"path":path}))
+            });
+        }
+        let id = field("project_id")?;
+        self.tx(|tx| {
+            let (changed, event, payload) = if method == "project.rename" {
+                let name = field("name")?.trim();
+                if name.len() > 200 || name.chars().any(char::is_control) {
+                    return Err(ThreadsError::invalid("Invalid project name"));
+                }
+                (
+                    tx.execute("UPDATE projects SET name=?1 WHERE id=?2", params![name, id])?,
+                    "PROJECT.REGISTRATION.RECORDED",
+                    json!({"project_id":id,"projectId":id,"name":name,"registered":true}),
+                )
+            } else {
+                (
+                    tx.execute("DELETE FROM projects WHERE id=?1", [id])?,
+                    "PROJECT.REGISTRATION.REMOVED",
+                    json!({"project_id":id,"projectId":id}),
+                )
+            };
+            if changed == 0 {
+                return Err(ThreadsError::not_found("Unknown project"));
+            }
+            ev(event, payload).tag("projectId", id).emit(tx)?;
+            Ok(json!({"project_id":id}))
+        })
+    }
+}

@@ -383,6 +383,14 @@ pub enum DaemonOp {
         estimated_input_tokens: Option<u64>,
     },
     // -- D9-4 thread tree, config studio, legacy import -------------------------
+    ProjectAdd,
+    ProjectRename {
+        project_id: String,
+        name: String,
+    },
+    ProjectRemove {
+        project_id: String,
+    },
     ThreadList {
         #[serde(default)]
         project_id: Option<String>,
@@ -1639,6 +1647,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "estimated_input_tokens", *estimated_input_tokens);
             "provider.routing.simulate"
         }
+        DaemonOp::ProjectAdd => "project.add",
+        DaemonOp::ProjectRename { project_id, name } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("name".into(), json!(text("name", name, 200)?));
+            "project.rename"
+        }
+        DaemonOp::ProjectRemove { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.remove"
+        }
         DaemonOp::ThreadList { project_id, limit } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             put(&mut m, "limit", limit.map(|l| l.clamp(1, 500)));
@@ -1658,6 +1676,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 "parent_thread_id".into(),
                 json!(id("parent_thread_id", parent_thread_id)?),
             );
+            m.insert("confirmed".into(), json!(true));
             m.insert("role".into(), json!(id("role", role)?));
             m.insert("task".into(), json!(text("task", task.trim(), MAX_BODY)?));
             m.insert(
@@ -2281,10 +2300,32 @@ pub async fn execute_with_client(
 
 /// Runs one typed op against the attached tammad.
 #[tauri::command]
-pub async fn daemon_call(link: Link<'_>, op: DaemonOp) -> Result<Value, CommandError> {
+pub async fn daemon_call(
+    app: tauri::AppHandle,
+    link: Link<'_>,
+    op: DaemonOp,
+) -> Result<Value, CommandError> {
     // The attestation never crosses into the WebView: it is read here, moved into the
     // outbound params, and the daemon strips it before anything is echoed back.
-    let (method, params) = prepare(&op, native_consent::read_current)?;
+    let (method, mut params) = prepare(&op, native_consent::read_current)?;
+    if matches!(op, DaemonOp::ProjectAdd) {
+        use tauri_plugin_dialog::DialogExt;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        app.dialog().file().pick_folder(move |folder| {
+            let _ = send.send(folder);
+        });
+        let folder = recv.await.map_err(|_| CommandError {
+            code: "DIALOG.CLOSED".into(),
+            message: "Folder picker closed".into(),
+        })?;
+        let Some(folder) = folder else {
+            return Ok(Value::Null);
+        };
+        params["path"] = json!(folder.into_path().map_err(|e| CommandError {
+            code: "DIALOG.PATH".into(),
+            message: e.to_string()
+        })?);
+    }
     let client = link.client().await.ok_or_else(|| CommandError {
         code: "DAEMON.NOT_CONNECTED".into(),
         message: "Tamma isn't connected".into(),
