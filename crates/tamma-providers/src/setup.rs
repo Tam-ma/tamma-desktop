@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -106,13 +106,7 @@ pub fn login_method(kind: &DriverKind) -> LoginMethod {
 
 /// The official sign-in subcommand of each harness (documented vendor CLIs only).
 fn default_login_args(kind: &DriverKind) -> Option<&'static [&'static str]> {
-    match kind {
-        DriverKind::ClaudeAgent => Some(&["auth", "login"]),
-        DriverKind::Codex => Some(&["login"]),
-        DriverKind::OpenCode => Some(&["auth", "login"]),
-        DriverKind::Cursor => Some(&["login"]),
-        _ => None,
-    }
+    crate::detect::driver_login_args(kind)
 }
 
 /// The official quiet sign-in status subcommand of each harness.
@@ -677,9 +671,14 @@ pub fn run_cli_login(
     timeout: Duration,
     progress: &dyn Fn(LoginProgress),
 ) -> Result<LoginOutcome, ProviderError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env_clear()
+    let env_vec: Vec<(String, String)> = ctx
+        .env
+        .vars()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut cmd = crate::detect::build_command_no_window(program, args, &env_vec);
+    cmd.env_clear()
         .envs(ctx.env.vars())
         .current_dir(&ctx.profile_root)
         .stdin(Stdio::null())

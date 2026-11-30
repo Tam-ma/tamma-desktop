@@ -33,7 +33,9 @@ use crate::ids::{Billing, ProviderInstanceId};
 use crate::launch_env::LaunchEnv;
 use crate::lease::AttemptCoordinator;
 use crate::profiles::ProfileLayout;
-use crate::registry::{CredentialBinding, InstanceSpec, InstanceState, ProviderInstance, Registry};
+use crate::registry::{
+    CredentialBinding, InstanceSpec, InstanceState, InstanceUpdateSpec, ProviderInstance, Registry,
+};
 use crate::setup::{LoginOutcome, LoginRegistry, LoginView};
 use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageState, UsageWindow};
 
@@ -185,6 +187,28 @@ impl std::fmt::Debug for CredentialSpec {
             CredentialSpec::Env { var } => write!(f, "Env({var})"),
         }
     }
+}
+
+/// Prepared PTY launch spec for running an instance's official CLI login in a terminal.
+#[derive(Debug, Clone)]
+pub struct LoginTerminalLaunch {
+    pub instance_id: String,
+    pub cwd: PathBuf,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// `provider.detect` params: probe either a registered `instance_id` (inside its isolated
+/// profile) or a bare `driver` (against the host environment, e.g. in the Add Provider wizard).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectSpec {
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub binary: Option<String>,
 }
 
 /// `provider.account.register` params.
@@ -2985,6 +3009,135 @@ impl ProviderHub {
             "changed": changed,
             "config_generation": inst.config_generation,
         }))
+    }
+
+    /// `provider.account.update`: edits mutable instance settings (`display_name`, `enabled`,
+    /// `accent_color`, `binary`, `models`) with CAS on `expected_generation`.
+    pub fn update(&self, spec: InstanceUpdateSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let inst = inner.state.registry.update(spec)?.clone();
+        self.save(&inner)?;
+        let status = inner.state.account_status(&inst, now);
+        self.emit(vec![
+            ProviderEvent::new(
+                ev::ACCOUNT_UPDATED,
+                json!({
+                    "provider_instance_id": inst.instance_id,
+                    "status": status,
+                    "accountId": inst.instance_id,
+                    "displayName": inst.display_name,
+                    "accentColor": inst.accent_color,
+                    "enabled": inst.enabled,
+                    "configGeneration": inst.config_generation,
+                }),
+            )
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+            inner
+                .state
+                .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
+        ]);
+        let mut view = instance_view(&inst);
+        if let Some(o) = view.as_object_mut() {
+            o.insert("status".into(), json!(status));
+        }
+        Ok(view)
+    }
+
+    /// `provider.detect`: real PATH/shim lookup, `--version`, and quiet auth check.
+    ///
+    /// When `instance_id` is provided, probes using that instance's isolated profile and
+    /// configured binary override (unless `binary` is explicitly supplied). Otherwise probes
+    /// `driver` against the daemon's host environment.
+    pub fn detect(&self, spec: DetectSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        if let Some(id) = spec.instance_id.as_deref() {
+            let (inst, ctx) = self.live_context(id)?;
+            let override_bin = spec
+                .binary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| inst.config.get("binary").and_then(Value::as_str));
+            let env_vars: Vec<(String, String)> = ctx
+                .env
+                .vars()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let result = crate::detect::detect_driver(
+                &inst.driver,
+                override_bin,
+                &env_vars,
+                Some(&ctx.profile_root),
+                now,
+            );
+            let mut val = serde_json::to_value(&result)?;
+            if let Some(o) = val.as_object_mut() {
+                o.insert("instance_id".into(), json!(inst.instance_id));
+            }
+            return Ok(val);
+        }
+
+        let driver_raw = spec
+            .driver
+            .as_deref()
+            .ok_or_else(|| HubError::invalid("pass `instance_id` or `driver`"))?;
+        let driver = crate::ids::DriverKind::parse(driver_raw)?;
+        let env_vars = self.ambient_vars();
+        let result =
+            crate::detect::detect_driver(&driver, spec.binary.as_deref(), &env_vars, None, now);
+        Ok(serde_json::to_value(&result)?)
+    }
+
+    /// Prepares an isolated PTY launch for running an instance's official CLI login command.
+    pub fn login_terminal_launch(&self, id: &str) -> Result<LoginTerminalLaunch, HubError> {
+        let (inst, ctx) = self.live_context(id)?;
+        let env_vars: Vec<(String, String)> = ctx
+            .env
+            .vars()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let binary_override = inst.config.get("binary").and_then(Value::as_str);
+        let candidates = crate::detect::driver_binary_candidates(&inst.driver);
+        let resolved = if let Some(ov) = binary_override.filter(|s| !s.trim().is_empty()) {
+            crate::detect::resolve_executable_in_env(ov, &env_vars, cfg!(windows)).ok_or_else(
+                || HubError::not_found(format!("configured CLI `{ov}` was not found")),
+            )?
+        } else {
+            candidates
+                .iter()
+                .find_map(|cand| {
+                    crate::detect::resolve_executable_in_env(cand, &env_vars, cfg!(windows))
+                })
+                .ok_or_else(|| {
+                    let name = candidates.first().copied().unwrap_or("CLI");
+                    HubError::not_found(format!("`{name}` was not found on PATH"))
+                })?
+        };
+        let login_args = crate::detect::driver_login_args(&inst.driver).ok_or_else(|| {
+            HubError::invalid(format!(
+                "driver `{}` does not have a CLI login command",
+                inst.driver.wire()
+            ))
+        })?;
+        let mut argv = Vec::with_capacity(login_args.len() + 1);
+        if cfg!(windows) && crate::detect::is_windows_batch_shim(&resolved) {
+            argv.push("cmd.exe".into());
+            argv.push("/D".into());
+            argv.push("/C".into());
+            argv.push(resolved.to_string_lossy().into_owned());
+        } else {
+            argv.push(resolved.to_string_lossy().into_owned());
+        }
+        argv.extend(login_args.iter().map(|s| (*s).to_owned()));
+        Ok(LoginTerminalLaunch {
+            instance_id: inst.instance_id.to_string(),
+            cwd: ctx.profile_root,
+            argv,
+            env: env_vars,
+        })
     }
 }
 

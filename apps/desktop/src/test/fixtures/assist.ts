@@ -17,7 +17,7 @@ import {
   type ConfigChange,
   type StudioConfig,
   type TaskKind,
-} from "./studio";
+} from "../../lib/config/studio";
 
 export interface AssistResult {
   config: StudioConfig;

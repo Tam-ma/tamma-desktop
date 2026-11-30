@@ -19,12 +19,11 @@
   const lastFailover = $derived(daemon.state.failover.at(-1) ?? null);
   const recovered = $derived(lastFailover?.reason === "recovered");
 
-  type Health = "ok" | "demo" | "connecting" | "offline";
+  type Health = "ok" | "connecting" | "offline";
   const health = $derived.by((): Health => {
     const c = daemon.connection;
     if (c.phase === "connecting" || c.phase === "idle") return "connecting";
     if (c.phase === "error") return "offline";
-    if (c.source === "demo") return "demo";
     return daemon.state.live?.state === "connected" ? "ok" : "offline";
   });
 
@@ -101,7 +100,7 @@
       data-testid="tamma-ai-pill"
       data-mode={tammaAi.status.mode}
       aria-label={i18n.t("tammaAi.pill.label", { mode: aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free") })}
-      onclick={() => ui.openView("preferences")}
+      onclick={() => ui.openSettings("tamma-ai")}
     >
       <Icon name="sparkles" size={13} />{aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free")}
     </button>

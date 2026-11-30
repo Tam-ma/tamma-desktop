@@ -2,8 +2,7 @@
  * Typed wire contract between the Svelte UI, the Tauri host (`src-tauri/src/ipc.rs`,
  * `daemon_link.rs`) and `tammad`. Shell types mirror the Rust serde shapes exactly.
  * Daemon types are the UI-side projection: built from committed DCB events when
- * attached to a live `tammad` (`lib/stores/projection.ts`), or served by the
- * clearly labelled demo daemon otherwise.
+ * attached to a live `tammad` (`lib/stores/projection.ts`).
  */
 import type { ConfigChange, StudioConfig } from "../config/studio";
 import type { DaemonOp } from "./daemon-ops";
@@ -651,7 +650,7 @@ export interface CommandMap {
   set_close_behavior: { args: { behavior: CloseBehavior }; result: CloseBehavior };
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
   daemon_attach: { args: NoArgs; result: DaemonInfo };
-  // tammad commands: each submits ONE typed DCB event live; served by the demo daemon otherwise
+  // tammad commands: each submits ONE typed DCB event live
   orc_send: { args: { projectId: string; text: string }; result: Receipt };
   subthread_steer: { args: { subThreadId: string; text: string }; result: Receipt };
   set_autonomy: { args: { value: number; surface?: PolicySurface }; result: Receipt };
@@ -686,7 +685,7 @@ export function isShellCommand(name: CommandName): name is ShellCommand {
   return (SHELL_COMMANDS as readonly string[]).includes(name);
 }
 
-/** Daemon-backed commands; routed to tammad when live, to the demo daemon otherwise. */
+/** Daemon-backed commands; routed to tammad when connected. */
 export const DAEMON_COMMANDS = [
   "orc_send",
   "subthread_steer",

@@ -7,7 +7,6 @@
 -->
 <script lang="ts">
   import {
-    MODEL_CATALOG,
     PRESET_IDS,
     PRESET_META,
     ROLES,
@@ -138,7 +137,8 @@
   }
   const removeModel = (kind: TaskKind, model: string) => edit((c) => (c.tasks[kind] = c.tasks[kind].filter((m) => m !== model)));
   const addModel = (kind: TaskKind, model: string) => model && edit((c) => c.tasks[kind].includes(model) || c.tasks[kind].push(model));
-  const roleEntries = [...new Set(MODEL_CATALOG.map((m) => providerOf(m.id)))].concat(MODEL_CATALOG.map((m) => m.id));
+  const models = $derived([...new Set(daemon.state.accounts.flatMap((account) => account.models))].map((id) => ({ id, label: modelLabel(id) })));
+  const roleEntries = $derived([...new Set(models.map((m) => providerOf(m.id)))].concat(models.map((m) => m.id)));
   const addRole = (role: Role, list: "allow" | "deny", entry: string) =>
     entry && edit((c) => c.roles[role][list].includes(entry) || c.roles[role][list].push(entry));
   const removeRole = (role: Role, list: "allow" | "deny", entry: string) =>
@@ -309,7 +309,7 @@
                 {/each}
                 <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label="Add model to {kind}" value="" onchange={(e) => { addModel(kind, e.currentTarget.value); e.currentTarget.value = ""; }}>
                   <option value="">＋ Add</option>
-                  {#each MODEL_CATALOG.filter((m) => !draft.tasks[kind].includes(m.id)) as m (m.id)}
+                  {#each models.filter((m) => !draft.tasks[kind].includes(m.id)) as m (m.id)}
                     <option value={m.id}>{m.label}</option>
                   {/each}
                 </select>

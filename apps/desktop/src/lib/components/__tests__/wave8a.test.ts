@@ -7,7 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "../../../App.svelte";
-import { DemoTransport } from "../../ipc/demo-transport";
+import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 import { usage } from "../../stores/usage.svelte";

@@ -1,0 +1,133 @@
+import { describe, expect, it } from "vitest";
+import {
+  formatRelativeChecked,
+  getProviderStatusKey,
+  getProviderSummary,
+  getProviderVersionLabel,
+  normalizeAccentColor,
+  normalizeDetection,
+  normalizeProviderInstance,
+  type ProviderDetection,
+} from "./providerStatus";
+
+function makeDetection(patch: Partial<ProviderDetection> = {}): ProviderDetection {
+  return {
+    driver: "claudeAgent",
+    binaryName: "claude",
+    binaryPath: "/usr/local/bin/claude",
+    installed: true,
+    version: "2.1.14",
+    authState: "authenticated",
+    authMethod: "claude-subscription",
+    authEmail: "dev@example.com",
+    authDetail: "Signed in",
+    loginCommand: ["claude", "auth", "login"],
+    checkedAtMs: 1_700_000_000_000,
+    ...patch,
+  };
+}
+
+describe("providerStatus", () => {
+  it("normalizes accent colors and rejects invalid strings", () => {
+    expect(normalizeAccentColor("#2563EB")).toBe("#2563eb");
+    expect(normalizeAccentColor("  #d97757  ")).toBe("#d97757");
+    expect(normalizeAccentColor("#fff")).toBeNull();
+    expect(normalizeAccentColor("blue")).toBeNull();
+    expect(normalizeAccentColor("")).toBeNull();
+  });
+
+  it("normalizes CLI provider instances and drops non-CLI API/HTTP drivers", () => {
+    const cli = normalizeProviderInstance({
+      instance_id: "claude-work",
+      driver: "claude",
+      display_name: "Claude Work",
+      enabled: true,
+      accent_color: "#D97757",
+      config: { binary: "/usr/local/bin/claude" },
+      models: ["claude-sonnet-4-6", ""],
+      config_generation: 3,
+    });
+    expect(cli).toEqual({
+      instanceId: "claude-work",
+      driver: "claudeAgent",
+      displayName: "Claude Work",
+      account: "",
+      plan: "",
+      enabled: true,
+      accentColor: "#d97757",
+      binaryPath: "/usr/local/bin/claude",
+      models: ["claude-sonnet-4-6"],
+      state: "active",
+      generation: 3,
+    });
+
+    // Non-CLI API key drivers must not appear in Settings -> Providers.
+    expect(
+      normalizeProviderInstance({
+        instance_id: "anthropic-api",
+        driver: "anthropicApi",
+        display_name: "Anthropic API",
+      }),
+    ).toBeNull();
+    expect(
+      normalizeProviderInstance({
+        instance_id: "openai-api",
+        driver: "openaiApi",
+        display_name: "OpenAI API",
+      }),
+    ).toBeNull();
+  });
+
+  it("normalizes detection payloads from tammad and Tauri", () => {
+    const det = normalizeDetection({
+      driver: "codex",
+      binary_name: "codex",
+      binary_path: "/opt/homebrew/bin/codex",
+      installed: true,
+      version: "0.42.0",
+      auth_state: "required",
+      auth_method: null,
+      auth_email: null,
+      auth_detail: "Not logged in",
+      login_command: ["codex", "login"],
+      checked_at_ms: 123456,
+    });
+    expect(det).toMatchObject({
+      driver: "codex",
+      installed: true,
+      version: "0.42.0",
+      authState: "required",
+      loginCommand: ["codex", "login"],
+      checkedAtMs: 123456,
+    });
+  });
+
+  it("derives status key and summary for disabled, missing, unauthenticated, and ready instances", () => {
+    expect(getProviderStatusKey({ enabled: false, driver: "codex" }, makeDetection())).toBe("disabled");
+    expect(getProviderSummary({ enabled: false, driver: "codex" }, makeDetection()).headline).toBe("Disabled");
+
+    const missing = makeDetection({ installed: false, binaryPath: null, version: null, authState: "unknown" });
+    expect(getProviderStatusKey({ enabled: true, driver: "claudeAgent" }, missing)).toBe("error");
+    expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, missing).headline).toBe("Not found");
+
+    const unauth = makeDetection({ authState: "required", authEmail: null });
+    expect(getProviderStatusKey({ enabled: true, driver: "claudeAgent" }, unauth)).toBe("warning");
+    expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, unauth).headline).toBe("Not signed in");
+
+    const ready = makeDetection();
+    expect(getProviderStatusKey({ enabled: true, driver: "claudeAgent" }, ready)).toBe("ready");
+    expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, ready).headline).toBe(
+      "Signed in · dev@example.com",
+    );
+  });
+
+  it("formats version labels and relative check timestamps", () => {
+    expect(getProviderVersionLabel("2.1.14")).toBe("v2.1.14");
+    expect(getProviderVersionLabel("v0.42.0")).toBe("v0.42.0");
+    expect(getProviderVersionLabel("")).toBeNull();
+    expect(formatRelativeChecked(100_000, 105_000)).toBe("Checked just now");
+    expect(formatRelativeChecked(100_000, 145_000)).toBe("Checked 45s ago");
+    expect(formatRelativeChecked(100_000, 100_000 + 3 * 60_000)).toBe("Checked 3m ago");
+    expect(formatRelativeChecked(null, 100_000)).toBeNull();
+  });
+});

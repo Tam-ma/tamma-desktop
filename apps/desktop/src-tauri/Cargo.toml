@@ -1,6 +1,6 @@
 [package]
 name = "tamma-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "TammaDesktop native shell (Tauri 2 host for the Svelte 5 control plane)"
 edition = "2021"
 rust-version = "1.80"
@@ -37,6 +37,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tauri = { version = "~2.12", features = ["test"] }
 
 [profile.release]
 codegen-units = 1

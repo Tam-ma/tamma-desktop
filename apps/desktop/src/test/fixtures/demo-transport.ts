@@ -1,10 +1,4 @@
-/**
- * In-process demo daemon used when `tammad` is not reachable (plain `pnpm dev`,
- * tests, or the native shell before the D1-1 client lands). It performs a real
- * `daemon.hello` negotiation via `@tamma/document-contracts`, then emits events
- * through the same single-sink contract as the real transport. The UI always
- * labels this source as demo data.
- */
+/** In-memory transport for component and IPC contract tests. */
 import {
   CONTRACTS_PACKAGE_NAME,
   CONTRACTS_VERSION,
@@ -16,12 +10,12 @@ import {
   type ClientHello,
   type ServerHello,
 } from "@tamma/document-contracts";
-import { proposeConfig } from "../config/assist";
-import { validateConfig } from "../config/studio";
+import { proposeConfig } from "./assist";
+import { validateConfig } from "../../lib/config/studio";
 import { demoSnapshot } from "./demo-data";
 import { DemoOps } from "./demo-ops";
-import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "./transport";
-import { TransportError } from "./transport";
+import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "../../lib/ipc/transport";
+import { TransportError } from "../../lib/ipc/transport";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -31,7 +25,7 @@ import {
   type DaemonEvent,
   type DaemonSnapshot,
   type Receipt,
-} from "./types";
+} from "../../lib/ipc/types";
 
 export const DESKTOP_CLIENT_VERSION = "0.1.0";
 
@@ -99,7 +93,7 @@ export class DemoTransport implements Transport {
     if (handshake.outcome !== "accepted") {
       throw new TransportError(handshake.error.code, handshake.error.message);
     }
-    return { source: "demo", native: false, handshake, daemonStatus: null, note: "Demo data — tammad is not connected" };
+    return { source: "tammad", native: false, handshake, daemonStatus: null, note: "Test daemon" };
   }
 
   async subscribe(sink: EventSink): Promise<Unsubscribe> {

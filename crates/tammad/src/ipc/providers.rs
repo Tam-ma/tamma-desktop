@@ -29,8 +29,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use tamma_core::ErrorCode;
 use tamma_providers::hub::{
-    BudgetSetSpec, ChainSetSpec, CredentialSpec, RedeemSpec, RegisterSpec, RouteSpec, TurnSpec,
+    BudgetSetSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec, RegisterSpec, RouteSpec,
+    TurnSpec,
 };
+use tamma_providers::registry::InstanceUpdateSpec;
 use tamma_providers::turns::{ApprovalChoice, BufferedEvent, TurnNotifier, TurnStartSpec};
 use tamma_providers::{EventSink, HubError, ProviderEvent, ProviderHub};
 use tamma_store::Store;
@@ -109,6 +111,16 @@ struct LoginStatusParams {
     login_id: Option<String>,
     #[serde(default)]
     instance_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginTerminalParams {
+    instance_id: String,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    cols: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,7 +213,38 @@ fn call(
         }
         "provider.turn.list" => Ok(turns.list()),
         "provider.account.register" => hub.register(params::<RegisterSpec>(raw)?),
+        "provider.account.update" => hub.update(params::<InstanceUpdateSpec>(raw)?),
         "provider.account.list" => Ok(hub.list(params::<ListParams>(raw)?.include_removed)),
+        "provider.detect" => hub.detect(params::<DetectSpec>(raw)?),
+        "provider.account.login.terminal" => {
+            let p: LoginTerminalParams = params(raw)?;
+            let launch = hub
+                .login_terminal_launch(&p.instance_id)
+                .map_err(hub_error)?;
+            let size = tamma_pty::TermSize {
+                rows: p.rows.unwrap_or(24).clamp(4, 200),
+                cols: p.cols.unwrap_or(88).clamp(20, 500),
+            };
+            let command = launch.argv.clone();
+            let term = state
+                .pty
+                .spawn(
+                    launch.cwd,
+                    tamma_pty::SpawnRequest {
+                        argv: Some(launch.argv),
+                        env: launch.env,
+                        size: Some(size),
+                        workflow_id: None,
+                        worktree_id: None,
+                    },
+                )
+                .map_err(super::terminal::pty_error)?;
+            return Ok(serde_json::json!({
+                "instance_id": launch.instance_id,
+                "terminal": term.info(),
+                "command": command,
+            }));
+        }
         "provider.account.remove" => {
             let p: InstanceParams = params(raw)?;
             hub.remove(&p.instance_id, p.expected_generation)

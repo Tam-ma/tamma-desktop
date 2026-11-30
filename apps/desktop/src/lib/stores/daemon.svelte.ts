@@ -66,8 +66,8 @@ export class DaemonStore {
   activeDiff = $derived(
     this.state.diffs.filter((d) => d.projectId === this.state.activeProjectId).reduce<(typeof this.state.diffs)[number] | null>((a, d) => (!a || d.at > a.at ? d : a), null),
   );
-  /** True when attached to a real tammad (never for demo data). */
-  isLive = $derived(this.connection.source === "tammad");
+  /** True when attached to a real tammad. */
+  isLive = $derived(this.connection.phase === "connected" && this.state.live?.state === "connected");
 
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;
@@ -98,8 +98,11 @@ export class DaemonStore {
         this.connection.note = info.note;
         // Lifecycle events emitted during connect precede our subscription.
         if (info.daemonStatus) this.state.lifecycle = info.daemonStatus.lifecycle;
-        this.state.live =
-          info.source === "tammad" ? { state: "connected", daemon: info.daemonStatus?.daemon ?? null, reason: null } : null;
+        this.state.live = info.daemonStatus?.connected
+          ? { state: "connected", daemon: info.daemonStatus.daemon, reason: null }
+          : info.daemonStatus || info.handshake.outcome === "rejected"
+            ? { state: "disconnected", daemon: null, reason: info.daemonStatus?.reason ?? info.note }
+            : null;
         if (info.handshake.outcome === "accepted") {
           this.connection.daemonVersion = info.handshake.daemon.version;
           this.connection.capabilities = info.handshake.capabilities;

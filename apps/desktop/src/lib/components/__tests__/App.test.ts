@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "../../../App.svelte";
-import { DemoTransport } from "../../ipc/demo-transport";
+import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { isMacPlatform } from "../../keybindings";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
@@ -40,7 +40,6 @@ describe("Locked 4-zone shell", () => {
     expect(screen.queryByTestId("right-pane")).toBeNull();
     expect(screen.getByTestId("branch-pill")).toHaveTextContent("PR #2");
     expect(screen.getByRole("button", { name: /Autonomy dial 75/ })).toBeInTheDocument();
-    expect(screen.getByText("Demo data")).toBeInTheDocument();
   });
 
   it("⌘B removes the left nav entirely (0 px, no residual rail) and restores it", async () => {

@@ -13,6 +13,7 @@ pub mod external;
 pub mod ipc;
 pub mod lifecycle;
 pub mod native_consent;
+pub mod providers;
 pub mod shell;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -46,6 +47,8 @@ pub fn run() {
             daemon_link::config_ask_orc,
             daemon_link::task_focus,
             daemon_ops::daemon_call,
+            providers::detect_provider,
+            providers::detect_providers,
         ])
         .setup(|app| shell::setup(app))
         .on_window_event(shell::on_window_event)

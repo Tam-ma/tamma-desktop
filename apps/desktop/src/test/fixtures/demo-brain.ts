@@ -8,8 +8,8 @@
  * user code and link, and the sign-in is approved on the second `brain_login_status` poll
  * (auto-registering the device when Tamma AI is on).
  */
-import type { DaemonOp } from "./daemon-ops";
-import { TransportError } from "./transport";
+import type { DaemonOp } from "../../lib/ipc/daemon-ops";
+import { TransportError } from "../../lib/ipc/transport";
 
 type BrainOp = Extract<DaemonOp, { op: `brain_${string}` }>;
 

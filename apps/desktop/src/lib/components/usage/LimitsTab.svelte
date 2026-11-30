@@ -6,8 +6,10 @@
 -->
 <script lang="ts">
   import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
   import ProvidersDashboard from "../views/ProvidersDashboard.svelte";
+  import Icon from "../primitives/Icon.svelte";
   import AccountDrawer from "./AccountDrawer.svelte";
   import ContextBar from "./ContextBar.svelte";
   import FailoverChain from "./FailoverChain.svelte";
@@ -20,7 +22,12 @@
 
 <div class="flex flex-col gap-4" data-testid="limits-tab">
   {#if usage.pools.length === 0}
-    <div class="rounded-xl border border-dashed border-border p-6 text-center text-[13px] text-muted">No provider accounts reported yet — Refresh to read provider.quota.snapshot.</div>
+    <div class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border p-6 text-center text-[13px] text-muted">
+      <p>No AI providers configured yet. Add a CLI subscription, API key, or local model server to start.</p>
+      <button type="button" class="btn btn-sm btn-primary" onclick={() => ui.openSettings("providers")}>
+        <Icon name="plus" size={13} />Configure AI providers
+      </button>
+    </div>
   {:else}
     <div class="grid gap-3 lg:grid-cols-2" data-testid="pool-grid">
       {#each usage.pools as pool (pool.provider)}

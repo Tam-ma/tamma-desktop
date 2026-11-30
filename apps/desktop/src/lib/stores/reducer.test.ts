@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { demoSnapshot } from "../ipc/demo-data";
+import { demoSnapshot } from "../../test/fixtures/demo-data";
 import type { DaemonEvent, InterventionItem } from "../ipc/types";
 import { applyBatch, initialDaemonState, MAX_SUBTHREAD_LINES } from "./reducer";
 

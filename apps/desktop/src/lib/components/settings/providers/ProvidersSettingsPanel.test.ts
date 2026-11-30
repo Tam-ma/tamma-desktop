@@ -1,0 +1,311 @@
+import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { daemon } from "../../../stores/daemon.svelte";
+import ProvidersSettingsPanel from "../ProvidersSettingsPanel.svelte";
+import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.svelte";
+
+interface FakeDaemonInstance {
+  instance_id: string;
+  driver: string;
+  display_name: string;
+  enabled: boolean;
+  accent_color: string | null;
+  config: { binary?: string };
+  models: string[];
+  state: string;
+  config_generation: number;
+}
+
+describe("ProvidersSettingsPanel", () => {
+  let daemonInstances: FakeDaemonInstance[];
+  let daemonCalls: Array<Record<string, unknown>>;
+
+  beforeEach(() => {
+    localStorage.clear();
+    providerSettingsStore.load();
+    providerSettingsStore.detectionsByInstance = {};
+    providerSettingsStore.detectionsByDriver = {};
+
+    daemonInstances = [];
+    daemonCalls = [];
+
+    daemon.connection = { ...daemon.connection, source: "tammad", phase: "connected" };
+    daemon.state = {
+      ...daemon.state,
+      live: {
+        state: "connected",
+        daemon: daemon.state.live?.daemon ?? null,
+        reason: null,
+      },
+    };
+
+    vi.spyOn(daemon, "request").mockImplementation(async (method: string, params?: unknown) => {
+      if (method !== "daemon_call") return {};
+      const op = (params as { op?: Record<string, unknown> } | undefined)?.op ?? {};
+      daemonCalls.push(op);
+
+      switch (op["op"]) {
+        case "provider_account_list":
+          return { accounts: daemonInstances };
+
+        case "provider_detect": {
+          const driver =
+            (op["driver"] as string | undefined) ??
+            daemonInstances.find((i) => i.instance_id === op["instance_id"])?.driver ??
+            "claudeAgent";
+          const installed = driver === "claudeAgent" || driver === "codex";
+          return {
+            driver,
+            binary_name: driver === "claudeAgent" ? "claude" : driver,
+            binary_path: installed ? `/opt/homebrew/bin/${driver === "claudeAgent" ? "claude" : driver}` : null,
+            installed,
+            version: installed ? (driver === "claudeAgent" ? "2.1.14" : "0.42.0") : null,
+            auth_state: driver === "claudeAgent" ? "authenticated" : installed ? "required" : "unknown",
+            auth_method: driver === "claudeAgent" ? "claude-subscription" : null,
+            auth_email: driver === "claudeAgent" ? "dev@example.com" : null,
+            auth_detail: installed ? "Detected" : "CLI not found on PATH",
+            login_command: driver === "claudeAgent" ? ["claude", "auth", "login"] : [driver, "login"],
+            checked_at_ms: Date.now(),
+          };
+        }
+
+        case "provider_account_register": {
+          const created: FakeDaemonInstance = {
+            instance_id: String(op["instance_id"]),
+            driver: String(op["driver"]),
+            display_name: String(op["display_name"] ?? op["instance_id"]),
+            enabled: op["enabled"] !== false,
+            accent_color: (op["accent_color"] as string | undefined) ?? null,
+            config: op["binary"] ? { binary: String(op["binary"]) } : {},
+            models: String(op["driver"]) === "claudeAgent" ? ["claude-sonnet-4-6", "claude-opus-4-6"] : ["gpt-5.4"],
+            state: "active",
+            config_generation: 1,
+          };
+          daemonInstances = [...daemonInstances, created];
+          return created;
+        }
+
+        case "provider_account_update": {
+          const id = String(op["instance_id"]);
+          const idx = daemonInstances.findIndex((i) => i.instance_id === id);
+          if (idx < 0) throw new Error("not found");
+          const cur = daemonInstances[idx]!;
+          const next: FakeDaemonInstance = {
+            ...cur,
+            display_name: typeof op["display_name"] === "string" ? op["display_name"] : cur.display_name,
+            enabled: typeof op["enabled"] === "boolean" ? op["enabled"] : cur.enabled,
+            accent_color:
+              typeof op["accent_color"] === "string"
+                ? op["accent_color"] || null
+                : cur.accent_color,
+            config:
+              typeof op["binary"] === "string"
+                ? op["binary"]
+                  ? { binary: op["binary"] }
+                  : {}
+                : cur.config,
+            config_generation: cur.config_generation + 1,
+          };
+          daemonInstances = daemonInstances.map((i, k) => (k === idx ? next : i));
+          return next;
+        }
+
+        case "provider_account_remove": {
+          const id = String(op["instance_id"]);
+          daemonInstances = daemonInstances.filter((i) => i.instance_id !== id);
+          return { removed: id };
+        }
+
+        case "provider_models_refresh":
+          return { models: ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"] };
+
+        case "provider_login_terminal_start":
+          return {
+            terminal: {
+              terminal_id: "term-login-1",
+              epoch: "e1",
+              program: "codex",
+              cwd: "/tmp",
+              size: { cols: 88, rows: 22 },
+              head: 0,
+              retained_from: 0,
+              exit: null,
+            },
+            command: ["codex", "login"],
+          };
+
+        case "pty_lease_acquire":
+          return { fence: 1, holder: 7, ttl_ms: 30_000, took_over: false };
+
+        case "pty_read":
+          return {
+            epoch: "e1",
+            from: 0,
+            next: 64,
+            head: 64,
+            retained_from: 0,
+            data: btoa("Open https://auth.example.com/device and enter code ABCD-EFGH\n"),
+            more: false,
+            reset: null,
+          };
+
+        case "pty_list":
+          return {
+            terminals: [
+              {
+                terminal_id: "term-login-1",
+                epoch: "e1",
+                program: "codex",
+                cwd: "/tmp",
+                size: { cols: 88, rows: 22 },
+                head: 64,
+                retained_from: 0,
+                exit: null,
+              },
+            ],
+          };
+
+        case "pty_kill":
+          return { ok: true };
+
+        default:
+          return {};
+      }
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+  });
+
+  it("shows honest empty state with detected CLIs and zero API-key inputs", async () => {
+    render(ProvidersSettingsPanel);
+
+    const empty = await screen.findByTestId("providers-empty");
+    expect(empty).toBeInTheDocument();
+    expect(screen.getByText(/No Tamma account is needed/i)).toBeInTheDocument();
+
+    // Real detected CLIs appear on the empty state.
+    const detected = await screen.findByTestId("detected-clis-summary");
+    expect(within(detected).getByText("Claude Code")).toBeInTheDocument();
+    expect(within(detected).getByText("v2.1.14")).toBeInTheDocument();
+    expect(within(detected).getByText("Codex")).toBeInTheDocument();
+
+    // Product rule: zero API key fields or credential-vault controls anywhere in Providers.
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(screen.queryByText(/Paste API key/i)).toBeNull();
+    expect(screen.queryByText(/API key \(BYOK\)/i)).toBeNull();
+  });
+
+  it("adds multiple instances of the same CLI driver via the 3-step wizard and persists locally", async () => {
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("providers-empty");
+
+    // Open wizard and add first Claude instance.
+    await userEvent.click(screen.getByTestId("add-provider-btn"));
+    const dialog = await screen.findByTestId("add-provider-dialog");
+    expect(within(dialog).getByTestId("wizard-panel-provider")).toBeInTheDocument();
+
+    await userEvent.click(within(dialog).getByTestId("wizard-next-btn"));
+    expect(within(dialog).getByTestId("wizard-panel-setup")).toBeInTheDocument();
+
+    const nameInput = within(dialog).getByTestId("wizard-display-name");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "Claude Work");
+    expect(within(dialog).getByTestId("wizard-instance-id")).toHaveValue("claude-work");
+
+    await userEvent.click(within(dialog).getByTestId("wizard-create-btn"));
+    expect(await within(dialog).findByTestId("wizard-panel-signin")).toBeInTheDocument();
+
+    await userEvent.click(within(dialog).getByTestId("wizard-done-btn"));
+    await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+
+    // Master/detail renders the newly created instance.
+    expect(await screen.findByTestId("provider-list-item-claude-work")).toBeInTheDocument();
+    expect(screen.getByTestId("provider-editor-claude-work")).toBeInTheDocument();
+    expect(screen.getByTestId("provider-status-headline")).toHaveTextContent("Signed in · dev@example.com");
+
+    // Add a second Claude instance (multiple instances of the same driver).
+    await userEvent.click(screen.getByTestId("list-add-provider-btn"));
+    const dialog2 = await screen.findByTestId("add-provider-dialog");
+    await userEvent.click(within(dialog2).getByTestId("wizard-next-btn"));
+    const nameInput2 = within(dialog2).getByTestId("wizard-display-name");
+    await userEvent.clear(nameInput2);
+    await userEvent.type(nameInput2, "Claude Personal");
+    expect(within(dialog2).getByTestId("wizard-instance-id")).toHaveValue("claude-personal");
+    await userEvent.click(within(dialog2).getByTestId("wizard-create-btn"));
+    await within(dialog2).findByTestId("wizard-panel-signin");
+    await userEvent.click(within(dialog2).getByTestId("wizard-done-btn"));
+
+    expect(await screen.findByTestId("provider-list-item-claude-personal")).toBeInTheDocument();
+    expect(screen.getByTestId("provider-list-item-claude-work")).toBeInTheDocument();
+
+    // Persisted under localStorage without secrets.
+    const saved = JSON.parse(localStorage.getItem(PROVIDERS_STORAGE_KEY) ?? "{}");
+    expect(saved.instances.map((i: { instanceId: string }) => i.instanceId)).toEqual([
+      "claude-work",
+      "claude-personal",
+    ]);
+  });
+
+  it("toggles enabled, updates binary path, launches sign-in terminal, and removes an instance", async () => {
+    daemonInstances = [
+      {
+        instance_id: "codex-main",
+        driver: "codex",
+        display_name: "Codex Main",
+        enabled: true,
+        accent_color: "#10a37f",
+        config: {},
+        models: ["gpt-5.4"],
+        state: "active",
+        config_generation: 1,
+      },
+    ];
+
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("provider-editor-codex-main");
+    await waitFor(() =>
+      expect(screen.getByTestId("provider-status-headline")).toHaveTextContent("Not signed in"),
+    );
+
+    // Launch embedded CLI sign-in terminal.
+    await userEvent.click(screen.getByTestId("provider-signin-btn"));
+    const term = await screen.findByTestId("provider-auth-terminal");
+    expect(await within(term).findByTestId("auth-device-code")).toHaveTextContent("ABCD-EFGH");
+    expect(within(term).getByTestId("auth-open-browser")).toBeInTheDocument();
+
+    // Update binary path override.
+    const binInput = screen.getByTestId("provider-binary-input");
+    await userEvent.type(binInput, "/opt/custom/bin/codex");
+    await userEvent.click(screen.getByTestId("provider-binary-save"));
+    await waitFor(() =>
+      expect(daemonCalls).toContainEqual(
+        expect.objectContaining({
+          op: "provider_account_update",
+          instance_id: "codex-main",
+          binary: "/opt/custom/bin/codex",
+        }),
+      ),
+    );
+
+    // Disable instance.
+    await userEvent.click(screen.getByTestId("provider-editor-enable-toggle"));
+    await waitFor(() =>
+      expect(daemonCalls).toContainEqual(
+        expect.objectContaining({
+          op: "provider_account_update",
+          instance_id: "codex-main",
+          enabled: false,
+        }),
+      ),
+    );
+
+    // Remove instance with confirmation.
+    await userEvent.click(screen.getByTestId("provider-remove-btn"));
+    await userEvent.click(screen.getByTestId("provider-confirm-remove"));
+    expect(await screen.findByTestId("providers-empty")).toBeInTheDocument();
+  });
+});

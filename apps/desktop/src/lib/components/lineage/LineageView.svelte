@@ -94,7 +94,7 @@
   {:else}
     <ul class="flex flex-wrap gap-1" aria-label={i18n.t("lineage.coverage")} data-testid="lineage-coverage">
       {#each coverage as c (c.type)}
-        <li class="chip !h-5 text-[10px] {c.count ? '' : 'opacity-50'}" data-type={c.type}>{typeName(c.type)} <span class="font-mono">{c.count}</span></li>
+        <li class="chip !h-5 text-[10px] {c.count ? '' : 'text-muted'}" data-type={c.type}>{typeName(c.type)} <span class="font-mono">{c.count}</span></li>
       {/each}
     </ul>
     <div class="flex gap-3 overflow-x-auto pb-2" role="list" aria-label={i18n.t("lineage.chain")}>

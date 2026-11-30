@@ -26,6 +26,10 @@ use tokio::sync::{mpsc, Mutex};
 
 /// How long a startup/reconnect attempt may take before we report "not running".
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long to wait for a newly auto-started `tammad` to publish its endpoint and accept `daemon.hello`.
+pub const AUTOSPAWN_WAIT: Duration = Duration::from_secs(5);
+/// Interval between connect probes while waiting for an auto-started `tammad`.
+const AUTOSPAWN_POLL: Duration = Duration::from_millis(150);
 /// Upper bound on events hydrated into the UI on attach (older history pages
 /// in on demand; the renderer caps its own projections too).
 pub const HYDRATE_CAP: u64 = 5_000;
@@ -152,6 +156,85 @@ pub(crate) fn user_home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
+/// Locate the bundled `tammad` sidecar (next to the desktop executable) or fall
+/// back to `tammad` on `PATH`.
+pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "tammad.exe"
+    } else {
+        "tammad"
+    };
+
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(dir) = current.parent() {
+            let direct = dir.join(exe_name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            // Also check sidecar target-triple naming (e.g. `tammad-x86_64-pc-windows-msvc.exe`).
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if name.starts_with("tammad-") && (!cfg!(windows) || name.ends_with(".exe")) {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Spawn `tammad` detached against `root` with null stdio (and no console
+/// window on Windows). Authorizes the current desktop executable for native
+/// consent automatically.
+fn spawn_tammad(root: &std::path::Path) -> Result<(), String> {
+    let bin = find_tammad_binary().ok_or_else(|| {
+        "bundled tammad binary not found next to TammaDesktop or on PATH".to_owned()
+    })?;
+    let _ = std::fs::create_dir_all(root);
+
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("run").arg("--home").arg(root);
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.arg("--consent-executable").arg(exe);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to start {}: {e}", bin.display()))
+}
+
+fn autospawn_allowed() -> bool {
+    !cfg!(test) && std::env::var_os("TAMMA_NO_AUTOSPAWN").is_none()
+}
+
 fn info_for(client: &DaemonClient, endpoint: Option<&Endpoint>) -> Option<DaemonInfo> {
     let ack = client.ack()?;
     Some(DaemonInfo {
@@ -191,8 +274,27 @@ impl DaemonLink {
         }
     }
 
-    /// Connect if not already connected. Never panics; failures land in
-    /// `reason` and the UI falls back to the labelled demo transport.
+    /// Try once to discover and dial `tammad` under `root`.
+    async fn try_dial_once(
+        root: &std::path::Path,
+        timeout: Duration,
+    ) -> Result<
+        (Endpoint, Arc<DaemonClient>, mpsc::Receiver<Notification>),
+        (Option<Endpoint>, ClientError),
+    > {
+        let endpoint = match daemon_client::discover_endpoint(root) {
+            Ok(e) => e,
+            Err(e) => return Err((None, e)),
+        };
+        match DaemonClient::connect(&endpoint, env!("CARGO_PKG_VERSION"), timeout).await {
+            Ok((client, notes)) => Ok((endpoint, client, notes)),
+            Err(e) => Err((Some(endpoint), e)),
+        }
+    }
+
+    /// Connect if not already connected. When no daemon is listening yet,
+    /// auto-starts the bundled `tammad` sidecar (unless disabled in tests or
+    /// via `TAMMA_NO_AUTOSPAWN=1`) and waits briefly for it to accept IPC.
     pub async fn ensure_connected<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
         let _attempt = self.connecting.lock().await;
         if self.client().await.is_some() {
@@ -202,31 +304,37 @@ impl DaemonLink {
         let env = std::env::var("TAMMA_HOME").ok();
         let Some(root) = ipc::tamma_home(env.as_deref(), home.as_deref()) else {
             let mut g = self.inner.lock().await;
-            g.last_error = Some("TAMMA_HOME is not an absolute path — using demo data".into());
+            g.last_error = Some("TAMMA_HOME is not an absolute path".into());
             drop(g);
             return self.status().await;
         };
-        let endpoint = daemon_client::discover_endpoint(&root);
-        let mut g = self.inner.lock().await;
-        let endpoint = match endpoint {
-            Ok(e) => e,
-            Err(e) => {
-                g.endpoint = None;
-                g.endpoint_display = Some(ipc::redact_home(&root, home.as_deref()));
-                g.last_error = Some(format!("tammad is not running ({e}) — using demo data"));
-                drop(g);
-                return self.status().await;
-            }
-        };
-        g.endpoint_display = Some(ipc::redact_home(&endpoint.path, home.as_deref()));
-        g.endpoint = Some(endpoint.clone());
-        drop(g);
 
-        let result =
-            DaemonClient::connect(&endpoint, env!("CARGO_PKG_VERSION"), CONNECT_TIMEOUT).await;
+        let mut attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
+        let mut spawn_err: Option<String> = None;
+
+        if attempt.is_err() && autospawn_allowed() {
+            match spawn_tammad(&root) {
+                Ok(()) => {
+                    let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
+                    while tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(AUTOSPAWN_POLL).await;
+                        attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
+                        if attempt.is_ok() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    spawn_err = Some(e);
+                }
+            }
+        }
+
         let mut g = self.inner.lock().await;
-        match result {
-            Ok((client, notes)) => {
+        match attempt {
+            Ok((endpoint, client, notes)) => {
+                g.endpoint_display = Some(ipc::redact_home(&endpoint.path, home.as_deref()));
+                g.endpoint = Some(endpoint);
                 g.client = Some(client.clone());
                 g.notes = Some(notes);
                 g.last_error = None;
@@ -242,13 +350,23 @@ impl DaemonLink {
                     },
                 );
             }
-            Err(e) => {
+            Err((endpoint, e)) => {
+                match endpoint {
+                    Some(ep) => {
+                        g.endpoint_display = Some(ipc::redact_home(&ep.path, home.as_deref()));
+                        g.endpoint = Some(ep);
+                    }
+                    None => {
+                        g.endpoint = None;
+                        g.endpoint_display = Some(ipc::redact_home(&root, home.as_deref()));
+                    }
+                }
                 let missing = matches!(&e, ClientError::Io(io)
                     if matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused));
-                g.last_error = Some(if missing {
-                    "tammad is not running — using demo data".into()
-                } else {
-                    format!("could not attach to tammad ({e}) — using demo data")
+                g.last_error = Some(match spawn_err {
+                    Some(se) => format!("tammad is not running ({se})"),
+                    None if missing => "tammad is not running".into(),
+                    None => format!("could not attach to tammad ({e})"),
                 });
                 drop(g);
             }

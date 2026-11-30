@@ -93,7 +93,7 @@ export interface DaemonState {
   threadTitles: Record<string, string>;
   /** Local catalog settings under `agents.messaging` (`config.set_local`). */
   agentMessaging: AgentMessagingSettings;
-  /** Live tammad link (null in demo sessions). */
+  /** Live tammad link (null before discovery). */
   live: { state: LiveConnectionState; daemon: DaemonInfo | null; reason: string | null } | null;
   /** Bounded raw DCB log + cursor (live sessions). */
   dcb: StoredEvent[];

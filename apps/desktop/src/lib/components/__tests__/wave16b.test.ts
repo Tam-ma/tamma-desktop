@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
 import { accountUrl, guidanceFor, normalizeBrainLogin, normalizeBrainStatus, safeLink } from "../../brain/tamma-ai";
 import { i18n } from "../../i18n/i18n.svelte";
-import { DemoTransport } from "../../ipc/demo-transport";
+import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
 
