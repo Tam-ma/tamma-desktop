@@ -1741,17 +1741,6 @@ async fn revocation_closes_live_sessions_and_stops_pushes() {
     // A holds a subscribed socket and a plain one; B holds one.
     let mut wa1 = Lan::connect(&url).await.unwrap();
     let mut sa1 = wire_session(&mut wa1, &bundle, &a, now).await.unwrap();
-    let cursor = cmd(&mut wa1, &mut sa1, "events.resume", json!({}), now).await["result"].clone();
-    let sub = cmd(
-        &mut wa1,
-        &mut sa1,
-        "events.resume",
-        json!({"storeId": cursor["storeId"], "after_seq": cursor["seq"], "subscribe": true}),
-        now,
-    )
-    .await["result"]
-        .clone();
-    assert_eq!(sub["snapshot"], false);
     let mut wa2 = Lan::connect(&url).await.unwrap();
     let mut sa2 = wire_session(&mut wa2, &bundle, &a, now).await.unwrap();
     let mut wb = Lan::connect(&url).await.unwrap();
@@ -1779,6 +1768,19 @@ async fn revocation_closes_live_sessions_and_stops_pushes() {
             .unwrap()
     };
     assert_eq!(sessions_of(&a.device_id), 2);
+    // Subscribe from the head after all setup events, including the remote command receipt.
+    // A page queued before revocation would legitimately precede the socket close.
+    let cursor = cmd(&mut wa1, &mut sa1, "events.resume", json!({}), now).await["result"].clone();
+    let sub = cmd(
+        &mut wa1,
+        &mut sa1,
+        "events.resume",
+        json!({"storeId": cursor["storeId"], "after_seq": cursor["seq"], "subscribe": true}),
+        now,
+    )
+    .await["result"]
+        .clone();
+    assert_eq!(sub["snapshot"], false);
     let revoked = h
         .call("device.revoke", json!({"deviceId": a.device_id}))
         .await;
