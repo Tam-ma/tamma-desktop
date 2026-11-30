@@ -56,6 +56,8 @@ async fn composer_request_to_reviewed_local_merge() {
 }
 
 async fn golden_path() {
+    let start = std::time::Instant::now();
+    let progress = |step: &str| eprintln!("[{:?}] {step}", start.elapsed());
     let home = Home::new();
     let repo = home.dir.path().join("example");
     std::fs::create_dir(&repo).unwrap();
@@ -71,6 +73,7 @@ async fn golden_path() {
         &repo,
         &["-c", "commit.gpgsign=false", "commit", "-qm", "baseline"],
     );
+    progress("starting daemon");
     let daemon = home.start().await;
     let mut c = client(&daemon).await;
     let (desktop, _events) = DaemonClient::connect(
@@ -83,7 +86,10 @@ async fn golden_path() {
     let request = "Fix pageCount(25,10) to return three pages.";
     let comment = "Document rounding for partial pages.";
     let corrected = "module.exports = (n,s) => Math.ceil(n/s);";
-    fake_provider::register_pair(&mut c, home.dir.path(), json!({"diff_review":{"file":"page.js","required_text":"// Round up partial pages.","issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
+    let project = call(&mut c, "project.add", json!({"path":repo})).await;
+    let project_id = project["project_id"].as_str().unwrap();
+    progress("registering provider fixtures");
+    fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"diff_review":{"file":"page.js","required_text":"// Round up partial pages.","issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
         {"match":"Use the tool results above","reply":{"message":"Ready for approval."}},
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","brief":request,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":true,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
@@ -91,35 +97,33 @@ async fn golden_path() {
         {"match":comment,"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
-    // TODO(#56): register via the project registry when available on main.
-    call(
-        &mut c,
-        "thread.create",
-        json!({"project_id":"example","title":"Shop utils","repo_path":repo}),
-    )
-    .await;
+
     call(
         &mut c,
         "governance.dial.set",
         json!({"value":100,"document_overrides":[{"documentType":"plan","acceptor":"human"},{"documentType":"review","acceptor":"human"}]}),
     )
     .await;
+    progress("submitting Composer request");
     let chat = host(
         &desktop,
-        json!({"op":"orc_chat","project_id":"example","text":request}),
+        json!({"op":"orc_chat","project_id":project_id,"text":request}),
     )
     .await;
     let proposal = &chat["tool_results"][0];
     assert_eq!(proposal["status"], "approval_required", "{chat}");
+    progress("approving start proposal");
     let started = host(
         &desktop,
-        json!({"op":"orc_approve_start","proposal_id":proposal["proposal_id"],"project_id":"example"}),
+        json!({"op":"orc_approve_start","proposal_id":proposal["proposal_id"],"project_id":project_id}),
     )
     .await;
     let id = &started["workflow_id"];
+    progress("waiting for plan acceptance");
     let task = pending_task(&mut c, id).await;
     assert_eq!(task["action_key"], "document-type:plan", "{task}");
     let mut operator = client(&daemon).await;
+    progress("accepting plan and waiting for Write permission");
     let approve = async {
         loop {
             let turns = call(&mut operator, "provider.turn.list", json!({})).await;
@@ -136,9 +140,12 @@ async fn golden_path() {
                     json!({"turn_id":tid}),
                 )
                 .await;
+                progress("sending Write permission");
                 host(&desktop,json!({"op":"provider_approval_respond","turn_id":tid,"request_id":events["pending_approvals"][0]["request"]["request_id"],"decision":"allow_once"})).await;
                 break;
             }
+            let run = call(&mut operator,"workflow.status",json!({"workflow_id":id})).await;
+            assert!(matches!(run["status"].as_str(),Some("running"|"waiting")), "workflow ended before Write permission: {run}");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
@@ -150,7 +157,9 @@ async fn golden_path() {
             json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-plan","response":"accept"})
         )
     );
+    progress("waiting for independent reviews");
     for round in 0..2 {
+        progress(&format!("waiting for review round {}", round+1));
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["action_key"], "document-type:review");
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
@@ -166,9 +175,11 @@ async fn golden_path() {
             round == 1
         );
         assert_eq!(git(&repo, &["rev-parse", "main"]), state["base_oid"]);
+        progress(&format!("accepting review round {}", round+1));
         call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"})).await;
     }
 
+    progress("waiting for local merge");
     let result = loop {
         let s = call(&mut c, "workflow.status", json!({"workflow_id":id})).await;
         if s["status"] != "running" {
@@ -268,6 +279,7 @@ async fn golden_path() {
         billed.into_iter().collect::<Vec<_>>(),
         ["fixture", "fixture-reviewer"]
     );
+    progress("shutting down daemon");
     daemon.shutdown().await;
 }
 

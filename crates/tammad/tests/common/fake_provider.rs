@@ -5,10 +5,16 @@ use tamma_workflows::documents::{examples::valid_example, DocumentTypeKey};
 use tammad::Client;
 
 pub async fn register(client: &mut Client, dir: &Path, rules: Value) {
-    register_pair(client, dir, json!({"rules":rules}), "claude").await;
+    register_pair(client, dir, "example", json!({"rules":rules}), "claude").await;
 }
 
-pub async fn register_pair(client: &mut Client, dir: &Path, mut script: Value, reviewer: &str) {
+pub async fn register_pair(
+    client: &mut Client,
+    dir: &Path,
+    project: &str,
+    mut script: Value,
+    reviewer: &str,
+) {
     let mut documents = json!({});
     for key in DocumentTypeKey::ALL {
         documents[key.wire()] = valid_example(*key);
@@ -24,7 +30,7 @@ pub async fn register_pair(client: &mut Client, dir: &Path, mut script: Value, r
         }
         client.call("provider.account.register",json!({"instance_id":id,"account_home":"isolated","driver":driver,"models":["fixture-model"],"config":config})).await.unwrap();
     }
-    client.call("provider.routing.chain.set",json!({"chain":{"id":"fixture-chain","scope":{"project":"example"},"entries":[{"instance_id":"fixture","model":"fixture-model"},{"instance_id":"fixture-reviewer","model":"fixture-model"}]}})).await.unwrap();
+    client.call("provider.routing.chain.set",json!({"chain":{"id":"fixture-chain","scope":{"project":project},"entries":[{"instance_id":"fixture","model":"fixture-model"},{"instance_id":"fixture-reviewer","model":"fixture-model"}]}})).await.unwrap();
 }
 
 pub fn calls(dir: &Path) -> Vec<Value> {
