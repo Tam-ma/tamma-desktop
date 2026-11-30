@@ -294,6 +294,8 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(repo.join("README.md"), "hi\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
@@ -442,6 +444,8 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     )
     .unwrap();
     let folder = std::fs::canonicalize(&repo).unwrap();
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
     git(&repo, &["add", "."]);
     git(
@@ -737,6 +741,8 @@ async fn project_workflow_edits_tests_commits_and_merges() {
     let repo = home.dir.path().join("example");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
     std::fs::write(
         repo.join("original.test.js"),
@@ -781,6 +787,7 @@ async fn project_workflow_edits_tests_commits_and_merges() {
     assert_eq!(state["green"]["lint"]["exit_code"], 0);
     assert_eq!(state["authors"], json!(["fixture"]));
     let worktrees = call(&mut c, "worktree.list", json!({})).await;
+    assert!(worktrees["worktrees"].as_array().unwrap().is_empty());
     let calls = fake_provider::calls(home.dir.path());
     assert_eq!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
     let reviews: Vec<_> = calls
@@ -795,7 +802,7 @@ async fn project_workflow_edits_tests_commits_and_merges() {
             .unwrap()
             .contains("Leave committing to Tamma")
     }) {
-        assert_eq!(turn["cwd"], worktrees["worktrees"][0]["worktree_path"]);
+        assert_eq!(turn["cwd"], result["outputs"]["merge"]["worktree_path"]);
     }
     assert_eq!(
         git(&repo, &["rev-parse", "main"]),

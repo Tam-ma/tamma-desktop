@@ -33,7 +33,7 @@ def respond(prompt, model=None):
             continue
         if rule.get("approval"):
             emit({"type":"control_request","request_id":"fixture-request","request":{
-                "subtype":"can_use_tool","tool_name":"Write","input":{"path":"regression.test.js"}}})
+                "subtype":"can_use_tool","tool_name":"Bash" if rule["approval"] == "Bash" else "Write","input":{"command":rule.get("command", "cat page.js")} if rule["approval"] == "Bash" else {"path":"regression.test.js"}}})
             if rule.get("hang"):
                 while True:
                     time.sleep(1)

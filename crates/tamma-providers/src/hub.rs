@@ -311,6 +311,8 @@ impl RouteSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnSpec {
+    #[serde(skip)]
+    pub approval_policy: crate::approvals::ReadPolicy,
     /// Canonical project or managed worktree root selected by the owning subsystem.
     /// IPC callers cannot select a provider process directory directly.
     #[serde(skip)]

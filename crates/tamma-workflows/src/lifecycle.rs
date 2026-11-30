@@ -59,6 +59,7 @@ pub struct StageSpec {
 /// Workflow context a stage runs in.
 #[derive(Debug, Clone)]
 pub(crate) struct StageCtx {
+    pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub cwd: Option<std::path::PathBuf>,
     pub review_authors: Vec<String>,
     pub workflow_id: String,
@@ -488,6 +489,7 @@ impl Workflows {
             brief.push_str(line);
         }
         let req = AgentRequest {
+            approval_policy: ctx.approval_policy.clone(),
             cwd: ctx.cwd.clone(),
             review_authors: ctx.review_authors.clone(),
             sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
@@ -697,6 +699,7 @@ impl Workflows {
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             let req = AgentRequest {
+                approval_policy: ctx.approval_policy.clone(),
                 cwd: ctx.cwd.clone(),
                 review_authors: review_author.iter().cloned().collect(),
                 sub_thread_id: format!("{}:{}:review:{}", ctx.workflow_id, spec.stage_id, i + 1),
@@ -1038,21 +1041,14 @@ impl Workflows {
                 }), &now)?;
                 return Ok(());
             }
-            let review = bm.request["review_id"].as_str().map(str::to_owned);
+
             create_task(tx, bookmark_id, &NewTask {
                 kind: "acceptance",
                 workflow_id: bm.workflow_id.clone(),
                 issue_id: doc.issue_id.clone(),
                 project_id,
                 title: format!("Accept {} r{}", key.name(), doc.envelope.revision),
-                summary: format!(
-                    "{} for issue {} needs a local decision (dial {} < threshold {}){}.",
-                    key.name(),
-                    doc.issue_id,
-                    resolved.dial,
-                    if resolved.always_escalate { "AlwaysHuman".to_owned() } else { resolved.min_autonomy.to_string() },
-                    review.map(|r| format!("; review {r}")).unwrap_or_default()
-                ),
+                summary: format!("Review the {} and decide whether work should continue.", key.name().to_lowercase()),
                 subject: json!({"kind": "document", "id": doc.envelope.document_id, "revision": doc.envelope.revision.to_string()}),
                 action_key: key.action_key(),
                 reason: if resolved.decision == Decision::Denied { "action disabled by policy".into() } else { "below autonomy threshold".into() },

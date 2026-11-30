@@ -120,6 +120,7 @@ impl TurnCheckpoint {
         }
         if self.after.is_some() {
             refs.push(pin_ref(&self.checkpoint_id, "after"));
+            refs.push(pin_ref(&self.checkpoint_id, "reviewed"));
         }
         refs
     }
@@ -392,6 +393,15 @@ impl Workspace {
             .arg(oid)
             .run()?;
         Ok(())
+    }
+
+    pub fn pin_reviewed(&self, cp: &TurnCheckpoint, head: &str) -> Result<()> {
+        self.pin(
+            &self.active(&cp.worktree_id)?,
+            &cp.checkpoint_id,
+            "reviewed",
+            head,
+        )
     }
 
     /// Captures the worktree content without touching the user's index.
