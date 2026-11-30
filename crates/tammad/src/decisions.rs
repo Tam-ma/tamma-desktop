@@ -35,9 +35,12 @@ impl DecisionService {
     pub fn new(config: &DaemonConfig, store: Store) -> Self {
         let root = config.state_root.path();
         let scope = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        let vault: Arc<dyn SecretVault> = Arc::new(keychain::Keychain(scope));
+        #[cfg(test)]
+        let vault = config.connectors.vault.clone().unwrap_or(vault);
         Self {
             enabled: config.jev_enabled,
-            vault: Arc::new(keychain::Keychain(scope)),
+            vault,
             transport: config.connectors.transport.clone(),
             store,
             catalog: Default::default(),
@@ -356,3 +359,6 @@ mod tests {
         assert!(!json!(events).to_string().contains("fixture"));
     }
 }
+
+#[cfg(test)]
+mod gate_tests;
