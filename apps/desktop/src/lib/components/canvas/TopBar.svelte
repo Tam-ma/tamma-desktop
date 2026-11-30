@@ -46,16 +46,7 @@
         {/if}
       </span>
     {/if}
-    {#if daemon.connection.source === "demo"}
-      <span class="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-warn/15 px-2 py-1 text-[11px] font-medium text-warn" title={daemon.connection.note}>
-        <Icon name="activity" size={12} stroke={2} /><span class="hidden @[40rem]:inline">Demo data</span>
-      </span>
-      {#if daemon.connection.native}
-        <button type="button" class="btn btn-sm btn-ghost shrink-0" disabled={reconnecting} onclick={() => void reconnect()} title="Retry attaching to tammad">
-          <Icon name="refresh" size={13} />{reconnecting ? "Connecting…" : "Connect"}
-        </button>
-      {/if}
-    {:else if live}
+    {#if live}
       <span
         class="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium {live.state === 'connected' ? 'bg-ok/12 text-ok' : live.state === 'draining' ? 'bg-warn/15 text-warn' : 'bg-danger/12 text-danger'}"
         title={daemon.connection.note}

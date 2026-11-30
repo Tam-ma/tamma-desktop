@@ -141,7 +141,6 @@ export const en = {
 
   "status.region": "Status",
   "status.health.ok": "Connected",
-  "status.health.demo": "Demo",
   "status.health.connecting": "Connecting",
   "status.health.offline": "Offline",
   "status.latencyTitle": "Daemon round-trip latency",
@@ -205,7 +204,7 @@ export const en = {
   "welcome.daemonBody": "tammad owns every workflow; the desktop app is a window onto it.",
   "welcome.daemonLabel": "Local daemon",
   "welcome.daemonStarting": "Starting tammad…",
-  "welcome.daemonUnavailable": "tammad isn't reachable. You can keep exploring with demo data.",
+  "welcome.daemonUnavailable": "tammad isn't reachable yet. Click Retry to start or reconnect the local daemon.",
   "welcome.retry": "Retry",
   "welcome.reposBody": "Repositories and worktrees tammad already knows about.",
   "welcome.ignore": "Ignore",

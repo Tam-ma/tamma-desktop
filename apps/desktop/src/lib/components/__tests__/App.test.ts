@@ -40,7 +40,6 @@ describe("Locked 4-zone shell", () => {
     expect(screen.queryByTestId("right-pane")).toBeNull();
     expect(screen.getByTestId("branch-pill")).toHaveTextContent("PR #2");
     expect(screen.getByRole("button", { name: /Autonomy dial 75/ })).toBeInTheDocument();
-    expect(screen.getByText("Demo data")).toBeInTheDocument();
   });
 
   it("⌘B removes the left nav entirely (0 px, no residual rail) and restores it", async () => {

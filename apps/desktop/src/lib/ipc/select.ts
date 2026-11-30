@@ -1,8 +1,7 @@
 import { CONTRACTS_VERSION, MAX_IPC_FRAME_BYTES, type ServerHello } from "@tamma/document-contracts";
 import { isTauri } from "@tauri-apps/api/core";
-import { DemoTransport, type DemoOptions } from "./demo-transport";
 import { TauriShell } from "./tauri-transport";
-import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "./transport";
+import { TransportError, type ConnectionInfo, type EventSink, type Transport, type Unsubscribe } from "./transport";
 import type { CommandArgs, CommandName, CommandResult, DaemonInfo } from "./types";
 
 /** tammad wire features (`daemon.status`, …) → contract capability ids. */
@@ -99,6 +98,42 @@ export class NativeTransport implements Transport {
   }
 }
 
-export function selectTransport(demo: DemoOptions = { autoplay: true }): Transport {
-  return isTauri() ? new NativeTransport(new TauriShell()) : new DemoTransport(demo);
+/**
+ * Honest offline transport used only when the frontend is opened outside the
+ * native Tauri host (e.g. a plain browser tab during development). Never
+ * fabricates projects, threads, or provider accounts.
+ */
+export class OfflineTransport implements Transport {
+  readonly name = "offline";
+
+  async connect(): Promise<ConnectionInfo> {
+    return {
+      source: "tammad",
+      native: false,
+      handshake: {
+        outcome: "rejected",
+        error: {
+          code: "IPC.HELLO.MALFORMED",
+          message: "tammad requires the TammaDesktop native host",
+          server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
+        },
+      },
+      daemonStatus: null,
+      note: "tammad is not connected",
+    };
+  }
+
+  async subscribe(_sink: EventSink): Promise<Unsubscribe> {
+    return () => {};
+  }
+
+  async request<K extends CommandName>(command: K, _args: CommandArgs<K>): Promise<CommandResult<K>> {
+    throw new TransportError("DAEMON.NOT_CONNECTED", `'${command}' requires a live tammad connection`);
+  }
+
+  close(): void {}
+}
+
+export function selectTransport(): Transport {
+  return isTauri() ? new NativeTransport(new TauriShell()) : new OfflineTransport();
 }

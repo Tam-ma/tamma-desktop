@@ -141,7 +141,6 @@ export const ar: Record<MessageKey, string> = {
 
   "status.region": "الحالة",
   "status.health.ok": "متصل",
-  "status.health.demo": "بيانات تجريبية",
   "status.health.connecting": "جارٍ الاتصال",
   "status.health.offline": "غير متصل",
   "status.latencyTitle": "زمن الاستجابة ذهابًا وإيابًا للخادم",
@@ -205,7 +204,7 @@ export const ar: Record<MessageKey, string> = {
   "welcome.daemonBody": "يملك tammad كل مسارات العمل؛ وتطبيق سطح المكتب نافذة عليه.",
   "welcome.daemonLabel": "الخادم المحلي",
   "welcome.daemonStarting": "جارٍ تشغيل tammad…",
-  "welcome.daemonUnavailable": "لا يمكن الوصول إلى tammad. يمكنك متابعة الاستكشاف ببيانات تجريبية.",
+  "welcome.daemonUnavailable": "لا يمكن الوصول إلى tammad بعد. انقر على إعادة المحاولة لتشغيل الخادم المحلي أو إعادة الاتصال به.",
   "welcome.retry": "إعادة المحاولة",
   "welcome.reposBody": "المستودعات ومساحات العمل التي يعرفها tammad مسبقًا.",
   "welcome.ignore": "تجاهل",

@@ -40,7 +40,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
   it("renders the ambient status bar with health, latency, dial and an always-present decision badge", async () => {
     await renderShell();
     const bar = screen.getByTestId("status-bar");
-    expect(within(bar).getByTestId("status-health")).toHaveTextContent("Demo");
+    expect(within(bar).getByTestId("status-health")).toHaveTextContent("Offline");
     expect(within(bar).getByTestId("escalation-badge")).toHaveTextContent(String(daemon.pendingDecisions.length));
     expect(screen.getAllByRole("button", { name: /^Autonomy dial \d+/ })).toHaveLength(1);
   });

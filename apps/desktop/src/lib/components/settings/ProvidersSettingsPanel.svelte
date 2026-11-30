@@ -441,7 +441,7 @@
     <div class="min-w-0 flex-1">
       <h2 class="text-base font-semibold">AI Providers &amp; Accounts</h2>
       <p class="mt-0.5 text-xs text-muted">
-        Connect your own CLI subscriptions, API keys, or local Ollama / LM Studio servers. Runs locally with zero Tamma AI account required.
+        Connect your own CLI subscriptions, API keys, or local Ollama / LM Studio servers. All agent turns run locally through your own configured providers.
       </p>
     </div>
     <div class="flex items-center gap-2">

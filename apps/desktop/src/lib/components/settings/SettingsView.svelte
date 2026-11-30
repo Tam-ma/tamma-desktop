@@ -151,7 +151,7 @@
     {:else if ui.settingsSection === "tamma-ai"}
       <div class="mx-auto flex max-w-3xl flex-col gap-4 p-5">
         <div class="rounded-lg border border-border bg-surface-2 px-3.5 py-2.5 text-xs text-muted">
-          Tamma AI is an optional cloud Workflow Brain. You can use TammaDesktop completely locally with your own subscriptions, API keys, or local models under
+          Tamma AI is the optional cloud Workflow Brain for orchestration playbooks. Every run still executes locally through your own AI accounts configured under
           <button type="button" class="font-medium text-accent-2 underline" onclick={() => ui.setSettingsSection("providers")}>Providers</button>.
         </div>
         <TammaAiPanel />

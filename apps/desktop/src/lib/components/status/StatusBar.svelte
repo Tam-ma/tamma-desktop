@@ -19,12 +19,11 @@
   const lastFailover = $derived(daemon.state.failover.at(-1) ?? null);
   const recovered = $derived(lastFailover?.reason === "recovered");
 
-  type Health = "ok" | "demo" | "connecting" | "offline";
+  type Health = "ok" | "connecting" | "offline";
   const health = $derived.by((): Health => {
     const c = daemon.connection;
     if (c.phase === "connecting" || c.phase === "idle") return "connecting";
     if (c.phase === "error") return "offline";
-    if (c.source === "demo") return "demo";
     return daemon.state.live?.state === "connected" ? "ok" : "offline";
   });
 
