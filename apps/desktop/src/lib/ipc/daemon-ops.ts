@@ -17,7 +17,9 @@ export type DaemonOp =
   | { op: "governance_dial_set"; value: number; surface?: string }
   | { op: "routing_order_get"; role: string }
   | { op: "routing_order_set"; orders: SettingsOrder[]; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision: number }
-  | { op: "orc_chat"; project_id: string; text: string }
+  | { op: "orc_chat"; project_id: string; text: string; command_id?: string }
+  | { op: "orc_approve_start"; project_id: string; proposal_id: string }
+  | { op: "workflow_status"; workflow_id: string }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
   | { op: "provider_turn_list" }

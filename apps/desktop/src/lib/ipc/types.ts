@@ -288,6 +288,7 @@ export interface DecisionItem {
 }
 
 export type OrcItem =
+  | { kind: "activity"; id: string; at: number; label: string; projectId: string; proposalId: string | null; details: string[]; runId: string | null }
   | MessageItem
   | DividerItem
   | InterventionItem

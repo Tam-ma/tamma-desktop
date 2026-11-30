@@ -17,6 +17,8 @@
 //!
 //! [`ChatModel`]: crate::ports::ChatModel
 
+use std::{io::Read, path::Path};
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -205,10 +207,7 @@ fn bounded_text(text: &str) -> Result<String> {
     Ok(t.to_owned())
 }
 
-/// Fields the orchestrator may set on `workflow.start`. Everything that selects code to run
-/// or a place to run it (`repo_path`, `test_command`, `base_ref`), links a schedule occurrence
-/// (`occurrence_id`), or changes execution mode (`wait`) stays with authenticated local callers:
-/// model output must never choose a command line or a filesystem location.
+/// Model-selected inputs. Paths, execution mode and idempotency keys come from the daemon.
 const ORC_START_FIELDS: &[&str] = &[
     "definition_id",
     "issue_id",
@@ -216,12 +215,13 @@ const ORC_START_FIELDS: &[&str] = &[
     "brief",
     "title",
     "dry_run",
-    "command_id",
+    "test_command",
+    "lint_command",
 ];
 
 /// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
 /// [`ORC_START_FIELDS`] (an explicit failure the model can see, not a silent drop).
-fn orc_start_args(args: &Value, project: &str) -> Result<Value> {
+fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) -> Result<Value> {
     let Some(obj) = args.as_object() else {
         return Err(WorkflowError::invalid("`workflow.start` takes an object"));
     };
@@ -233,17 +233,81 @@ fn orc_start_args(args: &Value, project: &str) -> Result<Value> {
     if !refused.is_empty() {
         refused.sort_unstable();
         return Err(WorkflowError::invalid(format!(
-            "the orchestrator cannot set {} on `workflow.start` (allowed: {})",
+            "Tamma cannot set {} on `workflow.start` (allowed: {})",
             refused.join(", "),
             ORC_START_FIELDS.join(", ")
         )));
     }
     let mut out = args.clone();
     out["wait"] = json!(false);
-    if out.get("project_id").is_none() {
-        out["project_id"] = json!(project);
+    if out.get("project_id").is_some_and(|id| id != project) {
+        return Err(WorkflowError::invalid(
+            "Choose the active project to start work.",
+        ));
+    }
+    out["project_id"] = json!(project);
+    if let Some((_, path)) = root {
+        out["repo_path"] = json!(path);
+    } else if out["definition_id"] == "adl.issue-to-pr" {
+        return Err(WorkflowError::invalid(
+            "Choose a project folder before starting this work.",
+        ));
+    }
+    for key in ["test_command", "lint_command"] {
+        if let Some(cmd) = out.get(key) {
+            let valid = cmd.as_array().is_some_and(|argv| {
+                !argv.is_empty()
+                    && argv.len() <= 64
+                    && argv.iter().all(|a| {
+                        a.as_str()
+                            .is_some_and(|a| !a.is_empty() && a.len() <= 4096 && !a.contains('\0'))
+                    })
+            });
+            if !valid {
+                return Err(WorkflowError::invalid(
+                    "Commands must be lists of arguments.",
+                ));
+            }
+        }
+    }
+    if let Some(lint) = out.as_object_mut().and_then(|o| o.remove("lint_command")) {
+        out["input"] = json!({"lint_command": lint});
     }
     Ok(out)
+}
+
+/// Read only manifest names and script keys. Command bodies never enter the prompt.
+fn suggested_checks(folder: &Path) -> Vec<String> {
+    let mut checks = Vec::new();
+    if folder.join("Cargo.toml").is_file() {
+        checks.extend(["cargo test".into(), "cargo clippy".into()]);
+    }
+    if folder.join("go.mod").is_file() {
+        checks.push("go test ./...".into());
+    }
+    let path = folder.join("package.json");
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024)
+    {
+        if let Ok(file) = std::fs::File::open(path) {
+            if let Ok(manifest) = serde_json::from_reader::<_, Value>(file.take(256 * 1024)) {
+                let manager = if folder.join("pnpm-lock.yaml").is_file() {
+                    "pnpm"
+                } else if folder.join("yarn.lock").is_file() {
+                    "yarn"
+                } else {
+                    "npm"
+                };
+                for script in ["test", "lint"] {
+                    if manifest["scripts"][script].is_string() {
+                        checks.push(format!("{manager} run {script}"));
+                    }
+                }
+            }
+        }
+    }
+    checks
 }
 
 impl Workflows {
@@ -402,17 +466,36 @@ impl Workflows {
         })
     }
 
-    fn orc_prompt(&self, project: &str, text: &str) -> Result<String> {
+    fn orc_prompt(
+        &self,
+        project: &str,
+        text: &str,
+        root: Option<&(String, String)>,
+    ) -> Result<String> {
+        let checks = root
+            .map(|(_, path)| suggested_checks(Path::new(path)))
+            .unwrap_or_default();
         self.read(|c| {
             let pending: i64 = c.query_row("SELECT COUNT(*) FROM tasks WHERE state = 'pending'", [], |r| r.get(0))?;
             let running: i64 = c.query_row("SELECT COUNT(*) FROM workflows WHERE status IN ('running','waiting')", [], |r| r.get(0))?;
             let dial = crate::policy::load_policy(c)?.global_dial;
             let mut out = format!(
-                "You are orc, the resident local orchestrator for project {project}. You route work and decisions; \
-                 you never execute workflow stages, edit code or answer human decisions yourself.\n\
-                 Status: {running} active workflow(s), {pending} pending human task(s), autonomy dial {dial}.\n\
+                "You are Tamma. Speak in everyday language. Keep tool names and internal identifiers out of your replies. \
+                 When asked to fix code, propose the change and call workflow.start with definition_id adl.issue-to-pr and the request in brief. \
+                 The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command as argument arrays for human confirmation. \
+                 Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal.\n\
+                 Active project: {project}. {running} active runs, {pending} pending decisions, autonomy dial {dial}.\n\
                  Tools (reply with one JSON object per line: {{\"tool\": name, \"args\": {{…}}}}):\n"
             );
+            if let Some((title, path)) = root {
+                out.push_str(&format!("Project name: {title}. Folder: {path}\n"));
+                if !checks.is_empty() {
+                    out.push_str(&format!("Suggested checks: {}. Confirm before use.\n", checks.join(", ")));
+                }
+            }
+            for def in crate::engine::catalog() {
+                out.push_str(&format!("- {}: {}\n", def.id, def.description));
+            }
             for (name, action, _, description) in TOOLS {
                 out.push_str(&format!("- {name}: {description}{}\n", action.map(|a| format!(" [governed by {a}]")).unwrap_or_default()));
             }
@@ -433,25 +516,29 @@ impl Workflows {
     }
 
     /// The governed tool gateway (the only path from model output to an action).
-    fn orc_tool(&self, orc_id: &str, project: &str, call: &ToolCall) -> Value {
+    fn orc_tool(
+        &self,
+        orc_id: &str,
+        project: &str,
+        call: &ToolCall,
+        root: Option<&(String, String)>,
+    ) -> Value {
         let Some((name, action, _, _)) = TOOLS.iter().find(|(n, ..)| *n == call.tool) else {
             return json!({"tool": call.tool, "status": "denied", "reason": "not in the orchestrator toolset"});
         };
         let principal = format!("orc:{orc_id}");
-        if let Some(action) = action {
-            let decision = match self.read(|c| crate::policy::decide(c, action)) {
+        let decision = match action {
+            Some(action) => match self.read(|c| crate::policy::decide(c, action)) {
                 Ok(r) => r.decision,
                 Err(e) => return json!({"tool": name, "status": "failed", "reason": e.message}),
-            };
-            match decision {
-                Decision::Automated => {}
-                Decision::Human => {
-                    return json!({"tool": name, "status": "approval_required", "action_key": action, "reason": "a local human must approve this action"})
-                }
-                Decision::Denied => {
-                    return json!({"tool": name, "status": "denied", "action_key": action, "reason": "disabled by policy"})
-                }
-            }
+            },
+            None => Decision::Automated,
+        };
+        if decision == Decision::Denied {
+            return json!({"tool": name, "status": "denied", "action_key": action, "reason": "disabled by policy"});
+        }
+        if decision == Decision::Human && *name != "workflow.start" {
+            return json!({"tool": name, "status": "approval_required", "action_key": action});
         }
         let args = if call.args.is_object() {
             call.args.clone()
@@ -471,8 +558,43 @@ impl Workflows {
                 .hub
                 .as_ref()
                 .map_or_else(|| json!({"accounts": []}), |h| h.list(false))),
-            "workflow.start" => match orc_start_args(&args, project) {
-                Ok(args) => self.workflow_start(args, &principal),
+            "workflow.start" => match orc_start_args(&args, project, root) {
+                Ok(mut args) => {
+                    if decision == Decision::Automated
+                        && args.get("test_command").is_none()
+                        && args.get("input").is_none()
+                    {
+                        self.workflow_start(args, &principal)
+                    } else {
+                        let Some(definition) = args["definition_id"]
+                            .as_str()
+                            .and_then(crate::engine::definition)
+                        else {
+                            return json!({"tool":name,"status":"failed","reason":"Choose a flow from the catalog."});
+                        };
+                        args["command_id"] = json!(new_id());
+                        match self.tx(|tx| {
+                            record_message(
+                                tx,
+                                &OrcMessage {
+                                    channel: "chat",
+                                    direction: "outbound",
+                                    project_id: project,
+                                    kind: "start.proposal",
+                                    body: args.clone(),
+                                    correlation_id: None,
+                                    causation_id: None,
+                                },
+                                &self.now(),
+                            )
+                        }) {
+                            Ok(id) => {
+                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"proposal":args,"flow_title":definition.title,"action_key":"platform-task:workflow.control"})
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
                 Err(e) => Err(e),
             },
             "workflow.cancel" => self.workflow_cancel(args, &principal),
@@ -492,6 +614,41 @@ impl Workflows {
 
     /// `orc.chat`: one user message → one orc turn (+ governed tool calls) → one reply.
     pub fn orc_chat(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.orc_project_chat(raw, principal, None)
+    }
+
+    pub fn orc_approve_start(&self, raw: Value, principal: &str) -> Result<Value> {
+        let id = raw["proposal_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("Missing proposal"))?;
+        let project = raw["project_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("Missing project"))?;
+        let args = self.read(|c| {
+            if crate::policy::decide(c, "platform-task:workflow.control")?.decision == Decision::Denied {
+                return Err(WorkflowError::invalid("Starting work is disabled."));
+            }
+            let body: String = c.query_row("SELECT body FROM orc_messages WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal'", [id, project], |r| r.get(0))?;
+            Ok(serde_json::from_str(&body)?)
+        })?;
+        let result = self.workflow_start(args, principal)?;
+        self.tx(|tx| {
+            let changed = tx.execute("UPDATE orc_messages SET state='approved' WHERE message_id=?1 AND state='recorded'", [id])?;
+            if changed == 1 {
+                ev("ORC.TOOL.COMPLETED",json!({"projectId":project,"tool":"workflow.start","proposalId":id,"workflowId":result["workflow_id"]}))
+                    .tag("projectId",project).emit(tx)?;
+            }
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    pub fn orc_project_chat(
+        &self,
+        raw: Value,
+        principal: &str,
+        root: Option<(String, String)>,
+    ) -> Result<Value> {
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
         let text = bounded_text(&p.text)?;
@@ -503,6 +660,12 @@ impl Workflows {
                 if let (_, Some(previous)) = receipt_lookup(tx, "orc.chat", cid, &normalized)? {
                     return Ok((String::new(), String::new(), Some(previous)));
                 }
+            }
+            if let Some(cid) = &p.command_id {
+                let recorded: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE correlation_id=?1 AND channel='chat' AND kind='user')",
+                    [cid], |r| r.get(0))?;
+                if recorded { return Err(WorkflowError::conflict("This message has already been submitted.")); }
             }
             let orc_id = ensure_orc(tx, &now)?;
             let id = record_message(
@@ -520,7 +683,7 @@ impl Workflows {
             )?;
             ev(
                 "ORC.MESSAGE.SUBMITTED",
-                json!({"projectId": project, "text": text, "author": "user", "messageId": id}),
+                json!({"projectId": project, "text": text, "author": "user", "messageId": id, "commandId": p.command_id}),
             )
             .tag("projectId", &project)
             .tag("orcId", &orc_id)
@@ -532,24 +695,78 @@ impl Workflows {
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
-        let prompt = self.orc_prompt(&project, &text)?;
-        let req = ChatRequest {
+        let prompt = self.orc_prompt(&project, &text, root.as_ref())?;
+        let mut req = ChatRequest {
             message_id: message_id.clone(),
             project_id: project.clone(),
             prompt,
             text: text.clone(),
         };
-        let (reply_text, tool_results, provider, tokens, failure) = match self.cfg.ports.chat.reply(&req) {
-            Ok(reply) => {
-                let results: Vec<Value> = reply
-                    .tool_calls
-                    .iter()
-                    .take(MAX_TOOL_CALLS)
-                    .map(|call| self.orc_tool(&orc_id, &project, call))
-                    .collect();
-                (reply.text, results, reply.provider_instance_id, reply.output_tokens, None)
+        let mut tool_results = Vec::new();
+        let mut provider = None;
+        let mut tokens = 0_u64;
+        let (reply_text, failure) = loop {
+            let reply = match self.cfg.ports.chat.reply(&req) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    break (
+                        format!("Tamma could not finish this reply. {}", e.message),
+                        Some(e.reason.unwrap_or_else(|| "unavailable".into())),
+                    )
+                }
+            };
+            provider = reply.provider_instance_id.or(provider);
+            tokens = tokens.saturating_add(reply.output_tokens);
+            if reply.tool_calls.is_empty() {
+                break (reply.text, None);
             }
-            Err(e) => (format!("The orchestrator model is unavailable right now ({}). Your message is recorded.", e.message), Vec::new(), None, 0, Some(e.reason.unwrap_or_else(|| "unavailable".into()))),
+            if tool_results.len() == MAX_TOOL_CALLS {
+                break (
+                    "I reached the limit for actions in this reply.".into(),
+                    None,
+                );
+            }
+            req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
+            for call in reply
+                .tool_calls
+                .iter()
+                .take(MAX_TOOL_CALLS - tool_results.len())
+            {
+                let r = if call.tool == "workflow.start"
+                    && tool_results.iter().any(|r: &Value| {
+                        r["tool"] == "workflow.start"
+                            && (r["status"] == "completed" || r["status"] == "approval_required")
+                    }) {
+                    json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
+                } else {
+                    self.orc_tool(&orc_id, &project, call, root.as_ref())
+                };
+                req.prompt.push_str(&format!(
+                    "Tool request: {}\nResult: {}\n",
+                    serde_json::to_string(call)?,
+                    r.to_string().chars().take(32_000).collect::<String>()
+                ));
+                self.tx(|tx| {
+                    let ty = match r["status"].as_str() {
+                        Some("completed") => "ORC.TOOL.COMPLETED",
+                        Some("approval_required") => "ORC.TOOL.APPROVAL_REQUIRED",
+                        Some("denied") => "ORC.TOOL.DENIED",
+                        _ => "ORC.TOOL.FAILED",
+                    };
+                    record_message(tx, &OrcMessage {
+                        channel: "chat", direction: "outbound", project_id: &project, kind: "tool.result",
+                        body: json!({"tool":r["tool"], "status":r["status"], "workflow_id":r["result"]["workflow_id"], "reason":r["reason"]}),
+                        correlation_id: p.command_id.as_deref(), causation_id: Some(&message_id),
+                    }, &self.now())?;
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "flowTitle":r["flow_title"], "workflowId":r["result"]["workflow_id"]}))
+                        .tag("projectId", &project)
+                        .tag("orcId", &orc_id)
+                        .emit(tx)
+                })?;
+                tool_results.push(r);
+            }
+            req.prompt
+                .push_str("Use the tool results above. Give a final answer when done.\n");
         };
         let now = self.now();
         self.tx(|tx| {
@@ -558,18 +775,6 @@ impl Workflows {
                     last_provider = COALESCE(?2, last_provider), updated_at = ?3 WHERE id = 1",
                 params![i64::try_from(tokens).unwrap_or(i64::MAX), provider, now],
             )?;
-            for r in &tool_results {
-                let ty = match r["status"].as_str() {
-                    Some("completed") => "ORC.TOOL.COMPLETED",
-                    Some("approval_required") => "ORC.TOOL.APPROVAL_REQUIRED",
-                    Some("denied") => "ORC.TOOL.DENIED",
-                    _ => "ORC.TOOL.FAILED",
-                };
-                ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"]}))
-                    .tag("projectId", &project)
-                    .tag("orcId", &orc_id)
-                    .emit(tx)?;
-            }
             let reply_id = record_message(tx, &OrcMessage {
                 channel: "chat",
                 direction: "outbound",

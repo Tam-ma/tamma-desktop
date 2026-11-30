@@ -80,6 +80,50 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
     assert!(reply["reply"].as_str().unwrap().contains("Model reply"));
     assert!(driver.decisions()[0].is_allow());
     assert_eq!(driver.steers(), ["Use cents"]);
+    driver.next_interactive_turn(InteractiveTurn {
+        text_before: "Looking at the request".into(),
+        approval_tool: None,
+        wait_for_steer: true,
+        text_after: "unreachable".into(),
+    });
+    let chat = invoke(
+        &client,
+        json!({"op":"orc_chat","project_id":"work","text":"Check progress"}),
+    );
+    let stop = async {
+        loop {
+            let list = invoke(&client, json!({"op":"provider_turn_list"})).await;
+            if let Some(turn) = list["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["workflow_id"] == "orc-work" && t["status"] == "running")
+            {
+                let id = &turn["turn_id"];
+                let page = invoke(&client, json!({"op":"provider_turn_events","turn_id":id})).await;
+                if page["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["event"]["text"] == "Looking at the request")
+                {
+                    assert_eq!(
+                        invoke(&client, json!({"op":"provider_turn_cancel","turn_id":id})).await
+                            ["cancelled"],
+                        true
+                    );
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (stopped, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(chat, stop) })
+            .await
+            .unwrap();
+    assert!(stopped["tool_results"].as_array().unwrap().is_empty());
+    assert!(!stopped["reply"].as_str().unwrap().contains("unreachable"));
     let parent = client
         .call("thread.create", json!({"title":"Team","project_id":"work"}))
         .await
