@@ -658,7 +658,7 @@ impl Workflows {
     /// `workflow.status`.
     pub fn workflow_status(&self, raw: Value) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
-        self.read(|c| {
+        let mut status = self.read(|c| {
             let wf = load_workflow(c, &p.workflow_id)?;
             let stages: Vec<Value> = wf
                 .graph
@@ -695,11 +695,34 @@ impl Workflows {
             let mut stmt = c.prepare("SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending' ORDER BY created_at")?;
             let tasks: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let mut v = serde_json::to_value(&wf)?;
+            v["review_history"] = crate::review_history::read(c, &wf)?;
             v["stages"] = json!(stages);
             v["open_bookmarks"] = json!(open);
             v["pending_tasks"] = json!(tasks);
             Ok(v)
-        })
+        })?;
+        // Older journals recorded only the instance ID. Resolve its display names after
+        // releasing the workflow connection, without changing historical documents.
+        if let Some(hub) = self.cfg.ports.hub.as_ref() {
+            for round in status["review_history"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                for reviewer in round["reviewers"].as_array_mut().into_iter().flatten() {
+                    if reviewer["provider"].is_null() {
+                        if let Some((tool, account)) = reviewer["account"]
+                            .as_str()
+                            .and_then(|id| hub.reviewer_identity(id))
+                        {
+                            reviewer["provider"] = json!(tool);
+                            reviewer["account"] = json!(account);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(status)
     }
 
     /// `workflow.list`: instances plus the catalog.
@@ -1225,6 +1248,7 @@ impl Workflows {
         let mut outputs = wf.outputs.clone();
         outputs[src]["review_round"] = json!(round + 1);
         outputs[src]["pending_review"] = review;
+        outputs[src]["pending_review_id"] = json!(document_id);
         self.tx(|tx| {
             let changed = tx.execute(
                 "UPDATE workflows SET outputs=?2, stage_index=?3 WHERE workflow_id=?1
@@ -1627,11 +1651,12 @@ impl Workflows {
             .as_object_mut()
             .and_then(|s| s.remove("pending_review"))
         {
-            let fix = implement(ImplementPhase::Fix, Some(feedback), 0)?;
+            let fix = implement(ImplementPhase::Fix, Some(feedback.clone()), 0)?;
+            let addressed = crate::review_history::addressed_comments(&feedback, &fix["summary"]);
             state["passed"] = fix["passed"].clone();
             state["last_failure"] = fix["output_tail"].clone();
             let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-            fixes.push(json!({"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "verification":fix}));
+            fixes.push(json!({"review_id":state["pending_review_id"],"addressedComments":addressed,"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "verification":fix}));
             state["fixes"] = json!(fixes);
             self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
         }

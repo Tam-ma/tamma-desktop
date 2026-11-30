@@ -160,6 +160,11 @@ impl AgentRequest {
                 v.code, v.pointer, v.message
             ));
         }
+        if self.document_type == DocumentTypeKey::Plan && !self.review_notes.is_empty() {
+            out.push_str(
+                "In addressedComments give each issueId and a response explaining what changed.\n",
+            );
+        }
         for n in &self.review_notes {
             out.push_str(&format!("Review note: {n}\n"));
         }
@@ -171,6 +176,8 @@ impl AgentRequest {
 /// What a producer returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentOutput {
+    #[serde(default)]
+    pub account_label: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
     /// Parsed JSON body, or `None` when the model did not return a JSON object.
@@ -285,8 +292,14 @@ impl Agent for HubAgent {
         spec.approval_policy = req.approval_policy.clone();
         let v = self.run_owned(spec, &req.sub_thread_id)?;
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
+        let identity = v["selected"]["instance_id"]
+            .as_str()
+            .and_then(|id| self.hub.reviewer_identity(id));
         Ok(AgentOutput {
-            provider: v["provider"].as_str().map(str::to_owned),
+            account_label: identity.as_ref().map(|(_, account)| account.clone()),
+            provider: identity
+                .map(|(provider, _)| provider)
+                .or_else(|| v["provider"].as_str().map(str::to_owned)),
             body: extract_json_object(&raw),
             raw,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
@@ -421,6 +434,7 @@ impl Agent for ScriptedAgent {
             }
         };
         Ok(AgentOutput {
+            account_label: None,
             provider: None,
             body,
             raw,
@@ -483,6 +497,7 @@ impl Implementer for HubAgent {
                 "Write a failing regression test without changing the implementation."
             }
             ImplementPhase::Green => "Implement the plan and make the regression tests pass.",
+            ImplementPhase::Fix if req.diagnosis.as_ref().is_some_and(|d| d["issues"].is_array()) => "Address the review comments. In the summary, put each issue ID followed by ' - ' and what changed on its own line.",
             ImplementPhase::Fix => "Fix the diagnosed verification failure.",
         };
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({

@@ -17,6 +17,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import ReviewThread from "../review/ReviewThread.svelte";
   import DocumentPreview from "./DocumentPreview.svelte";
 
   let { decision, compact = false, highlighted = false }: { decision: LawhDecision; compact?: boolean; highlighted?: boolean } = $props();
@@ -151,6 +152,9 @@
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
   {#if decision.summary && (!compact || isTask)}<p class="mt-1 text-muted">{decision.summary}</p>{/if}
   {#if decision.documentBody || decision.documentId}
+    {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
+      <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
+    {/if}
     <DocumentPreview {decision} maxHeight={compact ? "14rem" : "22rem"} />
   {/if}
 

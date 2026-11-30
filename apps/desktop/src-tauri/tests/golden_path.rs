@@ -188,7 +188,7 @@ async fn golden_path(revise: bool, remote: bool) {
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
         {"match":"Implement the plan and make","approval":"Bash","command":"node regression.test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
-        {"match":comment,"approval":"Write","files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
+        {"match":comment,"approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
 
@@ -244,6 +244,33 @@ async fn golden_path(revise: bool, remote: bool) {
             }
         );
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
+        let reviews: Vec<_> = status["review_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "diff")
+            .collect();
+        assert_eq!(reviews.len(), round + 1);
+        assert_eq!(
+            reviews[round]["reviewers"][0]["account"],
+            "fixture-reviewer"
+        );
+        assert_eq!(
+            reviews[round]["verdict"],
+            if revise && round == 0 {
+                "request_changes"
+            } else {
+                "approve"
+            }
+        );
+        if round > 0 {
+            assert_eq!(reviews[0]["issues"][0]["description"], comment);
+            assert_eq!(reviews[0]["responses"][0]["issueId"], "rounding");
+            assert_eq!(
+                reviews[0]["responses"][0]["response"],
+                "Documented how partial pages round up."
+            );
+        }
         let trees = call(&mut c, "worktree.list", json!({})).await;
         wt = Some(
             tamma_core::paths::canonicalize(

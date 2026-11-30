@@ -1181,3 +1181,41 @@ async fn chat_context_reflects_live_run_status_after_completion() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_review_history_preserves_comments_and_replies_in_order() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let issues = json!([
+        {"id":"bounds","severity":"major","category":"test","description":"Cover the boundary.","proposedAction":"Add a boundary test."},
+        {"id":"empty","severity":"minor","category":"test","description":"Cover empty input.","proposedAction":"Add an empty input test."}
+    ]);
+    let responses = json!([
+        {"issueId":"bounds","response":"Added a boundary case."},
+        {"issueId":"empty","response":"Added an empty input case."}
+    ]);
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        "example",
+        json!({"rules":[],"plan_review":{"issues":issues,"responses":responses}}),
+        "codex",
+    )
+    .await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id":"adl.plan","project_id":"example"}),
+    )
+    .await;
+    let status = settle(&mut c, started["workflow_id"].as_str().unwrap()).await;
+    let history = &status["review_history"];
+    assert_eq!(history.as_array().unwrap().len(), 2, "{status}");
+    assert_eq!(history[0]["verdict"], "request_changes");
+    assert_eq!(history[0]["issues"], issues);
+    assert_eq!(history[0]["responses"], responses);
+    assert_eq!(history[1]["verdict"], "approve");
+    assert_eq!(history[0]["reviewers"][0]["account"], "fixture-reviewer");
+    daemon.shutdown().await;
+}
