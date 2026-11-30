@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 tamma-core.workspace = true
+tamma-pty.workspace = true
 tamma-git.workspace = true
 tamma-providers.workspace = true
 tamma-store.workspace = true

@@ -105,6 +105,48 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
     if let Some(r) = &args.repo {
         params["repo_path"] = json!(path_string(r)?);
     }
+    for (key, argv) in [
+        ("test_command", &args.test_command),
+        ("lint_command", &args.lint_command),
+    ] {
+        if !argv.is_empty() {
+            params[key] = json!(argv);
+        }
+    }
+    if args.definition == "adl.issue-to-pr"
+        && args.repo.is_some()
+        && !args.dry_run
+        && (args.test_command.is_empty() || args.lint_command.is_empty())
+    {
+        let config = s
+            .client
+            .call(
+                "config.resolve",
+                json!({"repo_path": params["repo_path"], "section": "project"}),
+            )
+            .await?;
+        for key in ["test_command", "lint_command"] {
+            if params[key].is_null()
+                && !config["value"][key]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            {
+                if let Some(argv) = config["suggested"][key].as_array() {
+                    if std::io::stdin().is_terminal() {
+                        if confirm(&format!("Use detected {key} {} for this run?", json!(argv)))? {
+                            params[key] = json!(argv);
+                        } else if key == "test_command" {
+                            return Err(CliError::usage(
+                                "supply --test-command to run this workflow",
+                            ));
+                        }
+                    } else if key == "test_command" {
+                        return Err(CliError::usage(format!("Detected test command {}. Confirm it with --test-command or project.test_command.", json!(argv))));
+                    }
+                }
+            }
+        }
+    }
     if let Some(i) = &args.issue {
         params["issue_id"] = json!(i);
     }

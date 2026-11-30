@@ -45,18 +45,26 @@ fn dry_run_stops_before_mutating_stages_and_reports_routing() {
         .iter()
         .map(|p| p["stage_id"].as_str().unwrap())
         .collect();
-    assert_eq!(planned, ["implement", "diff_review", "push", "pr", "merge"]);
-    let merge = &s["outputs"]["planned"][4];
+    assert_eq!(
+        planned,
+        [
+            "research",
+            "ambiguity",
+            "plan",
+            "test_spec",
+            "implement",
+            "diff_review",
+            "push",
+            "pr",
+            "merge"
+        ]
+    );
+    let merge = &s["outputs"]["planned"][8];
     assert_eq!(
         merge["decision"], "human",
         "merge (95) needs a human at dial 80"
     );
-    for stage in ["research", "ambiguity", "plan", "test_spec"] {
-        assert!(
-            s["accepted"][stage].is_string(),
-            "{stage} accepted in dry run"
-        );
-    }
+    assert!(h.agent.calls().is_empty());
     assert!(
         h.implementer.calls().is_empty(),
         "no code written in a dry run"

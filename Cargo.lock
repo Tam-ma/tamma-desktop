@@ -2891,6 +2891,7 @@ dependencies = [
  "tamma-core",
  "tamma-git",
  "tamma-providers",
+ "tamma-pty",
  "tamma-store",
  "tempfile",
  "thiserror 2.0.21",

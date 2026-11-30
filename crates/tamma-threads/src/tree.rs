@@ -602,6 +602,13 @@ impl Threads {
 
     // -------------------------------------------------------------- create / read
 
+    pub fn project_folder(&self, project: &str) -> Result<Option<PathBuf>> {
+        self.read(|c| Ok(c.query_row(
+            "SELECT repo_path FROM threads WHERE project_id = ?1 AND parent_thread_id IS NULL AND repo_path IS NOT NULL ORDER BY updated_at DESC, thread_id DESC LIMIT 1",
+            [project], |r| r.get::<_, String>(0),
+        ).optional()?.map(PathBuf::from)))
+    }
+
     pub(crate) fn thread_create(&self, raw: Value, _principal: &str) -> Result<Value> {
         let normalized = raw.clone();
         let p: CreateParams = parse(raw)?;

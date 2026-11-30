@@ -600,3 +600,143 @@ async fn ac6_schedule_at_most_once_recovery() {
     }
     daemon.shutdown().await;
 }
+
+#[path = "common/fake_provider.rs"]
+mod fake_provider;
+
+#[tokio::test]
+async fn project_workflow_edits_tests_commits_and_merges() {
+    let home = Home::new();
+    let repo = home.dir.path().join("example");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
+    std::fs::write(
+        repo.join("original.test.js"),
+        "require('assert').equal(require('./sum')(1,2),3);",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
+    );
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    fake_provider::register(&mut c,home.dir.path(),json!([
+        {"match":"Write a failing regression test","files":{"regression.test.js":"require('assert').equal(require('./sum')(3,4),7);"}},
+        {"match":"Implement the plan and make","files":{"sum.js":"module.exports = (a,b) => a + b;"}}
+    ])).await;
+    call(&mut c, "governance.dial.set", json!({"value":100})).await;
+    for (key, cmd) in [
+        ("project.test_command", json!(["node", "--test"])),
+        ("project.lint_command", json!(["node", "--check", "sum.js"])),
+    ] {
+        call(
+            &mut c,
+            "config.set_local",
+            json!({"repo_path":repo,"scope":"runtime","path":key,"value":cmd}),
+        )
+        .await;
+    }
+    let mut args = json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"dry_run":true});
+    assert_eq!(
+        call(&mut c, "workflow.start", args.clone()).await["status"],
+        "dry_run_completed"
+    );
+    assert!(fake_provider::calls(home.dir.path()).is_empty());
+    args["dry_run"] = json!(false);
+    let result = call(&mut c, "workflow.start", args).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    let state = &result["outputs"]["implement"];
+    assert_eq!(state["red"]["passed"], false);
+    assert_eq!(state["green"]["passed"], true);
+    assert_eq!(state["green"]["lint"]["exit_code"], 0);
+    let worktrees = call(&mut c, "worktree.list", json!({})).await;
+    let calls = fake_provider::calls(home.dir.path());
+    assert_eq!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
+    for turn in calls.iter().filter(|t| {
+        t["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Leave committing to Tamma")
+    }) {
+        assert_eq!(turn["cwd"], worktrees["worktrees"][0]["worktree_path"]);
+    }
+    assert_eq!(
+        git(&repo, &["rev-parse", "main"]),
+        state["head"].as_str().unwrap()
+    );
+    assert!(repo.join("regression.test.js").exists());
+    assert!(Command::new("node")
+        .arg("--test")
+        .current_dir(repo)
+        .status()
+        .unwrap()
+        .success());
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_kills_provider_waiting_for_approval() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    fake_provider::register(
+        &mut c,
+        home.dir.path(),
+        json!([{"match":"Produce a","approval":true,"hang":true}]),
+    )
+    .await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id":"adl.issue-to-pr","project_id":"example","wait":false}),
+    )
+    .await;
+    let id = &started["workflow_id"];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let turns = call(&mut c, "provider.turn.list", json!({})).await;
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["pending_approvals"] == 1)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no approval: {turns}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pid = fake_provider::calls(home.dir.path())[0]["pid"].to_string();
+    call(&mut c, "workflow.cancel", json!({"workflow_id":id})).await;
+    loop {
+        let turns = call(&mut c, "provider.turn.list", json!({})).await;
+        let finished = turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["pending_approvals"] == 0 && t["status"] != "running");
+        if finished
+            && !Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancelled turn remained live: {turns}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        call(&mut c, "workflow.status", json!({"workflow_id":id})).await["status"],
+        "cancelled"
+    );
+    daemon.shutdown().await;
+}

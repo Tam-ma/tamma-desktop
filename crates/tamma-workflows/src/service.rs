@@ -166,6 +166,9 @@ impl WorkflowsConfig {
 }
 
 /// Asks the host to drive a workflow in the background (the daemon spawns a blocking task).
+pub type ProjectFolder = Arc<dyn Fn(&str) -> Result<Option<PathBuf>> + Send + Sync>;
+pub type ProjectConfig = Arc<dyn Fn(&std::path::Path) -> Result<Value> + Send + Sync>;
+
 pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
 
 /// The workflow runtime.
@@ -178,6 +181,8 @@ pub struct Workflows {
     pub(crate) driving: Mutex<HashMap<String, bool>>,
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
+    pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
+    pub(crate) project_config: Mutex<Option<ProjectConfig>>,
     kicker: Mutex<Option<Kicker>>,
 }
 
@@ -202,8 +207,18 @@ impl Workflows {
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
+            project_config: Mutex::new(None),
+            project_folder: Mutex::new(None),
             kicker: Mutex::new(None),
         })
+    }
+
+    pub fn set_project_folder(&self, resolve: ProjectFolder) {
+        *lock(&self.project_folder) = Some(resolve);
+    }
+
+    pub fn set_project_config(&self, resolve: ProjectConfig) {
+        *lock(&self.project_config) = Some(resolve);
     }
 
     /// Installs the background driver used by non-waiting starts, responses and schedules.

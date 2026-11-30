@@ -316,6 +316,7 @@ impl<'a> DriveClaim<'a> {
             *rerun = true;
             return None;
         }
+        wf.cfg.ports.agent.begin_drive(id);
         driving.insert(id.to_owned(), false);
         Some(DriveClaim {
             wf,
@@ -333,6 +334,7 @@ impl<'a> DriveClaim<'a> {
 
 impl Drop for DriveClaim<'_> {
     fn drop(&mut self) {
+        self.wf.cfg.ports.agent.end_drive(&self.id);
         lock(&self.wf.driving).remove(&self.id);
         self.wf.drive_done.notify_all();
     }
@@ -407,6 +409,8 @@ struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     test_command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    lint_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
@@ -455,7 +459,7 @@ struct BookmarkParams {
 impl Workflows {
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        let p: StartParams = parse(raw)?;
+        let mut p: StartParams = parse(raw)?;
         let normalized = serde_json::to_value(&p)?;
         let def = definition(&p.definition_id).ok_or_else(|| {
             WorkflowError::coded(
@@ -473,17 +477,10 @@ impl Workflows {
                 stable_id(field, v)?;
             }
         }
-        if let Some(cmd) = &p.test_command {
-            if cmd.is_empty()
-                || cmd.len() > 64
-                || cmd
-                    .iter()
-                    .any(|a| a.is_empty() || a.len() > 4096 || a.contains('\0'))
-            {
-                return Err(WorkflowError::invalid(
-                    "`test_command` must be a non-empty argv (≤ 64 args)",
-                ));
-            }
+        if p.repo_path.is_none() {
+            p.repo_path = self
+                .known_project_folder(p.project_id.as_deref().unwrap_or("default"))?
+                .map(|path| path.to_string_lossy().into_owned());
         }
         let repo_path = p
             .repo_path
@@ -498,6 +495,32 @@ impl Workflows {
                 Ok(path)
             })
             .transpose()?;
+        if let (Some(repo), Some(resolve)) = (&repo_path, lock(&self.project_config).clone()) {
+            let config = resolve(repo)?;
+            for (command, key) in [
+                (&mut p.test_command, "test_command"),
+                (&mut p.lint_command, "lint_command"),
+            ] {
+                if command.is_none() && config[key].as_array().is_some_and(|a| !a.is_empty()) {
+                    *command =
+                        Some(serde_json::from_value(config[key].clone()).map_err(|_| {
+                            WorkflowError::invalid(format!("invalid project.{key}"))
+                        })?);
+                }
+            }
+        }
+        for cmd in [&p.test_command, &p.lint_command].into_iter().flatten() {
+            if cmd.is_empty()
+                || cmd.len() > 64
+                || cmd
+                    .iter()
+                    .any(|a| a.is_empty() || a.len() > 4096 || a.contains('\0'))
+            {
+                return Err(WorkflowError::invalid(
+                    "`test_command` must be a non-empty argv (≤ 64 args)",
+                ));
+            }
+        }
         let now = self.now();
         let (workflow_id, replay) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
@@ -510,7 +533,7 @@ impl Workflows {
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
             let params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
-                "test_command": p.test_command, "brief": p.brief, "title": p.title, "input": p.input,
+                "test_command": p.test_command, "lint_command": p.lint_command, "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal,
             });
             tx.execute(
@@ -528,7 +551,7 @@ impl Workflows {
             wf_event(tx, "WORKFLOW.RUN.STARTED", &wf, "running", json!({
                 "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": def.stages.len(),
             }))?;
-            if let Some(first) = def.stages.first() {
+            if let Some(first) = def.stages.first().filter(|_| !wf.dry_run) {
                 sub_thread(tx, &wf, first, "SUBTHREAD.SPAWN.RECORDED", "running")?;
             }
             if let Some(cid) = &p.command_id {
@@ -569,7 +592,7 @@ impl Workflows {
                             "dry_run_completed" => "planned",
                             other => other,
                         }
-                    } else if wf.dry_run && s.mutating() {
+                    } else if wf.dry_run {
                         "planned"
                     } else {
                         "pending"
@@ -677,7 +700,7 @@ impl Workflows {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
         let normalized = json!({"workflow_id": p.workflow_id, "reason": p.reason});
-        self.tx(|tx| {
+        let result = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "workflow.cancel", cid, &normalized)? {
                     return Ok(previous);
@@ -708,7 +731,9 @@ impl Workflows {
                 receipt_store(tx, "workflow.cancel", cid, &digest, &response)?;
             }
             Ok(response)
-        })
+        })?;
+        self.cfg.ports.agent.cancel(&p.workflow_id);
+        Ok(result)
     }
 
     /// Workflows to re-drive after a restart.
@@ -785,10 +810,11 @@ impl Workflows {
         let now = self.now();
         let error = json!({"message": e.message, "code": e.stable_code(), "stage_id": wf.graph.get(wf.stage_index).map(StageDef::id)});
         self.tx(|tx| {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting')",
                 params![wf.workflow_id, serde_json::to_string(&error)?, now],
             )?;
+            if changed == 0 { return Ok(()); }
             wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": e.stable_code(), "message": e.message}))?;
             if let Some(stage) = wf.graph.get(wf.stage_index) {
                 sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "error")?;
@@ -823,7 +849,7 @@ impl Workflows {
             })?;
             return Ok(Some("completed".into()));
         };
-        if wf.dry_run && stage.mutating() {
+        if wf.dry_run {
             let planned: Vec<Value> = self.read(|c| {
                 wf.graph[wf.stage_index..]
                     .iter()
@@ -841,7 +867,6 @@ impl Workflows {
                     params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
                 )?;
                 wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "dry_run_completed", json!({"planned_stages": planned.len(), "dry_run": true}))?;
-                sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
                 self.finish_occurrence(tx, wf, "completed", &now)
             })?;
             return Ok(Some("dry_run_completed".into()));
@@ -907,9 +932,7 @@ impl Workflows {
                     wf_event(tx, "WORKFLOW.STAGE.COMPLETED", wf, "running", json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "document_id": document_id}))?;
                     sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done")?;
                     if let Some(next) = wf.graph.get(wf.stage_index + 1) {
-                        if !(wf.dry_run && next.mutating()) {
-                            sub_thread(tx, wf, next, "SUBTHREAD.SPAWN.RECORDED", "running")?;
-                        }
+                        sub_thread(tx, wf, next, "SUBTHREAD.SPAWN.RECORDED", "running")?;
                     }
                     Ok(())
                 })?;
@@ -1105,6 +1128,7 @@ impl Workflows {
                     "an implementation stage needs `test_command` (TDD)",
                 )
             })?;
+        let lint: Option<Vec<String>> = serde_json::from_value(wf.params["lint_command"].clone())?;
         let git_err = |e: tamma_git::GitError| {
             WorkflowError::coded(
                 tamma_core::ErrorCode::Conflict,
@@ -1139,6 +1163,17 @@ impl Workflows {
                 };
                 state["worktree_id"] = json!(rec.worktree_id);
                 state["branch"] = json!(rec.branch);
+                state["base_branch"] = if rec.requested_base_ref == "HEAD" {
+                    let branch = ws
+                        .git()
+                        .cmd(&repo_path)
+                        .args(["symbolic-ref", "--quiet", "HEAD"])
+                        .run_allow_fail()
+                        .map_err(git_err)?;
+                    json!(branch.success().then(|| branch.text()))
+                } else {
+                    json!(rec.resolved_base_ref)
+                };
                 state["base_oid"] = json!(rec.resolved_base_oid);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
                 let now = self.now();
@@ -1176,6 +1211,7 @@ impl Workflows {
                 .ports
                 .implementer
                 .implement(&ImplementRequest {
+                    project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
                     worktree_path: root.clone(),
                     phase,
@@ -1207,8 +1243,22 @@ impl Workflows {
                 .ports
                 .runner
                 .run(&root, &argv, self.cfg.limits.test_timeout);
+            let lint_result = lint
+                .as_ref()
+                .filter(|_| phase != ImplementPhase::Red && outcome.passed())
+                .map(|cmd| {
+                    self.cfg
+                        .ports
+                        .runner
+                        .run(&root, cmd, self.cfg.limits.test_timeout)
+                });
+            let passed = outcome.passed() && lint_result.as_ref().is_none_or(|r| r.passed());
+            let output_tail = lint_result
+                .as_ref()
+                .filter(|r| !r.passed())
+                .map_or(&outcome.output_tail, |r| &r.output_tail);
             Ok(
-                json!({"changed_files": report.changed_files, "summary": report.summary, "passed": outcome.passed(), "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": outcome.output_tail}),
+                json!({"lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
             )
         };
         // 2. Red: failing tests first.
@@ -1273,7 +1323,9 @@ impl Workflows {
             state["last_failure"] = fix["output_tail"].clone();
             state["fix_attempt"] = json!(attempt + 1);
             let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-            fixes.push(json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"]}));
+            fixes.push(
+                json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "verification": fix}),
+            );
             state["fixes"] = json!(fixes);
             self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
         }
@@ -1394,6 +1446,14 @@ impl Workflows {
                 _ => None,
             });
         let req = EffectRequest {
+            repo_path: wf.params["repo_path"].as_str().map(PathBuf::from),
+            project_id: wf.project_id.clone(),
+            base_branch: implement
+                .and_then(|o| o["base_branch"].as_str())
+                .map(str::to_owned),
+            worktree_id: implement
+                .and_then(|o| o["worktree_id"].as_str())
+                .map(str::to_owned),
             effect_key: effect_key.clone(),
             action_key: action_key.to_owned(),
             workflow_id: wf.workflow_id.clone(),

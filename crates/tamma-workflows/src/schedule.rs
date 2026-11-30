@@ -333,6 +333,7 @@ const INPUT_KEYS: &[&str] = &[
     "repo_path",
     "base_ref",
     "test_command",
+    "lint_command",
     "brief",
     "title",
     "dry_run",

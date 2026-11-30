@@ -2241,21 +2241,7 @@ impl ProviderHub {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
-        let cwd = spec
-            .cwd
-            .as_ref()
-            .map(|root| {
-                let path = root
-                    .canonicalize()
-                    .map_err(|e| HubError::invalid(format!("invalid turn directory: {e}")))?;
-                if !path.is_dir() || &path != root {
-                    return Err(HubError::invalid(
-                        "turn directory must be a canonical project or worktree root",
-                    ));
-                }
-                Ok(path)
-            })
-            .transpose()?;
+        let cwd = spec.cwd.as_deref().map(validated_turn_root).transpose()?;
         let req = RoutingRequest {
             project: spec.project_id.clone(),
             role: spec.role.clone(),
@@ -3372,4 +3358,39 @@ fn sanitize_catalog(models: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// The owner supplies its authorized canonical root. Reject a removed root, a file,
+/// or a new symlink redirecting the launch outside that root.
+fn validated_turn_root(root: &std::path::Path) -> Result<PathBuf, HubError> {
+    let path = root
+        .canonicalize()
+        .map_err(|e| HubError::invalid(format!("invalid turn directory: {e}")))?;
+    if !path.is_dir() || path != root {
+        return Err(HubError::invalid(
+            "turn directory must be a canonical project or worktree root",
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod turn_directory_tests {
+    use super::*;
+    #[test]
+    fn accepts_only_existing_canonical_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        assert_eq!(validated_turn_root(&root).unwrap(), root);
+        let file = root.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validated_turn_root(&file).is_err());
+        assert!(validated_turn_root(&root.join("missing")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = root.join("redirect");
+            std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
+            assert!(validated_turn_root(&alias).is_err());
+        }
+    }
 }
