@@ -17,6 +17,8 @@
 //!
 //! [`ChatModel`]: crate::ports::ChatModel
 
+mod intent;
+
 use std::{io::Read, path::Path};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -484,6 +486,7 @@ impl Workflows {
         project: &str,
         text: &str,
         root: Option<&(String, String)>,
+        hint: intent::FlowHint,
     ) -> Result<(String, tamma_providers::approvals::ReadPolicy)> {
         let checks = root
             .map(|(_, path)| suggested_checks(Path::new(path)))
@@ -505,9 +508,10 @@ impl Workflows {
                 |r| r.get(0),
             )?;
             let dial = crate::policy::load_policy(c)?.global_dial;
+            let flow_instruction = hint.instruction();
             let mut out = format!(
                 "You are Tamma. Speak in everyday language. Keep tool names and internal identifiers out of your replies. \
-                 When asked to fix code, propose the change and call workflow.start with definition_id adl.issue-to-pr and the request in brief. \
+                 {flow_instruction} \
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command as argument arrays for human confirmation. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
                  Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated.\n\
@@ -826,7 +830,13 @@ impl Workflows {
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
-        let (prompt, approval_policy) = self.orc_prompt(&project, &text, root.as_ref())?;
+        let hint = intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id);
+        let (prompt, approval_policy) = self.orc_prompt(
+            &project,
+            &text,
+            root.as_ref(),
+            hint.unwrap_or(intent::FlowHint::Baseline),
+        )?;
         let mut req = ChatRequest {
             approval_policy,
             cwd: root
