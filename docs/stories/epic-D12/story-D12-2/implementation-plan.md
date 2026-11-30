@@ -5,7 +5,7 @@ Collect paired predictions, current actions and eventual outcomes for each eligi
 ## Implementation on main at 82983f3
 
 1. Add `scripts/decisions/evaluate.py` and versioned `docs/stories/epic-D12/eval/v1/` with redacted cases, label definitions, split manifest, anonymization procedure and report. Each case identifies point, phase, question-schema version, minimal state, options, baseline action and adjudicated outcome. Extract summaries locally with explicit permission. Do not reconstruct state from an input hash.
-2. Consume paged events using the semantics of `crates/tammad/src/ipc/router.rs:903` and the cursor loop at `crates/tamma-cli/src/model.rs:378`. Deduplicate event IDs and join by run, operation, generation and phase. Record missing labels and denominator counts, including abstentions, separately. Never pair by nearest timestamp. Point owners instrument the actual call sites in D12-3…7. D12-2 owns the label schema, join and cross-point coverage test.
+2. Consume paged events using the semantics of `crates/tammad/src/ipc/router.rs:903` and the cursor loop at `crates/tamma-cli/src/model.rs:378`. Set DecisionPoint.correlation_id to the domain operation UUID and carry it on the local baseline/outcome record. Join on the envelope correlation ID. Deduplicate event IDs and join by run, operation, generation and phase. Record missing labels and denominator counts, including abstentions, separately. Never pair by nearest timestamp. Point owners instrument the actual call sites in D12-3…7. D12-2 owns the label schema, join and cross-point coverage test.
 3. In consenting Observe runs, point owners submit each batch once, run baseline once, and attach the actual decision and eventual result locally. Schedule shadow work off the critical path, bound concurrency and record dropped observations. Preserve real wall-clock latency including retries. Sample paired outcomes for approval overrides, clarification, retries, review rounds, failures and notifications.
 4. Split by run/project before fitting thresholds. Sweep action-specific evidence cutoffs on the tuning partition and freeze them with model, schema and dataset revisions. On held-out cases permute Choice order repeatedly using recorded seeds and report action flips and first-position frequency. Keep unsupported actions observation-only.
 
@@ -20,7 +20,7 @@ Run the existing desktop-to-daemon suite with `cargo test --manifest-path apps/d
 
 ## Ownership and dependencies
 
-Own the eval directory, script, its unit tests and the cross-point daemon test. Depend on D12-1 for emission and on each hook for complete live coverage. Do not patch runtime call sites, transport fixtures or UI. Use the [shared contract](https://github.com/Tam-ma/tamma-desktop/blob/docs/d12-implementation-plans/docs/stories/epic-D12/CONTRACT.md) and [merge plan](https://github.com/Tam-ma/tamma-desktop/blob/docs/d12-implementation-plans/docs/stories/epic-D12/PARALLEL-PLAN.md).
+Own the eval directory, script, its unit tests and the cross-point daemon test. Depend on D12-1 for emission and on each hook for complete live coverage. Do not patch runtime call sites, transport fixtures or UI. Use the [shared contract](../CONTRACT.md) and [merge plan](../PARALLEL-PLAN.md).
 
 ## Risks
 
@@ -28,7 +28,7 @@ Agreement can reward a bad baseline. Report outcome quality and manual labels al
 
 ## Implementation investigation
 
-Main is still at 82983f3. The daemon serializes replay cursors as decimal strings. D12-1 supplies DecisionPoint.correlation_id and preserves it in the stored envelope. Each batch needs a unique operation UUID in a local case index identifying its run, generation, point and phase. Reject ambiguous identities. No additional engine field is needed.
+Implementation began on main at 82983f3. The daemon serializes replay cursors as decimal strings. D12-1 supplies DecisionPoint.correlation_id and preserves it in the stored envelope. Each batch needs a unique operation UUID in a local case index identifying its run, generation, point and phase. Reject ambiguous identities. No additional engine field is needed.
 
 The checked-in v0.1.5 real-tools summary contains baseline observations only. Keep unknown outcomes and missing evaluations visible. Vendor calibration, order-permutation captures and paired Off/Observe/Act runs require consented measurements. All-point runtime comparisons depend on the point-owner hooks. Keep replay transport coverage executable independently.
 
