@@ -278,3 +278,110 @@ async fn mixed_run_retries_a_turn_but_only_observes_the_review() {
     d.script.assert_exhausted();
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn exhausted_diff_review_retry_archives_the_worktree_once() {
+    use tamma_workflows::ports::{ImplementPhase, ScriptedImplementer, ScriptedRunner};
+
+    let home = Home::new();
+    let repo = home.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Tamma Test"],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+        &[
+            "commit",
+            "--allow-empty",
+            "--no-verify",
+            "-qm",
+            "Initial commit",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let d = decisions(&[("P6", DecisionMode::Act)], &[("P6", "retry_once"); 2]);
+    let agent = ScriptedAgent::new();
+    agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    for _ in 0..2 {
+        agent.push(K::Review, failure("unavailable", false));
+    }
+    let implementer = ScriptedImplementer::new();
+    implementer.on(ImplementPhase::Green, &[("answer.txt", "42\n")]);
+    let runner = ScriptedRunner::new();
+    runner.outcomes(&[false, true]);
+    let mut cfg = home.config();
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.agent = agent.clone();
+    cfg.workflows.ports.implementer = implementer;
+    cfg.workflows.ports.runner = runner;
+    cfg.decision_engine = Some(d.clone());
+    cfg.schedule_tick = None;
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    call(&mut c, "governance.dial.set", json!({"value":100})).await;
+    let mut params = request("adl.issue-to-pr");
+    params["repo_path"] = json!(repo);
+    params["test_command"] = json!(["make", "test"]);
+    let wf = call(&mut c, "workflow.start", params).await;
+    assert_eq!(wf["status"], "failed", "{wf}");
+    assert_eq!(wf["escalation"]["stage_id"], "diff_review");
+    assert_eq!(wf["escalation"]["code"], "unavailable");
+    let attempts: Vec<_> = agent
+        .calls()
+        .into_iter()
+        .filter(|r| r.action == "review-diff")
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].op_id, attempts[1].op_id);
+    let archived = &wf["escalation"]["archived_worktree"];
+    assert!(!std::path::Path::new(archived["worktree_path"].as_str().unwrap()).exists());
+    let page = call(
+        &mut c,
+        "events.replay",
+        json!({"types":["CHECKPOINT.CAPTURE.SUCCEEDED"]}),
+    )
+    .await;
+    let failures: Vec<_> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["payload"])
+        .filter(|p| p["label"] == "Failed run")
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0]["checkpoint_id"],
+        wf["escalation"]["checkpoint_id"]
+    );
+    let snapshot = failures[0]["after"]["commit"].as_str().unwrap();
+    let saved = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["show", &format!("{snapshot}:answer.txt")])
+        .output()
+        .unwrap();
+    assert!(saved.status.success());
+    assert_eq!(saved.stdout, b"42\n");
+    d.script.assert_exhausted();
+    daemon.shutdown().await;
+}
