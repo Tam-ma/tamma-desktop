@@ -451,7 +451,12 @@ fn acceptance_card_titles_use_plain_review_numbering() {
     // 1. Plan acceptance (rev 1), then request revision -> Plan acceptance (rev 2).
     let plan1 = pending_task(&wf, id);
     assert_eq!(plan1["title"], "Accept the plan");
-    respond(&wf, &plan1, "request_revision", json!({"feedback": "Clarify tests."}));
+    respond(
+        &wf,
+        &plan1,
+        "request_revision",
+        json!({"feedback": "Clarify tests."}),
+    );
     let plan2 = pending_task(&wf, id);
     assert_eq!(plan2["title"], "Accept the updated plan (version 2)");
 
@@ -472,7 +477,12 @@ fn acceptance_card_titles_use_plain_review_numbering() {
             review_titles.push(title);
             if review_titles.len() == 2 && !requested_rev_on_second {
                 requested_rev_on_second = true;
-                respond(&wf, &task, "request_revision", json!({"feedback": "Double check diff."}));
+                respond(
+                    &wf,
+                    &task,
+                    "request_revision",
+                    json!({"feedback": "Double check diff."}),
+                );
                 continue;
             }
         }

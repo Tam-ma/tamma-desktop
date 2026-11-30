@@ -1544,7 +1544,10 @@ mod tests {
 
     #[test]
     fn acceptance_title_uses_plain_numbered_wording() {
-        assert_eq!(format_document_acceptance_title("plan", 1), "Accept the plan");
+        assert_eq!(
+            format_document_acceptance_title("plan", 1),
+            "Accept the plan"
+        );
         assert_eq!(
             format_document_acceptance_title("plan", 2),
             "Accept the updated plan (version 2)"

@@ -22,13 +22,14 @@ static DOT_DEPENDS_ON_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`?\.depends(?:On|_on)\b`?").expect("constant regex compiles"));
 static BARE_DEPENDS_ON_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`?\bdepends(?:On|_on)\b`?").expect("constant regex compiles"));
-static DOT_TEST_INTENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"`?\.test(?:Intent|_intent)\b`?").expect("constant regex compiles"));
-static BARE_TEST_INTENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"`?\btest(?:Intent|_intent)\b`?").expect("constant regex compiles"));
-static ADDRESSED_COMMENTS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"`?\.?addressedComments\b`?").expect("constant regex compiles")
+static DOT_TEST_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"`?\.test(?:Intent|_intent)\b`?").expect("constant regex compiles")
 });
+static BARE_TEST_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"`?\btest(?:Intent|_intent)\b`?").expect("constant regex compiles")
+});
+static ADDRESSED_COMMENTS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`?\.?addressedComments\b`?").expect("constant regex compiles"));
 
 const STEP_FIELDS: &[(&str, &str)] = &[
     ("dependsOn", "what '{title}' depends on"),
@@ -243,12 +244,8 @@ pub(crate) fn humanize_plan_text(text: &str, step_titles: &BTreeMap<String, Stri
     out = BARE_DEPENDS_ON_RE
         .replace_all(&out, "depends on")
         .into_owned();
-    out = DOT_TEST_INTENT_RE
-        .replace_all(&out, " checks")
-        .into_owned();
-    out = BARE_TEST_INTENT_RE
-        .replace_all(&out, "checks")
-        .into_owned();
+    out = DOT_TEST_INTENT_RE.replace_all(&out, " checks").into_owned();
+    out = BARE_TEST_INTENT_RE.replace_all(&out, "checks").into_owned();
     out = ADDRESSED_COMMENTS_RE
         .replace_all(&out, "review replies")
         .into_owned();
