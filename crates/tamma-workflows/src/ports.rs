@@ -31,6 +31,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("{message}")]
 pub struct PortError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub message: String,
     /// The same logical operation may be retried.
     pub retryable: bool,
@@ -42,6 +44,7 @@ pub struct PortError {
 impl PortError {
     pub fn fatal(message: impl Into<String>) -> Self {
         PortError {
+            reason: None,
             message: message.into(),
             retryable: false,
             outcome_unknown: false,
@@ -50,6 +53,7 @@ impl PortError {
 
     pub fn retryable(message: impl Into<String>) -> Self {
         PortError {
+            reason: None,
             message: message.into(),
             retryable: true,
             outcome_unknown: false,
@@ -86,6 +90,8 @@ impl Subject {
 /// One produce/review turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequest {
+    #[serde(default)]
+    pub sub_thread_id: String,
     /// Stable operation id: retries of the same logical turn reuse it.
     pub op_id: String,
     pub workflow_id: String,
@@ -191,12 +197,16 @@ pub fn extract_json_object(raw: &str) -> Option<Value> {
 /// Provider-backed agent: one fenced `tamma-providers` turn per request, routed by role.
 #[derive(Debug, Clone)]
 pub struct HubAgent {
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     hub: Arc<tamma_providers::ProviderHub>,
 }
 
 impl HubAgent {
-    pub fn new(hub: Arc<tamma_providers::ProviderHub>) -> Self {
-        HubAgent { hub }
+    pub fn new(
+        hub: Arc<tamma_providers::ProviderHub>,
+        turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    ) -> Self {
+        HubAgent { hub, turns }
     }
 }
 
@@ -214,11 +224,12 @@ impl Agent for HubAgent {
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         let v = self
-            .hub
-            .run_turn(spec)
+            .turns
+            .run_owned(&self.hub, spec, Some(&req.sub_thread_id), None)
             .map_err(|e| PortError::retryable(e.message))?;
         if v["status"] != "completed" {
             return Err(PortError {
+                reason: None,
                 message: format!("provider turn {}", v["status"].as_str().unwrap_or("failed")),
                 retryable: true,
                 outcome_unknown: v["reconcile_required"] == true,
@@ -745,12 +756,16 @@ pub trait ChatModel: Send + Sync + Debug {
 /// is a JSON object `{"tool": …, "args": …}` is a proposed tool call.
 #[derive(Debug, Clone)]
 pub struct HubChat {
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     hub: Arc<tamma_providers::ProviderHub>,
 }
 
 impl HubChat {
-    pub fn new(hub: Arc<tamma_providers::ProviderHub>) -> Self {
-        HubChat { hub }
+    pub fn new(
+        hub: Arc<tamma_providers::ProviderHub>,
+        turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    ) -> Self {
+        HubChat { hub, turns }
     }
 }
 
@@ -768,14 +783,21 @@ impl ChatModel for HubChat {
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         let v = self
-            .hub
-            .run_turn(spec)
-            .map_err(|e| PortError::retryable(e.message))?;
+            .turns
+            .run_owned(&self.hub, spec, None, None)
+            .map_err(|e| PortError {
+                reason: e
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .map(str::to_owned),
+                ..PortError::retryable(e.message)
+            })?;
         if v["status"] != "completed" {
-            return Err(PortError::retryable(format!(
-                "provider turn {}",
-                v["status"].as_str().unwrap_or("failed")
-            )));
+            return Err(PortError {
+                reason: v["status"].as_str().map(str::to_owned),
+                ..PortError::retryable("The provider did not complete the reply.")
+            });
         }
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         let mut text = Vec::new();

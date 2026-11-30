@@ -90,12 +90,18 @@ impl ProviderPort for NoProviders {
 /// Binds the D3 provider hub.
 #[derive(Debug, Clone)]
 pub struct HubProviders {
+    turns: Option<Arc<tamma_providers::turns::ActiveTurnRegistry>>,
     hub: Arc<tamma_providers::ProviderHub>,
 }
 
 impl HubProviders {
     pub fn new(hub: Arc<tamma_providers::ProviderHub>) -> Self {
-        HubProviders { hub }
+        HubProviders { hub, turns: None }
+    }
+
+    pub fn with_registry(mut self, turns: Arc<tamma_providers::turns::ActiveTurnRegistry>) -> Self {
+        self.turns = Some(turns);
+        self
     }
 }
 
@@ -212,7 +218,15 @@ impl ProviderPort for HubProviders {
             }
             spec.mcp_servers.push(server);
         }
-        let v = self.hub.run_turn_streaming(spec, &req.execution)?;
+        let v = match &self.turns {
+            Some(turns) => turns.run_owned(
+                &self.hub,
+                spec,
+                Some(&req.route),
+                Some(req.execution.clone()),
+            ),
+            None => self.hub.run_turn_streaming(spec, &req.execution),
+        }?;
         let status = v["status"].as_str().unwrap_or("failed").to_owned();
         let reason = (status != "completed").then(|| {
             json!({

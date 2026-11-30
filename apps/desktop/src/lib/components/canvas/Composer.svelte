@@ -2,13 +2,14 @@
   Main message box (visual system §5.3): one rounded surface floating at the
   bottom of the conversation column that grows with its text. Sending is a
   receipted command: the draft clears only on a committed receipt, and the
-  message renders when the engine's event lands.
+  message renders when its event lands.
 
   Typing `/` opens the local command menu. `/usage-limits` is never sent: it
   opens an inline limits card above the box that closes when dismissed or on
   the next send.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import LimitsSnapshot from "../usage/LimitsSnapshot.svelte";
   import { isMacPlatform } from "../../keybindings";
@@ -16,11 +17,11 @@
   import { ui } from "../../stores/ui.svelte";
 
   const SEND_HINT = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent) ? "⌘↵" : "Ctrl ↵";
-  const COMMANDS = [{ name: "/usage-limits", hint: "Show your usage limits here (nothing is sent)" }] as const;
+  const COMMANDS = [{ name: "/usage-limits" }] as const;
   /** The box grows with its text up to this height, then scrolls. */
   const MAX_HEIGHT_PX = 240;
-  let { placeholder = "Message Tamma…" }: { placeholder?: string } = $props();
-  const projectId = $derived(daemon.state.activeProjectId);
+  let { placeholder }: { placeholder?: string } = $props();
+  const projectId = $derived(daemon.chatProjectId);
   const draft = $derived(ui.draftFor(projectId));
   let sending = $state(false);
   let error = $state<string | null>(null);
@@ -77,19 +78,28 @@
   async function send(): Promise<void> {
     const pid = projectId;
     const text = draft.trim();
-    if (!pid || !text || sending) return;
+    if (!pid || !text || sending || session) return;
     if (runLocal(text.toLowerCase())) return;
     ui.usageCard = false;
     sending = true;
     error = null;
     try {
-      const receipt = await daemon.sendOrc(text);
-      if (receipt.state === "committed") ui.setDraft(pid, "");
-      else error = receipt.reason ?? `not sent (${receipt.state})`;
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      await daemon.sendOrc(text);
+      if (ui.draftFor(pid).trim() === text) ui.setDraft(pid, "");
+    } catch {
+      error = i18n.t("chat.uncertain");
     } finally {
       sending = false;
+    }
+  }
+
+  const session = $derived(projectId ? daemon.chatSessions[projectId] : undefined);
+  async function cancel() {
+    if (!session) return;
+    try {
+      await daemon.request("daemon_call", { op: { op: "provider_turn_cancel", turn_id: session } });
+    } catch {
+      error = i18n.t("chat.cancelFailed");
     }
   }
 
@@ -132,7 +142,7 @@
     e.preventDefault();
     void send();
   }}
-  aria-label="Message box"
+  aria-label={i18n.t("chat.message")}
 >
   <div class="thread-col relative">
     {#if ui.usageCard}
@@ -158,7 +168,7 @@
             onclick={() => runLocal(c.name)}
           >
             <span class="font-mono">{c.name}</span>
-            <span class="truncate text-xs text-faint">{c.hint}</span>
+            <span class="truncate text-xs text-faint">{i18n.t("chat.limits")}</span>
           </button>
         {/each}
       </div>
@@ -169,8 +179,8 @@
         id="workflow-composer"
         rows="1"
         class="block max-h-60 min-h-11 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-sm leading-6 placeholder:text-faint focus:outline-none disabled:cursor-not-allowed"
-        {placeholder}
-        aria-label="Message Tamma"
+        placeholder={placeholder ?? i18n.t("chat.message")}
+        aria-label={i18n.t("chat.message")}
         value={draft}
         oninput={(e) => onInput(e.currentTarget.value)}
         onkeydown={onKeydown}
@@ -189,13 +199,14 @@
         </button>
         {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
         <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
+        {#if session}<button class="btn btn-sm ms-1.5 shrink-0 !rounded-full" type="button" onclick={cancel}><Icon name="stop" size={11} />{i18n.t("chat.stop")}</button>{/if}
         <button
           type="submit"
           class="ms-1.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-colors hover:bg-accent-2 disabled:cursor-not-allowed disabled:bg-raised disabled:text-faint"
-          aria-label="Send"
+          aria-label={sending ? i18n.t("chat.thinking") : i18n.t("chat.send")}
           aria-busy={sending}
-          title="Send · {SEND_HINT}"
-          disabled={!draft.trim() || sending || !projectId}
+          title="{i18n.t("chat.send")} · {SEND_HINT}"
+          disabled={!draft.trim() || sending || !!session || !projectId}
         ><Icon name="arrowUp" size={16} stroke={2.25} /></button>
       </div>
     </div>

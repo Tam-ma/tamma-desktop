@@ -1,10 +1,6 @@
-<!--
-  One sub-thread: live virtualized output plus a direct steer composer. Steers
-  are mirrored into the main orc thread by the daemon without starting an orc
-  turn (unless the message mentions @orc). Steers still cost tokens: the
-  sub-agent acts on them and the mirrored text grows orc's context.
--->
 <script lang="ts">
+  import Approvals from "../canvas/Approvals.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import type { SubThread } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
@@ -12,18 +8,23 @@
 
   let { sub }: { sub: SubThread } = $props();
   let text = $state("");
+  let status = $state("");
+  let sending = $state(false);
   let error = $state<string | null>(null);
 
   async function steer(): Promise<void> {
     const t = text.trim();
-    if (!t) return;
+    if (!t || sending) return;
+    status = "";
+    sending = true;
     error = null;
     try {
-      const receipt = await daemon.steerSubThread(sub.id, t);
-      if (receipt.state === "committed") text = "";
-      else error = receipt.reason ?? `not delivered (${receipt.state})`;
+      status = await daemon.steerSubThread(sub, t);
+      if (text.trim() === t) text = "";
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = e instanceof Error && e.message === i18n.t("chat.inactive") ? e.message : i18n.t("chat.uncertain");
+    } finally {
+      sending = false;
     }
   }
 
@@ -41,6 +42,7 @@
       <p class="py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{line.text}</p>
     {/snippet}
   </VirtualStream>
+  <Approvals projectId={sub.projectId} subThreadId={sub.id} />
   <form
     class="flex shrink-0 items-center gap-2 px-3 pt-1 pb-2.5"
     onsubmit={(e) => {
@@ -50,11 +52,12 @@
   >
     <input
       class="h-8 min-w-0 flex-1 rounded-full border border-border bg-surface px-3.5 text-xs transition-colors placeholder:text-faint hover:border-border-strong focus:border-steer focus:outline-none"
-      placeholder="Message @{sub.agent} directly…"
-      aria-label="Message @{sub.agent}"
+      placeholder={i18n.t("chat.direct", { agent: sub.agent })}
+      aria-label={i18n.t("chat.direct", { agent: sub.agent })}
       bind:value={text}
     />
-    <button type="submit" aria-label="Send to @{sub.agent}" class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-steer/15 px-3.5 text-xs font-medium text-steer transition-colors hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim()}><Icon name="send" size={13} />Send</button>
+    <button type="submit" aria-label={i18n.t("chat.direct", { agent: sub.agent })} class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-steer/15 px-3.5 text-xs font-medium text-steer transition-colors hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim() || sending}><Icon name="send" size={13} />{i18n.t("chat.send")}</button>
   </form>
-  {#if error}<p class="px-3 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
+  {#if status}<p class="px-4 pb-1 text-xs text-muted" role="status">{status}</p>{/if}
+  {#if error}<p class="px-4 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
 </div>

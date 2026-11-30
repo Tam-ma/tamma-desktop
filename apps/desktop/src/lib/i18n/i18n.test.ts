@@ -7,7 +7,7 @@ import { CATALOGS, directionOf, format, I18nStore, i18n, LOCALE_STORAGE_KEY, LOC
 
 const keys = Object.keys(en) as MessageKey[];
 /** Keys whose whole value is the product name "Tamma AI" (kept in Latin script in Arabic). */
-const PRODUCT_NAME_KEYS = new Set<string>(["tammaAi.title", "tammaAi.paid", "tammaAi.pill.paid"]);
+const PRODUCT_NAME_KEYS = new Set<string>(["chat.assistant", "tammaAi.title", "tammaAi.paid", "tammaAi.pill.paid"]);
 
 describe("EN / AR catalog parity (D6-6)", () => {
   afterEach(() => i18n.setLocale("en"));

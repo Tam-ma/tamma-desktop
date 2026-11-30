@@ -2,6 +2,8 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import VirtualStream from "../primitives/VirtualStream.svelte";
+  import Approvals from "./Approvals.svelte";
+  import { i18n } from "../../i18n/i18n.svelte";
   import Composer from "./Composer.svelte";
   import OrcRow from "./OrcRow.svelte";
 </script>
@@ -10,14 +12,14 @@
   {#if daemon.activeThread.length === 0}
     <div class="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center" data-testid="thread-empty">
       {#if daemon.connection.phase === "connecting"}
-        <p class="text-sm text-muted">Connecting…</p>
+        <p class="text-sm text-muted">{i18n.t("chat.connecting")}</p>
       {:else}
         <h2 class="text-base font-semibold">What should we work on?</h2>
-        <p class="max-w-sm text-[13px] text-muted">Describe the task below. Tamma plans the work, runs it through your agents and asks you when a decision is needed.</p>
+        <p class="max-w-sm text-[13px] text-muted">{i18n.t("chat.empty")}</p>
       {/if}
     </div>
   {:else}
-    <VirtualStream items={daemon.activeThread} label="Conversation" class="flex-1 pt-2 pb-4" testId="orc-stream"
+    <VirtualStream items={daemon.activeThread} label={i18n.t("chat.message")} class="flex-1 pt-2 pb-4" testId="orc-stream"
       estimateSize={52}
       scrollToId={ui.jumpTarget}
       onScrolled={() => (ui.jumpTarget = null)}
@@ -27,5 +29,6 @@
       {/snippet}
     </VirtualStream>
   {/if}
+  <div class="thread-col shrink-0"><Approvals projectId={daemon.chatProjectId} /></div>
   <Composer />
 </div>

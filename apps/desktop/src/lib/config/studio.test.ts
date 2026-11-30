@@ -76,6 +76,17 @@ describe("simulateRouting", () => {
     expect(out.switchBack).toMatch(/PROVIDER\.QUOTA\.RECOVERED/);
   });
 
+  it("keeps same-company subscriptions in order until the selected account reaches its limit", () => {
+    const model = DEFAULT_CONFIG.tasks.coding[0]!;
+    const accounts = [95, 98, 5].map((pct, i) => acct(String(i), [model], {
+      subscriptionCompany: "anthropic", live: { pct, resetsAt: null, observedAt: null },
+    }));
+    const result = simulateRouting(DEFAULT_CONFIG, accounts, tiers, { task: "coding", exhausted: ["0"] });
+    expect(result.primary?.account).toBe("0");
+    expect(result.selected?.account).toBe("1");
+    expect(result.switchBack).toContain("Stays on 1");
+  });
+
   it("returns no selection when nothing is eligible", () => {
     const out = simulateRouting(DEFAULT_CONFIG, [], tiers, { task: "coding", exhausted: [] });
     expect(out.selected).toBeNull();

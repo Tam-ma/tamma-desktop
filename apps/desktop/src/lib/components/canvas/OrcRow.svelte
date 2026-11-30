@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { ui } from "../../stores/ui.svelte";
@@ -27,8 +28,8 @@
   </article>
 {:else if item.kind === "message"}
   <!-- The reply: plain prose, no bubble and no author gutter. -->
-  <article class="group thread-col pt-2" aria-label="{item.author} message" data-role={item.role}>
-    <p class="text-prose break-words whitespace-pre-wrap">{item.text}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
+  <article class="group thread-col pt-2" aria-label="{item.author === "orc" ? i18n.t("chat.assistant") : item.author} message" data-role={item.role}>
+    <p class="text-prose break-words whitespace-pre-wrap {item.failure ? 'text-muted' : ''}">{item.failure ? i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable") : item.text}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
     <span class="mt-0.5 block text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
   </article>
 {:else if item.kind === "agent_sent" || item.kind === "agent_wait"}

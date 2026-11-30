@@ -27,8 +27,6 @@
     "allow-open-externally",
     "allow-set-close-behavior",
     "allow-daemon-attach",
-    "allow-orc-send",
-    "allow-subthread-steer",
     "allow-set-autonomy",
     "allow-set-project-completed",
     "allow-lawh-vote",

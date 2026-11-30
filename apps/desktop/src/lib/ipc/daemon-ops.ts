@@ -11,6 +11,10 @@ export interface DiffCursorWire {
 }
 
 export type DaemonOp =
+  | { op: "orc_chat"; project_id: string; text: string }
+  | { op: "thread_send"; thread_id: string; text: string }
+  | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
+  | { op: "provider_turn_list" }
   // D5-4
   | { op: "worktree_list"; repo_path?: string }
   | { op: "diff_page"; checkpoint_id?: string; worktree_id?: string; turn_id?: string; cursor?: DiffCursorWire; max_rows?: number }

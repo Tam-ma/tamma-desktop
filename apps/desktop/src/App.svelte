@@ -51,6 +51,10 @@
   const centerMinPct = $derived(Math.min(80, (LOCKED_SIZES.centerMinPx / mainWidth) * 100));
   const mainMinPct = $derived(Math.min(80, (LOCKED_SIZES.centerMinPx / Math.max(innerWidth, 1)) * 100));
 
+  $effect(() => {
+    if (daemon.isLive) return daemon.watchApprovals();
+  });
+
   onMount(() => {
     const offEffects = wireEffects(daemon, ui);
     const offChrome = windowChrome.attach(chrome ?? nativeWindowController());

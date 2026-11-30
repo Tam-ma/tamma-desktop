@@ -114,12 +114,12 @@
       <div class="flex h-full flex-col items-center justify-center gap-1 px-6 text-center" data-testid="dock-empty"><p class="text-[13px] font-medium">No agents working yet</p><p class="text-xs text-muted">When Tamma hands part of a task to another agent, its live output shows up here.</p></div>
     {:else if ui.dockSplit && secondary}
       <PaneGroup direction="horizontal">
-        <Pane defaultSize={50} minSize={20}><SubThreadView sub={primary} /></Pane>
+        <Pane defaultSize={50} minSize={20}>{#key primary.id}<SubThreadView sub={primary} />{/key}</Pane>
         <PaneResizer />
-        <Pane defaultSize={50} minSize={20}><SubThreadView sub={secondary} /></Pane>
+        <Pane defaultSize={50} minSize={20}>{#key secondary.id}<SubThreadView sub={secondary} />{/key}</Pane>
       </PaneGroup>
     {:else}
-      <SubThreadView sub={primary} />
+      {#key primary.id}<SubThreadView sub={primary} />{/key}
     {/if}
   </div>
 </section>
