@@ -854,3 +854,31 @@ fn diff_paging_and_guarded_restore() {
     let err = ws.restore(&cp.checkpoint_id, &base_req).unwrap_err();
     assert!(matches!(err, GitError::RestoreRefused(_)));
 }
+
+#[test]
+fn prune_preserves_unmerged_and_dirty_runs() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let rec = fx.create(&ws, "legacy", "HEAD");
+    let cp = ws
+        .checkpoint_begin(&rec.worktree_id, "legacy", "implement-g1")
+        .unwrap();
+    write(&rec.worktree_path, "reviewed.txt", "reviewed");
+    let head = ws
+        .checkpoint_end(&cp.checkpoint_id)
+        .unwrap()
+        .after
+        .unwrap()
+        .commit;
+    git(&rec.worktree_path, &["reset", "--mixed", &head]);
+    ws.prune_merged(&fx.repo).unwrap();
+    assert!(rec.worktree_path.exists());
+    git(&fx.repo, &["merge", "--ff-only", &head]);
+    write(&rec.worktree_path, "reviewed.txt", "later edit");
+    ws.prune_merged(&fx.repo).unwrap();
+    assert!(rec.worktree_path.exists());
+    write(&rec.worktree_path, "reviewed.txt", "reviewed");
+    ws.prune_merged(&fx.repo).unwrap();
+    assert!(!rec.worktree_path.exists());
+    assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+}

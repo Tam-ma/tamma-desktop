@@ -287,6 +287,31 @@ impl<'a> GitCmd<'a> {
         self.env("GIT_INDEX_FILE", tamma_core::paths::simplified(path))
     }
 
+    /// Set author and committer from the effective repository config, even if the
+    /// daemon inherited identity variables from its parent process.
+    pub fn repository_identity(self) -> Result<Self> {
+        let setting = |key: &str| -> Result<String> {
+            let value = self
+                .git
+                .cmd(&self.cwd)
+                .args(["config", "--get", key])
+                .run_allow_fail()?;
+            if !value.success() || value.text().is_empty() {
+                return Err(GitError::Conflict(format!(
+                    "Configure {key} for this repository to create the reviewed commit."
+                )));
+            }
+            Ok(value.text())
+        };
+        let name = setting("user.name")?;
+        let email = setting("user.email")?;
+        Ok(self
+            .env("GIT_AUTHOR_NAME", &name)
+            .env("GIT_AUTHOR_EMAIL", &email)
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email))
+    }
+
     /// Supplies the fixed checkpoint identity (author and committer).
     pub fn checkpoint_identity(self) -> Self {
         self.env("GIT_AUTHOR_NAME", CHECKPOINT_IDENT_NAME)

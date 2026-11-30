@@ -17,6 +17,37 @@ fn git_error(e: GitError) -> PortError {
 }
 
 impl Forge for WorkflowForge {
+    fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
+        if matches!(
+            req.action_key.as_str(),
+            "effect:git.push" | "effect:forge.pr.create"
+        ) {
+            let repo = req
+                .repo_path
+                .as_ref()
+                .ok_or_else(|| PortError::fatal("missing project folder"))?;
+            if self
+                .workspace
+                .git()
+                .cmd(repo)
+                .arg("remote")
+                .run()
+                .map_err(git_error)?
+                .text()
+                .is_empty()
+                || req
+                    .previous
+                    .as_ref()
+                    .is_some_and(|v| v["reason"] == "skipped — no remote")
+            {
+                return Ok(Some(
+                    json!({"mode":"local", "skipped":req.action_key, "reason":"skipped — no remote"}),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
     fn reconcile(&self, _: &str) -> Option<Value> {
         // Dispatches below use the immutable checkpoint oid and stable connector command id.
         None
@@ -68,25 +99,51 @@ impl Forge for WorkflowForge {
                 "implementation worktree switched branches",
             ));
         }
-        if req.action_key == "effect:git.push" {
-            // The snapshot is already a commit with the original worktree HEAD as parent.
+        if matches!(
+            req.action_key.as_str(),
+            "effect:git.push" | "effect:forge.pr.merge"
+        ) {
+            // Advance from the sealed checkout only if its worktree and index still match review.
             // Advance only that branch, using compare-and-swap, then align its index.
             if git.head(&wt).map_err(git_error)?.as_deref() != Some(head) {
-                let parent = git
+                let tree = git
                     .cmd(&wt)
-                    .args(["rev-parse", &format!("{head}^")])
+                    .args(["rev-parse", &format!("{head}^{{tree}}")])
                     .run()
                     .map_err(git_error)?
                     .text();
+                let current = ws.snapshot(&wt).map_err(git_error)?;
+                let checkpoint = ws
+                    .checkpoints(wt_id)
+                    .into_iter()
+                    .filter_map(|cp| cp.after)
+                    .find(|snap| {
+                        snap.tree == tree
+                            && snap.head == current.head
+                            && snap.index_tree == current.index_tree
+                    });
+                if current.tree != tree
+                    || current.conflicted
+                    || !current.skipped.is_empty()
+                    || checkpoint.is_none()
+                {
+                    return Err(PortError::fatal(format!(
+                        "The checkout changed after review. Your work is at {}.",
+                        wt.display()
+                    )));
+                }
+                let parent = current
+                    .head
+                    .ok_or_else(|| PortError::fatal("Missing worktree HEAD"))?;
                 git.cmd(&wt)
                     .args(["update-ref", branch, head, &parent])
                     .run()
                     .map_err(git_error)?;
+                git.cmd(&wt)
+                    .args(["read-tree", head])
+                    .run()
+                    .map_err(git_error)?;
             }
-            git.cmd(&wt)
-                .args(["read-tree", head])
-                .run()
-                .map_err(git_error)?;
         }
         if req.action_key == "effect:forge.pr.merge" {
             let target = git
@@ -104,7 +161,9 @@ impl Forge for WorkflowForge {
                 .args(["merge", "--ff-only", head])
                 .run()
                 .map_err(git_error)?;
-            return Ok(json!({"merged": true, "mode": "local", "base": base, "head": head}));
+            return Ok(
+                json!({"worktree_id":wt_id, "worktree_path":wt, "merged": true, "mode": "local", "base": base, "head": head}),
+            );
         }
         // A later binding change must never publish a PR for an unpushed branch.
         let push = req

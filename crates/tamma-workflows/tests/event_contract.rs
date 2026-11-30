@@ -23,6 +23,7 @@ struct Escaping;
 impl Implementer for Escaping {
     fn implement(&self, _req: &ImplementRequest) -> Result<ImplementReport, PortError> {
         Ok(ImplementReport {
+            provider: None,
             provider_instance_id: None,
             changed_files: vec!["/etc/passwd".into()],
             summary: String::new(),

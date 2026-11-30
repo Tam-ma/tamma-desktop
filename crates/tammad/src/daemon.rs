@@ -327,12 +327,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         let threads = threads.clone();
         wf.set_project_config(Arc::new(move |repo| {
             threads
-                .call(
-                    "config.resolve",
-                    "workflow",
-                    serde_json::json!({"repo_path": repo, "section": "project"}),
-                )
-                .map(|v| v["value"].clone())
+                .workflow_project_config(repo)
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
     }
