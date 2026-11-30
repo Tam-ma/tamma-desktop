@@ -4,7 +4,7 @@
   import { updates } from "../../stores/updates.svelte";
 </script>
 
-<section class="card mx-auto flex w-full max-w-[44rem] flex-col gap-2.5 p-4" aria-labelledby="updates-title">
+<section class="card flex flex-col gap-2.5 p-4" aria-labelledby="updates-title">
   <h2 id="updates-title" class="text-[13px] font-semibold">{i18n.t("updates.title")}</h2>
   <p class="text-xs text-muted">{i18n.t("updates.version", { version })}</p>
   <div class="text-[13px]" aria-live="polite" aria-atomic="true">

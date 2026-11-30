@@ -148,7 +148,7 @@
         <TammaAiPanel />
       </div>
     {:else}
-      <div class="px-6 pt-6 -mb-2"><UpdatesPanel /></div>
+      <div class="mx-auto -mb-2 max-w-[44rem] px-6 pt-6"><UpdatesPanel /></div>
       <PreferencesView />
     {/if}
   </div>
