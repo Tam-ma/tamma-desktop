@@ -72,8 +72,8 @@
 
 <Dialog.Root bind:open onOpenChange={(o) => !o && reset()}>
   <Dialog.Portal>
-    <Dialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
-    <Dialog.Content class="fixed top-1/2 left-1/2 z-50 flex max-h-[85vh] w-[520px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col rounded-xl border border-line bg-pop shadow-[var(--shadow-pop)]" data-testid="legacy-import">
+    <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
+    <Dialog.Content class="fixed top-1/2 left-1/2 z-50 flex max-h-[85vh] w-[520px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col dialog-surface" data-testid="legacy-import">
       <div class="flex items-center gap-2 border-b border-line px-4 py-3">
         <Icon name="upload" size={16} class="text-faint" />
         <Dialog.Title class="flex-1 text-sm font-semibold">Import Legacy Export v1</Dialog.Title>

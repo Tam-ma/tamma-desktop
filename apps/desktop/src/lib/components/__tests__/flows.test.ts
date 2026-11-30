@@ -53,7 +53,7 @@ describe("Global views & interactive panes", () => {
     expect(screen.getByTestId("orc-stream")).toBeInTheDocument();
   });
 
-  it("Esc and 'Back to orc' leave a global view", async () => {
+  it("Esc and 'Back to chat' leave a global view", async () => {
     await renderShell();
     await userEvent.click(screen.getByTestId("quota-pill"));
     // bits-ui floats the popover with visibility:hidden until jsdom "measures" it.
@@ -62,7 +62,7 @@ describe("Global views & interactive panes", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
     await userEvent.click(within(nav()).getByRole("button", { name: /^Tasks/ }));
-    await userEvent.click(await screen.findByRole("button", { name: /Back to orc thread/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Back to chat/ }));
     await waitFor(() => expect(screen.queryByTestId("global-view")).toBeNull());
   });
 

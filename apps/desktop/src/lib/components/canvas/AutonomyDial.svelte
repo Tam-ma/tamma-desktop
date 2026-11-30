@@ -96,20 +96,20 @@
 
 <Popover.Root bind:open={ui.dialOpen}>
   <Popover.Trigger
-    class="flex h-6 items-center gap-1.5 rounded-md px-2 text-xs transition-colors hover:bg-surface-2 data-[state=open]:bg-raised"
+    class="flex h-6 items-center gap-1.5 rounded-control px-2 text-xs transition-colors hover:bg-hover data-[state=open]:bg-active"
     aria-label={i18n.t("dial.trigger", { value: committed })}
     data-testid="dial-trigger"
   >
     <Icon name="sliders" size={13} class="text-muted" />
     <span class="text-muted">{i18n.t("dial.short")}</span>
     <span class="font-mono font-semibold tabular-nums">{committed}</span>
-    <span class="relative h-1 w-10 overflow-hidden rounded-full bg-raised" aria-hidden="true">
-      <span class="absolute inset-y-0 start-0 bg-accent" style:width="{((committed - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100}%"></span>
+    <span class="relative h-1 w-10 overflow-hidden rounded-full bg-meter" aria-hidden="true">
+      <span class="absolute inset-y-0 start-0 bg-fg" style:width="{((committed - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100}%"></span>
     </span>
     {#if pending !== null}<span class="text-2xs text-warn">{i18n.t("dial.pending")}</span>{/if}
   </Popover.Trigger>
   <Popover.Portal>
-    <Popover.Content side="top" sideOffset={8} align="start" class="z-50 w-[22rem] rounded-xl border border-line bg-surface p-4 text-xs shadow-[var(--shadow-pop)]" data-testid="dial-popover">
+    <Popover.Content side="top" sideOffset={8} align="start" class="z-50 w-[22rem] pop-surface p-4 text-xs" data-testid="dial-popover">
       <div class="mb-3 flex items-baseline justify-between">
         <span class="text-sm font-semibold">{i18n.t("dial.title")}</span>
         <span class="font-mono text-2xl font-semibold tabular-nums">{shown}</span>

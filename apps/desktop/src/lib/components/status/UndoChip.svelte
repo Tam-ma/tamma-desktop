@@ -19,7 +19,7 @@
 
 {#if chip}
   <div
-    class="fixed bottom-10 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-line bg-surface py-1.5 ps-3.5 pe-1.5 text-xs shadow-xl"
+    class="fixed bottom-10 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-line bg-surface py-1.5 ps-3.5 pe-1.5 text-xs shadow-pop"
     role="group"
     aria-label={i18n.t("undo.region")}
     data-testid="undo-chip"

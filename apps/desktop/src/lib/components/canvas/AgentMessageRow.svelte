@@ -34,7 +34,7 @@
 
 {#if item.kind === "agent_sent"}
   <div
-    class="mx-4 my-1 ml-14 flex items-center gap-2 rounded-md border border-agent-msg-border/80 bg-agent-msg-surface/60 px-2.5 py-1 text-xs"
+    class="flex items-center gap-2 rounded-control border border-agent-msg-border/50 bg-agent-msg-surface/60 px-3 py-1.5 text-xs"
     data-testid="agent-message-row"
     data-kind="agent_sent"
     data-outcome={outcomeLabel}
@@ -56,7 +56,7 @@
   </div>
 {:else}
   <div
-    class="mx-4 my-1 ml-14 flex items-center gap-2 rounded-md border border-agent-msg-border/80 bg-agent-msg-surface/60 px-2.5 py-1 text-xs"
+    class="flex items-center gap-2 rounded-control border border-agent-msg-border/50 bg-agent-msg-surface/60 px-3 py-1.5 text-xs"
     data-testid="agent-message-row"
     data-kind="agent_wait"
     data-status={item.status}

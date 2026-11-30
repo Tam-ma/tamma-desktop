@@ -156,8 +156,8 @@
 
 <AlertDialog.Root bind:open={confirmOpen}>
   <AlertDialog.Portal>
-    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
-    <AlertDialog.Content class="fixed top-1/2 left-1/2 z-50 w-[420px] max-w-[92vw] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line bg-pop p-4 shadow-[var(--shadow-pop)]">
+    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
+    <AlertDialog.Content class="fixed top-1/2 left-1/2 z-50 w-[420px] max-w-[92vw] -translate-x-1/2 -translate-y-1/2 dialog-surface p-4">
       <AlertDialog.Title class="text-sm font-semibold">Restore worktree to this checkpoint?</AlertDialog.Title>
       <AlertDialog.Description class="mt-2 text-[13px] text-muted">
         {selected?.label ?? ""} will replace the worktree's files{worktree ? ` on ${worktree.branch}` : ""}. tammad refuses if the worktree moved past generation {guard.expectedGeneration ?? "?"}.

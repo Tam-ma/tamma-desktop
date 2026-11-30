@@ -368,7 +368,7 @@
             <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={syncToml}><Icon name="refresh" size={13} />Re-generate</button>
           </div>
           <textarea
-            class="min-h-[22rem] flex-1 resize-y bg-bg p-4 font-mono text-xs leading-relaxed outline-none"
+            class="min-h-[22rem] flex-1 resize-y bg-bg p-4 font-mono text-xs leading-relaxed -outline-offset-2"
             spellcheck="false"
             aria-label="Config TOML"
             aria-invalid={tomlIssues.length > 0}

@@ -84,25 +84,25 @@
     <DropdownMenu.Root>
       <DropdownMenu.Trigger class="icon-btn !size-6" aria-label={i18n.t("decision.more", { title: decision.title })}><Icon name="chevronDown" size={13} /></DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content class="z-50 min-w-48 rounded-lg border border-line bg-surface p-1 text-xs shadow-xl" align="end">
-          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => act(flags.pinned ? "unpin" : "pin")}>
+        <DropdownMenu.Content class="z-50 min-w-48 pop-surface p-1 text-xs" align="end">
+          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => act(flags.pinned ? "unpin" : "pin")}>
             <Icon name="target" size={13} />{i18n.t(flags.pinned ? "action.unpin" : "action.pin")}
           </DropdownMenu.Item>
           {#if snoozed}
-            <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => act("unsnooze")}><Icon name="clock" size={13} />{i18n.t("action.unsnooze")}</DropdownMenu.Item>
+            <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => act("unsnooze")}><Icon name="clock" size={13} />{i18n.t("action.unsnooze")}</DropdownMenu.Item>
           {:else}
             {#each snoozePresets(Date.now()) as p (p.id)}
-              <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => act("snooze", { until: p.until })}>
+              <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => act("snooze", { until: p.until })}>
                 <Icon name="clock" size={13} />{i18n.t(`snooze.${p.id}`)}<span class="ms-auto font-mono text-faint">{i18n.time(p.until)}</span>
               </DropdownMenu.Item>
             {/each}
           {/if}
-          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => act(flags.archived ? "unarchive" : "archive")}>
+          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => act(flags.archived ? "unarchive" : "archive")}>
             <Icon name="inbox" size={13} />{i18n.t(flags.archived ? "action.unarchive" : "action.archive")}
           </DropdownMenu.Item>
           <DropdownMenu.Separator class="my-1 h-px bg-line" />
-          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => ui.openView("lineage")}><Icon name="layers" size={13} />{i18n.t("decision.lineage")}</DropdownMenu.Item>
-          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => (reversible.historyOpen = true)}><Icon name="rotateCcw" size={13} />{i18n.t("history.title")}</DropdownMenu.Item>
+          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => ui.openView("lineage")}><Icon name="layers" size={13} />{i18n.t("decision.lineage")}</DropdownMenu.Item>
+          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => (reversible.historyOpen = true)}><Icon name="rotateCcw" size={13} />{i18n.t("history.title")}</DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>

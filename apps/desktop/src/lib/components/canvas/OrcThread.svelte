@@ -8,11 +8,16 @@
 
 <div class="flex h-full min-h-0 flex-col">
   {#if daemon.activeThread.length === 0}
-    <div class="flex flex-1 items-center justify-center text-muted">
-      {daemon.connection.phase === "connecting" ? "Connecting to tammad…" : "No messages yet — start the conversation with orc."}
+    <div class="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center" data-testid="thread-empty">
+      {#if daemon.connection.phase === "connecting"}
+        <p class="text-sm text-muted">Connecting…</p>
+      {:else}
+        <h2 class="text-base font-semibold">What should we work on?</h2>
+        <p class="max-w-sm text-[13px] text-muted">Describe the task below. Tamma plans the work, runs it through your agents and asks you when a decision is needed.</p>
+      {/if}
     </div>
   {:else}
-    <VirtualStream items={daemon.activeThread} label="Main orc thread" class="flex-1 py-2" testId="orc-stream"
+    <VirtualStream items={daemon.activeThread} label="Conversation" class="flex-1 pt-2 pb-4" testId="orc-stream"
       estimateSize={52}
       scrollToId={ui.jumpTarget}
       onScrolled={() => (ui.jumpTarget = null)}

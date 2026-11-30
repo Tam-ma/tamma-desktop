@@ -177,7 +177,7 @@
           value={tab.id}
           aria-label={tab.label}
           title={tab.label}
-          class="relative flex min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg data-[state=active]:bg-raised data-[state=active]:text-fg data-[state=active]:shadow-sm"
+          class="relative flex min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg data-[state=active]:bg-raised data-[state=active]:text-fg"
         >
           <Icon name={tab.icon} size={15} />
           <span class="truncate">{tab.short}</span>
@@ -230,7 +230,7 @@
     <!-- Browser ------------------------------------------------------------->
     <Tabs.Content value="browser" class="flex min-h-0 flex-1 flex-col">
       <form class="flex shrink-0 items-center gap-1.5 border-b border-line p-2" onsubmit={commitUrl}>
-        <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line bg-bg px-2 focus-within:border-accent">
+        <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-control border border-border bg-bg px-2 transition-colors hover:border-border-strong focus-within:border-accent">
           <Icon name="globe" size={13} class="shrink-0 text-faint" />
           <input class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" aria-label="Preview URL" placeholder="localhost:5173" bind:value={urlDraft} spellcheck="false" autocomplete="off" />
         </div>

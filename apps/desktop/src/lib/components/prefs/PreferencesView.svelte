@@ -36,10 +36,10 @@
   }
 </script>
 
-<div class="mx-auto flex max-w-3xl flex-col gap-5 p-5" data-testid="preferences">
+<div class="mx-auto flex max-w-[44rem] flex-col gap-4 p-6" data-testid="preferences">
   {#if !notifications}
-  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-theme">
-    <h2 id="prefs-theme" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sun" size={15} class="text-faint" />{i18n.t("prefs.theme")}</h2>
+  <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-theme">
+    <h2 id="prefs-theme" class="text-[13px] font-semibold">{i18n.t("prefs.theme")}</h2>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
       {#each THEMES as th (th)}
         <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
@@ -48,8 +48,8 @@
     <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
   </section>
 
-  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-lang">
-    <h2 id="prefs-lang" class="flex items-center gap-2 text-sm font-semibold"><Icon name="languages" size={15} class="text-faint" />{i18n.t("prefs.language")}</h2>
+  <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-lang">
+    <h2 id="prefs-lang" class="text-[13px] font-semibold">{i18n.t("prefs.language")}</h2>
     <p class="text-xs text-muted">{i18n.t("prefs.languageBody")}</p>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.language")}>
       {#each LOCALES as l (l)}
@@ -60,8 +60,8 @@
   </section>
 
   {:else}
-  <section class="card flex flex-col gap-2 p-4" aria-labelledby="prefs-sr">
-    <h2 id="prefs-sr" class="flex items-center gap-2 text-sm font-semibold"><Icon name="message" size={15} class="text-faint" />{i18n.t("prefs.verbosity")}</h2>
+  <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-sr">
+    <h2 id="prefs-sr" class="text-[13px] font-semibold">{i18n.t("prefs.verbosity")}</h2>
     <p class="text-xs text-muted">{i18n.t("prefs.verbosityBody")}</p>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.verbosity")}>
       {#each VERBOSITIES as v (v)}

@@ -15,10 +15,10 @@
 
 <Dialog.Root bind:open={reversible.historyOpen} onOpenChange={(open) => { if (open) ui.rememberFocus(); }}>
   <Dialog.Portal>
-    <Dialog.Overlay class="fixed inset-0 z-40 bg-black/30" />
+    <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <Dialog.Content
       onCloseAutoFocus={(e) => { if (ui.restoreFocus()) e.preventDefault(); }}
-      class="fixed inset-y-0 end-0 z-50 flex w-[380px] max-w-[92vw] flex-col border-s border-line bg-surface shadow-2xl"
+      class="fixed inset-y-0 end-0 z-50 flex w-[380px] max-w-[92vw] flex-col border-s border-line bg-surface shadow-pop"
       data-testid="action-history"
     >
       <div class="flex items-center gap-2 border-b border-line px-4 py-3">

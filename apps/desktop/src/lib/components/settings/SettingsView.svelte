@@ -27,11 +27,11 @@
 
   const groups: NavGroup[] = [
     {
-      heading: "Desktop",
+      heading: "General",
       items: [
         { id: "providers", label: "Providers", icon: "cpu", keywords: "subscriptions claude code codex gemini cli local models" },
         { id: "general", label: "Appearance", icon: "sun", keywords: "theme dark light high contrast language locale" },
-        { id: "projects", label: "Projects & Worktrees", icon: "branch", keywords: "repositories git branches workspace" },
+        { id: "projects", label: "Projects", icon: "branch", keywords: "repositories git branches workspace" },
         { id: "notifications", label: "Notifications", icon: "message", keywords: "announcements screen reader verbosity accessibility" },
         { id: "routing", label: "Advanced", icon: "sliders", keywords: "models routing configuration presets failover autonomy toml roles" },
         { id: "about", label: "About", icon: "info", keywords: "desktop version daemon tammad" },
@@ -45,7 +45,7 @@
       ],
     },
     {
-      heading: "Optional account",
+      heading: "Account",
       items: [{ id: "tamma-ai", label: "Tamma AI", icon: "sparkles", keywords: "account sign in cloud workflow" }],
     },
   ];
@@ -79,7 +79,7 @@
 </script>
 
 <div class="flex h-full min-h-0" data-testid="settings-hub">
-  <aside class="flex w-56 shrink-0 flex-col border-e border-line bg-chrome p-3" aria-label="Settings sections">
+  <aside class="flex w-52 shrink-0 flex-col border-e border-line bg-chrome p-2.5" aria-label="Settings sections">
     <div class="relative mb-3">
       <Icon name="search" size={13} class="pointer-events-none absolute top-1/2 start-2.5 -translate-y-1/2 text-faint" />
       <input
@@ -92,21 +92,21 @@
       />
     </div>
 
-    <nav class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto" aria-label="Settings navigation">
+    <nav class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto" aria-label="Settings navigation">
       {#each filteredGroups as group (group.heading)}
-        <div class="flex flex-col gap-1">
-          <p class="eyebrow px-2">{group.heading}</p>
+        <div class="flex flex-col gap-px">
+          <p class="eyebrow flex h-7 items-center px-2">{group.heading}</p>
           {#each group.items as item (item.id)}
             {@const active = ui.settingsSection === item.id}
             <button
               type="button"
-              class="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-start text-[13px] font-medium transition-colors {active ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'}"
+              class="nav-row"
               onkeydown={moveFocus}
               aria-current={active ? "page" : undefined}
               data-testid="settings-nav-{item.id}"
               onclick={() => ui.setSettingsSection(item.id)}
             >
-              <Icon name={item.icon} size={14} class={active ? "text-accent-2" : "text-faint"} />
+              <Icon name={item.icon} size={15} stroke={1.75} class="shrink-0" />
               <span class="min-w-0 flex-1 truncate">{item.label}</span>
             </button>
           {/each}
@@ -125,11 +125,11 @@
     {:else if ui.settingsSection === "notifications"}
       <PreferencesView notifications />
     {:else if ui.settingsSection === "about"}
-      <section class="mx-auto grid max-w-3xl gap-3 p-5">
-        <h2 class="text-lg font-semibold">About Tamma Desktop</h2>
-        <dl class="grid grid-cols-[auto_1fr] gap-x-5 gap-y-2">
-          <dt>Desktop version</dt><dd>{version}</dd>
-          <dt>Local daemon</dt><dd>{daemon.state.live?.daemon?.version ?? "Offline"}</dd>
+      <section class="mx-auto flex max-w-[44rem] flex-col gap-4 p-6">
+        <h2 class="text-base font-semibold">About Tamma</h2>
+        <dl class="card divide-y divide-line text-[13px]">
+          <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">App version</dt><dd class="font-mono text-xs">{version}</dd></div>
+          <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">Tamma engine</dt><dd class="font-mono text-xs">{daemon.state.live?.daemon?.version ?? "Not running"}</dd></div>
         </dl>
       </section>
     {:else if ui.settingsSection === "routing"}
@@ -139,10 +139,10 @@
     {:else if ui.settingsSection === "keybindings"}
       <KeybindingsEditor />
     {:else if ui.settingsSection === "tamma-ai"}
-      <div class="mx-auto flex max-w-3xl flex-col gap-4 p-5">
-        <div class="rounded-lg border border-line bg-surface-2 px-3.5 py-2.5 text-xs text-muted">
-          Tamma AI is the optional cloud Workflow Brain for orchestration playbooks. Every run still executes locally through your own provider subscriptions configured under
-          <button type="button" class="font-medium text-accent-2 underline" onclick={() => ui.setSettingsSection("providers")}>Providers</button>.
+      <div class="mx-auto flex max-w-[44rem] flex-col gap-4 p-6">
+        <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">
+          Tamma AI is an optional online service that plans how work gets split up. The work itself still runs on this computer through your own accounts, set up under
+          <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => ui.setSettingsSection("providers")}>Providers</button>.
         </div>
         <TammaAiPanel />
       </div>

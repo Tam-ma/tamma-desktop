@@ -92,8 +92,8 @@
 
 <Dialog.Root open={row !== null} onOpenChange={(o) => !o && onClose()}>
   <Dialog.Portal>
-    <Dialog.Overlay class="fixed inset-0 z-40 bg-black/40" />
-    <Dialog.Content class="fixed top-0 right-0 z-50 flex h-full w-[420px] max-w-[94vw] flex-col border-l border-line bg-pop shadow-2xl" data-testid="model-drawer">
+    <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
+    <Dialog.Content class="fixed top-0 right-0 z-50 flex h-full w-[420px] max-w-[94vw] flex-col border-l border-line bg-pop shadow-pop" data-testid="model-drawer">
       {#if row}
         <div class="flex items-center gap-2 border-b border-line px-4 py-3">
           <Dialog.Title class="min-w-0 flex-1">

@@ -16,10 +16,10 @@
   const tokens = $derived(card.silent ? null : card.orcTokens > 0 ? card.orcTokens : null);
 </script>
 
-<div class="steer-stripes my-1.5 ml-10 overflow-hidden rounded-r-lg border-l-2 border-steer text-xs" data-testid="intervention-card" data-silent={card.silent || undefined}>
+<div class="steer-stripes my-1.5 overflow-hidden rounded-control border-l-2 border-steer text-xs" data-testid="intervention-card" data-silent={card.silent || undefined}>
   <button
     type="button"
-    class="flex w-full items-center gap-2 px-3 py-1.5 text-left"
+    class="flex w-full items-center gap-2 px-3 py-2 text-start"
     aria-expanded={expanded}
     onclick={() => (expanded = !expanded)}
   >

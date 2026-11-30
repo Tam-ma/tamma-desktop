@@ -337,13 +337,14 @@ Patterns C3, C4.
 Pattern C5.
 
 - Floats over the bottom of the conversation, centred in the same 46 rem column,
-  `surface` fill, hairline, `rounded-composer`, `shadow-composer`.
+  `surface` fill, the 3:1 `border` edge (it is a text field), `rounded-composer`,
+  `shadow-composer`.
 - The text area starts at one line and grows with its content up to 240 px, then
   scrolls.
 - One control row inside the composer: on the start side a "Commands" button (opens the
   `/` menu) and a chip naming the active provider account (opens Settings → Providers);
   on the end side the send hint and a 32 px round primary send button.
-- Focus: the composer border becomes `accent`; no glow.
+- Hover: the edge steps to `border-strong`. Focus: it becomes `accent`; no glow.
 - The previous paperclip, `@` and `/` glyphs were inert decorations and are removed.
   File attachment is not built yet, so no attach button is shown.
 

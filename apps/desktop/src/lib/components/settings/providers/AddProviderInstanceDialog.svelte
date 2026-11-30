@@ -240,9 +240,9 @@
 
 <Dialog.Root bind:open>
   <Dialog.Portal>
-    <Dialog.Overlay class="fixed inset-0 z-40 bg-black/55" />
+    <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <Dialog.Content
-      class="fixed top-1/2 left-1/2 z-50 flex max-h-[88vh] w-[620px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-2xl"
+      class="fixed top-1/2 left-1/2 z-50 flex max-h-[88vh] w-[620px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden dialog-surface"
       data-testid="add-provider-dialog"
     >
       <div class="flex items-start justify-between gap-3 border-b border-line px-5 py-4">

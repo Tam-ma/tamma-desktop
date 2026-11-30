@@ -59,7 +59,7 @@
         <span class="mt-0.5 flex items-center gap-1.5">
           <span class="min-w-0 flex-1 truncate text-xs {active ? 'text-muted' : 'text-faint'}">{project.currentTask ?? ""}</span>
           {#if project.activeSubThreads > 0}
-            <span class="shrink-0 text-2xs leading-4 text-faint tabular-nums" title="{project.activeSubThreads} sub-agents working">{project.activeSubThreads}</span>
+            <span class="inline-flex shrink-0 items-center gap-0.5 text-2xs leading-4 text-faint tabular-nums" title="{project.activeSubThreads} sub-agents working"><Icon name="threads" size={10} stroke={2} />{project.activeSubThreads}</span>
           {/if}
           {#if project.pendingDecisions > 0}
             <span class="inline-flex shrink-0 items-center gap-0.5 text-2xs leading-4 font-semibold text-warn tabular-nums" title="{project.pendingDecisions} decisions waiting for you">

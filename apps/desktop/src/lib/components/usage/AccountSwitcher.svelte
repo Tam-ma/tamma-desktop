@@ -65,14 +65,14 @@
         <Icon name={pinned ? "target" : "route"} size={13} />{pinned ? nameOf(pinned) : i18n.t("switcher.auto")}<Icon name="chevronDown" size={12} />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content class="z-50 min-w-72 rounded-lg border border-line bg-surface p-1 text-xs shadow-xl" align="end" data-testid="switcher-menu">
-          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised" onSelect={() => (pinned = null)}>
+        <DropdownMenu.Content class="z-50 min-w-72 pop-surface p-1 text-xs" align="end" data-testid="switcher-menu">
+          <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => (pinned = null)}>
             <Icon name="route" size={13} /><span class="flex-1">{i18n.t("switcher.auto")}</span>{#if !pinned}<Icon name="check" size={12} />{/if}
           </DropdownMenu.Item>
           <DropdownMenu.Separator class="my-1 h-px bg-line" />
           {#each accounts as a (a.id)}
             <DropdownMenu.Item
-              class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-raised"
+              class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active"
               aria-label={i18n.t("switcher.item", { name: label(a), state: i18n.t(`switcher.state.${a.status}`), pct: pct(a) })}
               onSelect={() => void switchTo(a)}
               data-testid="switch-{a.id}"
@@ -108,8 +108,8 @@
 
 <Dialog.Root bind:open={drawerOpen}>
   <Dialog.Portal>
-    <Dialog.Overlay class="fixed inset-0 z-40 bg-black/30" />
-    <Dialog.Content onCloseAutoFocus={(e) => { if (ui.restoreFocus()) e.preventDefault(); }} class="fixed inset-y-0 end-0 z-50 flex w-[420px] max-w-[92vw] flex-col border-s border-line bg-surface shadow-2xl" data-testid="handoff-drawer">
+    <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
+    <Dialog.Content onCloseAutoFocus={(e) => { if (ui.restoreFocus()) e.preventDefault(); }} class="fixed inset-y-0 end-0 z-50 flex w-[420px] max-w-[92vw] flex-col border-s border-line bg-surface shadow-pop" data-testid="handoff-drawer">
       <div class="flex items-center gap-2 border-b border-line px-4 py-3">
         <Icon name="swap" size={16} class="text-faint" />
         <Dialog.Title class="flex-1 text-sm font-semibold">{i18n.t("handoff.title")}</Dialog.Title>

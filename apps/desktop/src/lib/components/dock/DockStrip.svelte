@@ -11,13 +11,12 @@
 
 <button
   type="button"
-  class="flex h-8 w-full shrink-0 items-center gap-2.5 border-t border-line bg-surface px-3 text-left text-2xs text-muted transition-colors hover:bg-surface-2 hover:text-fg"
+  class="flex h-8 w-full shrink-0 items-center gap-2.5 border-t border-line bg-chrome px-3 text-start text-xs text-muted transition-colors hover:bg-hover hover:text-fg"
   onclick={() => ui.setDockMode("open")}
-  aria-label="Expand sub-thread dock"
+  aria-label="Expand sub-agent panel"
   data-testid="dock-strip"
 >
-  <Icon name="terminal" size={14} />
-  <span class="font-semibold text-fg">Sub-threads</span>
+  <span class="font-medium text-fg">Sub-threads</span>
   <span class="flex items-center gap-1"><span class="size-1.5 rounded-full bg-ok"></span>{running} running</span>
   <span class="flex items-center gap-1"><span class="size-1.5 rounded-full bg-warn"></span>{waiting} waiting</span>
   {#if errored}<span class="flex items-center gap-1 text-danger"><span class="size-1.5 rounded-full bg-danger"></span>{errored} error</span>{/if}

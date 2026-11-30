@@ -147,8 +147,8 @@
 
 <AlertDialog.Root open={pendingLink !== null} onOpenChange={(o) => { if (!o) pendingLink = null; }}>
   <AlertDialog.Portal>
-    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-black/50" />
-    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[460px] max-w-[90vw] -translate-x-1/2 rounded-xl border border-line bg-surface p-5 shadow-2xl" data-testid="lawh-link-dialog">
+    <AlertDialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
+    <AlertDialog.Content class="fixed top-1/3 left-1/2 z-50 w-[460px] max-w-[90vw] -translate-x-1/2 dialog-surface p-5" data-testid="lawh-link-dialog">
       <AlertDialog.Title class="flex items-center gap-2 text-base font-semibold"><Icon name="link" size={16} />{i18n.t("lawh.linkTitle")}</AlertDialog.Title>
       <AlertDialog.Description class="mt-2 text-sm text-muted">{i18n.t("lawh.linkBody")}</AlertDialog.Description>
       <p class="mt-3 rounded-lg bg-surface-2 px-3 py-2 font-mono text-xs break-all" dir="ltr">{pendingLink}</p>
@@ -164,7 +164,7 @@
 <Dialog.Root open={lightbox.open} onOpenChange={(o) => { if (!o) lightbox = CLOSED; }}>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-black/80" />
-    <Dialog.Content class="fixed inset-6 z-50 flex flex-col rounded-xl border border-line bg-surface shadow-2xl" onkeydown={onLightboxKey} data-testid="lawh-lightbox">
+    <Dialog.Content class="fixed inset-6 z-50 flex flex-col dialog-surface" onkeydown={onLightboxKey} data-testid="lawh-lightbox">
       <div class="flex items-center gap-2 border-b border-line px-3 py-2 text-xs">
         <Dialog.Title class="flex-1 truncate font-medium">{current?.alt ?? ""}</Dialog.Title>
         <button type="button" class="icon-btn" aria-label={i18n.t("lawh.zoomOut")} onclick={() => (lightbox = zoomBy(lightbox, -0.5))}><Icon name="minimize" size={14} /></button>

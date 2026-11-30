@@ -63,7 +63,7 @@
       side="bottom"
       align="start"
       sideOffset={6}
-      class="z-50 w-56 rounded-lg border border-line bg-pop p-3 shadow-xl"
+      class="z-50 w-56 pop-surface p-3"
       data-testid="provider-accent-popover"
     >
       <p class="mb-2 text-2xs font-medium text-muted">Accent color</p>

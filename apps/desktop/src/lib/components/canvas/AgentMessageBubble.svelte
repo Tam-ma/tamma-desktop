@@ -1,6 +1,6 @@
 <!--
   Receiving-side bubble for a message sent by another agent thread
-  (AGENT-THREAD-MESSAGING.md §3.3 / §4.5). Uses dedicated Quiet Studio
+  (AGENT-THREAD-MESSAGING.md §3.3 / §4.5). Uses the dedicated
   agent-message tokens so it is visually distinct from user rows and never
   styled like a user bubble, with a clickable `From agent · <thread title>`
   chip linking to the sender thread.
@@ -31,7 +31,7 @@
 </script>
 
 <article
-  class="mx-4 my-1.5 rounded-lg border border-agent-msg-border border-l-2 border-l-agent-msg bg-agent-msg-surface px-3.5 py-2.5"
+  class="rounded-card border border-agent-msg-border/60 border-l-2 border-l-agent-msg bg-agent-msg-surface px-4 py-3"
   aria-label="Message from agent {resolvedTitle}"
   data-testid="agent-message-bubble"
   data-sender-kind="agent"
@@ -65,7 +65,7 @@
     {/if}
     <span class="ml-auto text-2xs text-muted tabular-nums">{time(message.at)}</span>
   </header>
-  <p class="mt-1.5 leading-relaxed break-words whitespace-pre-wrap text-fg">
+  <p class="mt-2 text-prose break-words whitespace-pre-wrap text-fg">
     {message.text}{#if streaming}<span class="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-agent-msg align-middle"></span>{/if}
   </p>
 </article>
