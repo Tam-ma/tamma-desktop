@@ -26,10 +26,11 @@ pub enum LifecycleState {
 #[serde(rename_all = "snake_case")]
 pub enum CloseBehavior {
     /// Hide the window; the webview stays resident for instant reopen.
-    #[default]
     Hide,
     /// Destroy the webview to reclaim memory; the tray keeps the UI process alive.
     Destroy,
+    #[default]
+    Platform,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { isMacPlatform } from "../../keybindings";
@@ -100,6 +100,26 @@ describe("Locked 4-zone shell", () => {
     press("k");
     expect(await screen.findByPlaceholderText(/Type a command/)).toBeInTheDocument();
     expect(screen.getByText("Task · D5-1 native shell & 4-zone layout", { selector: "span" })).toBeInTheDocument();
+  });
+
+  it("requests quit from the palette", async () => {
+    await renderShell();
+    const request = vi.spyOn(daemon, "request").mockResolvedValue(null);
+    press("k");
+    await userEvent.click(await screen.findByRole("option", { name: "Quit Tamma" }));
+    expect(request).toHaveBeenCalledWith("quit_ui", {});
+    request.mockRestore();
+  });
+
+  it.each([[1, "1 agent is still working."], [2, "2 agents are still working."]] as const)("offers three choices with %i working", async (count, label) => {
+    await renderShell();
+    ui.quitCount = count;
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(dialog.getByText(label)).toBeInTheDocument();
+    expect(dialog.getByRole("button", {name: "Quit"})).toBeInTheDocument();
+    expect(dialog.getByRole("button", {name: "Keep running in background"})).toBeInTheDocument();
+    await userEvent.click(dialog.getByRole("button", {name: "Cancel"}));
+    expect(ui.quitCount).toBeNull();
   });
 
   it("holds exactly one IPC subscription for the whole shell", async () => {

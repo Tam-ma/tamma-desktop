@@ -117,10 +117,6 @@ fn err(code: &str, message: impl Into<String>) -> CommandError {
     }
 }
 
-fn client_err(e: &ClientError) -> CommandError {
-    err(e.code(), e.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // Link state
 // ---------------------------------------------------------------------------
@@ -132,6 +128,9 @@ struct Inner {
     endpoint: Option<Endpoint>,
     endpoint_display: Option<String>,
     last_error: Option<String>,
+    exiting: bool,
+    child: Option<std::process::Child>,
+    owned_instance: Option<String>,
 }
 
 /// Snapshot of the link for `daemon_status`.
@@ -203,14 +202,17 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
 /// Spawn `tammad` detached against `root` with null stdio (and no console
 /// window on Windows). Authorizes the current desktop executable for native
 /// consent automatically.
-fn spawn_tammad(root: &std::path::Path) -> Result<(), String> {
+fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
     let bin = find_tammad_binary().ok_or_else(|| {
         "bundled tammad binary not found next to TammaDesktop or on PATH".to_owned()
     })?;
     let _ = std::fs::create_dir_all(root);
 
     let mut cmd = std::process::Command::new(&bin);
-    cmd.arg("run").arg("--home").arg(root);
+    cmd.arg("run")
+        .arg("--desktop-child")
+        .arg("--home")
+        .arg(root);
     if let Ok(exe) = std::env::current_exe() {
         cmd.arg("--consent-executable").arg(exe);
     }
@@ -227,7 +229,6 @@ fn spawn_tammad(root: &std::path::Path) -> Result<(), String> {
     }
 
     cmd.spawn()
-        .map(|_| ())
         .map_err(|e| format!("failed to start {}: {e}", bin.display()))
 }
 
@@ -247,6 +248,24 @@ fn info_for(client: &DaemonClient, endpoint: Option<&Endpoint>) -> Option<Daemon
         pid: endpoint.and_then(|e| e.pid),
         features: ack.capabilities.features,
     })
+}
+
+fn owned_instance(
+    root: &std::path::Path,
+    status: &Value,
+    child: Option<&mut std::process::Child>,
+) -> Option<String> {
+    let instance = status["instance_id"].as_str()?;
+    let marker = root.join("desktop-service");
+    if child.is_some_and(|c| {
+        Some(u64::from(c.id())) == status["pid"].as_u64() && matches!(c.try_wait(), Ok(None))
+    }) {
+        if let Err(e) = std::fs::write(marker, instance) {
+            eprintln!("Cannot record service ownership: {e}");
+        }
+        return Some(instance.to_owned());
+    }
+    (std::fs::read_to_string(marker).ok().as_deref() == Some(instance)).then(|| instance.to_owned())
 }
 
 impl DaemonLink {
@@ -297,7 +316,8 @@ impl DaemonLink {
     /// via `TAMMA_NO_AUTOSPAWN=1`) and waits briefly for it to accept IPC.
     pub async fn ensure_connected<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
         let _attempt = self.connecting.lock().await;
-        if self.client().await.is_some() {
+        let exiting = self.inner.lock().await.exiting;
+        if exiting || self.client().await.is_some() {
             return self.status().await;
         }
         let home = user_home();
@@ -312,9 +332,16 @@ impl DaemonLink {
         let mut attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
         let mut spawn_err: Option<String> = None;
 
-        if attempt.is_err() && autospawn_allowed() {
+        let mut g = self.inner.lock().await;
+        if let Some(child) = &mut g.child {
+            if child.try_wait().ok().flatten().is_some() {
+                g.child = None;
+            }
+        }
+        if attempt.is_err() && g.child.is_none() && autospawn_allowed() {
             match spawn_tammad(&root) {
-                Ok(()) => {
+                Ok(child) => {
+                    g.child = Some(child);
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
                     while tokio::time::Instant::now() < deadline {
                         tokio::time::sleep(AUTOSPAWN_POLL).await;
@@ -330,9 +357,13 @@ impl DaemonLink {
             }
         }
 
-        let mut g = self.inner.lock().await;
         match attempt {
             Ok((endpoint, client, notes)) => {
+                g.owned_instance = client
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|status| owned_instance(&root, &status, g.child.as_mut()));
                 g.endpoint_display = Some(ipc::redact_home(&endpoint.path, home.as_deref()));
                 g.endpoint = Some(endpoint);
                 g.client = Some(client.clone());
@@ -372,6 +403,50 @@ impl DaemonLink {
             }
         }
         self.status().await
+    }
+
+    /// Serialize quit with startup. Only the connection proven to belong to
+    /// our child (possibly from an earlier launch) receives shutdown.
+    pub async fn quit(&self, confirmed: bool) -> Option<i64> {
+        let _attempt = self.connecting.lock().await;
+        let mut g = self.inner.lock().await;
+        if g.exiting {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
+        if let (Some(_), Some(client)) = (&g.owned_instance, &g.client) {
+            if !confirmed {
+                let count = client
+                    .call("daemon.activity", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1);
+                if count != 0 {
+                    return Some(count);
+                }
+            }
+            let _ = client.shutdown().await;
+            let _ = tokio::time::timeout_at(deadline, client.closed()).await;
+        } else if !confirmed
+            && g.child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
+            return Some(-1);
+        }
+        g.exiting = true;
+        if let Some(mut child) = g.child.take() {
+            while matches!(child.try_wait(), Ok(None)) {
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                tokio::time::sleep(AUTOSPAWN_POLL).await;
+            }
+        }
+        None
     }
 
     /// Detect daemon loss (crash, drain-complete, or shutdown) and drive the
@@ -601,6 +676,7 @@ async fn apply_sync<R: Runtime>(
                 .cloned()
                 .unwrap_or_default();
             if !events.is_empty() {
+                crate::notifications::background_events(app, &events, cursor);
                 emit_bridge(
                     app,
                     &BridgeEvent::Events {
@@ -905,40 +981,6 @@ pub async fn task_focus(
     link.submit(task_focus_event(&task_id, &project_id)?).await
 }
 
-/// Confirmed, drain-aware stop via `daemon.shutdown`. Only reports success
-/// once tammad has acknowledged the drain.
-pub async fn request_shutdown<R: Runtime>(
-    app: &AppHandle<R>,
-    state: &BridgeState,
-    link: &DaemonLink,
-) -> Result<(), CommandError> {
-    let client = link.client().await.ok_or_else(|| {
-        err(
-            "DAEMON.NOT_CONNECTED",
-            "drain request could not be delivered: tammad is not connected",
-        )
-    })?;
-    match client.shutdown().await {
-        Ok(true) => {
-            state.apply(app, LifecycleEvent::StopDaemonRequested { confirmed: true })?;
-            emit_bridge(
-                app,
-                &BridgeEvent::Connection {
-                    state: ConnectionState::Draining,
-                    daemon: None,
-                    reason: None,
-                },
-            );
-            Ok(())
-        }
-        Ok(false) => Err(err(
-            "DAEMON.DRAIN_REFUSED",
-            "tammad did not confirm the drain request",
-        )),
-        Err(e) => Err(client_err(&e)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1036,6 +1078,40 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v, json!({"kind": "tammad.connection", "state": "draining"}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relaunch_discovers_existing_service_and_only_quits_recorded_instance() {
+        use std::sync::atomic::Ordering;
+        let service = daemon_client::tests::mock::spawn("relaunch").await;
+        for (marker, count, stopped) in [
+            ("stale", 2, false),
+            ("current", 2, true),
+            ("current", 0, true),
+        ] {
+            service.shutdown_seen.store(false, Ordering::SeqCst);
+            service.activity.store(count, Ordering::SeqCst);
+            std::fs::write(service.root.join("desktop-service"), marker).unwrap();
+            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT)
+                .await
+                .unwrap();
+            let link = DaemonLink::default();
+            let status = client.status().await.unwrap();
+            let mut state = link.inner.lock().await;
+            state.owned_instance = owned_instance(&service.root, &status, None);
+            state.client = Some(client);
+            drop(state);
+            if stopped && count > 0 {
+                assert_eq!(link.quit(false).await, Some(2));
+                assert!(!service.shutdown_seen.load(Ordering::SeqCst));
+                assert_eq!(link.quit(true).await, None);
+            } else {
+                assert_eq!(link.quit(false).await, None);
+            }
+            assert_eq!(service.shutdown_seen.load(Ordering::SeqCst), stopped);
+        }
+        let _ = std::fs::remove_dir_all(service.root);
     }
 
     /// End-to-end through the bridge's own submit path: a UI command becomes a
