@@ -1661,6 +1661,7 @@ export function resetLiveProjection(state: DaemonState): void {
   state.agentMessaging = { ...DEFAULT_AGENT_MESSAGING_SETTINGS };
   state.fastDecisions = defaultFastDecisionSettings();
   state.fastDecisionKeyPresent = null;
+  state.fastDecisionKeyLast4 = null;
   state.decisionEvaluations = [];
   state.pairedDevices = [];
   state.pendingPairings = [];

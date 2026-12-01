@@ -49,6 +49,7 @@ export class NativeTransport implements Transport {
       this.shell.request("shell_info", {}).catch(() => null),
     ]);
     const experimental = Array.isArray(shellInfo?.experimental) ? shellInfo.experimental : [];
+    const platform = typeof shellInfo?.platform === "string" ? shellInfo.platform : undefined;
     if (status.connected && status.daemon) {
       this.live = true;
       return {
@@ -58,6 +59,7 @@ export class NativeTransport implements Transport {
         daemonStatus: status,
         note: `Connected · Tamma ${status.daemon.version}`,
         experimental,
+        ...(platform ? { platform } : {}),
       };
     }
     this.live = false;
@@ -75,6 +77,7 @@ export class NativeTransport implements Transport {
       daemonStatus: status,
       note: status.reason ?? "Tamma is offline",
       experimental,
+      ...(platform ? { platform } : {}),
     };
   }
 

@@ -5,7 +5,9 @@ use super::*;
 use std::sync::OnceLock;
 use tamma_connectors::{testing::Scripted, vault::MemoryVault};
 use tamma_core::{Seq, StateRoot};
-use tamma_decide::{Question, StateBuilder, DECISION_EVENT_TYPE, POINT_IDS};
+use tamma_decide::{
+    ModelSizeState, Question, RoleKind, SizeBucket, DECISION_EVENT_TYPE, POINT_IDS,
+};
 use tamma_workflows::ports::{
     Agent, AgentOutput, AgentRequest, ChatModel, ChatReply, ChatRequest, PortError, ScriptedAgent,
     ScriptedChat,
@@ -19,12 +21,11 @@ struct Turns {
 }
 impl Turns {
     fn probe(&self, ids: &[&str], request: &str) {
-        let state = StateBuilder {
-            request: Some(request.into()),
-            ..Default::default()
-        }
-        .build()
-        .unwrap();
+        let state = DecisionState::ModelSize(ModelSizeState {
+            role: RoleKind::Implementer,
+            task_size: SizeBucket::from_chars(request.chars().count()),
+            line_count_bucket: SizeBucket::from_lines(request.lines().count()),
+        });
         for id in ids {
             let mut point = DecisionPoint::new(*id);
             point.mode = DecisionMode::Act;
@@ -52,16 +53,18 @@ impl ChatModel for Turns {
 }
 
 #[tokio::test]
-async fn workflow_and_chat_send_zero_requests_without_flag_or_key() {
-    for (enabled, reason) in [(false, "flag_off"), (true, "missing_key")] {
+async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
+    for (consent, has_key, reason) in [
+        (false, true, "consent_required"),
+        (true, false, "missing_key"),
+    ] {
         let dir = tempfile::Builder::new().prefix("dj").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
         let mut config = DaemonConfig::new(root.clone());
-        config.jev_enabled = enabled;
         let vault = Arc::new(MemoryVault::default());
-        if !enabled {
+        if has_key {
             vault
-                .stage("jev", 1, &Secret::new("fixture").unwrap())
+                .stage("jev", 1, &Secret::new("ts_test_fake_key_9942").unwrap())
                 .unwrap();
         }
         config.connectors.vault = Some(vault);
@@ -81,9 +84,9 @@ async fn workflow_and_chat_send_zero_requests_without_flag_or_key() {
             .await
             .unwrap();
         let key = client.call("decision.key.check", json!({})).await.unwrap();
-        assert_eq!(key["present"], !enabled);
+        assert_eq!(key["present"], has_key);
         let mut settings = json!(tamma_decide::DecisionSettings::default());
-        settings["consent"] = json!(true);
+        settings["consent"] = json!(consent);
         for id in POINT_IDS {
             settings[id]["mode"] = json!("act");
         }
@@ -137,4 +140,94 @@ async fn workflow_and_chat_send_zero_requests_without_flag_or_key() {
         }
         assert_eq!(seen, POINT_IDS.into_iter().map(str::to_owned).collect());
     }
+}
+
+#[tokio::test]
+async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag() {
+    use tamma_connectors::http::HttpResponse;
+
+    let dir = tempfile::Builder::new().prefix("dj").tempdir().unwrap();
+    let root = StateRoot::open(dir.path()).unwrap();
+    let mut config = DaemonConfig::new(root.clone());
+    let vault = Arc::new(MemoryVault::default());
+    vault
+        .stage("jev", 1, &Secret::new("ts_test_fake_key_9942").unwrap())
+        .unwrap();
+    config.connectors.vault = Some(vault);
+    let wire = Arc::new(Scripted::new());
+    for _ in 0..32 {
+        wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({
+                    "answers": {"ready": {"type": "noul", "noul": 0.9}},
+                    "model": "jev-1.14.0",
+                    "usage": {"input_tokens": 120}
+                }),
+            ),
+        );
+    }
+    config.connectors.transport = wire.clone();
+    let turns = Arc::new(Turns::default());
+    config.workflows.ports.agent = turns.clone();
+    config.workflows.ports.chat = turns.clone();
+    config.workflow_ports_injected = true;
+    config.schedule_tick = None;
+    let daemon = crate::start(config).await.unwrap();
+    turns
+        .port
+        .set(daemon.decision_port.clone().unwrap())
+        .unwrap();
+    let mut client = crate::Client::connect_and_hello(daemon.endpoint(), "test")
+        .await
+        .unwrap();
+    let mut settings = json!(tamma_decide::DecisionSettings::default());
+    settings["consent"] = json!(true);
+    for id in POINT_IDS {
+        settings[id]["mode"] = json!("observe");
+    }
+    client
+        .call(
+            "config.set_local",
+            json!({"path":"decisions","value":settings}),
+        )
+        .await
+        .unwrap();
+    let plan =
+        json!({"definition_id":"adl.plan","project_id":"shop","title":"Plan a small change"});
+    let run = client.call("workflow.start", plan).await.unwrap();
+    assert!(run["workflow_id"].is_string());
+    client
+        .call(
+            "orc.chat",
+            json!({"project_id":"shop","text":"How is the plan going?"}),
+        )
+        .await
+        .unwrap();
+    drop(client);
+    daemon.shutdown().await;
+    let expected = turns.agent.calls().len() * (POINT_IDS.len() - 1) + turns.chat.calls().len();
+    assert!(expected >= POINT_IDS.len());
+    assert_eq!(wire.requests().len(), expected);
+    let store = Store::open(&root, Default::default()).unwrap();
+    let mut query = tamma_store::EventQuery::after(Seq::ZERO);
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let page = store.read_page(&query).unwrap();
+        for event in page
+            .events
+            .into_iter()
+            .filter(|e| e.event_type.as_str() == DECISION_EVENT_TYPE)
+        {
+            assert_eq!(event.payload["engine"], "jev");
+            seen.insert(event.payload["point_id"].as_str().unwrap().to_owned());
+        }
+        if !page.has_more {
+            break;
+        }
+        query.after_seq = page.next_after_seq;
+    }
+    assert_eq!(seen, POINT_IDS.into_iter().map(str::to_owned).collect());
 }

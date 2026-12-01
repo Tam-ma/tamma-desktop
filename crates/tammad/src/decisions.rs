@@ -22,14 +22,29 @@ use tamma_decide::{
 };
 use tamma_store::{AppendRequest, Store};
 
+#[derive(Debug, Default)]
+enum KeyCache {
+    #[default]
+    Unloaded,
+    Absent,
+    Loaded(Secret),
+}
+
+fn key_last4(secret: &Secret) -> Option<String> {
+    let chars: Vec<char> = secret.expose().chars().collect();
+    if chars.len() < 8 {
+        return None;
+    }
+    Some(chars[chars.len() - 4..].iter().collect())
+}
+
 #[derive(Debug)]
 pub(crate) struct DecisionService {
-    enabled: bool,
     vault: Arc<dyn SecretVault>,
     transport: Arc<dyn HttpTransport>,
     store: Store,
     catalog: std::sync::OnceLock<std::sync::Weak<tamma_threads::Threads>>,
-    engine: Mutex<Option<Arc<JevEngine>>>,
+    key_cache: Mutex<KeyCache>,
 }
 impl DecisionService {
     pub fn new(config: &DaemonConfig, store: Store) -> Self {
@@ -39,12 +54,11 @@ impl DecisionService {
         #[cfg(test)]
         let vault = config.connectors.vault.clone().unwrap_or(vault);
         Self {
-            enabled: config.jev_enabled,
             vault,
             transport: config.connectors.transport.clone(),
             store,
             catalog: Default::default(),
-            engine: Mutex::default(),
+            key_cache: Mutex::default(),
         }
     }
     pub fn attach_catalog(&self, catalog: &Arc<tamma_threads::Threads>) {
@@ -52,6 +66,9 @@ impl DecisionService {
     }
     fn settings(&self) -> Option<tamma_decide::DecisionSettings> {
         self.catalog.get()?.upgrade()?.decision_settings()
+    }
+    pub fn has_consent(&self) -> bool {
+        self.settings().is_some_and(|s| s.consent)
     }
     fn key(&self) -> tamma_connectors::Result<Option<Secret>> {
         let r = SecretRef {
@@ -66,21 +83,67 @@ impl DecisionService {
         }
     }
     pub fn initialize(&self) {
-        if self.enabled {
-            let mut engine = self.engine.lock().unwrap_or_else(|p| p.into_inner());
-            *engine = JevEngine::gated(true, self.key().ok().flatten(), self.transport.clone())
-                .map(Arc::new);
+        let loaded = self.key().ok().flatten();
+        let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *cache = match loaded {
+            Some(secret) => KeyCache::Loaded(secret),
+            None => KeyCache::Absent,
+        };
+    }
+    fn cached_key(&self) -> Option<Secret> {
+        let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
+        match &*cache {
+            KeyCache::Loaded(secret) => Some(secret.clone()),
+            KeyCache::Absent => None,
+            KeyCache::Unloaded => {
+                let loaded = self.key().ok().flatten();
+                *cache = match loaded.clone() {
+                    Some(secret) => KeyCache::Loaded(secret),
+                    None => KeyCache::Absent,
+                };
+                loaded
+            }
         }
     }
-    fn update(&self, key: Option<Secret>) -> tamma_connectors::Result<()> {
-        let mut engine = self.engine.lock().unwrap_or_else(|p| p.into_inner());
+    fn update(&self, key: Option<Secret>) -> tamma_connectors::Result<Option<String>> {
+        let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(secret) = &key {
             self.vault.stage("jev", 1, secret)?;
         } else {
             self.vault.prune("jev", None)?;
         }
-        *engine = JevEngine::gated(self.enabled, key, self.transport.clone()).map(Arc::new);
-        Ok(())
+        let last4 = key.as_ref().and_then(key_last4);
+        *cache = match key {
+            Some(secret) => KeyCache::Loaded(secret),
+            None => KeyCache::Absent,
+        };
+        Ok(last4)
+    }
+    fn key_status(&self) -> tamma_connectors::Result<(bool, Option<String>)> {
+        let key = self.key()?;
+        let last4 = key.as_ref().and_then(key_last4);
+        let present = key.is_some();
+        let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *cache = match key {
+            Some(secret) => KeyCache::Loaded(secret),
+            None => KeyCache::Absent,
+        };
+        Ok((present, last4))
+    }
+    fn verify_key(&self) -> tamma_connectors::Result<(bool, &'static str)> {
+        let key = self.key()?;
+        {
+            let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
+            *cache = match key.clone() {
+                Some(secret) => KeyCache::Loaded(secret),
+                None => KeyCache::Absent,
+            };
+        }
+        let Some(secret) = key else {
+            return Ok((false, "missing"));
+        };
+        let outcome = JevEngine::check_key(&secret, self.transport.as_ref());
+        Ok((outcome.is_valid(), outcome.as_str()))
     }
     fn record(&self, point: &DecisionPoint, e: &Evaluation) -> bool {
         let correlation = point.correlation_id.unwrap_or_else(uuid::Uuid::now_v7);
@@ -102,68 +165,35 @@ impl DecisionService {
 }
 impl DecisionEngine for DecisionService {
     fn role_model_pair(&self, role: &str) -> Option<(String, String)> {
-        if !self.enabled
-            || self
-                .engine
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_none()
-        {
-            return None;
-        }
         let settings = self.settings().filter(|s| s.consent)?;
+        self.cached_key()?;
         let pair = settings.points.get("P3")?.role_models.get(role)?;
         Some((pair.small.clone(), pair.large.clone()))
     }
     fn configure(&self, point: &mut DecisionPoint) {
-        if self.enabled {
-            if let Some(settings) = self.settings().filter(|s| s.consent) {
-                if let Some(policy) = settings.points.get(&point.id) {
-                    policy.apply(point);
-                    return;
-                }
+        if let Some(settings) = self.settings().filter(|s| s.consent) {
+            if let Some(policy) = settings.points.get(&point.id) {
+                policy.apply(point);
+                return;
             }
         }
         tamma_decide::PointPolicy::default().apply(point);
     }
-    fn evaluate_built(
-        &self,
-        point: &DecisionPoint,
-        state: Result<DecisionState, &'static str>,
-    ) -> Evaluation {
-        match state {
-            Ok(state) => self.evaluate(point, &state),
-            Err(_) => {
-                let rejected = RulesEngine::rejected_state(point);
-                if !self.record(point, &rejected) {
-                    tracing::warn!("decision ledger unavailable");
-                }
-                rejected
-            }
-        }
-    }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
         let start = std::time::Instant::now();
         let mut effective = point.clone();
-        let attempt = || -> Result<Arc<JevEngine>, &'static str> {
-            if !self.enabled {
-                return Err("flag_off");
-            }
+        let configured = (|| -> Result<JevEngine, &'static str> {
             if point.mode == DecisionMode::Off {
                 return Err("point_off");
             }
-            self.engine
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone()
-                .ok_or("missing_key")
-        };
-        let configured = attempt().and_then(|engine| {
             let settings = self
                 .settings()
                 .filter(|s| s.consent)
                 .ok_or("consent_required")?;
             let policy = settings.points.get(&point.id).ok_or("invalid_point")?;
+            let engine =
+                JevEngine::gated(settings.consent, self.cached_key(), self.transport.clone())
+                    .ok_or("missing_key")?;
             effective.mode = effective.mode.min(policy.mode);
             effective.deadline = effective
                 .deadline
@@ -193,7 +223,7 @@ impl DecisionEngine for DecisionService {
                 );
             }
             Ok(engine)
-        });
+        })();
         let mut result = match configured {
             Ok(engine) => engine.evaluate_since(&effective, state, start),
             Err(reason) => {
@@ -230,6 +260,7 @@ pub(crate) async fn dispatch(
         Set(Secret),
         Clear,
         Check,
+        Verify,
     }
     let op = match method {
         "decision.key.set" => Op::Set(
@@ -244,6 +275,7 @@ pub(crate) async fn dispatch(
         ),
         "decision.key.clear" => Op::Clear,
         "decision.key.check" => Op::Check,
+        "decision.key.verify" => Op::Verify,
         _ => {
             return Err(RpcError::new(
                 ErrorCode::MethodNotFound,
@@ -252,13 +284,21 @@ pub(crate) async fn dispatch(
         }
     };
     tokio::task::spawn_blocking(move || {
-        let present = match op {
-            Op::Set(key) => svc.update(Some(key)).map(|()| true),
-            Op::Clear => svc.update(None).map(|()| false),
-            Op::Check => svc.key().map(|k| k.is_some()),
+        match op {
+            Op::Set(key) => svc
+                .update(Some(key))
+                .map(|last4| json!({"present": true, "last4": last4})),
+            Op::Clear => svc
+                .update(None)
+                .map(|_| json!({"present": false, "last4": null})),
+            Op::Check => svc
+                .key_status()
+                .map(|(present, last4)| json!({"present": present, "last4": last4})),
+            Op::Verify => svc
+                .verify_key()
+                .map(|(valid, status)| json!({"valid": valid, "status": status})),
         }
-        .map_err(|e| RpcError::new(e.code, e.message))?;
-        Ok(json!({"present":present}))
+        .map_err(|e| RpcError::new(e.code, e.message))
     })
     .await
     .map_err(|_| RpcError::new(ErrorCode::Internal, "decision credential task failed"))?
@@ -270,7 +310,7 @@ mod tests {
     use super::*;
     use tamma_connectors::{http::HttpResponse, testing::Scripted, vault::MemoryVault};
     use tamma_core::{Seq, StateRoot};
-    use tamma_decide::{Question, StateBuilder, DECISION_EVENT_TYPE};
+    use tamma_decide::{ModelSizeState, Question, RoleKind, SizeBucket, DECISION_EVENT_TYPE};
 
     #[test]
     fn gates_key_lifecycle_and_correlated_usage() {
@@ -287,8 +327,7 @@ mod tests {
         );
         service.attach_catalog(&catalog);
         service.transport = wire.clone();
-        service.enabled = false;
-        let mut point = DecisionPoint::new("P2");
+        let mut point = DecisionPoint::new("P3");
         point.mode = DecisionMode::Observe;
         point.correlation_id = Some(uuid::Uuid::now_v7());
         point.questions.insert(
@@ -297,33 +336,29 @@ mod tests {
                 instructions: "Missing goal?".into(),
             },
         );
-        let state = StateBuilder::default().build().unwrap();
-        service
-            .update(Some(Secret::new("fixture").unwrap()))
-            .unwrap();
-        assert!(service.engine.lock().unwrap().is_none());
+        let state = DecisionState::ModelSize(ModelSizeState {
+            role: RoleKind::Implementer,
+            task_size: SizeBucket::Small,
+            line_count_bucket: SizeBucket::Tiny,
+        });
+        let fake_key = "ts_test_fake_key_9942";
         assert_eq!(
-            service.evaluate(&point, &state).fallback_reason.as_deref(),
-            Some("flag_off")
+            service
+                .update(Some(Secret::new(fake_key).unwrap()))
+                .unwrap(),
+            Some("9942".into())
         );
-        service.update(None).unwrap();
-        service.enabled = true;
-        service.initialize();
-        assert!(service.engine.lock().unwrap().is_none());
-        assert_eq!(
-            service.evaluate(&point, &state).fallback_reason.as_deref(),
-            Some("missing_key")
-        );
-        service
-            .update(Some(Secret::new("fixture").unwrap()))
-            .unwrap();
+        // Key saved, consent off -> blocked with consent_required, zero HTTP calls.
         assert_eq!(
             service.evaluate(&point, &state).fallback_reason.as_deref(),
             Some("consent_required")
         );
+        assert!(wire.requests().is_empty());
+
+        // Turn on consent, then clear key -> blocked with missing_key, zero HTTP calls.
         for (path, value) in [
             ("decisions.consent", json!(true)),
-            ("decisions.P2.mode", json!("observe")),
+            ("decisions.P3.mode", json!("observe")),
             (
                 "decisions.P3.role_models.implementer",
                 json!({"small":"small-model","large":"large-model"}),
@@ -337,6 +372,27 @@ mod tests {
                 )
                 .unwrap();
         }
+        assert_eq!(service.update(None).unwrap(), None);
+        service.initialize();
+        assert_eq!(
+            service.evaluate(&point, &state).fallback_reason.as_deref(),
+            Some("missing_key")
+        );
+        assert!(service.role_model_pair("implementer").is_none());
+        assert!(wire.requests().is_empty());
+
+        // Verify with no key makes zero HTTP requests.
+        assert_eq!(service.verify_key().unwrap(), (false, "missing"));
+        assert!(wire.requests().is_empty());
+
+        // Save key + consent on -> role_model_pair and evaluate both work without any launch flag.
+        assert_eq!(
+            service
+                .update(Some(Secret::new(fake_key).unwrap()))
+                .unwrap(),
+            Some("9942".into())
+        );
+        assert_eq!(service.key_status().unwrap(), (true, Some("9942".into())));
         assert_eq!(
             service.role_model_pair("implementer"),
             Some(("small-model".into(), "large-model".into()))
@@ -370,7 +426,145 @@ mod tests {
             usage.payload["usage"]["cost_usd"],
             ledger.payload["cost_usd"]
         );
-        assert!(!json!(events).to_string().contains("fixture"));
+        assert!(!json!(events).to_string().contains(fake_key));
+
+        // Verify calls free GET /v1/models and handles valid + rejected cleanly.
+        wire.on(
+            "GET",
+            "/v1/models",
+            HttpResponse::json(200, &json!({"data": []})),
+        );
+        assert_eq!(service.verify_key().unwrap(), (true, "valid"));
+        wire.on("GET", "/v1/models", HttpResponse::new(401, "{}"));
+        assert_eq!(service.verify_key().unwrap(), (false, "rejected"));
+        assert_eq!(wire.requests().len(), 3);
+        assert_eq!(wire.requests()[1].method, "GET");
+        assert_eq!(wire.requests()[1].url, "https://api.typesafe.ai/v1/models");
+    }
+
+    #[test]
+    fn key_last4_omits_short_secrets() {
+        assert_eq!(key_last4(&Secret::new("short").unwrap()), None);
+        assert_eq!(key_last4(&Secret::new("1234567").unwrap()), None);
+        assert_eq!(
+            key_last4(&Secret::new("12345678").unwrap()),
+            Some("5678".into())
+        );
+        assert_eq!(
+            key_last4(&Secret::new("ts_test_fake_key_9942").unwrap()),
+            Some("9942".into())
+        );
+    }
+
+    #[test]
+    fn v0_1_11_persisted_p1_p2_does_not_block_p3_p7_evaluation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let store = Store::open(&root, Default::default()).unwrap();
+        let config = DaemonConfig::new(root);
+        let wire = Arc::new(Scripted::new());
+        let mut service = DecisionService::new(&config, store);
+        service.vault = Arc::new(MemoryVault::default());
+        service.transport = wire.clone();
+
+        // Seed v0.1.11-shaped global decisions.toml with P1–P7 + consent=true.
+        let global_dir = config.threads.global_dir.as_ref().unwrap();
+        std::fs::create_dir_all(global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("decisions.toml"),
+            r#"consent = true
+
+[P1]
+mode = "act"
+thresholds = { propose_work = 0.8 }
+deadline_ms = 1500
+retry_budget = 1
+
+[P2]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P3]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P3.role_models.implementer]
+small = "small-model"
+large = "large-model"
+
+[P4]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P5]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P6]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P7]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+"#,
+        )
+        .unwrap();
+
+        let catalog = Arc::new(
+            tamma_threads::Threads::open(config.threads.clone(), tamma_threads::null_sink())
+                .unwrap(),
+        );
+        service.attach_catalog(&catalog);
+        service
+            .update(Some(Secret::new("ts_test_fake_key_9942").unwrap()))
+            .unwrap();
+
+        assert!(service.has_consent());
+        assert_eq!(
+            service.role_model_pair("implementer"),
+            Some(("small-model".into(), "large-model".into()))
+        );
+
+        let mut point = DecisionPoint::new("P3");
+        service.configure(&mut point);
+        assert_eq!(point.mode, DecisionMode::Observe);
+        point.questions.insert(
+            "gap".into(),
+            Question::Noul {
+                instructions: "Test?".into(),
+            },
+        );
+        wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({"answers": {"gap": {"type": "noul", "noul": 0.8}}, "model": "jev-1.14.0", "usage": {"input_tokens": 100}}),
+            ),
+        );
+        let state = DecisionState::ModelSize(ModelSizeState {
+            role: RoleKind::Implementer,
+            task_size: SizeBucket::Small,
+            line_count_bucket: SizeBucket::Tiny,
+        });
+        let eval = service.evaluate(&point, &state);
+        assert_eq!(eval.engine, "jev");
+        assert_eq!(eval.fallback_reason, None);
+        assert_eq!(eval.noul("gap"), Some(0.8));
+        assert_eq!(wire.requests().len(), 1);
     }
 }
 

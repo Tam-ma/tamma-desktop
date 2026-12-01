@@ -69,7 +69,6 @@ export class I18nStore {
   locale = $state<Locale>("en");
   experimental = $state<readonly string[]>([]);
   arabicEnabled = $derived(this.experimental.includes("arabic"));
-  jevEnabled = $derived(this.experimental.includes("jev"));
   browserEnabled = $derived(this.experimental.includes("browser"));
   simulatorEnabled = $derived(this.experimental.includes("simulator"));
   availableLocales = $derived<readonly Locale[]>(this.arabicEnabled ? LOCALES : ["en"]);

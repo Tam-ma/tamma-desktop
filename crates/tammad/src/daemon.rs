@@ -30,7 +30,6 @@ use crate::lock::{InstanceLock, LockError, PidInfo};
 /// Daemon settings.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
-    pub jev_enabled: bool,
     pub decision_engine: Option<Arc<dyn tamma_decide::DecisionEngine>>,
     pub state_root: StateRoot,
     pub store: StoreConfig,
@@ -152,12 +151,6 @@ impl DaemonConfig {
         }
         DaemonConfig {
             decision_engine: None,
-            jev_enabled: tamma_core::experimental::parse_experimental_flags(
-                std::iter::empty::<String>(),
-                std::env::var("TAMMA_EXPERIMENTAL").ok().as_deref(),
-            )
-            .iter()
-            .any(|s| s == "jev"),
             store: StoreConfig::default(),
             max_connections: 64,
             drain_timeout: Duration::from_secs(10),
@@ -301,15 +294,6 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         &config,
         store.clone(),
     ));
-    if config.jev_enabled && config.decision_engine.is_none() {
-        let svc = decisions.clone();
-        if tokio::task::spawn_blocking(move || svc.initialize())
-            .await
-            .is_err()
-        {
-            tracing::warn!("decision key unavailable");
-        }
-    }
     server_state.decisions = Some(decisions.clone());
     let decisions: Arc<dyn tamma_decide::DecisionEngine> =
         config.decision_engine.clone().unwrap_or(decisions);
@@ -346,6 +330,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     .await;
     if let (Some(service), Some(catalog)) = (&server_state.decisions, &server_state.threads) {
         service.attach_catalog(catalog);
+        if config.decision_engine.is_none() && service.has_consent() {
+            let svc = service.clone();
+            if tokio::task::spawn_blocking(move || svc.initialize())
+                .await
+                .is_err()
+            {
+                tracing::warn!("decision key unavailable");
+            }
+        }
     }
     if let (Some(wf), Some(threads)) = (&server_state.workflows, &server_state.threads) {
         let folder = threads.clone();

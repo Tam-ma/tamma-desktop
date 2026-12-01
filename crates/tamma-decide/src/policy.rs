@@ -46,11 +46,54 @@ impl PointPolicy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DecisionSettings {
     pub consent: bool,
     #[serde(flatten)]
     pub points: BTreeMap<String, PointPolicy>,
+}
+impl<'de> Deserialize<'de> for DecisionSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = DecisionSettings;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a decisions settings map with `consent` and point policies")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut consent = None;
+                let mut points = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "consent" {
+                        if consent.is_some() {
+                            return Err(serde::de::Error::duplicate_field("consent"));
+                        }
+                        consent = Some(map.next_value::<bool>()?);
+                    } else if POINT_IDS.contains(&key.as_str()) {
+                        let policy = map.next_value::<PointPolicy>()?;
+                        if points.insert(key, policy).is_some() {
+                            return Err(serde::de::Error::custom("duplicate decision point"));
+                        }
+                    } else {
+                        // Ignore retired/unknown point keys (e.g. v0.1.11 P1/P2) on load so
+                        // upgrades keep consent and active P3–P7 settings intact.
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let consent = consent.ok_or_else(|| serde::de::Error::missing_field("consent"))?;
+                Ok(DecisionSettings { consent, points })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 impl Default for DecisionSettings {
     fn default() -> Self {
@@ -64,6 +107,11 @@ impl Default for DecisionSettings {
     }
 }
 impl DecisionSettings {
+    /// Retains only active point IDs (`POINT_IDS`), dropping retired/unknown keys.
+    pub fn strip_unknown_points(&mut self) {
+        self.points.retain(|id, _| POINT_IDS.contains(&id.as_str()));
+    }
+
     pub fn valid(&self) -> bool {
         self.points.len() == POINT_IDS.len()
             && POINT_IDS.iter().all(|id| {
@@ -71,5 +119,54 @@ impl DecisionSettings {
                     .get(*id)
                     .is_some_and(|p| p.valid() && (*id == "P3" || p.role_models.is_empty()))
             })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v0_1_11_config_with_p1_p7_loads_and_drops_retired_points() {
+        let legacy = json!({
+            "consent": true,
+            "P1": {"mode": "act", "thresholds": {"propose_work": 0.8}, "deadline_ms": 1500, "retry_budget": 1},
+            "P2": {"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1},
+            "P3": {
+                "mode": "recommend",
+                "thresholds": {"small": 0.85, "large": 0.85},
+                "deadline_ms": 1200,
+                "retry_budget": 1,
+                "role_models": {"implementer": {"small": "mini", "large": "max"}}
+            },
+            "P4": {"mode": "observe", "thresholds": {}, "deadline_ms": 1400, "retry_budget": 2},
+            "P5": {"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1},
+            "P6": {"mode": "off", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1},
+            "P7": {"mode": "recommend", "thresholds": {}, "deadline_ms": 1300, "retry_budget": 1}
+        });
+
+        let parsed: DecisionSettings = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.valid());
+        assert!(parsed.consent);
+        assert_eq!(parsed.points.len(), POINT_IDS.len());
+        assert!(!parsed.points.contains_key("P1"));
+        assert!(!parsed.points.contains_key("P2"));
+        assert_eq!(parsed.points["P3"].mode, DecisionMode::Recommend);
+        assert_eq!(parsed.points["P3"].deadline_ms, 1200);
+        assert_eq!(parsed.points["P3"].role_models["implementer"].small, "mini");
+        assert_eq!(parsed.points["P4"].mode, DecisionMode::Observe);
+        assert_eq!(parsed.points["P4"].deadline_ms, 1400);
+        assert_eq!(parsed.points["P4"].retry_budget, 2);
+        assert_eq!(parsed.points["P5"].mode, DecisionMode::Observe);
+        assert_eq!(parsed.points["P6"].mode, DecisionMode::Off);
+        assert_eq!(parsed.points["P7"].mode, DecisionMode::Recommend);
+        assert_eq!(parsed.points["P7"].deadline_ms, 1300);
+
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(reserialized.get("P1").is_none());
+        assert!(reserialized.get("P2").is_none());
+        assert_eq!(reserialized["consent"], json!(true));
     }
 }

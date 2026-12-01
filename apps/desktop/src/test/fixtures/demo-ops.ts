@@ -52,6 +52,7 @@ export class DemoOps {
   private answerSeqCounter = 0;
   private localConfig = new Map<string, unknown>();
   private decisionKeyPresent = false;
+  private decisionKeyLast4: string | null = null;
   private orders: import("../../lib/ipc/daemon-ops").SettingsOrder[] = [];
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
@@ -263,7 +264,7 @@ export class DemoOps {
         const decisions: Record<string, unknown> = {
           consent: this.localConfig.get("decisions.consent") ?? false,
         };
-        for (const id of ["P1", "P2", "P3", "P4", "P5", "P6", "P7"]) {
+        for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
           decisions[id] = this.localConfig.get(`decisions.${id}`) ?? defaultPoint();
         }
         const value: Record<string, unknown> = {
@@ -433,15 +434,23 @@ export class DemoOps {
         throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");
       case "device_list":
         return { devices: [] };
-      case "decision_key_set":
-        if (!op.key.trim()) throw new TransportError("DAEMON.INVALID_PARAMS", "decision key must not be empty");
+      case "decision_key_set": {
+        const trimmed = op.key.trim();
+        if (!trimmed) throw new TransportError("DAEMON.INVALID_PARAMS", "decision key must not be empty");
         this.decisionKeyPresent = true;
-        return { present: true };
+        this.decisionKeyLast4 = trimmed.length >= 8 ? trimmed.slice(-4) : null;
+        return { present: true, last4: this.decisionKeyLast4 };
+      }
       case "decision_key_clear":
         this.decisionKeyPresent = false;
-        return { present: false };
+        this.decisionKeyLast4 = null;
+        return { present: false, last4: null };
       case "decision_key_check":
-        return { present: this.decisionKeyPresent };
+        return { present: this.decisionKeyPresent, last4: this.decisionKeyLast4 };
+      case "decision_key_verify":
+        return this.decisionKeyPresent
+          ? { valid: true, status: "valid" }
+          : { valid: false, status: "missing" };
     }
   }
 

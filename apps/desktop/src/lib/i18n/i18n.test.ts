@@ -6,7 +6,49 @@ import { en, type MessageKey } from "./catalog.en";
 import { CATALOGS, directionOf, format, I18nStore, i18n, LOCALE_STORAGE_KEY, LOCALES, placeholders } from "./i18n.svelte";
 
 // These newly introduced keys use the approved English copy in the experimental locale.
-const englishFallback = new Set(["tammaAi.requestLength", "tammaAi.acceptRegister", "tammaAi.workflowNotice", "tammaAi.pastedRequest", "tammaAi.acceptSend", "tammaAi.planLabel", "tammaAi.issueToPr", "tammaAi.bugfix", "tammaAi.parallel"]);
+const englishFallback = new Set([
+  "tammaAi.requestLength",
+  "tammaAi.acceptRegister",
+  "tammaAi.workflowNotice",
+  "tammaAi.pastedRequest",
+  "tammaAi.acceptSend",
+  "tammaAi.planLabel",
+  "tammaAi.issueToPr",
+  "tammaAi.bugfix",
+  "tammaAi.parallel",
+  "fastDecisions.title",
+  "fastDecisions.badge",
+  "fastDecisions.summary",
+  "fastDecisions.key.store.macos",
+  "fastDecisions.key.store.windows",
+  "fastDecisions.key.store.linux",
+  "fastDecisions.key.saved.macos",
+  "fastDecisions.key.saved.windows",
+  "fastDecisions.key.saved.linux",
+  "fastDecisions.key.endingIn",
+  "fastDecisions.key.save",
+  "fastDecisions.key.saving",
+  "fastDecisions.key.replace",
+  "fastDecisions.key.remove",
+  "fastDecisions.key.removing",
+  "fastDecisions.key.removeConfirm",
+  "fastDecisions.key.removeConfirmAction",
+  "fastDecisions.key.cancel",
+  "fastDecisions.key.check",
+  "fastDecisions.key.checking",
+  "fastDecisions.key.valid",
+  "fastDecisions.key.rejected",
+  "fastDecisions.key.rateLimited",
+  "fastDecisions.key.unreachable",
+  "fastDecisions.key.missing",
+  "fastDecisions.key.getKey",
+  "fastDecisions.key.removed",
+  "fastDecisions.key.notSaved",
+  "fastDecisions.key.enterFirst",
+  "fastDecisions.key.saveError",
+  "fastDecisions.key.removeError",
+  "fastDecisions.key.checkError",
+]);
 
 const keys = Object.keys(en) as MessageKey[];
 /** Keys whose whole value is the product name "Tamma AI" (kept in Latin script in Arabic). */

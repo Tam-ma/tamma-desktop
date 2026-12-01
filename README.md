@@ -9,7 +9,7 @@ Tamma is a desktop app that runs your coding tools on your own projects. It can 
 - **Review with context.** Reviewers see the accepted plan, the exact changes, and requests you add during the run. Review cards show verdicts, numbered comments, replies, and later verdicts.
 - **Reduce repeated approvals.** At autonomy 75 and above, Tamma can edit its own working copy and run declared tests. Safe read-only commands and pipelines can also run without asking.
 - **Read requests clearly.** Edit requests show a diff instead of raw tool data. Card titles use plain step names. Decision actions stay visible while you scroll, and brief approval flickers are suppressed.
-- **Choose optional online features.** Tamma works on this computer without a Tamma account. Tamma AI and experimental fast decisions are separate opt-in features.
+- **Choose optional online features.** Tamma works on this computer without a Tamma account. Tamma AI and experimental fast decisions (**Settings → Agents → Fast decisions (TypeSafe Jev)**) are separate opt-in features, off by default.
 
 ## Install
 

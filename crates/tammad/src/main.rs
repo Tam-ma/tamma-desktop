@@ -144,14 +144,11 @@ fn main() -> ExitCode {
             if let Err(e) = logging::init(&root, args.log_stderr) {
                 eprintln!("warning: logging disabled: {e}");
             }
-            let mut config =
+            // `--experimental` is accepted harmlessly for backwards compatibility
+            // with launch scripts (Fast decisions is controlled in Settings).
+            let _ = &args.experimental;
+            let config =
                 DaemonConfig::new(root).with_native_consent_executable(args.consent_executable);
-            config.jev_enabled |= tamma_core::experimental::parse_experimental_flags(
-                std::iter::empty::<String>(),
-                Some(&args.experimental.join(",")),
-            )
-            .iter()
-            .any(|s| s == "jev");
             runtime.block_on(run(config, args.desktop_child))
         }
     }
@@ -319,6 +316,12 @@ mod tests {
         assert!(parse_args_from(argv(&["--consent-executable"]), None).is_err());
         assert!(parse_args_from(argv(&["--bogus"]), None).is_err());
         assert!(parse_args_from(argv(&["-V"]), None).unwrap().version);
+
+        // Legacy `--experimental=jev` launch flags stay accepted as a harmless no-op.
+        let a = parse_args_from(argv(&["run", "--experimental=jev"]), None).unwrap();
+        assert_eq!(a.experimental, vec!["jev"]);
+        let a = parse_args_from(argv(&["run", "--experimental", "jev"]), None).unwrap();
+        assert_eq!(a.experimental, vec!["jev"]);
     }
 
     #[test]

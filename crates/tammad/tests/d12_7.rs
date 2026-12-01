@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use tamma_decide::{
     test_support::ScriptedEngine, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
-    Evaluation, RulesEngine, StateBuilder,
+    Evaluation, NotificationClass, NotificationState, RulesEngine,
 };
 use tamma_workflows::{
     documents::DocumentTypeKey as K,
@@ -34,7 +34,9 @@ fn decisions(modes: &[(&str, DecisionMode)], actions: &[(&str, &str)]) -> Arc<De
         script: ScriptedEngine::new(actions.iter().map(|(id, action)| {
             let mut e = RulesEngine.evaluate(
                 &DecisionPoint::new(*id),
-                &StateBuilder::default().build().unwrap(),
+                &DecisionState::Notification(NotificationState {
+                    event_class: NotificationClass::Finished,
+                }),
             );
             e.chosen_action = action.to_string();
             e

@@ -192,10 +192,11 @@ export type DaemonOp =
   | { op: "device_pair_reject"; request_id: string }
   | { op: "device_list" }
   | { op: "device_revoke"; device_id: string }
-  // Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs; write/delete/check only)
+  // Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs; write/delete/check/verify only)
   | { op: "decision_key_set"; key: string }
   | { op: "decision_key_clear" }
-  | { op: "decision_key_check" };
+  | { op: "decision_key_check" }
+  | { op: "decision_key_verify" };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 

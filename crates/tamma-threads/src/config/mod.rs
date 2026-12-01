@@ -905,6 +905,7 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
         }
         merge(&mut value, &l.doc, l.layer, "", &mut prov);
     }
+    strip_retired_decision_keys(&mut value, &mut prov);
     diagnostics.extend(validate(&value));
     let digest = tamma_workflows::canonical::content_digest(&value);
     Resolved {
@@ -913,6 +914,25 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
         digest,
         layers,
         diagnostics,
+    }
+}
+
+/// Drops retired/unknown `decisions.<key>` entries (such as v0.1.11 `P1`/`P2`) from the
+/// resolved config so upgraded installations keep `consent` and `P3`–`P7` valid.
+fn strip_retired_decision_keys(value: &mut Value, prov: &mut BTreeMap<String, &'static str>) {
+    let Some(decisions) = value.get_mut("decisions").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let retired: Vec<String> = decisions
+        .keys()
+        .filter(|k| k.as_str() != "consent" && !tamma_decide::POINT_IDS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    for key in retired {
+        decisions.remove(&key);
+        let exact = format!("decisions.{key}");
+        let prefix = format!("decisions.{key}.");
+        prov.retain(|p, _| p != &exact && !p.starts_with(&prefix));
     }
 }
 
@@ -1153,7 +1173,7 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
     if !serde_json::from_value::<tamma_decide::DecisionSettings>(v["decisions"].clone())
         .is_ok_and(|s| s.valid())
     {
-        out.push(Diagnostic::error("CONFIG.INVALID_VALUE","decisions","expected consent and valid P1–P7 modes, probability thresholds, positive deadlines and retry budgets"));
+        out.push(Diagnostic::error("CONFIG.INVALID_VALUE","decisions","expected consent and valid P3–P7 modes, probability thresholds, positive deadlines and retry budgets"));
     }
     for key in ["test_command", "lint_command", "build_command"] {
         if !v["project"][key].as_array().is_some_and(|args| {

@@ -63,7 +63,7 @@
   const width = $derived(
     studioPage
       ? "max-w-5xl"
-      : key === "advanced/fast-decisions"
+      : key === "agents/fast-decisions"
         ? "max-w-3xl"
         : key === "advanced/cli"
           ? "max-w-[44rem]"
@@ -173,6 +173,11 @@
                         onclick={() => go({ section: s.id, page: p.id })}
                       >
                         <span class="min-w-0 flex-1 truncate">{p.label}</span>
+                        {#if p.badge}
+                          <span class="shrink-0 rounded-full bg-surface-2 px-1.5 py-0.5 text-[10px] leading-none font-medium text-muted">
+                            {p.badge}
+                          </span>
+                        {/if}
                       </button>
                     </li>
                   {/each}
@@ -195,7 +200,14 @@
         {/if}
       </nav>
       {#if !OWN_HEADING.has(key)}
-        <h2 class="mt-1 text-base font-semibold" data-testid="settings-page-title">{page.label}</h2>
+        <div class="mt-1 flex flex-wrap items-center gap-2">
+          <h2 class="text-base font-semibold" data-testid="settings-page-title">{page.label}</h2>
+          {#if page.badge}
+            <span class="rounded-full bg-surface-2 px-2 py-0.5 text-2xs font-medium text-muted" data-testid="settings-page-badge">
+              {page.badge}
+            </span>
+          {/if}
+        </div>
         <p class="mt-0.5 text-xs text-muted">{page.summary}</p>
       {/if}
     </header>
@@ -208,7 +220,7 @@
         <!-- rendered above -->
       {:else if key === "advanced/cli"}
         <CliInstallPanel />
-      {:else if key === "advanced/fast-decisions" && i18n.jevEnabled}
+      {:else if key === "agents/fast-decisions"}
         <FastDecisionsPanel />
       {:else if key === "providers/accounts"}
         <ProvidersSettingsPanel />

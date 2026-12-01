@@ -1,0 +1,495 @@
+//! End-to-end marker leak test: seeds a unique concrete marker into request text,
+//! review comments, failure logs, file paths, command arguments, and MCP tool names,
+//! runs every decision point (P1–P7) against a recording fake TypeSafe transport,
+//! and asserts the marker NEVER appears in any outgoing TypeSafe request body.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+mod common;
+
+use common::{client, submit_params, Home};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+use tamma_connectors::{http::HttpResponse, testing::Scripted, vault::Secret};
+use tamma_core::CommandId;
+use tamma_decide::{
+    DecisionEngine, DecisionMode, DecisionPoint, DecisionState, Evaluation, JevEngine, MODEL,
+};
+use tamma_providers::{
+    approvals::{ApprovalReview, Disposition},
+    driver::ApprovalRequest,
+    drivers::ScriptedFactory,
+};
+use tamma_workflows::{
+    documents::DocumentTypeKey as K,
+    ports::{
+        ChatModel, ChatReply, ChatRequest, PortError, Scripted as ScriptedOutcome, ScriptedAgent,
+    },
+};
+
+const MARKER: &str = "CANARY_CONCRETE_LEAK_9F4E2A";
+
+#[derive(Debug)]
+struct RecordingJev {
+    engine: JevEngine,
+    enabled_points: Mutex<BTreeSet<String>>,
+}
+
+impl RecordingJev {
+    fn new(wire: Arc<Scripted>) -> Self {
+        Self {
+            engine: JevEngine::gated(
+                true,
+                Some(Secret::new("ts_test_fake_key_9942").unwrap()),
+                wire,
+            )
+            .unwrap(),
+            enabled_points: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn enable_only(&self, id: &str) {
+        let mut g = self.enabled_points.lock().unwrap();
+        g.clear();
+        g.insert(id.to_owned());
+    }
+}
+
+impl DecisionEngine for RecordingJev {
+    fn configure(&self, point: &mut DecisionPoint) {
+        if self.enabled_points.lock().unwrap().contains(&point.id) {
+            point.mode = DecisionMode::Observe;
+        } else {
+            point.mode = DecisionMode::Off;
+        }
+    }
+
+    fn role_model_pair(&self, role: &str) -> Option<(String, String)> {
+        (role == "implementer").then(|| ("mini".into(), "max".into()))
+    }
+
+    fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+        self.engine.evaluate(point, state)
+    }
+}
+
+#[derive(Debug, Default)]
+struct PlainChat;
+impl ChatModel for PlainChat {
+    fn reply(&self, _req: &ChatRequest) -> Result<ChatReply, PortError> {
+        Ok(ChatReply {
+            text: "Acknowledged.".into(),
+            tool_calls: vec![],
+            provider_instance_id: None,
+            output_tokens: 1,
+        })
+    }
+}
+
+#[tokio::test]
+async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
+    let wire = Arc::new(Scripted::new());
+    let jev = Arc::new(RecordingJev::new(wire.clone()));
+
+    let home = Home::new();
+    let agent = ScriptedAgent::new();
+    let drivers = ScriptedFactory::new();
+    let mut cfg = home.config();
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.agent = agent.clone();
+    cfg.workflows.ports.chat = Arc::new(PlainChat);
+    cfg.providers.factory = drivers;
+    cfg.decision_engine = Some(jev.clone());
+    cfg.schedule_tick = None;
+
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    c.call("governance.dial.set", json!({"value": 75}))
+        .await
+        .unwrap();
+
+    // 1. P1 (chat intent): permanently off — must make 0 HTTP calls even with MARKER in message.
+    jev.enable_only("P1");
+    c.call(
+        "orc.chat",
+        json!({
+            "project_id": "proj",
+            "text": format!("Please refactor src/{MARKER}/billing.rs and fix {MARKER}"),
+            "command_id": "marker-p1"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wire.requests().len(), 0, "P1 must never call TypeSafe");
+
+    // 2. P2 (clarity check): permanently off — must make 0 HTTP calls even with MARKER in brief.
+    jev.enable_only("P2");
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    let wf_p2 = c
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": format!("ISSUE-{MARKER}"),
+                "project_id": "proj",
+                "brief": format!("Fix {MARKER} in src/{MARKER}.rs"),
+                "wait": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_p2["status"], "completed");
+    assert_eq!(wire.requests().len(), 0, "P2 must never call TypeSafe");
+
+    // 3. P3 (model size): MARKER in task prompt -> sends only abstract ModelSizeState.
+    jev.enable_only("P3");
+    wire.on(
+        "POST",
+        "/systemone",
+        HttpResponse::json(
+            200,
+            &json!({
+                "model": MODEL,
+                "usage": {"input_tokens": 50},
+                "answers": {
+                    "complexity": {
+                        "type": "score",
+                        "score": 0.2,
+                        "confidence": 0.9,
+                        "probabilities": {"0": 0.8, "1": 0.2}
+                    }
+                }
+            }),
+        ),
+    );
+    c.call(
+        "provider.account.register",
+        json!({"instance_id": "primary", "driver": "claude", "account_home": "isolated", "models": ["mini", "max"]}),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "provider.routing.chain.set",
+        json!({
+            "chain": {
+                "id": "implementer",
+                "scope": {"role": "implementer"},
+                "entries": [
+                    {"instance_id": "primary", "model": "max"},
+                    {"instance_id": "primary", "model": "mini"}
+                ]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "provider.routing.select",
+        json!({
+            "workflow_id": "wf-p3",
+            "role": "implementer",
+            "task": format!("Rewrite src/{MARKER}/engine.rs to handle {MARKER} safely")
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wire.requests().len(), 1, "P3 should record 1 request");
+
+    // 4. P4 (approvals): Bash command arguments, MCP tool name, AND non-MCP custom tool name containing MARKER.
+    jev.enable_only("P4");
+    for _ in 0..3 {
+        wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({
+                    "model": MODEL,
+                    "usage": {"input_tokens": 40},
+                    "answers": {
+                        "disposition": {
+                            "type": "choice",
+                            "choice": "ask",
+                            "confidence": 0.9,
+                            "probabilities": {"run": 0.05, "ask": 0.9, "refuse": 0.05}
+                        }
+                    }
+                }),
+            ),
+        );
+    }
+    let bash_req = ApprovalRequest {
+        request_id: format!("req-{MARKER}"),
+        tool_name: "Bash".into(),
+        input: json!({
+            "command": format!("cat src/{MARKER}/secrets.rs && echo {MARKER}"),
+            "cwd": format!("/workspace/{MARKER}")
+        }),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    ApprovalReview::evaluate(
+        jev.as_ref(),
+        "00000000-0000-7000-8000-000000000001",
+        &bash_req,
+        Disposition::Ask,
+        75,
+    );
+
+    let mcp_req = ApprovalRequest {
+        request_id: format!("req-mcp-{MARKER}"),
+        tool_name: format!("mcp__{MARKER}_server__{MARKER}_action"),
+        input: json!({"path": format!("src/{MARKER}/db.rs"), "query": MARKER}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    ApprovalReview::evaluate(
+        jev.as_ref(),
+        "00000000-0000-7000-8000-000000000002",
+        &mcp_req,
+        Disposition::Ask,
+        75,
+    );
+
+    let custom_req = ApprovalRequest {
+        request_id: format!("req-custom-{MARKER}"),
+        tool_name: format!("acme_{MARKER}_deploy_tool"),
+        input: json!({"target": format!("prod-{MARKER}"), "args": [MARKER]}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    ApprovalReview::evaluate(
+        jev.as_ref(),
+        "00000000-0000-7000-8000-000000000003",
+        &custom_req,
+        Disposition::Ask,
+        75,
+    );
+    assert_eq!(
+        wire.requests().len(),
+        4,
+        "P4 should record 3 requests (shell + mcp + custom tool)"
+    );
+
+    // 5. P5 (review triage): MARKER in review comment description, id, proposedAction, and file path.
+    jev.enable_only("P5");
+    wire.on(
+        "POST",
+        "/systemone",
+        HttpResponse::json(
+            200,
+            &json!({
+                "model": MODEL,
+                "usage": {"input_tokens": 60},
+                "answers": {
+                    "severity_0": {
+                        "type": "choice",
+                        "choice": "nit",
+                        "confidence": 0.95,
+                        "probabilities": {"blocking": 0.02, "should-fix": 0.03, "nit": 0.95}
+                    }
+                }
+            }),
+        ),
+    );
+    agent.push(
+        K::Review,
+        ScriptedOutcome::Review {
+            verdict: "approve".into(),
+            issues: vec![json!({
+                "id": format!("issue-{MARKER}"),
+                "severity": "nit",
+                "category": "style",
+                "location": {"kind": "file", "ref": format!("src/{MARKER}/handler.rs")},
+                "description": format!("Review comment referencing {MARKER} in private logic."),
+                "proposedAction": format!("Rename {MARKER} variable.")
+            })],
+        },
+    );
+    let wf_p5 = c
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "D12-P5",
+                "project_id": "proj",
+                "brief": format!("Plan for {MARKER}"),
+                "wait": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_p5["status"], "completed");
+    assert_eq!(wire.requests().len(), 5, "P5 should record 1 request");
+
+    // 6. P6 (failure triage): MARKER in error message / failure logs.
+    jev.enable_only("P6");
+    wire.on(
+        "POST",
+        "/systemone",
+        HttpResponse::json(
+            200,
+            &json!({
+                "model": MODEL,
+                "usage": {"input_tokens": 45},
+                "answers": {
+                    "failure_kind": {
+                        "type": "choice",
+                        "choice": "stop",
+                        "confidence": 0.9,
+                        "probabilities": {"transient-retry": 0.05, "needs-user": 0.05, "stop": 0.9}
+                    }
+                }
+            }),
+        ),
+    );
+    agent.push(
+        K::TriageDecision,
+        ScriptedOutcome::Fail(PortError {
+            reason: Some("unavailable".into()),
+            retryable: true,
+            outcome_unknown: false,
+            message: format!("Stack trace in src/{MARKER}/main.rs: panic {MARKER}"),
+        }),
+    );
+    let wf_p6 = c
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "adl.triage",
+                "issue_id": "D12-P6",
+                "project_id": "proj",
+                "wait": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_p6["status"], "failed");
+    assert_eq!(wire.requests().len(), 6, "P6 should record 1 request");
+
+    // 7. P7 (notifications): MARKER in committed event payload.
+    jev.enable_only("P7");
+    wire.on(
+        "POST",
+        "/systemone",
+        HttpResponse::json(
+            200,
+            &json!({
+                "model": MODEL,
+                "usage": {"input_tokens": 30},
+                "answers": {
+                    "notify_now": {"type": "noul", "noul": 0.85}
+                }
+            }),
+        ),
+    );
+    let receipt = c
+        .call(
+            "command.submit",
+            submit_params(
+                CommandId::generate(),
+                json!([{
+                    "type": "THREAD.TURN.COMPLETED",
+                    "payload": {
+                        "threadId": format!("thread-{MARKER}"),
+                        "summary": format!("Finished {MARKER} in src/{MARKER}.rs")
+                    }
+                }]),
+            ),
+        )
+        .await
+        .unwrap();
+    let seq = receipt["receipt"]["first_seq"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let page = c
+        .call(
+            "events.replay",
+            json!({"after_seq": (seq - 1).to_string(), "limit": 1}),
+        )
+        .await
+        .unwrap();
+    let ev = &page["events"][0];
+    c.call(
+        "notification.decide",
+        json!({"event_id": ev["event_id"], "seq": ev["seq"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wire.requests().len(), 7, "P7 should record 1 request");
+
+    // Verify EVERY recorded outgoing TypeSafe request body is abstract-only and NEVER leaks MARKER.
+    let reqs = wire.requests();
+    let mut seen_kinds = BTreeSet::new();
+    let mut saw_external_tool = false;
+    let mut saw_other_tool = false;
+    let mut saw_src_file_kind = false;
+    for req in &reqs {
+        let body_bytes = req.body.as_ref().expect("POST body");
+        let body_str = std::str::from_utf8(body_bytes).unwrap();
+        assert!(
+            !body_str.contains(MARKER),
+            "concrete marker leaked into TypeSafe request body: {body_str}"
+        );
+        assert!(
+            !req.url.contains(MARKER),
+            "concrete marker leaked into request URL"
+        );
+        for (k, v) in &req.headers {
+            assert!(
+                !k.contains(MARKER) && !v.contains(MARKER),
+                "concrete marker leaked into request headers"
+            );
+        }
+        let parsed: Value = serde_json::from_str(body_str).unwrap();
+        let kind = parsed["state"]["kind"].as_str().unwrap().to_owned();
+        if kind == "approval" && parsed["state"]["tool_kind"] == "external_tool" {
+            saw_external_tool = true;
+        }
+        if kind == "approval" && parsed["state"]["tool_kind"] == "other" {
+            saw_other_tool = true;
+        }
+        if kind == "review_triage"
+            && parsed["state"]["file_kinds_touched"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v == "src"))
+        {
+            saw_src_file_kind = true;
+        }
+        seen_kinds.insert(kind);
+    }
+
+    assert_eq!(
+        seen_kinds,
+        [
+            "approval",
+            "failure_triage",
+            "model_size",
+            "notification",
+            "review_triage"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        "every active Jev decision point must be exercised"
+    );
+    assert!(
+        saw_external_tool,
+        "MCP tool name must be reduced to external_tool category"
+    );
+    assert!(
+        saw_other_tool,
+        "custom non-MCP tool name must be reduced to other category"
+    );
+    assert!(
+        saw_src_file_kind,
+        "review file path must be reduced to abstract src FileKind"
+    );
+
+    daemon.shutdown().await;
+}
