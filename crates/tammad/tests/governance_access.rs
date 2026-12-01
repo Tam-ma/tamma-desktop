@@ -70,7 +70,7 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         ("governance.dial.set", json!({"value": 100})),
         (
             "governance.dial.set",
-            json!({"document_overrides": [{"documentType": "plan", "autonomy": 100}]}),
+            json!({"value": 0, "surface": "settings"}),
         ),
         (
             "config.set_local",
@@ -81,6 +81,15 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             json!({"path": "decisions.act_enabled", "value": true}),
         ),
         ("config.reset_section", json!({"section": "decisions"})),
+        (
+            "provider.routing.switching.set",
+            json!({"mode": "auto_any_in_chain", "preemptive_threshold_pct": 90, "auto_return_on_recovery": true}),
+        ),
+        (
+            "provider.routing.chain.set",
+            json!({"chain": {"id": "c", "entries": [{"instance_id": "a", "model": "m"}]}}),
+        ),
+        ("provider.routing.chain.remove", json!({"chain_id": "c"})),
         ("decision.key.set", json!({"key": "dummy-secret"})),
         ("decision.key.clear", json!({})),
         ("decision.key.verify", json!({})),

@@ -531,6 +531,8 @@ export interface ActionClassThreshold {
   actionClass: string;
   label: string;
   at: number | null;
+  /** `document`: accepting a kind of document; listed apart from other actions. */
+  kind?: "action" | "document";
 }
 
 // -- Providers & quotas (D6-4 / D9-4) ----------------------------------------

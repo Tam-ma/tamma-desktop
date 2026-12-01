@@ -163,7 +163,7 @@ describe("D12-8: Fast decisions is always visible in Settings → Agents (no lau
     ui.load();
     ui.zen = false;
     ui.view = "orc";
-    ui.setSettingsSection("providers");
+    ui.setSettingsSection("ai-accounts");
   });
 
   afterEach(() => {
@@ -172,9 +172,9 @@ describe("D12-8: Fast decisions is always visible in Settings → Agents (no lau
     i18n.setExperimental([]);
   });
 
-  it("shows Fast decisions under Agents next to Autonomy and Approvals without any launch flag, with an Experimental badge", async () => {
+  it("shows Fast decisions under Automation next to Autonomy and Approvals without any launch flag, with an Experimental badge", async () => {
     for (const flags of [[], ["arabic"], ["jev"]] as const) {
-      const agents = settingsSections(flags).find((s) => s.id === "agents")!;
+      const agents = settingsSections(flags).find((s) => s.id === "automation")!;
       const ids = agents.pages.map((p) => p.id);
       expect(ids).toContain("fast-decisions");
       expect(ids.indexOf("fast-decisions")).toBeGreaterThan(ids.indexOf("approvals"));
@@ -184,14 +184,14 @@ describe("D12-8: Fast decisions is always visible in Settings → Agents (no lau
       expect(searchSettings("Fast decisions", flags)).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            section: "agents",
+            section: "automation",
             page: "fast-decisions",
             pageLabel: "Fast decisions (TypeSafe Jev)",
           }),
         ]),
       );
       expect(resolveSettingsTarget("agents", "fast-decisions", flags)).toEqual({
-        section: "agents",
+        section: "automation",
         page: "fast-decisions",
       });
     }
@@ -201,14 +201,14 @@ describe("D12-8: Fast decisions is always visible in Settings → Agents (no lau
     render(App, { props: { transport } });
     await waitFor(() => expect(screen.getByTestId("orc-stream")).toBeInTheDocument());
 
-    ui.showSettings("agents", "fast-decisions");
+    ui.showSettings("automation", "fast-decisions");
     const hub = await screen.findByTestId("settings-hub");
-    expect(screen.getByTestId("settings-content")).toHaveAttribute("data-section", "agents");
+    expect(screen.getByTestId("settings-content")).toHaveAttribute("data-section", "automation");
     expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", "fast-decisions");
-    expect(within(hub).getByTestId("settings-page-agents-fast-decisions")).toHaveTextContent(
+    expect(within(hub).getByTestId("settings-page-automation-fast-decisions")).toHaveTextContent(
       "Fast decisions (TypeSafe Jev)",
     );
-    expect(within(hub).getByTestId("settings-page-agents-fast-decisions")).toHaveTextContent("Experimental");
+    expect(within(hub).getByTestId("settings-page-automation-fast-decisions")).toHaveTextContent("Experimental");
     expect(await screen.findByTestId("fast-decisions-panel")).toBeInTheDocument();
     expect(screen.getByTestId("settings-page-title")).toHaveTextContent("Fast decisions (TypeSafe Jev)");
     expect(screen.getByTestId("settings-page-badge")).toHaveTextContent("Experimental");

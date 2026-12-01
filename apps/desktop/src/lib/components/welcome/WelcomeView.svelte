@@ -14,7 +14,7 @@
   import { normalizeWorktrees } from "../../inspect/pr";
   import { selectTransport } from "../../ipc/select";
   import { AUTONOMY_MAX, AUTONOMY_MIN } from "../../ipc/types";
-  import { effectSummary } from "../../policy/dial";
+  import { effectSummary, shortList } from "../../policy/dial";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
   import { accountItems, cliItems, daemonItem, loadProgress, repoItems, resumeStep, saveProgress, WELCOME_STEPS, type DiscoveryItem, type DiscoveryState, type WelcomeStep, type WorktreeRow } from "../../welcome/discovery";
@@ -43,6 +43,10 @@
   const loadingAccounts = $derived(daemon.connection.phase === "connecting" || daemon.connection.phase === "idle");
   const clis = $derived(cliItems(daemon.state.accounts, loadingAccounts));
   const accounts = $derived(accountItems(daemon.state.accounts));
+  const brief = (labels: readonly string[]): string => {
+    const { list, more } = shortList(labels);
+    return more ? i18n.t("dial.andMore", { list, count: more }) : list;
+  };
   const summary = $derived(effectSummary(daemon.state.actionCatalog, dial));
 
   $effect(() => {
@@ -190,7 +194,7 @@
 {@render itemRow(a)}{/each}</ul>
       {/if}
       <p class="flex items-start gap-1.5 text-2xs text-muted"><Icon name="key" size={12} class="mt-px shrink-0" />{i18n.t("welcome.credentials")}</p>
-      <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => ui.showSettings("providers", "accounts")}>{i18n.t("welcome.signIn")}</button>
+      <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => ui.showSettings("ai-accounts", "accounts")}>{i18n.t("welcome.signIn")}</button>
     {:else if step === "scratch"}
       <p class="text-xs text-muted">{i18n.t("welcome.scratchBody")}</p>
       {#if daemon.scratch}
@@ -207,12 +211,12 @@
         <span class="w-8 font-mono text-base font-semibold tabular-nums">{dial}</span>
       </label>
       <p class="rounded-lg bg-surface-2 px-2.5 py-2 text-xs" data-testid="welcome-dial-effect">
-        {#if summary.unavailable}{i18n.t("dial.catalogUnavailable")}{:else}{i18n.t("dial.at", { value: dial })} {summary.auto.length ? i18n.t("dial.autoList", { list: summary.auto.join(" · ") }) : i18n.t("dial.everyGate")}{#if summary.floor.length} · {i18n.t("dial.floor", { list: summary.floor.join(" · ") })}{/if}{/if}
+        {#if summary.unavailable}{i18n.t("dial.catalogUnavailable")}{:else}{i18n.t("dial.at", { value: dial })} {summary.auto.length ? i18n.t("dial.autoList", { list: brief(summary.auto) }) : i18n.t("dial.everyGate")}{#if summary.floor.length} · {i18n.t("dial.floor", { list: brief(summary.floor) })}{/if}{/if}
       </p>
       <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => void confirmDial()} data-testid="welcome-dial-confirm">{i18n.t("welcome.dialConfirm", { value: dial })}</button>
       <p class="text-xs text-muted">{i18n.t("dial.explanation")}</p>
       {#if dialReceipt}<p class="text-xs text-muted" role="status">{dialReceipt}</p>{/if}
-      <button type="button" class="self-start text-xs text-accent underline underline-offset-2" onclick={() => ui.showSettings("agents", "autonomy")}>Change this any time in Settings → Agents → Autonomy</button>
+      <button type="button" class="self-start text-xs text-accent underline underline-offset-2" onclick={() => ui.showSettings("automation", "autonomy")}>Change this any time in Settings → Automation → Autonomy</button>
     {:else if step === "theme"}
       <p class="text-xs text-muted">{i18n.t("welcome.themeBody")}</p>
       <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>

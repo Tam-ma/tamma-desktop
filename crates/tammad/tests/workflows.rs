@@ -569,7 +569,14 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
         call(&mut c, "governance.dial.get", json!({})).await["value"],
         0
     );
-    call(&mut c, "governance.dial.set", json!({"value": 100, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]})).await;
+    call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    // Per-action custom levels were removed: the dial refuses them.
+    call_err(
+        &mut c,
+        "governance.dial.set",
+        json!({"value": 100, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
+    )
+    .await;
     let floor = call(
         &mut c,
         "governance.policy.check",
@@ -593,6 +600,8 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
         100
     );
 
+    // Below the plan's built-in level (80), accepting the plan waits for a person.
+    call(&mut c, "governance.dial.set", json!({"value": 75})).await;
     let s = call(
         &mut c,
         "workflow.start",
@@ -601,7 +610,7 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
     .await;
     assert_eq!(
         s["status"], "waiting",
-        "plan override routes to a human even at 100"
+        "plan acceptance waits for a person below its built-in level"
     );
     let id = s["workflow_id"].as_str().unwrap().to_owned();
     let task = first_task(&mut c, &id).await;
@@ -1137,13 +1146,9 @@ async fn chat_context_reflects_live_run_status_after_completion() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
 
-    // 1. Start a workflow that pauses at human acceptance (status: waiting).
-    call(
-        &mut c,
-        "governance.dial.set",
-        json!({"value": 75, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
-    )
-    .await;
+    // 1. Start a workflow that pauses at human acceptance (status: waiting): at 75 the plan
+    // (built-in level 80) waits for a person.
+    call(&mut c, "governance.dial.set", json!({"value": 75})).await;
     let started = call(
         &mut c,
         "workflow.start",

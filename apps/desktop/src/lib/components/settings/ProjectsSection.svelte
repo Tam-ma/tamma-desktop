@@ -1,5 +1,5 @@
 <!--
-  Settings → Git & worktrees: the repositories Tamma knows about and the
+  Settings → Projects: the repositories Tamma knows about and the
   working copies it has created. `show` picks one list (Settings shows them as
   separate pages); without it both render.
 -->

@@ -390,7 +390,6 @@ mod tests {
             value: 90,
             source: "daemon".into(),
             seq: None,
-            document_type: None,
         }));
         app.on_net(NetEvent::Status(
             json!({"uptime_ms": 728_000, "version": "0.1.0"}),

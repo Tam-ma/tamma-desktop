@@ -3454,6 +3454,26 @@ mod tests {
     }
 
     #[test]
+    fn dial_op_refuses_per_action_custom_levels() {
+        // Per-action custom levels were removed: only the dial value (and surface) passes.
+        for extra in [
+            json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
+            json!({"document_type": "plan"}),
+            json!({"action_assignments": []}),
+            json!({"group_assignments": []}),
+        ] {
+            let mut raw = json!({"op": "governance_dial_set", "value": 80});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(op(raw.clone()).is_err(), "{raw}");
+        }
+        assert!(
+            op(json!({"op": "governance_dial_set", "value": 80, "surface": "settings"})).is_ok()
+        );
+    }
+
+    #[test]
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),

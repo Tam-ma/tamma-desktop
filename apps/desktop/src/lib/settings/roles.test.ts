@@ -129,7 +129,7 @@ describe("the first-run question", () => {
     await vi.waitFor(() => expect(prompt.open).toBe(true));
     prompt.chooseInSettings();
     await expect(answer).resolves.toBe(false);
-    expect(nav.showSettings).toHaveBeenCalledWith("providers", ROLES_PAGE);
+    expect(nav.showSettings).toHaveBeenCalledWith("ai-accounts", ROLES_PAGE);
     expect(call).toHaveBeenCalledTimes(1);
   });
 });

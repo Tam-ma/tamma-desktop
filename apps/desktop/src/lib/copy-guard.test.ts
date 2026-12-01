@@ -137,6 +137,15 @@ describe("no internal names in what people read", () => {
     expect([...new Set(offenders)]).toEqual([]);
   });
 
+  it("the built-in action levels Tamma sends to Settings and the dial", () => {
+    // Shown in Settings → Automation → Autonomy, the status-bar dial and the welcome screen.
+    const file = fileURLToPath(new URL("../../../../crates/tamma-workflows/src/governance_labels.rs", import.meta.url));
+    const labels = [...readFileSync(file, "utf8").matchAll(/=>\s*\{?\s*"([^"]+)"/g)].map((m) => m[1]!);
+    expect(labels.length).toBeGreaterThan(60);
+    const jargon = /coarse|\bmcp\b|projection|dispatch|ingest|override|\bdial\b|forge|[a-z]+:[a-z]/i;
+    expect(labels.filter((text) => offends(text) || jargon.test(text))).toEqual([]);
+  });
+
   it("always writes the cloud feature as two words", () => {
     for (const [key, value] of [...Object.entries(en), ...Object.entries(ar)]) {
       expect(String(value), key).not.toMatch(/TammaAI|Tamma-AI/);

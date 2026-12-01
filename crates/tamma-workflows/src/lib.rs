@@ -28,6 +28,7 @@ pub mod events;
 pub mod governance;
 pub mod intake;
 pub mod issues;
+pub mod governance_labels;
 pub mod lifecycle;
 pub mod orc;
 pub mod policy;

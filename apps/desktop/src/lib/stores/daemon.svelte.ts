@@ -40,6 +40,7 @@ import {
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { asStudioConfig, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
 import { i18n } from "../i18n/i18n.svelte";
+import { builtInLevels } from "../policy/custom-levels";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
@@ -99,6 +100,8 @@ export const REVIEWER_OPTIONS = [
 
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
+  /** When Tamma dropped saved per-action custom levels (drives a notice until dismissed). */
+  customLevelsRemovedAt = $state<string | null>(null);
   /** Private "Needs you" secret cards (metadata only; values never come back). */
   secretRequests = $state<SecretRequestItem[]>([]);
   chatProvider = $state<string | null>(null);
@@ -991,10 +994,13 @@ export class DaemonStore {
   }
 
   async readAutonomy(): Promise<number> {
-    const { value } = obj(await this.call({op: "governance_dial_get"}));
+    const { value, custom_levels_removed_at: removedAt, levels } = obj(await this.call({op: "governance_dial_get"}));
     if (typeof value !== "number" || !Number.isInteger(value) || value < AUTONOMY_MIN || value > AUTONOMY_MAX) throw new Error("Invalid autonomy value from daemon.");
     this.policyReadError = null;
     this.state.autonomy = value;
+    const builtIn = builtInLevels(levels);
+    if (builtIn.length > 0) this.state.actionCatalog = builtIn;
+    this.customLevelsRemovedAt = typeof removedAt === "string" && removedAt ? removedAt : null;
     return value;
   }
 
@@ -1404,6 +1410,7 @@ export class DaemonStore {
     const saved: string[] = [];
     try {
       if (changedSwitching) {
+        // Switching settings only: never resends rankings.
         await this.call({
           op: "routing_switching_set",
           expected_revision: revision,
@@ -1411,7 +1418,7 @@ export class DaemonStore {
           within_tier: config.switching.autoWithinTier,
           switch_back: config.switching.autoReturnOnRecovery,
         });
-        saved.push(i18n.t("routing.order"));
+        saved.push(i18n.t("settings.switchingSaved"));
       }
       if (config.autonomy !== this.state.autonomy) {
         await this.setAutonomy(config.autonomy, "settings");

@@ -233,6 +233,7 @@ impl Workflows {
         let now = rfc3339_ms(cfg.clock.now_ms());
         let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
         crate::orc::begin_boot(&conn)?;
+        crate::policy::drop_custom_levels(&conn, &now)?;
         Ok(Workflows {
             conn: Mutex::new(conn),
             sink,

@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents → Fast decisions (TypeSafe Jev) (Story D12-8).
+  Settings → Automation → Fast decisions (TypeSafe Jev) (Story D12-8).
 
   Always visible in Settings; off by default until the user saves their own
   TypeSafe key in the OS secret store, accepts consent, and enables a point.

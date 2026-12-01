@@ -572,7 +572,7 @@
             {creating ? "Adding…" : "Add & sign in"}
           </button>
         {:else}
-          <span class="text-2xs text-faint">You can also sign in or switch accounts later from Settings → Providers.</span>
+          <span class="text-2xs text-faint">You can also sign in or switch accounts later from Settings → AI accounts.</span>
           <button
             type="button"
             class="btn btn-sm btn-primary"
