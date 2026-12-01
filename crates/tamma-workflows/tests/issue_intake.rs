@@ -1,0 +1,436 @@
+//! Work on an issue: intake, the up-front automation verdict, progress on the issue, closing
+//! only after the completion check says "done", and start-work triggers.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use common::Harness;
+use serde_json::{json, Value};
+use tamma_workflows::issues::{AlertItem, Issue, RecordingIssues, Tracker};
+use tamma_workflows::tools::ToolCaller;
+use tamma_workflows::Workflows;
+
+const P: &str = "proj-a";
+const BODY_CANARY: &str = "CANARY_INTAKE_BODY";
+
+fn clear_issue(reference: &str, labels: &[&str]) -> Issue {
+    Issue {
+        tracker: Tracker::Github,
+        reference: reference.into(),
+        title: "Saving an empty file crashes".into(),
+        body: format!(
+            "Open an empty file and press save. Expected: the file is saved without an error. {BODY_CANARY}"
+        ),
+        state: "open".into(),
+        labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+        comments: vec![],
+        linked_prs: vec![],
+        url: String::new(),
+        updated_at: "2026-11-30T10:00:00Z".into(),
+    }
+}
+
+fn vague_issue(reference: &str) -> Issue {
+    Issue {
+        body: "It breaks.".into(),
+        ..clear_issue(reference, &[])
+    }
+}
+
+struct Fx {
+    h: Harness,
+    wf: Workflows,
+    issues: Arc<RecordingIssues>,
+    _repo: PathBuf,
+}
+
+fn fx(dial: u8) -> Fx {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let folder = repo.clone();
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    let issues = RecordingIssues::new();
+    wf.set_issue_tracker(issues.clone());
+    wf.governance_dial_set(json!({"value": dial}), "local:test")
+        .unwrap();
+    Fx {
+        h,
+        wf,
+        issues,
+        _repo: repo,
+    }
+}
+
+fn person() -> ToolCaller {
+    ToolCaller::Person {
+        project_id: P.into(),
+        principal: "local-uid:1".into(),
+        confirmed: true,
+    }
+}
+
+fn tamma() -> ToolCaller {
+    ToolCaller::Tamma {
+        project_id: P.into(),
+        orc_id: "orc-test".into(),
+    }
+}
+
+fn agent() -> ToolCaller {
+    ToolCaller::Agent {
+        project_id: P.into(),
+        thread_id: "thread-1".into(),
+    }
+}
+
+fn work(f: &Fx, caller: &ToolCaller, issue: &str) -> Value {
+    let out =
+        f.wf.builtin_tool_call(caller, "issue.work", json!({"issue": issue}))
+            .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    out["result"].clone()
+}
+
+fn chat(f: &Fx) -> Vec<String> {
+    f.h.events_of("ORC.MESSAGE.APPENDED")
+        .iter()
+        .filter(|p| p["projectId"] == P)
+        .map(|p| p["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn comments(f: &Fx) -> Vec<String> {
+    f.issues
+        .updates()
+        .iter()
+        .filter_map(|u| u.change.comment.clone())
+        .collect()
+}
+
+fn workflows(f: &Fx) -> i64 {
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM workflows", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn set_run_status(f: &Fx, workflow_id: &str, status: &str) {
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE workflows SET status = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![workflow_id, status],
+    )
+    .unwrap();
+}
+
+#[test]
+fn work_on_an_issue_from_chat_end_to_end() {
+    let f = fx(75);
+    f.issues.add(clear_issue("acme/app#12", &["bug"]));
+    let out =
+        f.wf.orc_project_chat_from(
+            json!({"text": "work on issue #12", "project_id": P}),
+            "local-uid:1",
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(f.h.chat.calls().is_empty(), "intake needs no model turn");
+    let intake = &out["intake"]["result"];
+    assert_eq!(intake["state"], "running", "{out}");
+    assert_eq!(intake["verdict"], "automatic_with_pauses");
+
+    // 1-2. Resolved and read in full through the governed tool.
+    assert_eq!(f.issues.reads(), vec![(P.to_owned(), "#12".to_owned())]);
+
+    // 3. The verdict, in chat and on the issue, naming steps by role.
+    let headline = intake["headline"].as_str().unwrap();
+    assert!(
+        headline.starts_with("Automatic with pauses at: Plan (planner)"),
+        "{headline}"
+    );
+    assert!(chat(&f).iter().any(|t| t.contains(headline)));
+    let posted = comments(&f);
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].contains(headline));
+    assert!(posted[0].contains("Research (researcher)"));
+    for t in chat(&f).iter().chain(posted.iter()) {
+        assert!(!t.to_lowercase().contains("orchestrator"));
+        assert!(
+            !t.contains("claude") && !t.contains("codex"),
+            "roles, never providers: {t}"
+        );
+    }
+
+    // 4. The flow started for this issue and project.
+    let wf_id = intake["workflow_id"].as_str().unwrap().to_owned();
+    let st = common::status(&f.wf, &wf_id);
+    assert_eq!(st["definition_id"], "adl.issue-to-pr");
+    assert_eq!(st["project_id"], P);
+
+    // Events stay metadata-only.
+    let verdicts = f.h.events_of("ORC.INTAKE.VERDICT");
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0]["verdict"], "automatic_with_pauses");
+    for ty in [
+        "ORC.INTAKE.VERDICT",
+        "ORC.INTAKE.UPDATED",
+        tamma_workflows::decision::DECISION_MADE_EVENT,
+    ] {
+        for e in f.h.events_of(ty) {
+            assert!(!e.to_string().contains(BODY_CANARY), "{ty}: {e}");
+        }
+    }
+
+    // 5. Progress: a waiting run and a finished run are reported once each.
+    set_run_status(&f, &wf_id, "waiting");
+    f.wf.intake_tick().unwrap();
+    f.wf.intake_tick().unwrap();
+    assert_eq!(
+        chat(&f)
+            .iter()
+            .filter(|t| t.contains("waiting for your decision"))
+            .count(),
+        1
+    );
+    set_run_status(&f, &wf_id, "completed");
+    f.wf.intake_tick().unwrap();
+    assert!(chat(&f)
+        .iter()
+        .any(|t| t.contains("will close the issue once the completion check confirms")));
+
+    // 6. Finished is not done: the issue stays open until the completion check says so.
+    assert_eq!(f.issues.issue("acme/app#12").unwrap().state, "open");
+    f.wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    f.wf.intake_completion_checked(&wf_id, true).unwrap();
+    assert_eq!(f.issues.issue("acme/app#12").unwrap().state, "closed");
+}
+
+#[test]
+fn a_clear_issue_at_the_maximum_level_is_fully_automatic() {
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#3", &[]));
+    let r = work(&f, &tamma(), "acme/app#3");
+    assert_eq!(r["verdict"], "fully_automatic");
+    assert_eq!(r["headline"], "Fully automatic");
+    assert_eq!(r["state"], "running");
+    assert_eq!(r["comment"], "completed");
+    assert!(comments(&f)[0].contains("**Fully automatic**"));
+    assert_eq!(workflows(&f), 1);
+}
+
+#[test]
+fn an_unclear_issue_needs_you_first_and_starts_nothing() {
+    let f = fx(100);
+    f.issues.add(vague_issue("acme/app#4"));
+    let r = work(&f, &tamma(), "acme/app#4");
+    assert_eq!(r["verdict"], "needs_you_first");
+    assert!(r["headline"]
+        .as_str()
+        .unwrap()
+        .starts_with("Needs you first: "));
+    assert!(r["questions"][0]
+        .as_str()
+        .unwrap()
+        .contains("how will we know it works"));
+    assert_eq!(workflows(&f), 0, "nothing starts before the person answers");
+    assert!(comments(&f)[0].contains("Needs you first"));
+    assert!(chat(&f).iter().any(|t| t.contains("Needs you first")));
+
+    // Once the issue is clarified, asking again re-runs the verdict and starts the work.
+    let fresh = RecordingIssues::new();
+    fresh.add(clear_issue("acme/app#4", &[]));
+    f.wf.set_issue_tracker(fresh);
+    let again = work(&f, &tamma(), "acme/app#4");
+    assert_eq!(again["verdict"], "fully_automatic");
+    assert_eq!(workflows(&f), 1);
+}
+
+#[test]
+fn the_automation_level_or_a_risky_label_can_require_the_person_first() {
+    // A clear issue, but at a low level the very first step waits for the person.
+    let f = fx(50);
+    f.issues.add(clear_issue("acme/app#5", &[]));
+    let r = work(&f, &person(), "acme/app#5");
+    assert_eq!(r["verdict"], "needs_you_first");
+    assert!(r["headline"]
+        .as_str()
+        .unwrap()
+        .contains("May Tamma go ahead with \"Research (researcher)\""));
+    assert_eq!(workflows(&f), 0);
+
+    // A security issue always goes to the person first, whatever the level.
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#6", &["security"]));
+    let r = work(&f, &tamma(), "acme/app#6");
+    assert_eq!(r["verdict"], "needs_you_first");
+    assert!(r["headline"].as_str().unwrap().contains("\"security\""));
+    assert_eq!(workflows(&f), 0);
+}
+
+#[test]
+fn taking_on_an_issue_is_itself_governed() {
+    let f = fx(75);
+    f.issues.add(clear_issue("acme/app#7", &[]));
+    let out =
+        f.wf.builtin_tool_call(&tamma(), "issue.work", json!({"issue": "acme/app#7"}))
+            .unwrap();
+    assert_eq!(out["status"], "needs_you");
+    assert_eq!(out["action_id"], "tool:issue.work");
+    assert!(f.issues.reads().is_empty(), "nothing read before the OK");
+    assert_eq!(workflows(&f), 0);
+
+    // From chat without a verified Desktop session, the same gate applies.
+    let reply =
+        f.wf.orc_project_chat_from(
+            json!({"text": "work on acme/app#7", "project_id": P}),
+            "local-uid:1",
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(reply["reply"].as_str().unwrap().contains("needs your OK"));
+    assert_eq!(workflows(&f), 0);
+}
+
+#[test]
+fn an_issue_is_never_closed_without_done() {
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#8", &[]));
+    let close = |caller: &ToolCaller| {
+        f.wf.builtin_tool_call(
+            caller,
+            "issue.update",
+            json!({"issue": "acme/app#8", "state": "closed"}),
+        )
+    };
+    // No intake yet: neither Tamma nor an agent may close it.
+    for caller in [tamma(), agent()] {
+        let e = close(&caller).unwrap_err();
+        assert!(e.message.contains("completion check"), "{}", e.message);
+    }
+    let r = work(&f, &tamma(), "acme/app#8");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    // Running, and even finished, is not done.
+    assert!(close(&tamma()).is_err());
+    set_run_status(&f, &wf_id, "completed");
+    f.wf.intake_tick().unwrap();
+    assert!(close(&agent()).is_err());
+    // The completion check says "not done": still open, with a note.
+    f.wf.intake_completion_checked(&wf_id, false).unwrap();
+    assert!(close(&tamma()).is_err());
+    assert_eq!(f.issues.issue("acme/app#8").unwrap().state, "open");
+    assert!(comments(&f).iter().any(|c| c.contains("stays open")));
+    // A person at Tamma Desktop can always close it themselves.
+    let out = close(&person()).unwrap();
+    assert_eq!(out["status"], "completed");
+    assert_eq!(f.issues.issue("acme/app#8").unwrap().state, "closed");
+}
+
+#[test]
+fn asking_again_while_work_runs_starts_nothing_new() {
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#9", &[]));
+    let first = work(&f, &tamma(), "acme/app#9");
+    let again = work(&f, &tamma(), "acme/app#9");
+    assert_eq!(again["state"], "running");
+    assert_eq!(again["workflow_id"], first["workflow_id"]);
+    assert_eq!(workflows(&f), 1);
+    assert_eq!(f.h.events_of("ORC.INTAKE.VERDICT").len(), 1);
+}
+
+#[test]
+fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
+    let f = fx(100);
+    let woken: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = woken.clone();
+    f.wf.set_waker(Arc::new(move |_: String, m: String| {
+        sink.lock().unwrap().push(m)
+    }));
+    f.issues.add(clear_issue("acme/app#21", &["tamma"]));
+    f.issues.add(vague_issue("acme/app#22"));
+    let w = f
+        .wf
+        .builtin_tool_call(
+            &tamma(),
+            "watch.alert",
+            json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
+        )
+        .unwrap();
+    assert_eq!(w["status"], "completed", "{w}");
+    // Baseline: nothing matched yet.
+    f.issues.push_search(vec![]);
+    f.wf.watch_tick().unwrap();
+    assert_eq!(workflows(&f), 0);
+    // Two issues appear with the label.
+    f.issues.push_search(vec![
+        AlertItem {
+            key: "#21".into(),
+            updated_at: "t1".into(),
+            labels: vec!["tamma".into()],
+        },
+        AlertItem {
+            key: "#22".into(),
+            updated_at: "t1".into(),
+            labels: vec!["tamma".into()],
+        },
+    ]);
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    assert!(woken.lock().unwrap().is_empty(), "intake, not a model turn");
+    assert!(f.h.chat.calls().is_empty());
+    // The clear one started; the vague one waits for answers.
+    assert_eq!(workflows(&f), 1);
+    let verdicts = f.h.events_of("ORC.INTAKE.VERDICT");
+    let kinds: Vec<&str> = verdicts
+        .iter()
+        .map(|v| v["verdict"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["fully_automatic", "needs_you_first"]);
+    assert!(verdicts.iter().all(|v| v["origin"] == "tamma"));
+
+    // Below the maximum level the trigger itself asks the person.
+    let f = fx(75);
+    f.issues.add(clear_issue("acme/app#31", &["tamma"]));
+    // A person sets up the watcher; taking on issues still needs their OK each time.
+    let w = f
+        .wf
+        .builtin_tool_call(
+            &person(),
+            "watch.alert",
+            json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
+        )
+        .unwrap();
+    assert_eq!(w["status"], "completed");
+    f.issues.push_search(vec![]);
+    f.wf.watch_tick().unwrap();
+    f.issues.push_search(vec![AlertItem {
+        key: "#31".into(),
+        updated_at: "t1".into(),
+        labels: vec![],
+    }]);
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    assert_eq!(workflows(&f), 0);
+    assert!(chat(&f)
+        .iter()
+        .any(|t| t.contains("acme/app#31") && t.contains("needs your OK")));
+}
+
+#[test]
+fn start_work_applies_to_issue_watchers_only() {
+    let f = fx(100);
+    let e =
+        f.wf.builtin_tool_call(
+            &tamma(),
+            "watch.alert",
+            json!({"source": "security_alerts", "start_work": true}),
+        )
+        .unwrap_err();
+    assert!(e.message.contains("issue watchers only"));
+}

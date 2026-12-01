@@ -853,6 +853,9 @@ fn start_workflow_background(
                         if let Err(e) = wf.orc_peer_retry_offline(serde_json::Value::Null) {
                             tracing::warn!(error = %e, "offline peer retry tick failed");
                         }
+                        if let Err(e) = wf.intake_tick() {
+                            tracing::warn!(error = %e, "issue progress tick failed");
+                        }
                     })
                     .await;
                 }

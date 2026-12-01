@@ -68,6 +68,9 @@ pub enum WatchSpec {
     Alert {
         query: AlertQuery,
         interval_minutes: u64,
+        /// Take on new or changed matching issues (intake) instead of only waking Tamma.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_work: bool,
     },
     Wake {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +495,7 @@ impl Workflows {
                 WatchSpec::Alert {
                     query,
                     interval_minutes,
+                    ..
                 } => self.tick_alert(&w, query, *interval_minutes, now_ms),
             };
             match outcome {
@@ -708,6 +712,12 @@ impl Workflows {
         advance: &Advance,
     ) -> Result<Option<String>> {
         let now = self.now();
+        let (start_work, repo) = match &w.spec {
+            WatchSpec::Alert {
+                start_work, query, ..
+            } => (*start_work, query.repo.clone()),
+            _ => (false, None),
+        };
         let fired = self.tx(|tx| {
             let cursor = advance
                 .cursor
@@ -754,6 +764,8 @@ impl Workflows {
                         "count": e.count,
                         "keys": e.keys,
                         "late": e.late,
+                        "start_work": start_work,
+                        "repo": repo,
                     }),
                     correlation_id: Some(&w.watch_id),
                     causation_id: None,
@@ -794,6 +806,32 @@ impl Workflows {
     }
 
     fn dispatch_wake(&self, project_id: &str, message_id: &str) {
+        // A start-work trigger runs intake (deterministic, no model) instead of a Tamma turn.
+        let start_work = self
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT body FROM orc_messages WHERE message_id = ?1",
+                    [message_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?)
+            })
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_str::<Value>(&b).ok())
+            .is_some_and(|v| v["start_work"] == true);
+        if start_work {
+            if self.intake_trigger(project_id, message_id).is_err() {
+                let _ = self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE orc_messages SET state = 'failed' WHERE message_id = ?1",
+                        [message_id],
+                    )?;
+                    Ok(())
+                });
+            }
+            return;
+        }
         let waker = crate::service::lock(&self.waker).clone();
         if let Some(waker) = waker {
             waker(project_id.to_owned(), message_id.to_owned());

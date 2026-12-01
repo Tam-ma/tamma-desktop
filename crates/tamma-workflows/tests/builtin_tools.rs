@@ -87,6 +87,7 @@ fn args_for(tool: &str) -> Value {
         "wake.schedule" => json!({"in_minutes": 30}),
         "watch.list" => json!({}),
         "watch.cancel" => json!({"watch_id": "watch-missing"}),
+        "issue.work" => json!({"issue": "acme/app#12"}),
         other => panic!("{other}"),
     }
 }
@@ -192,8 +193,10 @@ fn at_the_maximum_dial_tools_run_and_a_person_can_confirm_below_it() {
             _ => assert_eq!(out.unwrap()["status"], "completed", "{}", t.name),
         }
     }
-    assert_eq!(issues.reads().len(), 2);
-    assert_eq!(issues.updates().len(), 1);
+    // issue.read twice, plus issue.work's own read; issue.update plus issue.work's verdict
+    // comment.
+    assert_eq!(issues.reads().len(), 3);
+    assert_eq!(issues.updates().len(), 2);
 }
 
 #[test]

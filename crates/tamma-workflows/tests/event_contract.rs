@@ -290,6 +290,39 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     assert!(wake["result"]["watch"]["watch_id"].is_string());
     h.clock.advance(2 * 60_000);
     wf.watch_tick().unwrap();
+
+    // Issue intake: the verdict, the started run, its progress and the completion check.
+    let folder = repo.to_path_buf();
+    wf.set_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+    let intake_issues = tamma_workflows::issues::RecordingIssues::new();
+    intake_issues.add(tamma_workflows::issues::Issue {
+        tracker: tamma_workflows::issues::Tracker::Github,
+        reference: "acme/app#2".into(),
+        title: "Saving an empty file crashes".into(),
+        body: "Open an empty file and save it. Expected: it saves without an error.".into(),
+        state: "open".into(),
+        labels: Vec::new(),
+        comments: Vec::new(),
+        linked_prs: Vec::new(),
+        url: "https://github.com/acme/app/issues/2".into(),
+        updated_at: "t".into(),
+    });
+    wf.set_issue_tracker(intake_issues);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let intake = wf
+        .builtin_tool_call(&person, "issue.work", json!({"issue": "acme/app#2"}))
+        .unwrap();
+    let run = intake["result"]["workflow_id"].as_str().unwrap().to_owned();
+    rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE workflows SET status = 'completed' WHERE workflow_id = ?1",
+            [&run],
+        )
+        .unwrap();
+    wf.intake_tick().unwrap();
+    wf.intake_completion_checked(&run, true).unwrap();
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))

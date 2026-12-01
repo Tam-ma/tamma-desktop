@@ -167,7 +167,7 @@ impl StageDef {
         }
     }
 
-    fn agent(&self) -> &str {
+    pub(crate) fn agent(&self) -> &str {
         match self {
             StageDef::Cloud { .. } => "Tamma AI",
             StageDef::Lifecycle { spec, .. } => &spec.role,
@@ -484,7 +484,7 @@ impl Drop for DriveClaim<'_> {
 /// Upper bound a synchronous caller waits for another thread's drive of the same workflow.
 const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-fn stage_title(stage_id: &str) -> &str {
+pub(crate) fn stage_title(stage_id: &str) -> &str {
     match stage_id {
         "research" => "Research",
         "ambiguity" => "Clarity check",
