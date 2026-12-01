@@ -274,3 +274,19 @@ it("shows an agent's question in its own project with the agent's options", () =
   expect(d?.options.map((o) => o.id)).toEqual(["option_1", "option_2", "request_revision", "reject"]);
   expect(s.decisions.filter((x) => x.projectId === "proj-b")).toHaveLength(0);
 });
+
+describe("a limits wait as it stands now", () => {
+  it("prefers the accounts' live reset times and skips disabled or removed accounts", async () => {
+    const { limitsWaitNow } = await import("./projection");
+    const w = { accounts: ["GLM Work", "Old"], accountIds: ["glm", "old"], resumesAt: 100, canAutoCheck: true };
+    const accounts = [
+      { id: "glm", status: "exhausted", limit: { resetsAt: 500, canAutoCheck: true } },
+      { id: "old", status: "removed", limit: { resetsAt: 50, canAutoCheck: true } },
+    ];
+    expect(limitsWaitNow(w, accounts)).toMatchObject({ resumesAt: 500, canAutoCheck: true });
+    const silent = [{ id: "glm", status: "exhausted", checkEnabled: true, limit: { resetsAt: null, canAutoCheck: false } }];
+    expect(limitsWaitNow(w, silent)).toMatchObject({ resumesAt: null, canAutoCheck: false });
+    // No live reading yet: the event's own time stands.
+    expect(limitsWaitNow(w, [])).toEqual(w);
+  });
+});

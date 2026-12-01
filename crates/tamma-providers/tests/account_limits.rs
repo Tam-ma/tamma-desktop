@@ -562,7 +562,9 @@ fn try_again_on_a_cli_or_agent_tool_sends_no_turn_and_lets_the_next_task_through
         assert!(!rig.hub.ready_to_resume(&["a".into()]), "{driver}");
         assert_eq!(rig.hub.limit_try_again("a").unwrap()["status"], "too_soon");
 
-        // The person's next task runs on it through the normal path, once: still out.
+        // The daemon gives the pass to the oldest waiting work (wf-1), which runs on it
+        // through the normal path, once: still out.
+        rig.hub.grant_try_pass("a", Some("wf-1")).unwrap();
         rig.factory.account("a").fail_next_turn(out_of_usage(None));
         assert_eq!(rig.turn("wf-1", false)["status"], "suspended", "{driver}");
         assert_eq!(rig.factory.account("a").requests().len(), sent + 1);
@@ -573,6 +575,7 @@ fn try_again_on_a_cli_or_agent_tool_sends_no_turn_and_lets_the_next_task_through
         // A minute later, Try again again: this time the work goes through and it is back.
         rig.clock.advance(MIN);
         assert_eq!(rig.hub.limit_try_again("a").unwrap()["status"], "next_task");
+        rig.hub.grant_try_pass("a", Some("wf-1")).unwrap();
         let r = rig.turn("wf-1", false);
         assert_eq!(r["status"], "completed", "{driver}: {r}");
         assert_eq!(rig.notices("a", "back"), 1, "{driver}");
@@ -686,4 +689,40 @@ fn an_api_account_with_no_read_never_gets_blind_turns() {
         assert!(!rig.hub.ready_to_resume(&["api".into()]));
     }
     assert_eq!(rig.factory.account("api").counters().turns, 1);
+}
+
+#[test]
+fn a_try_again_pass_is_used_only_by_the_work_it_was_given_to() {
+    let rig = Rig::new(&["a"]);
+    out_silently(&rig, "a");
+    assert_eq!(rig.hub.limit_try_again("a").unwrap()["status"], "next_task");
+    rig.hub.grant_try_pass("a", Some("wf-1")).unwrap();
+    let sent = rig.factory.account("a").requests().len();
+
+    // An unrelated run asks first: it cannot take the pass.
+    assert_eq!(rig.turn("wf-other", false)["status"], "suspended");
+    assert_eq!(rig.factory.account("a").requests().len(), sent);
+    // The work it was given to uses it.
+    assert_eq!(rig.turn("wf-1", false)["status"], "completed");
+    assert_eq!(rig.factory.account("a").requests().len(), sent + 1);
+
+    // With nothing waiting, the pass goes to whichever task comes next.
+    let rig = Rig::new(&["a"]);
+    out_silently(&rig, "a");
+    rig.hub.grant_try_pass("a", None).unwrap();
+    assert_eq!(rig.turn("wf-new", false)["status"], "completed");
+}
+
+#[test]
+fn a_quiet_read_that_cannot_be_made_is_not_an_answer() {
+    let rig = Rig::new(&["a"]);
+    rig.reads("a", 100.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    rig.factory.account("a").set_probe(Err(ProviderError::new(
+        ErrorKind::Unavailable,
+        "network down",
+    )));
+    rig.clock.advance(2 * MIN);
+    let r = rig.hub.limit_try_again("a").unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
 }

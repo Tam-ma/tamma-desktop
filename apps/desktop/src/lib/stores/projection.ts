@@ -289,6 +289,26 @@ function upsertWorkflowStageSubThread(
   });
 }
 
+/**
+ * A limits wait as it stands now: the waited-on accounts' live limits (after a re-check or a
+ * Try again) win over the time the wait event carried. Disabled or removed accounts drop.
+ */
+export function limitsWaitNow(
+  w: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean },
+  accounts: { id: string; checkEnabled?: boolean; status: string; limit?: { resetsAt: number | null; canAutoCheck?: boolean } | null }[],
+): { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean } {
+  const live = (w.accountIds ?? [])
+    .map((id) => accounts.find((a) => a.id === id && a.checkEnabled !== false && a.status !== "removed")?.limit)
+    .filter((l): l is { resetsAt: number | null; canAutoCheck?: boolean } => l != null);
+  if (!live.length) return w;
+  const times = live.map((l) => l.resetsAt).filter((t): t is number => t !== null);
+  return {
+    ...w,
+    resumesAt: times.length ? Math.min(...times) : null,
+    canAutoCheck: live.some((l) => l.canAutoCheck !== false || l.resetsAt !== null),
+  };
+}
+
 /** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
 export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
   const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");

@@ -354,7 +354,7 @@ fn call(
                     // Back: the work waiting on it resumes now, not at the next minute's check.
                     Some("back") => resume_waiting_work(state, hub),
                     // A CLI or agent tool: the person's oldest waiting work is the check.
-                    Some("next_task") => v["resumed"] = json!(resume_oldest_on(state, &id)),
+                    Some("next_task") => v["resumed"] = json!(resume_oldest_on(state, hub, &id)),
                     _ => {}
                 }
                 v
@@ -389,26 +389,28 @@ fn call(
     r.map_err(hub_error)
 }
 
-/// Resumes the one piece of work (a run or a thread) that has waited longest on `account`
-/// through the normal path. `null` when nothing is waiting on it.
-fn resume_oldest_on(state: &ServerState, account: &str) -> Option<Value> {
-    let run = state
-        .workflows
-        .as_ref()
-        .and_then(|wf| wf.oldest_limits_wait_on(account).ok().flatten());
-    let thread = state
-        .threads
-        .as_ref()
-        .and_then(|t| t.oldest_waiting_on(account).ok().flatten());
+/// Try again on a CLI or agent tool: the one piece of work (a run or a thread) that has waited
+/// longest on `account` gets the pass and resumes through the normal path. A thread whose rules
+/// no longer let it run on its own says why and the next-oldest is tried. With nothing able to
+/// resume, the pass goes to whichever task comes next. `null` when nothing resumed.
+fn resume_oldest_on(state: &ServerState, hub: &ProviderHub, account: &str) -> Option<Value> {
     let mut order: Vec<(i64, &str, String)> = Vec::new();
-    if let Some((at, id)) = run {
-        order.push((at, "run", id));
+    if let Some(wf) = &state.workflows {
+        for (at, id) in wf.limits_waits_on(account).unwrap_or_default() {
+            order.push((at, "run", id));
+        }
     }
-    if let Some((at, id)) = thread {
-        order.push((at, "thread", id));
+    if let Some(threads) = &state.threads {
+        for (at, id) in threads.waiting_on(account).unwrap_or_default() {
+            order.push((at, "thread", id));
+        }
     }
     order.sort();
     for (_, kind, id) in order {
+        // The pass is for this work only: no other turn can take it.
+        if hub.grant_try_pass(account, Some(&id)).is_err() {
+            return None;
+        }
         let resumed = match kind {
             "run" => state
                 .workflows
@@ -423,6 +425,7 @@ fn resume_oldest_on(state: &ServerState, account: &str) -> Option<Value> {
             return Some(json!({"kind": kind, "id": id}));
         }
     }
+    let _ = hub.grant_try_pass(account, None);
     None
 }
 

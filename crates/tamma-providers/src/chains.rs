@@ -247,6 +247,10 @@ pub struct RoutingRequest {
     /// up ([`crate::limits::NEAR_PCT`]) is avoided when another account can run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub long_task: bool,
+    /// The work this routing is for (a run's workflow id or a thread id): a Try again pass
+    /// is used only by the work it was given to.
+    #[serde(skip)]
+    pub work_id: Option<String>,
 }
 
 /// Two role names of the same kind of work (see [`crate::roles::canonical_role`]).
@@ -646,9 +650,12 @@ pub fn evaluate(
                                     t < r && now - t >= crate::limits::RECHECK_MIN_GAP_MS
                                 });
                             // Or the person pressed Try again: the next piece of work tries it.
-                            let can_trial =
-                                (due && u.probe_supported == Some(false) && fresh_reset)
-                                    || b.manual_pass;
+                            let can_trial = (due
+                                && u.probe_supported == Some(false)
+                                && fresh_reset)
+                                || b.manual_pass_for.as_deref().is_some_and(|p| {
+                                    p == crate::usage::ANY_WORK || req.work_id.as_deref() == Some(p)
+                                });
                             if can_trial {
                                 trial = true;
                             } else {

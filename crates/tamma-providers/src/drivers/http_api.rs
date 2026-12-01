@@ -57,6 +57,16 @@ pub enum HttpApi {
     LmStudio,
 }
 
+/// OpenAI Chat Completions: reasoning models take `max_completion_tokens` and reject
+/// `max_tokens`, so the output limit moves to the field the model accepts.
+fn openai_chat_token_limit(body: &mut Value, model: &str) {
+    if is_openai_reasoning_model(model) {
+        if let Some(n) = body.as_object_mut().and_then(|o| o.remove("max_tokens")) {
+            body["max_completion_tokens"] = n;
+        }
+    }
+}
+
 /// `o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`: the OpenAI models with a reasoning dial.
 fn is_openai_reasoning_model(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
@@ -381,12 +391,7 @@ impl HttpApiDriver {
                 }
                 OpenAiMode::ChatCompletions => {
                     let mut body = chat_body(None);
-                    // OpenAI reasoning models take `max_completion_tokens`, never `max_tokens`.
-                    if is_openai_reasoning_model(&req.model) {
-                        if let Some(n) = body.as_object_mut().and_then(|o| o.remove("max_tokens")) {
-                            body["max_completion_tokens"] = n;
-                        }
-                    }
+                    openai_chat_token_limit(&mut body, &req.model);
                     ("/v1/chat/completions", body, Dialect::Chat)
                 }
             },
@@ -1681,6 +1686,25 @@ impl ProviderDriver for HttpApiDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_models_get_max_completion_tokens() {
+        for (model, field) in [
+            ("gpt-5.2", "max_completion_tokens"),
+            ("o3-mini", "max_completion_tokens"),
+            ("gpt-4.1", "max_tokens"),
+        ] {
+            let mut body = json!({"model": model, "max_tokens": 16});
+            openai_chat_token_limit(&mut body, model);
+            assert_eq!(body[field], 16, "{model}");
+            let other = if field == "max_tokens" {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            assert!(body.get(other).is_none(), "{model}");
+        }
+    }
 
     #[test]
     fn base_url_validation() {

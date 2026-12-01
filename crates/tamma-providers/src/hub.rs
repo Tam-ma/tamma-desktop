@@ -387,6 +387,7 @@ impl RouteSpec {
             task_type: self.task_type.clone(),
             phase: self.phase.clone(),
             long_task: false,
+            work_id: self.workflow_id.clone(),
         }
     }
 }
@@ -491,6 +492,7 @@ fn turn_request(spec: &TurnSpec) -> RoutingRequest {
         task_type: spec.task_type.clone(),
         phase: spec.phase.clone(),
         long_task: spec.long_task,
+        work_id: Some(spec.workflow_id.clone()),
     }
 }
 
@@ -2806,14 +2808,22 @@ impl ProviderHub {
             let v = self.probe(&account)?;
             // The read turned out to be unsupported: fall through to the next way to check.
             if v["usage"]["probe_supported"] != false {
+                // A read that could not be made (network, sign-in, another check in flight)
+                // says nothing about the limit.
+                let unreadable = v["applied"].is_null()
+                    || matches!(
+                        v["usage"]["unavailable"]["reason"].as_str(),
+                        Some("probe_failed" | "auth_required")
+                    );
                 let out = v["usage"]["limits"]["state"] == "out";
                 return Ok(json!({
-                    "status": if out { "still_out" } else { "back" },
+                    "status": if unreadable { "failed" } else if out { "still_out" } else { "back" },
                     "method": "usage_read",
                     "limits": v["usage"]["limits"],
                 }));
             }
         }
+        let probe_id = format!("limits-try-{}", inst.instance_id.fold_key());
         let http = matches!(
             inst.driver.family(),
             crate::ids::DriverFamily::ApiKey | crate::ids::DriverFamily::LocalInference
@@ -2841,8 +2851,12 @@ impl ProviderHub {
                 self.save(inner)?;
                 return Ok(json!({"status": "back", "method": "not_blocked"}));
             };
-            // The next piece of work may try this account once (routing's recovery trial).
-            block.manual_pass = true;
+            // A CLI or agent tool: the caller picks the waiting work and grants it the pass
+            // ([`ProviderHub::grant_try_pass`]). An API account: the pass is for this check
+            // only, so no other turn can take it.
+            if http {
+                block.manual_pass_for = Some(probe_id.clone());
+            }
             self.save(inner)?;
         }
         if !http {
@@ -2850,7 +2864,7 @@ impl ProviderHub {
         }
         // An API account: one tiny request, governed and recorded like any turn.
         let mut spec: TurnSpec = serde_json::from_value(json!({
-            "workflow_id": format!("limits-try-{}", inst.instance_id.fold_key()),
+            "workflow_id": probe_id,
             "input": "This is a quick availability check. Reply with the single word: ok",
             "task": "Availability check",
             "max_output_tokens": 16,
@@ -2869,7 +2883,9 @@ impl ProviderHub {
             let current = inner.state.registry.live(&account)?.clone();
             let u = inner.state.usage_mut(&current);
             if let Some(b) = u.hard_block.as_mut() {
-                b.manual_pass = false;
+                if b.manual_pass_for.as_deref() == Some(probe_id.as_str()) {
+                    b.manual_pass_for = None;
+                }
             }
             let limits = crate::limits::status(u, &current.plan_limits, now);
             self.save(inner)?;
@@ -2888,6 +2904,20 @@ impl ProviderHub {
             Ok(_) => None,
         };
         Ok(json!({"status": status, "method": "small_request", "limits": limits, "reason": reason}))
+    }
+
+    /// Try again on a CLI or agent tool: lets ONE turn of `work` (a run's workflow id or a
+    /// thread id; `None` = whichever task comes next) through this out-of-usage account. The
+    /// pass is spent when that turn is sent.
+    pub fn grant_try_pass(&self, id: &str, work: Option<&str>) -> Result<(), HubError> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let current = inner.state.registry.live(id)?.clone();
+        if let Some(b) = inner.state.usage_mut(&current).hard_block.as_mut() {
+            b.manual_pass_for = Some(work.unwrap_or(crate::usage::ANY_WORK).to_owned());
+            self.save(inner)?;
+        }
+        Ok(())
     }
 
     /// Whether work waiting on these accounts (a suspension's `waiting_on`) may try again now:
@@ -4140,7 +4170,7 @@ impl ProviderHub {
                     if let Some(b) = inner.state.usage_mut(&inst).hard_block.as_mut() {
                         b.recovery_trial_used = true;
                         b.last_trial_ms = Some(now);
-                        b.manual_pass = false;
+                        b.manual_pass_for = None;
                     }
                 }
                 // A review starts a fresh session: it never resumes or is handed the author's

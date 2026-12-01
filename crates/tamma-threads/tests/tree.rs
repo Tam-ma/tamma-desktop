@@ -986,3 +986,40 @@ fn try_again_picks_the_oldest_thread_waiting_on_the_account_and_shows_only_limit
     assert_eq!(row["waiting_on"], json!([]), "{row}");
     assert_eq!(t.oldest_waiting_on("claude-work").unwrap(), None);
 }
+
+#[test]
+fn try_again_skips_a_thread_its_rules_now_stop_and_never_resumes_a_cancelled_one() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let first = planner(&fx, &t);
+    out_until(&fx, &t, &first, now_ms() + 3_600_000);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = planner(&fx, &t);
+    out_until(&fx, &t, &second, now_ms() + 3_600_000);
+
+    // Cancelled: never resumed, and no longer listed as waiting.
+    ok(
+        &t,
+        "thread.cancel",
+        json!({"thread_id": first, "reason": "not needed"}),
+    );
+    assert!(!t.resume_one(&first).unwrap());
+    let waiting: Vec<String> = t
+        .waiting_on("claude-work")
+        .unwrap()
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    assert_eq!(waiting, vec![second.clone()]);
+
+    // The rules now stop planners: Try again says why on the thread instead of running it.
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.planner"]}),
+    );
+    assert!(!t.resume_one(&second).unwrap());
+    let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["threadId"], second);
+}

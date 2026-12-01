@@ -9,7 +9,7 @@
   import { usage } from "../../stores/usage.svelte";
   import type { WorkflowRunState } from "../../ipc/types";
   import TryAgainButton from "../usage/TryAgainButton.svelte";
-  import { limitsWaitText, plainDecisionTitle } from "../../stores/projection";
+  import { limitsWaitNow, limitsWaitText, plainDecisionTitle } from "../../stores/projection";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
@@ -31,17 +31,8 @@
       const a = usage.accounts.find((x) => x.id === id && x.checkEnabled !== false && x.status !== "removed");
       return a ? [{ id, label: a.label }] : [];
     });
-  /** The wait as it stands now: a Try again or re-check may have learned a reset time. */
-  const liveWait = (w: LimitsWait): LimitsWait => {
-    const limits = (w.accountIds ?? []).map((id) => usage.accounts.find((x) => x.id === id)?.limit).filter((l) => l != null);
-    if (!limits.length) return w;
-    const times = limits.map((l) => l!.resetsAt).filter((t): t is number => t !== null);
-    return {
-      ...w,
-      resumesAt: w.resumesAt ?? (times.length ? Math.min(...times) : null),
-      canAutoCheck: limits.some((l) => l!.canAutoCheck !== false || l!.resetsAt !== null),
-    };
-  };
+  /** The wait as it stands now: the accounts' live limits win over what the event said. */
+  const liveWait = (w: LimitsWait): LimitsWait => limitsWaitNow(w, usage.accounts);
   let actionText = $state("");
   let busy = $state(false);
   async function openAction() {

@@ -1708,13 +1708,14 @@ impl Workflows {
         let now = self.now();
         self.tx(|tx| {
             let cur = load_workflow(tx, id)?;
+            let wait_generation = cur
+                .escalation
+                .as_ref()
+                .and_then(|e| e.get("limits"))
+                .map(|l| l["generation"].as_i64());
             if cur.status != "waiting"
                 || cur.generation != generation
-                || cur
-                    .escalation
-                    .as_ref()
-                    .and_then(|e| e.get("limits"))
-                    .is_none()
+                || wait_generation != Some(Some(cur.generation))
             {
                 return Ok(false);
             }
@@ -1730,22 +1731,26 @@ impl Workflows {
         })
     }
 
-    /// The run that has waited longest on `account`'s limits: `(since_ms, workflow_id)`.
-    pub fn oldest_limits_wait_on(&self, account: &str) -> Result<Option<(i64, String)>> {
-        let rows: Vec<(String, String)> = self.read(|c| {
+    /// Runs waiting on `account`'s limits, longest-waiting first: `(since_ms, workflow_id)`.
+    pub fn limits_waits_on(&self, account: &str) -> Result<Vec<(i64, String)>> {
+        let rows: Vec<(String, i64, String)> = self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT workflow_id, escalation FROM workflows
+                "SELECT workflow_id, generation, escalation FROM workflows
                  WHERE status = 'waiting' AND json_extract(escalation, '$.limits') IS NOT NULL",
             )?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
-        Ok(rows
+        let mut out: Vec<(i64, String)> = rows
             .into_iter()
-            .filter_map(|(id, esc)| {
+            .filter_map(|(id, generation, esc)| {
                 let limits = serde_json::from_str::<Value>(&esc).ok()?["limits"].clone();
+                // A wait from an older generation of the run is not this run's wait.
+                if limits["generation"].as_i64() != Some(generation) {
+                    return None;
+                }
                 let waits_on = limits["accounts"].as_array()?.iter().any(|a| {
                     a["id"]
                         .as_str()
@@ -1753,7 +1758,14 @@ impl Workflows {
                 });
                 waits_on.then(|| (limits["since_ms"].as_i64().unwrap_or(i64::MAX), id))
             })
-            .min())
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// The run that has waited longest on `account`'s limits.
+    pub fn oldest_limits_wait_on(&self, account: &str) -> Result<Option<(i64, String)>> {
+        Ok(self.limits_waits_on(account)?.into_iter().next())
     }
 
     /// Try again with the person's own work: releases this one run's limits wait (the hub has

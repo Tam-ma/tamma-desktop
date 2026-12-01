@@ -1341,25 +1341,7 @@ impl Threads {
                 continue;
             }
             if let Err(why) = self.resume_allowed(&thread_id)? {
-                self.tx(|tx| {
-                    let mut row = load_thread(tx, &thread_id)?;
-                    let note = clip(&format!("waiting: {why}"), 300);
-                    if row.last_error.as_deref() != Some(note.as_str()) {
-                        row.last_error = Some(note.clone());
-                        tx.execute(
-                            "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
-                            params![row.thread_id, note],
-                        )?;
-                        ev(
-                            "THREAD.RESUME.BLOCKED",
-                            json!({"threadId": row.thread_id, "reason": why}),
-                        )
-                        .tag("threadId", &row.thread_id)
-                        .tag("projectId", &row.project_id)
-                        .emit(tx)?;
-                    }
-                    Ok(())
-                })?;
+                self.note_resume_blocked(&thread_id, why)?;
                 continue;
             }
             self.kick(&thread_id);
@@ -1368,8 +1350,36 @@ impl Threads {
         Ok(resumed)
     }
 
+    /// A parked thread may not resume on its own any more: say why on the thread, once.
+    fn note_resume_blocked(&self, thread_id: &str, why: &str) -> Result<()> {
+        self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            let note = clip(&format!("waiting: {why}"), 300);
+            if row.last_error.as_deref() != Some(note.as_str()) {
+                row.last_error = Some(note.clone());
+                tx.execute(
+                    "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
+                    params![row.thread_id, note],
+                )?;
+                ev(
+                    "THREAD.RESUME.BLOCKED",
+                    json!({"threadId": row.thread_id, "reason": why}),
+                )
+                .tag("threadId", &row.thread_id)
+                .tag("projectId", &row.project_id)
+                .emit(tx)?;
+            }
+            Ok(())
+        })
+    }
+
     /// The thread that has waited longest on `account`'s limits: `(finished_ms, thread_id)`.
     pub fn oldest_waiting_on(&self, account: &str) -> Result<Option<(i64, String)>> {
+        Ok(self.waiting_on(account)?.into_iter().next())
+    }
+
+    /// Threads waiting on `account`'s limits, longest-waiting first: `(finished_ms, thread_id)`.
+    pub fn waiting_on(&self, account: &str) -> Result<Vec<(i64, String)>> {
         let rows: Vec<(String, Option<String>, Option<i64>)> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT t.thread_id, a.output,
@@ -1396,13 +1406,22 @@ impl Threads {
                     .any(|a| a.as_str().is_some_and(|i| i.eq_ignore_ascii_case(account)));
                 waits_on.then(|| (at.unwrap_or(i64::MAX), id))
             })
-            .min())
+            .collect::<Vec<_>>())
+        .map(|mut v| {
+            v.sort();
+            v
+        })
     }
 
     /// Try again with the person's own work: resumes this one thread if its rules still let it
     /// run on its own (else it stays parked and says why). Returns whether it was resumed.
     pub fn resume_one(&self, thread_id: &str) -> Result<bool> {
-        if self.resume_allowed(thread_id)?.is_err() {
+        let row = self.read(|c| load_thread(c, thread_id))?;
+        if row.work_state != "idle" || row.cancel_fenced {
+            return Ok(false);
+        }
+        if let Err(why) = self.resume_allowed(thread_id)? {
+            self.note_resume_blocked(thread_id, why)?;
             return Ok(false);
         }
         self.kick(thread_id);
