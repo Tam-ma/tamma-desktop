@@ -106,6 +106,9 @@
         </tbody>
       </table>
     </div>
+    {#if result.total.unpricedModels.length > 0}
+      <p class="px-3 pt-1 text-2xs text-warn" data-testid="turn-costs-unpriced">{i18n.t("turnCosts.unpriced", { models: result.total.unpricedModels.join(", ") })}</p>
+    {/if}
     {#if result.priceTableVersion}
       <p class="px-3 pb-3 pt-1 text-2xs text-faint">{i18n.t("turnCosts.priceTable", { version: result.priceTableVersion })}</p>
     {/if}

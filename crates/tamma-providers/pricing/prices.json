@@ -1,60 +1,58 @@
 {
-  "version": "2026-12-01.1",
-  "note": "Public pay-as-you-go API list prices in USD per million tokens, used to show what subscription turns would cost at API rates. A null price means that kind of token is not billed separately for the model. Never edit a released version in place: add a new version so past records keep the prices they were stored with.",
+  "version": "2026-12-01.2",
+  "note": "Public pay-as-you-go API list prices in USD per million tokens, used to show what subscription turns would cost at API rates. A null price means that kind of token is not billed separately for the model. 'derived' lists prices computed from the input price (cache read 0.1x, 5-minute cache write 1.25x) rather than published. 'long_context' prices apply when one turn's prompt exceeds 'above_prompt_tokens'. Models without a published price are deliberately absent: their turns are recorded as estimated with reason price_unknown. Never edit a released version in place: add a new version so past records keep the prices they were stored with.",
   "models": [
-    {"provider": "anthropic", "model": "claude-opus-4-5", "aliases": ["opus"], "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25},
+    {"provider": "anthropic", "model": "claude-fable-5-2", "aliases": [ "fable" ], "input": 8, "output": 40, "cache_read": 0.2, "cache_write": 10},
+    {"provider": "anthropic", "model": "claude-fable-5-1", "input": 10, "output": 50, "cache_read": 1.0, "cache_write": 12.5, "derived": [ "cache_read", "cache_write" ]},
+    {"provider": "anthropic", "model": "claude-fable-5", "input": 10, "output": 50, "cache_read": 1.0, "cache_write": 12.5, "derived": [ "cache_read", "cache_write" ]},
+    {"provider": "anthropic", "model": "claude-opus-5-5", "aliases": [ "opus" ], "input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5},
+    {"provider": "anthropic", "model": "claude-opus-5", "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25, "derived": [ "cache_read", "cache_write" ]},
+    {"provider": "anthropic", "model": "claude-sonnet-5-5", "aliases": [ "sonnet" ], "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5},
+    {"provider": "anthropic", "model": "claude-sonnet-5", "input": 2, "output": 10, "cache_read": 0.2, "cache_write": 2.5, "derived": [ "cache_read", "cache_write" ]},
+    {"provider": "anthropic", "model": "claude-haiku-5-5", "aliases": [ "haiku" ], "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125, "derived": [ "cache_read", "cache_write" ], "long_context": { "above_prompt_tokens": 100000, "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write": 0.625}
+    },
+    {"provider": "anthropic", "model": "claude-opus-4-8", "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25, "derived": [ "cache_read", "cache_write" ]},
+    {"provider": "anthropic", "model": "claude-opus-4-7", "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25, "derived": [ "cache_read", "cache_write" ]},
+    {"provider": "anthropic", "model": "claude-opus-4-6", "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25, "derived": [ "cache_read", "cache_write" ]},
+    {"provider": "anthropic", "model": "claude-sonnet-4-6", "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75, "derived": [ "cache_read", "cache_write" ]},
+    {"provider": "anthropic", "model": "claude-opus-4-5", "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25},
     {"provider": "anthropic", "model": "claude-opus-4-1", "input": 15, "output": 75, "cache_read": 1.5, "cache_write": 18.75},
-    {"provider": "anthropic", "model": "claude-opus-4", "aliases": ["claude-opus-4-0"], "input": 15, "output": 75, "cache_read": 1.5, "cache_write": 18.75},
-    {"provider": "anthropic", "model": "claude-sonnet-4-5", "aliases": ["sonnet"], "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75},
-    {"provider": "anthropic", "model": "claude-sonnet-4", "aliases": ["claude-sonnet-4-0"], "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75},
+    {"provider": "anthropic", "model": "claude-opus-4", "aliases": [ "claude-opus-4-0" ], "input": 15, "output": 75, "cache_read": 1.5, "cache_write": 18.75},
+    {"provider": "anthropic", "model": "claude-sonnet-4-5", "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75},
+    {"provider": "anthropic", "model": "claude-sonnet-4", "aliases": [ "claude-sonnet-4-0" ], "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75},
     {"provider": "anthropic", "model": "claude-3-7-sonnet", "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75},
-    {"provider": "anthropic", "model": "claude-haiku-4-5", "aliases": ["haiku"], "input": 1, "output": 5, "cache_read": 0.1, "cache_write": 1.25},
+    {"provider": "anthropic", "model": "claude-haiku-4-5", "input": 1, "output": 5, "cache_read": 0.1, "cache_write": 1.25},
     {"provider": "anthropic", "model": "claude-3-5-haiku", "input": 0.8, "output": 4, "cache_read": 0.08, "cache_write": 1},
-
     {"provider": "openai", "model": "gpt-5.2", "input": 1.75, "output": 14, "cache_read": 0.175, "cache_write": null},
-    {"provider": "openai", "model": "gpt-5.1", "aliases": ["gpt-5.1-codex", "gpt-5.1-codex-max"], "input": 1.25, "output": 10, "cache_read": 0.125, "cache_write": null},
-    {"provider": "openai", "model": "gpt-5", "aliases": ["gpt-5-codex"], "input": 1.25, "output": 10, "cache_read": 0.125, "cache_write": null},
-    {"provider": "openai", "model": "gpt-5-mini", "aliases": ["gpt-5.1-codex-mini", "codex-mini-latest"], "input": 0.25, "output": 2, "cache_read": 0.025, "cache_write": null},
+    {"provider": "openai", "model": "gpt-5.1", "aliases": [ "gpt-5.1-codex", "gpt-5.1-codex-max" ], "input": 1.25, "output": 10, "cache_read": 0.125, "cache_write": null},
+    {"provider": "openai", "model": "gpt-5", "aliases": [ "gpt-5-codex" ], "input": 1.25, "output": 10, "cache_read": 0.125, "cache_write": null},
+    {"provider": "openai", "model": "gpt-5-mini", "aliases": [ "gpt-5.1-codex-mini", "codex-mini-latest" ], "input": 0.25, "output": 2, "cache_read": 0.025, "cache_write": null},
     {"provider": "openai", "model": "gpt-5-nano", "input": 0.05, "output": 0.4, "cache_read": 0.005, "cache_write": null},
     {"provider": "openai", "model": "gpt-4.1", "input": 2, "output": 8, "cache_read": 0.5, "cache_write": null},
     {"provider": "openai", "model": "gpt-4.1-mini", "input": 0.4, "output": 1.6, "cache_read": 0.1, "cache_write": null},
     {"provider": "openai", "model": "o3", "input": 2, "output": 8, "cache_read": 0.5, "cache_write": null},
     {"provider": "openai", "model": "o4-mini", "input": 1.1, "output": 4.4, "cache_read": 0.275, "cache_write": null},
-
-    {"provider": "google", "model": "gemini-3-pro-preview", "aliases": ["gemini-3-pro"], "input": 2, "output": 12, "cache_read": 0.2, "cache_write": null},
+    {"provider": "google", "model": "gemini-3-pro-preview", "aliases": [ "gemini-3-pro" ], "input": 2, "output": 12, "cache_read": 0.2, "cache_write": null},
     {"provider": "google", "model": "gemini-2.5-pro", "input": 1.25, "output": 10, "cache_read": 0.125, "cache_write": null},
     {"provider": "google", "model": "gemini-2.5-flash", "input": 0.3, "output": 2.5, "cache_read": 0.03, "cache_write": null},
     {"provider": "google", "model": "gemini-2.5-flash-lite", "input": 0.1, "output": 0.4, "cache_read": 0.01, "cache_write": null},
-
     {"provider": "moonshot", "model": "kimi-k2-thinking", "input": 0.6, "output": 2.5, "cache_read": 0.15, "cache_write": null},
-    {"provider": "moonshot", "model": "kimi-k2-turbo-preview", "aliases": ["kimi-k2-turbo"], "input": 1.15, "output": 8, "cache_read": 0.15, "cache_write": null},
-    {"provider": "moonshot", "model": "kimi-k2", "aliases": ["kimi-k2-0905-preview", "kimi-k2-0711-preview"], "input": 0.6, "output": 2.5, "cache_read": 0.15, "cache_write": null},
-
+    {"provider": "moonshot", "model": "kimi-k2-turbo-preview", "aliases": [ "kimi-k2-turbo" ], "input": 1.15, "output": 8, "cache_read": 0.15, "cache_write": null},
+    {"provider": "moonshot", "model": "kimi-k2", "aliases": [ "kimi-k2-0905-preview", "kimi-k2-0711-preview" ], "input": 0.6, "output": 2.5, "cache_read": 0.15, "cache_write": null},
     {"provider": "zhipu", "model": "glm-4.6", "input": 0.6, "output": 2.2, "cache_read": 0.11, "cache_write": null},
     {"provider": "zhipu", "model": "glm-4.5", "input": 0.6, "output": 2.2, "cache_read": 0.11, "cache_write": null},
     {"provider": "zhipu", "model": "glm-4.5-air", "input": 0.2, "output": 1.1, "cache_read": 0.03, "cache_write": null},
-
     {"provider": "xai", "model": "grok-code-fast-1", "input": 0.2, "output": 1.5, "cache_read": 0.02, "cache_write": null},
     {"provider": "xai", "model": "grok-4", "input": 3, "output": 15, "cache_read": 0.75, "cache_write": null},
-
-    {"provider": "deepseek", "model": "deepseek-chat", "aliases": ["deepseek-v3.2"], "input": 0.28, "output": 0.42, "cache_read": 0.028, "cache_write": null},
+    {"provider": "deepseek", "model": "deepseek-chat", "aliases": [ "deepseek-v3.2" ], "input": 0.28, "output": 0.42, "cache_read": 0.028, "cache_write": null},
     {"provider": "deepseek", "model": "deepseek-reasoner", "input": 0.28, "output": 0.42, "cache_read": 0.028, "cache_write": null},
-
     {"provider": "typesafe", "model": "jev", "input": 0.042, "output": null, "cache_read": null, "cache_write": null}
   ],
   "families": [
-    {"prefix": "claude-opus", "model": "claude-opus-4-5"},
-    {"prefix": "claude-sonnet", "model": "claude-sonnet-4-5"},
-    {"prefix": "claude-haiku", "model": "claude-haiku-4-5"},
-    {"prefix": "gpt-5", "model": "gpt-5.1"},
-    {"prefix": "gemini-3", "model": "gemini-3-pro-preview"},
-    {"prefix": "gemini-2.5-pro", "model": "gemini-2.5-pro"},
-    {"prefix": "gemini-2.5-flash", "model": "gemini-2.5-flash"},
-    {"prefix": "kimi", "model": "kimi-k2"},
-    {"prefix": "k2", "model": "kimi-k2"},
-    {"prefix": "k3", "model": "kimi-k2-thinking"},
-    {"prefix": "glm", "model": "glm-4.6"},
-    {"prefix": "grok", "model": "grok-4"},
-    {"prefix": "jev", "model": "jev", "exact": true}
+    {
+      "prefix": "jev",
+      "model": "jev",
+      "exact": true
+    }
   ]
 }

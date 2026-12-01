@@ -28,6 +28,9 @@ export interface TurnTotals {
   listPriceTurns: number;
   estimatedTurns: number;
   notReportedTurns: number;
+  /** Turns whose model has no price in the table yet (their cost is left out). */
+  priceUnknownTurns: number;
+  unpricedModels: string[];
   durationMs: number;
   priceTableVersions: string[];
 }
@@ -69,6 +72,8 @@ function totals(raw: unknown): TurnTotals {
     listPriceTurns: n(o["list_price_turns"]),
     estimatedTurns: n(o["estimated_turns"]),
     notReportedTurns: n(o["not_reported_turns"]),
+    priceUnknownTurns: n(o["price_unknown_turns"]),
+    unpricedModels: arr(o["unpriced_models"]).filter((v): v is string => typeof v === "string"),
     durationMs: n(o["duration_ms"]),
     priceTableVersions: arr(o["price_table_versions"]).filter((v): v is string => typeof v === "string"),
   };

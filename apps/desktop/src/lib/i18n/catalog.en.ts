@@ -810,6 +810,8 @@ export const en = {
   "runCost.turns": "{count} turns",
   "runCost.someMissing": "Some turns didn't report usage, so the total may be low.",
   "runCost.estimated": "Some prices are estimates.",
+  "runCost.priceUnknown": "Some models have no published price yet, so their turns are left out of the cost.",
+  "turnCosts.unpriced": "No price yet for: {models}. Their turns are counted but not costed.",
   "runCost.none": "No usage recorded for this run yet.",
   "runCost.label": "Usage for this run",
   "turnCosts.title": "Cost by turn",

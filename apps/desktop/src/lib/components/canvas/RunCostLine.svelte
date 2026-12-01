@@ -53,6 +53,9 @@
           {/each}
         </ul>
       {/if}
+      {#if result.total.priceUnknownTurns > 0}
+        <p class="text-2xs text-faint" data-testid="run-cost-unpriced">{i18n.t("runCost.priceUnknown")}</p>
+      {/if}
       {#if hasUnreported(result.total)}
         <p class="text-2xs text-faint" data-testid="run-cost-unreported">{i18n.t("runCost.someMissing")}</p>
       {:else if result.total.estimatedTurns > 0}

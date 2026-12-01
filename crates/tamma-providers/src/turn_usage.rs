@@ -108,11 +108,13 @@ impl TurnTokens {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostBasis {
-    /// Every billed token kind was reported and the model has an exact list price.
+    /// Every billed token kind was reported and the model has an exact, published list price.
     ListPrice,
-    /// The price is a family fallback, or some billed token kinds were not reported.
+    /// Not a plain list price: the model's price is unknown (no cost is stored), a family
+    /// price, a derived price, a possible long-context tier, or unreported billed tokens.
+    /// [`TurnUsageRecord::cost_notes`] says which.
     Estimated,
-    /// No price for the model, or no billed token counts at all.
+    /// The tool reported no billed token counts at all.
     NotReported,
 }
 
@@ -186,6 +188,9 @@ pub struct TurnUsageRecord {
     /// What the tool itself said the turn cost, when it says.
     #[serde(default)]
     pub provider_reported_cost_usd: Option<String>,
+    /// Why the cost is not a plain list price (see [`cost_note`]); empty for a list price.
+    #[serde(default)]
+    pub cost_notes: Vec<String>,
 }
 
 /// Facts about one finished turn, before pricing.
@@ -276,11 +281,38 @@ fn part(tokens: u64, usd_per_mtok: f64) -> Option<i128> {
     Some((num + 999_999).div_euclid(1_000_000))
 }
 
-/// Prices one turn with `pricing` (see [`CostBasis`] for the rules).
+/// Why a cost is not a plain list price (stored with the record).
+pub mod cost_note {
+    /// No published price for the model in the table in force.
+    pub const PRICE_UNKNOWN: &str = "price_unknown";
+    /// The price came from a model family, not the exact model.
+    pub const FAMILY_PRICE: &str = "family_price";
+    /// Some billed token kinds were not reported.
+    pub const TOKENS_MISSING: &str = "tokens_missing";
+    /// The tool reported no billed token counts at all.
+    pub const TOKENS_NOT_REPORTED: &str = "tokens_not_reported";
+    /// A price used for tokens this turn is derived, not published.
+    pub const DERIVED_PRICE: &str = "derived_price";
+    /// The prompt may have crossed the model's long-context price tier; the standard price was
+    /// used because per-request prompt sizes are not known.
+    pub const LONG_CONTEXT_POSSIBLE: &str = "long_context_possible";
+}
+
+/// Prices one turn with `pricing` (see [`CostBasis`] and [`cost_note`] for the rules).
 pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
     let resolved = pricing.resolve(&f.model);
+    let mut notes: Vec<String> = Vec::new();
     let (cost, basis, prices) = match &resolved {
-        None => (None, CostBasis::NotReported, UnitPrices::default()),
+        None => {
+            notes.push(cost_note::PRICE_UNKNOWN.into());
+            let basis = if f.tokens.any_reported() {
+                CostBasis::Estimated
+            } else {
+                notes.push(cost_note::TOKENS_NOT_REPORTED.into());
+                CostBasis::NotReported
+            };
+            (None, basis, UnitPrices::default())
+        }
         Some(r) => {
             let p = r.prices;
             let output = match (f.tokens.output.0, f.tokens.reasoning.0) {
@@ -288,20 +320,22 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
                 (o, x) => o.or(x),
             };
             let kinds = [
-                (f.tokens.input.0, p.input),
-                (output, p.output),
-                (f.tokens.cache_read.0, p.cache_read),
-                (f.tokens.cache_write.0, p.cache_write),
+                ("input", f.tokens.input.0, p.input),
+                ("output", output, p.output),
+                ("cache_read", f.tokens.cache_read.0, p.cache_read),
+                ("cache_write", f.tokens.cache_write.0, p.cache_write),
             ];
             let mut total: i128 = 0;
             let mut counted = false;
             let mut missing = false;
             let mut overflow = false;
-            for (tokens, price) in kinds {
+            let mut derived_used = false;
+            for (kind, tokens, price) in kinds {
                 let Some(price) = price else { continue };
                 match tokens {
                     Some(n) => {
                         counted = true;
+                        derived_used |= n > 0 && r.derived.iter().any(|d| d == kind);
                         match part(n, price).and_then(|v| total.checked_add(v)) {
                             Some(t) => total = t,
                             None => overflow = true,
@@ -310,12 +344,33 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
                     None => missing = true,
                 }
             }
+            let prompt = [f.tokens.input, f.tokens.cache_read, f.tokens.cache_write]
+                .iter()
+                .filter_map(|t| t.0)
+                .fold(0u64, u64::saturating_add);
+            if !r.exact {
+                notes.push(cost_note::FAMILY_PRICE.into());
+            }
+            if missing {
+                notes.push(cost_note::TOKENS_MISSING.into());
+            }
+            if derived_used {
+                notes.push(cost_note::DERIVED_PRICE.into());
+            }
+            if r.long_context
+                .is_some_and(|lc| prompt > lc.above_prompt_tokens)
+            {
+                notes.push(cost_note::LONG_CONTEXT_POSSIBLE.into());
+            }
             let cost = (counted && !overflow)
                 .then(|| Micros::try_from(total).ok())
                 .flatten();
             let basis = match cost {
-                None => CostBasis::NotReported,
-                Some(_) if r.exact && !missing => CostBasis::ListPrice,
+                None => {
+                    notes.push(cost_note::TOKENS_NOT_REPORTED.into());
+                    CostBasis::NotReported
+                }
+                Some(_) if notes.is_empty() => CostBasis::ListPrice,
                 Some(_) => CostBasis::Estimated,
             };
             (cost, basis, p)
@@ -343,6 +398,7 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
         price_table_version: pricing.version().to_owned(),
         price_source: resolved.as_ref().map(|r| r.source),
         price_model: resolved.map(|r| r.model),
+        cost_notes: notes,
         unit_prices_per_mtok: prices,
         provider_reported_cost_usd: f.provider_reported_cost_micros.map(format_usd),
     }
@@ -429,6 +485,12 @@ pub struct Totals {
     pub list_price_turns: u64,
     pub estimated_turns: u64,
     pub not_reported_turns: u64,
+    /// Turns whose model had no price in the table in force (no cost was added for them).
+    #[serde(default)]
+    pub price_unknown_turns: u64,
+    /// Those models' ids (sorted, at most 32), so the table can be filled in.
+    #[serde(default)]
+    pub unpriced_models: Vec<String>,
     pub duration_ms: u64,
     /// Price-table versions the summed records were priced with.
     pub price_table_versions: Vec<String>,
@@ -464,6 +526,13 @@ impl Totals {
             CostBasis::ListPrice => self.list_price_turns += 1,
             CostBasis::Estimated => self.estimated_turns += 1,
             CostBasis::NotReported => self.not_reported_turns += 1,
+        }
+        if r.cost_notes.iter().any(|n| n == cost_note::PRICE_UNKNOWN) {
+            self.price_unknown_turns += 1;
+            if self.unpriced_models.len() < 32 && !self.unpriced_models.contains(&r.model) {
+                self.unpriced_models.push(r.model.clone());
+                self.unpriced_models.sort();
+            }
         }
         self.duration_ms = self.duration_ms.saturating_add(r.duration_ms.unwrap_or(0));
         if !self.price_table_versions.contains(&r.price_table_version) {
@@ -657,6 +726,7 @@ mod tests {
             CostBasis::Estimated,
             "missing tokens → estimated"
         );
+        assert!(r.cost_notes.contains(&cost_note::TOKENS_MISSING.to_owned()));
         let nothing = TurnTokens::from_usage(&TokenUsage::default(), None);
         assert!(!nothing.any_reported());
         let r = price_turn(
@@ -683,14 +753,94 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_family_models() {
+    fn unknown_prices_are_estimated_with_a_reason_and_listed() {
         let p = Pricing::shipped();
-        let r = price_turn(&p, facts("t", "qa", "mystery-1", full(10, 10, 0, 0)));
+        // Models this user runs that have no published price in the table: never guessed.
+        let recs: Vec<TurnUsageRecord> = [
+            "gpt-6.2-astra",
+            "gemini-4-neon",
+            "kimi-code/k3.1-pro",
+            "glm-5.1",
+            "claude-opus-9",
+        ]
+        .iter()
+        .map(|m| price_turn(&p, facts(m, "qa", m, full(10, 10, 0, 0))))
+        .collect();
+        for r in &recs {
+            assert_eq!(r.cost_basis, CostBasis::Estimated, "{}", r.model);
+            assert_eq!(r.cost_notes, vec![cost_note::PRICE_UNKNOWN.to_owned()]);
+            assert_eq!(r.equivalent_cost_micros, None, "no guessed cost");
+            assert_eq!(r.price_model, None);
+        }
+        let s = summarize(&recs, &TotalsFilter::default(), &[]);
+        assert_eq!(s.total.price_unknown_turns, 5);
+        assert_eq!(s.total.equivalent_cost_micros, 0);
+        assert!(s
+            .total
+            .unpriced_models
+            .contains(&"gpt-6.2-astra".to_owned()));
+        // Unknown price and nothing reported: not reported.
+        let r = price_turn(&p, facts("t", "qa", "mystery-1", TurnTokens::default()));
         assert_eq!(r.cost_basis, CostBasis::NotReported);
-        assert_eq!(r.price_model, None);
-        let r = price_turn(&p, facts("t", "qa", "claude-opus-9", full(10, 10, 0, 0)));
+    }
+
+    #[test]
+    fn current_claude_prices_derived_cache_and_long_context() {
+        let p = Pricing::shipped();
+        let r = price_turn(
+            &p,
+            facts(
+                "t",
+                "qa",
+                "claude-opus-5-5",
+                full(1_000_000, 1_000_000, 1_000_000, 1_000_000),
+            ),
+        );
+        assert_eq!(
+            r.equivalent_cost_micros,
+            Some(4_000_000 + 20_000_000 + 200_000 + 5_000_000)
+        );
+        assert_eq!(r.cost_basis, CostBasis::ListPrice);
+        let r = price_turn(
+            &p,
+            facts(
+                "t",
+                "qa",
+                "claude-fable-5-2",
+                full(1_000_000, 1_000_000, 0, 0),
+            ),
+        );
+        assert_eq!(r.equivalent_cost_micros, Some(48_000_000));
+        // Haiku 5.5: cache prices are derived, so a turn that used the cache is an estimate.
+        let r = price_turn(
+            &p,
+            facts(
+                "t",
+                "qa",
+                "claude-haiku-5-5",
+                full(50_000, 1_000, 10_000, 0),
+            ),
+        );
         assert_eq!(r.cost_basis, CostBasis::Estimated);
-        assert_eq!(r.price_model.as_deref(), Some("claude-opus-4-5"));
+        assert_eq!(r.cost_notes, vec![cost_note::DERIVED_PRICE.to_owned()]);
+        let r = price_turn(
+            &p,
+            facts("t", "qa", "claude-haiku-5-5", full(50_000, 1_000, 0, 0)),
+        );
+        assert_eq!(
+            r.cost_basis,
+            CostBasis::ListPrice,
+            "no cache tokens, published prices only"
+        );
+        // Over 100K prompt tokens in a turn: the long tier may apply → estimated.
+        let r = price_turn(
+            &p,
+            facts("t", "qa", "claude-haiku-5-5", full(150_000, 1_000, 0, 0)),
+        );
+        assert_eq!(r.cost_basis, CostBasis::Estimated);
+        assert!(r
+            .cost_notes
+            .contains(&cost_note::LONG_CONTEXT_POSSIBLE.to_owned()));
     }
 
     #[test]
@@ -793,6 +943,32 @@ mod tests {
         assert_eq!(
             resolve_model(None, "", None, &[], "claude"),
             ("claude-default".into(), ModelSource::Unresolved)
+        );
+        // Claude Code's `opus` / `sonnet` alias, when the catalog lists several generations,
+        // stays the alias, which the price table maps to the current generation.
+        let gens = vec![
+            "claude-opus-4-5".to_owned(),
+            "claude-opus-5-5".to_owned(),
+            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
+        ];
+        let (m, _) = resolve_model(None, "opus", Some("opus"), &gens, "claude");
+        assert_eq!(m, "opus");
+        let p = Pricing::shipped();
+        assert_eq!(p.resolve(&m).unwrap().model, "claude-opus-5-5");
+        let (m, _) = resolve_model(None, "", Some("sonnet"), &gens, "claude");
+        assert_eq!(p.resolve(&m).unwrap().model, "claude-sonnet-5-5");
+        // The CLI-reported id always wins over an alias.
+        let (m, src) = resolve_model(
+            Some("claude-opus-4-8"),
+            "opus",
+            Some("opus"),
+            &gens,
+            "claude",
+        );
+        assert_eq!(
+            (m.as_str(), src),
+            ("claude-opus-4-8", ModelSource::Reported)
         );
         assert_eq!(canonical_role(Some("orc")), "orchestrator");
         assert_eq!(canonical_role(None), "agent");

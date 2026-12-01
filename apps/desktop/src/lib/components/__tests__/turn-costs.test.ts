@@ -102,6 +102,19 @@ describe("run summary beside the stamp", () => {
   });
 });
 
+describe("models without a published price", () => {
+  it("leaves them out of the cost and names them", async () => {
+    const unpriced = { ...row("total", 2, 0), price_unknown_turns: 2, unpriced_models: ["gemini-4-neon", "gpt-6.2-astra"] };
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...totals, total: unpriced } as never);
+    render(TurnCostsSection, { props: { since: null } });
+    const note = await screen.findByTestId("turn-costs-unpriced");
+    expect(note.textContent).toContain("gemini-4-neon, gpt-6.2-astra");
+    cleanup();
+    render(RunCompletionCard, { props: { completion } });
+    expect(await screen.findByTestId("run-cost-unpriced")).toBeTruthy();
+  });
+});
+
 describe("Usage page breakdown", () => {
   it("groups every turn by role and account", async () => {
     vi.spyOn(daemon, "request").mockResolvedValue(totals as never);

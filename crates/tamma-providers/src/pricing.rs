@@ -61,6 +61,21 @@ pub struct ModelPrice {
     pub aliases: Vec<String>,
     #[serde(flatten)]
     pub prices: UnitPrices,
+    /// Kinds whose price is derived from the input price, not published
+    /// (`cache_read`, `cache_write`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived: Vec<String>,
+    /// Higher prices for long prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContext>,
+}
+
+/// A long-prompt price tier: applies to a request whose prompt exceeds `above_prompt_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LongContext {
+    pub above_prompt_tokens: u64,
+    #[serde(flatten)]
+    pub prices: UnitPrices,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +108,9 @@ impl PriceTable {
         }
         for m in &t.models {
             m.prices.validate(&m.model)?;
+            if let Some(lc) = &m.long_context {
+                lc.prices.validate(&m.model)?;
+            }
         }
         Ok(t)
     }
@@ -134,6 +152,9 @@ pub struct ResolvedPrice {
     /// `false` for a family fallback (the price is an estimate).
     pub exact: bool,
     pub source: PriceSource,
+    /// Kinds whose price is derived rather than published.
+    pub derived: Vec<String>,
+    pub long_context: Option<LongContext>,
 }
 
 /// The table plus this install's overrides.
@@ -204,6 +225,8 @@ impl Pricing {
                 prices: o.prices,
                 exact: true,
                 source: PriceSource::Override,
+                derived: Vec::new(),
+                long_context: None,
             });
         }
         let by_name = |name: &str| {
@@ -218,6 +241,8 @@ impl Pricing {
                 prices: m.prices,
                 exact: true,
                 source: PriceSource::Table,
+                derived: m.derived.clone(),
+                long_context: m.long_context,
             });
         }
         self.table
@@ -231,6 +256,8 @@ impl Pricing {
                 prices: m.prices,
                 exact: f.exact,
                 source: PriceSource::Table,
+                derived: m.derived.clone(),
+                long_context: m.long_context,
             })
     }
 }
@@ -300,10 +327,19 @@ mod tests {
         let exact = p.resolve("claude-sonnet-4-5-20250929").unwrap();
         assert!(exact.exact);
         assert_eq!(exact.prices.input, Some(3.0));
-        let alias = p.resolve("sonnet").unwrap();
-        assert_eq!(alias.model, "claude-sonnet-4-5");
-        let family = p.resolve("claude-opus-9-9").unwrap();
-        assert!(!family.exact, "family fallback is an estimate");
+        // Claude Code aliases resolve to the current generation.
+        assert_eq!(p.resolve("sonnet").unwrap().model, "claude-sonnet-5-5");
+        assert_eq!(p.resolve("opus").unwrap().model, "claude-opus-5-5");
+        assert_eq!(p.resolve("haiku").unwrap().model, "claude-haiku-5-5");
+        assert_eq!(p.resolve("fable").unwrap().model, "claude-fable-5-2");
+        // No guessed family prices: an unpublished model is unknown.
+        assert!(p.resolve("claude-opus-9-9").is_none());
+        assert!(p.resolve("gpt-6.2-astra").is_none());
+        let jev = p.resolve("jev-1.14.0").unwrap();
+        assert!(jev.exact, "Jev is priced per service, not per release");
+        let haiku = p.resolve("claude-haiku-5-5").unwrap();
+        assert_eq!(haiku.derived, vec!["cache_read", "cache_write"]);
+        assert_eq!(haiku.long_context.unwrap().above_prompt_tokens, 100_000);
         assert!(p.resolve("totally-unknown-model").is_none());
         assert!(p.resolve("").is_none());
     }

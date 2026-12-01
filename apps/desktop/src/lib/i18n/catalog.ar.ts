@@ -811,6 +811,8 @@ export const ar: Record<MessageKey, string> = {
   "runCost.turns": "{count} دورات",
   "runCost.someMissing": "بعض الدورات لم تُبلغ عن استخدامها، لذا قد يكون المجموع أقل من الحقيقي.",
   "runCost.estimated": "بعض الأسعار تقديرية.",
+  "runCost.priceUnknown": "بعض النماذج ليس لها سعر منشور بعد، لذا لم تُحتسب دوراتها في التكلفة.",
+  "turnCosts.unpriced": "لا يوجد سعر بعد لـ: {models}. دوراتها محسوبة لكن دون تكلفة.",
   "runCost.none": "لم يُسجَّل أي استخدام لهذه المهمة بعد.",
   "runCost.label": "استخدام هذه المهمة",
   "turnCosts.title": "التكلفة لكل دورة",
