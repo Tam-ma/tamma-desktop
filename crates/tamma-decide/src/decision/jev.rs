@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use crate::DecisionEngine;
 
-use super::{AbstractContext, ChoiceId, Decider, DeciderKind, DeciderOutcome, DecisionRequest};
+use super::{
+    AbstractContext, ChoiceId, Decider, DeciderKind, DeciderOutcome, DecisionReason,
+    DecisionRequest, ReasonCode,
+};
 
 /// Pluggable TypeSafe Jev ("fast decisions") [`Decider`].
 ///
@@ -51,12 +54,12 @@ impl Decider for JevDecider {
         let _abstract = Self::abstract_input(req);
         if !self.act_enabled {
             return DeciderOutcome::Defer {
-                reason: "fast decisions acting is not enabled".into(),
+                reason: DecisionReason::new(ReasonCode::FastDecisionsDisabled),
             };
         }
         // Unreachable in this PR (`act_enabled` is always false); defer safely.
         DeciderOutcome::Defer {
-            reason: "fast decisions deferred to baseline".into(),
+            reason: DecisionReason::new(ReasonCode::DeciderDeferred),
         }
     }
 }

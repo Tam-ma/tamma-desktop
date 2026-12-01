@@ -1,5 +1,5 @@
-//! Shared decision module: pure types, deterministic escalation, tighten-only
-//! enforcement, pluggable [`Decider`] trait, and abstract audit events.
+//! Shared decision module: pure types, deterministic escalation/refusal,
+//! tighten-only enforcement, pluggable [`Decider`] trait, and abstract audit events.
 //!
 //! Both `tamma-workflows` and `tamma-providers` depend on `tamma-decide`, so the
 //! policy-free interface lives here and is re-exported by `tamma_workflows::decision`.
@@ -13,6 +13,7 @@ use std::fmt::{self, Debug};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::state::{DecisionState, StageKind};
 
@@ -27,10 +28,9 @@ pub const DIAL_MAX: u8 = 100;
 /// Internal sentinel (`DIAL_MAX + 1`): always escalates to a human at every dial.
 pub const ALWAYS_HUMAN: u8 = 101;
 
-/// Logical audit event kind for the future Activity view.
-pub const DECISION_MADE_KIND: &str = "DECISION.MADE";
-/// Three-segment wire name required by `tamma_core::EventType` / DCB store.
-pub const DECISION_MADE_EVENT_TYPE: &str = "DECISION.AUDIT.MADE";
+/// Single canonical DCB event name emitted for every governed decision audit,
+/// human resolution, and per-turn read-only summary (three-segment `AGGREGATE.ACTION.STATUS`).
+pub const DECISION_MADE_EVENT: &str = "DECISION.AUDIT.MADE";
 
 /// Fixed choice IDs for [`DecisionKind::ToolApproval`].
 pub const CHOICE_ALLOW_ONCE: &str = "allow_once";
@@ -85,6 +85,35 @@ impl fmt::Display for DecisionKind {
     }
 }
 
+/// High-level disposition of a [`Decision`], explicitly separating human escalation
+/// from outright refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionOutcome {
+    /// Automated choice (or user approval) may proceed.
+    Proceed,
+    /// Requires human judgement ("Needs you").
+    Escalate,
+    /// Refused outright without asking a human (e.g. non-interactive turn, denial, or timeout).
+    Refuse,
+}
+
+impl DecisionOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proceed => "proceed",
+            Self::Escalate => "escalate",
+            Self::Refuse => "refuse",
+        }
+    }
+}
+
+impl fmt::Display for DecisionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Identifies which decider produced the final [`Decision`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,6 +138,181 @@ impl DeciderKind {
 impl fmt::Display for DeciderKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Closed vocabulary of machine-readable reason codes.
+///
+/// Every [`DecisionReason`] is rendered strictly from a [`ReasonCode`] and a fixed
+/// plain-English template using only closed parameters (levels, dial, counts, or known
+/// choice IDs), preventing free-text injection into audit events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonCode {
+    WithinDial,
+    ExceedsDial,
+    UnknownAction,
+    AlwaysHuman,
+    OutOfScope,
+    PolicyHumanRequired,
+    PolicyDisabled,
+    NoLegalChoice,
+    BaselineIllegal,
+    DeciderTightened,
+    DeciderEscalated,
+    DeciderRefused,
+    DeciderOverrodeLooser,
+    DeciderOverrodeInvalid,
+    DeciderDeferred,
+    FastDecisionsDisabled,
+    FastDecisionsTightened,
+    NonInteractiveRefused,
+    HumanResolved,
+    ApprovalTimeout,
+    TurnCancelled,
+    ChannelClosed,
+    HelpRequiresHuman,
+    FailureRequiresReview,
+    CompletionNeedsVerification,
+    ReadOnlySummary,
+}
+
+impl ReasonCode {
+    pub const fn default_template(self) -> &'static str {
+        match self {
+            Self::WithinDial => "automated within autonomy dial",
+            Self::ExceedsDial => "required level exceeds autonomy dial",
+            Self::UnknownAction => "unknown action requires human approval",
+            Self::AlwaysHuman => "action always requires human approval",
+            Self::OutOfScope => "action is outside allowed scope",
+            Self::PolicyHumanRequired => "policy requires human approval",
+            Self::PolicyDisabled => "action disabled by policy",
+            Self::NoLegalChoice => "no legal automated choice at current dial",
+            Self::BaselineIllegal => "baseline choice is not legal at current dial",
+            Self::DeciderTightened => "decider selected a more restrictive option",
+            Self::DeciderEscalated => "decider escalated to human approval",
+            Self::DeciderRefused => "decider refused action",
+            Self::DeciderOverrodeLooser => "overrode looser decider choice; kept baseline",
+            Self::DeciderOverrodeInvalid => "overrode invalid decider choice; kept baseline",
+            Self::DeciderDeferred => "decider deferred to deterministic rules",
+            Self::FastDecisionsDisabled => "fast decisions acting is not enabled",
+            Self::FastDecisionsTightened => "fast decisions tightened decision to human approval",
+            Self::NonInteractiveRefused => "non-interactive turn refused tool request",
+            Self::HumanResolved => "resolved by user",
+            Self::ApprovalTimeout => "approval request timed out",
+            Self::TurnCancelled => "turn was cancelled before approval",
+            Self::ChannelClosed => "approval channel closed before resolution",
+            Self::HelpRequiresHuman => "help request requires human choice",
+            Self::FailureRequiresReview => "failure requires review by default rules",
+            Self::CompletionNeedsVerification => "completion requires explicit verification",
+            Self::ReadOnlySummary => "auto-allowed read-only tool calls during turn",
+        }
+    }
+}
+
+/// Structured, template-rendered decision reason.
+///
+/// Constructible only from closed [`ReasonCode`] templates and non-sensitive scalar or
+/// known-choice parameters — never arbitrary caller, model, or tool text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionReason {
+    code: ReasonCode,
+    message: String,
+}
+
+impl DecisionReason {
+    /// Renders a fixed plain-English template for `code`.
+    pub fn new(code: ReasonCode) -> Self {
+        Self {
+            code,
+            message: code.default_template().to_owned(),
+        }
+    }
+
+    /// Action automated within `dial`.
+    pub fn within_dial(dial: u8) -> Self {
+        Self {
+            code: ReasonCode::WithinDial,
+            message: format!("automated within autonomy dial {dial}"),
+        }
+    }
+
+    /// Action `level` exceeded `dial`.
+    pub fn exceeds_dial(level: u8, dial: u8) -> Self {
+        Self {
+            code: ReasonCode::ExceedsDial,
+            message: format!("level {level} exceeds dial {dial}"),
+        }
+    }
+
+    /// Decider returned a known but looser choice; baseline was kept.
+    pub fn overrode_looser(rejected: &ChoiceId, baseline: &ChoiceId) -> Self {
+        let rejected = known_choice_token(rejected);
+        let baseline = known_choice_token(baseline);
+        Self {
+            code: ReasonCode::DeciderOverrodeLooser,
+            message: format!(
+                "overrode looser decider choice '{rejected}'; kept baseline '{baseline}'"
+            ),
+        }
+    }
+
+    /// Decider returned an unknown or filtered choice; baseline was kept.
+    pub fn overrode_invalid(baseline: &ChoiceId) -> Self {
+        let baseline = known_choice_token(baseline);
+        Self {
+            code: ReasonCode::DeciderOverrodeInvalid,
+            message: format!("overrode invalid decider choice; kept baseline '{baseline}'"),
+        }
+    }
+
+    /// Human operator resolved a pending approval or acceptance gate.
+    pub fn human_resolved(choice: &ChoiceId) -> Self {
+        let token = known_choice_token(choice);
+        Self {
+            code: ReasonCode::HumanResolved,
+            message: format!("resolved by user with choice '{token}'"),
+        }
+    }
+
+    /// Aggregated summary of auto-allowed read-only tool calls during a turn.
+    pub fn read_only_summary(count: u32) -> Self {
+        Self {
+            code: ReasonCode::ReadOnlySummary,
+            message: format!("auto-allowed {count} read-only tool call(s) during turn"),
+        }
+    }
+
+    pub const fn code(&self) -> ReasonCode {
+        self.code
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for DecisionReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn known_choice_token(id: &ChoiceId) -> &'static str {
+    match id.as_str() {
+        CHOICE_ALLOW_ONCE => CHOICE_ALLOW_ONCE,
+        CHOICE_ALLOW_SESSION => CHOICE_ALLOW_SESSION,
+        CHOICE_DENY => CHOICE_DENY,
+        CHOICE_ACCEPT => CHOICE_ACCEPT,
+        CHOICE_REQUEST_REVISION => CHOICE_REQUEST_REVISION,
+        CHOICE_REJECT => CHOICE_REJECT,
+        CHOICE_RETRY => CHOICE_RETRY,
+        CHOICE_DEBUG => CHOICE_DEBUG,
+        CHOICE_SWITCH_AGENT => CHOICE_SWITCH_AGENT,
+        CHOICE_STOP_ESCALATE => CHOICE_STOP_ESCALATE,
+        CHOICE_DONE => CHOICE_DONE,
+        CHOICE_NOT_FINISHED => CHOICE_NOT_FINISHED,
+        _ => "option",
     }
 }
 
@@ -368,9 +572,12 @@ pub struct ActionEntry {
     /// True when policy explicitly forces human review regardless of level (e.g. `Acceptor::Human`).
     #[serde(default)]
     pub force_human: bool,
-    /// Optional non-sensitive reason explaining why `force_human` or `out_of_scope` was set.
+    /// True when the action is refused outright without asking a human (e.g. non-interactive turn).
+    #[serde(default)]
+    pub refused: bool,
+    /// Optional structured reason explaining why `force_human`, `out_of_scope`, or `refused` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub force_reason: Option<String>,
+    pub force_reason: Option<DecisionReason>,
 }
 
 impl ActionEntry {
@@ -381,6 +588,7 @@ impl ActionEntry {
             level: Some(level.min(ALWAYS_HUMAN)),
             out_of_scope: false,
             force_human: false,
+            refused: false,
             force_reason: None,
         }
     }
@@ -392,6 +600,7 @@ impl ActionEntry {
             level: None,
             out_of_scope: false,
             force_human: false,
+            refused: false,
             force_reason: None,
         }
     }
@@ -405,8 +614,14 @@ impl ActionEntry {
         self
     }
 
-    pub fn with_force_human(mut self, force_human: bool, reason: Option<String>) -> Self {
+    pub fn with_force_human(mut self, force_human: bool, reason: Option<DecisionReason>) -> Self {
         self.force_human = force_human;
+        self.force_reason = reason;
+        self
+    }
+
+    pub fn with_refused(mut self, refused: bool, reason: Option<DecisionReason>) -> Self {
+        self.refused = refused;
         self.force_reason = reason;
         self
     }
@@ -495,8 +710,8 @@ pub struct LocalContext {
     pub workspace_root: Option<String>,
     /// Optional local baseline choice hint for [`RulesDecider`].
     pub baseline_choice: Option<ChoiceId>,
-    /// Optional non-sensitive reason associated with `baseline_choice`.
-    pub baseline_reason: Option<String>,
+    /// Optional structured reason associated with `baseline_choice`.
+    pub baseline_reason: Option<DecisionReason>,
 }
 
 /// Closed action category matching the canonical catalog groups.
@@ -634,10 +849,13 @@ pub struct DecisionRequest {
 /// Final governed outcome returned by [`DecisionModule::decide`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
+    /// Explicit disposition separating `Proceed`, `Escalate`, and `Refuse`.
+    pub outcome: DecisionOutcome,
+    /// Convenience mirror of `outcome == DecisionOutcome::Escalate`.
     pub escalate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<ChoiceId>,
-    pub reason: String,
+    pub reason: DecisionReason,
     pub decider: DeciderKind,
     pub action_id: String,
     pub level: u8,
@@ -645,14 +863,24 @@ pub struct Decision {
     pub audit_id: String,
 }
 
-/// Structured audit event emitted for every decision (feeds the future Activity view).
+impl Decision {
+    pub const fn is_proceed(&self) -> bool {
+        matches!(self.outcome, DecisionOutcome::Proceed)
+    }
+
+    pub const fn is_refused(&self) -> bool {
+        matches!(self.outcome, DecisionOutcome::Refuse)
+    }
+}
+
+/// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,
+/// human resolution, or aggregated read-only summary (feeds the future Activity view).
 ///
 /// Never contains concrete text from [`LocalContext`] beyond the plain `action_label`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub audit_id: String,
     pub event_type: String,
-    pub event_kind: String,
     pub project_id: String,
     pub run_id: String,
     pub kind: DecisionKind,
@@ -660,30 +888,105 @@ pub struct AuditEvent {
     pub action_label: String,
     pub level: u8,
     pub dial: u8,
+    pub outcome: DecisionOutcome,
     pub escalate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<ChoiceId>,
-    pub reason: String,
+    pub reason: DecisionReason,
     pub decider: DeciderKind,
+    /// Number of aggregated occurrences (defaults to `1`; >1 for per-turn read-only summaries).
+    #[serde(default = "default_count")]
+    pub count: u32,
+}
+
+fn default_count() -> u32 {
+    1
 }
 
 impl AuditEvent {
+    /// Builds an audit event for a human resolution (`DeciderKind::User`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn human_resolution(
+        project_id: impl Into<String>,
+        run_id: impl Into<String>,
+        kind: DecisionKind,
+        action_id: impl Into<String>,
+        action_label: impl Into<String>,
+        level: u8,
+        dial: u8,
+        outcome: DecisionOutcome,
+        choice: ChoiceId,
+    ) -> Self {
+        let reason = DecisionReason::human_resolved(&choice);
+        Self {
+            audit_id: Uuid::now_v7().to_string(),
+            event_type: DECISION_MADE_EVENT.to_owned(),
+            project_id: project_id.into(),
+            run_id: run_id.into(),
+            kind,
+            action_id: action_id.into(),
+            action_label: action_label.into(),
+            level,
+            dial: dial.min(DIAL_MAX),
+            outcome,
+            escalate: outcome == DecisionOutcome::Escalate,
+            choice: Some(choice),
+            reason,
+            decider: DeciderKind::User,
+            count: 1,
+        }
+    }
+
+    /// Builds one aggregated summary audit event for auto-allowed read-only tool calls in a turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_only_summary(
+        project_id: impl Into<String>,
+        run_id: impl Into<String>,
+        action_id: impl Into<String>,
+        action_label: impl Into<String>,
+        level: u8,
+        dial: u8,
+        count: u32,
+    ) -> Self {
+        Self {
+            audit_id: Uuid::now_v7().to_string(),
+            event_type: DECISION_MADE_EVENT.to_owned(),
+            project_id: project_id.into(),
+            run_id: run_id.into(),
+            kind: DecisionKind::ToolApproval,
+            action_id: action_id.into(),
+            action_label: action_label.into(),
+            level,
+            dial: dial.min(DIAL_MAX),
+            outcome: DecisionOutcome::Proceed,
+            escalate: false,
+            choice: Some(ChoiceId::allow_once()),
+            reason: DecisionReason::read_only_summary(count),
+            decider: DeciderKind::Rules,
+            count,
+        }
+    }
+
     /// Serializes into a merge-patch-safe JSON payload (no `null` fields) for DCB storage.
     pub fn to_payload(&self) -> serde_json::Value {
         let mut obj = serde_json::json!({
             "auditId": self.audit_id,
-            "kind": self.event_kind,
-            "projectId": self.project_id,
             "runId": self.run_id,
             "decisionKind": self.kind,
             "actionId": self.action_id,
             "actionLabel": self.action_label,
             "level": self.level,
             "dial": self.dial,
+            "outcome": self.outcome,
             "escalate": self.escalate,
-            "reason": self.reason,
+            "reasonCode": self.reason.code(),
+            "reason": self.reason.message(),
             "decider": self.decider,
+            "count": self.count,
         });
+        if !self.project_id.is_empty() {
+            obj["projectId"] = serde_json::Value::String(self.project_id.clone());
+        }
         if let Some(choice) = &self.choice {
             obj["choice"] = serde_json::Value::String(choice.as_str().to_owned());
         }

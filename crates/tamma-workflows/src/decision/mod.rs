@@ -13,12 +13,12 @@ use tamma_decide::StageKind;
 pub use tamma_decide::decision::{
     AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait, AuditEvent, AuditSink,
     ChoiceId, ChoiceOption, ChoiceSet, CollectingAuditSink, Decider, DeciderKind, DeciderOutcome,
-    Decision, DecisionCounts, DecisionKind, DecisionModule, DecisionRequest, FnAuditSink,
-    JevDecider, LocalContext, NoopAuditSink, RulesDecider, ALWAYS_HUMAN, CHOICE_ACCEPT,
-    CHOICE_ALLOW_ONCE, CHOICE_ALLOW_SESSION, CHOICE_DEBUG, CHOICE_DENY, CHOICE_DONE,
-    CHOICE_NOT_FINISHED, CHOICE_REJECT, CHOICE_REQUEST_REVISION, CHOICE_RETRY,
-    CHOICE_STOP_ESCALATE, CHOICE_SWITCH_AGENT, DECISION_MADE_EVENT_TYPE, DECISION_MADE_KIND,
-    DIAL_MAX, DIAL_MIN,
+    Decision, DecisionCounts, DecisionKind, DecisionModule, DecisionOutcome, DecisionReason,
+    DecisionRequest, FnAuditSink, JevDecider, LocalContext, NoopAuditSink, ReasonCode,
+    RulesDecider, ALWAYS_HUMAN, CHOICE_ACCEPT, CHOICE_ALLOW_ONCE, CHOICE_ALLOW_SESSION,
+    CHOICE_DEBUG, CHOICE_DENY, CHOICE_DONE, CHOICE_NOT_FINISHED, CHOICE_REJECT,
+    CHOICE_REQUEST_REVISION, CHOICE_RETRY, CHOICE_STOP_ESCALATE, CHOICE_SWITCH_AGENT,
+    DECISION_MADE_EVENT, DIAL_MAX, DIAL_MIN,
 };
 
 use crate::documents::DocumentTypeKey;
@@ -29,13 +29,13 @@ use crate::governance::{
     ResolvedThreshold,
 };
 
-/// Emits one [`AuditEvent`] into the workflow database outbox inside the caller's
-/// active SQLite transaction.
+/// Emits one [`AuditEvent`] under [`DECISION_MADE_EVENT`] into the workflow database
+/// outbox inside the caller's active SQLite transaction.
 ///
-/// The payload carries only abstract decision fields and the plain `action_label` —
-/// never concrete text from [`LocalContext`].
+/// The payload carries only abstract decision fields, the closed `reasonCode` / template,
+/// and the plain `action_label` — never concrete text from [`LocalContext`].
 pub fn emit_decision_audit(tx: &Connection, audit: &AuditEvent) -> Result<()> {
-    ev(DECISION_MADE_EVENT_TYPE, audit.to_payload())
+    ev(DECISION_MADE_EVENT, audit.to_payload())
         .tag("projectId", &audit.project_id)
         .tag("workflowId", &audit.run_id)
         .tag("decisionId", &audit.audit_id)
@@ -73,9 +73,9 @@ pub fn action_entry_from_catalog(
         && resolved.min_autonomy <= resolved.dial
         && resolved.min_autonomy < ALWAYS_HUMAN;
     let force_reason = if resolved.decision == GovernanceDecision::Denied {
-        Some("action disabled by policy".into())
+        Some(DecisionReason::new(ReasonCode::PolicyDisabled))
     } else if force_human {
-        Some("human approval required by policy".into())
+        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired))
     } else {
         None
     };
@@ -118,9 +118,9 @@ pub fn acceptance_request(
         && resolved.min_autonomy <= resolved.dial
         && resolved.min_autonomy < ALWAYS_HUMAN;
     let force_reason = if resolved.decision == GovernanceDecision::Denied {
-        Some("action disabled by policy".into())
+        Some(DecisionReason::new(ReasonCode::PolicyDisabled))
     } else if force_human {
-        Some("human acceptor required by policy".into())
+        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired))
     } else {
         None
     };
@@ -149,15 +149,50 @@ pub fn acceptance_request(
         concrete: LocalContext {
             subject_id: Some(document_id.into()),
             baseline_choice: Some(ChoiceId::accept()),
-            baseline_reason: Some(format!(
-                "document acceptance automated at dial {}",
-                resolved.dial
-            )),
+            baseline_reason: Some(DecisionReason::within_dial(resolved.dial)),
             ..Default::default()
         },
         abstract_view,
         choices: ChoiceSet::for_kind(kind),
     }
+}
+
+/// Emits a human-resolution audit event when an operator resolves an acceptance task.
+pub fn record_acceptance_human_resolution(
+    tx: &Connection,
+    project_id: &str,
+    workflow_id: &str,
+    action_key: &str,
+    response: &str,
+) -> Result<()> {
+    let (choice, outcome) = match response {
+        "accept" => (ChoiceId::accept(), DecisionOutcome::Proceed),
+        "request_revision" => (ChoiceId::request_revision(), DecisionOutcome::Proceed),
+        "reject" => (ChoiceId::reject(), DecisionOutcome::Refuse),
+        _ => return Ok(()),
+    };
+    let kind = if action_key == "document-type:plan" {
+        DecisionKind::PlanAcceptance
+    } else {
+        DecisionKind::ReviewAcceptance
+    };
+    let resolved = crate::policy::decide(tx, action_key)?;
+    let label = shipped_catalog()
+        .get(action_key)
+        .map(|d| d.description.as_str())
+        .unwrap_or("Accept document");
+    let audit = AuditEvent::human_resolution(
+        project_id,
+        workflow_id,
+        kind,
+        action_key,
+        label,
+        resolved.min_autonomy,
+        resolved.dial,
+        outcome,
+        choice,
+    );
+    emit_decision_audit(tx, &audit)
 }
 
 fn traits_for_risk(risk: &str) -> BTreeSet<ActionTrait> {

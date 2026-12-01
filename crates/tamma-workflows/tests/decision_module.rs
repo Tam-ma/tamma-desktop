@@ -1,13 +1,14 @@
-//! Integration tests verifying `route_acceptance` runs through the shared
-//! [`tamma_workflows::decision::DecisionModule`], emits `DECISION.AUDIT.MADE`
-//! with abstract-only fields, and preserves today's exact acceptance behaviour.
+//! Integration tests verifying `route_acceptance` and human task resolutions run
+//! through the shared [`tamma_workflows::decision::DecisionModule`], emit
+//! `DECISION.AUDIT.MADE` with abstract-only fields and closed reason codes, and
+//! preserve today's exact acceptance and per-project orchestrator (#117) behaviour.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use common::{pending_task, respond, Harness};
 use serde_json::json;
-use tamma_workflows::decision::{DECISION_MADE_EVENT_TYPE, DECISION_MADE_KIND};
+use tamma_workflows::decision::DECISION_MADE_EVENT;
 
 #[test]
 fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
@@ -40,7 +41,7 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
     assert_eq!(task["reason"], "below autonomy threshold");
 
     // Inspect emitted DECISION.AUDIT.MADE events.
-    let audits = h.events_of(DECISION_MADE_EVENT_TYPE);
+    let audits = h.events_of(DECISION_MADE_EVENT);
     assert!(
         audits.len() >= 3,
         "expected audit events for findings, ambiguity, and plan: {audits:?}"
@@ -50,47 +51,72 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
         .iter()
         .find(|e| e["actionId"] == "document-type:findings")
         .expect("findings decision audit");
-    assert_eq!(findings_audit["kind"], DECISION_MADE_KIND);
+    assert!(findings_audit.get("kind").is_none());
     assert_eq!(findings_audit["projectId"], "proj-decision");
     assert_eq!(findings_audit["runId"], workflow_id);
     assert_eq!(findings_audit["decisionKind"], "review_acceptance");
     assert_eq!(findings_audit["actionLabel"], "Accept a Findings document.");
     assert_eq!(findings_audit["level"], 75);
     assert_eq!(findings_audit["dial"], 75);
+    assert_eq!(findings_audit["outcome"], "proceed");
     assert_eq!(findings_audit["escalate"], false);
     assert_eq!(findings_audit["choice"], "accept");
+    assert_eq!(findings_audit["reasonCode"], "within_dial");
     assert_eq!(findings_audit["decider"], "rules");
 
     let plan_audit = audits
         .iter()
         .find(|e| e["actionId"] == "document-type:plan")
         .expect("plan decision audit");
-    assert_eq!(plan_audit["kind"], DECISION_MADE_KIND);
     assert_eq!(plan_audit["projectId"], "proj-decision");
     assert_eq!(plan_audit["runId"], workflow_id);
     assert_eq!(plan_audit["decisionKind"], "plan_acceptance");
     assert_eq!(plan_audit["actionLabel"], "Accept a Plan document.");
     assert_eq!(plan_audit["level"], 80);
     assert_eq!(plan_audit["dial"], 75);
+    assert_eq!(plan_audit["outcome"], "escalate");
     assert_eq!(plan_audit["escalate"], true);
+    assert_eq!(plan_audit["reasonCode"], "exceeds_dial");
     assert!(
         plan_audit.get("choice").is_none(),
         "escalated audit event must omit null choice: {plan_audit}"
     );
     assert_eq!(plan_audit["decider"], "rules");
 
+    // Verify PR #117 per-project principal was preserved on self-accepted documents.
+    let accepted = h.events_of("DOCUMENT.ACCEPT.RECORDED");
+    assert!(
+        accepted.iter().any(|e| {
+            e["accepted_by"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("orc:proj-decision:"))
+        }),
+        "expected per-project orc principal from #117: {accepted:?}"
+    );
+
+    // Human resolution completes the workflow and records a `user` audit event.
+    let done = respond(&wf, &task, "accept", json!({}));
+    assert_eq!(done["workflow"]["status"], "completed", "{done}");
+
+    let all_audits = h.events_of(DECISION_MADE_EVENT);
+    let human_audit = all_audits
+        .iter()
+        .find(|e| e["actionId"] == "document-type:plan" && e["decider"] == "user")
+        .expect("human acceptance resolution audit");
+    assert_eq!(human_audit["projectId"], "proj-decision");
+    assert_eq!(human_audit["outcome"], "proceed");
+    assert_eq!(human_audit["escalate"], false);
+    assert_eq!(human_audit["choice"], "accept");
+    assert_eq!(human_audit["reasonCode"], "human_resolved");
+
     // Concrete brief text must never appear in any decision audit event.
-    for a in &audits {
+    for a in &all_audits {
         let raw = serde_json::to_string(a).unwrap();
         assert!(
             !raw.contains(BRIEF_CANARY),
             "concrete brief leaked into decision audit: {raw}"
         );
     }
-
-    // Human resolution still completes the workflow identically.
-    let done = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(done["workflow"]["status"], "completed", "{done}");
 }
 
 #[test]
@@ -121,13 +147,15 @@ fn route_acceptance_honours_human_acceptor_override_via_decision_module() {
         .unwrap();
     assert_eq!(started["status"], "waiting", "{started}");
 
-    let audits = h.events_of(DECISION_MADE_EVENT_TYPE);
+    let audits = h.events_of(DECISION_MADE_EVENT);
     let plan_audit = audits
         .iter()
         .find(|e| e["actionId"] == "document-type:plan")
         .expect("plan decision audit");
     assert_eq!(plan_audit["dial"], 100);
     assert_eq!(plan_audit["level"], 80);
+    assert_eq!(plan_audit["outcome"], "escalate");
     assert_eq!(plan_audit["escalate"], true);
+    assert_eq!(plan_audit["reasonCode"], "policy_human_required");
     assert_eq!(plan_audit["decider"], "rules");
 }

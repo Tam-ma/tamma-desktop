@@ -5,28 +5,33 @@ use uuid::Uuid;
 
 use super::{
     ActionEntry, ActionRef, AuditEvent, AuditSink, ChoiceId, DeciderKind, Decision,
-    DecisionRequest, NoopAuditSink, RulesDecider, ALWAYS_HUMAN, DECISION_MADE_EVENT_TYPE,
-    DECISION_MADE_KIND, DIAL_MAX,
+    DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink, ReasonCode, RulesDecider,
+    ALWAYS_HUMAN, DECISION_MADE_EVENT, DIAL_MAX,
 };
 
 /// Result returned by a [`Decider`] when asked to choose for a non-escalating request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeciderOutcome {
     /// Choose one of the fixed choices from `req.choices`.
-    Choose { choice: ChoiceId, reason: String },
+    Choose {
+        choice: ChoiceId,
+        reason: DecisionReason,
+    },
     /// Tighten by escalating to a human ("Needs you").
-    Escalate { reason: String },
+    Escalate { reason: DecisionReason },
+    /// Tighten by refusing outright without asking a human.
+    Refuse { reason: DecisionReason },
     /// Decline to override the deterministic baseline (e.g. disabled, observe-only, or offline).
-    Defer { reason: String },
+    Defer { reason: DecisionReason },
 }
 
 /// Pluggable decision-maker invoked by [`DecisionModule`] only after deterministic
-/// escalation rules permit automation.
+/// escalation/refusal rules permit automation.
 pub trait Decider: Debug + Send + Sync {
     /// Identifies this decider in [`Decision`] and [`AuditEvent`].
     fn kind(&self) -> DeciderKind;
 
-    /// Chooses one option from `req.choices`, escalates, or defers to `baseline`.
+    /// Chooses one option from `req.choices`, escalates, refuses, or defers to `baseline`.
     ///
     /// Implementations may only tighten relative to `baseline`; [`DecisionModule`]
     /// enforces this invariant and overrides any looser or illegal choice.
@@ -37,16 +42,40 @@ pub trait Decider: Debug + Send + Sync {
 struct EffectiveAction<'a> {
     winning: &'a ActionEntry,
     level: u8,
-    escalate_reason: Option<String>,
+    deterministic_outcome: Option<(DecisionOutcome, DecisionReason)>,
 }
 
 fn evaluate_actions(action: &ActionRef, dial: u8) -> EffectiveAction<'_> {
+    // 0. Hard refusal (e.g. non-interactive turn denying all tool requests) cannot proceed or
+    // ask a human, while preserving the winning action's true level.
+    if let Some(refused) = action.all_entries().find(|e| e.refused) {
+        let lvl = action
+            .all_entries()
+            .map(|e| e.level.unwrap_or(ALWAYS_HUMAN))
+            .max()
+            .unwrap_or(ALWAYS_HUMAN);
+        return EffectiveAction {
+            winning: refused,
+            level: lvl,
+            deterministic_outcome: Some((
+                DecisionOutcome::Refuse,
+                refused
+                    .force_reason
+                    .clone()
+                    .unwrap_or_else(|| DecisionReason::new(ReasonCode::NonInteractiveRefused)),
+            )),
+        };
+    }
+
     // 1. Any unknown action escalates immediately.
     if let Some(unknown) = action.all_entries().find(|e| e.is_unknown()) {
         return EffectiveAction {
             winning: unknown,
             level: ALWAYS_HUMAN,
-            escalate_reason: Some("unknown action".into()),
+            deterministic_outcome: Some((
+                DecisionOutcome::Escalate,
+                DecisionReason::new(ReasonCode::UnknownAction),
+            )),
         };
     }
 
@@ -55,7 +84,10 @@ fn evaluate_actions(action: &ActionRef, dial: u8) -> EffectiveAction<'_> {
         return EffectiveAction {
             winning: always,
             level: ALWAYS_HUMAN,
-            escalate_reason: Some("action always requires human approval".into()),
+            deterministic_outcome: Some((
+                DecisionOutcome::Escalate,
+                DecisionReason::new(ReasonCode::AlwaysHuman),
+            )),
         };
     }
 
@@ -80,11 +112,12 @@ fn evaluate_actions(action: &ActionRef, dial: u8) -> EffectiveAction<'_> {
                 winning
             },
             level: lvl,
-            escalate_reason: Some(
+            deterministic_outcome: Some((
+                DecisionOutcome::Escalate,
                 oos.force_reason
                     .clone()
-                    .unwrap_or_else(|| "outside allowed scope".into()),
-            ),
+                    .unwrap_or_else(|| DecisionReason::new(ReasonCode::OutOfScope)),
+            )),
         };
     }
 
@@ -97,12 +130,13 @@ fn evaluate_actions(action: &ActionRef, dial: u8) -> EffectiveAction<'_> {
                 winning
             },
             level: highest_level,
-            escalate_reason: Some(
+            deterministic_outcome: Some((
+                DecisionOutcome::Escalate,
                 forced
                     .force_reason
                     .clone()
-                    .unwrap_or_else(|| "human approval required by policy".into()),
-            ),
+                    .unwrap_or_else(|| DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+            )),
         };
     }
 
@@ -111,18 +145,21 @@ fn evaluate_actions(action: &ActionRef, dial: u8) -> EffectiveAction<'_> {
         return EffectiveAction {
             winning,
             level: highest_level,
-            escalate_reason: Some(format!("level {highest_level} exceeds dial {dial}")),
+            deterministic_outcome: Some((
+                DecisionOutcome::Escalate,
+                DecisionReason::exceeds_dial(highest_level, dial),
+            )),
         };
     }
 
     EffectiveAction {
         winning,
         level: highest_level,
-        escalate_reason: None,
+        deterministic_outcome: None,
     }
 }
 
-/// Shared decision module enforcing deterministic escalation, tighten-only choice
+/// Shared decision module enforcing deterministic escalation/refusal, tighten-only choice
 /// overrides, and abstract audit emission.
 #[derive(Debug, Clone)]
 pub struct DecisionModule {
@@ -180,12 +217,21 @@ impl DecisionModule {
         let eff = evaluate_actions(&req.action, dial);
         let audit_id = Uuid::now_v7().to_string();
 
-        let (escalate, choice, reason, decider) = if let Some(reason) = eff.escalate_reason {
-            (true, None, reason, DeciderKind::Rules)
+        let (outcome, choice, reason, decider) = if let Some((outcome, reason)) =
+            eff.deterministic_outcome
+        {
+            let choice =
+                if outcome == DecisionOutcome::Refuse && req.choices.contains(&ChoiceId::deny()) {
+                    Some(ChoiceId::deny())
+                } else {
+                    None
+                };
+            (outcome, choice, reason, DeciderKind::Rules)
         } else {
             self.choose_automated(req, dial)
         };
 
+        let escalate = outcome == DecisionOutcome::Escalate;
         let action_id = if eff.winning.action_id.trim().is_empty() {
             "unknown".to_owned()
         } else {
@@ -199,8 +245,7 @@ impl DecisionModule {
 
         let audit = AuditEvent {
             audit_id: audit_id.clone(),
-            event_type: DECISION_MADE_EVENT_TYPE.to_owned(),
-            event_kind: DECISION_MADE_KIND.to_owned(),
+            event_type: DECISION_MADE_EVENT.to_owned(),
             project_id: req.project_id.clone(),
             run_id: req.run_id.clone(),
             kind: req.kind,
@@ -208,14 +253,17 @@ impl DecisionModule {
             action_label,
             level: eff.level,
             dial,
+            outcome,
             escalate,
             choice: choice.clone(),
             reason: reason.clone(),
             decider,
+            count: 1,
         };
         self.audit_sink.emit(&audit);
 
         let decision = Decision {
+            outcome,
             escalate,
             choice,
             reason,
@@ -232,13 +280,18 @@ impl DecisionModule {
         &self,
         req: &DecisionRequest,
         dial: u8,
-    ) -> (bool, Option<ChoiceId>, String, DeciderKind) {
+    ) -> (
+        DecisionOutcome,
+        Option<ChoiceId>,
+        DecisionReason,
+        DeciderKind,
+    ) {
         let legal = req.choices.legal_for_dial(dial);
         if legal.is_empty() {
             return (
-                true,
+                DecisionOutcome::Escalate,
                 None,
-                "no legal automated choice".into(),
+                DecisionReason::new(ReasonCode::NoLegalChoice),
                 DeciderKind::Rules,
             );
         }
@@ -253,7 +306,11 @@ impl DecisionModule {
         let (baseline_choice, baseline_reason) =
             match self.baseline.choose(req, dial, &fallback_seed) {
                 DeciderOutcome::Escalate { reason } => {
-                    return (true, None, reason, DeciderKind::Rules);
+                    return (DecisionOutcome::Escalate, None, reason, DeciderKind::Rules);
+                }
+                DeciderOutcome::Refuse { reason } => {
+                    let deny = req.choices.contains(&ChoiceId::deny()).then(ChoiceId::deny);
+                    return (DecisionOutcome::Refuse, deny, reason, DeciderKind::Rules);
                 }
                 DeciderOutcome::Choose { choice, reason }
                     if legal.iter().any(|o| o.id == choice) =>
@@ -261,13 +318,13 @@ impl DecisionModule {
                     (choice, reason)
                 }
                 DeciderOutcome::Defer { reason } => {
-                    return (true, None, reason, DeciderKind::Rules);
+                    return (DecisionOutcome::Escalate, None, reason, DeciderKind::Rules);
                 }
                 DeciderOutcome::Choose { .. } => {
                     return (
-                        true,
+                        DecisionOutcome::Escalate,
                         None,
-                        "baseline choice is not legal at current dial".into(),
+                        DecisionReason::new(ReasonCode::BaselineIllegal),
                         DeciderKind::Rules,
                     );
                 }
@@ -275,9 +332,15 @@ impl DecisionModule {
 
         // Ask the configured decider. Enforce tighten-only relative to `baseline_choice`.
         match self.decider.choose(req, dial, &baseline_choice) {
-            DeciderOutcome::Escalate { reason } => (true, None, reason, self.decider.kind()),
+            DeciderOutcome::Escalate { reason } => {
+                (DecisionOutcome::Escalate, None, reason, self.decider.kind())
+            }
+            DeciderOutcome::Refuse { reason } => {
+                let deny = req.choices.contains(&ChoiceId::deny()).then(ChoiceId::deny);
+                (DecisionOutcome::Refuse, deny, reason, self.decider.kind())
+            }
             DeciderOutcome::Defer { .. } => (
-                false,
+                DecisionOutcome::Proceed,
                 Some(baseline_choice),
                 baseline_reason,
                 DeciderKind::Rules,
@@ -289,21 +352,24 @@ impl DecisionModule {
                     .is_at_least_as_restrictive(&choice, &baseline_choice);
 
                 if is_legal && tightens_or_matches {
-                    (false, Some(choice), reason, self.decider.kind())
+                    let outcome = if choice == ChoiceId::deny() {
+                        DecisionOutcome::Refuse
+                    } else {
+                        DecisionOutcome::Proceed
+                    };
+                    (outcome, Some(choice), reason, self.decider.kind())
                 } else {
                     let reason = if req.choices.contains(&choice) {
-                        format!(
-                            "overrode looser decider choice '{}'; kept baseline '{}'",
-                            choice.as_str(),
-                            baseline_choice.as_str()
-                        )
+                        DecisionReason::overrode_looser(&choice, &baseline_choice)
                     } else {
-                        format!(
-                            "overrode invalid decider choice; kept baseline '{}'",
-                            baseline_choice.as_str()
-                        )
+                        DecisionReason::overrode_invalid(&baseline_choice)
                     };
-                    (false, Some(baseline_choice), reason, DeciderKind::Rules)
+                    (
+                        DecisionOutcome::Proceed,
+                        Some(baseline_choice),
+                        reason,
+                        DeciderKind::Rules,
+                    )
                 }
             }
         }

@@ -1,4 +1,7 @@
-use super::{ChoiceId, Decider, DeciderKind, DeciderOutcome, DecisionKind, DecisionRequest};
+use super::{
+    ChoiceId, Decider, DeciderKind, DeciderOutcome, DecisionKind, DecisionReason, DecisionRequest,
+    ReasonCode,
+};
 
 /// Default decider reproducing today's deterministic rules for every [`DecisionKind`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -16,7 +19,7 @@ impl Decider for RulesDecider {
                     .concrete
                     .baseline_reason
                     .clone()
-                    .unwrap_or_else(|| format!("automated by rules at dial {dial}"));
+                    .unwrap_or_else(|| DecisionReason::within_dial(dial));
                 return DeciderOutcome::Choose {
                     choice: hint.clone(),
                     reason,
@@ -25,43 +28,35 @@ impl Decider for RulesDecider {
         }
 
         let (choice, reason) = match req.kind {
-            DecisionKind::ToolApproval => (
-                ChoiceId::allow_once(),
-                format!("tool within project scope at dial {dial}"),
-            ),
-            DecisionKind::PlanAcceptance => (
-                ChoiceId::accept(),
-                format!("plan acceptance automated at dial {dial}"),
-            ),
-            DecisionKind::ReviewAcceptance => (
-                ChoiceId::accept(),
-                format!("review acceptance automated at dial {dial}"),
-            ),
+            DecisionKind::ToolApproval => {
+                (ChoiceId::allow_once(), DecisionReason::within_dial(dial))
+            }
+            DecisionKind::PlanAcceptance => (ChoiceId::accept(), DecisionReason::within_dial(dial)),
+            DecisionKind::ReviewAcceptance => {
+                (ChoiceId::accept(), DecisionReason::within_dial(dial))
+            }
             DecisionKind::Failure => (
                 ChoiceId::stop_escalate(),
-                "failure requires review by default rules".into(),
+                DecisionReason::new(ReasonCode::FailureRequiresReview),
             ),
             DecisionKind::HelpRequest => {
                 // Default rules do not guess a user help option automatically.
                 return DeciderOutcome::Escalate {
-                    reason: "help request requires human choice".into(),
+                    reason: DecisionReason::new(ReasonCode::HelpRequiresHuman),
                 };
             }
             DecisionKind::Completion => (
                 ChoiceId::not_finished(),
-                "completion requires explicit verification".into(),
+                DecisionReason::new(ReasonCode::CompletionNeedsVerification),
             ),
-            DecisionKind::PeerRequest => (
-                ChoiceId::accept(),
-                format!("peer request automated at dial {dial}"),
-            ),
+            DecisionKind::PeerRequest => (ChoiceId::accept(), DecisionReason::within_dial(dial)),
         };
 
         if req.choices.contains(&choice) {
             DeciderOutcome::Choose { choice, reason }
         } else {
             DeciderOutcome::Escalate {
-                reason: "no matching default rule choice".into(),
+                reason: DecisionReason::new(ReasonCode::NoLegalChoice),
             }
         }
     }

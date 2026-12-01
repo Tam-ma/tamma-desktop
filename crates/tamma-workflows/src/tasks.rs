@@ -761,6 +761,15 @@ impl Workflows {
             ev("LAWH.DECISION.LOCKED", json!({"decisionId": task.task_id, "optionId": p.response.as_str()}))
                 .tag("workflowId", &task.workflow_id)
                 .emit(tx)?;
+            if task.kind == "acceptance" {
+                crate::decision::record_acceptance_human_resolution(
+                    tx,
+                    &task.project_id,
+                    &task.workflow_id,
+                    &task.action_key,
+                    p.response.as_str(),
+                )?;
+            }
             let updated = get_task(tx, &task.task_id)?;
             let response = json!({"task": updated, "resumed": true});
             receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
