@@ -4,8 +4,11 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{client, Home};
 use serde_json::{json, Value};
+use tamma_connectors::{testing::Scripted, vault::MemoryVault};
 use tamma_core::{CommandId, UserSessionAuth};
 use tammad::{Client, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
 
@@ -22,7 +25,12 @@ fn error_code(err: &tammad::ClientError) -> Option<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ipc_governance_mutations_without_user_session_are_refused() {
     let home = Home::new();
-    let daemon = home.start().await;
+    let mut cfg = home.config();
+    // Use an in-memory vault and scripted transport so `decision.key.check` / `verify` are
+    // deterministic on headless Linux CI (no OS secret service) and never touch the network.
+    cfg.connectors.vault = Some(Arc::new(MemoryVault::default()));
+    cfg.connectors.transport = Arc::new(Scripted::new());
+    let daemon = tammad::start(cfg).await.unwrap();
     let mut raw = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
         .await
         .unwrap();
@@ -33,7 +41,8 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
     assert!(raw.call("daemon.status", json!({})).await.is_ok());
     assert!(raw.call("task.inbox", json!({})).await.is_ok());
     assert!(raw.call("config.resolve", json!({})).await.is_ok());
-    assert!(raw.call("decision.key.check", json!({})).await.is_ok());
+    let key_status = raw.call("decision.key.check", json!({})).await.unwrap();
+    assert_eq!(key_status, json!({"present": false, "last4": null}));
 
     // Every governance/policy/approval/consent mutation must be refused with GOVERNANCE.USER_SESSION_REQUIRED.
     let blocked: Vec<(&str, Value)> = vec![
@@ -49,6 +58,7 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         ("config.reset_section", json!({"section": "decisions"})),
         ("decision.key.set", json!({"key": "dummy-secret"})),
         ("decision.key.clear", json!({})),
+        ("decision.key.verify", json!({})),
         (
             "task.respond",
             json!({
@@ -170,6 +180,14 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         .await
         .expect_err("self-asserted cli_tty must be refused");
     assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
+
+    // A verified Desktop capability session IS allowed to call `decision.key.verify`.
+    let mut desktop = client(&daemon).await;
+    let verified = desktop
+        .call("decision.key.verify", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(verified, json!({"valid": false, "status": "missing"}));
 
     // Dial remains unchanged at 75.
     let after = raw.call("governance.dial.get", json!({})).await.unwrap();

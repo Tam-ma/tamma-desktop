@@ -152,7 +152,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "config.set_local" | "config.reset_section" => {
             Some("change configuration or consent settings")
         }
-        "decision.key.set" | "decision.key.clear" => Some("change Fast-decisions credentials"),
+        "decision.key.set" | "decision.key.clear" | "decision.key.verify" => {
+            Some("manage or verify Fast-decisions credentials")
+        }
         "brain.workflow_consent" => Some("grant cloud workflow consent"),
         "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
@@ -381,6 +383,7 @@ mod tests {
             "config.reset_section",
             "decision.key.set",
             "decision.key.clear",
+            "decision.key.verify",
             "brain.workflow_consent",
             "brain.configure",
             "remote.config.set",
