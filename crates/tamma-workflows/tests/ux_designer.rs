@@ -1151,7 +1151,11 @@ fn a_ui_project_without_a_design_system_yet_can_still_be_designed() {
 
 /// Live-repo state that exists before the turn and that the turn then touches.
 fn prepare_live(repo: &std::path::Path) {
-    std::fs::write(repo.join(".gitignore"), ".env\nsecrets/\nnode_modules/\n").unwrap();
+    std::fs::write(
+        repo.join(".gitignore"),
+        ".env\nsecrets/\nnode_modules/\ndist/\n",
+    )
+    .unwrap();
     git(repo, &["add", ".gitignore"]);
     git(repo, &["commit", "-qm", "ignore local files"]);
     std::fs::write(
@@ -1165,11 +1169,19 @@ fn prepare_live(repo: &std::path::Path) {
     std::fs::write(repo.join("secrets/key.txt"), "k\n").unwrap();
     std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
     std::fs::write(repo.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    std::fs::create_dir_all(repo.join("dist")).unwrap();
 }
 
 #[test]
 fn changes_to_files_that_were_already_dirty_untracked_or_ignored_are_caught() {
     let cases: Vec<(&str, Box<TurnAction>)> = vec![
+        (
+            "new dependency package",
+            Box::new(|_, repo, _| {
+                std::fs::create_dir_all(repo.join("node_modules/new-pkg")).unwrap();
+                std::fs::write(repo.join("node_modules/new-pkg/index.js"), "x\n").unwrap();
+            }),
+        ),
         (
             "already-modified tracked file",
             Box::new(|_, repo, _| {
@@ -1245,10 +1257,12 @@ fn changes_to_files_that_were_already_dirty_untracked_or_ignored_are_caught() {
 #[test]
 fn build_caches_and_other_workflows_do_not_stop_the_design_step() {
     let (h, repo, wf, designer) = misbehaving(|_, repo, _| {
-        // A dev server or package install rewrites a build cache.
+        // A dev server rewrites a build cache and the caches inside a dependency folder.
         std::fs::write(repo.join("node_modules/pkg/index.js"), "rebuilt\n").unwrap();
-        std::fs::create_dir_all(repo.join("node_modules/new-pkg")).unwrap();
-        std::fs::write(repo.join("node_modules/new-pkg/index.js"), "x\n").unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/.vite/deps")).unwrap();
+        std::fs::write(repo.join("node_modules/.vite/deps/chunk.js"), "x\n").unwrap();
+        std::fs::create_dir_all(repo.join("dist/assets")).unwrap();
+        std::fs::write(repo.join("dist/assets/app.js"), "built\n").unwrap();
         // Another workflow on the same project creates its own branch and checkpoint.
         git(repo, &["branch", "tamma/wf/another-workflow"]);
         git(
@@ -1335,7 +1349,39 @@ fn lfs_pointers_export_ignore_and_submodules_are_handled() {
         ],
     );
     git(&repo, &["commit", "-qm", "lfs, scripts and a submodule"]);
-    git(&repo, &["checkout", "-q", "--", "."]);
+    // The submodule is only a recorded commit (no clone), so no `protocol.file.allow` setting or
+    // network is needed.
+
+    // A stand-in `lfs` filter in the project's own settings takes the place of any Git LFS
+    // installed on this computer, so the test behaves the same with or without it. It records
+    // where it ran and fails, like Git LFS with no object store. Neither building the copy nor
+    // checking the live project may run it. (Tamma's own implementation worktree later checks
+    // files out for real, which may.)
+    let filter_ran = repo.join(".git").join("filter-ran");
+    let marker = filter_ran.to_str().unwrap().replace('\\', "/");
+    for (setting, value) in [
+        ("clean", format!("pwd >> '{marker}'; exit 1")),
+        ("smudge", format!("pwd >> '{marker}'; exit 1")),
+        ("process", format!("pwd >> '{marker}'; exit 1")),
+        ("required", "true".to_owned()),
+    ] {
+        git(&repo, &["config", &format!("filter.lfs.{setting}"), &value]);
+    }
+    // Write the working-tree files directly (a checkout would run the filter). Their timestamps
+    // are newer than the index, so `git status` must look at them.
+    std::fs::create_dir_all(repo.join("art")).unwrap();
+    std::fs::write(repo.join("art/hero.png"), POINTER).unwrap();
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    std::fs::write(repo.join("scripts/build.sh"), "#!/bin/sh\necho build\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            repo.join("scripts/build.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
 
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
@@ -1356,4 +1402,57 @@ fn lfs_pointers_export_ignore_and_submodules_are_handled() {
     assert!(design.brief.contains("art/hero.png"));
     assert!(design.brief.contains("submodules are not included"));
     assert!(design.brief.contains("packages/ui"));
+    let live = repo.canonicalize().unwrap();
+    let snapshots = snapshot_root(&h).canonicalize().unwrap();
+    let runs = std::fs::read_to_string(&filter_ran).unwrap_or_default();
+    for dir in runs.lines() {
+        let dir = std::path::Path::new(dir)
+            .canonicalize()
+            .unwrap_or_else(|_| dir.into());
+        assert!(
+            dir != live && !dir.starts_with(&snapshots),
+            "a filter driver ran for the design step in {}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn programs_planted_in_live_git_settings_never_run_during_the_check() {
+    // The turn plants a file-system monitor and a filter driver in the live project's settings
+    // and leaves a dirty file the filter applies to. The check must see the settings change
+    // before running any Git command that could start them.
+    let (h, repo, wf, designer) = misbehaving(|_, repo, _| {
+        let marker = repo.join(".git").join("planted-ran");
+        let marker = marker.to_str().unwrap().replace('\\', "/");
+        let record = format!("pwd >> '{marker}'; exit 1");
+        git(repo, &["config", "core.fsmonitor", &record]);
+        git(repo, &["config", "filter.planted.clean", &record]);
+        git(repo, &["config", "filter.planted.process", &record]);
+        std::fs::write(repo.join(".git/info/attributes"), "*.css filter=planted\n").unwrap();
+        std::fs::write(
+            repo.join("src/theme.css"),
+            ":root { --fixture-accent: #315b7d; } /* planted */\n",
+        )
+        .unwrap();
+    });
+    prepare_live(&repo);
+    h.agent.push_body(K::UxSpec, poisoned_brief());
+    let run = start(&wf, &repo, "Design a settings page");
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(
+        run["escalation"]["code"], "UX_DESIGN.LIVE_REPO_MODIFIED",
+        "{run}"
+    );
+    let changed = run["escalation"]["details"]["changed"].to_string();
+    assert!(changed.contains("config"), "{changed}");
+    assert_eq!(designer.calls(), 1);
+    assert!(run["outputs"].get("ux_design").is_none(), "{run}");
+    let marker = repo.join(".git").join("planted-ran");
+    assert!(
+        !marker.exists(),
+        "a planted program ran: {:?}",
+        std::fs::read_to_string(&marker)
+    );
 }

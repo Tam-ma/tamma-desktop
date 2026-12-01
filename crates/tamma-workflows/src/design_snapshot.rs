@@ -39,21 +39,21 @@ const MAX_HASHED_FILES: usize = 512;
 const MAX_HASHED_BYTES: u64 = 16 * 1024 * 1024;
 /// Blob bytes fetched per `git cat-file --batch` call while building the copy.
 const BATCH_BYTES: u64 = 32 * 1024 * 1024;
-/// Untracked and ignored live files whose contents are hashed (beyond this only their size and
-/// modification time are compared).
+/// Untracked and ignored live files whose contents are hashed (beyond this their size,
+/// modification and change times and file id are compared).
 const LIVE_CONTENT_BUDGET: u64 = 64 * 1024 * 1024;
 /// Largest single untracked or ignored live file whose contents are hashed.
 const LIVE_CONTENT_MAX_FILE: u64 = 4 * 1024 * 1024;
-/// Untracked and ignored live entries recorded before the listing is marked truncated.
-const LIVE_ENTRY_BUDGET: usize = 50_000;
+/// Untracked and ignored live entries checked. A project with more than this outside build
+/// folders cannot be checked completely, so the design step refuses to start (fails closed).
+const LIVE_ENTRY_BUDGET: usize = 200_000;
 /// Paths named in the designer's note about LFS pointers and submodules.
 const NOTE_PATHS: usize = 20;
 
-/// Ignored folders that tools rewrite constantly (dependency installs, build output, caches).
-/// Their presence is compared but not their contents, so a background build or dev server does
-/// not stop the design step.
+/// Ignored folders that tools rewrite constantly (build output and caches). Their presence is
+/// compared but not their contents, so a background build or dev server does not stop the design
+/// step. Dependency folders are listed separately in [`DEPENDENCY_DIRS`].
 const BUILD_CACHE_DIRS: &[&str] = &[
-    "node_modules",
     "target",
     "dist",
     "build",
@@ -71,15 +71,26 @@ const BUILD_CACHE_DIRS: &[&str] = &[
     ".mypy_cache",
     ".gradle",
     ".dart_tool",
-    "Pods",
     "DerivedData",
-    ".venv",
-    "venv",
 ];
+
+/// Ignored dependency folders. Hashing every installed file would be too slow, and tools keep
+/// caches inside them, but their code runs in later builds. So the names of their top-level
+/// entries (each installed package; dot-named caches aside) are compared: adding, removing or
+/// replacing a package is caught, an edit inside an existing package is not.
+const DEPENDENCY_DIRS: &[&str] = &["node_modules", ".venv", "venv", "Pods"];
 
 pub(crate) const UNAVAILABLE: &str = "UX_DESIGN.SNAPSHOT_UNAVAILABLE";
 pub(crate) const SNAPSHOT_MODIFIED: &str = "UX_DESIGN.SNAPSHOT_MODIFIED";
 pub(crate) const LIVE_REPO_MODIFIED: &str = "UX_DESIGN.LIVE_REPO_MODIFIED";
+
+fn too_many_files() -> WorkflowError {
+    WorkflowError::coded(
+        tamma_core::ErrorCode::Conflict,
+        UNAVAILABLE,
+        "The project folder has too many untracked or ignored files to check, so the design step cannot confirm it leaves the project unchanged. Remove or clean up unused files outside build folders, then resume.",
+    )
+}
 
 pub(crate) fn unavailable() -> WorkflowError {
     WorkflowError::coded(
@@ -343,26 +354,130 @@ fn foreign_worktrees(listing: &str, managed: Option<&str>) -> String {
 ///   same project can keep working;
 /// * linked worktrees, except Tamma's own;
 /// * `config`, `config.worktree`, the hooks folder (and the configured `core.hooksPath` when it
-///   is elsewhere), `info/` and `objects/info/alternates` / `http-alternates`.
+///   is elsewhere), `info/` and `objects/info/alternates` / `http-alternates`;
+/// * every Git setting in effect for the project, from every scope and included file
+///   (`git config --list --show-origin`), so a change to the person's own Git settings counts.
+///
+/// The control plane is compared first, without running any Git command that could start a
+/// configured program. Only when it is unchanged are the working-tree commands run, and those
+/// turn off file-system monitors, external diff tools and text conversion.
 ///
 /// Working tree:
 /// * the full `git diff HEAD` and `git diff --cached` (binary-safe, no external diff or
 ///   textconv), plus the short status of tracked files, so edits to files that were already
 ///   modified are caught;
-/// * every untracked file and every ignored file: size and modification time, plus a content
-///   hash (up to 4 MiB per file and 64 MiB in all);
+/// * every untracked file and every ignored file: size, modification time and a content hash
+///   (up to 4 MiB per file and 64 MiB in all); files past that limit add their change time and
+///   file id, which ordinary tools cannot set back;
 /// * ignored folders are walked the same way, except known build caches ([`BUILD_CACHE_DIRS`])
-///   whose presence alone is compared.
+///   whose presence alone is compared, and dependency folders ([`DEPENDENCY_DIRS`]) whose
+///   top-level entries are compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LiveFingerprint(BTreeMap<&'static str, String>);
+struct LiveFingerprint {
+    parts: BTreeMap<&'static str, String>,
+    /// More entries than [`LIVE_ENTRY_BUDGET`]: the listing is incomplete.
+    truncated: bool,
+}
+
+/// Git options for every working-tree command run against the live repository: never start a
+/// file-system monitor, whatever the person's (or a changed) setting says. Filter drivers are
+/// switched off separately ([`filters_off`]).
+const SAFE_LIVE_GIT: [&str; 2] = ["-c", "core.fsmonitor=false"];
+
+/// `-c` options that switch off every configured filter driver (Git LFS and any other clean,
+/// smudge or process filter) for one command. Without them `git status` and `git diff` may run a
+/// filter on a file whose timestamps changed, and a filter can change the repository itself
+/// (Git LFS installs its hooks and settings the first time it runs). Files are then compared as
+/// stored, with or without Git LFS installed.
+fn filters_off(git: &Git, root: &Path) -> Option<Vec<String>> {
+    let out = git
+        .cmd(root)
+        .args(SAFE_LIVE_GIT)
+        .args(["config", "-z", "--name-only", "--get-regexp", r"^filter\."])
+        .run_allow_fail()
+        .ok()?;
+    // Exit code 1 means no filter settings at all.
+    if !matches!(out.code, Some(0 | 1)) {
+        return None;
+    }
+    let mut drivers: Vec<String> = nul_separated(&out.stdout)
+        .filter_map(|key| {
+            let key = key.trim().to_owned();
+            let rest = key.strip_prefix("filter.")?;
+            let (driver, _) = rest.rsplit_once('.')?;
+            (!driver.is_empty()).then(|| driver.to_owned())
+        })
+        .collect();
+    drivers.sort();
+    drivers.dedup();
+    let mut args = Vec::new();
+    for driver in drivers {
+        for (setting, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            args.push("-c".to_owned());
+            args.push(format!("filter.{driver}.{setting}={value}"));
+        }
+    }
+    Some(args)
+}
 
 impl LiveFingerprint {
+    /// The Git control plane: settings in every scope, hooks, `info/` and alternates. Reads
+    /// files and runs only `git config --list`, which never starts a configured program.
+    fn control_plane(git: &Git, repo: &LiveRepo) -> Option<BTreeMap<&'static str, String>> {
+        let mut parts = BTreeMap::new();
+        let settings = git
+            .cmd(&repo.toplevel)
+            .args(["config", "--list", "--show-origin", "-z"])
+            .run_allow_fail()
+            .ok()?;
+        let config = [
+            hash_path(&repo.common_dir.join("config"), &no_skip)?,
+            hash_path(&repo.common_dir.join("config.worktree"), &no_skip)?,
+            hash_path(&repo.git_dir.join("config.worktree"), &no_skip)?,
+            digest(&settings.stdout),
+        ];
+        parts.insert("config", config.join(","));
+        let mut hooks = vec![hash_path(&repo.common_dir.join("hooks"), &no_skip)?];
+        if comparable(&repo.hooks) != comparable(&repo.common_dir.join("hooks")) {
+            hooks.push(hash_path(&repo.hooks, &no_skip)?);
+        }
+        parts.insert("hooks", hooks.join(","));
+        parts.insert("info", hash_path(&repo.common_dir.join("info"), &no_skip)?);
+        let objects_info = repo.common_dir.join("objects").join("info");
+        parts.insert(
+            "alternates",
+            [
+                hash_path(&objects_info.join("alternates"), &no_skip)?,
+                hash_path(&objects_info.join("http-alternates"), &no_skip)?,
+            ]
+            .join(","),
+        );
+        Some(parts)
+    }
+
     /// `None` when Git or the file system could not answer, which callers treat as a change.
     fn capture(git: &Git, repo: &LiveRepo) -> Option<Self> {
+        let mut parts = Self::control_plane(git, repo)?;
+        Self::capture_working_tree(git, repo, &mut parts)
+    }
+
+    /// Adds `HEAD`, refs, worktrees and the working tree to `parts`. Run only after the control
+    /// plane is known to be unchanged.
+    fn capture_working_tree(
+        git: &Git,
+        repo: &LiveRepo,
+        parts: &mut BTreeMap<&'static str, String>,
+    ) -> Option<Self> {
         let root = &repo.toplevel;
-        let run = |args: &[&str]| git.cmd(root).args(args).run_allow_fail().ok();
-        let run_ok = |args: &[&str]| git.cmd(root).args(args).run().ok().map(|out| out.stdout);
-        let mut parts = BTreeMap::new();
+        let filters = filters_off(git, root)?;
+        let command = |args: &[&str]| git.cmd(root).args(SAFE_LIVE_GIT).args(&filters).args(args);
+        let run = |args: &[&str]| command(args).run_allow_fail().ok();
+        let run_ok = |args: &[&str]| command(args).run().ok().map(|out| out.stdout);
 
         let head = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?.stdout;
         let symbolic = run(&["symbolic-ref", "--quiet", "HEAD"])?.stdout;
@@ -386,32 +501,24 @@ impl LiveFingerprint {
         );
         parts.insert("worktrees", digest(worktrees.as_bytes()));
 
-        let config = [
-            hash_path(&repo.common_dir.join("config"), &no_skip)?,
-            hash_path(&repo.common_dir.join("config.worktree"), &no_skip)?,
-            hash_path(&repo.git_dir.join("config.worktree"), &no_skip)?,
+        // Submodule checkouts are compared by commit only: looking inside them would run Git
+        // with the submodule's own settings, which are not part of the fingerprint.
+        let diff_args = [
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--binary",
+            "--ignore-submodules=dirty",
         ];
-        parts.insert("config", config.join(","));
-        let mut hooks = vec![hash_path(&repo.common_dir.join("hooks"), &no_skip)?];
-        if comparable(&repo.hooks) != comparable(&repo.common_dir.join("hooks")) {
-            hooks.push(hash_path(&repo.hooks, &no_skip)?);
-        }
-        parts.insert("hooks", hooks.join(","));
-        parts.insert("info", hash_path(&repo.common_dir.join("info"), &no_skip)?);
-        let objects_info = repo.common_dir.join("objects").join("info");
-        parts.insert(
-            "alternates",
-            [
-                hash_path(&objects_info.join("alternates"), &no_skip)?,
-                hash_path(&objects_info.join("http-alternates"), &no_skip)?,
-            ]
-            .join(","),
-        );
-
-        let diff_args = ["--no-ext-diff", "--no-textconv", "--no-color", "--binary"];
         let diff = run(&[&["diff"][..], &diff_args[..], &["HEAD", "--"][..]].concat())?;
         let staged = run(&[&["diff", "--cached"][..], &diff_args[..], &["--"][..]].concat())?;
-        let tracked = run_ok(&["status", "--porcelain=v1", "-z", "--untracked-files=no"])?;
+        let tracked = run_ok(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=dirty",
+        ])?;
         parts.insert(
             "changes",
             digest(
@@ -428,13 +535,14 @@ impl LiveFingerprint {
         let mut budget = LiveBudget {
             content: LIVE_CONTENT_BUDGET,
             entries: LIVE_ENTRY_BUDGET,
+            truncated: false,
         };
         let untracked = run_ok(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-        let mut listing = String::new();
+        let mut listing = Sha256::new();
         for path in nul_separated(&untracked) {
             describe_entry(root, &path, &mut budget, &mut listing);
         }
-        parts.insert("untracked", digest(listing.as_bytes()));
+        parts.insert("untracked", hex::encode(listing.finalize()));
         let ignored = run_ok(&[
             "ls-files",
             "-z",
@@ -443,12 +551,30 @@ impl LiveFingerprint {
             "--exclude-standard",
             "--directory",
         ])?;
-        let mut listing = String::new();
+        let mut listing = Sha256::new();
         for path in nul_separated(&ignored) {
             describe_entry(root, &path, &mut budget, &mut listing);
         }
-        parts.insert("ignored", digest(listing.as_bytes()));
-        Some(LiveFingerprint(parts))
+        parts.insert("ignored", hex::encode(listing.finalize()));
+        Some(LiveFingerprint {
+            parts: std::mem::take(parts),
+            truncated: budget.truncated,
+        })
+    }
+
+    /// Names of the control-plane parts that differ from `parts`.
+    fn changed_control_plane(
+        &self,
+        parts: Option<&BTreeMap<&'static str, String>>,
+    ) -> Vec<&'static str> {
+        match parts {
+            None => vec!["unreadable"],
+            Some(parts) => parts
+                .iter()
+                .filter(|(key, value)| self.parts.get(*key) != Some(value))
+                .map(|(key, _)| *key)
+                .collect(),
+        }
     }
 
     /// Names of the parts that differ (for the run history, not shown as the message).
@@ -456,9 +582,9 @@ impl LiveFingerprint {
         match other {
             None => vec!["unreadable"],
             Some(other) => self
-                .0
+                .parts
                 .iter()
-                .filter(|(key, value)| other.0.get(*key) != Some(value))
+                .filter(|(key, value)| other.parts.get(*key) != Some(value))
                 .map(|(key, _)| *key)
                 .collect(),
         }
@@ -468,33 +594,51 @@ impl LiveFingerprint {
 struct LiveBudget {
     content: u64,
     entries: usize,
+    truncated: bool,
 }
 
-/// Appends one line per file under `relative` (a file or, for ignored listings, a folder).
-fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mut String) {
+/// Hashes one line per file under `relative` (a file or, for ignored listings, a folder).
+fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mut Sha256) {
     if budget.entries == 0 {
-        out.push_str("…truncated\n");
+        budget.truncated = true;
         return;
     }
     budget.entries -= 1;
     let trimmed = relative.trim_end_matches('/');
     let path = root.join(trimmed);
+    let mut line = |text: String| out.update(text.as_bytes());
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-        out.push_str(&format!("{trimmed}\tmissing\n"));
+        line(format!("{trimmed}\tmissing\n"));
         return;
     };
     let kind = metadata.file_type();
     if kind.is_dir() {
         let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
         if BUILD_CACHE_DIRS.contains(&name) {
-            out.push_str(&format!("{trimmed}/\tbuild cache\n"));
+            line(format!("{trimmed}/\tbuild cache\n"));
             return;
         }
-        out.push_str(&format!("{trimmed}/\n"));
         let Ok(entries) = std::fs::read_dir(&path) else {
-            out.push_str(&format!("{trimmed}/\tunreadable\n"));
+            line(format!("{trimmed}/\tunreadable\n"));
             return;
         };
+        if DEPENDENCY_DIRS.contains(&name) {
+            let mut packages: Vec<String> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let kind = entry.file_type().ok()?;
+                    (!name.starts_with('.')).then(|| format!("{name}:{}", kind_letter(kind)))
+                })
+                .collect();
+            packages.sort();
+            line(format!(
+                "{trimmed}/\tdependencies {}\n",
+                packages.join("\t")
+            ));
+            return;
+        }
+        line(format!("{trimmed}/\n"));
         let mut names: Vec<String> = entries
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -507,10 +651,7 @@ fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mu
     }
     if kind.is_symlink() {
         let target = std::fs::read_link(&path).unwrap_or_default();
-        out.push_str(&format!(
-            "{trimmed}\tsymlink {}\n",
-            target.to_string_lossy()
-        ));
+        line(format!("{trimmed}\tsymlink {}\n", target.to_string_lossy()));
         return;
     }
     let len = metadata.len();
@@ -518,13 +659,49 @@ fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mu
         budget.content -= len;
         hash_file(&path).unwrap_or_else(|_| "unreadable".into())
     } else {
-        "not hashed".into()
+        format!("not hashed {}", change_stamp(&metadata))
     };
-    out.push_str(&format!(
+    line(format!(
         "{trimmed}\t{len}\t{}\t{:o}\t{content}\n",
         mtime_nanos(&metadata),
         unix_mode(&metadata)
     ));
+}
+
+fn kind_letter(kind: std::fs::FileType) -> char {
+    if kind.is_dir() {
+        'd'
+    } else if kind.is_symlink() {
+        'l'
+    } else {
+        'f'
+    }
+}
+
+/// The change time and file id of a file whose contents are not hashed. Unlike the
+/// modification time, ordinary tools cannot set the change time back after a write.
+#[cfg(unix)]
+fn change_stamp(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{}.{} {}:{}",
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.dev(),
+        metadata.ino()
+    )
+}
+
+/// Windows has no change time that ordinary tools leave alone, so the creation time is used
+/// (a replaced file gets a new one).
+#[cfg(not(unix))]
+fn change_stamp(metadata: &std::fs::Metadata) -> String {
+    metadata
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1095,6 +1272,9 @@ impl DesignSnapshot {
             .resolve_commit(&live.toplevel, base_ref)
             .map_err(|_| unavailable())?;
         let before_live = LiveFingerprint::capture(&git, &live).ok_or_else(unavailable)?;
+        if before_live.truncated {
+            return Err(too_many_files());
+        }
 
         let root = snapshot_root(workflows_dir);
         std::fs::create_dir_all(&root).map_err(|_| unavailable())?;
@@ -1177,7 +1357,16 @@ impl DesignSnapshot {
 
     /// Fails when the live repository or the copy differs from how it was before the turn.
     fn check(&self) -> Result<()> {
-        let live = LiveFingerprint::capture(&self.git, &self.live);
+        // Settings, hooks and `info/` first: if the turn changed them, stop before running any
+        // working-tree Git command that might pick up the change.
+        let control = LiveFingerprint::control_plane(&self.git, &self.live);
+        let changed = self.before_live.changed_control_plane(control.as_ref());
+        if !changed.is_empty() {
+            return Err(Self::modified(LIVE_REPO_MODIFIED, &changed));
+        }
+        let live = control.and_then(|mut parts| {
+            LiveFingerprint::capture_working_tree(&self.git, &self.live, &mut parts)
+        });
         if live.as_ref() != Some(&self.before_live) {
             let changed = self.before_live.changed(live.as_ref());
             return Err(Self::modified(LIVE_REPO_MODIFIED, &changed));
@@ -1274,21 +1463,21 @@ mod tests {
     fn windows_path_spellings_compare_equal() {
         // `std::fs::canonicalize` on Windows returns the verbatim form; `dunce` and Git do not.
         assert_eq!(
-            comparable(Path::new(r"\\?\C:\Users\me\tamma\design-snapshots\wf.1")),
-            comparable(Path::new(r"C:\Users\me\tamma\design-snapshots\wf.1"))
+            comparable(Path::new(r"\\?\C:\work\tamma\design-snapshots\wf.1")),
+            comparable(Path::new(r"C:\work\tamma\design-snapshots\wf.1"))
         );
         assert_eq!(
-            comparable(Path::new(r"C:/Users/me/tamma/design-snapshots/wf.1/")),
-            "C:/Users/me/tamma/design-snapshots/wf.1"
+            comparable(Path::new(r"C:/work/tamma/design-snapshots/wf.1/")),
+            "C:/work/tamma/design-snapshots/wf.1"
         );
         assert_eq!(
             comparable(Path::new(r"\\?\UNC\server\share\repo")),
             comparable(Path::new(r"\\server\share\repo"))
         );
         assert_eq!(comparable(Path::new("C:/")), "C:/");
-        assert!(is_within("C:/Users/me/repo/src", "C:/Users/me/repo"));
-        assert!(is_within("C:/Users/me/repo", "C:/Users/me/repo"));
-        assert!(!is_within("C:/Users/me/repo-2", "C:/Users/me/repo"));
+        assert!(is_within("C:/work/repo/src", "C:/work/repo"));
+        assert!(is_within("C:/work/repo", "C:/work/repo"));
+        assert!(!is_within("C:/work/repo-2", "C:/work/repo"));
         assert!(is_within("C:/anything", "C:/"));
     }
 
@@ -1296,36 +1485,36 @@ mod tests {
     fn disconnection_check_accepts_mixed_windows_spellings() {
         // The copy is named through `std::fs::canonicalize` (`\\?\C:\…`) while Git reports
         // `C:/…` and `dunce` gives `C:\…`: all three are the same folder.
-        let copy = Path::new(r"\\?\C:\Users\me\tamma\design-snapshots\wf.1");
-        let live = [Path::new(r"C:\Users\me\code\shop")];
+        let copy = Path::new(r"\\?\C:\work\tamma\design-snapshots\wf.1");
+        let live = [Path::new(r"C:\work\code\shop")];
         assert!(paths_disconnected(
             copy,
-            Path::new("C:/Users/me/tamma/design-snapshots/wf.1/.git"),
-            Path::new(r"C:\Users\me\tamma\design-snapshots\wf.1"),
-            "[core]\n\thooksPath = C:\\\\Users\\\\me\\\\tamma\\\\design-snapshots\\\\wf.1\\\\.git\\\\hooks-disabled\n",
+            Path::new("C:/work/tamma/design-snapshots/wf.1/.git"),
+            Path::new(r"C:\work\tamma\design-snapshots\wf.1"),
+            "[core]\n\thooksPath = C:\\\\work\\\\tamma\\\\design-snapshots\\\\wf.1\\\\.git\\\\hooks-disabled\n",
             &live,
         ));
         // Git reporting the live repository's own folders is never accepted.
         assert!(!paths_disconnected(
             copy,
-            Path::new("C:/Users/me/code/shop/.git"),
-            Path::new("C:/Users/me/tamma/design-snapshots/wf.1"),
+            Path::new("C:/work/code/shop/.git"),
+            Path::new("C:/work/tamma/design-snapshots/wf.1"),
             "",
             &live,
         ));
         // A live path in the config, even with Windows escaping, is refused.
         assert!(!paths_disconnected(
             copy,
-            Path::new("C:/Users/me/tamma/design-snapshots/wf.1/.git"),
-            Path::new("C:/Users/me/tamma/design-snapshots/wf.1"),
-            "[core]\n\thooksPath = C:\\\\Users\\\\me\\\\code\\\\shop\\\\.git\\\\hooks\n",
+            Path::new("C:/work/tamma/design-snapshots/wf.1/.git"),
+            Path::new("C:/work/tamma/design-snapshots/wf.1"),
+            "[core]\n\thooksPath = C:\\\\work\\\\code\\\\shop\\\\.git\\\\hooks\n",
             &live,
         ));
         // A copy inside the live repository (or the reverse) is refused.
         assert!(!paths_disconnected(
-            Path::new(r"\\?\C:\Users\me\code\shop\tmp\copy"),
-            Path::new("C:/Users/me/code/shop/tmp/copy/.git"),
-            Path::new("C:/Users/me/code/shop/tmp/copy"),
+            Path::new(r"\\?\C:\work\code\shop\tmp\copy"),
+            Path::new("C:/work/code/shop/tmp/copy/.git"),
+            Path::new("C:/work/code/shop/tmp/copy"),
             "",
             &live,
         ));
