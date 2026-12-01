@@ -81,6 +81,7 @@ export type DaemonOp =
       accent_color?: string;
       binary?: string;
       models?: string[];
+      default_model?: string;
     }
   | { op: "provider_detect"; instance_id?: string; driver?: string; binary?: string }
   | { op: "provider_login_terminal_start"; instance_id: string; rows?: number; cols?: number }

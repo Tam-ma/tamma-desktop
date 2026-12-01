@@ -1110,10 +1110,16 @@ fn read_usage(peer: &mut Peer) -> Result<crate::usage::UsageSnapshot, ProviderEr
     Err(failure())
 }
 
+pub(crate) const MODEL_ALIASES: &[&str] = &["sonnet", "opus", "haiku"];
+
 impl ProviderDriver for ClaudeDriver {
+    fn catalog_is_builtin(&self) -> bool {
+        true
+    }
+
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         // Stable CLI aliases resolve through the signed-in account on each turn.
-        Ok(["sonnet", "opus", "haiku"].map(str::to_owned).to_vec())
+        Ok(MODEL_ALIASES.iter().map(|s| (*s).to_owned()).collect())
     }
 
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {

@@ -239,6 +239,23 @@ fn call(
                     },
                 )
                 .map_err(super::terminal::pty_error)?;
+            let login = term.clone();
+            let account_id = p.instance_id;
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                let mut changes = login.subscribe();
+                loop {
+                    if let Some(exit) = login.exit() {
+                        if exit.success && !exit.killed {
+                            tokio::task::spawn_blocking(move || hub.models_refresh(&account_id));
+                        }
+                        break;
+                    }
+                    if changes.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
             return Ok(serde_json::json!({
                 "instance_id": launch.instance_id,
                 "terminal": term.info(),

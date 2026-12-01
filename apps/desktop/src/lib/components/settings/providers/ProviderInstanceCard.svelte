@@ -7,7 +7,7 @@
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
-  import { t } from "../../../i18n/i18n.svelte";
+  import { t, i18n } from "../../../i18n/i18n.svelte";
   import AccountLimits from "../../usage/AccountLimits.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
@@ -38,6 +38,7 @@
     onUpdateAccentColor,
     onUpdateBinaryPath,
     onUpdateFolder,
+    onUpdateModel,
     onRefreshDetection,
     onRefreshModels,
     onModelPrefsChange,
@@ -55,6 +56,7 @@
     onToggleEnabled: (enabled: boolean) => Promise<void>;
     onUpdateDisplayName: (displayName: string) => Promise<void>;
     onUpdateAccentColor: (accentColor: string) => Promise<void>;
+    onUpdateModel?: (model: string) => Promise<void>;
     onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
     onUpdateFolder?: (home: AccountHome) => Promise<void>;
     onRefreshDetection: () => Promise<void>;
@@ -64,6 +66,21 @@
     onSignedOut?: (() => Promise<void>) | undefined;
   } = $props();
 
+  let addingDefault = $state(false);
+  let newModel = $state("");
+  async function chooseModel(model: string) {
+    busy = "model";
+    sectionError = null;
+    try {
+      await onUpdateModel?.(model);
+      addingDefault = false;
+      newModel = "";
+    } catch (e) {
+      sectionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = null;
+    }
+  }
   let displayNameDraft = $state("");
   let binaryPathDraft = $state("");
   let folderDraft = $state<AccountHome>("system");
@@ -84,6 +101,8 @@
 
   $effect(() => {
     folderDraft = instance.accountHome ?? "system";
+    addingDefault = false;
+    newModel = "";
     displayNameDraft = instance.displayName;
     binaryPathDraft = instance.binaryPath ?? "";
     confirmRemove = false;
@@ -320,6 +339,32 @@
       </div>
     </div>
 
+    <div class="grid gap-1.5 px-4 py-2">
+      <label class="text-xs font-medium" for={"model-" + instance.instanceId}>{i18n.t("accountModel.label")}</label>
+      <select class="field" id={"model-" + instance.instanceId} disabled={daemonOffline || busy === "model"} value={instance.defaultModel ?? ""}
+        onchange={(e) => {
+          const model = e.currentTarget.value;
+          e.currentTarget.value = instance.defaultModel ?? "";
+          if (model === "#add") addingDefault = true;
+          else void chooseModel(model);
+        }}>
+        <option value="">{i18n.t("accountModel.auto")}</option>
+        {#each instance.models as model (model)}
+          <option value={model}>{model}</option>
+        {/each}
+        <option value="#add">{i18n.t("accountModel.add")}</option>
+      </select>
+      {#if addingDefault}
+        <form class="flex gap-2" onsubmit={(e) => { e.preventDefault(); const model = newModel.trim(); if (model) void chooseModel(model); }}>
+          <input class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
+          <button class="btn btn-sm" disabled={busy === "model"}>{i18n.t("accountModel.save")}</button>
+        </form>
+      {/if}
+      {#if instance.discoveryError}<p class="text-xs text-warn">{i18n.t("accountModel.failed", {tool: meta?.shortLabel ?? instance.driver, reason: instance.discoveryError})}</p>{/if}
+      {#if instance.catalogBuiltin !== undefined && instance.models.some(m => !customModels.includes(m))}
+        <p class="text-xs text-muted">{i18n.t(instance.catalogBuiltin ? "accountModel.builtin" : "accountModel.account")}</p>
+      {/if}
+    </div>
     {#if editorTab === "account"}
     <!-- Identity: Accent color + Display name + Enabled -->
     <div class="flex flex-wrap items-end gap-3 p-4">

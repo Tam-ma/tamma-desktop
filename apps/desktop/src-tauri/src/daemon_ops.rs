@@ -257,6 +257,8 @@ pub enum DaemonOp {
         binary: Option<String>,
         #[serde(default)]
         models: Option<Vec<String>>,
+        #[serde(default)]
+        default_model: Option<String>,
     },
     ProviderDetect {
         #[serde(default)]
@@ -1419,12 +1421,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             accent_color,
             binary,
             models,
+            default_model,
         } => {
             if let Some(mode) = account_home {
                 m.insert("account_home".into(), json!(mode));
             }
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             put(&mut m, "expected_generation", *expected_generation);
+            if let Some(model) = default_model {
+                m.insert("default_model".into(), json!(model));
+            }
             if let Some(name) = display_name {
                 m.insert(
                     "display_name".into(),

@@ -157,6 +157,11 @@
   const removeModel = (kind: TaskKind, model: string) => edit((c) => (c.tasks[kind] = c.tasks[kind].filter((m) => m !== model)));
   const addModel = (kind: TaskKind, model: string) => model && edit((c) => c.tasks[kind].includes(model) || c.tasks[kind].push(model));
   const models = $derived([...new Set(daemon.choices.map(c => c.key))].map((id) => ({ id, label: modelLabel(id) })));
+  const accountIds = $derived([...new Set(daemon.choices.map(c => c.instance_id))]);
+  function choiceLabel(key: string): string {
+    const c = daemon.choices.find(choice => choice.key === key);
+    return c?.accountLabel ? `${c.accountLabel} · ${c.model || i18n.t("accountModel.auto")}` : modelLabel(key);
+  }
   const roleEntries = $derived([...new Set(models.map((m) => providerOf(m.id)))].concat(models.map((m) => m.id)));
   const addRole = (role: Role, list: "allow" | "deny", entry: string) =>
     entry && edit((c) => c.roles[role][list].includes(entry) || c.roles[role][list].push(entry));
@@ -348,7 +353,7 @@
                 <span class="w-24 shrink-0 text-xs font-medium text-muted">{TASK_LABEL[kind]}</span>
                 {#each draft.tasks[kind] as model, i (model)}
                   <span class="chip gap-0.5 bg-surface-2 pr-0.5">
-                    <span class="mr-0.5 font-mono text-2xs text-faint">{i + 1}</span>{modelLabel(model)}
+                    <span class="mr-0.5 font-mono text-2xs text-faint">{i + 1}</span>{choiceLabel(model)}
                     <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label="Move {modelLabel(model)} earlier for {kind}" disabled={i === 0} onclick={() => move(kind, i, -1)}><Icon name="chevronUp" size={12} /></button>
                     <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label="Move {modelLabel(model)} later for {kind}" disabled={i === draft.tasks[kind].length - 1} onclick={() => move(kind, i, 1)}><Icon name="chevronDown" size={12} /></button>
                     <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-danger" aria-label="Remove {modelLabel(model)} from {kind}" onclick={() => removeModel(kind, model)}><Icon name="x" size={12} /></button>
@@ -356,8 +361,15 @@
                 {/each}
                 <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label="Add model to {kind}" value="" onchange={(e) => { addModel(kind, e.currentTarget.value); e.currentTarget.value = ""; }}>
                   <option value="">＋ Add</option>
-                  {#each models.filter((m) => !draft.tasks[kind].includes(m.id)) as m (m.id)}
-                    <option value={m.id}>{m.label}</option>
+                  {#each accountIds as id (id)}
+                    {@const choices = daemon.choices.filter(c => c.instance_id === id && !draft.tasks[kind].includes(c.key))}
+                    {#if choices.length}
+                      <optgroup label={choices[0]?.accountLabel ?? id}>
+                        {#each choices as c (c.key)}
+                          <option value={c.key}>{choiceLabel(c.key)}</option>
+                        {/each}
+                      </optgroup>
+                    {/if}
                   {/each}
                 </select>
               </div>

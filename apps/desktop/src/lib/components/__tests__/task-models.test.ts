@@ -60,11 +60,16 @@ describe("Settings → Providers → Models for each task", () => {
             accounts: [
               {
                 instance_id: "claude-1",
+                account: "work",
                 vendor: "claude",
                 driver: "claude",
                 billing: "subscription",
                 enabled: true,
                 models: ["sonnet", "haiku"],
+              },
+              {
+                instance_id: "claude-2", account: "personal", vendor: "claude", driver: "claude",
+                billing: "subscription", enabled: true, models: ["haiku"],
               },
               {
                 instance_id: "codex-1",
@@ -125,12 +130,16 @@ describe("Settings → Providers → Models for each task", () => {
       expect(within(prioritySection).getByText(label)).toBeVisible();
     }
 
+    const review = within(prioritySection).getByRole("combobox", {name: "Add model to review"});
+    expect(within(review).getByRole("option", {name: "Claude (work) · haiku"})).toHaveValue("claude/haiku#claude-1");
+    expect(within(review).getByRole("option", {name: "Claude (personal) · haiku"})).toHaveValue("claude/haiku#claude-2");
+
     // Choose claude/haiku for Research and for Clarity check via the UI controls.
     for (const kind of ["research", "clarity"] as const) {
       const row = within(prioritySection).getByTestId(`priority-${kind}`);
-      await userEvent.selectOptions(within(row).getByRole("combobox", { name: `Add model to ${kind}` }), "claude/haiku");
-      await userEvent.click(within(row).getByRole("button", { name: `Remove claude/sonnet from ${kind}` }));
-      await userEvent.click(within(row).getByRole("button", { name: `Remove codex/gpt-6-luna from ${kind}` }));
+      await userEvent.selectOptions(within(row).getByRole("combobox", { name: `Add model to ${kind}` }), "claude/haiku#claude-1");
+      await userEvent.click(within(row).getByRole("button", { name: `Remove claude/sonnet#claude-1 from ${kind}` }));
+      await userEvent.click(within(row).getByRole("button", { name: `Remove codex/gpt-6-luna#codex-1 from ${kind}` }));
     }
 
     const studio = screen.getByTestId("config-studio");

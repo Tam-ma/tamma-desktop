@@ -831,6 +831,17 @@ impl HubState {
             .ok_or_else(|| {
                 HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
             })?;
+        for entry in &mut chain.entries {
+            if entry.model.is_empty() {
+                if let Some(model) = self
+                    .registry
+                    .get(&entry.instance_id)
+                    .and_then(|i| i.default_model.as_ref())
+                {
+                    entry.model.clone_from(model);
+                }
+            }
+        }
         if !inp.review_authors.is_empty() {
             let authors: Vec<_> = inp
                 .review_authors
@@ -1462,6 +1473,10 @@ impl ProviderHub {
             "state": inst.state,
             "models": inst.models,
             "custom_models": inst.custom_models,
+            "default_model": inst.default_model,
+            "discovered_at_ms": inst.discovered_at_ms,
+            "catalog_builtin": inst.catalog_builtin,
+            "discovery_error": inst.discovery_error,
             "config": inst.config,
             "env_keys": inst.env.keys().collect::<Vec<_>>(),
             "credential": credential,
@@ -1626,7 +1641,13 @@ impl ProviderHub {
                 .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
         ];
         self.emit(events);
-        Ok(view)
+        drop(inner);
+        if inst.driver.is_known() {
+            self.models_refresh(inst.instance_id.as_str())?;
+        }
+        Ok(instance_view(
+            self.lock().state.registry.live(inst.instance_id.as_str())?,
+        ))
     }
 
     /// Tool and account names suitable for a stored review by this instance.
@@ -2236,7 +2257,7 @@ impl ProviderHub {
                 }
                 Some(crate::chains::ChainEntry {
                     instance_id: inst.instance_id.to_string(),
-                    model: inst.models.first().cloned().unwrap_or_default(),
+                    model: inst.default_model.clone().unwrap_or_default(),
                     tier: None,
                     allow_roles: vec![],
                     deny_roles: vec![],
@@ -3222,22 +3243,17 @@ impl ProviderHub {
         result: Result<LoginOutcome, ProviderError>,
     ) {
         let now = self.now();
-        let Some(view) = self.logins.finish(login_id, &result, now) else {
+        let Some(view) = self.logins.get(login_id) else {
             return;
         };
-        let Ok(outcome) = result else {
-            return;
-        };
-        if !outcome.verified {
-            return;
-        }
-        if let Err(e) = self.apply_login(&view, generation, &outcome, now) {
-            let _ = self.logins.finish(
-                login_id,
-                &Err(ProviderError::new(ErrorKind::Unknown, e.message)),
-                now,
-            );
-        }
+        let result = result.and_then(|outcome| {
+            if outcome.verified {
+                self.apply_login(&view, generation, &outcome, now)
+                    .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.message))?;
+            }
+            Ok(outcome)
+        });
+        self.logins.finish(login_id, &result, self.now());
     }
 
     /// Applies a verified sign-in: `AuthRequired` → `Active`, clears the auth-required usage
@@ -3295,6 +3311,8 @@ impl ProviderHub {
                 .state
                 .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
         ]);
+        drop(guard);
+        self.models_refresh(id)?;
         Ok(())
     }
 
@@ -3327,44 +3345,88 @@ impl ProviderHub {
         Ok(json!({"login": self.logins.cancel(login_id)?}))
     }
 
+    pub fn refresh_stale_catalogs(&self) {
+        let now = self.now();
+        let ids: Vec<_> = self
+            .lock()
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|i| {
+                i.enabled
+                    && (i.models.is_empty()
+                        || i.discovered_at_ms
+                            .is_none_or(|t| now.saturating_sub(t) >= 86_400_000))
+            })
+            .map(|i| i.instance_id.clone())
+            .collect();
+        for id in ids {
+            if self.models_refresh(id.as_str()).is_err() {
+                tracing::warn!(
+                    "account changed or could not be saved during startup model refresh"
+                );
+            }
+        }
+    }
+
     /// `provider.account.models.refresh`: explicit catalog discovery, persisted to the
     /// instance (bounded, deduplicated) and announced to the projection.
     pub fn models_refresh(&self, id: &str) -> Result<Value, HubError> {
-        let (inst, ctx) = self.live_context(id)?;
+        let inst = self.lock().state.registry.live(id)?.clone();
         let driver = self.factory.driver(&inst);
-        let discovered = driver.discover_models(&ctx).map_err(|e| {
-            HubError::new(
-                match e.kind {
-                    ErrorKind::Unsupported => tamma_core::ErrorCode::InvalidParams,
-                    ErrorKind::AuthExpired => tamma_core::ErrorCode::Conflict,
-                    _ => tamma_core::ErrorCode::Internal,
-                },
-                e.message.clone(),
-            )
-            .with_data(json!({"error": e}))
-        })?;
-        let mut models = sanitize_catalog(&discovered);
+        let result = self
+            .context(&inst)
+            .map_err(|_| ErrorKind::Unavailable)
+            .and_then(|ctx| driver.discover_models(&ctx).map_err(|e| e.kind));
+        let (mut models, error) = match result.map(|models| sanitize_catalog(&models)) {
+            Ok(models) if !models.is_empty() => (models, None),
+            result => {
+                let reason = match result {
+                    Ok(_) => "the provider returned no models",
+                    Err(ErrorKind::AuthExpired) => "not signed in",
+                    Err(ErrorKind::Unsupported) => "the tool does not provide a model list",
+                    Err(ErrorKind::RateLimited) => "too many requests",
+                    Err(_) => "the provider is unavailable",
+                };
+                tracing::warn!(driver = %inst.driver.wire(), reason, "model discovery failed");
+                (
+                    known_models(&inst.driver)
+                        .iter()
+                        .map(|m| (*m).to_owned())
+                        .collect(),
+                    Some(reason.to_owned()),
+                )
+            }
+        };
         let now = self.now();
         let mut guard = self.lock();
         let inner = &mut *guard;
         let updated = {
             let i = inner.state.registry.live_mut(id)?;
-            if i.credential_generation != inst.credential_generation {
+            if i.credential_generation != inst.credential_generation
+                || i.config != inst.config
+                || i.discovered_at_ms != inst.discovered_at_ms
+            {
                 return Err(HubError::conflict(
-                    "the credential changed during the refresh; refresh again",
+                    "the account changed during the refresh; refresh again",
                 ));
             }
-            // Claude lists CLI aliases. Full model names configured before discovery
-            // was supported are still valid and may be referenced by routing rules.
-            if i.driver == crate::ids::DriverKind::ClaudeAgent {
-                let mut merged = i.models.clone();
-                merged.extend(
-                    models
-                        .iter()
-                        .filter(|model| !i.models.contains(model))
-                        .cloned(),
-                );
-                models = merged;
+            // Migrate full Claude model IDs saved before custom models were tracked.
+            if i.driver == crate::ids::DriverKind::ClaudeAgent && i.discovered_at_ms.is_none() {
+                for model in &i.models {
+                    if !models.contains(model) && !i.custom_models.contains(model) {
+                        i.custom_models.push(model.clone());
+                    }
+                }
+            }
+            i.catalog_builtin = error.is_some() || driver.catalog_is_builtin();
+            i.discovery_error = error;
+            i.discovered_at_ms = Some(now);
+            if let Some(default) = &i.default_model {
+                if !models.contains(default) {
+                    models.push(default.clone());
+                }
             }
             for model in &i.custom_models {
                 if !models.contains(model) {
@@ -3615,6 +3677,21 @@ impl ProviderHub {
 }
 
 /// Bounded, deduplicated, order-preserving catalog.
+// Claude Code aliases, Codex model/list, agy models, Gemini CLI model aliases,
+// and opencode models. These are usable CLI identifiers, independent of entitlement.
+fn known_models(driver: &crate::ids::DriverKind) -> &'static [&'static str] {
+    use crate::ids::DriverKind::*;
+    match driver {
+        ClaudeAgent => crate::drivers::claude::MODEL_ALIASES,
+        Codex => &["gpt-6.2-sol", "gpt-6.2-astra"],
+        // https://geminicli.com/docs/cli/model/
+        Gemini => &["gemini-2.5-pro", "gemini-2.5-flash"],
+        Antigravity => &["gemini-4-neon-high", "gemini-4-carbon-medium"],
+        OpenCode => &["opencode/big-pickle", "opencode/beam-free"],
+        _ => &[],
+    }
+}
+
 fn sanitize_catalog(models: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for m in models {

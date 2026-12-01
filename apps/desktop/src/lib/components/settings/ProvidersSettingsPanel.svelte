@@ -139,7 +139,9 @@
     }
   }
 
+  const catalogEvent = $derived(daemon.state.dcb.slice().reverse().find(e => e.type === "PROVIDER.ACCOUNT.MODELS_REFRESHED")?.event_id);
   $effect(() => {
+    void catalogEvent;
     void daemon.connection.phase;
     void daemon.state.live?.state;
     if (daemon.connection.phase === "connected" || daemonOffline) {
@@ -156,6 +158,7 @@
       accent_color?: string;
       binary?: string;
       models?: string[];
+      default_model?: string;
     },
   ): Promise<void> {
     const raw = await daemon.request("daemon_call", {
@@ -417,6 +420,7 @@
           modelPrefs={providerSettingsStore.prefsFor(selectedInstance.instanceId)}
           refreshingModels={refreshingModelsFor === selectedInstance.instanceId}
           onToggleEnabled={(enabled) => updateInstance(selectedInstance, { enabled })}
+          onUpdateModel={(default_model) => updateInstance(selectedInstance, {default_model})}
           onUpdateDisplayName={(display_name) => updateInstance(selectedInstance, { display_name })}
           onUpdateAccentColor={(accent_color) => updateInstance(selectedInstance, { accent_color })}
           onUpdateFolder={(home) => updateInstance(selectedInstance, { account_home: home })}

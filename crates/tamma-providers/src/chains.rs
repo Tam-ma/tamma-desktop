@@ -234,7 +234,7 @@ impl ChainConfig {
             let harness_default = e.model.is_empty()
                 && registry
                     .get(&e.instance_id)
-                    .is_some_and(|i| i.models.is_empty() && i.billing == Billing::Subscription);
+                    .is_some_and(|i| i.billing == Billing::Subscription);
             if !harness_default && !valid_ref(&e.model) {
                 errors.push(format!("entries[{i}]: model must be 1-128 bytes"));
             }
@@ -431,7 +431,12 @@ pub fn evaluate(
                     if !oracle.enforces_restrictions(inst) {
                         ex.push(Exclusion::RestrictionsUnenforced);
                     }
-                    if !inst.models.is_empty() && !inst.models.contains(&e.model) {
+                    // A built-in catalog is a suggestion, not an account entitlement list.
+                    if !inst.catalog_builtin
+                        && !e.model.is_empty()
+                        && !inst.models.is_empty()
+                        && !inst.models.contains(&e.model)
+                    {
                         ex.push(Exclusion::ModelNotServed);
                     }
                     for role in [&req.role, &req.task_type].into_iter().flatten() {

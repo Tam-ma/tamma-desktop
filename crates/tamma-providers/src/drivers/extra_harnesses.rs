@@ -1502,6 +1502,32 @@ impl ExtraHarnessDriver {
 }
 
 impl ProviderDriver for ExtraHarnessDriver {
+    fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        if self.harness != ExtraHarness::OpenCode {
+            return Err(ProviderError::unsupported("no model catalog command"));
+        }
+        let result = super::harness::run_bounded(
+            &self.program(ctx),
+            &["models".into()],
+            ctx,
+            std::time::Duration::from_secs(10),
+        )
+        .map_err(|_| ProviderError::new(ErrorKind::Unavailable, "could not start OpenCode"))?;
+        if !result.success {
+            return Err(ProviderError::new(
+                ErrorKind::Unavailable,
+                "OpenCode models failed",
+            ));
+        }
+        Ok(result
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|m| m.contains('/') && super::harness::safe_token("model", m).is_ok())
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let protocol = match self.harness {
             ExtraHarness::OpenCode | ExtraHarness::Pi => Protocol::AppServerRpc,

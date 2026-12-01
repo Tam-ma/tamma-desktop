@@ -722,7 +722,7 @@ impl AcpDriver {
         conn.sessions.insert(session_id.clone());
         if let Some(model) = model {
             let current = str_at(&models, "currentModelId");
-            if models.is_object() && current != Some(model) {
+            if current != Some(model) {
                 call(
                     conn,
                     "session/set_model",
@@ -1087,6 +1087,33 @@ impl ProviderDriver for AcpDriver {
     /// Explicit catalog refresh from the models the agent advertises in `initialize`
     /// (`agentCapabilities._meta.models`); no session is created to list them.
     fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        let launch = self.launch(ctx)?;
+        if self.kind == DriverKind::Antigravity
+            && Path::new(&launch.program)
+                .file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
+        {
+            // agy models emits tab-separated IDs and display names.
+            let result = crate::detect::run_probe_command(
+                &launch.program,
+                &["models".into()],
+                &launch.env.into_iter().collect::<Vec<_>>(),
+                Some(&launch.cwd),
+                std::time::Duration::from_secs(10),
+            )
+            .map_err(|_| ProviderError::new(ErrorKind::Unavailable, "could not start agy"))?;
+            if result.success {
+                let models: Vec<_> = result
+                    .stdout
+                    .lines()
+                    .filter_map(|line| line.split_once('\t'))
+                    .filter_map(|(id, _)| safe_token("model", id).ok().map(str::to_owned))
+                    .collect();
+                if !models.is_empty() {
+                    return Ok(models);
+                }
+            }
+        }
         let cancel = crate::driver::TurnControl::new();
         self.with_agent(ctx, &cancel, |_, init| {
             crate::probers::acp_advertised_models(init).ok_or_else(|| {

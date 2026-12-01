@@ -1,6 +1,8 @@
 import { obj, type SettingsEntry, type SettingsOrder } from "../ipc/daemon-ops";
 import { eligibleForRole, TASK_KINDS, TASK_ROLE, type StudioConfig, type TaskKind } from "./studio";
 
+import { getDriverMeta } from "../components/settings/providers/providerDriverMeta";
+
 export const ROUTING_ROLE: Record<TaskKind, string> = {
   research: "researcher",
   clarity: "analyst",
@@ -13,7 +15,7 @@ export const ROUTING_ROLE: Record<TaskKind, string> = {
   docs: "tech-writer",
 };
 
-export interface ModelChoice extends SettingsEntry { key: string; vendor: string }
+export interface ModelChoice extends SettingsEntry { key: string; vendor: string; accountLabel?: string; legacyKey?: string }
 
 export function modelChoices(raw: unknown): ModelChoice[] {
   const rows = Array.isArray(raw) ? raw : obj(raw)["accounts"];
@@ -24,8 +26,14 @@ export function modelChoices(raw: unknown): ModelChoice[] {
     const vendor = a["vendor"] ?? a["driver"];
     if (typeof id !== "string" || typeof vendor !== "string" || a["enabled"] === false) return [];
     const models = Array.isArray(a["models"]) ? a["models"].filter((m): m is string => typeof m === "string") : [];
-    if (!models.length && a["billing"] === "subscription") models.push("");
-    return models.map(model => ({ key: model.includes("/") ? model : `${vendor}/${model || "default"}`, vendor, instance_id: id, model }));
+    if (a["billing"] === "subscription") models.push("");
+    const tool = getDriverMeta(String(a["driver"]))?.shortLabel ?? vendor;
+    const accountLabel = `${tool} (${a["account"] || a["display_name"] || id})`;
+    return models.map(model => {
+      const legacyKey = model.includes("/") ? model : `${vendor}/${model || "default"}`;
+      const key = `${legacyKey}#${id}${model ? "" : "#default"}`;
+      return {key, legacyKey, vendor, instance_id: id, model, accountLabel};
+    });
   });
 }
 
@@ -35,7 +43,7 @@ export function adaptPreset(config: StudioConfig, choices: ModelChoice[]): Studi
   if (!choices.length) return config;
   for (const kind of TASK_KINDS) {
     const keys = [...new Set(config.tasks[kind].flatMap(key => {
-      const choice = choices.find(c => c.key === key) ?? choices.find(c => c.vendor === key.split("/")[0]);
+      const choice = choices.find(c => c.key === key || c.legacyKey === key) ?? choices.find(c => c.vendor === key.split("/")[0]);
       return choice ? [choice.key] : [];
     }))];
     config.tasks[kind] = keys.length ? keys : [...new Set(choices.map(c => c.key))];
@@ -52,7 +60,7 @@ export function settingsOrders(config: StudioConfig, choices: ModelChoice[]): Se
   return roles.map(({kind, role, policy}) => {
     const entries = config.tasks[kind].flatMap(key => {
       if (eligibleForRole(config, policy, key)) return [];
-      const matching = choices.filter(c => c.key === key);
+      const matching = choices.filter(c => c.key === key || c.legacyKey === key);
       if (!matching.length) throw new Error(`${kind}: ${key} is unavailable.`);
       return matching.map(({instance_id, model}) => ({instance_id, model}));
     });

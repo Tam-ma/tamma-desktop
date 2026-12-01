@@ -198,11 +198,11 @@ export interface ConfigIssue {
   line?: number;
 }
 
-const MODEL_ID = /^[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9._-]*$/;
+const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*\/[a-zA-Z0-9][a-zA-Z0-9._:/@-]*(?:#[a-zA-Z0-9_-]+(?:#default)?)?$/;
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]*$/;
 
 function matchesEntry(model: string, entry: string): boolean {
-  return entry === model || entry === providerOf(model);
+  return entry === model || entry === model.split("#")[0] || entry === providerOf(model);
 }
 
 export function eligibleForRole(config: StudioConfig, role: Role, model: string): string | null {
