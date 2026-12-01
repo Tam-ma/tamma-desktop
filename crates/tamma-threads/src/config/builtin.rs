@@ -129,81 +129,6 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("triager", "analyst"),
 ];
 
-/// Workflow catalog shipped as YAML so the built-in layer exercises the same compiler as
-/// user and repository workflows.
-const WORKFLOWS: &[(&str, &str)] = &[
-    ("adl-full", ADL_FULL),
-    ("feature-epic", FEATURE_EPIC),
-    ("bugfix-fast", BUGFIX_FAST),
-    ("pr-review-and-ci-fix", PR_REVIEW_CI_FIX),
-    ("security-audit", SECURITY_AUDIT),
-];
-
-const ADL_FULL: &str = "\
-id: adl-full
-version: 1
-title: Issue to merged PR
-description: Research, clarify, design, plan, TDD in a worktree, independent review panel, PR and merge.
-stages:
-  - {id: research, kind: produce, role: researcher, document: findings}
-  - {id: clarify, kind: produce, role: analyst, document: clarification, depends_on: [research]}
-  - {id: design, kind: produce, role: architect, document: design, depends_on: [clarify]}
-  - {id: plan, kind: produce, role: planner, document: plan, depends_on: [design]}
-  - {id: implement, kind: implement, role: implementer, isolation: worktree, depends_on: [plan]}
-  - {id: review, kind: panel, role: reviewer, document: review, members: 2, depends_on: [implement]}
-  - {id: accept, kind: accept, action: 'document-type:review', depends_on: [review]}
-  - {id: pr, kind: effect, action: 'effect:forge.pr.create', depends_on: [accept]}
-  - {id: merge, kind: effect, action: 'effect:forge.pr.merge', depends_on: [pr]}
-";
-
-const FEATURE_EPIC: &str = "\
-id: feature-epic
-version: 1
-title: Spec to parallel stories
-description: Spec, epics, stories, implementation plans and a parallel sub-thread fan-out.
-stages:
-  - {id: decompose, kind: produce, role: planner, document: decomposition}
-  - {id: criteria, kind: produce, role: analyst, document: acceptance-criteria, depends_on: [decompose]}
-  - {id: sprint, kind: produce, role: planner, document: sprint-plan, depends_on: [criteria]}
-  - {id: build, kind: implement, role: implementer, isolation: worktree, fan_out: 3, depends_on: [sprint]}
-  - {id: review, kind: panel, role: reviewer, document: review, members: 2, depends_on: [build]}
-";
-
-const BUGFIX_FAST: &str = "\
-id: bugfix-fast
-version: 1
-title: Fast bug fix
-description: Reproduce, diagnose, fix, regression test, PR.
-stages:
-  - {id: diagnose, kind: produce, role: debugger, document: diagnosis}
-  - {id: tests, kind: produce, role: tester, document: test-spec, depends_on: [diagnose]}
-  - {id: fix, kind: implement, role: implementer, isolation: worktree, depends_on: [tests]}
-  - {id: review, kind: review, role: reviewer, document: review, depends_on: [fix]}
-  - {id: pr, kind: effect, action: 'effect:forge.pr.create', depends_on: [review]}
-";
-
-const PR_REVIEW_CI_FIX: &str = "\
-id: pr-review-and-ci-fix
-version: 1
-title: PR review and CI fix
-description: Watch a PR, read CI logs locally, fix failures and reply to review threads.
-stages:
-  - {id: triage, kind: produce, role: debugger, document: diagnosis}
-  - {id: fix, kind: implement, role: implementer, isolation: worktree, depends_on: [triage]}
-  - {id: push, kind: effect, action: 'effect:git.push', depends_on: [fix]}
-";
-
-const SECURITY_AUDIT: &str = "\
-id: security-audit
-version: 1
-title: Security audit
-description: Threat model, static analysis findings and an independent findings review.
-stages:
-  - {id: threat_model, kind: produce, role: security, document: threat-model}
-  - {id: findings, kind: produce, role: researcher, document: findings, depends_on: [threat_model]}
-  - {id: review, kind: panel, role: reviewer, document: review, members: 2, depends_on: [findings]}
-";
-
 fn role(id: &str, name: &str, desc: &str, ws: &str, produces: &[&str]) -> Value {
     let (allowed, denied, chain, max_concurrent): (&[&str], &[&str], &str, u32) = match ws {
         "worktree" => (
@@ -323,12 +248,6 @@ pub fn document() -> Value {
         forge.insert(k.to_owned(), prompt(body.to_owned()));
     }
 
-    let mut workflows = Map::new();
-    for (id, yaml) in WORKFLOWS {
-        let v: Value = serde_yaml_ng::from_str(yaml).unwrap_or_else(|_| json!({"id": id}));
-        workflows.insert((*id).to_owned(), v);
-    }
-
     let mut conventions = Map::new();
     conventions.insert(
         "tamma-core".into(),
@@ -363,7 +282,6 @@ pub fn document() -> Value {
         "prompts": Value::Object(prompts),
         "documents": Value::Object(documents),
         "forge": Value::Object(forge),
-        "workflows": Value::Object(workflows),
         "conventions": Value::Object(conventions),
         "skills": {},
     })
@@ -408,7 +326,6 @@ pub fn source_path(section: &str, key: &str) -> String {
         "prompts" => format!("builtin:templates/prompts/{key}.md"),
         "documents" => format!("builtin:templates/documents/{key}.md"),
         "forge" => format!("builtin:templates/forge/{key}.md"),
-        "workflows" => format!("builtin:workflows/{key}.yaml"),
         "conventions" => format!("builtin:conventions/{key}.md"),
         other => format!("builtin:{other}.toml"),
     }

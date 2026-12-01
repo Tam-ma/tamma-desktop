@@ -17,6 +17,8 @@
   let { item }: { item: OrcItem } = $props();
 
   const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const liveRun = $derived(item.kind === "activity" && item.runId ? (daemon.state.workflowRuns[item.runId] ?? null) : null);
+  const liveStages = $derived(liveRun ? Object.values(liveRun.stages) : []);
   let actionText = $state("");
   let busy = $state(false);
   async function openAction() {
@@ -41,6 +43,25 @@
   <div class="thread-col py-1 text-xs text-muted">
     {item.label}
     {#if item.details.length}<p class="whitespace-pre-wrap">{item.details.join("\n")}</p>{/if}
+    {#if liveRun}
+      <div class="mt-1 flex flex-wrap items-center gap-1.5" data-testid="activity-run-stages">
+        <span
+          class="chip !h-5 text-2xs {liveRun.status === 'escalated' ? 'border-warn/40 bg-warn/10 text-warn' : ''}"
+          data-testid="activity-run-state"
+          data-status={liveRun.status}
+        >
+          {liveRun.status === "escalated" ? i18n.t("decision.needsYou") : liveRun.status}
+        </span>
+        {#each liveStages as st (st.stageId)}
+          <span class="chip !h-5 text-2xs">{st.title} · {st.status}</span>
+        {/each}
+      </div>
+      {#if liveRun.status === "escalated" && liveRun.source === "tamma_ai"}
+        <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="tamma-ai-escalated-notice">
+          {i18n.t("tammaAi.run.escalatedNotice")}
+        </p>
+      {/if}
+    {/if}
     {#if item.proposalId || item.runId}<button class="btn btn-sm" disabled={busy} onclick={openAction}>{item.proposalId ? "Approve and start" : "View run"}</button>{/if}
     {#if actionText}<p class="whitespace-pre-wrap">{actionText}</p>{/if}
   </div>

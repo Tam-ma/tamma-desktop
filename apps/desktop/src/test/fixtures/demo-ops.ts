@@ -335,7 +335,16 @@ export class DemoOps {
       case "task_inbox":
         return { tasks: [], pending_count: 0 };
       case "task_respond":
-        return { task: { task_id: op.task_id, state: op.response === "escalate" ? "pending" : "resolved", revision: op.expected_revision + 1, response: { decision: op.response } }, resumed: op.response !== "escalate" };
+        if (op.response === "escalate") {
+          const escId = `task-esc-${op.task_id}`;
+          return {
+            task: { task_id: op.task_id, state: "resolved", severity: "escalated", revision: op.expected_revision + 1, response: { decision: "escalate" } },
+            escalation_task: { task_id: escId, kind: "acceptance", state: "pending", severity: "always_escalate", revision: 1, title: `Needs you: ${op.task_id}`, summary: "Escalated for your decision.", subject: { escalated_from: op.task_id } },
+            workflow: { workflow_id: "wf-demo", status: "escalated" },
+            resumed: false,
+          };
+        }
+        return { task: { task_id: op.task_id, state: "resolved", revision: op.expected_revision + 1, response: { decision: op.response } }, resumed: true };
       case "document_list":
       case "document_lineage":
       case "connector_account_list":

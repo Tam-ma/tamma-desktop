@@ -15,7 +15,6 @@
 
 pub mod builtin;
 pub(crate) mod commands;
-pub mod workflow;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,8 +23,6 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tamma_workflows::documents::DocumentTypeKey;
-
-pub use workflow::validate_workflow;
 
 /// Config sections in resolution order.
 pub const SECTIONS: &[&str] = &[
@@ -43,20 +40,12 @@ pub const SECTIONS: &[&str] = &[
     "prompts",
     "documents",
     "forge",
-    "workflows",
     "conventions",
     "skills",
 ];
 
 /// Sections whose entries shadow by id instead of merging field by field.
-pub const ASSET_SECTIONS: &[&str] = &[
-    "prompts",
-    "documents",
-    "forge",
-    "workflows",
-    "conventions",
-    "skills",
-];
+pub const ASSET_SECTIONS: &[&str] = &["prompts", "documents", "forge", "conventions", "skills"];
 
 /// Section → single-file name for the structured sections.
 const FILES: &[(&str, &str)] = &[
@@ -607,48 +596,6 @@ pub fn load_dir(layer: Layer, root: &Path) -> LayerDoc {
         }
     }
 
-    // workflows/*.yaml
-    let base = root.join("workflows");
-    let mut files = Vec::new();
-    collect_files(&base, &["yaml", "yml"], false, &mut files);
-    let mut wfs = Map::new();
-    for p in files {
-        let rel = rel_display(root, &p);
-        let Some(content) = read_bounded(root, &p, &mut out.diagnostics) else {
-            continue;
-        };
-        out.sources.push(Source {
-            file: rel.clone(),
-            digest: file_digest(content.as_bytes()),
-        });
-        match serde_yaml_ng::from_str::<Value>(&content) {
-            Ok(v) if v.is_object() => {
-                let id = v["id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| stem_key(&base, &p));
-                wfs.insert(id, v);
-            }
-            Ok(_) => out.diagnostics.push(
-                Diagnostic::error(
-                    "CONFIG.PARSE_ERROR",
-                    rel,
-                    "a workflow must be a YAML mapping",
-                )
-                .in_layer(layer),
-            ),
-            Err(e) => {
-                let mut d = Diagnostic::error("CONFIG.PARSE_ERROR", rel.clone(), e.to_string());
-                d.file = Some(rel);
-                d.line = e.location().map(|l| l.line());
-                out.diagnostics.push(d.in_layer(layer));
-            }
-        }
-    }
-    if !wfs.is_empty() {
-        doc.insert("workflows".into(), Value::Object(wfs));
-    }
-
     // skills/<name>/SKILL.md — metadata only (bodies load on authorized use).
     let mut skills = Map::new();
     if let Ok(rd) = std::fs::read_dir(root.join("skills")) {
@@ -1027,7 +974,6 @@ fn layer_checks(l: &LayerDoc) -> Vec<Diagnostic> {
         "connectors",
         "mcp",
         "roles",
-        "workflows",
     ] {
         if let Some(v) = l.doc.get(section) {
             let mut hits = Vec::new();
@@ -1360,11 +1306,6 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
                     }
                 }
             }
-        }
-    }
-    if let Some(wfs) = v["workflows"].as_object() {
-        for (id, def) in wfs {
-            out.extend(validate_workflow(id, def, v));
         }
     }
     out.extend(validate_studio(&v["config"]["studio"]));

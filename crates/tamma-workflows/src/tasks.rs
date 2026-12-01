@@ -320,7 +320,7 @@ pub(crate) struct NewTask {
     pub always_escalate: bool,
 }
 
-fn options_for(kind: &str) -> Value {
+fn options_for(kind: &str, escalated: bool) -> Value {
     let all = [
         ("accept", "Accept"),
         ("request_revision", "Request revision"),
@@ -329,12 +329,24 @@ fn options_for(kind: &str) -> Value {
     ];
     Value::Array(
         all.iter()
-            .filter(|(id, _)| !(kind == "escalation" && *id == "accept"))
+            .filter(|(id, _)| {
+                !(kind == "escalation" && *id == "accept")
+                    && !((kind == "escalation" || escalated) && *id == "escalate")
+            })
             .map(|(id, label)| {
                 json!({"id": id, "label": label, "votes": 0, "recommended": *id == "accept" || (kind == "escalation" && *id == "request_revision")})
             })
             .collect(),
     )
+}
+
+fn static_task_kind(kind: &str) -> &'static str {
+    match kind {
+        "acceptance" => "acceptance",
+        "clarification" => "clarification",
+        "action" => "action",
+        _ => "escalation",
+    }
 }
 
 /// Creates the inbox item for an open bookmark (idempotent per bookmark: redelivery after a
@@ -411,6 +423,7 @@ pub(crate) fn create_task(
     } else {
         None
     };
+    let is_escalated = t.kind == "escalation" || t.subject.get("escalated_from").is_some();
     let mut decision_payload = json!({
         "decisionId": task_id,
         "projectId": t.project_id,
@@ -418,13 +431,16 @@ pub(crate) fn create_task(
         "summary": t.summary,
         "url": "",
         "severity": severity,
-        "options": options_for(t.kind),
+        "options": options_for(t.kind, is_escalated),
         "source": "task",
         "taskKind": t.kind,
         "revision": 1,
         "workflowId": t.workflow_id,
         "subject": t.subject,
     });
+    if is_escalated {
+        decision_payload["escalated"] = json!(true);
+    }
     if let Some(doc) = document {
         decision_payload["document"] = doc;
     }
@@ -574,22 +590,123 @@ impl Workflows {
                 TaskResponse::Accept if task.kind == "clarification" && p.answers.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty) => {
                     return Err(WorkflowError::invalid("clarification answers are required"));
                 }
+                TaskResponse::Escalate if task.kind == "escalation" || task.subject.get("escalated_from").is_some() => {
+                    return Err(WorkflowError::invalid("this task is already escalated and waiting for your decision"));
+                }
                 _ => {}
             }
             if p.response == TaskResponse::Escalate {
+                let decision = json!({
+                    "decision": "escalate",
+                    "reason": p.reason,
+                    "by": principal,
+                    "task_revision": task.revision,
+                });
                 let changed = tx.execute(
-                    "UPDATE tasks SET revision = revision + 1, severity = 'escalated', updated_at = ?3
+                    "UPDATE tasks SET state = 'resolved', revision = revision + 1, severity = 'escalated',
+                        response = ?3, resolved_by = ?4, updated_at = ?5
                      WHERE task_id = ?1 AND revision = ?2 AND state = 'pending'",
-                    params![task.task_id, task.revision, now],
+                    params![task.task_id, task.revision, serde_json::to_string(&decision)?, principal, now],
                 )?;
-                if changed != 1 {
-                    return Err(conflict("changed concurrently"));
+                if changed != 1 || !crate::tasks::consume_bookmark(tx, &task.bookmark_id, principal, &decision, &now)? {
+                    return Err(conflict("was already decided"));
                 }
-                ev("TASK.GATE.ESCALATED", json!({"task_id": task.task_id, "status": "escalated", "workflow_id": task.workflow_id, "revision": task.revision + 1, "reason": p.reason}))
+                let orig_bm = get_bookmark(tx, &task.bookmark_id)?
+                    .ok_or_else(|| WorkflowError::internal("escalated bookmark vanished"))?;
+                let wf = crate::engine::load_workflow(tx, &task.workflow_id)?;
+                let rev_str = task.revision.to_string();
+                let esc_gate = Gate {
+                    workflow_id: &task.workflow_id,
+                    generation: orig_bm.generation,
+                    gate: "user_escalation",
+                    subject_id: &task.task_id,
+                    subject_revision: &rev_str,
+                    attempt: 1,
+                };
+                let esc_request = json!({
+                    "escalated_from_task_id": task.task_id,
+                    "escalated_from_bookmark_id": task.bookmark_id,
+                    "original_kind": task.kind,
+                    "original_gate": orig_bm.gate,
+                    "reason": p.reason,
+                    "escalated_by": principal,
+                });
+                let (esc_bm, _) = open_bookmark(tx, &esc_gate, &esc_request, &orig_bm.response_schema, &now)?;
+                let mut esc_subject = match task.subject.clone() {
+                    Value::Object(mut m) => {
+                        m.insert("escalated_from".into(), json!(task.task_id));
+                        Value::Object(m)
+                    }
+                    other => json!({"escalated_from": task.task_id, "original": other}),
+                };
+                if let Some(reason) = p.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                    if let Some(obj) = esc_subject.as_object_mut() {
+                        obj.insert("escalation_reason".into(), json!(reason.trim()));
+                    }
+                }
+                let esc_summary = match p.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                    Some(r) => format!("Escalated ({}): {}", r.trim(), task.summary),
+                    None => format!("Escalated for your decision. {}", task.summary),
+                };
+                let esc_task = create_task(
+                    tx,
+                    &esc_bm.bookmark_id,
+                    &NewTask {
+                        kind: static_task_kind(&task.kind),
+                        workflow_id: task.workflow_id.clone(),
+                        issue_id: task.issue_id.clone(),
+                        project_id: task.project_id.clone(),
+                        title: format!("Needs you: {}", task.title),
+                        summary: esc_summary,
+                        subject: esc_subject,
+                        action_key: task.action_key.clone(),
+                        reason: p.reason.clone().unwrap_or_else(|| "escalated to you".into()),
+                        always_escalate: true,
+                    },
+                    &now,
+                )?;
+                let escalation_state = json!({
+                    "user_escalation_bookmark": esc_bm.bookmark_id,
+                    "escalated_from_bookmark_id": task.bookmark_id,
+                    "escalated_from_task_id": task.task_id,
+                    "task_id": esc_task.task_id,
+                    "reason": p.reason,
+                    "escalated_by": principal,
+                });
+                tx.execute(
+                    "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3
+                     WHERE workflow_id = ?1 AND status IN ('running', 'waiting')",
+                    params![task.workflow_id, serde_json::to_string(&escalation_state)?, now],
+                )?;
+                ev("TASK.GATE.ESCALATED", json!({
+                    "task_id": task.task_id,
+                    "status": "escalated",
+                    "workflow_id": task.workflow_id,
+                    "revision": task.revision + 1,
+                    "reason": p.reason,
+                    "escalation_task_id": esc_task.task_id,
+                    "resolved_by": principal,
+                }))
+                .tag("workflowId", &task.workflow_id)
+                .tag("projectId", &task.project_id)
+                .emit(tx)?;
+                ev("LAWH.DECISION.LOCKED", json!({"decisionId": task.task_id, "optionId": "escalate"}))
                     .tag("workflowId", &task.workflow_id)
                     .emit(tx)?;
+                crate::engine::emit_escalated_event(
+                    tx,
+                    &wf,
+                    &esc_task.task_id,
+                    &esc_bm.bookmark_id,
+                    p.reason.as_deref(),
+                )?;
                 let updated = get_task(tx, &task.task_id)?;
-                let response = json!({"task": updated, "resumed": false});
+                let response = json!({
+                    "task": updated,
+                    "escalation_task": esc_task,
+                    "workflow": {"workflow_id": task.workflow_id, "status": "escalated"},
+                    "resumed": false,
+                });
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
@@ -611,6 +728,25 @@ impl Workflows {
             if changed != 1 || !crate::tasks::consume_bookmark(tx, &task.bookmark_id, principal, &decision, &now)? {
                 // Rolls back the whole transaction: the competing response already won.
                 return Err(conflict("was already decided"));
+            }
+            if let Some(bm) = get_bookmark(tx, &task.bookmark_id)? {
+                if bm.gate == "user_escalation" {
+                    if let Some(orig_bm_id) = bm.request["escalated_from_bookmark_id"].as_str() {
+                        tx.execute(
+                            "UPDATE bookmarks SET response = ?2, consumed_by = ?3, closed_at = ?4 WHERE bookmark_id = ?1",
+                            params![orig_bm_id, serde_json::to_string(&decision)?, principal, now],
+                        )?;
+                    }
+                    let wf = crate::engine::load_workflow(tx, &task.workflow_id)?;
+                    let moved = tx.execute(
+                        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2
+                         WHERE workflow_id = ?1 AND status = 'escalated'",
+                        params![task.workflow_id, now],
+                    )?;
+                    if moved == 1 {
+                        crate::engine::emit_resumed_event(tx, &wf, principal)?;
+                    }
+                }
             }
             ev("TASK.GATE.RESOLVED", json!({
                 "task_id": task.task_id,
@@ -639,6 +775,8 @@ impl Workflows {
             if p.wait.unwrap_or(true) {
                 let status = self.drive(&wf)?;
                 response["workflow"] = json!({"workflow_id": wf, "status": status});
+            } else {
+                self.kick(&wf);
             }
         }
         Ok(response)

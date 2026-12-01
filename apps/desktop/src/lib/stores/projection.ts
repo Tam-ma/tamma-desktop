@@ -31,6 +31,8 @@ import {
   type TaskPriority,
   type TaskStatus,
   type UsageMeter,
+  type WorkflowRunState,
+  type WorkflowRunStatus,
 } from "../ipc/types";
 import { obj } from "../ipc/daemon-ops";
 import { checkpointFromEvent } from "../inspect/pr";
@@ -106,6 +108,16 @@ export const PROJECTED_TYPES = [
   "PREVIEW.SERVER.STARTED",
   "SIMULATOR.DEVICE.BOOTED",
   "PROVIDER_RUN.FINISH.SUCCEEDED",
+  "WORKFLOW.RUN.STARTED",
+  "WORKFLOW.RUN.WAITING",
+  "WORKFLOW.RUN.ESCALATED",
+  "WORKFLOW.RUN.RESUMED",
+  "WORKFLOW.RUN.COMPLETED",
+  "WORKFLOW.RUN.FAILED",
+  "WORKFLOW.RUN.CANCELLED",
+  "WORKFLOW.RUN.REJECTED",
+  "WORKFLOW.STAGE.COMPLETED",
+  "WORKFLOW.STAGE.FAILED",
   "WORKFLOW.EFFECT.COMPLETED",
   "WORKFLOW.COMPLETION.CHECKED",
   "PROVIDER_RUN.TURN.STREAMED",
@@ -177,6 +189,139 @@ export function plainFlowTitle(title: string | null): string | null {
 export function plainStageTitle(title: string | null): string | null {
   if (!title) return null;
   return title === "Assess ambiguity" ? "Clarity check" : plainFlowTitle(title);
+}
+
+const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
+  research: { title: "Research", agent: "researcher" },
+  ambiguity: { title: "Clarity check", agent: "analyst" },
+  plan: { title: "Plan", agent: "planner" },
+  test_spec: { title: "Plan tests", agent: "tester" },
+  implement: { title: "Implement", agent: "implementer" },
+  diff_review: { title: "Review changes", agent: "reviewer" },
+  push: { title: "Push changes", agent: "forge" },
+  pr: { title: "Open pull request", agent: "forge" },
+  merge: { title: "Merge", agent: "forge" },
+  triage: { title: "Triage", agent: "triager" },
+};
+
+function workflowStageMeta(stageId: string): { title: string; agent: string } {
+  const base = stageId.replace(/-r\d+$/, "");
+  return WORKFLOW_STAGE_META[stageId] ?? WORKFLOW_STAGE_META[base] ?? { title: plainStageTitle(stageId) ?? stageId, agent: "agent" };
+}
+
+function parseFailure(raw: unknown): { code: string; message: string; details: unknown } | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const fields = raw as Payload;
+  const message = str(fields, "message");
+  if (!message) return undefined;
+  return { code: str(fields, "code") ?? "", message, details: fields["details"] };
+}
+
+function upsertWorkflowStageSubThread(
+  state: DaemonState,
+  opts: {
+    workflowId: string;
+    projectId: string;
+    stageId: string;
+    status: SubThreadStatus;
+    failure?: { code: string; message: string; details: unknown };
+  },
+): void {
+  const id = `${opts.workflowId}:${opts.stageId}`;
+  const meta = workflowStageMeta(opts.stageId);
+  const existing = state.subThreads.find((s) => s.id === id);
+  if (existing) {
+    existing.status = opts.status;
+    existing.workflowId = opts.workflowId;
+    existing.workflowStage = true;
+    if (!existing.title) existing.title = meta.title;
+    if (opts.failure) existing.failure = opts.failure;
+    else if (opts.status !== "error") delete existing.failure;
+    return;
+  }
+  ensureProject(state, opts.projectId);
+  state.subThreads.push({
+    id,
+    projectId: opts.projectId,
+    agent: meta.agent,
+    workflowId: opts.workflowId,
+    workflowStage: true,
+    title: meta.title,
+    status: opts.status,
+    ...(opts.failure ? { failure: opts.failure } : {}),
+    lines: [],
+  });
+}
+
+function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void {
+  const proj = ensureProject(state, projectId);
+  const subs = state.subThreads.filter((s) => s.projectId === projectId);
+  const activeSubs = subs.filter((s) => s.status !== "done");
+  proj.activeSubThreads = activeSubs.length;
+
+  const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId);
+  const waitingRun = runs.find((r) => r.status === "waiting" || r.status === "escalated");
+  const runningRun = runs.find((r) => r.status === "running");
+
+  if (waitingRun || proj.pendingDecisions > 0 || activeSubs.some((s) => s.status === "waiting")) {
+    proj.status = "waiting_decision";
+  } else if (runningRun || activeSubs.some((s) => s.status === "running")) {
+    proj.status = "running";
+  } else {
+    proj.status = "idle";
+  }
+
+  const activeRun = waitingRun ?? runningRun;
+  if (activeRun?.currentStageId) {
+    const stageTitle = workflowStageMeta(activeRun.currentStageId).title;
+    proj.currentTask = activeRun.status === "escalated" ? `Needs you · ${stageTitle}` : stageTitle;
+  } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
+    proj.currentTask = "";
+  }
+}
+
+function ensureWorkflowRun(
+  state: DaemonState,
+  ev: StoredEvent,
+  p: Payload,
+  fallbackStatus: WorkflowRunStatus,
+): WorkflowRunState | null {
+  const workflowId = str(p, "workflow_id") ?? tag(ev, "workflowId");
+  if (!workflowId) return null;
+  const existing = state.workflowRuns[workflowId];
+  const projectId =
+    str(p, "project_id") ??
+    str(p, "projectId") ??
+    tag(ev, "projectId") ??
+    existing?.projectId ??
+    state.subThreads.find((s) => s.workflowId === workflowId)?.projectId;
+  if (!projectId) return null;
+  ensureProject(state, projectId);
+  const definitionId = str(p, "definition_id") ?? existing?.definitionId ?? null;
+  const source: "local" | "tamma_ai" =
+    p["source"] === "tamma_ai" || definitionId?.startsWith("tamma-ai.") || existing?.source === "tamma_ai"
+      ? "tamma_ai"
+      : "local";
+  if (existing) {
+    existing.updatedAt = at(ev);
+    existing.definitionId = definitionId;
+    existing.issueId = str(p, "issue_id") ?? existing.issueId;
+    existing.source = source;
+    return existing;
+  }
+  const created: WorkflowRunState = {
+    workflowId,
+    projectId,
+    definitionId,
+    issueId: str(p, "issue_id"),
+    source,
+    status: fallbackStatus,
+    currentStageId: null,
+    stages: {},
+    updatedAt: at(ev),
+  };
+  state.workflowRuns[workflowId] = created;
+  return created;
 }
 
 export function plainDecisionSummary(summary: string): string {
@@ -839,6 +984,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(docType ? { documentType: docType } : {}),
         ...(docBody ? { documentBody: docBody } : {}),
         ...(stepTitles ? { stepTitles } : {}),
+        ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);
@@ -1025,6 +1171,185 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           };
         }
       }
+      return;
+    }
+    case "WORKFLOW.RUN.STARTED": {
+      const run = ensureWorkflowRun(state, ev, p, "running");
+      if (!run) return;
+      run.status = "running";
+      delete run.failure;
+      delete run.reason;
+      syncProjectWorkflowStatus(state, run.projectId);
+      return;
+    }
+    case "WORKFLOW.RUN.WAITING":
+    case "WORKFLOW.RUN.ESCALATED": {
+      const isEscalated = ev.type === "WORKFLOW.RUN.ESCALATED";
+      const run = ensureWorkflowRun(state, ev, p, isEscalated ? "escalated" : "waiting");
+      if (!run) return;
+      run.status = isEscalated ? "escalated" : "waiting";
+      const stageId = str(p, "stage_id") ?? run.currentStageId;
+      const reason = str(p, "reason");
+      if (reason) run.reason = reason;
+      if (stageId) {
+        run.currentStageId = stageId;
+        const meta = workflowStageMeta(stageId);
+        run.stages[stageId] = {
+          ...(run.stages[stageId] ?? { stageId, title: meta.title, status: "waiting" }),
+          stageId,
+          title: meta.title,
+          status: "waiting",
+        };
+        upsertWorkflowStageSubThread(state, {
+          workflowId: run.workflowId,
+          projectId: run.projectId,
+          stageId,
+          status: "waiting",
+        });
+      }
+      syncProjectWorkflowStatus(state, run.projectId);
+      if (isEscalated) effects.push({ type: "attention", tab: "lawh" });
+      return;
+    }
+    case "WORKFLOW.RUN.RESUMED": {
+      const run = ensureWorkflowRun(state, ev, p, "running");
+      if (!run) return;
+      run.status = "running";
+      delete run.failure;
+      delete run.reason;
+      const stageId = str(p, "stage_id") ?? run.currentStageId;
+      if (stageId) {
+        run.currentStageId = stageId;
+        const meta = workflowStageMeta(stageId);
+        run.stages[stageId] = {
+          ...(run.stages[stageId] ?? { stageId, title: meta.title, status: "running" }),
+          stageId,
+          title: meta.title,
+          status: "running",
+        };
+        delete run.stages[stageId].failure;
+        upsertWorkflowStageSubThread(state, {
+          workflowId: run.workflowId,
+          projectId: run.projectId,
+          stageId,
+          status: "running",
+        });
+      } else {
+        for (const sub of state.subThreads) {
+          if (sub.workflowId === run.workflowId && (sub.status === "error" || sub.status === "waiting")) {
+            sub.status = "running";
+            delete sub.failure;
+          }
+        }
+      }
+      syncProjectWorkflowStatus(state, run.projectId);
+      return;
+    }
+    case "WORKFLOW.STAGE.COMPLETED": {
+      const run = ensureWorkflowRun(state, ev, p, "running");
+      if (!run) return;
+      const stageId = str(p, "stage_id");
+      if (stageId) {
+        const meta = workflowStageMeta(stageId);
+        const docId = str(p, "document_id");
+        run.stages[stageId] = {
+          stageId,
+          title: meta.title,
+          status: "done",
+          ...(docId ? { documentId: docId } : {}),
+        };
+        if (run.currentStageId === stageId) run.currentStageId = null;
+        upsertWorkflowStageSubThread(state, {
+          workflowId: run.workflowId,
+          projectId: run.projectId,
+          stageId,
+          status: "done",
+        });
+      }
+      syncProjectWorkflowStatus(state, run.projectId);
+      return;
+    }
+    case "WORKFLOW.STAGE.FAILED": {
+      const run = ensureWorkflowRun(state, ev, p, "failed");
+      if (!run) return;
+      run.status = "failed";
+      const failure = parseFailure(p["failure"]) ?? (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
+      if (failure) run.failure = failure;
+      const stageId = str(p, "stage_id") ?? run.currentStageId;
+      if (stageId) {
+        run.currentStageId = stageId;
+        const meta = workflowStageMeta(stageId);
+        run.stages[stageId] = {
+          stageId,
+          title: meta.title,
+          status: "error",
+          ...(failure ? { failure } : {}),
+        };
+        upsertWorkflowStageSubThread(state, {
+          workflowId: run.workflowId,
+          projectId: run.projectId,
+          stageId,
+          status: "error",
+          ...(failure ? { failure } : {}),
+        });
+      }
+      syncProjectWorkflowStatus(state, run.projectId);
+      return;
+    }
+    case "WORKFLOW.RUN.FAILED": {
+      const run = ensureWorkflowRun(state, ev, p, "failed");
+      if (!run) return;
+      run.status = "failed";
+      const failure =
+        parseFailure(p["failure"]) ??
+        (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
+      if (failure) run.failure = failure;
+      const stageId = str(obj(p["failure"]), "stage_id") ?? str(p, "stage_id") ?? run.currentStageId;
+      if (stageId) {
+        run.currentStageId = stageId;
+        const meta = workflowStageMeta(stageId);
+        run.stages[stageId] = {
+          stageId,
+          title: meta.title,
+          status: "error",
+          ...(failure ? { failure } : {}),
+        };
+        upsertWorkflowStageSubThread(state, {
+          workflowId: run.workflowId,
+          projectId: run.projectId,
+          stageId,
+          status: "error",
+          ...(failure ? { failure } : {}),
+        });
+      }
+      syncProjectWorkflowStatus(state, run.projectId);
+      return;
+    }
+    case "WORKFLOW.RUN.COMPLETED":
+    case "WORKFLOW.RUN.CANCELLED":
+    case "WORKFLOW.RUN.REJECTED": {
+      const targetStatus: WorkflowRunStatus =
+        ev.type === "WORKFLOW.RUN.COMPLETED"
+          ? (p["dry_run"] === true || p["status"] === "dry_run_completed" ? "dry_run_completed" : "completed")
+          : ev.type === "WORKFLOW.RUN.CANCELLED"
+            ? "cancelled"
+            : "rejected";
+      const run = ensureWorkflowRun(state, ev, p, targetStatus);
+      if (!run) return;
+      run.status = targetStatus;
+      run.currentStageId = null;
+      const reason = str(p, "reason");
+      if (reason) run.reason = reason;
+      for (const st of Object.values(run.stages)) {
+        if (st.status !== "done") st.status = "done";
+      }
+      for (const sub of state.subThreads) {
+        if (sub.workflowId === run.workflowId && sub.status !== "done") {
+          sub.status = "done";
+          delete sub.failure;
+        }
+      }
+      syncProjectWorkflowStatus(state, run.projectId);
       return;
     }
     case "WORKFLOW.EFFECT.COMPLETED": {
@@ -1315,6 +1640,7 @@ export function resetLiveProjection(state: DaemonState): void {
   state.activeProjectId = null;
   state.threads = {};
   state.subThreads = [];
+  state.workflowRuns = {};
   state.decisions = [];
   state.accounts = [];
   state.failover = [];

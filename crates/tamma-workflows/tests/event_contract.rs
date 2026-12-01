@@ -66,9 +66,12 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         .unwrap()
         .to_owned();
     let task = pending_task(&wf, &id);
-    // Escalate first (revision bump), then accept with the new revision.
+    // Escalate first (resolves original task and opens a "Needs you" escalation task),
+    // then accept the escalated decision card to resume.
     let esc = respond(&wf, &task, "escalate", json!({"reason": "second opinion"}));
-    respond(&wf, &esc["task"], "accept", json!({}));
+    assert_eq!(esc["task"]["state"], "resolved");
+    assert_eq!(esc["workflow"]["status"], "escalated");
+    respond(&wf, &esc["escalation_task"], "accept", json!({}));
 
     // D4-2 repair, revise, reject at acceptance, clarification, ambiguity escalation.
     wf.governance_dial_set(json!({"value": 75}), "local:test")

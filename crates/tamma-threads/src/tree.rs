@@ -468,8 +468,6 @@ struct CreateParams {
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
-    workflow: Option<String>,
-    #[serde(default)]
     autonomy: Option<u8>,
     #[serde(default)]
     command_id: Option<String>,
@@ -637,12 +635,7 @@ impl Threads {
                 format!("autonomy must be {}-100", resolved.min_autonomy()),
             ));
         }
-        let pinned = match &p.workflow {
-            Some(def_id) => Some(crate::catalog::compile_for_pin(&resolved, def_id)?),
-            None => None,
-        };
         let id = Uuid::now_v7().to_string();
-        let run_id = pinned.as_ref().map(|_| Uuid::now_v7().to_string());
         let task = p.task.clone().unwrap_or_else(|| title.clone());
         let ws_mode = if repo.is_some() { "shared" } else { "scratch" };
         let out = self.tx(|tx| {
@@ -655,8 +648,8 @@ impl Threads {
             }
             let ts = now();
             tx.execute(
-                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, '{{}}', ?8, 'ready', ?9, NULL, NULL, NULL, NULL, 'idle', ?10, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?11, ?11)"),
-                params![id, run_id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts],
+                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, 'ready', ?8, NULL, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10)"),
+                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts],
             )?;
             ev(
                 "THREAD.CREATE.COMMITTED",
@@ -670,31 +663,11 @@ impl Threads {
                     "workspaceMode": ws_mode,
                     "autonomy": autonomy,
                     "depth": 0,
-                    "workflowId": run_id,
                 }),
             )
             .tag("threadId", &id)
             .tag("projectId", &project)
-            .tag_opt("workflowId", run_id.as_deref())
             .emit(tx)?;
-            if let (Some(run), Some(def)) = (&run_id, &pinned) {
-                crate::catalog::pin_workflow(tx, run, def, &resolved.digest)?;
-                ev(
-                    "WORKFLOW.DEFINITION.PINNED",
-                    json!({
-                        "workflow_id": run,
-                        "definitionId": def["id"],
-                        "version": def["version"],
-                        "digest": tamma_workflows::canonical::content_digest(def),
-                        "catalogDigest": resolved.digest,
-                        "rootThreadId": id,
-                        "project_id": project,
-                    }),
-                )
-                .tag("workflowId", run)
-                .tag("threadId", &id)
-                .emit(tx)?;
-            }
             let row = load_thread(tx, &id)?;
             let response = row.view();
             if let Some((cid, (d, None))) = &receipt {
@@ -2227,9 +2200,5 @@ pub(crate) fn thread_detail(c: &Connection, id: &str) -> Result<Value> {
         "outputs": q("SELECT output_id, attempt_id, kind, payload, created_at FROM thread_outputs WHERE thread_id = ?1 ORDER BY output_id")?,
         "approvals": q("SELECT approval_id, question, state, created_at, resolved_at FROM thread_approvals WHERE thread_id = ?1 ORDER BY created_at")?,
         "cleanup": q("SELECT cancel_id, outcome, detail, created_at FROM cleanup_outcomes WHERE thread_id = ?1")?,
-        "pinned_workflow": match &row.root_workflow_id {
-            Some(run) => crate::catalog::pinned(c, run)?,
-            None => Value::Null,
-        },
     }))
 }

@@ -27,15 +27,11 @@ fn layered(fx: &Fx) {
         &fx.home.join("governance.toml"),
         "always_escalate = [\"effect:db.migrate\"]\n",
     );
-    // Repo (<repo>/.tamma): autonomy, a template override, a workflow and an adapter file.
+    // Repo (<repo>/.tamma): autonomy, a template override and an adapter file.
     write(&fx.repo.join(".tamma/config.toml"), "autonomy = 80\n");
     write(
         &fx.repo.join(".tamma/templates/documents/plan.md"),
         "# Plan for {{title}}\n\n{{body}}\n",
-    );
-    write(
-        &fx.repo.join(".tamma/workflows/ship.yaml"),
-        "id: ship\nversion: 1\nstages:\n  - id: design\n    kind: produce\n    role: architect\n    document: design\n  - id: build\n    kind: implement\n    role: developer\n    isolation: worktree\n    depends_on: [design]\n  - id: review\n    kind: panel\n    role: reviewer\n    document: review\n    members: 2\n    depends_on: [build]\n",
     );
     write(
         &fx.repo.join("AGENTS.md"),
@@ -75,7 +71,6 @@ fn layers_resolve_with_field_level_provenance() {
     );
     assert_eq!(prov("prompts.roles/architect")["winning_layer"], "global");
     assert_eq!(prov("documents.plan")["winning_layer"], "repo");
-    assert_eq!(prov("workflows.ship")["found"], true);
     assert_eq!(prov("config.autonomy")["winning_layer"], "repo");
     // Denied tools union across layers (a floor never weakens).
     let denied = ok(
@@ -258,16 +253,6 @@ fn validate_reports_lines_and_round_trips_toml_and_json() {
         .unwrap()
         .iter()
         .any(|d| d["code"] == "CONFIG.GOVERNANCE_FLOOR"));
-    let ci = ok(
-        &t,
-        "config.validate",
-        json!({"repo_path": repo, "format": "json", "content": json!({"workflows": {"x": {"id": "x", "version": 1, "stages": [{"id": "a", "kind": "produce", "role": "planner", "document": "plan", "runner": "ci"}]}}}).to_string()}),
-    );
-    assert!(ci["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|d| d["code"] == "DELEGATION.CI_DISPATCH_FORBIDDEN"));
 
     // The resolved document round-trips through TOML and stays valid.
     let toml = ok(
@@ -294,7 +279,7 @@ fn validate_reports_lines_and_round_trips_toml_and_json() {
 }
 
 #[test]
-fn workflow_runs_stay_pinned_and_mounts_respect_repo_trust() {
+fn mounts_respect_repo_trust() {
     let fx = Fx::new();
     layered(&fx);
     let t = fx.threads();
@@ -302,42 +287,9 @@ fn workflow_runs_stay_pinned_and_mounts_respect_repo_trust() {
     let th = ok(
         &t,
         "thread.create",
-        json!({"title": "Ship it", "repo_path": repo, "workflow": "ship"}),
+        json!({"title": "Ship it", "repo_path": repo}),
     );
-    let run = th["root_workflow_id"].as_str().unwrap().to_owned();
-    let pinned =
-        ok(&t, "thread.get", json!({"thread_id": th["thread_id"]}))["pinned_workflow"].clone();
-    assert_eq!(pinned["definition_id"], "ship");
-    assert_eq!(pinned["version"], 1);
-    let digest = pinned["digest"].clone();
-    // Editing the catalog does not change the running workflow's definition.
-    write(&fx.repo.join(".tamma/workflows/ship.yaml"), "id: ship\nversion: 2\nstages:\n  - id: design\n    kind: produce\n    role: architect\n    document: design\n");
-    let after =
-        ok(&t, "thread.get", json!({"thread_id": th["thread_id"]}))["pinned_workflow"].clone();
-    assert_eq!(after["version"], 1);
-    assert_eq!(after["digest"], digest);
-    let next = ok(
-        &t,
-        "thread.create",
-        json!({"title": "Ship again", "repo_path": repo, "workflow": "ship"}),
-    );
-    let next_pin =
-        ok(&t, "thread.get", json!({"thread_id": next["thread_id"]}))["pinned_workflow"].clone();
-    assert_eq!(next_pin["version"], 2, "new runs pick up the edit");
-    assert_ne!(next["root_workflow_id"], run);
-    assert_eq!(fx.count("WORKFLOW.DEFINITION.PINNED"), 2);
-
-    // CI-runner stages never compile.
-    write(&fx.repo.join(".tamma/workflows/ci.yaml"), "id: ci\nversion: 1\nstages:\n  - id: a\n    kind: produce\n    role: planner\n    document: plan\n    runner: ci\n");
-    assert_eq!(
-        err_code(
-            &t,
-            "thread.create",
-            json!({"title": "x", "repo_path": repo, "workflow": "ci"})
-        ),
-        "DELEGATION.CI_DISPATCH_FORBIDDEN"
-    );
-    std::fs::remove_file(fx.repo.join(".tamma/workflows/ci.yaml")).unwrap();
+    assert!(th["thread_id"].is_string());
 
     // A repository-defined MCP command is blocked until the user trusts the repository.
     write(

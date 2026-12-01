@@ -34,6 +34,7 @@ import {
   type SubThread,
   type TaskItem,
   type TurnDiff,
+  type WorkflowRunState,
 } from "../ipc/types";
 import type { AnnounceFamily } from "../a11y/announcer.svelte";
 import type { Checkpoint } from "../inspect/pr";
@@ -92,6 +93,8 @@ export interface DaemonState {
   activeProjectId: string | null;
   threads: Record<string, OrcItem[]>;
   subThreads: SubThread[];
+  /** Projected local workflow runs keyed by `workflow_id`. */
+  workflowRuns: Record<string, WorkflowRunState>;
   quota: QuotaState;
   autonomy: number;
   decisions: LawhDecision[];
@@ -155,6 +158,7 @@ export function initialDaemonState(): DaemonState {
     activeProjectId: null,
     threads: {},
     subThreads: [],
+    workflowRuns: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
     decisions: [],
