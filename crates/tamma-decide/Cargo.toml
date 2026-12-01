@@ -21,6 +21,7 @@ indexmap = {version="2", features=["serde"]}
 uuid.workspace = true
 
 [dev-dependencies]
+tamma-secrets = { workspace = true, features = ["test-fixtures"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring","std"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }

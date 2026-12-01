@@ -65,6 +65,8 @@ pub struct HubConfig {
     /// per-session config (e.g. the `tamma mcp` control-plane bridge resolved by `tammad`).
     /// A per-turn server with the same name wins.
     pub default_mcp_servers: Vec<McpServerSpec>,
+    /// Secret providers for Settings credential variables (`None`: not available).
+    pub secrets: Option<Arc<tamma_secrets::SecretRegistry>>,
 }
 
 impl HubConfig {
@@ -75,6 +77,7 @@ impl HubConfig {
             clock: Arc::new(SystemClock),
             ambient: AmbientEnv::Process,
             default_mcp_servers: Vec::new(),
+            secrets: None,
         }
     }
 
@@ -1790,6 +1793,7 @@ pub struct ProviderHub {
     default_mcp_servers: Vec<McpServerSpec>,
     /// Registry tracking spawned provider child PIDs for this daemon instance.
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    secrets: Option<Arc<tamma_secrets::SecretRegistry>>,
     logins: LoginRegistry,
     /// Random per-install salt for stored sign-in identity hashes (`identity-salt`).
     identity_salt: [u8; 32],
@@ -1882,6 +1886,7 @@ impl ProviderHub {
             sink,
             default_mcp_servers: config.default_mcp_servers,
             agent_pids,
+            secrets: config.secrets,
             logins: LoginRegistry::default(),
             identity_salt,
             pricing,
@@ -2111,7 +2116,8 @@ impl ProviderHub {
             }
         }
         Ok(DriverContext {
-            env: LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref()),
+            env: LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref())
+                .with_secret_env(self.read_secret_env(inst)?),
             instance: runtime,
             profile_root: profile.root,
             cwd: None,
@@ -2413,6 +2419,132 @@ impl ProviderHub {
             inner.state.account_event(ev::QUOTA_UPDATED, &updated, now, json!({})),
         ]);
         Ok(self.instance_view(&updated))
+    }
+
+    fn secret_registry(&self) -> Result<&Arc<tamma_secrets::SecretRegistry>, HubError> {
+        self.secrets
+            .as_ref()
+            .ok_or_else(|| HubError::invalid("this computer's keychain is not available"))
+    }
+
+    /// Reads an account's Settings credential variables at launch (in memory only).
+    fn read_secret_env(
+        &self,
+        inst: &ProviderInstance,
+    ) -> Result<Vec<(String, tamma_secrets::SecretValue)>, HubError> {
+        if inst.secret_env.is_empty() {
+            return Ok(Vec::new());
+        }
+        let registry = self.secret_registry()?;
+        inst.secret_env
+            .iter()
+            .map(|(k, r)| {
+                tamma_secrets::guard::remember_secret_env_name(k);
+                registry.resolve(r).map(|v| (k.clone(), v)).map_err(|e| {
+                    HubError::invalid(format!(
+                        "could not read {k} for this account: {}",
+                        e.message
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    /// Settings only: sets a credential environment variable for one account. The value goes
+    /// straight to this computer's keychain (or stays where the user's reference points); the
+    /// account keeps only the reference. Returns names with "set" and the last 4 characters.
+    pub fn set_secret_env(
+        &self,
+        id: &str,
+        name: &str,
+        value: &tamma_secrets::SecretInput,
+    ) -> Result<Value, HubError> {
+        if !crate::launch_env::is_allowed_secret_env(name) {
+            return Err(HubError::invalid(format!(
+                "`{name}` cannot be set here: use letters, digits and underscores, and not a variable Tamma controls"
+            )));
+        }
+        let registry = self.secret_registry()?.clone();
+        let mut inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        if !inst.secret_env.contains_key(name) && inst.secret_env.len() >= 32 {
+            return Err(HubError::invalid(
+                "at most 32 credential variables per account",
+            ));
+        }
+        let key = format!(
+            "account.{}.{}",
+            hex::encode(inst.instance_id.as_str()),
+            name
+        );
+        let reference = match value {
+            tamma_secrets::SecretInput::Plain(v) => {
+                let v = tamma_secrets::SecretValue::new(v.clone())
+                    .map_err(|e| HubError::invalid(e.message))?;
+                registry.store(&key, &v)
+            }
+            tamma_secrets::SecretInput::Reference(r) => {
+                registry.resolve_user_reference(r).map(|_| r.clone())
+            }
+        }
+        .map_err(|e| HubError::invalid(e.message))?;
+        let previous = {
+            let i = inner.state.registry.live_mut(id)?;
+            let previous = i.secret_env.insert(name.to_owned(), reference.clone());
+            i.config_generation += 1;
+            previous
+        };
+        self.save(&inner)?;
+        drop(inner);
+        if let Some(old) = previous.filter(|old| old != &reference) {
+            let _ = registry.delete_owned(&old);
+        }
+        self.secret_env_status(id)
+    }
+
+    /// Settings only: removes a credential variable (and the keychain entry Tamma created).
+    pub fn remove_secret_env(&self, id: &str, name: &str) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let removed = {
+            let i = inner.state.registry.live_mut(id)?;
+            let removed = i.secret_env.remove(name);
+            if removed.is_some() {
+                i.config_generation += 1;
+            }
+            removed
+        };
+        self.save(&inner)?;
+        drop(inner);
+        if let (Some(old), Ok(registry)) = (removed, self.secret_registry()) {
+            let _ = registry.delete_owned(&old);
+        }
+        self.secret_env_status(id)
+    }
+
+    /// Settings only: which credential variables an account has — "set" and the last 4
+    /// characters, never the value.
+    pub fn secret_env_status(&self, id: &str) -> Result<Value, HubError> {
+        let inst = self.lock().state.registry.live(id)?.clone();
+        let registry = self.secrets.clone();
+        let vars: Vec<Value> = inst
+            .secret_env
+            .iter()
+            .map(|(name, r)| {
+                let read = registry.as_ref().map(|reg| reg.resolve(r));
+                let last4 = read
+                    .as_ref()
+                    .and_then(|v| v.as_ref().ok())
+                    .and_then(|v| v.last4());
+                json!({
+                    "name": name,
+                    "set": true,
+                    "readable": matches!(read, Some(Ok(_))),
+                    "last4": last4,
+                    "provider": r.provider,
+                })
+            })
+            .collect();
+        Ok(json!({"instance_id": inst.instance_id, "vars": vars}))
     }
 
     /// Signs one account out: close admission, fence its attempts, clear credentials and the

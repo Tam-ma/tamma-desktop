@@ -21,6 +21,7 @@ pub mod registry;
 pub mod repo_lock;
 pub mod restore;
 pub mod runner;
+pub mod secret_guard;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};

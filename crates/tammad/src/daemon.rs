@@ -87,6 +87,10 @@ pub struct DaemonConfig {
     /// Inject the `tamma mcp` control-plane bridge into every provider turn when
     /// `providers.default_mcp_servers` is empty and the `tamma` CLI can be located (Wave 13D).
     pub inject_tamma_mcp: bool,
+    /// Secret providers: this computer's keychain (writable) and 1Password (read-only). Shared
+    /// by connector credentials, the Fast decisions key, account credentials and secret
+    /// requests.
+    pub secrets: Arc<tamma_secrets::SecretRegistry>,
 }
 
 /// Environment variable naming the `tamma` CLI used for the injected MCP bridge.
@@ -159,6 +163,12 @@ impl DaemonConfig {
 
     pub fn new(state_root: StateRoot) -> Self {
         let mut connectors = tamma_connectors::ConnectorsConfig::for_state_root(&state_root);
+        let secrets = Arc::new(tamma_secrets::SecretRegistry::system(&secret_scope(
+            &state_root,
+        )));
+        connectors.secrets = Some(secrets.clone());
+        let mut providers = tamma_providers::HubConfig::for_state_root(&state_root);
+        providers.secrets = Some(secrets.clone());
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
@@ -171,7 +181,7 @@ impl DaemonConfig {
             workspace: tamma_git::WorkspaceConfig::for_state_root(&state_root),
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
-            providers: tamma_providers::HubConfig::for_state_root(&state_root),
+            providers,
             // Placeholder registry on the config template; `tammad::start` always binds
             // `ServerState`'s fresh per-daemon `AgentPidRegistry` in `open_workflows`.
             workflows: tamma_workflows::WorkflowsConfig::for_state_root(
@@ -190,9 +200,17 @@ impl DaemonConfig {
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
+            secrets,
             state_root,
         }
     }
+}
+
+/// Separates Tamma's keychain entries per state folder (a short hash of its path).
+pub fn secret_scope(root: &StateRoot) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(root.path().as_os_str().as_encoded_bytes());
+    hex::encode(&digest[..8])
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -309,6 +327,35 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     pty.set_event_sink(crate::ipc::terminal_event_sink(store.clone()));
     server_state.pty = pty;
     server_state.workspace = workspace;
+    server_state.secret_registry = config.secrets.clone();
+    {
+        let store = store.clone();
+        let registry = config.secrets.clone();
+        let files = config.state_root.path().join("secrets").join("delivery");
+        let secrets = tokio::task::spawn_blocking(move || {
+            Arc::new(crate::secrets::SecretRequests::new(
+                files,
+                store,
+                registry,
+                Arc::new(crate::secrets::targets::SystemRunner),
+            ))
+        })
+        .await
+        .map_err(|e| StartError::Publish(std::io::Error::other(e.to_string())))?;
+        server_state.turns.set_tool_observer(secrets.clone());
+        let sweeper = secrets.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tick.tick() => sweeper.sweep(),
+                }
+            }
+        });
+        server_state.secrets = Some(secrets);
+    }
     let mut provider_config = config.providers.clone();
     if config.inject_tamma_mcp && provider_config.default_mcp_servers.is_empty() {
         let cli = resolve_tamma_cli(
@@ -693,6 +740,12 @@ async fn open_connectors(
             svc.set_document_source(crate::ipc::connector_document_source(wf));
         }
         let report = svc.recover()?;
+        // Move older file credentials into the keychain; failures leave them working.
+        match svc.migrate_credentials() {
+            Ok(0) => {}
+            Ok(moved) => tracing::info!(moved, "connector credentials moved to the keychain"),
+            Err(e) => tracing::warn!(code = ?e.code, "moving connector credentials to the keychain failed"),
+        }
         svc.flush();
         Ok::<_, tamma_connectors::ConnectorError>((svc, report))
     })

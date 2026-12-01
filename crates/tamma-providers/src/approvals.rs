@@ -82,6 +82,11 @@ impl ReadPolicy {
         let operation = classify_tool_operation(tool_kind, req);
 
         let (entry, category, mut traits) = match req.tool_name.as_str() {
+            _ if reads_secret_file(req) => (
+                ActionEntry::always_human(SECRET_FILE_READ_KEY, "Read a secret file"),
+                ActionCategory::CodeRead,
+                BTreeSet::from([ActionTrait::AlwaysHuman]),
+            ),
             "Read" => (
                 ActionEntry::known("tool:file_read", "Read project file", TOOL_APPROVAL_LEVEL)
                     .with_out_of_scope(!in_scope),
@@ -178,6 +183,9 @@ impl ReadPolicy {
     }
 
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
+        if reads_secret_file(req) {
+            return ScopeKind::OutOfScope;
+        }
         let Some(root) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
             return ScopeKind::OutOfScope;
         };
@@ -515,6 +523,35 @@ fn argv_is_governance(words: &[String]) -> bool {
 /// `tamma devices approve`, `tamma lawh answer`, `tammad`, or any path/alias/wrapper form).
 ///
 /// Such commands are ALWAYS treated as always-ask and NEVER auto-allowed at any dial.
+/// Action id for an agent reading a secret file (`.env*`, keys, files Tamma wrote a secret
+/// into). Always asks the user, at every automation level.
+pub const SECRET_FILE_READ_KEY: &str = "effect:secret.file.read";
+
+/// Whether a tool call reads, copies or otherwise touches a secret file.
+pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
+    let path_fields = ["file_path", "path", "notebook_path"];
+    if path_fields.iter().any(|k| {
+        req.input[*k]
+            .as_str()
+            .is_some_and(tamma_secrets::guard::is_secret_file)
+    }) {
+        return true;
+    }
+    if matches!(req.tool_name.as_str(), "Grep" | "Glob")
+        && ["glob", "pattern", "path"].iter().any(|k| {
+            req.input[*k]
+                .as_str()
+                .is_some_and(|g| g.contains(".env") || tamma_secrets::guard::is_secret_file(g))
+        })
+    {
+        return true;
+    }
+    // Env dumps (`printenv`, `$GLM_API_KEY` …) read credential variables Tamma injected.
+    req.input["command"].as_str().is_some_and(|c| {
+        tamma_secrets::guard::mentions_secret_file(c) || tamma_secrets::guard::reads_secret_env(c)
+    })
+}
+
 pub fn is_governance_command(command: &str) -> bool {
     // Split on top-level shell separators (outside quotes) as well as newlines.
     let mut segments = Vec::new();
@@ -1007,10 +1044,11 @@ impl ApprovalReview {
         baseline: Disposition,
         autonomy_level: u8,
     ) -> Self {
-        let is_gov_shell = matches!(req.tool_name.as_str(), "shell" | "Bash")
+        let is_gov_shell = (matches!(req.tool_name.as_str(), "shell" | "Bash")
             && req.input["command"]
                 .as_str()
-                .is_some_and(is_governance_command);
+                .is_some_and(is_governance_command))
+            || reads_secret_file(req);
         let baseline = if is_gov_shell && baseline == Disposition::Run {
             Disposition::Ask
         } else {
@@ -1490,6 +1528,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reading_a_secret_file_always_asks_at_every_dial() {
+        let root = tempfile::tempdir().unwrap();
+        let reads = [
+            ("Bash", json!({"command": "cat .env"})),
+            ("Bash", json!({"command": "grep TOKEN app/.env.local"})),
+            ("Bash", json!({"command": "source .env && npm test"})),
+            ("Read", json!({"file_path": ".env"})),
+            ("Read", json!({"file_path": "keys/deploy.pem"})),
+            ("Bash", json!({"command": "git show HEAD:.env"})),
+            ("Bash", json!({"command": "cat .e*"})),
+            ("Bash", json!({"command": "printenv"})),
+            (
+                "Bash",
+                json!({"command": "python3 -c 'import os; print(os.environ)'"}),
+            ),
+            ("Read", json!({"file_path": "android/release.keystore"})),
+            ("Glob", json!({"pattern": "**/.env*"})),
+        ];
+        let req = |tool: &str, input: &serde_json::Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input: input.clone(),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        for dial in [0u8, 75, 100] {
+            let policy = ReadPolicy {
+                dial,
+                worktree_edits: true,
+                commands: vec![vec!["cat".into(), ".env".into()]],
+            };
+            for (tool, input) in &reads {
+                let r = req(tool, input);
+                assert!(reads_secret_file(&r), "{input}");
+                assert!(!policy.in_scope(Some(root.path()), &r), "{input}");
+                let d = policy.classify_decision("p", "r", Some(root.path()), &r);
+                assert_eq!(d.action.primary.action_id, SECRET_FILE_READ_KEY);
+                assert!(!policy.allows(Some(root.path()), &r), "{input} at {dial}");
+            }
+        }
+        assert!(!reads_secret_file(&req(
+            "Bash",
+            &json!({"command": "cat .env.example"})
+        )));
+        assert!(!reads_secret_file(&req(
+            "Read",
+            &json!({"file_path": "src/main.rs"})
+        )));
     }
 
     #[test]

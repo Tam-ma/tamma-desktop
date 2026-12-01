@@ -11,6 +11,7 @@
   import type { RightTab } from "../../stores/reducer";
   import { isRightTabEnabled, PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
+  import SecretRequestCard from "./SecretRequestCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import CheckpointsPanel from "./CheckpointsPanel.svelte";
@@ -40,6 +41,10 @@
       void daemon.refreshDecisions().catch(() => {});
     }
   });
+  /** Secret cards for this project (or not tied to one). */
+  const projectSecrets = $derived(
+    daemon.secretRequests.filter((r) => !r.projectId || r.projectId === daemon.state.activeProjectId),
+  );
   const projectDecisions = $derived(
     daemon.state.decisions
       .filter((d) => d.projectId === daemon.state.activeProjectId || d.status === "pending" || d.id === ui.focusDecision)
@@ -228,13 +233,18 @@
             <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
           {/if}
         {/if}
+        {#each projectSecrets as r (r.id)}
+          <SecretRequestCard request={r} />
+        {/each}
         {#each projectDecisions as d (d.id)}
           <DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} />
         {:else}
+          {#if !projectSecrets.length}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="vote" size={26} class="text-faint" />
             {i18n.t("right.lawhEmpty")}
           </div>
+          {/if}
         {/each}
         {#if daemon.state.decisions.length}
           <button type="button" class="btn btn-sm btn-ghost self-center" onclick={() => ui.openView("inbox")}><Icon name="inbox" size={13} />All decisions in Reading Room</button>

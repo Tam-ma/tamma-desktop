@@ -143,6 +143,23 @@ pub fn is_forbidden_override(key: &str) -> bool {
         || FORBIDDEN_MARKERS.iter().any(|m| k.contains(m))
 }
 
+/// Whether a Settings credential variable may use `key`: credential-looking names are allowed
+/// (their values come only from the keychain), but launcher-owned, isolation and code-injection
+/// variables never are.
+pub fn is_allowed_secret_env(key: &str) -> bool {
+    let k = upper(key);
+    let shape = !key.is_empty()
+        && key.len() <= 128
+        && (key.as_bytes()[0].is_ascii_alphabetic() || key.starts_with('_'))
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    shape
+        && k != tamma_core::AGENT_SESSION_ENV
+        && !k.starts_with("TAMMA_")
+        && !ISOLATION_VARS.contains(&k.as_str())
+        && !FORBIDDEN_EXACT.contains(&k.as_str())
+        && !FORBIDDEN_PREFIXES.iter().any(|p| k.starts_with(p))
+}
+
 /// Validates explicit per-instance overrides at registration time.
 pub fn validate_overrides(env: &BTreeMap<String, String>) -> Result<(), HubError> {
     if env.len() > 64 {
@@ -210,6 +227,18 @@ impl std::fmt::Debug for LaunchEnv {
 }
 
 impl LaunchEnv {
+    /// Adds Settings credential variables (already read from the keychain). Their values are
+    /// redacted in every diagnostic view.
+    pub fn with_secret_env(mut self, vars: Vec<(String, tamma_secrets::SecretValue)>) -> Self {
+        for (k, v) in vars {
+            if is_allowed_secret_env(&k) {
+                self.vars.insert(k.clone(), v.expose().to_owned());
+                self.secret_keys.push(k);
+            }
+        }
+        self
+    }
+
     pub fn vars(&self) -> &BTreeMap<String, String> {
         &self.vars
     }

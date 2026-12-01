@@ -23,6 +23,7 @@ pub mod governance;
 pub mod handoff;
 pub mod model;
 pub mod ops;
+mod secrets_guard;
 pub mod session;
 pub mod stream;
 pub mod tui;
@@ -154,6 +155,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             }
             Some(Command::Desktop(args)) => commands::desktop(&args),
             Some(Command::Mcp(_)) => unreachable_run(),
+            Some(Command::Secrets { action }) => secrets_guard::run(&ctx, &action).await,
         }?;
         Ok(Some(outcome))
     })

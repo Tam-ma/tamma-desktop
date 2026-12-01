@@ -45,6 +45,7 @@ async fn start(home: &Home, factory: &Arc<ScriptedFactory>) -> RunningDaemon {
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(canaries()),
         default_mcp_servers: Vec::new(),
+        secrets: None,
     };
     tammad::start(config).await.unwrap()
 }

@@ -4,6 +4,7 @@
   CLI subscriptions only — no API-key fields or credential-vault controls.
 -->
 <script lang="ts">
+  import AccountSecrets from "./AccountSecrets.svelte";
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
@@ -509,6 +510,12 @@
     </div>
 
     {:else}
+    <!-- Keys (keychain-only credential variables) -->
+    <div class="flex flex-col gap-2 border-b border-line p-4">
+      <p class="text-xs font-medium text-fg">Keys</p>
+      <AccountSecrets instanceId={instance.instanceId} />
+    </div>
+
     <!-- Models -->
     <div class="flex flex-col gap-2 p-4">
       <p class="text-xs font-medium text-fg">Models</p>

@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 tamma-core.workspace = true
+tamma-secrets.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,6 +20,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tamma-secrets = { workspace = true, features = ["test-fixtures"] }
 
 [lints]
 workspace = true

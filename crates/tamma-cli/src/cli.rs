@@ -120,6 +120,19 @@ pub enum Command {
     },
     /// Serve governed control-plane tools over MCP stdio using the running daemon.
     Mcp(McpArgs),
+    /// Keep secrets out of Git: the pre-commit check and its hook.
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretsAction {
+    /// Fails when the staged changes add a secret file (.env…) or a secret Tamma saved.
+    CheckStaged,
+    /// Adds `tamma secrets check-staged` as this repository's pre-commit hook.
+    InstallHook,
 }
 
 #[derive(Debug, Args)]

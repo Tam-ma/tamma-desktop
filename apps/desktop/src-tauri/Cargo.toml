@@ -48,6 +48,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 tamma-brain-client = { path = "../../../crates/tamma-brain-client", features = ["mock"] }
 tamma-decide = { path = "../../../crates/tamma-decide", features = ["test-fixtures"] }
 tamma-connectors = { path = "../../../crates/tamma-connectors", features = ["test-fixtures"] }
+tamma-secrets = { path = "../../../crates/tamma-secrets", features = ["test-fixtures"] }
 tammad = { path = "../../../crates/tammad" }
 tamma-providers = { path = "../../../crates/tamma-providers" }
 tamma-workflows = { path = "../../../crates/tamma-workflows" }

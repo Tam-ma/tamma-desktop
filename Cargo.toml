@@ -14,6 +14,7 @@ members = [
     "crates/tamma-pty",
     "crates/tamma-saqr",
     "crates/tamma-saqr-ffi",
+    "crates/tamma-secrets",
     "crates/tamma-store",
     "crates/tamma-threads",
     "crates/tamma-workflows",
@@ -41,6 +42,7 @@ tamma-providers = { path = "crates/tamma-providers" }
 tamma-pty = { path = "crates/tamma-pty" }
 tamma-saqr = { path = "crates/tamma-saqr" }
 tamma-saqr-ffi = { path = "crates/tamma-saqr-ffi" }
+tamma-secrets = { path = "crates/tamma-secrets" }
 tamma-store = { path = "crates/tamma-store" }
 tamma-threads = { path = "crates/tamma-threads" }
 tamma-workflows = { path = "crates/tamma-workflows" }

@@ -3264,9 +3264,11 @@ dependencies = [
  "shell-words",
  "tamma-brain-client",
  "tamma-core",
+ "tamma-git",
  "tamma-mcp",
  "tamma-providers",
  "tamma-saqr",
+ "tamma-secrets",
  "tamma-store",
  "tamma-workflows",
  "tammad",
@@ -3309,6 +3311,7 @@ dependencies = [
  "tamma-connectors",
  "tamma-core",
  "tamma-git",
+ "tamma-secrets",
  "tamma-store",
  "tempfile",
  "thiserror 2.0.21",
@@ -3347,6 +3350,7 @@ dependencies = [
  "sha2",
  "tamma-connectors",
  "tamma-core",
+ "tamma-secrets",
  "uuid",
 ]
 
@@ -3359,6 +3363,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tamma-core",
+ "tamma-secrets",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
@@ -3395,6 +3400,7 @@ dependencies = [
  "serde_json",
  "tamma-core",
  "tamma-providers",
+ "tamma-secrets",
  "tammad",
  "tempfile",
  "tokio",
@@ -3415,6 +3421,7 @@ dependencies = [
  "shlex",
  "tamma-core",
  "tamma-decide",
+ "tamma-secrets",
  "tamma-store",
  "tempfile",
  "thiserror 2.0.21",
@@ -3481,6 +3488,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-secrets"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "hmac",
+ "keyring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tamma-secrets",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "tamma-store"
 version = "0.1.0"
 dependencies = [
@@ -3490,6 +3513,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tamma-core",
+ "tamma-secrets",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3515,6 +3539,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "tamma-workflows",
  "tar",
@@ -3541,6 +3566,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "tempfile",
  "thiserror 2.0.21",
@@ -3558,9 +3584,10 @@ dependencies = [
  "futures-util",
  "hex",
  "if-addrs",
- "keyring",
  "mdns-sd",
+ "nix 0.28.0",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -3574,6 +3601,7 @@ dependencies = [
  "tamma-providers",
  "tamma-pty",
  "tamma-saqr",
+ "tamma-secrets",
  "tamma-store",
  "tamma-threads",
  "tamma-workflows",
