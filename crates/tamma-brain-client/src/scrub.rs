@@ -15,7 +15,8 @@
 //!    (`\\`, `\u` after an odd number of backslashes, `\/`) and shell unescaping (`\ `, `\'`,
 //!    `\$`, POSIX `'\''` and `'"'"'`, PowerShell backticks), up to three rounds, so an escape
 //!    inside an escape (`%2520`, JSON holding a shell-escaped space) is read too. A second chain
-//!    leaves shell unescaping out, so a Windows path needing a later round keeps its backslashes. Every reading is normalised the same way (any
+//!    leaves shell backslash unescaping out (quotes are still read), so a Windows path needing a
+//!    later round keeps its backslashes. Every reading is normalised the same way (any
 //!    run of `\` or `/` one separator, `+` a space, typographic and doubled apostrophes one `'`,
 //!    Unicode decomposed and case-folded), and the home's forms (as given and percent-decoded, its
 //!    real path with links resolved, without `\\?\` or `/private` prefixes, and a drive's Git
@@ -594,7 +595,7 @@ fn decode_json(r: &[(char, Range<usize>)]) -> Option<Reading> {
 
 /// Characters PowerShell writes after a backtick to take them literally.
 const POWERSHELL_ESCAPED: &[char] = &[
-    ' ', '\'', '"', '`', '$', '(', ')', '{', '}', '&', ',', ';', '|', '@', '#',
+    ' ', '\'', '"', '`', '$', '(', ')', '[', ']', '{', '}', '&', ',', ';', '|', '@', '#',
 ];
 
 /// The original bytes of `pattern` written at `i`, if it is there.
@@ -604,13 +605,12 @@ fn pattern_at(r: &[(char, Range<usize>)], i: usize, pattern: &str) -> Option<Ran
     matches.then(|| joined(&r[i].1, &r[i + n - 1].1))
 }
 
-/// One shell-unescaping layer: `\\` is one backslash, an odd backslash before anything but a
-/// letter or digit is that character (`\ `, `\'`, `\$`, `\+`), POSIX `'\''` and `'"'"'` (as
-/// Python's `shlex.quote` writes it) inside single quotes are an apostrophe, and a PowerShell
-/// backtick before a space, quote or other special character is that character. A backslash
-/// before a letter or digit stays: it is a Windows separator. `None` when nothing changes.
-fn decode_shell(r: &[(char, Range<usize>)]) -> Option<Reading> {
-    if !r.iter().any(|(c, _)| matches!(c, '\\' | '"' | '`')) {
+/// One quote-unescaping layer: POSIX `'\''` and `'"'"'` (as Python's `shlex.quote` writes it)
+/// inside single quotes are an apostrophe, and a PowerShell backtick before a space, quote,
+/// bracket or other special character is that character. It never touches a lone backslash, so
+/// it is safe for Windows paths. `None` when nothing changes.
+fn decode_quotes(r: &[(char, Range<usize>)]) -> Option<Reading> {
+    if !r.iter().any(|(c, _)| matches!(c, '\'' | '`')) {
         return None;
     }
     let mut out = Vec::with_capacity(r.len());
@@ -639,7 +639,24 @@ fn decode_shell(r: &[(char, Range<usize>)]) -> Option<Reading> {
                 continue;
             }
         }
-        if c != '\\' {
+        out.push(r[i].clone());
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+/// One shell-backslash layer: `\\` is one backslash, and an odd backslash before anything but a
+/// letter or digit is that character (`\ `, `\'`, `\$`, `\+`). A backslash before a letter or
+/// digit stays: it is a Windows separator. `None` when nothing changes.
+fn decode_shell_backslashes(r: &[(char, Range<usize>)]) -> Option<Reading> {
+    if !r.iter().any(|(c, _)| *c == '\\') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(r.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < r.len() {
+        if r[i].0 != '\\' {
             out.push(r[i].clone());
             i += 1;
             continue;
@@ -669,25 +686,35 @@ type Layer = fn(&[(char, Range<usize>)]) -> Option<Reading>;
 
 /// Calls `visit` with every reading of `text`: as written, then after each decoding layer, in two
 /// chains, each repeated for up to [`MAX_DECODE_ROUNDS`] rounds or until nothing changes:
-/// percent, JSON and shell; and percent and JSON only. Shell decoding halves backslashes and
-/// drops one before punctuation, which is right for a shell command but breaks a Windows path
-/// that needs another JSON or percent round (`\\\u00dc` in double JSON, `\_work\John%2520Doe`),
-/// so the second chain leaves it out. Each layer keeps the original bytes of every character, so
-/// the byte maps compose; only the latest reading of a chain is kept.
+/// percent, JSON, quotes and shell backslashes; and percent, JSON and quotes. Shell backslash
+/// decoding halves backslashes and drops one before punctuation, which is right for a shell
+/// command but breaks a Windows path that needs another round (`\\Ü` in double JSON,
+/// `\_work\John%2520Doe`), so the second chain leaves it out but keeps the quotes. Each layer
+/// keeps the original bytes of every character, so the byte maps compose; only the latest
+/// reading of a chain is kept.
 fn for_each_reading(text: &str, mut visit: impl FnMut(&[(char, Range<usize>)])) {
     let base: Reading = text
         .char_indices()
         .map(|(i, c)| (c, i..i + c.len_utf8()))
         .collect();
     visit(&base);
-    let shell_used = decode_chain(
+    let backslashes_used = decode_chain(
         &base,
-        &[decode_percent, decode_json, decode_shell],
+        &[
+            decode_percent,
+            decode_json,
+            decode_quotes,
+            decode_shell_backslashes,
+        ],
         &mut visit,
     );
-    // Without a shell step the first chain already was the second one.
-    if shell_used {
-        decode_chain(&base, &[decode_percent, decode_json], &mut visit);
+    // Without a shell-backslash step the first chain already was the second one.
+    if backslashes_used {
+        decode_chain(
+            &base,
+            &[decode_percent, decode_json, decode_quotes],
+            &mut visit,
+        );
     }
 }
 
@@ -1705,6 +1732,57 @@ mod tests {
         );
     }
 
+    /// Quote escapes (`'\''`, `'"'"'`, PowerShell backticks) are read in both chains, so they
+    /// work on Windows paths that the chain without shell backslash decoding is needed for.
+    #[test]
+    fn quote_escapes_are_read_on_windows_paths() {
+        let check = |home: &str, text: &str, names: &[&str]| {
+            let out = scrub_with_homes(text, &[home]);
+            for name in names {
+                assert!(!out.contains(name), "{name} in {out:?} (from {text:?})");
+            }
+            assert!(out.contains('~'), "{text:?} -> {out:?}");
+        };
+        let john = ["D:", "_work", "John Doe"].join("\\");
+        check(
+            &john,
+            &["cd D:", "_work", "John` Doe", "proj"].join("\\"),
+            &["John", "Doe"],
+        );
+        let obrien = ["D:", "_work", "O'Brien"].join("\\");
+        for quoted in [r#"O'"'"'Brien"#, r"O'\''Brien"] {
+            let text = format!("cd '{}'", ["D:", "_work", quoted, "proj"].join("\\"));
+            check(&obrien, &text, &["Brien"]);
+        }
+        let users = ["C:", "Users", "_O'Brien"].join("\\");
+        let text = format!(
+            r#"{{"cmd":"'{}'"}}"#,
+            ["C:", "Users", r#"_O'\"'\"'Brien"#, "proj"].join(r"\\")
+        );
+        check(&users, &text, &["Brien"]);
+        // Quoting that also needs a later percent round, after a `_` segment.
+        let two = ["D:", "_work", "O'Brien Doe"].join("\\");
+        for quoted in [r#"O'"'"'Brien%2520Doe"#, "O`'Brien%2520Doe"] {
+            let text = format!("cd '{}'", ["D:", "_work", quoted, "proj"].join("\\"));
+            check(&two, &text, &["Brien", "Doe"]);
+        }
+        // Double JSON with a non-ASCII name and `shlex.quote` quoting.
+        let uber = ["C:", "Users", "\u{dc}berq O'Brien"].join("\\");
+        let shell = format!(
+            "cd '{}'",
+            ["C:", "Users", "\u{dc}berq O'\"'\"'Brien", "proj"].join("\\")
+        );
+        let text = json_string(&json_ascii(&shell));
+        check(&uber, &text, &["berq", "Brien"]);
+        // PowerShell escapes brackets with a backtick too.
+        let bracket = ["D:", "_work", "John[1]"].join("\\");
+        check(
+            &bracket,
+            &["D:", "_work", "John`[1`]", "x"].join("\\"),
+            &["John"],
+        );
+    }
+
     /// A match covers every original character it was built from, even after canonical
     /// reordering moved a combining mark from the middle of the text to the end of the match.
     #[test]
@@ -2213,6 +2291,15 @@ mod tests {
         }
     }
 
+    /// PowerShell backtick escapes: a backtick before a space, quote, bracket or comma.
+    fn ps_tick(c: char) -> String {
+        if POWERSHELL_ESCAPED.contains(&c) {
+            format!("`{c}")
+        } else {
+            c.into()
+        }
+    }
+
     /// Two layers: `shlex.quote` quoting inside a JSON string (`'\"'\"'`).
     fn json_shlex(c: char) -> String {
         json_string(&shlex(c))
@@ -2289,19 +2376,25 @@ mod tests {
                         json_string(&format!(r"D:\\{}\\{}", dirs.join(r"\\"), enc(json_u))),
                         json_json_u,
                     ),
+                    (
+                        json_string(&format!("cd 'D:\\{bs}\\{}'", enc(shlex))),
+                        json_shlex,
+                    ),
                 ] {
                     out.push((spelling, f));
                 }
-                // Backslash paths that need a second round: percent twice, and percent inside
-                // JSON (with JSON's doubled separators). A name starting with `u` and four hex
-                // digits right after a single backslash would read as a JSON escape, which is
-                // ambiguous, so those names skip the single-backslash one.
+                // Backslash paths with a second layer: percent inside JSON (with JSON's doubled
+                // separators), percent twice, PowerShell backticks and `shlex.quote` quoting. A
+                // name starting with `u` and four hex digits right after a single backslash would
+                // read as a JSON escape, which is ambiguous, so those names skip the last three.
                 out.push((
                     format!(r"D:\\{}\\{}", dirs.join(r"\\"), enc(json_pct)),
                     json_pct,
                 ));
                 if !name.starts_with('u') {
                     out.push((format!("D:\\{bs}\\{}", enc(pct_pct)), pct_pct));
+                    out.push((format!("D:\\{bs}\\{}", enc(ps_tick)), ps_tick));
+                    out.push((format!("cd 'D:\\{bs}\\{}'", enc(shlex)), shlex));
                 }
                 home
             }
@@ -2406,7 +2499,7 @@ mod tests {
     /// every escape: percent-encoding (any hex case), JSON (once and twice, `\u` for any
     /// character), `\/`, shell and POSIX quoting, `+` for spaces, NFD, device, admin-share
     /// (also with `\$`) and UNC prefixes, and two layers at once (shell or POSIX quoting inside
-    /// JSON, `shlex.quote` quoting, percent inside percent, percent inside JSON, `\u` inside double
+    /// JSON, `shlex.quote` quoting (also on drive paths), PowerShell backticks, percent inside percent, percent inside JSON, `\u` inside double
     /// JSON, backslash paths needing a later round, escaped typographic apostrophes); homes
     /// holding `+`, `%20`, a typographic apostrophe or a `u` + hex word; and homes given as `\\?\...`, `/private/var/...` or
     /// `/System/Volumes/Data/...` pasted in their short form. No name token survives.
