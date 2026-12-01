@@ -731,10 +731,27 @@ async fn the_request_sent_never_carries_credentials_or_home_folders() {
 async fn a_key_or_home_folder_straddling_the_title_cut_never_reaches_the_wire() {
     let key = fake_key();
     let home = format!("{}straddleprobe/acme", mac_users());
+    // Assembled at runtime so no key-shaped literal sits in the source.
+    let pem = [
+        ["-----BEGIN", "PRIVATE", "KEY-----"].join(" "),
+        "UEVNcHJvYmVQRU1wcm9iZQ".to_owned(),
+        ["-----END", "PRIVATE", "KEY-----"].join(" "),
+    ]
+    .join("\n");
+    let jwt = [
+        "eyJhbGciOiJub25lIn0",
+        "cGF5bG9hZHByb2Jl",
+        "c2lnbmF0dXJlcHJvYmU",
+    ]
+    .join(".");
     for (lead, secret, needle) in [
         (245, key.as_str(), "Zq9Zq9"),
         (252, key.as_str(), "Zq9Zq9"),
         (250, home.as_str(), "straddleprobe"),
+        (230, pem.as_str(), "UEVNcHJvYmVQRU1wcm9iZQ"),
+        (215, pem.as_str(), "UEVNcHJvYmVQRU1wcm9iZQ"),
+        (220, jwt.as_str(), "cGF5bG9hZHByb2Jl"),
+        (240, jwt.as_str(), "c2lnbmF0dXJlcHJvYmU"),
     ] {
         let request = format!("{} {secret} and more", "a".repeat(lead));
         let (title, summary) = tamma_brain_client::scrub::split_request(&request);
@@ -745,7 +762,8 @@ async fn a_key_or_home_folder_straddling_the_title_cut_never_reaches_the_wire() 
             issue["summary"].as_str().unwrap(),
         ]
         .concat();
-        assert!(sent.ends_with(" and more"), "{sent}");
+        // Each field is trimmed, so a space at the cut may go; the words after the secret stay.
+        assert!(sent.replace(' ', "").ends_with("andmore"), "{sent}");
     }
 }
 
@@ -768,6 +786,50 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         (format!("/c{u}alice/proj"), "~/proj".into()),
         (format!("/mnt/c{u}alice/proj"), "~/proj".into()),
         ("/home/carol/w/x.py".into(), "~/w/x.py".into()),
+        // Git Bash and WSL in lower case, and with a name that has a space.
+        (
+            ["", "c", "users", "frank", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        (
+            ["", "mnt", "c", "users", "frank", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        (
+            ["", "c", "Users", "Grace Hopper", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        // Extended-length paths, plain and JSON-escaped, and file:/// addresses.
+        (
+            format!(
+                r"\\?\{}",
+                ["C:", "Users", "frank", "proj", "main.rs"].join("\\")
+            ),
+            r"\\?\~\proj\main.rs".into(),
+        ),
+        (
+            format!(r"\\\\?\\{}", ["C:", "Users", "frank", "x"].join("\\\\")),
+            r"\\\\?\\~\\x".into(),
+        ),
+        (
+            format!("file:///{}", ["c:", "users", "frank", "x"].join("/")),
+            "file:///~/x".into(),
+        ),
+        (
+            format!("file:///{}", ["C:", "Users", "Grace Hopper", "x"].join("/")),
+            "file:///~/x".into(),
+        ),
+        // A name with a space, followed by punctuation or a line break.
+        (["C:", "Users", "Grace Hopper."].join("\\"), "~.".into()),
+        (["C:", "Users", "Grace Hopper,"].join("\\"), "~,".into()),
+        (
+            ["C:", "Users", "Grace Hopper\nnext"].join("\\"),
+            "~\nnext".into(),
+        ),
+        (
+            [&["C:", "Users", "frank"].join("\\"), " and foo/bar"].concat(),
+            "~ and foo/bar".into(),
+        ),
         ("cd /home/erin".into(), "cd ~".into()),
         (
             "scp build:/home/erin/out.log".into(),
@@ -820,6 +882,10 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         "carol",
         "dave",
         "erin",
+        "frank",
+        "Grace",
+        "Hopper",
+        "Doe",
         "9KqZ_t7Lm2Np4Rs",
     ] {
         assert!(!wire.contains(name), "{name}: {wire}");

@@ -25,6 +25,8 @@ fn token_patterns() -> &'static [Regex] {
         [
             r"tamma_agent_[0-9a-f]{64}",
             // `sk-` keys are matched by [`redact_sk_keys`], which needs more than a pattern.
+            // Stripe secret and restricted keys (`sk_live_…`, `rk_test_…`).
+            r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}",
             // GitHub tokens (classic, OAuth, user/server, refresh) and fine-grained PATs.
             r"gh[pousr]_[A-Za-z0-9]{20,}",
             r"github_pat_[A-Za-z0-9_]{20,}",
@@ -341,6 +343,17 @@ mod tests {
             assert_eq!(sk_key_tail(&dashed[3..]), dashed.len() - 3);
         }
         assert_eq!(sk_key_tail("proj-Ab12-cd_34"), "Ab12-cd_34".len());
+        // Stripe secret and restricted keys; snake_case words that merely contain `sk_live_` stay.
+        for stripe in [
+            ["sk", "live", "Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9"].join("_"),
+            ["rk", "test", "Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9"].join("_"),
+        ] {
+            let text = format!("key {stripe} end");
+            assert_eq!(redact_known_tokens(&text), format!("key {REDACTED} end"));
+            assert_eq!(redact(&text), format!("key {REDACTED} end"));
+        }
+        let word = ["task", "live", "reporting"].join("_");
+        assert_eq!(redact_known_tokens(&word), word);
         assert!(
             out.contains(&format!("my key is {REDACTED} and ({REDACTED})")),
             "{out}"

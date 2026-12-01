@@ -13,11 +13,13 @@
 //!    and slash style for Windows paths;
 //! 2. the usual home locations of any user: macOS `/Users/<name>`, Linux `/home/<name>`, and
 //!    Windows `X:\Users\<name>` in every spelling people paste (`\`, `\\` or `/`, any case,
-//!    names with spaces, Git Bash `/c/Users/<name>` and WSL `/mnt/c/Users/<name>`).
+//!    names with spaces, Git Bash `/c/Users/<name>` and WSL `/mnt/c/Users/<name>`, also inside
+//!    `file:///…` addresses and `\\?\…` extended-length paths).
 //!
 //! A path is only rewritten where a path can start: at the start of the text, after a space, a
 //! quote, a bracket, `=`, `:` (as in `host:/home/…`, but never a web address's `://`), `,`, `;`,
-//! `*` or `|`, or right after `file://`. Web addresses
+//! `*` or `|`, right after `file://` or `file:///`, or right after a Windows extended-length
+//! prefix (`\\?\`, `//?/`). Web addresses
 //! (`https://host/users/me`), API routes (`GET /users/me`) and files such as `/home/hero.tsx`
 //! are left alone, and punctuation that ends a sentence is never consumed.
 //!
@@ -37,6 +39,13 @@ pub const HOME: &str = "~";
 /// One user-name word: no separators, quotes or brackets, and dots only inside it, so a
 /// sentence-ending `.` or `!` stays in the text.
 const WORD: &str = r#"[^\s\\/"'`<>|:*?,;()\[\]{}.!]+(?:\.[^\s\\/"'`<>|:*?,;()\[\]{}.!]+)*"#;
+/// A further word of a Windows user name with spaces (`John Doe`): it starts with a capital, so
+/// `C:\Users\alice and foo` is read as the user `alice` followed by ordinary words.
+const NAME_WORD: &str =
+    r#"(?-i:\p{Lu})[^\s\\/"'`<>|:*?,;()\[\]{}.!]*(?:\.[^\s\\/"'`<>|:*?,;()\[\]{}.!]+)*"#;
+/// What may follow a whole Windows user name: a separator, whitespace, a closing quote or bracket,
+/// punctuation, or the end of the text.
+const NAME_END: &str = r#"(?:\\\\|\\|/|\s|["'`)\]}>.,;!?]|\z)"#;
 /// A path separator as pasted: `\\` (escaped), `\` or `/`.
 const SEP: &str = r"(?:\\\\|\\|/)";
 
@@ -44,26 +53,22 @@ fn compile(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
 }
 
-/// Windows drive form, any case and slash style. A name of up to three words is taken whole when
-/// a separator, a closing quote or the end follows it; otherwise only its first word.
-fn windows_drive() -> &'static Regex {
+/// A Windows home in any case and slash style: the drive form `C:\Users\<name>`, Git Bash
+/// `/c/Users/<name>` and WSL `/mnt/c/Users/<name>`. A name of up to three words (`John Doe`,
+/// further words capitalised) is taken whole; otherwise only its first word.
+fn windows_home() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         compile(&format!(
-            r#"(?i)[a-z]:{SEP}users{SEP}(?:(?P<multi>{WORD}(?: {WORD}){{1,2}})(?P<after>{SEP}|["'`)\]]|\z)|{WORD})"#
+            r"(?i)(?:[a-z]:{SEP}|(?:/mnt)?/[a-z]/)users{SEP}(?:(?P<multi>{WORD}(?: {NAME_WORD}){{1,2}})(?P<after>{NAME_END})|{WORD})"
         ))
     })
 }
 
-/// macOS `/Users/<name>`, also reached from Git Bash (`/c/Users/<name>`) and WSL
-/// (`/mnt/c/Users/<name>`). `Users` keeps its capital, so `/users/me` routes are left alone.
+/// macOS `/Users/<name>`. `Users` keeps its capital, so `/users/me` routes are left alone.
 fn posix_users() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        compile(&format!(
-            r"(?:/mnt/[A-Za-z]|/[A-Za-z])?/Users/(?P<name>{WORD})"
-        ))
-    })
+    RE.get_or_init(|| compile(&format!(r"/Users/(?P<name>{WORD})")))
 }
 
 /// Linux `/home/<name>`, either with the path going on inside it (`/home/dana/x`) or as the bare
@@ -74,16 +79,27 @@ fn linux_home() -> &'static Regex {
     RE.get_or_init(|| compile(&format!(r"/home/(?P<name>{WORD})(?P<inside>/)?")))
 }
 
+/// Prefixes right after which a path starts: `file://` and `file:///` addresses, and Windows
+/// extended-length paths (`\\?\C:\…`, as `canonicalize` returns them) in plain, slash and
+/// escaped spelling.
+const PATH_PREFIXES: &[&str] = &["file://", "file:///", r"\\?\", "//?/", r"\\\\?\\"];
+
 /// Whether a path may start at byte `at`: the start of the text, after a space, a quote, an
 /// opening bracket, a list/assignment mark or a `:` (`host:/home/…`, `PATH=…:/home/…`), or right
-/// after `file://`. Never inside a word or a web address (`https://…`).
+/// after one of [`PATH_PREFIXES`]. Never inside a word or a web address (`https://…`).
 fn path_starts_at(text: &str, at: usize) -> bool {
     let before = &text[..at];
     match before.chars().next_back() {
         None => true,
         Some(c) if c.is_whitespace() || "\"'`([{<=,;*|".contains(c) => true,
         Some(':') => !text[at..].starts_with("//"),
-        Some(_) => before.ends_with("file://"),
+        Some(_) => PATH_PREFIXES.iter().any(|p| {
+            before
+                .get(..before.len().saturating_sub(p.len()))
+                .is_some_and(|rest| {
+                    before.ends_with(p) && (rest.is_empty() || path_starts_at(text, rest.len()))
+                })
+        }),
     }
 }
 
@@ -119,12 +135,21 @@ fn local_homes() -> Vec<String> {
 /// Replaces exact occurrences of `home` (as a whole path prefix) with `~`. Windows-style homes
 /// also match in any case and with `/`, `\` or `\\` separators.
 fn shorten_home(text: &str, home: &str) -> String {
+    if home.is_empty() {
+        return text.to_owned();
+    }
     let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
     let mut variants = vec![home.to_owned()];
     if windows {
         let parts: Vec<&str> = home.split(['\\', '/']).collect();
-        for sep in ["\\", "/", "\\\\"] {
-            let v = parts.join(sep);
+        let mut spellings: Vec<String> = ["\\", "/", "\\\\"].map(|sep| parts.join(sep)).into();
+        // Git Bash (`/c/Users/…`) and WSL (`/mnt/c/Users/…`) spellings of a drive home.
+        if let Some(drive) = parts[0].strip_suffix(':').filter(|d| d.len() == 1) {
+            let rest = parts[1..].join("/");
+            spellings.push(format!("/{drive}/{rest}"));
+            spellings.push(format!("/mnt/{drive}/{rest}"));
+        }
+        for v in spellings {
             if !variants.contains(&v) {
                 variants.push(v);
             }
@@ -189,7 +214,7 @@ pub fn scrub_with_homes(text: &str, homes: &[&str]) -> String {
     for home in homes {
         out = shorten_home(&out, home);
     }
-    out = replace_paths(&out, windows_drive(), |c| {
+    out = replace_paths(&out, windows_home(), |c| {
         Some(match (c.name("multi"), c.name("after")) {
             (Some(_), Some(after)) => [HOME, after.as_str()].concat(),
             _ => HOME.to_owned(),
@@ -294,6 +319,47 @@ mod tests {
             ),
             (format!("/c{}alice/proj", users()), "~/proj".to_owned()),
             (format!("/mnt/c{}alice/proj", users()), "~/proj".to_owned()),
+            (
+                ["", "c", "users", "alice", "proj"].join("/"),
+                "~/proj".to_owned(),
+            ),
+            (
+                ["", "mnt", "c", "users", "alice", "proj"].join("/"),
+                "~/proj".to_owned(),
+            ),
+            (
+                ["", "c", "Users", "John Doe", "proj"].join("/"),
+                "~/proj".to_owned(),
+            ),
+            (
+                format!(
+                    r"\\?\{}",
+                    ["C:", "Users", "alice", "proj", "main.rs"].join("\\")
+                ),
+                r"\\?\~\proj\main.rs".to_owned(),
+            ),
+            (
+                format!("//?/{}", ["C:", "Users", "alice", "x"].join("/")),
+                "//?/~/x".to_owned(),
+            ),
+            (
+                format!("file:///{}", ["c:", "users", "alice", "x"].join("/")),
+                "file:///~/x".to_owned(),
+            ),
+            (
+                format!("file:///{}", ["C:", "Users", "John Doe", "x"].join("/")),
+                "file:///~/x".to_owned(),
+            ),
+            (["C:", "Users", "John Doe."].join("\\"), "~.".to_owned()),
+            (["C:", "Users", "John Doe,"].join("\\"), "~,".to_owned()),
+            (
+                ["C:", "Users", "John Doe\nnext"].join("\\"),
+                "~\nnext".to_owned(),
+            ),
+            (
+                [&["C:", "Users", "alice"].join("\\"), " and foo/bar"].concat(),
+                "~ and foo/bar".to_owned(),
+            ),
         ];
         for (path, want) in cases {
             let out = scrub(&format!("see {path} now"));
@@ -323,6 +389,18 @@ mod tests {
             scrub_with_homes("https://example.test/srv/people/dana/x", &[odd]),
             "https://example.test/srv/people/dana/x"
         );
+        // Git Bash and WSL spellings of this computer's Windows home, whatever their case.
+        let lower = ["C:", "Users", "dana q"].join("\\");
+        for pasted in [
+            ["", "c", "Users", "dana q", "repo"].join("/"),
+            ["", "mnt", "c", "users", "dana q", "repo"].join("/"),
+        ] {
+            assert_eq!(
+                scrub_with_homes(&format!("in {pasted}"), &[&lower]),
+                "in ~/repo"
+            );
+        }
+        assert_eq!(scrub_with_homes("plain text", &[""]), "plain text");
         let win = ["C:", "Users", "Dana Q"].join("\\");
         let pasted = ["c:", "users", "dana q", "repo"].join("/");
         assert_eq!(
