@@ -13,6 +13,7 @@ import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets
 import { loadOverrides, sanitizeOverrides, saveOverrides, type PriceOverride } from "../usage/model";
 import { daemon, type DaemonStore } from "./daemon.svelte";
 
+const MAX_ACTIVE_PROBES = 3;
 export const AUTO_CHECK_MS = 5 * 60_000;
 
 /** Projected account (event-sourced meters) → limit account, when no snapshot is available. */
@@ -63,6 +64,12 @@ export class UsageStore {
   accounts: LimitAccount[] = $derived.by(() => this.snapshot ?? this.daemon.state.accounts.map(fromProjected));
   pools: ProviderPool[] = $derived.by(() => poolLimits(this.accounts));
 
+  private generation = 0;
+  private sequence = 0;
+  private snapshotSequence = 0;
+  private applied = new Map<string, number>();
+  private activeProbes = 0;
+  private waiters: Array<() => void> = [];
   private reading: Promise<void> | null = null;
   private inFlight = new Map<string, Promise<void>>();
   checking = $state<Record<string, boolean>>({});
@@ -85,11 +92,27 @@ export class UsageStore {
     const now = this.now();
     if (!opts.force && now - this.lastAttempt < AUTO_CHECK_MS) return;
     this.lastAttempt = now;
-    this.reading = this.readSnapshot().finally(() => { this.reading = null; });
+    const generation = this.generation;
+    this.reading = this.readSnapshot(generation).finally(() => {
+      if (generation === this.generation) this.reading = null;
+    });
     return this.reading;
   }
 
-  private async readSnapshot(): Promise<void> {
+  /** Account timestamps come from the service. Request order breaks ties on the same reading. */
+  private freshest(row: LimitAccount, previous: LimitAccount | undefined, sequence: number): LimitAccount {
+    if (previous) {
+      const generationDelta = (row.credentialGeneration ?? 0) - (previous.credentialGeneration ?? 0);
+      const timeDelta = (row.checkedAt ?? 0) - (previous.checkedAt ?? 0);
+      const order = generationDelta || timeDelta || sequence - (this.applied.get(row.id) ?? 0);
+      if (order < 0) return previous;
+    }
+    this.applied.set(row.id, sequence);
+    return row;
+  }
+
+  private async readSnapshot(generation: number): Promise<void> {
+    const sequence = ++this.sequence;
     this.loading = true;
     this.error = null;
     try {
@@ -97,15 +120,27 @@ export class UsageStore {
         this.daemon.request("daemon_call", { op: { op: "quota_snapshot" } }),
         this.daemon.request("daemon_call", { op: { op: "budget_status" } }),
       ]);
+      if (generation !== this.generation) return;
       if (snap.status === "fulfilled") {
-        this.snapshot = normalizeQuotaSnapshot(snap.value);
+        const previous = new Map(this.snapshot?.map((row) => [row.id, row]));
+        const rows = normalizeQuotaSnapshot(snap.value).map((row) => {
+          const accepted = this.freshest(row, previous.get(row.id), sequence);
+          previous.delete(row.id);
+          return accepted;
+        });
+        for (const row of previous.values()) {
+          if ((this.applied.get(row.id) ?? 0) > sequence) rows.push(row);
+          else this.applied.delete(row.id);
+        }
+        this.snapshotSequence = sequence;
+        this.snapshot = rows;
         this.checkedAt = this.now();
       } else {
         this.error = snap.reason instanceof Error ? snap.reason.message : String(snap.reason);
       }
       if (budget.status === "fulfilled") this.ledger = normalizeBudget(budget.value);
     } finally {
-      this.loading = false;
+      if (generation === this.generation) this.loading = false;
     }
   }
 
@@ -114,25 +149,48 @@ export class UsageStore {
     if (pending) return pending;
     this.checking[id] = true;
     delete this.failures[id];
-    const work = this.daemon.request("daemon_call", { op: { op: "quota_probe", instance_id: id } })
-      .then((result) => {
-        const response = result as {usage?: unknown; account?: unknown};
-        const [updated] = normalizeQuotaSnapshot({accounts: [response.usage ?? response.account]});
-        if (updated) {
-          const accounts = this.snapshot ?? this.accounts;
-          this.snapshot = accounts.some((a) => a.id === id)
-            ? accounts.map((a) => a.id === id ? updated : a)
-            : [...accounts, updated];
-        }
-      })
-      .catch((error: unknown) => { this.failures[id] = error instanceof Error ? error.message : String(error); })
-      .finally(() => { this.inFlight.delete(id); delete this.checking[id]; });
+    const generation = this.generation;
+    const work = this.runProbe(id, generation).finally(() => {
+      if (generation === this.generation) {
+        this.inFlight.delete(id);
+        delete this.checking[id];
+      }
+    });
     this.inFlight.set(id, work);
     return work;
   }
 
+  private async runProbe(id: string, generation: number): Promise<void> {
+    if (this.activeProbes < MAX_ACTIVE_PROBES) this.activeProbes++;
+    else await new Promise<void>((resolve) => this.waiters.push(resolve));
+    const sequence = ++this.sequence;
+    try {
+      if (generation !== this.generation) return;
+      const result = await this.daemon.request("daemon_call", { op: { op: "quota_probe", instance_id: id } });
+      if (generation !== this.generation) return;
+      const response = result as {usage?: unknown; account?: unknown};
+      const [updated] = normalizeQuotaSnapshot({accounts: [response.usage ?? response.account]});
+      if (updated?.id !== id) return;
+      const accounts = this.snapshot ?? this.accounts;
+      const previous = accounts.find((row) => row.id === id);
+      if (!previous && this.snapshotSequence > sequence) return;
+      const accepted = this.freshest(updated, previous, sequence);
+      this.snapshot = previous ? accounts.map((row) => row.id === id ? accepted : row) : [...accounts, accepted];
+    } catch (error) {
+      if (generation === this.generation && sequence >= (this.applied.get(id) ?? 0)) {
+        this.failures[id] = error instanceof Error ? error.message : String(error);
+      }
+    } finally {
+      const next = this.waiters.shift();
+      if (next) next();
+      else this.activeProbes--;
+    }
+  }
+
   async checkAll(): Promise<void> {
+    const generation = this.generation;
     await this.refresh({force: true});
+    if (generation !== this.generation) return;
     await Promise.all(this.accounts.filter((a) => a.checkEnabled !== false).map((a) => this.checkAccount(a.id)));
   }
 
@@ -146,7 +204,7 @@ export class UsageStore {
       timer = setTimeout(tick, AUTO_CHECK_MS * (1 + Math.random()));
     };
     tick();
-    return () => { stopped = true; clearTimeout(timer); };
+    return () => { stopped = true; clearTimeout(timer); this.reset(); };
   }
 
   /** Banked reset credit → `provider.quota.redeem` (idempotent command id host-side). */
@@ -172,6 +230,14 @@ export class UsageStore {
 
   /** Forget the cached reading (e.g. after a reconnect). */
   reset(): void {
+    this.generation++;
+    this.reading = null;
+    this.loading = false;
+    this.error = null;
+    this.inFlight.clear();
+    this.applied.clear();
+    this.checking = {};
+    this.failures = {};
     this.snapshot = null;
     this.ledger = null;
     this.checkedAt = null;

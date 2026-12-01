@@ -47,6 +47,7 @@ export interface LimitAccount {
   stale: boolean;
   unavailable: boolean;
   checkedAt: number | null;
+  credentialGeneration?: number;
   checkEnabled?: boolean;
   reason?: string;
   failure?: string;
@@ -111,6 +112,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         stale: b(o["stale"]),
         unavailable,
         checkedAt: nOrNull(o["checked_at_ms"]),
+        credentialGeneration: n(o["credential_generation"]),
         checkEnabled: o["check_enabled"] !== false,
         reason: s(obj(o["unavailable"])["reason"]),
         failure: s(obj(o["unavailable"])["message"]),

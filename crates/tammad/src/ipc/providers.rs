@@ -293,15 +293,36 @@ fn hub_of(state: &ServerState) -> Result<Arc<ProviderHub>, RpcError> {
     })
 }
 
+// Reserve IPC capacity for ordinary requests, including when several clients poll at once.
+static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+fn probe_permit(method: &str) -> Result<Option<tokio::sync::SemaphorePermit<'static>>, RpcError> {
+    if method != "provider.quota.probe" {
+        return Ok(None);
+    }
+    QUOTA_PROBES.try_acquire().map(Some).map_err(|_| {
+        RpcError::new(
+            ErrorCode::Overloaded,
+            "Other accounts are being checked. Try again shortly.",
+        )
+    })
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
     let hub = hub_of(state)?;
+    let permit = probe_permit(method)?;
     let method = method.to_owned();
     let state = state.clone();
-    match tokio::task::spawn_blocking(move || call(&state, &hub, &method, raw)).await {
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        call(&state, &hub, &method, raw)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "provider task failed")),
     }
@@ -334,5 +355,21 @@ pub(crate) async fn start_turn(
     {
         Ok(r) => r,
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "provider task failed")),
+    }
+}
+
+#[cfg(test)]
+mod quota_probe_tests {
+    use super::*;
+
+    #[test]
+    fn full_probe_capacity_leaves_other_calls_available() {
+        let permits: Vec<_> = (0..3)
+            .map(|_| probe_permit("provider.quota.probe").unwrap())
+            .collect();
+        assert!(probe_permit("provider.quota.probe").is_err());
+        assert!(probe_permit("provider.quota.snapshot").unwrap().is_none());
+        drop(permits);
+        assert!(probe_permit("provider.quota.probe").unwrap().is_some());
     }
 }

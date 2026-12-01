@@ -39,3 +39,101 @@ it("shows the check failure beside the last known allowance", () => {
   expect(screen.getByText("Claude Code could not read account limits")).toBeInTheDocument();
   expect(screen.getByText(/Weekly · 73% left/)).toBeInTheDocument();
 });
+
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return {promise, resolve};
+}
+
+const account = (id: string, time: number) => ({instance_id: id, checked_at_ms: time});
+type Operation = {op: string; instance_id?: string};
+
+function usageStore(handle: (operation: Operation) => unknown): UsageStore {
+  const request = async (_command: string, {op}: {op: Operation}) => handle(op);
+  return new UsageStore({request, state: {accounts: []}} as unknown as DaemonStore, null);
+}
+
+it("bounds slow probes across manual checks and the automatic queue", async () => {
+  vi.useFakeTimers();
+  const ids = Array.from({length: 40}, (_, i) => String(i));
+  let active = 0;
+  let peak = 0;
+  const started: string[] = [];
+  const store = usageStore(async (op) => {
+    if (op.op === "quota_snapshot") return {accounts: ids.map((id) => account(id, 1))};
+    if (op.op !== "quota_probe") return {};
+    started.push(op.instance_id!);
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    active--;
+    return {usage: account(op.instance_id!, 2)};
+  });
+  const all = store.checkAll();
+  const manual = store.checkAccount("39");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(started).toHaveLength(3);
+  await vi.runAllTimersAsync();
+  await Promise.all([all, manual]);
+  expect(peak).toBe(3);
+  expect(started.sort()).toEqual(ids.sort());
+});
+
+it.each(["snapshot", "probe"])("preserves the newer account reading when an older %s arrives late", async (late) => {
+  vi.useFakeTimers();
+  const budget = pending<object>();
+  const probe = pending<object>();
+  const store = usageStore((op) => {
+    if (op.op === "budget_status") return budget.promise;
+    if (op.op === "quota_probe") return probe.promise;
+    return {accounts: [account("work", late === "snapshot" ? 1 : 2), account("other", 3)]};
+  });
+  const check = store.checkAccount("work");
+  const read = store.refresh({force: true});
+  if (late === "snapshot") {
+    probe.resolve({usage: account("work", 2)});
+    await check;
+    budget.resolve({});
+  } else {
+    budget.resolve({});
+    await read;
+    probe.resolve({usage: account("work", 1)});
+  }
+  await Promise.all([check, read]);
+  expect(store.accounts.find((a) => a.id === "work")?.checkedAt).toBe(2);
+  expect(store.accounts.find((a) => a.id === "other")?.checkedAt).toBe(3);
+});
+
+it.each([true, false])("disposal cancels remaining work with snapshot pending=%s", async (beforeSnapshot) => {
+  vi.useFakeTimers();
+  const read = pending<object>();
+  const slowProbe = pending<object>();
+  let probes = 0;
+  const store = usageStore((op) => {
+    if (op.op === "quota_snapshot") return read.promise;
+    if (op.op !== "quota_probe") return {};
+    probes++;
+    return slowProbe.promise;
+  });
+  const stop = store.startChecks();
+  if (beforeSnapshot) stop();
+  read.resolve({accounts: Array.from({length: 12}, (_, i) => account(String(i), 1))});
+  await vi.advanceTimersByTimeAsync(0);
+  if (!beforeSnapshot) stop();
+  slowProbe.resolve({usage: account("0", 2)});
+  await vi.advanceTimersByTimeAsync(AUTO_CHECK_MS * 3);
+  expect(probes).toBe(beforeSnapshot ? 0 : 3);
+  expect(store.snapshot).toBeNull();
+  expect(store.failures).toEqual({});
+});
+
+it.each([true, false])("uses explicit unsupported status with passive windows or an empty successful read: %s", (unsupported) => {
+  vi.useFakeTimers();
+  usage.snapshot = normalizeQuotaSnapshot({accounts: [{
+    ...account("work", 10), unavailable: unsupported ? {reason: "unsupported"} : null,
+    windows: unsupported ? [{id: "weekly", label: "Weekly", used_percent: 40}] : [],
+  }]});
+  render(LimitsTab, {now: 10});
+  expect(Boolean(screen.queryByText("This tool doesn't report its limits"))).toBe(unsupported);
+  if (unsupported) expect(screen.getByText(/Weekly · 60% left/)).toBeInTheDocument();
+});
