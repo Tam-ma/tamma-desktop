@@ -248,6 +248,8 @@ const DOC_TYPE_LABELS: Record<string, string> = {
   clarification: "Clarity check",
   diagnosis: "Diagnosis",
   design: "Design",
+  "ux-spec": "Design brief",
+  ux_spec: "Design brief",
 };
 
 /**

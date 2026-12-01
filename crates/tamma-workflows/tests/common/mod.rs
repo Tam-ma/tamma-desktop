@@ -182,3 +182,89 @@ impl Harness {
         self.clock.now_ms()
     }
 }
+
+/// A complete design brief grounded in the `ux_designer` fixture project (`src/theme.css` and
+/// `src/FixtureButton.svelte`).
+pub fn design_brief() -> Value {
+    let states = || {
+        json!({
+            "empty": {"description": "Show the saved-preferences explanation and one clear action."},
+            "loading": {"description": "Keep the layout stable with labelled loading rows."},
+            "error": {"description": "Show an inline error and a keyboard-focusable retry action."},
+            "longContent": {"description": "Wrap labels and keep actions reachable without horizontal scrolling."},
+            "rtl": {"description": "Mirror the layout while preserving the reading and focus order."}
+        })
+    };
+    json!({
+        "screens": [{
+            "id": "settings",
+            "name": "Preferences",
+            "purpose": "Review and save project preferences.",
+            "layout": "A single settings column with section headings and a sticky save row.",
+            "components": ["FixtureButton"],
+            "copy": "Preferences, Save changes, Changes saved, Try again.",
+            "states": states(),
+            "accessibility": "The heading receives focus on entry; every control has a visible focus indicator."
+        }],
+        "flows": [{
+            "id": "save",
+            "name": "Save preferences",
+            "steps": [{"screenId": "settings", "action": "Change a preference and activate Save changes."}]
+        }],
+        "designSystem": {
+            "summary": "Reuse the fixture accent and the existing compact button treatment.",
+            "sourceFiles": ["src/theme.css", "src/FixtureButton.svelte"],
+            "tokens": [{"name": "--fixture-accent", "value": "#315b7d"}],
+            "components": ["FixtureButton"]
+        },
+        "accessibility": {
+            "contrast": "Text and controls meet WCAG AA contrast in every state.",
+            "focusOrder": "Focus follows the heading, fields, save action, then status message.",
+            "keyboard": "Tab and Shift+Tab traverse controls; Enter and Space activate buttons."
+        },
+        "responsive": {
+            "breakpoints": [{
+                "name": "compact",
+                "range": "below 720px",
+                "layout": "Use one column and full-width actions without truncating copy."
+            }]
+        },
+        "avoid": [
+            "Do not introduce purple gradients.",
+            "Do not use emoji as interface icons.",
+            "Do not add a centred marketing hero."
+        ],
+        "checkableItems": [
+            {"id": "check-token", "section": "design_system", "expectation": "The accent resolves to the fixture token value #315b7d."},
+            {"id": "check-layout", "section": "layout", "screenId": "settings", "expectation": "The settings column and sticky save row match the brief."},
+            {"id": "check-empty", "section": "empty", "screenId": "settings", "expectation": "The empty explanation and action are visible."},
+            {"id": "check-loading", "section": "loading", "screenId": "settings", "expectation": "Loading rows preserve the layout."},
+            {"id": "check-error", "section": "error", "screenId": "settings", "expectation": "The inline error exposes a focusable retry action."},
+            {"id": "check-long", "section": "long_content", "screenId": "settings", "expectation": "Long copy wraps without horizontal scrolling."},
+            {"id": "check-rtl", "section": "rtl", "screenId": "settings", "expectation": "RTL mirrors layout without reversing focus order."},
+            {"id": "check-copy", "section": "copy", "screenId": "settings", "expectation": "The specified labels and feedback copy appear verbatim."},
+            {"id": "check-a11y", "section": "accessibility", "screenId": "settings", "expectation": "AA contrast, focus order and keyboard activation are observable."},
+            {"id": "check-responsive", "section": "responsive", "screenId": "settings", "expectation": "Below 720px the compact layout uses full-width actions."}
+        ]
+    })
+}
+
+/// A complete design brief for an interface project that has no design system yet: it cites
+/// the package manifest and proposes every component as new, with a reason.
+pub fn new_project_design_brief() -> Value {
+    let mut brief = design_brief();
+    brief["designSystem"] = json!({
+        "summary": "The project has no styles or components yet, so the brief starts a small, plain system.",
+        "sourceFiles": ["package.json"],
+        "tokens": [],
+        "components": []
+    });
+    brief["screens"][0]["components"] = json!([{
+        "name": "SettingsPanel",
+        "new": true,
+        "reason": "The project has no reusable components yet."
+    }]);
+    brief["checkableItems"][0]["expectation"] =
+        json!("Colours and spacing are consistent across the settings screen.");
+    brief
+}

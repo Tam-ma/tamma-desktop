@@ -160,6 +160,9 @@ impl StageDef {
     pub fn action_key(&self) -> String {
         match self {
             StageDef::Cloud { .. } => "platform-task:workflow.control".into(),
+            StageDef::Lifecycle { spec, .. } if spec.role == crate::ux_design::ROLE => {
+                crate::ux_design::ACTION_KEY.into()
+            }
             StageDef::Lifecycle { spec, .. } => spec.document_type.action_key(),
             StageDef::Implement { .. } => "agent-action:implement-task".into(),
             StageDef::VisualVerify { .. } => crate::visual_verify::ACTION_VISUAL_VERIFY.into(),
@@ -490,6 +493,7 @@ fn stage_title(stage_id: &str) -> &str {
         "ambiguity" => "Clarity check",
         "plan" => "Plan",
         "test_spec" => "Plan tests",
+        "ux_design" => "Design the interface",
         "implement" => "Implement",
         "visual_verify" => "Check app screens",
         "diff_review" => "Review changes",
@@ -767,6 +771,13 @@ impl Workflows {
                 Ok(path)
             })
             .transpose()?;
+        let design_request = [p.brief.as_deref(), p.title.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut stages = def.stages.clone();
+        crate::ux_design::ensure_stage(&mut stages, None, &design_request, repo_path.as_deref());
         if let Some(repo) = repo_path.as_ref().filter(|_| {
             !p.dry_run.unwrap_or(false)
                 && def
@@ -873,14 +884,14 @@ impl Workflows {
                 params![
                     workflow_id, def.id, def.version, issue_id, project_id, new_id(),
                     i64::from(p.dry_run.unwrap_or(false)), serde_json::to_string(&params)?,
-                    serde_json::to_string(&def.stages)?, p.occurrence_id, now
+                    serde_json::to_string(&stages)?, p.occurrence_id, now
                 ],
             )?;
             let wf = load_workflow(tx, &workflow_id)?;
             wf_event(tx, "WORKFLOW.RUN.STARTED", &wf, "running", json!({
-                "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": def.stages.len(),
+                "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": stages.len(),
             }))?;
-            if let Some(first) = def.stages.first().filter(|_| !wf.dry_run) {
+            if let Some(first) = stages.first().filter(|_| !wf.dry_run) {
                 sub_thread(tx, &wf, first, "SUBTHREAD.SPAWN.RECORDED", "running", None)?;
             }
             if let Some(cid) = &p.command_id {
@@ -1691,6 +1702,7 @@ impl Workflows {
     /// checked. The cancel is already committed, so nothing here can fail it: whatever could
     /// not be done stays in place and the run history records why.
     fn cancel_cleanup(&self, workflow_id: &str) {
+        crate::design_snapshot::remove_for_workflow(&self.cfg.dir, workflow_id);
         let row = self
             .cfg
             .ports
@@ -2020,90 +2032,149 @@ impl Workflows {
                 Ok(())
             })?;
         }
-        let step = match &stage {
-            StageDef::Cloud { playbook } => self.drive_cloud(wf, playbook)?,
-            StageDef::Lifecycle { spec, review_of } => {
-                let mut spec = (**spec).clone();
-                if let Some(src) = review_of {
-                    let subject: Subject = serde_json::from_value(
-                        wf.outputs
-                            .get(src)
-                            .and_then(|o| o.get("subject"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    )
-                    .map_err(|_| {
-                        WorkflowError::internal(format!("stage {src} recorded no review subject"))
-                    })?;
-                    spec.subject = Some(subject);
-                }
-                let mut ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
-                if let Some(output) = review_of.as_ref().and_then(|src| wf.outputs.get(src)) {
-                    let id = output["worktree_id"]
-                        .as_str()
-                        .ok_or_else(|| WorkflowError::internal("Missing review worktree"))?;
-                    let ws = self
-                        .cfg
-                        .ports
-                        .workspace
-                        .as_ref()
-                        .ok_or_else(|| WorkflowError::internal("Missing review workspace"))?;
-                    ctx.cwd = Some(
-                        ws.active_path(id)
-                            .map_err(|e| WorkflowError::conflict(e.to_string()))?,
-                    );
-                    let head = output["head"]
-                        .as_str()
-                        .ok_or_else(|| WorkflowError::internal("Missing reviewed commit"))?;
-                    let base = output["base_oid"]
-                        .as_str()
-                        .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
-                    ctx.brief_extra.push(format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
-                    if let Some(vv) = wf.outputs.get("visual_verify").and_then(|v| {
-                        serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
-                            v.clone(),
+        let gated = match &stage {
+            StageDef::Lifecycle { spec, .. } if spec.role == crate::ux_design::ROLE => self
+                .action_gate(
+                    wf,
+                    spec.stage_id.as_str(),
+                    crate::ux_design::ACTION_KEY,
+                    "Prepare the interface design",
+                )?,
+            _ => None,
+        };
+        let step = if let Some(step) = gated {
+            step
+        } else {
+            match &stage {
+                StageDef::Cloud { playbook } => self.drive_cloud(wf, playbook)?,
+                StageDef::Lifecycle { spec, review_of } => {
+                    let mut spec = (**spec).clone();
+                    if let Some(src) = review_of {
+                        let subject: Subject = serde_json::from_value(
+                            wf.outputs
+                                .get(src)
+                                .and_then(|o| o.get("subject"))
+                                .cloned()
+                                .unwrap_or(Value::Null),
                         )
-                        .ok()
-                    }) {
-                        ctx.brief_extra
-                            .push(crate::visual_verify::format_review_brief(&vv));
+                        .map_err(|_| {
+                            WorkflowError::internal(format!(
+                                "stage {src} recorded no review subject"
+                            ))
+                        })?;
+                        spec.subject = Some(subject);
                     }
-                    ctx.review_authors =
-                        serde_json::from_value(output["authors"].clone()).unwrap_or_default();
-                }
-                let round = review_of
-                    .as_ref()
-                    .and_then(|src| wf.outputs[src]["review_round"].as_u64())
-                    .unwrap_or(0);
-                if round > 0 {
-                    spec.stage_id = format!("{}-r{round}", spec.stage_id);
-                }
-                let outcome = self.run_stage(&ctx, &spec)?;
-                match (review_of, outcome) {
-                    (Some(src), StageOutcome::Accepted { document_id }) => {
-                        self.apply_diff_verdict(wf, src, document_id, round)?
+                    let mut ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
+                    if let Some(output) = review_of.as_ref().and_then(|src| wf.outputs.get(src)) {
+                        let id = output["worktree_id"]
+                            .as_str()
+                            .ok_or_else(|| WorkflowError::internal("Missing review worktree"))?;
+                        let ws =
+                            self.cfg.ports.workspace.as_ref().ok_or_else(|| {
+                                WorkflowError::internal("Missing review workspace")
+                            })?;
+                        ctx.cwd = Some(
+                            ws.active_path(id)
+                                .map_err(|e| WorkflowError::conflict(e.to_string()))?,
+                        );
+                        let head = output["head"]
+                            .as_str()
+                            .ok_or_else(|| WorkflowError::internal("Missing reviewed commit"))?;
+                        let base = output["base_oid"]
+                            .as_str()
+                            .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
+                        ctx.brief_extra.push(format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
+                        if let Some(vv) = wf.outputs.get("visual_verify").and_then(|v| {
+                            serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
+                                v.clone(),
+                            )
+                            .ok()
+                        }) {
+                            ctx.brief_extra
+                                .push(crate::visual_verify::format_review_brief(&vv));
+                        }
+                        ctx.review_authors =
+                            serde_json::from_value(output["authors"].clone()).unwrap_or_default();
                     }
-                    (_, outcome) => outcome.into(),
+                    let round = review_of
+                        .as_ref()
+                        .and_then(|src| wf.outputs[src]["review_round"].as_u64())
+                        .unwrap_or(0);
+                    if round > 0 {
+                        spec.stage_id = format!("{}-r{round}", spec.stage_id);
+                    }
+                    let mut snapshot_note = None;
+                    if spec.role == crate::ux_design::ROLE
+                        && wf.params["repo_path"].as_str().is_some()
+                    {
+                        let workspace = self
+                            .cfg
+                            .ports
+                            .workspace
+                            .as_ref()
+                            .ok_or_else(crate::design_snapshot::unavailable)?;
+                        let snapshot = crate::design_snapshot::DesignSnapshot::acquire(
+                            wf,
+                            workspace,
+                            &self.cfg.dir,
+                        )?;
+                        ctx.cwd = Some(snapshot.path().to_path_buf());
+                        snapshot_note = snapshot.evidence_note().map(str::to_owned);
+                        ctx.turn_integrity = Some(snapshot);
+                    }
+                    if spec.role == crate::ux_design::ROLE {
+                        ctx.approval_policy.commands.clear();
+                        ctx.approval_policy.worktree_edits = false;
+                        let evidence = crate::ux_design::project_context(ctx.cwd.as_deref());
+                        ctx.brief_extra.push(evidence);
+                        if let Some(note) = snapshot_note.take() {
+                            ctx.brief_extra.push(note);
+                        }
+                    }
+                    let outcome = self.run_stage(&ctx, &spec)?;
+                    match (review_of, outcome) {
+                        (None, StageOutcome::Accepted { document_id })
+                            if spec.role == crate::ux_design::ROLE =>
+                        {
+                            let brief = self
+                                .read(|c| require_document(c, &document_id))?
+                                .envelope
+                                .body;
+                            Step::Done {
+                                capture: None,
+                                output: Some(crate::ux_design::artifact(&document_id, &brief)),
+                                document_id: Some(document_id),
+                            }
+                        }
+                        (Some(src), StageOutcome::Accepted { document_id }) => {
+                            self.apply_diff_verdict(wf, src, document_id, round)?
+                        }
+                        (_, outcome) => outcome.into(),
+                    }
                 }
+                StageDef::Implement {
+                    stage_id,
+                    plan_stage,
+                    test_spec_stage,
+                } => self.run_implement(wf, stage_id, plan_stage, test_spec_stage)?,
+                StageDef::VisualVerify {
+                    stage_id,
+                    implement_stage,
+                    plan_stage,
+                    test_spec_stage,
+                    ..
+                } => self.run_visual_verify(
+                    wf,
+                    stage_id,
+                    implement_stage,
+                    plan_stage,
+                    test_spec_stage,
+                )?,
+                StageDef::Effect {
+                    stage_id,
+                    action_key,
+                } => self.run_effect(wf, stage_id, action_key)?,
             }
-            StageDef::Implement {
-                stage_id,
-                plan_stage,
-                test_spec_stage,
-            } => self.run_implement(wf, stage_id, plan_stage, test_spec_stage)?,
-            StageDef::VisualVerify {
-                stage_id,
-                implement_stage,
-                plan_stage,
-                test_spec_stage,
-                ..
-            } => {
-                self.run_visual_verify(wf, stage_id, implement_stage, plan_stage, test_spec_stage)?
-            }
-            StageDef::Effect {
-                stage_id,
-                action_key,
-            } => self.run_effect(wf, stage_id, action_key)?,
         };
         let now = self.now();
         match step {
@@ -2122,6 +2193,26 @@ impl Workflows {
                     if let Some(d) = &document_id {
                         accepted.insert(stage.id().to_owned(), d.clone());
                     }
+                    let mut graph = cur.graph.clone();
+                    if stage.id() == "plan" {
+                        if let Some(id) = &document_id {
+                            let plan = require_document(tx, id)?.envelope.body;
+                            let request = [
+                                cur.params["brief"].as_str(),
+                                cur.params["title"].as_str(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                            crate::ux_design::ensure_stage(
+                                &mut graph,
+                                Some(&plan),
+                                &request,
+                                cur.params["repo_path"].as_str().map(std::path::Path::new),
+                            );
+                        }
+                    }
                     let mut outputs = cur.outputs.clone();
                     if let Some(o) = output.clone() {
                         outputs.insert(stage.id().to_owned(), o);
@@ -2131,8 +2222,8 @@ impl Workflows {
                         outputs.remove("completion_test_cache");
                     }
                     tx.execute(
-                        "UPDATE workflows SET stage_index = stage_index + 1, accepted = ?2, outputs = ?3, updated_at = ?4 WHERE workflow_id = ?1",
-                        params![wf.workflow_id, serde_json::to_string(&accepted)?, serde_json::to_string(&outputs)?, now],
+                        "UPDATE workflows SET stage_index = stage_index + 1, accepted = ?2, outputs = ?3, updated_at = ?4, graph = ?5 WHERE workflow_id = ?1",
+                        params![wf.workflow_id, serde_json::to_string(&accepted)?, serde_json::to_string(&outputs)?, now, serde_json::to_string(&graph)?],
                     )?;
                     if let Some(payload) = capture {
                         ev("CHECKPOINT.CAPTURE.SUCCEEDED", payload)
@@ -2142,7 +2233,7 @@ impl Workflows {
                     }
                     wf_event(tx, "WORKFLOW.STAGE.COMPLETED", wf, "running", json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "document_id": document_id}))?;
                     sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
-                    if let Some(next) = wf.graph.get(wf.stage_index + 1) {
+                    if let Some(next) = graph.get(wf.stage_index + 1) {
                         sub_thread(tx, wf, next, "SUBTHREAD.SPAWN.RECORDED", "running", None)?;
                     }
                     Ok(())
@@ -2462,6 +2553,7 @@ impl Workflows {
             );
         }
         Ok(StageCtx {
+            turn_integrity: None,
             approval_policy: self.approval_policy(wf)?,
             cwd,
             review_authors: Vec::new(),
@@ -2892,6 +2984,7 @@ impl Workflows {
             "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
             "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
             "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
+            "agent-action:design-ux" => "This allows a design brief to be prepared from the project’s existing styles.",
             "agent-action:visual-verify" => "This opens the app in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.",
             "tool:visual_verify.preview_command" => "This starts the project's local preview command so Tamma can check the app's screens.",
             _ => title,
@@ -3052,7 +3145,7 @@ impl Workflows {
                 )
                 .map_err(git_err)?,
         };
-        let (plan, test_spec) = self.read(|c| {
+        let (plan, test_spec, design_brief) = self.read(|c| {
             let get = |s: &str| -> Result<Option<Value>> {
                 wf.accepted
                     .get(s)
@@ -3062,6 +3155,7 @@ impl Workflows {
             Ok((
                 get(plan_stage)?.unwrap_or(Value::Null),
                 get(test_spec_stage)?,
+                get(crate::ux_design::STAGE_ID)?,
             ))
         })?;
         let implement = |phase: ImplementPhase,
@@ -3080,6 +3174,7 @@ impl Workflows {
                     phase,
                     plan: plan.clone(),
                     test_spec: test_spec.clone(),
+                    design_brief: design_brief.clone(),
                     diagnosis,
                     attempt,
                 })

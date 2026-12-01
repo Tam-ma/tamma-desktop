@@ -59,9 +59,14 @@ pub struct StageSpec {
     pub refs: ReferenceSets,
 }
 
+pub(crate) trait TurnIntegrity: std::fmt::Debug + Send + Sync {
+    fn verify(&self) -> Result<()>;
+}
+
 /// Workflow context a stage runs in.
 #[derive(Debug, Clone)]
 pub(crate) struct StageCtx {
+    pub turn_integrity: Option<std::sync::Arc<dyn TurnIntegrity>>,
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub cwd: Option<std::path::PathBuf>,
     pub review_authors: Vec<String>,
@@ -303,6 +308,35 @@ fn output_violation() -> Violation {
     )
 }
 
+fn design_failure_message(violations: &[Violation]) -> String {
+    let mut details = Vec::new();
+    for violation in violations {
+        let detail = match violation.code.as_str() {
+            "OUTPUT.NOT_JSON" => "the design reply was not valid JSON".to_owned(),
+            _ if violation.message == "required" => {
+                "a required document field is missing".to_owned()
+            }
+            _ if violation.message.trim().is_empty() => {
+                "the design reply does not match the document contract".to_owned()
+            }
+            _ => violation.message.trim().trim_end_matches('.').to_owned(),
+        };
+        if !details.contains(&detail) {
+            details.push(detail);
+        }
+        if details.len() == 6 {
+            break;
+        }
+    }
+    if details.is_empty() {
+        details.push("the design brief is missing required information".into());
+    }
+    format!(
+        "The design brief is still incomplete after one retry: {}.",
+        details.join("; ")
+    )
+}
+
 fn agent_input(d: &StoredDocument) -> AgentInput {
     AgentInput {
         document_id: d.envelope.document_id.clone(),
@@ -525,6 +559,7 @@ impl Workflows {
         run_id: &str,
         kind: &str,
         mut req: AgentRequest,
+        integrity: Option<&dyn TurnIntegrity>,
     ) -> Result<Value> {
         if let Some(out) = self.read(|c| op_output(c, op_id))? {
             return Ok(out);
@@ -568,6 +603,9 @@ impl Workflows {
             )
             .with_data(json!({"code": code, "retryable": e.retryable, "outcome_unknown": e.outcome_unknown, "op_id": op_id}))
         });
+        if let Some(integrity) = integrity {
+            integrity.verify()?;
+        }
         let output = match output {
             Ok(output) => output,
             Err(error) => {
@@ -646,21 +684,42 @@ impl Workflows {
                     op_complete(tx, &op_id, &output, &now)
                 })?
             } else {
-                self.call_agent(&op_id, &run.run_id, "produce", req)?
+                self.call_agent(
+                    &op_id,
+                    &run.run_id,
+                    "produce",
+                    req,
+                    ctx.turn_integrity.as_deref(),
+                )?
             }
         } else {
-            self.call_agent(&op_id, &run.run_id, "produce", req)?
+            self.call_agent(
+                &op_id,
+                &run.run_id,
+                "produce",
+                req,
+                ctx.turn_integrity.as_deref(),
+            )?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
         let now = self.now();
         let limits = self.cfg.limits.clone();
+        let mut ux_failure = None;
         let escalated = self.tx(|tx| {
             let report = match &body {
                 Some(b) => validate_body(spec.document_type, b, &spec.refs),
                 None => ValidationReport::from_violations(vec![output_violation()]),
             };
             let mut report = report;
+            if spec.role == crate::ux_design::ROLE {
+                if let Some(b) = &body {
+                    report
+                        .violations
+                        .extend(crate::ux_design::validate_brief(b, ctx.cwd.as_deref()).violations);
+                    report = ValidationReport::from_violations(report.violations);
+                }
+            }
             if report.ok {
                 if let (Some(subject), Some(b)) = (&spec.subject, &body) {
                     if b["subject"] != subject.to_value() {
@@ -687,7 +746,37 @@ impl Workflows {
                         "violation_codes": codes,
                     }),
                 )?;
-                if run.repair_attempt >= limits.max_repairs {
+                let max_repairs = if spec.role == crate::ux_design::ROLE {
+                    1
+                } else {
+                    limits.max_repairs
+                };
+                if run.repair_attempt >= max_repairs {
+                    if spec.role == crate::ux_design::ROLE {
+                        let message = design_failure_message(&report.violations);
+                        run.phase = Phase::Rejected;
+                        run.context.reject_reason = Some(message.clone());
+                        run.context.violations = report.violations.clone();
+                        save_run(
+                            tx,
+                            &run,
+                            Some(LifecycleOutcome::ValidationExhausted.as_str()),
+                            &now,
+                        )?;
+                        ux_failure = Some(
+                            WorkflowError::coded(
+                                tamma_core::ErrorCode::Conflict,
+                                "UX_DESIGN.BRIEF_INVALID",
+                                message,
+                            )
+                            .with_data(json!({
+                                "code": "UX_DESIGN.BRIEF_INVALID",
+                                "violations": report.violations,
+                                "retries": 1,
+                            })),
+                        );
+                        return Ok(true);
+                    }
                     self.escalate(
                         tx,
                         ctx,
@@ -809,6 +898,9 @@ impl Workflows {
             Ok(false)
         })?;
         self.cfg.faults.hit("lifecycle.validate.after_commit")?;
+        if let Some(error) = ux_failure {
+            return Err(error);
+        }
         let _ = escalated;
         Ok(None)
     }
@@ -875,7 +967,7 @@ impl Workflows {
                 attempt: 0,
                 round: run.round,
             };
-            let out = self.call_agent(&op_id, &run.run_id, "review", req)?;
+            let out = self.call_agent(&op_id, &run.run_id, "review", req, None)?;
             let body = out.get("body").filter(|b| b.is_object()).cloned();
             let valid = body.as_ref().is_some_and(|b| {
                 validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok
@@ -1757,7 +1849,7 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::BacklogOrdering => "backlog order",
         DocumentTypeKey::SprintPlan => "sprint plan",
         DocumentTypeKey::ThreatModel => "threat model",
-        DocumentTypeKey::UxSpec => "UX spec",
+        DocumentTypeKey::UxSpec => "design brief",
         DocumentTypeKey::Clarification => "clarification",
         DocumentTypeKey::Decomposition => "task breakdown",
         DocumentTypeKey::Design => "design",
@@ -1831,7 +1923,7 @@ fn acceptance_summary(key: DocumentTypeKey) -> String {
         }
         _ => format!(
             "Review the {} and decide whether work should continue.",
-            key.name().to_lowercase()
+            plain_document_subject(key)
         ),
     }
 }
@@ -1871,6 +1963,10 @@ mod tests {
         assert_eq!(
             acceptance_summary(DocumentTypeKey::Plan),
             "Review the plan and decide whether work should continue."
+        );
+        assert_eq!(
+            acceptance_summary(DocumentTypeKey::UxSpec),
+            "Review the design brief and decide whether work should continue."
         );
     }
 

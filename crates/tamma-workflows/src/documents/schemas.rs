@@ -581,12 +581,31 @@ fn ux_spec() -> Shape {
                     req("id", stable_id()),
                     req("name", title()),
                     req("purpose", short_text()),
+                    opt("layout", short_text()),
+                    opt(
+                        "components",
+                        arr(
+                            Shape::Union(vec![
+                                short_text(),
+                                obj(vec![
+                                    req("name", short_text()),
+                                    req("new", Shape::Lit(Lit::Bool(true))),
+                                    req("reason", short_text()),
+                                ]),
+                            ]),
+                            0,
+                            128,
+                        ),
+                    ),
+                    opt("copy", short_text()),
                     req(
                         "states",
                         obj(vec![
                             req("empty", state()),
                             req("loading", state()),
                             req("error", state()),
+                            opt("longContent", state()),
+                            opt("rtl", state()),
                         ]),
                     ),
                     req("accessibility", short_text()),
@@ -615,6 +634,75 @@ fn ux_spec() -> Shape {
                 ]),
                 0,
                 128,
+            ),
+        ),
+        opt(
+            "designSystem",
+            obj(vec![
+                req("summary", short_text()),
+                req("sourceFiles", arr(relative_path(), 0, 64)),
+                req(
+                    "tokens",
+                    arr(
+                        obj(vec![req("name", short_text()), req("value", short_text())]),
+                        0,
+                        256,
+                    ),
+                ),
+                req("components", arr(short_text(), 0, 256)),
+            ]),
+        ),
+        opt(
+            "accessibility",
+            obj(vec![
+                req("contrast", short_text()),
+                req("focusOrder", short_text()),
+                req("keyboard", short_text()),
+            ]),
+        ),
+        opt(
+            "responsive",
+            obj(vec![req(
+                "breakpoints",
+                arr(
+                    obj(vec![
+                        req("name", title()),
+                        req("range", short_text()),
+                        req("layout", short_text()),
+                    ]),
+                    1,
+                    32,
+                ),
+            )]),
+        ),
+        opt("avoid", arr(short_text(), 1, 64)),
+        opt(
+            "checkableItems",
+            arr(
+                obj(vec![
+                    req("id", stable_id()),
+                    req(
+                        "section",
+                        Shape::Enum(&[
+                            "design_system",
+                            "layout",
+                            "components",
+                            "empty",
+                            "loading",
+                            "error",
+                            "long_content",
+                            "rtl",
+                            "copy",
+                            "accessibility",
+                            "responsive",
+                            "avoid",
+                        ]),
+                    ),
+                    opt("screenId", stable_id()),
+                    req("expectation", short_text()),
+                ]),
+                1,
+                512,
             ),
         ),
     ])
