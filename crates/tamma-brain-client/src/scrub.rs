@@ -14,7 +14,7 @@
 //!    read in layers: as written, then after each round of percent-decoding, backslash
 //!    unescaping (`\\` halved once per round; `\u` after an odd number of backslashes, `\/`, and
 //!    a shell's `\ `, `\'`, `\$`) and quote unescaping (POSIX `'\''` and `'"'"'`, PowerShell
-//!    backticks), up to three rounds, so an escape inside an escape (`%2520`, JSON holding a
+//!    backticks), up to six rounds, so an escape inside an escape (`%2520`, JSON holding a
 //!    shell-escaped space) is read too. A second chain reads only JSON's backslash escapes, so a
 //!    Windows path needing a later round keeps its backslashes. Every reading is normalised the
 //!    same way (any run of `\` or `/` one separator, `+` a space, typographic and doubled
@@ -456,9 +456,11 @@ fn local_homes() -> Vec<String> {
     out
 }
 
-/// Most rounds of decoding (percent, then JSON, then shell) applied to pasted text, so an escape
-/// inside an escape (`%2520`, JSON holding `\\ ` or `\\'`) is read too; each round is linear.
-const MAX_DECODE_ROUNDS: usize = 3;
+/// Most rounds of decoding (percent, backslashes, quotes) applied to pasted text, so an escape
+/// inside an escape (`%2520`, JSON holding `\\ ` or `\\'`) is read too. Each round halves
+/// backslashes once, so this is also how many layers of backslash escaping are read. Each round
+/// is linear, and the rounds stop as soon as one changes nothing.
+const MAX_DECODE_ROUNDS: usize = 6;
 
 /// One reading of pasted text: each character with the bytes of the original text it came from.
 type Reading = Vec<(char, Range<usize>)>;
@@ -1803,6 +1805,30 @@ mod tests {
         let shell = shell.replace(r"\u{dc}", "\u{dc}");
         let text = json_string(&json_ascii(&shell));
         check(&uber, &text, &["berq", "Brien"]);
+    }
+
+    /// Each round halves backslashes once, so six layers of escaping are read: a shell-escaped
+    /// path inside JSON three times, and a JSON path inside JSON five times.
+    #[test]
+    fn deeply_nested_escapes_are_read() {
+        let home = ["C:", "Users", "_O'Brien Doe"].join("\\");
+        let shell = ["C:", "Users", r"_O\'Brien\ Doe", "proj"].join(r"\\");
+        let mut text = shell;
+        for _ in 0..3 {
+            text = json_string(&text);
+        }
+        let out = scrub_with_homes(&text, &[&home]);
+        assert!(
+            !out.contains("Brien") && !out.contains("Doe"),
+            "{text:?} -> {out:?}"
+        );
+        let uber = ["C:", "Users", "_\u{dc}berq"].join("\\");
+        let mut text = json_ascii(&format!("{uber}\\proj"));
+        for _ in 0..5 {
+            text = json_string(&text);
+        }
+        let out = scrub_with_homes(&text, &[&uber]);
+        assert!(!out.contains("berq"), "{text:?} -> {out:?}");
     }
 
     /// A match covers every original character it was built from, even after canonical
