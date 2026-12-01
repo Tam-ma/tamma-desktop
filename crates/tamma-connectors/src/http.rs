@@ -373,6 +373,27 @@ impl Api<'_> {
         )
     }
 
+    pub(crate) fn send_checked(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        mutation: bool,
+    ) -> Result<HttpResponse> {
+        self.checked(self.send(method, path, body, mutation)?, mutation)
+    }
+
+    fn checked(&self, response: HttpResponse, mutation: bool) -> Result<HttpResponse> {
+        if response.is_success() {
+            Ok(response)
+        } else {
+            Err(scrub_secret_error(
+                status_error_with_secret(&response, mutation, Some(self.secret)),
+                self.secret,
+            ))
+        }
+    }
+
     pub(crate) fn send_bytes(
         &self,
         method: &str,
@@ -381,7 +402,11 @@ impl Api<'_> {
         content_type: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<HttpResponse> {
-        self.send_payload(method, path, accept, content_type, body, method != "GET")
+        let mutation = method != "GET";
+        self.checked(
+            self.send_payload(method, path, accept, content_type, body, mutation)?,
+            mutation,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -451,19 +476,13 @@ impl Api<'_> {
     /// JSON request with status mapping.
     pub fn json(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let mutation = method != "GET";
-        let resp = self.send(method, path, body, mutation)?;
-        if !resp.is_success() {
-            return Err(status_error(&resp, mutation));
-        }
+        let resp = self.send_checked(method, path, body, mutation)?;
         resp.parse_json()
     }
 
     /// Text GET (CI logs).
     pub fn text(&self, path: &str) -> Result<String> {
-        let resp = self.send("GET", path, None, false)?;
-        if !resp.is_success() {
-            return Err(status_error(&resp, false));
-        }
+        let resp = self.send_checked("GET", path, None, false)?;
         Ok(resp.text())
     }
 
@@ -477,17 +496,18 @@ impl Api<'_> {
         mutation: bool,
     ) -> Result<GraphqlResponse> {
         let body = json!({"operationName": operation, "query": query, "variables": variables});
-        let resp = self.send("POST", url, Some(&body), mutation)?;
-        if !resp.is_success() {
-            return Err(status_error(&resp, mutation));
-        }
+        let resp = self.send_checked("POST", url, Some(&body), mutation)?;
         let v = resp.parse_json()?;
         let errors: Vec<String> = v["errors"]
             .as_array()
             .map(|a| {
                 a.iter()
                     .map(|e| {
-                        tamma_core::redact::sanitize(e["message"].as_str().unwrap_or("error"), 300)
+                        sanitize_with_secret(
+                            e["message"].as_str().unwrap_or("error"),
+                            Some(self.secret),
+                            300,
+                        )
                     })
                     .collect()
             })
@@ -499,8 +519,68 @@ impl Api<'_> {
     }
 }
 
+fn scrub_text(text: &str, secret: &str) -> String {
+    if secret.is_empty() || !text.contains(secret) {
+        return text.to_owned();
+    }
+    text.replace(secret, "[redacted]")
+}
+
+/// Scrubs the exact outbound secret from the full raw message BEFORE regex redaction and byte-budget
+/// truncation, so a secret straddling the truncation boundary can never leave a visible prefix.
+fn sanitize_with_secret(raw: &str, secret: Option<&Secret>, budget: usize) -> String {
+    let scrubbed = match secret {
+        Some(s) => scrub_text(raw, s.expose()),
+        None => raw.to_owned(),
+    };
+    tamma_core::redact::sanitize(&scrubbed, budget)
+}
+
+fn scrub_value(v: &mut Value, secret: &str) {
+    if secret.is_empty() {
+        return;
+    }
+    match v {
+        Value::String(s) => {
+            if s.contains(secret) {
+                *s = s.replace(secret, "[redacted]");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_value(item, secret);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_value(val, secret);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ensures an outbound credential can never appear in any client-facing error message or detail.
+pub fn scrub_secret_error(mut err: ConnectorError, secret: &Secret) -> ConnectorError {
+    let raw = secret.expose();
+    err.message = scrub_text(&err.message, raw);
+    if let Some(data) = err.data.as_mut() {
+        scrub_value(data, raw);
+    }
+    err
+}
+
 /// Maps a non-2xx provider response to a typed error (messages redacted and bounded).
 pub fn status_error(resp: &HttpResponse, mutation: bool) -> ConnectorError {
+    status_error_with_secret(resp, mutation, None)
+}
+
+/// Maps a non-2xx provider response to a typed error, scrubbing `secret` before truncating.
+pub fn status_error_with_secret(
+    resp: &HttpResponse,
+    mutation: bool,
+    secret: Option<&Secret>,
+) -> ConnectorError {
     let remote_message = resp
         .parse_json()
         .ok()
@@ -511,7 +591,7 @@ pub fn status_error(resp: &HttpResponse, mutation: bool) -> ConnectorError {
                 .or_else(|| v["error"].as_str())
                 .map(str::to_owned)
         })
-        .map(|m| tamma_core::redact::sanitize(&m, 300))
+        .map(|m| sanitize_with_secret(&m, secret, 300))
         .unwrap_or_default();
     let detail = json!({"status": resp.status, "remote_message": remote_message});
     let err = match resp.status {
@@ -611,5 +691,92 @@ mod tests {
     #[test]
     fn encodes_segments() {
         assert_eq!(encode_segment("group/sub proj"), "group%2Fsub%20proj");
+    }
+
+    #[test]
+    fn scrub_secret_error_removes_echoed_token() {
+        let secret = Secret::new("fake-echoed-secret-7777").unwrap();
+        let err = ConnectorError::coded(
+            ErrorCode::InvalidRequest,
+            codes::AUTH_EXPIRED,
+            "rejected fake-echoed-secret-7777",
+        )
+        .with_detail(json!({"remote_message": "bad token fake-echoed-secret-7777"}));
+        let cleaned = scrub_secret_error(err, &secret);
+        assert!(!cleaned.message.contains("fake-echoed-secret-7777"));
+        assert!(!cleaned
+            .data
+            .unwrap()
+            .to_string()
+            .contains("fake-echoed-secret-7777"));
+    }
+
+    #[test]
+    fn redacts_opaque_secret_straddling_truncation_boundary() {
+        #[derive(Debug)]
+        struct FixedResp(HttpResponse);
+        impl HttpTransport for FixedResp {
+            fn send(
+                &self,
+                _req: &HttpRequest,
+            ) -> std::result::Result<HttpResponse, TransportError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        // Opaque credential that does not match standard token prefixes and straddles the 300-byte cut
+        // (truncation keeps 286 bytes before `…[truncated]`, so bytes 261..283 hold the full prefix
+        // while the suffix crosses byte 286).
+        let secret_prefix = "opaque-straddle-prefix";
+        let secret_val = format!("{secret_prefix}-tail-987654321");
+        let secret = Secret::new(&secret_val).unwrap();
+        let padding = "x".repeat(260);
+        let msg = format!("{padding} {secret_val} trailing");
+        let budgets = Budgets::new();
+
+        // 1) Non-2xx REST JSON error path.
+        let rest_transport = FixedResp(HttpResponse::json(400, &json!({ "message": msg })));
+        let rest_api = Api {
+            transport: &rest_transport,
+            base: "https://api.example.invalid".into(),
+            auth: Auth::Bearer,
+            secret: &secret,
+            budgets: &budgets,
+            budget_key: "rest-test".into(),
+        };
+        let rest_err = rest_api.json("GET", "/user", None).unwrap_err();
+        let rest_dump = format!("{:?} {}", rest_err.data, rest_err.message);
+        assert!(
+            !rest_dump.contains(secret_prefix),
+            "REST error leaked a credential prefix"
+        );
+
+        // 2) 200 GraphQL error array path.
+        let gql_transport = FixedResp(HttpResponse::json(
+            200,
+            &json!({ "data": null, "errors": [{ "message": msg }] }),
+        ));
+        let gql_api = Api {
+            transport: &gql_transport,
+            base: "https://api.example.invalid".into(),
+            auth: Auth::Raw,
+            secret: &secret,
+            budgets: &budgets,
+            budget_key: "gql-test".into(),
+        };
+        let gql_resp = gql_api
+            .graphql(
+                "https://api.example.invalid/graphql",
+                "Viewer",
+                "query Viewer { viewer { id } }",
+                json!({}),
+                false,
+            )
+            .unwrap();
+        let gql_dump = gql_resp.errors.join("\n");
+        assert!(
+            !gql_dump.contains(secret_prefix),
+            "GraphQL error leaked a credential prefix"
+        );
     }
 }

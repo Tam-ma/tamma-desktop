@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-connector-connect-gh-cli"
+description = "Enables the connector_connect_gh_cli command without any pre-configured scope."
+commands.allow = ["connector_connect_gh_cli"]
+
+[[permission]]
+identifier = "deny-connector-connect-gh-cli"
+description = "Denies the connector_connect_gh_cli command without any pre-configured scope."
+commands.deny = ["connector_connect_gh_cli"]

@@ -131,6 +131,22 @@ export class DemoTransport implements Transport {
 
   private handle(command: CommandName, args: never): unknown {
     switch (command) {
+      case "gh_cli_status":
+        return { available: false, loggedIn: false, login: null, host: "github.com" };
+      case "cli_install_status":
+        return {
+          platform: "macos",
+          bundledAvailable: false,
+          bundledPath: null,
+          installed: false,
+          installedPath: null,
+          onPath: false,
+          pathHint: 'export PATH="$HOME/.local/bin:$PATH"',
+          targetOptions: [
+            { id: "local_bin", label: "~/.local/bin/tamma", description: "User directory (no administrator prompt needed)" },
+            { id: "usr_local_bin", label: "/usr/local/bin/tamma", description: "Standard system directory (may prompt for your password)" },
+          ],
+        };
       case "set_project_completed":
         return this.setCompleted(args as CommandArgs<"set_project_completed">);
       case "task_focus":

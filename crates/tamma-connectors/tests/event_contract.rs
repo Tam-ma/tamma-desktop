@@ -8,7 +8,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{rev, stacked_repo, Fx, GH_TOKEN_A, GH_TOKEN_B, JIRA_TOKEN, LINEAR_TOKEN};
+use common::{contains, rev, stacked_repo, Fx, GH_TOKEN_A, GH_TOKEN_B, JIRA_TOKEN, LINEAR_TOKEN};
 use serde_json::{json, Value};
 use tamma_connectors::events::store_request;
 
@@ -148,18 +148,9 @@ fn every_connector_event_appends_to_a_real_store() {
     let mut seen = BTreeSet::new();
     for e in &events {
         seen.insert(e.event_type.clone());
-        assert!(
-            !has_null(&e.payload),
-            "{} carries a null: {}",
-            e.event_type,
-            e.payload
-        );
+        assert!(!has_null(&e.payload), "{} carries a null", e.event_type);
         let raw = serde_json::to_string(&e.payload).unwrap();
-        assert!(
-            !raw.contains(&base),
-            "{} leaks a local path: {raw}",
-            e.event_type
-        );
+        assert!(!raw.contains(&base), "{} leaks a local path", e.event_type);
         for secret in [GH_TOKEN_A, GH_TOKEN_B, LINEAR_TOKEN, JIRA_TOKEN] {
             assert!(!raw.contains(secret), "{} leaks a secret", e.event_type);
             assert!(!e.tags.iter().any(|(_, v)| v.contains(secret)));
@@ -167,7 +158,7 @@ fn every_connector_event_appends_to_a_real_store() {
         if let Some(s) = e.payload.get("status") {
             assert!(
                 s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64),
-                "{} status {s}",
+                "{} has an invalid status",
                 e.event_type
             );
         }
@@ -180,7 +171,7 @@ fn every_connector_event_appends_to_a_real_store() {
         }
         let out = store
             .append(store_request(e).unwrap())
-            .unwrap_or_else(|err| panic!("{} rejected: {err}", e.event_type));
+            .unwrap_or_else(|_| panic!("{} rejected", e.event_type));
         assert!(!out.replayed && !out.is_conflict(), "{}", e.event_type);
         let again = store.append(store_request(e).unwrap()).unwrap();
         assert!(again.replayed, "{} redelivery must replay", e.event_type);
@@ -241,8 +232,166 @@ fn every_connector_event_appends_to_a_real_store() {
         }
         for k in ["milestoneId", "projectId", "assignee"] {
             if let Some(v) = p.get(k) {
-                assert!(v.is_string(), "{k} must be a string when present: {p}");
+                assert!(v.is_string(), "{k} must be a string when present");
             }
         }
     }
+}
+
+#[test]
+fn disconnect_surfaces_cleanup_failure_and_keeps_account_for_retry() {
+    let fx = Fx::new();
+    fx.bind_github("gh-lock", GH_TOKEN_A);
+    assert_eq!(fx.vault.generations("gh-lock"), vec![1]);
+
+    // Lock the vault so credential removal fails during Disconnect.
+    fx.vault.set_locked(true);
+    let err = fx.err("connector.account.remove", json!({"account_id": "gh-lock"}));
+    assert_eq!(err.stable_code(), Some("CONNECTOR.CLEANUP_FAILED"));
+
+    // A pending removal stays visible so the user can retry cleanup.
+    let listed = fx.call("connector.account.list", json!({}));
+    assert!(
+        listed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["account_id"] == "gh-lock" && a["status"] == "removing"),
+        "pending removal must remain visible when credential cleanup fails"
+    );
+    assert_eq!(fx.vault.generations("gh-lock"), vec![1]);
+
+    // Unlock and retry Disconnect: now both credential and account are removed cleanly.
+    fx.vault.set_locked(false);
+    let out = fx.call("connector.account.remove", json!({"account_id": "gh-lock"}));
+    assert_eq!(out["removed"], true);
+    assert!(fx.vault.generations("gh-lock").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn reconnect_surfaces_stale_credential_cleanup_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    use tamma_connectors::testing::FakeProviders;
+    use tamma_connectors::{Connectors, ConnectorsConfig, Decision};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN_A, "101", "alice");
+    let token_next = "fake-gh-token-rotate-0009";
+    fake.add_token(token_next, "101", "alice");
+
+    let mut cfg = ConnectorsConfig::new(dir.path().join("connectors"));
+    cfg.transport = fake.clone();
+    cfg.governance = Arc::new(common::Fixed(Decision::Automated));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let svc = Connectors::open(
+        cfg,
+        Arc::new(move |e| {
+            sink.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+
+    svc.call(
+        "connector.account.bind",
+        "local:test",
+        json!({"account_id": "gh-rot", "kind": "github", "credential": {"secret": GH_TOKEN_A}, "scopes": ["repo"]}),
+    )
+    .unwrap();
+
+    // Put an immutable-like non-empty directory at cred-1.secret? No: simpler — wrap FileVault or
+    // use a FailingPruneVault! Wait: let's test with a custom SecretVault where stage works and prune fails.
+    #[derive(Debug)]
+    struct FailPruneVault(tamma_connectors::vault::FileVault);
+    impl tamma_connectors::vault::SecretVault for FailPruneVault {
+        fn backend(&self) -> &'static str {
+            self.0.backend()
+        }
+        fn stage(
+            &self,
+            account_id: &str,
+            generation: u64,
+            secret: &tamma_connectors::vault::Secret,
+        ) -> tamma_connectors::Result<tamma_connectors::vault::SecretRef> {
+            self.0.stage(account_id, generation, secret)
+        }
+        fn resolve(
+            &self,
+            requester: &str,
+            reference: &tamma_connectors::vault::SecretRef,
+        ) -> tamma_connectors::Result<tamma_connectors::vault::Secret> {
+            self.0.resolve(requester, reference)
+        }
+        fn prune(&self, _account_id: &str, _keep: Option<u64>) -> tamma_connectors::Result<()> {
+            Err(tamma_connectors::ConnectorError::internal(
+                "simulated prune failure",
+            ))
+        }
+    }
+
+    let fv = tamma_connectors::vault::FileVault::open(dir.path().join("connectors/vault")).unwrap();
+    let mut cfg2 = ConnectorsConfig::new(dir.path().join("connectors"));
+    cfg2.transport = fake;
+    cfg2.vault = Some(Arc::new(FailPruneVault(fv)));
+    cfg2.governance = Arc::new(common::Fixed(Decision::Automated));
+    let svc2 = Connectors::open(cfg2, Arc::new(|_| Ok(()))).unwrap();
+
+    let err = svc2
+        .call(
+            "connector.account.bind",
+            "local:test",
+            json!({"account_id": "gh-rot", "kind": "github", "credential": {"secret": token_next}, "scopes": ["repo"]}),
+        )
+        .expect_err("reconnect must fail when stale credential cleanup fails");
+    assert_eq!(err.stable_code(), Some("CONNECTOR.CLEANUP_FAILED"));
+    let _ = std::fs::set_permissions(
+        dir.path().join("connectors/vault/gh-rot"),
+        std::fs::Permissions::from_mode(0o700),
+    );
+}
+
+#[test]
+fn bind_rejects_identity_echoing_submitted_secret() {
+    let fx = Fx::new();
+    let echoed = "fake-echo-identity-secret-4242";
+    // Simulate a hostile/misconfigured provider echoing the submitted secret inside `login`.
+    fx.fake.add_token(echoed, "909", &format!("user-{echoed}"));
+    let err = fx.err(
+        "connector.account.bind",
+        json!({"kind": "github", "credential": {"secret": echoed}, "scopes": ["repo"]}),
+    );
+    assert!(
+        !err.message.contains(echoed),
+        "error message leaked a credential"
+    );
+    // Secret must never be persisted to SQLite or emitted in events.
+    assert!(
+        !contains(&fx.sqlite_bytes(), echoed),
+        "echoed secret landed in SQLite"
+    );
+    let dumped_events = serde_json::to_string(&fx.of_type("CONNECTOR.ACCOUNT.CHANGED")).unwrap();
+    assert!(
+        !dumped_events.contains(echoed),
+        "echoed secret landed in events"
+    );
+}
+
+#[test]
+fn failed_disconnect_commit_leaves_retryable_removing_account() {
+    let fx = Fx::new();
+    fx.bind_github("gh-db", GH_TOKEN_A);
+    let db =
+        rusqlite::Connection::open(fx.dir.path().join("connectors/connectors.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_remove BEFORE UPDATE ON connector_accounts WHEN NEW.status = 'removed' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+    let p = json!({"account_id":"gh-db"});
+    fx.err("connector.account.remove", p.clone());
+    let listed = fx.call("connector.account.list", json!({}));
+    assert_eq!(listed["accounts"][0]["status"], "removing");
+    assert!(fx.vault.generations("gh-db").is_empty());
+    db.execute_batch("DROP TRIGGER fail_remove").unwrap();
+    assert_eq!(fx.call("connector.account.remove", p)["removed"], true);
 }

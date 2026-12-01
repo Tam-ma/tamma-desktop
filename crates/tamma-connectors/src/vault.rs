@@ -139,6 +139,8 @@ impl SecretVault for FileVault {
                 opts.mode(0o600);
             }
             let mut f = opts.open(&tmp)?;
+            #[cfg(windows)]
+            windows_acl::restrict(&tmp, false)?;
             f.write_all(secret.expose().as_bytes())?;
             f.sync_all()?;
         }
@@ -177,7 +179,17 @@ impl SecretVault for FileVault {
             Err(e) => return Err(e.into()),
         };
         let keep_name = keep.map(|g| format!("cred-{g}.secret"));
-        for entry in entries.flatten() {
+        let mut first_err: Option<std::io::Error> = None;
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
             // Only vault-owned files: `cred-<generation>.secret` and staging leftovers.
             let owned = name.starts_with(".stage-")
@@ -186,10 +198,19 @@ impl SecretVault for FileVault {
                     .and_then(|r| r.strip_suffix(".secret"))
                     .is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()));
             if owned && Some(&name) != keep_name.as_ref() {
-                let _ = std::fs::remove_file(entry.path());
+                if let Err(e) = std::fs::remove_file(entry.path()) {
+                    if e.kind() != std::io::ErrorKind::NotFound && first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
+        if let Some(e) = first_err {
+            return Err(e.into());
+        }
         if keep.is_none() {
+            // Removing the directory itself is best-effort once every vault-owned file inside it
+            // has been verified deleted (foreign non-vault files may legitimately remain).
             let _ = std::fs::remove_dir(&dir);
         }
         Ok(())
@@ -292,9 +313,13 @@ fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows_acl;
+
+#[cfg(windows)]
 fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)
+    std::fs::create_dir_all(path)?;
+    windows_acl::restrict(path, true)
 }
 
 #[cfg(test)]
@@ -358,5 +383,33 @@ mod tests {
         assert!(v.resolve("a", &r).is_err());
         v.set_locked(false);
         assert_eq!(v.resolve("a", &r).unwrap().expose(), "x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_vault_prune_propagates_remove_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let v = FileVault::open(dir.path().join("vault")).unwrap();
+        v.stage("acct", 1, &Secret::new("s1").unwrap()).unwrap();
+        v.stage("acct", 2, &Secret::new("s2").unwrap()).unwrap();
+
+        let acct_dir = dir.path().join("vault/acct");
+        // Make account dir read-only so unlinking cred-1.secret fails with EACCES.
+        std::fs::set_permissions(&acct_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let prune_partial = v.prune("acct", Some(2));
+        let prune_all = v.prune("acct", None);
+        // Always restore permissions before asserting so tempdir cleans up cleanly.
+        std::fs::set_permissions(&acct_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            prune_partial.is_err(),
+            "prune(Some(2)) must fail when old secret file cannot be removed"
+        );
+        assert!(
+            prune_all.is_err(),
+            "prune(None) must fail when secret files cannot be removed"
+        );
     }
 }

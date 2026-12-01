@@ -725,6 +725,38 @@ export type DaemonEventKind = DaemonEvent["kind"];
 
 type NoArgs = Record<string, never>;
 
+export interface GhCliStatus {
+  available: boolean;
+  loggedIn: boolean;
+  login: string | null;
+  host: string;
+}
+
+export interface CliInstallTarget {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface CliInstallStatus {
+  platform: string;
+  bundledAvailable: boolean;
+  bundledPath: string | null;
+  installed: boolean;
+  installedPath: string | null;
+  onPath: boolean;
+  pathHint: string | null;
+  targetOptions: CliInstallTarget[];
+}
+
+export interface CliInstallResult {
+  installed: boolean;
+  installedPath: string;
+  onPath: boolean;
+  pathHint: string | null;
+  message: string;
+}
+
 export interface CommandMap {
   // Native host commands (src-tauri/src/ipc.rs)
   shell_info: { args: NoArgs; result: ShellInfo };
@@ -734,6 +766,12 @@ export interface CommandMap {
   open_external: { args: { url: string }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
   set_close_behavior: { args: { behavior: CloseBehavior }; result: CloseBehavior };
+  // GitHub CLI detection & consent-gated sign-in (src-tauri/src/connectors.rs)
+  gh_cli_status: { args: { host?: string }; result: GhCliStatus };
+  connector_connect_gh_cli: { args: { confirmed: boolean; host?: string; accountId?: string }; result: unknown };
+  // Settings command-line tool installer (src-tauri/src/cli_install.rs)
+  cli_install_status: { args: NoArgs; result: CliInstallStatus };
+  cli_install: { args: { target?: string; confirmed: boolean }; result: CliInstallResult };
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
   daemon_attach: { args: NoArgs; result: DaemonInfo };
   // tammad commands: each submits ONE typed DCB event live
@@ -755,6 +793,10 @@ export const SHELL_COMMANDS = [
   "open_external",
   "open_externally",
   "set_close_behavior",
+  "gh_cli_status",
+  "connector_connect_gh_cli",
+  "cli_install_status",
+  "cli_install",
   "daemon_attach",
 ] as const satisfies readonly CommandName[];
 

@@ -1,6 +1,6 @@
 {
   "bundle": {
     "createUpdaterArtifacts": true,
-    "externalBin": ["binaries/tammad"]
+    "externalBin": ["binaries/tammad", "binaries/tamma"]
   }
 }

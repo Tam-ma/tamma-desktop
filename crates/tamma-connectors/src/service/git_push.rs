@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 use super::Connectors;
 use crate::{
     error::{ConnectorError, Result},
-    http::{status_error, Api, Auth},
+    http::{Api, Auth},
     ids::ConnectorKind,
 };
 use tamma_git::runner::{is_full_oid, Git};
@@ -46,9 +46,6 @@ fn publish(
         None,
         None,
     )?;
-    if !raw.is_success() {
-        return Err(status_error(&raw, false));
-    }
     let mut refs = BTreeMap::new();
     for line in packets(&raw.body)? {
         let record = line.split(|b| *b == 0).next().unwrap_or_default();
@@ -96,9 +93,6 @@ fn publish(
         Some("application/x-git-receive-pack-request"),
         Some(body),
     )?;
-    if !raw.is_success() {
-        return Err(status_error(&raw, true));
-    }
     let status = packets(&raw.body)?;
     if !status.contains(&b"unpack ok\n".as_slice())
         || !status.contains(&format!("ok {branch}\n").as_bytes())
@@ -187,6 +181,49 @@ mod tests {
             }
             Ok(HttpResponse::new(200, cmd.arg(".").run().unwrap().stdout))
         }
+    }
+
+    #[test]
+    fn git_advertisement_error_redacts_credentials() {
+        let git = Git::system().unwrap();
+        crate::testing::assert_redacted_failure(
+            &crate::testing::Scripted::new(),
+            "GET",
+            "/info/refs",
+            |api| publish(api, &git, Path::new("."), "refs/heads/topic", "", "main"),
+        );
+    }
+
+    #[test]
+    fn git_receive_error_redacts_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = Git::system().unwrap();
+        git.cmd(repo).args(["init", "-b", "main"]).run().unwrap();
+        git.cmd(repo)
+            .checkpoint_identity()
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ])
+            .run()
+            .unwrap();
+        let head = git.head(repo).unwrap().unwrap();
+        let line = format!("{head} refs/heads/main\n");
+        let advertisement = format!("{:04x}{line}0000", line.len() + 4);
+        let transport = crate::testing::Scripted::new();
+        transport.on(
+            "GET",
+            "/info/refs",
+            HttpResponse::new(200, advertisement.into_bytes()),
+        );
+        crate::testing::assert_redacted_failure(&transport, "POST", "/git-receive-pack", |api| {
+            publish(api, &git, repo, "refs/heads/topic", &head, "main")
+        });
     }
 
     #[test]

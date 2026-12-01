@@ -77,6 +77,8 @@ export class DemoConnectors {
   private publications = new Map<string, { id: string; revision: number }>();
   private lawhVersions = new Map<string, number>();
   private syncedAt: Record<string, number>;
+  private extraAccounts: Record<string, unknown>[] = [];
+  private removedAccounts = new Set<string>();
 
   constructor(private readonly now: () => number) {
     this.syncedAt = { linear: now() - 4 * MIN, "github_project:PVT_roadmap": now() - 12 * MIN, "jira:TAM": now() - 95 * MIN };
@@ -124,6 +126,14 @@ export class DemoConnectors {
         return this.lineage(op);
       case "connector_account_list":
         return { accounts: this.accounts().filter((a) => !op.kind || a["kind"] === op.kind), bindings: [{ scope_kind: "project", scope_id: "tamma-desktop", purpose: "forge", account_id: "gh-work", generation: 3 }] };
+      case "connector_account_bind":
+        return this.accountBind(op);
+      case "connector_account_remove":
+        this.removedAccounts.add(op.account_id);
+        this.extraAccounts = this.extraAccounts.filter((a) => a["account_id"] !== op.account_id);
+        return { removed: true, account_id: op.account_id, quarantined_mutations: 0 };
+      case "connector_account_resources":
+        return this.accountResources(op);
       case "connector_account_status":
         return this.accountStatus(op);
       case "connector_sync_run":
@@ -197,7 +207,7 @@ export class DemoConnectors {
       created_at: this.iso(60 * 24 * 9),
       updated_at: this.iso(3),
     });
-    return [
+    const defaults = [
       acct("gh-work", "github", "github.com", "tamma-bot", "ok"),
       acct("gh-oss", "github", "github.com", "tamma-oss", "ok"),
       acct("gitlab-acme", "gitlab", "gitlab.com", "acme-ci", "expired"),
@@ -205,7 +215,49 @@ export class DemoConnectors {
       acct("linear", "linear", "linear.app", "tamma", "ok"),
       acct("jira", "jira", "acme.atlassian.net", "grace", "ok"),
       acct("gh-projects", "github_projects", "github.com", "tamma-bot", "ok"),
-    ];
+    ].filter((a) => !this.removedAccounts.has(String(a["account_id"])));
+    return [...defaults, ...this.extraAccounts];
+  }
+
+  private accountBind(op: Op<"connector_account_bind">): unknown {
+    const host = op.host?.trim() || (op.kind === "github" ? "github.com" : op.kind === "gitlab" ? "gitlab.com" : "linear.app");
+    const login = op.username?.trim().split("@")[0] || "demo-user";
+    const id = op.account_id ?? `${op.kind}.${login}`;
+    const account = {
+      account_id: id,
+      kind: op.kind,
+      host,
+      api_base: `https://api.${host}`,
+      principal: { id: `${id}-principal`, login },
+      installation: null,
+      username: op.username ?? null,
+      label: op.label ?? null,
+      credential_kind: op.credential_kind ?? "pat",
+      scopes: op.scopes ?? [],
+      vault: { backend: "file", generation: 1 },
+      generation: 1,
+      auth_status: "ok",
+      status: "active",
+      capabilities: { observed_at: this.iso(0), operations: { write: { readable: true, writable: true, reason: null } } },
+      created_at: this.iso(0),
+      updated_at: this.iso(0),
+    };
+    this.removedAccounts.delete(id);
+    this.extraAccounts = [...this.extraAccounts.filter((a) => a["account_id"] !== id), account];
+    return { account, status: "bound" };
+  }
+
+  private accountResources(op: Op<"connector_account_resources">): unknown {
+    const account = this.accounts().find((a) => a["account_id"] === op.account_id);
+    if (!account) return { account_id: op.account_id, kind: "github", resources: [] };
+    const kind = String(account["kind"]);
+    const resources =
+      kind === "linear"
+        ? [{ id: "linear", label: "All Linear teams & projects", kind: "linear", description: "Teams: ENG · 2 projects" }]
+        : kind === "jira"
+          ? [{ id: "jira_project:TAM", label: "TAM · Tamma", kind: "jira_project", description: "Tamma" }]
+          : [{ id: "repo:Tam-ma/tamma-desktop", label: "Tam-ma/tamma-desktop", kind: "repo", description: "Desktop repository" }];
+    return { account_id: op.account_id, kind, resources };
   }
 
   private accountStatus(op: Op<"connector_account_status">): unknown {

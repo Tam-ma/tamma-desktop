@@ -5,6 +5,8 @@
 //! [`daemon_client`] speaks tammad's framed JSON-RPC; [`daemon_link`] attaches
 //! on startup and forwards the event stream.
 
+pub mod cli_install;
+pub mod connectors;
 pub mod daemon_client;
 pub mod daemon_link;
 pub mod daemon_ops;
@@ -51,6 +53,10 @@ pub fn run() {
             daemon_link::task_focus,
             daemon_ops::daemon_call,
             daemon_ops::pick_account_folder,
+            connectors::gh_cli_status,
+            connectors::connector_connect_gh_cli,
+            cli_install::cli_install_status,
+            cli_install::cli_install,
             providers::detect_provider,
             providers::detect_providers,
         ])

@@ -412,3 +412,40 @@ impl HttpTransport for Scripted {
         }
     }
 }
+
+/// Exercise the caller against an HTTP error whose echoed credential crosses the detail budget.
+#[cfg(test)]
+pub(crate) fn assert_redacted_failure(
+    transport: &Scripted,
+    method: &str,
+    path: &str,
+    request: impl FnOnce(&crate::http::Api<'_>) -> crate::Result<()>,
+) {
+    use crate::{
+        http::{Api, Auth, Budgets},
+        vault::Secret,
+    };
+    let secret = Secret::new("fixture-opaque-prefix-extends-beyond-the-budget").unwrap();
+    let message = format!("{} {}", "x".repeat(260), secret.expose());
+    transport.on(
+        method,
+        path,
+        HttpResponse::json(400, &json!({"message": message})),
+    );
+    let api = Api {
+        transport,
+        base: "https://example.invalid".into(),
+        auth: Auth::Basic {
+            username: "fixture".into(),
+        },
+        secret: &secret,
+        budgets: &Budgets::new(),
+        budget_key: "fixture".into(),
+    };
+    let error = request(&api).unwrap_err();
+    let detail = error.data.unwrap();
+    assert_eq!(detail["status"], 400);
+    let message = detail["remote_message"].as_str().unwrap();
+    assert!(message.contains("[redacted]"));
+    assert!(!message.contains("fixture-opaque"));
+}

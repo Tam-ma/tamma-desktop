@@ -13,8 +13,8 @@ use crate::events::ev;
 use crate::forge;
 use crate::http::{Api, Auth};
 use crate::ids::{
-    account_identity, normalize_host, validate_account_id, validate_remote_id, ConnectorKind,
-    Principal,
+    account_identity, normalize_host, validate_account_id, validate_remote_id, validate_repo,
+    ConnectorKind, Principal,
 };
 use crate::vault::{Secret, SecretRef};
 
@@ -409,7 +409,14 @@ impl Connectors {
                 "credential.kind must be pat, oauth or app",
             ));
         }
-        if kind == ConnectorKind::Jira && p.credential.username.is_none() {
+        let username = p
+            .credential
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if kind == ConnectorKind::Jira && username.is_none() {
             return Err(ConnectorError::invalid(
                 "Jira credentials need `username` (the account email)",
             ));
@@ -428,7 +435,7 @@ impl Connectors {
             ConnectorKind::Linear if p.credential.kind == "oauth" => Auth::Bearer,
             ConnectorKind::Linear => Auth::Raw,
             ConnectorKind::Jira => Auth::Basic {
-                username: p.credential.username.clone().unwrap_or_default(),
+                username: username.clone().unwrap_or_default(),
             },
         };
         let (who, installation) = self.probe_identity(kind, &host, &api_base, auth, &secret)?;
@@ -437,6 +444,24 @@ impl Connectors {
                 ErrorCode::InvalidRequest,
                 codes::AUTH_EXPIRED,
                 "the provider did not identify the credential's principal",
+            ));
+        }
+        // Defense in depth: never persist or emit provider-returned identity fields that echo the
+        // submitted secret (ignore `installation` when it is simply the caller-supplied host).
+        let raw_secret = secret.expose();
+        let echoes_secret = |field: &str| {
+            !field.is_empty()
+                && (field == raw_secret || (raw_secret.len() >= 8 && field.contains(raw_secret)))
+        };
+        let remote_installation = installation.as_deref().filter(|inst| *inst != host);
+        if echoes_secret(&who.id)
+            || echoes_secret(&who.login)
+            || remote_installation.is_some_and(echoes_secret)
+        {
+            return Err(ConnectorError::coded(
+                ErrorCode::InvalidRequest,
+                codes::REMOTE,
+                "the provider returned an invalid account identity",
             ));
         }
         let identity = account_identity(kind, &host, &who.id, installation.as_deref());
@@ -448,6 +473,12 @@ impl Connectors {
             Ok(active(c)?.into_iter().find(|a| a.identity == identity))
         })?;
         if let Some(e) = &existing {
+            if e.status == "removing" {
+                return Err(ConnectorError::conflict(
+                    codes::CLEANUP_FAILED,
+                    "finish disconnecting this account before reconnecting",
+                ));
+            }
             if e.status == "active" && e.identity != identity && p.account_id.is_none() {
                 return Err(ConnectorError::conflict(
                     codes::STALE_GENERATION,
@@ -528,7 +559,7 @@ impl Connectors {
                     who.id,
                     who.login,
                     installation,
-                    p.credential.username,
+                    username,
                     p.label,
                     p.credential.kind,
                     serde_json::to_string(&p.scopes)?,
@@ -581,13 +612,20 @@ impl Connectors {
             .emit(tx)?;
             Ok(())
         })?;
-        // Only now retire older credential generations.
-        if let Err(e) = self.vault.prune(&account_id, Some(generation)) {
-            tracing::warn!(error = %e, "pruning old credential generations failed");
-        }
+        // Only now retire older credential generations — surface cleanup failures instead of
+        // silently leaving stale secrets on disk.
         let account = self
             .read(|c| load(c, &account_id))?
             .ok_or_else(|| ConnectorError::internal("account vanished"))?;
+        if let Err(e) = self.vault.prune(&account_id, Some(generation)) {
+            tracing::warn!(error = %e, account_id = %account_id, "pruning old credential generations failed");
+            return Err(ConnectorError::coded(
+                ErrorCode::Internal,
+                codes::CLEANUP_FAILED,
+                "the new credential was saved, but the previous saved credential could not be removed; reconnect again to retry cleanup",
+            )
+            .with_detail(json!({"account": account.to_json(), "status": status})));
+        }
         Ok(json!({"account": account.to_json(), "status": status}))
     }
 
@@ -602,7 +640,7 @@ impl Connectors {
         })?;
         let list: Vec<Value> = accounts
             .iter()
-            .filter(|a| p.include_removed || a.status == "active")
+            .filter(|a| p.include_removed || a.status != "removed")
             .filter(|a| kind.is_none_or(|k| a.kind == k))
             .map(Account::to_json)
             .collect();
@@ -636,14 +674,39 @@ impl Connectors {
                 ));
             }
         }
+        if account.status == "removed" {
+            return Ok(
+                json!({"removed": true, "account_id": account.account_id, "quarantined_mutations": 0}),
+            );
+        }
+        let stale = || {
+            ConnectorError::conflict(codes::STALE_GENERATION, "account changed during disconnect")
+        };
+        self.tx(|tx| {
+            let updated = tx.execute(
+                "UPDATE connector_accounts SET status = 'removing', auth_status = 'disconnected', vault_ref = NULL
+                 WHERE account_id = ?1 AND generation = ?2 AND status IN ('active', 'removing')",
+                params![account.account_id, account.generation],
+            )?;
+            if updated != 1 { return Err(stale()); }
+            Ok(())
+        })?;
+        if let Err(e) = self.vault.prune(&account.account_id, None) {
+            tracing::warn!(error = %e, account_id = %account.account_id, "removing account credentials failed");
+            return Err(ConnectorError::coded(
+                ErrorCode::Internal,
+                codes::CLEANUP_FAILED,
+                "could not remove the saved credential for this account; retry disconnecting to finish cleanup",
+            ));
+        }
         let now = tamma_core::now_rfc3339();
         let quarantined = self.tx(|tx| {
-            tx.execute(
-                "UPDATE connector_accounts SET status = 'removed', auth_status = 'disconnected',
-                    vault_ref = NULL, generation = generation + 1, updated_at = ?2
-                 WHERE account_id = ?1",
-                params![account.account_id, now],
+            let updated = tx.execute(
+                "UPDATE connector_accounts SET status = 'removed', generation = generation + 1, updated_at = ?2
+                 WHERE account_id = ?1 AND generation = ?3 AND status = 'removing'",
+                params![account.account_id, now, account.generation],
             )?;
+            if updated != 1 { return Err(stale()); }
             tx.execute("DELETE FROM project_bindings WHERE account_id = ?1", [&account.account_id])?;
             let q = tx.execute(
                 "UPDATE outbox_mutations SET state = 'quarantined', updated_at = ?2
@@ -659,9 +722,6 @@ impl Connectors {
             .emit(tx)?;
             Ok(q)
         })?;
-        if let Err(e) = self.vault.prune(&account.account_id, None) {
-            tracing::warn!(error = %e, "removing account credentials failed");
-        }
         Ok(
             json!({"removed": true, "account_id": account.account_id, "quarantined_mutations": quarantined}),
         )
@@ -714,6 +774,176 @@ impl Connectors {
             "sync": cursors,
             "budget": self.budgets.snapshot(&Self::budget_key(&account)),
             "mutations": mutations,
+        }))
+    }
+
+    /// Discovers syncable repositories or projects for a connected account so the user can
+    /// choose what to sync right after connecting.
+    pub(super) fn account_resources(&self, raw: Value) -> Result<Value> {
+        let p: AccountParams = parse(raw)?;
+        let account = self.require_account(&p.account_id)?;
+        if account.status != "active" {
+            return Err(ConnectorError::conflict(
+                codes::STALE_GENERATION,
+                format!("connector account `{}` was removed", account.account_id),
+            ));
+        }
+        let mut resources: Vec<Value> = Vec::new();
+        match account.kind {
+            ConnectorKind::Github => {
+                let repos = self.with_api(&account, None, |api| {
+                    api.json("GET", "/user/repos?per_page=50&sort=updated", None)
+                })?;
+                if let Some(items) = repos.as_array() {
+                    for r in items {
+                        if let Some(full) = r["full_name"].as_str() {
+                            if validate_repo(full).is_ok() {
+                                resources.push(json!({
+                                    "id": format!("repo:{full}"),
+                                    "label": full,
+                                    "kind": "repo",
+                                    "description": r["description"].as_str(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                // Best-effort Projects v2 discovery; tokens without project scope still return repos.
+                if let Some(gql) = account.kind.graphql_url(&account.host) {
+                    const GH_PROJECTS: &str = "query ViewerProjects { viewer { projectsV2(first: 20) { nodes { id title } } } }";
+                    if let Ok(resp) = self.with_api(&account, Some(&gql), |api| {
+                        api.graphql(&gql, "ViewerProjects", GH_PROJECTS, json!({}), false)
+                    }) {
+                        if let Some(nodes) = resp.data["viewer"]["projectsV2"]["nodes"].as_array() {
+                            for n in nodes {
+                                if let (Some(id), Some(title)) =
+                                    (n["id"].as_str(), n["title"].as_str())
+                                {
+                                    if validate_remote_id("project", id).is_ok() {
+                                        resources.push(json!({
+                                            "id": format!("github_project:{id}"),
+                                            "label": title,
+                                            "kind": "github_project",
+                                            "description": "GitHub Project",
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ConnectorKind::Gitlab => {
+                let projects = self.with_api(&account, None, |api| {
+                    api.json(
+                        "GET",
+                        "/projects?membership=true&per_page=50&order_by=last_activity_at",
+                        None,
+                    )
+                })?;
+                if let Some(items) = projects.as_array() {
+                    for r in items {
+                        if let Some(path) = r["path_with_namespace"].as_str() {
+                            if validate_repo(path).is_ok() {
+                                resources.push(json!({
+                                    "id": format!("repo:{path}"),
+                                    "label": path,
+                                    "kind": "repo",
+                                    "description": r["description"].as_str(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            ConnectorKind::Gitea => {
+                let repos = self.with_api(&account, None, |api| {
+                    api.json("GET", "/user/repos?limit=50", None)
+                })?;
+                if let Some(items) = repos.as_array() {
+                    for r in items {
+                        if let Some(full) = r["full_name"].as_str() {
+                            if validate_repo(full).is_ok() {
+                                resources.push(json!({
+                                    "id": format!("repo:{full}"),
+                                    "label": full,
+                                    "kind": "repo",
+                                    "description": r["description"].as_str(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            ConnectorKind::Linear => {
+                let url = account
+                    .kind
+                    .graphql_url(&account.host)
+                    .ok_or_else(|| ConnectorError::internal("account has no GraphQL endpoint"))?;
+                const DISCOVER: &str = "query DiscoverResources { teams(first: 50) { nodes { id key name } } projects(first: 50) { nodes { id name } } }";
+                let summary = match self.with_api(&account, Some(&url), |api| {
+                    api.graphql(&url, "DiscoverResources", DISCOVER, json!({}), false)
+                }) {
+                    Ok(resp) => {
+                        let teams: Vec<&str> = resp.data["teams"]["nodes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|t| t["key"].as_str().or_else(|| t["name"].as_str()))
+                            .collect();
+                        let project_count = resp.data["projects"]["nodes"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                        match (teams.is_empty(), project_count) {
+                            (false, n) if n > 0 => {
+                                Some(format!("Teams: {} · {} projects", teams.join(", "), n))
+                            }
+                            (false, _) => Some(format!("Teams: {}", teams.join(", "))),
+                            (true, n) if n > 0 => Some(format!("{n} projects")),
+                            _ => None,
+                        }
+                    }
+                    Err(e) if e.stable_code() == Some(codes::AUTH_EXPIRED) => return Err(e),
+                    Err(_) => None,
+                };
+                resources.push(json!({
+                    "id": "linear",
+                    "label": "All Linear teams & projects",
+                    "kind": "linear",
+                    "description": summary,
+                }));
+            }
+            ConnectorKind::Jira => {
+                let resp = self.with_api(&account, None, |api| {
+                    api.json("GET", "/rest/api/3/project/search?maxResults=50", None)
+                })?;
+                let items = resp["values"]
+                    .as_array()
+                    .or_else(|| resp.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for p in items {
+                    if let Some(key) = p["key"].as_str() {
+                        let valid_key = !key.is_empty()
+                            && key.len() <= 32
+                            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                        if valid_key {
+                            let name = p["name"].as_str().unwrap_or(key);
+                            resources.push(json!({
+                                "id": format!("jira_project:{key}"),
+                                "label": format!("{key} · {name}"),
+                                "kind": "jira_project",
+                                "description": name,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "account_id": account.account_id,
+            "kind": account.kind.as_str(),
+            "resources": resources,
         }))
     }
 

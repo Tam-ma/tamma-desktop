@@ -508,6 +508,32 @@ pub enum DaemonOp {
         #[serde(default)]
         kind: Option<String>,
     },
+    ConnectorAccountBind {
+        #[serde(default)]
+        account_id: Option<String>,
+        kind: String,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        credential_kind: Option<String>,
+        secret: ConnectorSecretInput,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        scopes: Vec<String>,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
+    ConnectorAccountRemove {
+        account_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
+    ConnectorAccountResources {
+        account_id: String,
+    },
     ConnectorAccountStatus {
         account_id: String,
         #[serde(default)]
@@ -716,6 +742,23 @@ pub struct DecisionKeyInput(String);
 impl std::fmt::Debug for DecisionKeyInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DecisionKey([REDACTED])")
+    }
+}
+
+/// Redacted wrapper for a connector credential so Debug logs and errors never leak it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct ConnectorSecretInput(pub(crate) String);
+
+impl ConnectorSecretInput {
+    pub(crate) fn new(secret: String) -> Self {
+        Self(secret)
+    }
+}
+
+impl std::fmt::Debug for ConnectorSecretInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectorSecret([REDACTED])")
     }
 }
 
@@ -1019,6 +1062,10 @@ const CONNECTOR_KINDS: [&str; 6] = [
     "jira",
     "github_projects",
 ];
+
+const CONNECTOR_BIND_KINDS: [&str; 5] = ["github", "gitlab", "gitea", "linear", "jira"];
+const MAX_CONNECTOR_SECRET: usize = 16 * 1024;
+const MAX_CONNECTOR_SCOPES: usize = 32;
 
 fn document_type(v: &str) -> Result<String, CommandError> {
     let t = v.trim();
@@ -1957,6 +2004,106 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             }
             "connector.account.list"
         }
+        DaemonOp::ConnectorAccountBind {
+            account_id,
+            kind,
+            host,
+            label,
+            credential_kind,
+            secret,
+            username,
+            scopes,
+            expected_generation,
+        } => {
+            let k = kind.trim();
+            if !CONNECTOR_BIND_KINDS.contains(&k) {
+                return Err(bad("kind must be github, gitlab, gitea, linear or jira"));
+            }
+            let raw_secret = secret.0.trim();
+            if raw_secret.is_empty()
+                || raw_secret.len() > MAX_CONNECTOR_SECRET
+                || raw_secret.chars().any(|c| c == '\r' || c == '\n')
+            {
+                return Err(bad(
+                    "credential must be 1-16384 characters with no line breaks",
+                ));
+            }
+            let cred_kind = credential_kind.as_deref().map(str::trim).unwrap_or("pat");
+            if !matches!(cred_kind, "pat" | "oauth" | "app") {
+                return Err(bad("credential_kind must be pat, oauth or app"));
+            }
+            let clean_host = host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|h| text("host", h, 253))
+                .transpose()?;
+            if matches!(k, "gitea" | "jira") && clean_host.is_none() {
+                return Err(bad("server host is required for this connector"));
+            }
+            let clean_user = username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| text("username", u, 256))
+                .transpose()?;
+            if k == "jira" && clean_user.is_none() {
+                return Err(bad("email address is required for Jira"));
+            }
+            if scopes.len() > MAX_CONNECTOR_SCOPES {
+                return Err(bad("too many connector scopes"));
+            }
+            let mut clean_scopes = Vec::with_capacity(scopes.len());
+            for s in scopes {
+                let s = s.trim();
+                let ok = !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/')
+                    });
+                if !ok {
+                    return Err(bad("invalid connector scope"));
+                }
+                clean_scopes.push(s.to_owned());
+            }
+            put(&mut m, "account_id", opt_id("account_id", account_id)?);
+            m.insert("kind".into(), json!(k));
+            put(&mut m, "host", clean_host);
+            put(
+                &mut m,
+                "label",
+                label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|l| text("label", l, 128))
+                    .transpose()?,
+            );
+            let mut cred = Map::new();
+            cred.insert("kind".into(), json!(cred_kind));
+            cred.insert("secret".into(), json!(raw_secret));
+            if let Some(u) = clean_user {
+                cred.insert("username".into(), json!(u));
+            }
+            m.insert("credential".into(), Value::Object(cred));
+            if !clean_scopes.is_empty() {
+                m.insert("scopes".into(), json!(clean_scopes));
+            }
+            put(&mut m, "expected_generation", *expected_generation);
+            "connector.account.bind"
+        }
+        DaemonOp::ConnectorAccountRemove {
+            account_id,
+            expected_generation,
+        } => {
+            m.insert("account_id".into(), json!(id("account_id", account_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            "connector.account.remove"
+        }
+        DaemonOp::ConnectorAccountResources { account_id } => {
+            m.insert("account_id".into(), json!(id("account_id", account_id)?));
+            "connector.account.resources"
+        }
         DaemonOp::ConnectorAccountStatus { account_id, probe } => {
             m.insert("account_id".into(), json!(id("account_id", account_id)?));
             m.insert("probe".into(), json!(probe));
@@ -2417,10 +2564,24 @@ fn surfaced_code(e: &ClientError) -> Option<String> {
 fn client_error(e: ClientError) -> CommandError {
     let code = surfaced_code(&e).unwrap_or_else(|| e.code().to_owned());
     let message = match &e {
-        ClientError::Rpc(rpc) if code == "PROJECT.GIT_IDENTITY_MISSING" => rpc.message.clone(),
+        ClientError::Rpc(rpc)
+            if code == "PROJECT.GIT_IDENTITY_MISSING" || code.starts_with("CONNECTOR.") =>
+        {
+            rpc.message.clone()
+        }
         _ => e.to_string(),
     };
     CommandError { code, message }
+}
+
+fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
+    if let DaemonOp::ConnectorAccountBind { secret, .. } = op {
+        let raw = secret.0.trim();
+        if !raw.is_empty() && err.message.contains(raw) {
+            err.message = err.message.replace(raw, "[redacted]");
+        }
+    }
+    err
 }
 
 /// Executes one validated op over an open `DaemonClient` using the exact host path.
@@ -2428,12 +2589,13 @@ pub async fn execute_with_client(
     client: &DaemonClient,
     op: &DaemonOp,
 ) -> Result<Value, CommandError> {
-    let (method, params) = prepare(op, native_consent::read_current)?;
+    let (method, params) =
+        prepare(op, native_consent::read_current).map_err(|e| scrub_op_error(op, e))?;
     client
         .call(method, params)
         .await
         .map(|v| scrub_brain_secrets(method, v))
-        .map_err(client_error)
+        .map_err(|e| scrub_op_error(op, client_error(e)))
 }
 
 #[tauri::command]
@@ -2489,6 +2651,7 @@ where
     run_call(method, params)
         .await
         .map(|v| scrub_brain_secrets(method, v))
+        .map_err(|e| scrub_op_error(op, e))
 }
 
 /// Runs one typed op against the attached tammad.
