@@ -10,10 +10,14 @@
 -->
 <script lang="ts">
   import { copyText } from "../../shell/handoff";
+  import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
-  import { accountUrl, shortThumb } from "../../brain/tamma-ai";
+  import { accountUrl, isTerminalRunStatus, runStatusKey, shortThumb } from "../../brain/tamma-ai";
   import { i18n } from "../../i18n/i18n.svelte";
+  import type { MessageKey } from "../../i18n/catalog.en";
+  import { isCompletionAllDone } from "../../workflows/completion";
+  import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
   import Icon from "../primitives/Icon.svelte";
 
   $effect(() => {
@@ -126,6 +130,47 @@
       {/if}
     </div>
 
+    {#if st.signedIn && tammaAi.lastRun}
+      {@const run = tammaAi.lastRun}
+      {@const completion = daemon.state.completions[run.runId] ?? daemon.state.completions[run.workflowId] ?? null}
+      {@const runBlocked = run.status === "failed" || run.status === "cancelled" || run.status === "halted" || run.status === "retired" || run.status === "escalated" || run.status === "running" || run.status === "awaiting_children"}
+      {@const allDone = !runBlocked && isCompletionAllDone(completion)}
+      <div class="flex flex-col gap-2 rounded-md border border-border bg-surface-2 p-2.5 text-xs" aria-live="polite" data-testid="tamma-ai-run-status">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-semibold">{i18n.t("tammaAi.run.statusHeading")}</span>
+          <span class="chip" data-testid="tamma-ai-run-state" data-status={allDone ? "done" : run.status}>
+            {allDone ? i18n.t("tammaAi.run.status.done") : i18n.t(runStatusKey(run.status) as MessageKey)}
+          </span>
+        </div>
+        {#if completion && (!runBlocked || completion.verdict === "not_finished")}
+          <RunCompletionCard {completion} compact />
+        {/if}
+        <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+          <dt class="text-muted">{i18n.t("tammaAi.run.runId")}</dt>
+          <dd class="truncate font-mono" dir="ltr" data-testid="tamma-ai-run-id">{run.runId}</dd>
+          <dt class="text-muted">{i18n.t("tammaAi.run.workflowId")}</dt>
+          <dd class="truncate font-mono" dir="ltr">{run.workflowId}</dd>
+          {#if run.stageId}
+            <dt class="text-muted">{i18n.t("tammaAi.run.stage")}</dt>
+            <dd class="font-mono" dir="ltr">{run.stageId}</dd>
+          {/if}
+          {#if run.children.length > 0}
+            <dt class="text-muted">{i18n.t("tammaAi.run.children")}</dt>
+            <dd class="font-mono tabular-nums">{run.children.length}</dd>
+          {/if}
+        </dl>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.refreshRun(run.runId)} data-testid="tamma-ai-run-refresh">
+            {i18n.t("tammaAi.run.refresh")}
+          </button>
+          {#if !isTerminalRunStatus(run.status)}
+            <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.cancelRun(run.runId)} data-testid="tamma-ai-run-cancel">
+              {i18n.t("tammaAi.run.cancel")}
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
   {:else}
     <p class="text-xs text-faint" data-testid="tamma-ai-unavailable">{i18n.t("tammaAi.unavailable")}</p>
   {/if}

@@ -1,0 +1,640 @@
+/**
+ * Behavioral regression suite for the "Tam, it's Done." golden stamp UI,
+ * WORKFLOW.COMPLETION.CHECKED event projection, dock/Tamma AI completion
+ * treatment, and status/account-switch wording cleanup.
+ */
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tammaAi } from "../../brain/brain.svelte";
+import { isTerminalRunStatus, runStatusKey } from "../../brain/tamma-ai";
+import { i18n } from "../../i18n/i18n.svelte";
+import type { AgentMessageSentItem, AgentWaitItem, Project, ProviderAccount, StoredEvent } from "../../ipc/types";
+import { daemon } from "../../stores/daemon.svelte";
+import { applyStoredEvents, PROJECTED_TYPES } from "../../stores/projection";
+import { initialDaemonState, type Effect } from "../../stores/reducer";
+import { ui } from "../../stores/ui.svelte";
+import AgentMessageRow from "../canvas/AgentMessageRow.svelte";
+import OrcThread from "../canvas/OrcThread.svelte";
+import SubThreadDock from "../dock/SubThreadDock.svelte";
+import SubThreadView from "../dock/SubThreadView.svelte";
+import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
+import StatusBar from "../status/StatusBar.svelte";
+import ProvidersDashboard from "../views/ProvidersDashboard.svelte";
+
+let seqNo = 0;
+function storedEv(type: string, payload: Record<string, unknown>, tags: { key: string; value: string }[] = []): StoredEvent {
+  seqNo += 1;
+  return {
+    seq: String(seqNo),
+    event_id: `ev-stamp-${seqNo}`,
+    type,
+    schema_version: 1,
+    recorded_at: "2026-11-30T15:00:00Z",
+    correlation_id: `corr-${seqNo}`,
+    payload,
+    tags,
+  };
+}
+
+function makeProject(id = "shop", name = "shop-utils"): Project {
+  return {
+    id,
+    name,
+    scratch: false,
+    branch: "main",
+    pr: null,
+    status: "running",
+    currentTask: "Fix pageCount",
+    activeSubThreads: 0,
+    pendingDecisions: 0,
+    completed: false,
+  };
+}
+
+function makeAccount(id: string, provider: string, account: string, subscriptionCompany?: string): ProviderAccount {
+  return {
+    id,
+    provider,
+    account,
+    plan: "Max",
+    status: "standby",
+    ...(subscriptionCompany ? { subscriptionCompany } : {}),
+    live: { pct: 12, resetsAt: null, observedAt: null },
+    passive: { pct: null, resetsAt: null, observedAt: null },
+    planCap: null,
+    models: [],
+  };
+}
+
+function mockReducedMotion(reduce: boolean): void {
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: vi.fn((query: string) => ({
+      matches: query.includes("prefers-reduced-motion") ? reduce : false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
+
+function resetAll(): void {
+  seqNo = 0;
+  daemon.stop();
+  Object.assign(daemon.state, initialDaemonState());
+  daemon.approvals = [];
+  daemon.liveChildren = [];
+  daemon.connection.phase = "connected";
+  daemon.state.live = { state: "connected", daemon: null, reason: null };
+  tammaAi.reset();
+  ui.setDockPanel("threads");
+  ui.dockTab = null;
+  i18n.setExperimental([]);
+  i18n.setLocale("en");
+  mockReducedMotion(false);
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetAll();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  resetAll();
+});
+
+describe("Tam golden completion stamp", () => {
+  it("projects WORKFLOW.COMPLETION.CHECKED and shows the stamp ONLY on all_done", () => {
+    expect(PROJECTED_TYPES).toContain("WORKFLOW.COMPLETION.CHECKED");
+
+    daemon.state.projects = [makeProject("shop", "shop-utils")];
+    daemon.state.activeProjectId = "shop";
+
+    // No completion event yet -> no stamp.
+    const noEvent = render(OrcThread);
+    expect(screen.queryByTestId("tam-stamp")).toBeNull();
+    noEvent.unmount();
+
+    // all_done completion event -> stamp + summary + asked_items checklist.
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-done-1",
+            verdict: "all_done",
+            checks: [
+              { id: "tests", ok: true, reason: "8 of 8 tests passing" },
+              { id: "merge", ok: true, reason: "Merged into main" },
+            ],
+            asked_items: [
+              { text: "fix pageCount", done: true },
+              { text: "validate perPage", done: true },
+              { text: "exact error message", done: true },
+            ],
+            summary: "Merged into main · 8 of 8 tests passing",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "shop" }],
+        ),
+      ],
+      false,
+      [],
+    );
+
+    const allDone = render(OrcThread);
+    const card = screen.getByTestId("run-completion-card");
+    expect(within(card).getByTestId("tam-stamp")).toBeInTheDocument();
+    expect(card).toHaveTextContent("Merged into main · 8 of 8 tests passing");
+    expect(card).toHaveTextContent("You asked for: fix pageCount ✓ · validate perPage ✓ · exact error message ✓");
+    allDone.unmount();
+
+    // Partly finished / invalid / failed / cancelled / stopped verdicts NEVER show the stamp.
+    for (const [idx, payload] of [
+      {
+        workflow_id: "wf-partial",
+        verdict: "all_done",
+        checks: [{ id: "tests", ok: true, reason: "" }],
+        asked_items: [
+          { text: "fix pageCount", done: true },
+          { text: "validate perPage", done: false },
+        ],
+        summary: "Partly finished",
+        next_step: { label: "Continue", action: "continue" },
+      },
+      {
+        workflow_id: "wf-failed",
+        verdict: "failed",
+        checks: [{ id: "tests", ok: false, reason: "Build failed" }],
+        asked_items: [{ text: "fix pageCount", done: false }],
+        summary: "Build failed",
+        next_step: null,
+      },
+      {
+        workflow_id: "wf-cancelled",
+        verdict: "cancelled",
+        checks: [],
+        asked_items: [],
+        summary: "Cancelled",
+        next_step: null,
+      },
+      {
+        workflow_id: "wf-stopped",
+        verdict: "stopped",
+        checks: [],
+        asked_items: [],
+        summary: "Stopped",
+        next_step: null,
+      },
+    ].entries()) {
+      const pid = `proj-${idx}`;
+      daemon.state.projects = [makeProject(pid, pid)];
+      daemon.state.activeProjectId = pid;
+      applyStoredEvents(
+        daemon.state,
+        [storedEv("WORKFLOW.COMPLETION.CHECKED", payload, [{ key: "projectId", value: pid }])],
+        false,
+        [],
+      );
+      const view = render(OrcThread);
+      expect(screen.queryByTestId("tam-stamp"), `verdict ${String(payload.verdict)}`).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it("uses the exact same Arabic stamp art in English and Arabic with localized label and tooltip", async () => {
+    daemon.state.projects = [makeProject("shop", "shop-utils")];
+    daemon.state.activeProjectId = "shop";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-i18n",
+            verdict: "all_done",
+            checks: [{ id: "pr", ok: true, reason: "Pull request opened" }],
+            asked_items: [{ text: "fix pageCount", done: true }],
+            summary: "Pull request opened",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "shop" }],
+        ),
+      ],
+      false,
+      [],
+    );
+
+    render(OrcThread);
+    const stamp = screen.getByTestId("tam-stamp");
+    const img = within(stamp).getByTestId("tam-stamp-art") as HTMLImageElement;
+    const enSrc = img.getAttribute("src");
+    expect(enSrc).toBeTruthy();
+    expect(stamp).toHaveAttribute("aria-label", "Done");
+
+    await userEvent.hover(stamp);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Done");
+    await userEvent.unhover(stamp);
+
+    // Switch to Arabic: SAME stamp art, label and tooltip switch to "تمّ".
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    await waitFor(() => expect(stamp).toHaveAttribute("aria-label", "تمّ"));
+    expect(img.getAttribute("src")).toBe(enSrc);
+
+    await userEvent.hover(stamp);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("تمّ");
+  });
+
+  it("shows the tooltip on both hover and keyboard focus", async () => {
+    daemon.state.projects = [makeProject("shop", "shop-utils")];
+    daemon.state.activeProjectId = "shop";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-tip",
+            verdict: "all_done",
+            checks: [{ id: "tests", ok: true, reason: "ok" }],
+            asked_items: [{ text: "fix pageCount", done: true }],
+            summary: "Pull request opened",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "shop" }],
+        ),
+      ],
+      false,
+      [],
+    );
+
+    render(OrcThread);
+    const stamp = screen.getByTestId("tam-stamp");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    // Hover opens and unhover closes.
+    await userEvent.hover(stamp);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Done");
+    await userEvent.unhover(stamp);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    // Keyboard focus opens and blur closes.
+    fireEvent.focus(stamp);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Done");
+    fireEvent.blur(stamp);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("plays the stamp press animation once by default and stays static under prefers-reduced-motion", () => {
+    daemon.state.projects = [makeProject("shop", "shop-utils")];
+    daemon.state.activeProjectId = "shop";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-motion",
+            verdict: "all_done",
+            checks: [],
+            asked_items: [],
+            summary: "Pull request opened",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "shop" }],
+        ),
+      ],
+      false,
+      [],
+    );
+
+    mockReducedMotion(false);
+    const animated = render(OrcThread);
+    expect(screen.getByTestId("tam-stamp")).toHaveAttribute("data-motion", "animate");
+    animated.unmount();
+
+    mockReducedMotion(true);
+    render(OrcThread);
+    expect(screen.getByTestId("tam-stamp")).toHaveAttribute("data-motion", "static");
+  });
+
+  it("shows Not finished with reason and next_step button (and no stamp) on not_finished", () => {
+    daemon.state.projects = [makeProject("shop", "shop-utils")];
+    daemon.state.activeProjectId = "shop";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-unfinished",
+            verdict: "not_finished",
+            checks: [
+              { id: "tests", ok: false, reason: "2 pagination tests are still failing" },
+              { id: "review", ok: true, reason: "Approved" },
+            ],
+            asked_items: [
+              { text: "fix pageCount", done: true },
+              { text: "validate perPage", done: false },
+            ],
+            summary: "Tests did not pass yet",
+            next_step: { label: "Re-run tests", action: "rerun_tests" },
+          },
+          [{ key: "projectId", value: "shop" }],
+        ),
+      ],
+      false,
+      [],
+    );
+
+    render(OrcThread);
+    const card = screen.getByTestId("run-completion-card");
+    expect(within(card).queryByTestId("tam-stamp")).toBeNull();
+    expect(card).toHaveTextContent("Not finished: 2 pagination tests are still failing");
+    expect(within(card).getByRole("button", { name: "Re-run tests" })).toBeInTheDocument();
+  });
+
+  it("gives the dock lead agent a small stamp on all_done while sub-agents keep a simple checkmark", () => {
+    daemon.state.projects = [makeProject("shop", "shop-utils")];
+    daemon.state.activeProjectId = "shop";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv("SUBTHREAD.SPAWN.RECORDED", {
+          subThreadId: "wf-dock:lead",
+          projectId: "shop",
+          workflowId: "wf-dock",
+          agent: "tamma",
+          title: "Fix pageCount",
+          status: "done",
+          isLead: true,
+        }),
+        storedEv("SUBTHREAD.SPAWN.RECORDED", {
+          subThreadId: "wf-dock:coder",
+          projectId: "shop",
+          workflowId: "wf-dock",
+          parentThreadId: "wf-dock:lead",
+          agent: "coder",
+          title: "Edit pagination.ts",
+          status: "done",
+        }),
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-dock",
+            verdict: "all_done",
+            checks: [{ id: "tests", ok: true, reason: "All passing" }],
+            asked_items: [{ text: "fix pageCount", done: true }],
+            summary: "Merged into main · 8 of 8 tests passing",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "shop" }],
+        ),
+      ],
+      false,
+      [],
+    );
+
+    const lead = daemon.state.subThreads.find((s) => s.id === "wf-dock:lead")!;
+    const sub = daemon.state.subThreads.find((s) => s.id === "wf-dock:coder")!;
+
+    // Lead agent view shows stamp instead of the word "done".
+    const leadView = render(SubThreadView, { props: { sub: lead } });
+    expect(screen.getByTestId("tam-stamp")).toBeInTheDocument();
+    expect(screen.getByTestId("subthread-status")).not.toHaveTextContent(/\bdone\b/i);
+    leadView.unmount();
+
+    // Sub-agent view keeps a simple ✓ (no stamp).
+    const subView = render(SubThreadView, { props: { sub } });
+    expect(screen.queryByTestId("tam-stamp")).toBeNull();
+    expect(screen.getByTestId("subthread-status")).toHaveTextContent("✓");
+    subView.unmount();
+  });
+
+  it("gives Tamma AI runs the Done status and golden stamp on all_done, and never on non-all_done states", () => {
+    expect(runStatusKey("done")).toBe("tammaAi.run.status.done");
+    expect(isTerminalRunStatus("done")).toBe(true);
+    expect(i18n.t("tammaAi.run.status.done" as never)).toBe("Done");
+
+    tammaAi.status = {
+      mode: "paid_tamma_ai",
+      enabled: true,
+      workflowConsent: true,
+      brainUrl: "https://brain.tamma.dev",
+      deviceId: "dev-1",
+      thumbprint: "abcdef1234567890",
+      registered: true,
+      signedIn: true,
+      seatTier: "pro",
+      entitled: true,
+      authUrl: "https://desktop.tamma.dev",
+      activeLogin: null,
+      activeRuns: 0,
+    };
+    tammaAi.lastRun = {
+      runId: "run-ai-1",
+      parentRunId: null,
+      depth: 0,
+      workflowId: "feature.v1",
+      status: "done",
+      stageId: "verify",
+      errorCode: null,
+      children: [],
+    };
+    vi.spyOn(tammaAi, "refresh").mockResolvedValue(undefined);
+
+    // Without completion event -> Done chip but NO stamp.
+    const beforeEvent = render(TammaAiPanel);
+    expect(screen.getByTestId("tamma-ai-run-state")).toHaveTextContent("Done");
+    expect(screen.queryByTestId("tam-stamp")).toBeNull();
+    beforeEvent.unmount();
+
+    // With WORKFLOW.COMPLETION.CHECKED all_done -> Done status + stamp + summary + item list.
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv("WORKFLOW.COMPLETION.CHECKED", {
+          workflow_id: "run-ai-1",
+          verdict: "all_done",
+          checks: [{ id: "tests", ok: true, reason: "8 of 8 passing" }],
+          asked_items: [{ text: "fix pageCount", done: true }],
+          summary: "Pull request opened",
+          next_step: null,
+        }),
+      ],
+      false,
+      [],
+    );
+    const afterEvent = render(TammaAiPanel);
+    const statusCard = screen.getByTestId("tamma-ai-run-status");
+    expect(within(statusCard).getByTestId("tamma-ai-run-state")).toHaveTextContent("Done");
+    expect(within(statusCard).getByTestId("tam-stamp")).toBeInTheDocument();
+    expect(statusCard).toHaveTextContent("Pull request opened");
+    expect(statusCard).toHaveTextContent("You asked for: fix pageCount ✓");
+    afterEvent.unmount();
+
+    // Failed run NEVER gets the stamp.
+    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-2", status: "failed" };
+    const failedView = render(TammaAiPanel);
+    expect(screen.queryByTestId("tam-stamp")).toBeNull();
+    failedView.unmount();
+  });
+});
+
+describe("Status and account-switch wording cleanup", () => {
+  it("shows a one-line plain reason for dock errors without raw error codes and uses consistent capitalisation", () => {
+    daemon.state.projects = [makeProject("shop", "shop-utils")];
+    daemon.state.activeProjectId = "shop";
+    daemon.state.subThreads = [
+      {
+        id: "wf-1:implement",
+        projectId: "shop",
+        workflowId: "wf-1",
+        workflowStage: true,
+        agent: "implementer",
+        title: "Implement",
+        status: "error",
+        failure: {
+          code: "IMPLEMENT.TEST_COMMAND.MISSING",
+          message: "Set a test command for this project.\nExtra stack line",
+          details: {},
+        },
+        lines: [],
+      },
+      {
+        id: "wf-1:plan",
+        projectId: "shop",
+        workflowId: "wf-1",
+        workflowStage: true,
+        agent: "planner",
+        title: "Plan",
+        status: "running",
+        lines: [],
+      },
+    ];
+
+    const dock = render(SubThreadDock);
+    const tablist = screen.getByRole("tablist", { name: "Active sub-threads" });
+    const errReason = within(tablist).getByTestId("dock-error-reason");
+    expect(errReason).toHaveTextContent("Set a test command for this project.");
+    expect(errReason.textContent).not.toContain("IMPLEMENT.TEST_COMMAND.MISSING");
+    expect(errReason.textContent).not.toContain("Extra stack line");
+    // Dock status dots use Sentence case.
+    expect(within(tablist).getByRole("img", { name: "Working" })).toBeInTheDocument();
+    expect(within(tablist).getByRole("img", { name: "Error" })).toBeInTheDocument();
+    dock.unmount();
+
+    // Errored dock row without a structured failure still shows a plain one-line reason.
+    daemon.state.subThreads = [
+      {
+        id: "wf-1:bare-err",
+        projectId: "shop",
+        workflowId: "wf-1",
+        workflowStage: true,
+        agent: "implementer",
+        title: "Build",
+        status: "error",
+        lines: [],
+      },
+    ];
+    const bareDock = render(SubThreadDock);
+    const bareReason = within(screen.getByRole("tablist")).getByTestId("dock-error-reason");
+    expect(bareReason).toHaveTextContent("Step stopped with an error");
+    bareDock.unmount();
+
+    // Message statuses use consistent Sentence case.
+    const sent: AgentMessageSentItem = {
+      kind: "agent_sent",
+      id: "s-1",
+      fromThreadId: "a",
+      toThreadId: "b",
+      toThreadTitle: "Worker",
+      messageId: "m-1",
+      mode: "auto",
+      outcome: "queued",
+      at: 0,
+    };
+    const sentView = render(AgentMessageRow, { props: { item: sent } });
+    expect(screen.getByTestId("agent-outcome")).toHaveTextContent("Queued");
+    sentView.unmount();
+
+    const waitDone: AgentWaitItem = {
+      kind: "agent_wait",
+      id: "w-1",
+      fromThreadId: "a",
+      targetThreadId: "b",
+      targetThreadTitle: "Worker",
+      status: "finished",
+      at: 0,
+    };
+    const waitView = render(AgentMessageRow, { props: { item: waitDone } });
+    expect(screen.getByTestId("agent-wait-outcome")).toHaveTextContent("Done");
+    waitView.unmount();
+  });
+
+  it("shows 'Back on {account}' ONLY for switches between different companies, never same-company accounts", () => {
+    // Same company (two Anthropic Claude accounts): NEVER say "Back on".
+    daemon.state.accounts = [
+      makeAccount("claude-personal", "Claude", "Personal", "anthropic"),
+      makeAccount("claude-work", "Claude", "Work", "anthropic"),
+    ];
+    daemon.state.failover = [
+      { id: "fo-same", at: Date.now(), from: "claude-work", to: "claude-personal", reason: "recovered", task: "Fix pageCount" },
+    ];
+
+    const sameBar = render(StatusBar);
+    const indicator = screen.getByTestId("failover-indicator");
+    expect(indicator.getAttribute("aria-label") ?? "").not.toMatch(/Back on/);
+    expect(indicator.getAttribute("title") ?? "").not.toMatch(/Back on/);
+    expect(screen.queryByTestId("recovered-indicator")).toBeNull();
+    sameBar.unmount();
+
+    const sameDash = render(ProvidersDashboard);
+    expect(screen.getByTestId("recovery-indicator").textContent ?? "").not.toMatch(/Back on/);
+    sameDash.unmount();
+
+    // Same company via projection event: no "switched back" recovery notice.
+    const state = initialDaemonState();
+    const fx: Effect[] = [];
+    applyStoredEvents(
+      state,
+      [
+        storedEv("PROVIDER.QUOTA.UPDATED", { accountId: "claude-a", provider: "Claude", account: "Personal", vendor: "anthropic", billing: "subscription", status: "standby" }),
+        storedEv("PROVIDER.QUOTA.UPDATED", { accountId: "claude-b", provider: "Claude", account: "Work", vendor: "anthropic", billing: "subscription", status: "active" }),
+        storedEv("PROVIDER.QUOTA.RECOVERED", { accountId: "claude-a", switchedFrom: "claude-b", live: { pct: 5 } }),
+      ],
+      false,
+      fx,
+    );
+    expect(fx.some((e) => e.type === "notice" && /switched back|Back on/i.test(e.message))).toBe(false);
+
+    // Different companies (OpenAI -> Anthropic): DOES show "Back on".
+    daemon.state.accounts = [
+      makeAccount("claude-personal", "Claude", "Personal", "anthropic"),
+      makeAccount("codex-pro", "ChatGPT", "Pro", "openai"),
+    ];
+    daemon.state.failover = [
+      { id: "fo-cross", at: Date.now(), from: "codex-pro", to: "claude-personal", reason: "recovered", task: "Fix pageCount" },
+    ];
+
+    const diffBar = render(StatusBar);
+    const diffIndicator = screen.getByTestId("failover-indicator");
+    expect(diffIndicator.getAttribute("aria-label") ?? "").toMatch(/Back on/);
+    expect(screen.getByTestId("recovered-indicator")).toBeInTheDocument();
+    diffBar.unmount();
+
+    const diffDash = render(ProvidersDashboard);
+    expect(screen.getByTestId("recovery-indicator")).toHaveTextContent(/Back on Claude Personal/);
+    diffDash.unmount();
+  });
+});

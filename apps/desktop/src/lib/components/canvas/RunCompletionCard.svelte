@@ -1,0 +1,122 @@
+<!--
+  Final run card for `WORKFLOW.COMPLETION.CHECKED`.
+
+  - `all_done`: shows the golden "تمّ" stamp, summary, and the checklist of
+    asked items ("You asked for: ...").
+  - `not_finished` (or partly finished): never shows the stamp; shows
+    "Not finished: <reason>" and a button for `next_step.label`.
+-->
+<script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
+  import type { CompletionNextStep, RunCompletionItem } from "../../ipc/types";
+  import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
+  import { isCompletionAllDone, notFinishedReason } from "../../workflows/completion";
+  import Icon from "../primitives/Icon.svelte";
+  import TamStamp from "../primitives/TamStamp.svelte";
+
+  let {
+    completion,
+    compact = false,
+    onNextStep = undefined,
+  }: {
+    completion: RunCompletionItem;
+    compact?: boolean;
+    onNextStep?: (step: CompletionNextStep) => void | Promise<void>;
+  } = $props();
+
+  const allDone = $derived(isCompletionAllDone(completion));
+  const reason = $derived(notFinishedReason(completion));
+  const askedLine = $derived(
+    completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
+  );
+
+  let busy = $state(false);
+  let actionError = $state<string | null>(null);
+
+  async function handleNextStep(): Promise<void> {
+    const step = completion.nextStep;
+    if (!step || busy) return;
+    busy = true;
+    actionError = null;
+    try {
+      if (onNextStep) {
+        await onNextStep(step);
+        return;
+      }
+      if (step.action === "answer_decision") {
+        const pending =
+          daemon.pendingDecisions.find((d) => d.workflowId === completion.workflowId) ??
+          daemon.pendingDecisions.find((d) => completion.projectId && d.projectId === completion.projectId) ??
+          daemon.pendingDecisions[0];
+        if (pending) ui.focusDecision = pending.id;
+        ui.openRight("lawh");
+        return;
+      }
+      if (completion.projectId && daemon.state.activeProjectId !== completion.projectId) {
+        daemon.selectProject(completion.projectId);
+      }
+      await daemon.sendOrc(step.label, crypto.randomUUID());
+    } catch {
+      actionError = i18n.t("completion.nextStepError");
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<article
+  class="rounded-card border border-line bg-surface {compact ? 'p-2.5' : 'px-4 py-3.5'} text-xs"
+  data-testid="run-completion-card"
+  data-verdict={allDone ? "all_done" : "not_finished"}
+  data-workflow-id={completion.workflowId}
+>
+  <div class="flex items-start gap-3">
+    {#if allDone}
+      <TamStamp size={compact ? 34 : 44} />
+    {:else}
+      <Icon name="alert" size={16} class="mt-0.5 shrink-0 text-warn" />
+    {/if}
+
+    <div class="flex min-w-0 flex-1 flex-col gap-1.5">
+      {#if allDone}
+        {#if completion.summary}
+          <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-summary">
+            {completion.summary}
+          </p>
+        {/if}
+      {:else}
+        <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-not-finished">
+          {i18n.t("completion.notFinished", { reason })}
+        </p>
+        {#if completion.summary && completion.summary !== reason}
+          <p class="text-muted" data-testid="completion-summary">{completion.summary}</p>
+        {/if}
+      {/if}
+
+      {#if completion.askedItems.length > 0}
+        <p class="text-muted" data-testid="completion-asked-items">
+          {i18n.t("completion.askedFor")} {askedLine}
+        </p>
+      {/if}
+
+      {#if !allDone && completion.nextStep}
+        <div class="mt-1 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={busy}
+            onclick={() => void handleNextStep()}
+            data-testid="completion-next-step"
+            data-action={completion.nextStep.action}
+          >
+            {completion.nextStep.label}
+          </button>
+          {#if actionError}
+            <span class="text-2xs text-danger" role="alert">{actionError}</span>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  </div>
+</article>

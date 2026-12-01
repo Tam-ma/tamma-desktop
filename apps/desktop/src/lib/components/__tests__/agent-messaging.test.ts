@@ -257,7 +257,7 @@ describe("AgentMessageRow", () => {
     });
 
     const row = screen.getByTestId("agent-message-row");
-    expect(row).toHaveTextContent(/Sent to\s+UI worker\s*·\s*queued/);
+    expect(row).toHaveTextContent(/Sent to\s+UI worker\s*·\s*Queued/);
     await userEvent.click(screen.getByTestId("agent-target-link"));
     expect(opened).toEqual(["th-b"]);
     unmount();
@@ -269,7 +269,7 @@ describe("AgentMessageRow", () => {
       outcome: "steered",
     };
     render(AgentMessageRow, { props: { item: sentSteered } });
-    expect(screen.getByTestId("agent-message-row")).toHaveTextContent(/Sent to\s+UI worker\s*·\s*delivered right away/);
+    expect(screen.getByTestId("agent-message-row")).toHaveTextContent(/Sent to\s+UI worker\s*·\s*Delivered right away/);
   });
 
   it("renders `Waiting on <title>…` while waiting and resolved status once finished", () => {
@@ -288,7 +288,7 @@ describe("AgentMessageRow", () => {
 
     const timedOut: AgentWaitItem = { ...waitItem, status: "timed_out", timedOut: true, finishedAt: 5000 };
     render(AgentMessageRow, { props: { item: timedOut } });
-    expect(screen.getByTestId("agent-wait-outcome")).toHaveTextContent("timed out");
+    expect(screen.getByTestId("agent-wait-outcome")).toHaveTextContent("Timed out");
   });
 });
 

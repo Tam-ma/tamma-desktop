@@ -5,9 +5,11 @@
   - `Waiting on <thread title>…` while a wait runs (and resolved status once finished).
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import type { AgentMessageSentItem, AgentWaitItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { openThread } from "../../threads/navigate";
+  import { formatStatusLabel } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
 
   let {
@@ -30,7 +32,13 @@
     if (item.outcome === "queued" || item.outcome === "queue") return "queued";
     return item.outcome || (item.mode === "steer" ? "steered" : "queued");
   });
-  const outcomeText = $derived(outcomeLabel === "steered" ? "delivered right away" : outcomeLabel);
+  const outcomeText = $derived(
+    outcomeLabel === "steered"
+      ? i18n.t("message.status.delivered")
+      : outcomeLabel === "queued"
+        ? i18n.t("message.status.queued")
+        : formatStatusLabel(outcomeLabel),
+  );
   const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 </script>
 
@@ -88,7 +96,7 @@
           onclick={() => onOpenThread(targetThreadId)}
         >{resolvedTitle}</button>
         <span aria-hidden="true"> · </span>
-        <span class="font-medium text-warn" data-testid="agent-wait-outcome">timed out</span>
+        <span class="font-medium text-warn" data-testid="agent-wait-outcome">{i18n.t("message.status.timedOut")}</span>
       </span>
     {:else}
       <Icon name="checkCircle" size={12} class="text-ok" />
@@ -102,7 +110,7 @@
           onclick={() => onOpenThread(targetThreadId)}
         >{resolvedTitle}</button>
         <span aria-hidden="true"> · </span>
-        <span class="font-medium text-ok" data-testid="agent-wait-outcome">done</span>
+        <span class="font-medium text-ok" data-testid="agent-wait-outcome">{i18n.t("message.status.done")}</span>
       </span>
     {/if}
     <span class="shrink-0 text-2xs text-faint tabular-nums">{time(item.finishedAt ?? item.at)}</span>

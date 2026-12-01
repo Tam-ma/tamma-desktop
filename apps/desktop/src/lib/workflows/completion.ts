@@ -1,0 +1,89 @@
+/**
+ * Pure completion-check, dock-lead, plain-error and status-capitalisation
+ * helpers shared across conversation cards, dock rows, and Tamma AI runs.
+ */
+import { i18n } from "../i18n/i18n.svelte";
+import type { RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
+
+/**
+ * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
+ * `verdict === "all_done"` with no failing checks and no unfinished asked items.
+ */
+export function isCompletionAllDone(completion: RunCompletionItem | null | undefined): boolean {
+  if (!completion) return false;
+  if (completion.verdict !== "all_done") return false;
+  if (completion.checks.some((c) => !c.ok)) return false;
+  if (completion.askedItems.some((item) => !item.done)) return false;
+  return true;
+}
+
+/** Plain reason shown for `not_finished` runs. */
+export function notFinishedReason(completion: RunCompletionItem): string {
+  const failed = completion.checks.find((c) => !c.ok && c.reason.trim().length > 0);
+  if (failed) return failed.reason.trim();
+  const summary = completion.summary.trim();
+  if (summary.length > 0) return summary;
+  const anyReason = completion.checks.find((c) => c.reason.trim().length > 0);
+  if (anyReason) return anyReason.reason.trim();
+  return i18n.t("completion.defaultReason");
+}
+
+/** Identifies the run's lead agent in the dock vs delegated sub-agents. */
+export function isLeadSubThread(sub: SubThreadMeta, allSubs: readonly SubThreadMeta[] = []): boolean {
+  if (sub.isLead === true) return true;
+  if (sub.isLead === false) return false;
+  if (sub.parentThreadId) return false;
+  const agent = sub.agent.trim().toLowerCase();
+  if (agent === "lead" || agent === "orc" || agent === "tamma" || agent === "tamma ai") return true;
+  if (sub.workflowStage && sub.workflowId) {
+    const siblings = allSubs.filter((s) => s.workflowId === sub.workflowId && !s.parentThreadId);
+    if (siblings.some((s) => s.isLead === true)) return false;
+    return siblings.length > 0 && siblings[siblings.length - 1]?.id === sub.id;
+  }
+  return false;
+}
+
+/** True when a dock entry is the run's lead agent AND its run passed `all_done`. */
+export function isLeadAllDone(
+  sub: SubThreadMeta,
+  allSubs: readonly SubThreadMeta[],
+  completions: Readonly<Record<string, RunCompletionItem>>,
+): boolean {
+  if (sub.status !== "done" || !sub.workflowId) return false;
+  if (!isCompletionAllDone(completions[sub.workflowId])) return false;
+  return isLeadSubThread(sub, allSubs);
+}
+
+/** One-line plain reason for an errored dock row (never shows raw error codes or stack lines). */
+export function plainDockErrorReason(sub: Pick<SubThreadMeta, "failure"> | string | null | undefined): string {
+  const raw = typeof sub === "string" ? sub : sub?.failure?.message;
+  if (raw) {
+    const firstLine = raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0);
+    if (firstLine) return firstLine;
+  }
+  return i18n.t("dock.error.fallback");
+}
+
+/** Sentence-case status label for dock tabs and headers. */
+export function dockStatusLabel(status: SubThreadStatus): string {
+  switch (status) {
+    case "running":
+      return i18n.t("dock.status.working");
+    case "waiting":
+      return i18n.t("dock.status.waiting");
+    case "error":
+      return i18n.t("dock.status.error");
+    case "done":
+      return i18n.t("dock.status.done");
+  }
+}
+
+/** Consistent Sentence-case label for raw daemon/thread work states (e.g. `waiting_for_children` → `Waiting for children`). */
+export function formatStatusLabel(raw: string): string {
+  const normalized = raw.trim().replace(/_/g, " ");
+  if (!normalized) return "";
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}

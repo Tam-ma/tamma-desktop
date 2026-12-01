@@ -8,9 +8,12 @@
   import { obj } from "../../ipc/daemon-ops";
   import { untrack } from "svelte";
   import { actionsFor, flatten, normalizeTree, panels, rootsOf, type ThreadNode } from "../../threads/tree";
+  import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { dockStatusLabel, formatStatusLabel, isCompletionAllDone, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
+  import TamStamp from "../primitives/TamStamp.svelte";
 
   let roots = $state<{ id: string; title: string; projectId: string }[]>([]);
   let rootId = $state<string | null>(null);
@@ -139,7 +142,17 @@
             <span class="text-2xs text-faint">{r.node.role}</span>
             {#if r.node.workspaceMode === "worktree"}<span class="chip !h-5 font-mono text-2xs" title={r.node.branch ?? "worktree"}><Icon name="branch" size={10} />worktree</span>{/if}
             {#if r.node.provider}<span class="chip !h-5 text-2xs" title={r.node.model ?? ""}>{r.node.provider}</span>{/if}
-            <span class="w-24 truncate text-right text-2xs {stateTone(r.node.workState)}">{r.node.workState.replace(/_/g, " ")}</span>
+            <span class="flex w-28 items-center justify-end truncate text-right text-2xs {stateTone(r.node.workState)}">
+              {#if r.node.workState === "completed" && r.depth === 0 && isCompletionAllDone(daemon.state.completions[r.node.id])}
+                <TamStamp size={16} />
+              {:else if r.node.workState === "completed" && r.depth > 0}
+                <span class="text-ok" aria-label={i18n.t("dock.status.done")} data-testid="dock-subagent-done">✓</span>
+              {:else if r.node.workState === "failed" && r.node.lastError}
+                <span class="truncate" title={plainDockErrorReason(r.node.lastError)}>{plainDockErrorReason(r.node.lastError)}</span>
+              {:else}
+                {formatStatusLabel(r.node.workState)}
+              {/if}
+            </span>
             <span class="flex gap-0.5">
               <button type="button" class="icon-btn !size-6" disabled={!a.fork} aria-label="Fork {r.node.title}" title="Fork" onclick={() => (forkFor = forkFor === r.node.id ? null : r.node.id)}><Icon name="fork" size={13} /></button>
               <button type="button" class="icon-btn !size-6" disabled={!a.mergeBack} aria-label="Merge back {r.node.title}" title="Merge back into parent" onclick={() => void act(`Merged ${r.node.title} back`, { op: "thread_merge_back", thread_id: r.node.id })}><Icon name="merge" size={13} /></button>
@@ -158,7 +171,23 @@
         </li>
       {/each}
       {#each daemon.projectSubThreads.filter(s => s.workflowStage) as sub (sub.id)}
-        <li class="px-3 py-1 text-xs"><button onclick={() => {ui.dockTab = sub.id; ui.setDockPanel("threads");}}>{sub.title} · {sub.status}</button></li>
+        <li class="px-3 py-1 text-xs">
+          <button type="button" class="inline-flex items-center gap-1.5" onclick={() => {ui.dockTab = sub.id; ui.setDockPanel("threads");}}>
+            <span>{sub.title}</span>
+            <span aria-hidden="true">·</span>
+            {#if sub.status === "done"}
+              {#if isLeadAllDone(sub, daemon.projectSubThreads, daemon.state.completions)}
+                <TamStamp size={15} animate={false} interactive={false} />
+              {:else}
+                <span class="text-ok" aria-label={i18n.t("dock.status.done")}>✓</span>
+              {/if}
+            {:else if sub.status === "error"}
+              <span class="max-w-48 truncate text-danger">{plainDockErrorReason(sub)}</span>
+            {:else}
+              <span>{dockStatusLabel(sub.status)}</span>
+            {/if}
+          </button>
+        </li>
       {/each}
       {#if !rows.length && !daemon.projectSubThreads.some(s => s.workflowStage)}
         <li class="px-3 py-6 text-center text-xs text-faint">{error ? "" : "No threads yet."}</li>
@@ -176,7 +205,7 @@
               <tr>
                 <td class="py-0.5">{c.provider}</td>
                 <td class="truncate py-0.5 font-mono text-2xs text-faint">{c.model}</td>
-                <td class="py-0.5 text-right {stateTone(c.status)}">{c.status.replace(/_/g, " ")}</td>
+                <td class="py-0.5 text-right {stateTone(c.status)}">{formatStatusLabel(c.status)}</td>
               </tr>
             {/each}
           </tbody>

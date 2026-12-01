@@ -368,6 +368,7 @@ export const ar: Record<MessageKey, string> = {
   "switcher.kind.manual": "يدوي",
   "switcher.kind.automatic": "تلقائي",
   "switcher.kind.recovered": "عودة تلقائية",
+  "switcher.sameCompanySwitch": "تم تبديل الحساب",
 
   "handoff.title": "تسليم السياق",
   "handoff.description": "ما سيسلّمه Tamma إلى {target}. تبقى معرّفات الجلسات الأصلية خاصة.",
@@ -640,6 +641,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.run.status.running": "قيد التشغيل",
   "tammaAi.run.status.awaiting_children": "بانتظار مسارات العمل الفرعية",
   "tammaAi.run.status.completed": "مكتمل",
+  "tammaAi.run.status.done": "تمّ",
   "tammaAi.run.status.escalated": "يحتاج إلى قرارك",
   "tammaAi.run.status.halted": "متوقف",
   "tammaAi.run.status.retired": "تم إيقاف مسار العمل",
@@ -765,4 +767,21 @@ export const ar: Record<MessageKey, string> = {
   "decision.confirmDestructive": "هل تؤكد {label}؟",
   "decision.confirmAction": "تأكيد",
   "review.reviewerFallback": "المراجع",
+
+  "stamp.done": "تمّ",
+  "completion.askedFor": "طلبت:",
+  "completion.notFinished": "غير مكتمل: {reason}",
+  "completion.defaultReason": "لا تزال بعض البنود بحاجة إلى عمل.",
+  "completion.nextStepError": "تعذّر تنفيذ الخطوة التالية. حاول مجددًا.",
+
+  "dock.status.working": "يعمل",
+  "dock.status.waiting": "بانتظارك",
+  "dock.status.error": "خطأ",
+  "dock.status.done": "مكتمل",
+  "dock.error.fallback": "توقّفت الخطوة بسبب خطأ",
+
+  "message.status.queued": "في الانتظار",
+  "message.status.delivered": "تم التسليم فورًا",
+  "message.status.timedOut": "انتهت المهلة",
+  "message.status.done": "مكتمل",
 };

@@ -677,9 +677,9 @@ export function simulateRouting(
 }
 
 export const FAILOVER_REASON_LABEL: Record<FailoverReason, string> = {
-  preemptive: "usage threshold reached",
-  exhausted: "reached its limit",
-  recovered: "limit reset · switched back",
-  manual: "manual switch",
-  error: "provider error",
+  preemptive: "Usage threshold reached",
+  exhausted: "Reached its limit",
+  recovered: "Limit reset · switched back",
+  manual: "Manual switch",
+  error: "Provider error",
 };
