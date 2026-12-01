@@ -139,7 +139,7 @@ pub struct IssueContext {
     pub summary: String,
     #[serde(default)]
     pub labels: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub language: Option<String>,
 }
 
@@ -305,8 +305,54 @@ pub struct DocumentSummary {
     /// Lowercase hex SHA-256 of the artifact bytes.
     pub sha256: String,
     pub byte_len: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "unknown_document_label")]
     pub summary: String,
+}
+
+/// Only locally defined labels and reason codes may be serialized, including
+/// when a caller constructs an evaluation directly instead of using the driver.
+fn unknown_document_label(label: &str) -> bool {
+    !matches!(
+        label,
+        "planning result"
+            | "implementation result"
+            | "review result"
+            | "verification result"
+            | "step result"
+    )
+}
+
+pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
+    match value {
+        "cancelled"
+        | "governance.denied"
+        | "provider_turn.no_provider_hub"
+        | "provider_turn.failed"
+        | "provider_turn.no_route"
+        | "provider_turn.restrictions_unenforced"
+        | "provider_turn.invalid_turn_budget"
+        | "provider_turn.invalid_tool_allowlist"
+        | "verify_gate.no_workspace"
+        | "verify_gate.unknown_check"
+        | "verify_gate.cancelled"
+        | "git_action.requires_approval"
+        | "git_action.no_workspace"
+        | "git_action.failed"
+        | "mcp_tool.not_approved"
+        | "git_action.no_executor"
+        | "verify_gate.no_executor"
+        | "provider_turn.no_executor"
+        | "mcp_tool.no_executor"
+        | "step.failed" => Some(value),
+        _ => None,
+    }
+}
+
+fn omit_notes(notes: &Option<String>) -> bool {
+    notes.as_deref().is_none_or(|s| {
+        s.len() > limits::MAX_NOTES_CHARS
+            || !s.split("; ").all(|code| receipt_reason(code).is_some())
+    })
 }
 
 /// Compact outcome report for the step that was just executed.
@@ -321,7 +367,7 @@ pub struct StepReceipt {
     pub lint_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_approved: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "omit_notes")]
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_summaries: Vec<ChildRunSummary>,
@@ -501,7 +547,7 @@ pub struct EvaluateResponse {
 pub struct ModelOffer {
     pub model_id: String,
     pub tier: ModelTier,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub cost_weight: Option<f32>,
 }
 
@@ -530,7 +576,7 @@ pub struct OrcDecideRequest {
     pub run_token: String,
     #[serde(default)]
     pub providers: Vec<ProviderOffer>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub budget: Option<BudgetHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_provider: Option<String>,
@@ -638,6 +684,24 @@ pub struct ApiErrorBody {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn evaluation_omits_free_text_from_receipt_metadata() {
+        let marker = "synthetic-provider-output";
+        let req: EvaluateRequest = serde_json::from_value(json!({
+            "run_token": "test-token", "kind": "gate", "autonomy": "guided",
+            "issue": {"title":"request", "language":marker},
+            "receipt": {"status":"blocked", "notes":marker, "documents":[
+                {"kind":"plan","sha256":"a".repeat(64),"byte_len":20,"summary":marker}
+            ]}
+        }))
+        .unwrap();
+        let body = serde_json::to_value(req).unwrap();
+        assert!(!body.to_string().contains(marker));
+        assert!(body["issue"].get("language").is_none());
+        assert!(body["receipt"].get("notes").is_none());
+        assert!(body["receipt"]["documents"][0].get("summary").is_none());
+    }
 
     #[test]
     fn error_codes_round_trip_their_wire_spelling() {

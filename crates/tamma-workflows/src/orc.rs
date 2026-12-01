@@ -196,6 +196,25 @@ struct SteerParams {
     command_id: Option<String>,
 }
 
+fn cloud_playbook(request: &str) -> &'static str {
+    let words: Vec<_> = request
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .collect();
+    if words.iter().any(|s| s == "parallel") {
+        "parallel-feature"
+    } else if words.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "bug" | "fix" | "bugfix" | "regression" | "crash"
+        )
+    }) {
+        "bugfix-fast"
+    } else {
+        "issue-to-pr"
+    }
+}
+
 fn bounded_text(text: &str) -> Result<String> {
     if text.trim().is_empty() {
         return Err(WorkflowError::invalid("`text` must not be empty"));
@@ -668,6 +687,8 @@ impl Workflows {
         orc_id: &str,
         project: &str,
         call: &ToolCall,
+        chat: &ChatRequest,
+        cloud_enabled: bool,
         root: Option<&(String, String)>,
     ) -> Value {
         let Some((name, action, _, _)) = TOOLS.iter().find(|(n, ..)| *n == call.tool) else {
@@ -687,10 +708,15 @@ impl Workflows {
         if decision == Decision::Human && *name != "workflow.start" {
             return json!({"tool": name, "status": "approval_required", "action_key": action});
         }
-        let args = if call.args.is_object() {
+        let mut args = if call.args.is_object() {
             call.args.clone()
         } else {
             json!({})
+        };
+        let playbook = if cloud_enabled && *name == "workflow.start" {
+            args.as_object_mut().and_then(|o| o.remove("playbook"))
+        } else {
+            None
         };
         let result = match *name {
             "workflow.list" => self.workflow_list(args),
@@ -711,6 +737,34 @@ impl Workflows {
                         Ok(allowed) => allowed,
                         Err(e) => return json!({"tool":name,"status":"failed","reason":e.message}),
                     };
+                    if args["definition_id"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("tamma-ai."))
+                    {
+                        return json!({"tool":name,"status":"failed","reason":"Select a local workflow definition."});
+                    }
+                    if cloud_enabled {
+                        if let Some(Err(e)) =
+                            self.cloud.get().map(|c| c.validate_request(&chat.text))
+                        {
+                            return json!({"tool":name,"status":"failed","reason":e.message});
+                        }
+                        let dry_run = args.get("dry_run").cloned();
+                        let playbook = match playbook.as_ref().and_then(Value::as_str) {
+                            Some(id @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) => id,
+                            _ => cloud_playbook(&chat.text),
+                        };
+                        // Rebuild from trusted chat text. Model-generated briefs, commands,
+                        // history and paths must never become the remote issue.
+                        args = json!({"definition_id":format!("tamma-ai.{playbook}"), "project_id":project,
+                                "brief":chat.text, "wait":false});
+                        if let Some(value) = dry_run {
+                            args["dry_run"] = value;
+                        }
+                        if let Some((_, path)) = root {
+                            args["repo_path"] = json!(path);
+                        }
+                    }
                     if decision == Decision::Automated && can_start {
                         self.start_with_approved_lint(args, &principal)
                     } else {
@@ -755,7 +809,12 @@ impl Workflows {
             _ => Err(WorkflowError::invalid("unsupported tool")),
         };
         match result {
-            Ok(v) => json!({"tool": name, "status": "completed", "result": v}),
+            Ok(v) => {
+                let playbook = v["definition_id"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("tamma-ai."));
+                json!({"tool": name, "status": "completed", "flow_title":playbook, "result": v})
+            }
             Err(e) => json!({"tool": name, "status": "failed", "reason": e.message}),
         }
     }
@@ -780,10 +839,13 @@ impl Workflows {
             Ok(serde_json::from_str(&body)?)
         })?;
         let result = self.start_with_approved_lint(args, principal)?;
+        let playbook = result["definition_id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("tamma-ai."));
         self.tx(|tx| {
             let changed = tx.execute("UPDATE orc_messages SET state='approved' WHERE message_id=?1 AND state='recorded'", [id])?;
             if changed == 1 {
-                ev("ORC.TOOL.COMPLETED",json!({"projectId":project,"tool":"workflow.start","proposalId":id,"workflowId":result["workflow_id"]}))
+                ev("ORC.TOOL.COMPLETED",json!({"projectId":project,"tool":"workflow.start","proposalId":id,"flowTitle":playbook,"workflowId":result["workflow_id"]}))
                     .tag("projectId",project).emit(tx)?;
             }
             Ok(())
@@ -856,12 +918,21 @@ impl Workflows {
             return Ok(previous);
         }
         let hint = intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id);
-        let (prompt, approval_policy) = self.orc_prompt(
+        let cloud_enabled = self
+            .cloud
+            .get()
+            .map(|c| c.enabled())
+            .transpose()?
+            .unwrap_or(false);
+        let (mut prompt, approval_policy) = self.orc_prompt(
             &project,
             &text,
             root.as_ref(),
             hint.unwrap_or(intent::FlowHint::Baseline),
         )?;
+        if cloud_enabled {
+            prompt.push_str("\nPlanning uses Tamma AI. When calling workflow.start include a playbook argument: issue-to-pr for ordinary work, bugfix-fast for a focused repair, or parallel-feature for independent feature tasks. Keep the normal approval rules.");
+        }
         let mut req = ChatRequest {
             approval_policy,
             cwd: root
@@ -936,7 +1007,7 @@ impl Workflows {
                     }) {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else {
-                    self.orc_tool(&orc_id, &project, call, root.as_ref())
+                    self.orc_tool(&orc_id, &project, call, &req, cloud_enabled, root.as_ref())
                 };
                 req.prompt.push_str(&format!(
                     "Tool request: {}\nResult: {}\n",

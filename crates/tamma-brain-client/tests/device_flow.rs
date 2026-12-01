@@ -58,6 +58,7 @@ async fn rig(opts: MockAuthOptions, paid: bool) -> Rig {
         max: Duration::from_millis(20),
     };
     let svc = BrainService::open(cfg, Arc::new(Pass)).unwrap();
+    svc.accept_workflow_consent().unwrap();
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(paid),
         brain_url: Some(brain.url()),

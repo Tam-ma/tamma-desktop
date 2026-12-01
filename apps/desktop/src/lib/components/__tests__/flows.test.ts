@@ -37,11 +37,15 @@ describe("Global views & interactive panes", () => {
     await renderShell();
     daemon.state.threads["tamma-desktop"] = [];
     let finish!: () => void;
-    vi.spyOn(daemon, "request").mockImplementation(() => new Promise(resolve => { finish = () => resolve({reply:"Working on it."}); }));
+    const request = daemon.request.bind(daemon);
+    vi.spyOn(daemon, "request").mockImplementation((method, params) =>
+      params && "op" in params && params.op.op === "brain_status"
+        ? request(method, params)
+        : new Promise(resolve => { finish = () => resolve({reply:"Working on it."}); }));
     const box = screen.getByRole("textbox", {name:"Message Tamma"});
     await fireEvent.input(box, {target:{value:"Fix pageCount"}});
     await fireEvent.click(screen.getByRole("button", {name:"Send"}));
-    expect(box).toHaveValue("");
+    await waitFor(() => expect(box).toHaveValue(""));
     expect(await screen.findByText("Fix pageCount")).toBeVisible();
     daemon.chatStreams["tamma-desktop"] = {turn:"one",after:1,text:"Working"};
     expect(await screen.findByText("Working")).toBeVisible();

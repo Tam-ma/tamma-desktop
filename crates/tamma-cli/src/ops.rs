@@ -1560,7 +1560,7 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 title,
                 summary,
                 labels,
-                language,
+                language: _,
                 wait,
             } => {
                 let mut issue = json!({"title": title});
@@ -1569,9 +1569,6 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 }
                 if !labels.is_empty() {
                     issue["labels"] = json!(labels);
-                }
-                if let Some(l) = language {
-                    issue["language"] = json!(l);
                 }
                 let v = s
                     .client

@@ -2726,10 +2726,9 @@ impl ProviderHub {
         let mut usable = false;
         for inst in &instances {
             let enforces = self.context(inst).is_ok_and(|ctx| {
-                self.factory
-                    .driver(inst)
-                    .capabilities(&ctx)
-                    .satisfies(spec.allowed_tools.as_deref(), spec.max_turns)
+                let caps = self.factory.driver(inst).capabilities(&ctx);
+                (!spec.ephemeral || caps.cancellation)
+                    && caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns)
             });
             if !enforces {
                 unenforcing.insert(inst.instance_id.fold_key());

@@ -148,6 +148,7 @@ export type DaemonOp =
   // Wave 14C Tamma AI. The seat credential never crosses the WebView, and runs take a
   // server-side `workflow_id` plus issue fields only — never a workflow definition.
   | { op: "brain_status" }
+  | { op: "brain_workflow_consent" }
   | { op: "brain_configure"; tamma_ai_enabled?: boolean }
   | { op: "brain_device_register"; label?: string }
   | { op: "brain_device_revoke"; device_id?: string }

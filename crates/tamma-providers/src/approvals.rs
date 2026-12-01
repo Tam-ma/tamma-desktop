@@ -18,9 +18,11 @@ pub struct ReadPolicy {
 
 impl ReadPolicy {
     pub(crate) fn allows(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        if self.dial < 75 {
-            return false;
-        }
+        self.dial >= 75 && self.in_scope(root, req)
+    }
+
+    /// Path and command bounds, independent of the human or policy granting approval.
+    pub fn in_scope(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let Some(root) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
             return false;
         };
