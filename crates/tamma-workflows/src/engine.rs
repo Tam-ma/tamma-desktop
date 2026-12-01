@@ -67,6 +67,24 @@ fn cleanup_error(err: &tamma_git::GitError, row: &tamma_git::WorktreeRecord) -> 
     tamma_core::redact::sanitize(&text, 512)
 }
 
+/// Sets one field of the run's `escalation` object, keeping the rest.
+fn set_escalation_field(tx: &Connection, wf: &WorkflowRow, key: &str, value: Value) -> Result<()> {
+    let mut escalation = wf
+        .escalation
+        .as_ref()
+        .and_then(|e| e.as_object().cloned())
+        .unwrap_or_default();
+    escalation.insert(key.to_owned(), value);
+    tx.execute(
+        "UPDATE workflows SET escalation = ?2 WHERE workflow_id = ?1",
+        params![
+            wf.workflow_id,
+            serde_json::to_string(&Value::Object(escalation))?
+        ],
+    )?;
+    Ok(())
+}
+
 fn workflow_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
@@ -973,21 +991,23 @@ impl Workflows {
 
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
     /// so stale responses can never resume it. The run's worktree is then cleaned up like a
-    /// failed run's (checkpoint first); cancelling again is a no-op.
+    /// failed run's (checkpoint first). Cancelling again is a no-op: a replayed receipt or an
+    /// already cancelled run cancels and cleans up nothing twice.
     pub fn workflow_cancel(&self, raw: Value, principal: &str) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
         let normalized = json!({"workflow_id": p.workflow_id, "reason": p.reason});
         let mut cloud_id = None;
-        let result = self.tx(|tx| {
+        // The response and whether this call performed the cancel.
+        let (result, performed) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "workflow.cancel", cid, &normalized)? {
-                    return Ok(previous);
+                    return Ok((previous, false));
                 }
             }
             let wf = load_workflow(tx, &p.workflow_id)?;
             if wf.status == "cancelled" {
-                return Ok(json!({"workflow_id": wf.workflow_id, "status": "cancelled", "tasks_cancelled": 0}));
+                return Ok((json!({"workflow_id": wf.workflow_id, "status": "cancelled", "tasks_cancelled": 0}), false));
             }
             if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated" | "failed") {
                 return Err(WorkflowError::conflict(format!("workflow {} is already {}", wf.workflow_id, wf.status))
@@ -1015,13 +1035,16 @@ impl Workflows {
                 let (digest, _) = receipt_lookup(tx, "workflow.cancel", cid, &normalized)?;
                 receipt_store(tx, "workflow.cancel", cid, &digest, &response)?;
             }
-            Ok(response)
+            Ok((response, true))
         })?;
+        if !performed {
+            return Ok(result);
+        }
         if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
             cloud.cancel(&id)?;
         }
         self.cfg.ports.agent.cancel(&p.workflow_id);
-        self.cancel_cleanup(&p.workflow_id)?;
+        self.cancel_cleanup(&p.workflow_id);
         Ok(result)
     }
 
@@ -1559,9 +1582,10 @@ impl Workflows {
 
     /// Cleans up a cancelled run the way a failed run is archived: capture a viewable
     /// checkpoint, then remove the checkout. Only the worktree registered for this run is
-    /// touched; its branch is kept when it was pushed or has a pull request. Repeating the
-    /// cleanup is safe, and a checkout that is already gone is nothing to do.
-    fn cancel_cleanup(&self, workflow_id: &str) -> Result<()> {
+    /// touched; its branch is kept when it was pushed, has a pull request, or could not be
+    /// checked. The cancel is already committed, so nothing here can fail it: whatever could
+    /// not be done stays in place and the run history records why.
+    fn cancel_cleanup(&self, workflow_id: &str) {
         let row = self
             .cfg
             .ports
@@ -1573,27 +1597,25 @@ impl Workflows {
             return self
                 .record_cancel_cleanup(workflow_id, json!({"outcome": "nothing_to_remove"}));
         };
-        let kept = self.branch_keep_reason(ws, workflow_id, &row)?;
+        let kept = self.branch_keep_reason(ws, workflow_id, &row);
         let mut summary = json!({"worktree_id": row.worktree_id, "branch": row.branch});
         let cp = match ws.capture_failed(&row.worktree_id) {
-            Ok(cp) => Ok(cp),
+            Ok(cp) => cp,
             // A checkout removed behind the runtime's back has nothing left to capture.
             Err(_) if !row.worktree_path.exists() => {
-                Err("the worktree directory is already gone".to_owned())
+                return self.record_kept_checkout(
+                    workflow_id,
+                    summary,
+                    "the worktree directory is already gone".into(),
+                );
             }
-            Err(err) => Err(cleanup_error(&err, &row)),
-        };
-        let cp = match cp {
-            Ok(cp) => cp,
-            Err(error) => {
-                summary["outcome"] = json!("kept");
-                summary["error"] = json!(error);
-                return self.record_cancel_cleanup(workflow_id, summary);
+            Err(err) => {
+                return self.record_kept_checkout(workflow_id, summary, cleanup_error(&err, &row))
             }
         };
         // Commit the checkpoint before removing anything: an interrupted cleanup can leave
         // a checkout, but cannot lose the work.
-        self.tx(|tx| {
+        let recorded = self.tx(|tx| {
             let wf = load_workflow(tx, workflow_id)?;
             let mut payload = cp.event_payload();
             payload["label"] = json!("Cancelled run");
@@ -1603,15 +1625,12 @@ impl Workflows {
                 .tag("projectId", &wf.project_id)
                 .tag("workflowId", &wf.workflow_id)
                 .emit(tx)?;
-            tx.execute(
-                "UPDATE workflows SET escalation = ?2 WHERE workflow_id = ?1",
-                params![
-                    workflow_id,
-                    serde_json::to_string(&json!({"checkpoint_id": cp.checkpoint_id}))?
-                ],
-            )?;
-            Ok(())
-        })?;
+            set_escalation_field(tx, &wf, "checkpoint_id", json!(cp.checkpoint_id))
+        });
+        if let Err(err) = recorded {
+            tracing::error!(error = %err, workflow_id, "cancelled run checkpoint was not recorded");
+            return;
+        }
         summary["checkpoint_id"] = json!(cp.checkpoint_id);
         match ws.remove_failed(&cp, kept.is_some()) {
             Ok(_) => {
@@ -1621,34 +1640,47 @@ impl Workflows {
                 }
             }
             Err(err) => {
-                summary["outcome"] = json!("kept");
-                summary["error"] = json!(cleanup_error(&err, &row));
+                return self.record_kept_checkout(workflow_id, summary, cleanup_error(&err, &row))
             }
         }
         self.record_cancel_cleanup(workflow_id, summary)
     }
 
+    /// Nothing could be removed: record why and leave everything in place.
+    fn record_kept_checkout(&self, workflow_id: &str, mut summary: Value, error: String) {
+        summary["outcome"] = json!("kept");
+        summary["error"] = json!(error);
+        self.record_cancel_cleanup(workflow_id, summary);
+    }
+
     /// Why a cancelled run's branch must be kept: a push or pull request was dispatched for
-    /// it (even one whose outcome was never recorded), or git shows it on a remote.
+    /// it (even one whose outcome was never recorded), git shows it on a remote, or neither
+    /// could be checked. A branch is only ever deleted when all of them say it is unpublished.
     fn branch_keep_reason(
         &self,
         ws: &tamma_git::Workspace,
         workflow_id: &str,
         row: &tamma_git::WorktreeRecord,
-    ) -> Result<Option<&'static str>> {
-        if row.branch.is_none() {
-            return Ok(None);
-        }
-        let effects: Vec<(String, Option<String>)> = self.read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT action_key, result FROM effects
-                 WHERE workflow_id = ?1 AND action_key IN ('effect:git.push', 'effect:forge.pr.create')",
-            )?;
-            let rows = stmt
-                .query_map([workflow_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(rows)
-        })?;
+    ) -> Option<&'static str> {
+        row.branch.as_deref()?;
+        let effects: Option<Vec<(String, Option<String>)>> = self
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT action_key, result FROM effects
+                     WHERE workflow_id = ?1 AND action_key IN ('effect:git.push', 'effect:forge.pr.create')",
+                )?;
+                let rows = stmt
+                    .query_map([workflow_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .inspect_err(|err| {
+                tracing::warn!(error = %err, "could not read the run's effects; keeping its branch")
+            })
+            .ok();
+        let Some(effects) = effects else {
+            return Some("unverified");
+        };
         let published = |key: &str| {
             effects.iter().any(|(action, result)| {
                 action == key
@@ -1659,20 +1691,27 @@ impl Workflows {
             })
         };
         if published("effect:forge.pr.create") {
-            return Ok(Some("pull_request"));
+            return Some("pull_request");
         }
-        if published("effect:git.push")
-            || ws
-                .branch_pushed(row)
-                .map_err(|e| WorkflowError::conflict(e.to_string()))?
-        {
-            return Ok(Some("pushed"));
+        if published("effect:git.push") {
+            return Some("pushed");
         }
-        Ok(None)
+        let on_remote = self.cfg.faults.hit("cancel.remote_check").and_then(|()| {
+            ws.branch_pushed(row)
+                .map_err(|e| WorkflowError::conflict(e.to_string()))
+        });
+        match on_remote {
+            Ok(true) => Some("pushed"),
+            Ok(false) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not check whether the run branch was pushed; keeping it");
+                Some("unverified")
+            }
+        }
     }
 
     /// Records the cleanup result in the run history (metadata only) and on the run itself.
-    fn record_cancel_cleanup(&self, workflow_id: &str, summary: Value) -> Result<()> {
+    fn record_cancel_cleanup(&self, workflow_id: &str, summary: Value) {
         let branch = summary["branch"]
             .as_str()
             .map(|b| b.trim_start_matches("refs/heads/"))
@@ -1682,8 +1721,11 @@ impl Workflows {
                 Some("pull_request") => format!(
                     "Removed the run's worktree. Branch {branch} was kept because it has an open pull request."
                 ),
-                Some(_) => format!(
+                Some("pushed") => format!(
                     "Removed the run's worktree. Branch {branch} was kept because it was pushed."
+                ),
+                Some(_) => format!(
+                    "Removed the run's worktree. Branch {branch} was kept because the remote could not be checked."
                 ),
                 None => "Removed the run's worktree and branch.".to_owned(),
             },
@@ -1693,23 +1735,13 @@ impl Workflows {
             ),
             _ => "Nothing to clean up.".to_owned(),
         };
-        self.tx(|tx| {
+        let recorded = self.tx(|tx| {
             let wf = load_workflow(tx, workflow_id)?;
-            let mut escalation = wf
-                .escalation
-                .as_ref()
-                .and_then(|e| e.as_object().cloned())
-                .unwrap_or_default();
-            escalation.insert(
-                "cleanup".into(),
+            set_escalation_field(
+                tx,
+                &wf,
+                "cleanup",
                 json!({"outcome": summary["outcome"], "message": message}),
-            );
-            tx.execute(
-                "UPDATE workflows SET escalation = ?2 WHERE workflow_id = ?1",
-                params![
-                    workflow_id,
-                    serde_json::to_string(&Value::Object(escalation))?
-                ],
             )?;
             wf_event(
                 tx,
@@ -1718,7 +1750,10 @@ impl Workflows {
                 "cancelled",
                 json!({"message": message, "cleanup": summary}),
             )
-        })
+        });
+        if let Err(err) = recorded {
+            tracing::error!(error = %err, workflow_id, "cancel cleanup was not recorded");
+        }
     }
 
     fn finish_occurrence(

@@ -100,6 +100,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "workflow.stage.after_commit",
     "effect.after_dispatch",
     "schedule.after_claim",
+    "cancel.remote_check",
 ];
 
 impl Faults {

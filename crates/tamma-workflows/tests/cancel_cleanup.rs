@@ -216,16 +216,26 @@ fn cancelling_again_is_a_no_op() {
         .unwrap();
     assert_eq!(again["status"], "cancelled", "{again}");
     assert_eq!(again["tasks_cancelled"], 0);
-    let recorded = h.event_types()[before..].to_vec();
-    assert_eq!(recorded, ["WORKFLOW.CLEANUP.RECORDED"], "{recorded:?}");
-    assert_eq!(h.events_of("WORKFLOW.RUN.CANCELLED").len(), 1);
-    assert_eq!(cancelled_checkpoints(&h).len(), 1);
-    let history = cleanups(&h);
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[1]["cleanup"]["outcome"], "nothing_to_remove");
-    assert_eq!(history[1]["message"], "Nothing to clean up.");
+    // Nothing runs a second time: no new event, the first cleanup record is preserved.
     assert_eq!(
-        status(&wf, &id)["escalation"]["checkpoint_id"],
+        h.events.lock().unwrap().len(),
+        before,
+        "no event on a repeated cancel"
+    );
+    assert_eq!(h.events_of("WORKFLOW.RUN.CANCELLED").len(), 1);
+    assert_eq!(cleanups(&h).len(), 1);
+    assert_eq!(
+        cleanups(&h)[0]["message"],
+        "Removed the run's worktree and branch."
+    );
+    let escalation = status(&wf, &id)["escalation"].clone();
+    assert_eq!(escalation["cleanup"]["outcome"], "removed");
+    assert_eq!(
+        escalation["cleanup"]["message"],
+        "Removed the run's worktree and branch."
+    );
+    assert_eq!(
+        escalation["checkpoint_id"],
         cancelled_checkpoints(&h)[0]["checkpoint_id"],
         "the first checkpoint stays recorded"
     );
@@ -344,6 +354,101 @@ fn a_branch_on_a_remote_is_kept() {
     assert!(!run.worktree_path.exists());
     assert_eq!(oid(&repo, &short_branch(&run)).len(), 40, "branch kept");
     assert_eq!(cleanups(&h)[0]["cleanup"]["branch_kept"], "pushed");
+}
+
+#[test]
+fn a_remote_that_cannot_be_checked_keeps_the_branch_and_still_cancels() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 76}), "local:test")
+        .unwrap();
+    script_implementation(&h);
+    let id = start(&wf, &repo);
+    accept_plan(&wf, &id);
+    let run = run_worktree(&h, &id);
+    let head_before = oid(&repo, "HEAD");
+    h.faults.arm("cancel.remote_check", 1);
+
+    let c = wf
+        .workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(c["status"], "cancelled");
+
+    // The worktree goes; the branch stays because it could not be confirmed unpushed.
+    assert!(h.workspace.as_ref().unwrap().get(&run.worktree_id).is_err());
+    assert!(!run.worktree_path.exists());
+    assert_eq!(oid(&repo, &short_branch(&run)).len(), 40, "branch kept");
+    let history = cleanups(&h);
+    assert_eq!(history[0]["cleanup"]["outcome"], "removed", "{history:?}");
+    assert_eq!(history[0]["cleanup"]["branch_kept"], "unverified");
+    assert_eq!(
+        history[0]["message"],
+        format!(
+            "Removed the run's worktree. Branch {} was kept because the remote could not be checked.",
+            short_branch(&run)
+        )
+    );
+    assert_eq!(cancelled_checkpoints(&h).len(), 1);
+    assert_main_checkout_untouched(&repo, &head_before, 1);
+}
+
+#[test]
+fn a_run_without_a_worktree_has_nothing_to_clean_up() {
+    let (h, _repo) = Harness::new().with_git();
+    let wf = h.open();
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap();
+
+    let c = wf
+        .workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(c["status"], "cancelled");
+    let history = cleanups(&h);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["cleanup"]["outcome"], "nothing_to_remove");
+    assert_eq!(history[0]["message"], "Nothing to clean up.");
+    assert!(cancelled_checkpoints(&h).is_empty());
+}
+
+#[test]
+fn the_checkpoint_is_added_to_what_the_run_already_recorded() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 76}), "local:test")
+        .unwrap();
+    script_implementation(&h);
+    let id = start(&wf, &repo);
+    accept_plan(&wf, &id);
+    run_worktree(&h, &id);
+    // Whatever the run had recorded before (a question, an earlier stop) stays on it.
+    rusqlite::Connection::open(
+        h.base
+            .join("state")
+            .join("workflows")
+            .join("workflows.sqlite"),
+    )
+    .unwrap()
+    .execute(
+        "UPDATE workflows SET escalation = '{\"note\":\"kept\"}' WHERE workflow_id = ?1",
+        [&id],
+    )
+    .unwrap();
+
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+
+    let escalation = status(&wf, &id)["escalation"].clone();
+    assert_eq!(escalation["note"], "kept", "{escalation}");
+    assert_eq!(
+        escalation["checkpoint_id"],
+        cancelled_checkpoints(&h)[0]["checkpoint_id"]
+    );
+    assert_eq!(escalation["cleanup"]["outcome"], "removed");
 }
 
 #[test]
