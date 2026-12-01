@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -453,11 +453,46 @@ fn migrate_4(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 5: durable per-project watchers and wake-ups (Tamma's built-in tools).
+///
+/// `watchers` holds each project's file / alert watchers and wake-ups with a kind-specific
+/// cursor; `watch_fires` is the at-most-once fire ledger (one row per `(watch, source_key)`),
+/// so a restart never wakes a project twice for the same change.
+fn migrate_5(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS watchers (
+            watch_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            spec TEXT NOT NULL,
+            label TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            cursor TEXT,
+            next_at_ms INTEGER,
+            fires INTEGER NOT NULL DEFAULT 0,
+            last_fired_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS watchers_project ON watchers(project_id, state);
+        CREATE TABLE IF NOT EXISTS watch_fires (
+            watch_id TEXT NOT NULL REFERENCES watchers(watch_id),
+            source_key TEXT NOT NULL,
+            message_id TEXT,
+            fired_at TEXT NOT NULL,
+            PRIMARY KEY (watch_id, source_key)
+        );",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
     (3, migrate_3),
     (4, migrate_4),
+    (5, migrate_5),
 ];
 
 /// Opens (creating if needed) and migrates the database.

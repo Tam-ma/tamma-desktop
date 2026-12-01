@@ -415,7 +415,7 @@ impl Connectors {
     }
 
     /// Resolves an id or display key to a cached entity.
-    fn linear_entity(&self, account: &Account, id_or_key: &str) -> Result<Entity> {
+    pub(super) fn linear_entity(&self, account: &Account, id_or_key: &str) -> Result<Entity> {
         validate_remote_id("id", id_or_key)?;
         let acct = account.account_id.as_str();
         self.read(|c| {

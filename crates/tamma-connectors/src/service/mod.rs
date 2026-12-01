@@ -18,6 +18,7 @@
 mod accounts;
 mod forge;
 mod git_push;
+mod issues;
 mod linear;
 mod publish;
 mod stacks;
@@ -169,6 +170,9 @@ pub const METHODS: &[&str] = &[
     "forge.ci.checks",
     "forge.ci.logs",
     "forge.ci.rerun",
+    "tracker.issue.read",
+    "tracker.issue.update",
+    "tracker.issue.search",
     "tracker.linear.graph",
     "tracker.linear.issue.list",
     "tracker.linear.issue.update",
@@ -298,6 +302,9 @@ impl Connectors {
             "forge.ci.checks" => self.ci_checks(raw),
             "forge.ci.logs" => self.ci_logs(raw),
             "forge.ci.rerun" => self.ci_rerun(raw, principal),
+            "tracker.issue.read" => self.issue_read(raw),
+            "tracker.issue.update" => self.issue_update(raw, principal),
+            "tracker.issue.search" => self.issue_search(raw),
             "tracker.linear.graph" => self.linear_graph(raw),
             "tracker.linear.issue.list" => self.linear_issue_list(raw),
             "tracker.linear.issue.update" => self.linear_issue_update(raw, principal),

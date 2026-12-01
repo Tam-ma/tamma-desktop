@@ -26,6 +26,28 @@ pub const MCP_TOOL_INVOKE_KEY: &str = "effect:mcp.tool.invoke";
 /// while the shipped action-levels matrix is still being approved).
 pub const PROVISIONAL_BROWSER_AUTOMATION_LEVEL: u8 = 85;
 
+/// Level for new actions whose product level is not approved yet: they ask the person at
+/// every dial below the maximum. Unlike [`ALWAYS_HUMAN`] this is not a floor, so the approved
+/// matrix (or a per-action override) can lower it later without a policy migration.
+pub const PROVISIONAL_ASK: u8 = DIAL_MAX;
+
+/// Actions whose shipped level is provisional ([`PROVISIONAL_ASK`]) until the action-levels
+/// matrix is approved.
+pub const PROVISIONAL_ACTION_KEYS: &[&str] = &[
+    "tool:issue.read",
+    "tool:issue.update",
+    "tool:watch.file",
+    "tool:watch.alert",
+    "tool:wake.schedule",
+    "tool:watch.list",
+    "tool:watch.cancel",
+];
+
+/// True when `key`'s shipped level is still provisional.
+pub fn is_provisional(key: &str) -> bool {
+    PROVISIONAL_ACTION_KEYS.contains(&key)
+}
+
 /// The six action namespaces.
 pub const ACTION_NAMESPACES: &[&str] = &[
     "agent-action",
@@ -470,6 +492,64 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 70,
                 "Change the autonomy dial or overrides.",
             ),
+            // Tamma's built-in tools (issues, watchers and wake-ups). Provisional levels: see
+            // [`PROVISIONAL_ACTION_KEYS`].
+            d(
+                "tool:issue.read",
+                "issue-tracking",
+                "read-only",
+                true,
+                PROVISIONAL_ASK,
+                "Read an issue with its comments and linked pull requests.",
+            ),
+            d(
+                "tool:issue.update",
+                "issue-tracking",
+                "mutating",
+                true,
+                PROVISIONAL_ASK,
+                "Comment on an issue or change its status, labels or linked pull request.",
+            ),
+            d(
+                "tool:watch.file",
+                "platform-automation",
+                "mutating",
+                true,
+                PROVISIONAL_ASK,
+                "Watch project files and wake Tamma when they change.",
+            ),
+            d(
+                "tool:watch.alert",
+                "platform-automation",
+                "mutating",
+                true,
+                PROVISIONAL_ASK,
+                "Watch an issue query or alert source and wake Tamma when it changes.",
+            ),
+            d(
+                "tool:wake.schedule",
+                "platform-automation",
+                "mutating",
+                true,
+                PROVISIONAL_ASK,
+                "Schedule a wake-up for Tamma, once or repeating.",
+            ),
+            d(
+                "tool:watch.list",
+                "platform-automation",
+                "read-only",
+                true,
+                PROVISIONAL_ASK,
+                "List this project's watchers and wake-ups.",
+            ),
+            d(
+                "tool:watch.cancel",
+                "platform-automation",
+                "mutating",
+                true,
+                PROVISIONAL_ASK,
+                "Cancel one of this project's watchers or wake-ups.",
+            ),
         ];
         for k in DocumentTypeKey::ALL {
             v.push(d(
@@ -910,6 +990,29 @@ mod tests {
             cat.get(MCP_TOOL_INVOKE_KEY).unwrap().shipped_min_autonomy,
             ALWAYS_HUMAN
         );
+    }
+
+    #[test]
+    fn provisional_actions_ask_below_the_maximum_and_are_not_floors() {
+        let cat = shipped_catalog();
+        let policy = AutonomyPolicy::default();
+        for key in PROVISIONAL_ACTION_KEYS {
+            let desc = cat
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} is catalogued"));
+            assert!(desc.escalatable, "{key}");
+            assert_eq!(desc.shipped_min_autonomy, PROVISIONAL_ASK, "{key}");
+            assert!(is_provisional(key));
+            for dial in DIAL_MIN..DIAL_MAX {
+                assert_eq!(
+                    resolve_threshold(cat, &policy, key, dial).decision,
+                    Decision::Human,
+                    "{key} at {dial}"
+                );
+            }
+            assert!(!policy.always_escalate.iter().any(|f| f.action_key == *key));
+        }
+        assert!(!is_provisional("effect:tracker.issue.update"));
     }
 
     #[test]

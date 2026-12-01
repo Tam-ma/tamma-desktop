@@ -295,6 +295,48 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "mutation",
         "Invoke an MCP tool (always needs a human).",
     ),
+    (
+        "issue.read",
+        Some("tool:issue.read"),
+        "read",
+        "Read an issue in full: title, body, labels, comments and linked pull requests. Args: issue (#123, owner/repo#123, a link or ENG-12).",
+    ),
+    (
+        "issue.update",
+        Some("tool:issue.update"),
+        "mutation",
+        "Comment on an issue, open or close it, change labels or link a pull request. Args: issue, and any of comment, state (open|closed), labels_add, labels_remove, link_pr.",
+    ),
+    (
+        "watch.file",
+        Some("tool:watch.file"),
+        "mutation",
+        "Wake yourself when files matching a glob in this project change. Args: path_glob, label.",
+    ),
+    (
+        "watch.alert",
+        Some("tool:watch.alert"),
+        "mutation",
+        "Wake yourself when an issue query or alert source changes. Args: source (issues|security_alerts), labels, state, repo, tracker, interval_minutes, label.",
+    ),
+    (
+        "wake.schedule",
+        Some("tool:wake.schedule"),
+        "mutation",
+        "Schedule a wake-up, repeating or once. Args: one of cron (+ tz), at (RFC 3339) or in_minutes; label.",
+    ),
+    (
+        "watch.list",
+        Some("tool:watch.list"),
+        "read",
+        "List this project's watchers and wake-ups.",
+    ),
+    (
+        "watch.cancel",
+        Some("tool:watch.cancel"),
+        "mutation",
+        "Cancel one of this project's watchers or wake-ups. Args: watch_id.",
+    ),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -671,6 +713,7 @@ impl Workflows {
         &self,
         project: &str,
         text: &str,
+        speaker: &str,
         root: Option<&(String, String)>,
         hint: intent::FlowHint,
     ) -> Result<(String, tamma_providers::approvals::ReadPolicy)> {
@@ -803,7 +846,7 @@ impl Workflows {
                     out.push_str(&line);
                 }
             }
-            out.push_str(&format!("User: {text}\n"));
+            out.push_str(&format!("{speaker}: {text}\n"));
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
             Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false }))
         })
@@ -859,6 +902,9 @@ impl Workflows {
         cloud_enabled: bool,
         root: Option<&(String, String)>,
     ) -> Value {
+        if let Some(tool) = crate::tools::builtin_tool(&call.tool) {
+            return self.orc_builtin_tool(orc_id, project, tool, call);
+        }
         let Some((name, action, _, _)) = TOOLS.iter().find(|(n, ..)| *n == call.tool) else {
             return json!({"tool": call.tool, "status": "denied", "reason": "not in the orchestrator toolset"});
         };
@@ -988,6 +1034,34 @@ impl Workflows {
         }
     }
 
+    /// A built-in tool called by the project's own Tamma (same gateway as sub-agents).
+    fn orc_builtin_tool(
+        &self,
+        orc_id: &str,
+        project: &str,
+        tool: &crate::tools::BuiltinTool,
+        call: &ToolCall,
+    ) -> Value {
+        let caller = crate::tools::ToolCaller::Tamma {
+            project_id: project.to_owned(),
+            orc_id: orc_id.to_owned(),
+        };
+        match self.builtin_tool_call(&caller, tool.name, call.args.clone()) {
+            Ok(v) => match v["status"].as_str() {
+                Some("completed") => {
+                    json!({"tool": tool.name, "status": "completed", "action_key": tool.action_id, "result": v["result"]})
+                }
+                Some("needs_you") => {
+                    json!({"tool": tool.name, "status": "approval_required", "action_key": tool.action_id, "reason": v["message"], "decision_id": v["decision_id"]})
+                }
+                _ => {
+                    json!({"tool": tool.name, "status": "denied", "action_key": tool.action_id, "reason": v["reason"]})
+                }
+            },
+            Err(e) => json!({"tool": tool.name, "status": "failed", "reason": e.message}),
+        }
+    }
+
     /// `orc.chat`: one user message → one orc turn (+ governed tool calls) → one reply.
     pub fn orc_chat(&self, raw: Value, principal: &str) -> Result<Value> {
         self.orc_project_chat(raw, principal, None)
@@ -1098,16 +1172,39 @@ impl Workflows {
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
+        self.orc_turn(OrcTurn {
+            project: &project,
+            orc_id: &orc_id,
+            message_id: &message_id,
+            text: &text,
+            speaker: "User",
+            command_id: p.command_id.as_deref(),
+            normalized: Some(&normalized),
+            root: root.as_ref(),
+            allow_cloud: true,
+        })
+    }
+
+    /// One Tamma turn (+ governed tool calls) → one reply, for a chat message or a wake-up.
+    fn orc_turn(&self, t: OrcTurn<'_>) -> Result<Value> {
+        let project = t.project.to_owned();
+        let orc_id = t.orc_id.to_owned();
+        let message_id = t.message_id.to_owned();
+        let text = t.text.to_owned();
+        let root = t.root.cloned();
+        let command_id = t.command_id;
         let hint = intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id);
-        let cloud_enabled = self
-            .cloud
-            .get()
-            .map(|c| c.enabled())
-            .transpose()?
-            .unwrap_or(false);
+        let cloud_enabled = t.allow_cloud
+            && self
+                .cloud
+                .get()
+                .map(|c| c.enabled())
+                .transpose()?
+                .unwrap_or(false);
         let (mut prompt, approval_policy) = self.orc_prompt(
             &project,
             &text,
+            t.speaker,
             root.as_ref(),
             hint.unwrap_or(intent::FlowHint::Baseline),
         )?;
@@ -1163,7 +1260,7 @@ impl Workflows {
                             project_id: &project,
                             kind: "orc",
                             body: json!({"text": step_text, "step": true}),
-                            correlation_id: p.command_id.as_deref(),
+                            correlation_id: command_id,
                             causation_id: Some(&message_id),
                         },
                         &self.now(),
@@ -1208,7 +1305,7 @@ impl Workflows {
                     record_message(tx, &OrcMessage {
                         channel: "chat", direction: "outbound", project_id: &project, kind: "tool.result",
                         body: json!({"tool":r["tool"], "status":r["status"], "workflow_id":r["result"]["workflow_id"], "reason":r["reason"]}),
-                        correlation_id: p.command_id.as_deref(), causation_id: Some(&message_id),
+                        correlation_id: command_id, causation_id: Some(&message_id),
                     }, &self.now())?;
                     ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "flowTitle":r["flow_title"], "workflowId":r["result"]["workflow_id"]}))
                         .tag("projectId", &project)
@@ -1235,7 +1332,7 @@ impl Workflows {
                     project_id: &project,
                     kind: if failure.is_none() { "orc" } else { "orc.unavailable" },
                     body: json!({"text": reply_text, "tool_results": tool_results.len()}),
-                    correlation_id: p.command_id.as_deref(),
+                    correlation_id: command_id,
                     causation_id: Some(&message_id),
                 }, &now)?;
                 ev("ORC.MESSAGE.APPENDED", json!({"projectId": project, "text": reply_text, "author": "orc", "failure": failure, "messageId": id, "inReplyTo": message_id}))
@@ -1255,11 +1352,88 @@ impl Workflows {
                 "orc": row,
                 "replayed": false,
             });
-            if let Some(cid) = &p.command_id {
-                let (digest, _) = receipt_lookup(tx, "orc.chat", cid, &normalized)?;
+            if let (Some(cid), Some(normalized)) = (command_id, t.normalized) {
+                let (digest, _) = receipt_lookup(tx, "orc.chat", cid, normalized)?;
                 receipt_store(tx, "orc.chat", cid, &digest, &response)?;
             }
             Ok(response)
         })
     }
+
+    /// Runs `project_id`'s Tamma for one recorded wake-up (`trigger` message). Exactly once:
+    /// the message moves `recorded → waking → handled`; a wake already claimed is skipped.
+    pub fn orc_wake(&self, project_id: &str, message_id: &str) -> Result<Value> {
+        stable_id("project_id", project_id)?;
+        let now = self.now();
+        let claimed = self.tx(|tx| {
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT body, state FROM orc_messages
+                     WHERE message_id = ?1 AND project_id = ?2 AND channel = 'trigger'",
+                    params![message_id, project_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((body, state)) = row else {
+                return Err(WorkflowError::not_found(
+                    "wake-up not found in this project",
+                ));
+            };
+            if state != "recorded" {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE orc_messages SET state = 'waking' WHERE message_id = ?1",
+                [message_id],
+            )?;
+            let orc_id = ensure_orc(tx, project_id, &now)?;
+            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            Ok(Some((
+                orc_id,
+                body["text"].as_str().unwrap_or("Wake-up.").to_owned(),
+            )))
+        })?;
+        let Some((orc_id, text)) = claimed else {
+            return Ok(json!({"message_id": message_id, "state": "already_handled"}));
+        };
+        let root = self
+            .known_project_folder(project_id)?
+            .map(|path| (project_id.to_owned(), path.to_string_lossy().into_owned()));
+        let out = self.orc_turn(OrcTurn {
+            project: project_id,
+            orc_id: &orc_id,
+            message_id,
+            text: &text,
+            speaker: "Wake-up (metadata only; read details with your tools if needed)",
+            command_id: None,
+            normalized: None,
+            root: root.as_ref(),
+            allow_cloud: false,
+        });
+        let state = if out.is_ok() { "handled" } else { "failed" };
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE orc_messages SET state = ?2 WHERE message_id = ?1",
+                params![message_id, state],
+            )?;
+            Ok(())
+        })?;
+        out
+    }
+}
+
+/// Inputs of one Tamma turn ([`Workflows::orc_turn`]).
+struct OrcTurn<'a> {
+    project: &'a str,
+    orc_id: &'a str,
+    message_id: &'a str,
+    text: &'a str,
+    /// How the prompt introduces `text` (`User`, or a wake-up).
+    speaker: &'a str,
+    command_id: Option<&'a str>,
+    /// Normalized chat params for the `orc.chat` receipt (chat only).
+    normalized: Option<&'a Value>,
+    root: Option<&'a (String, String)>,
+    /// Tamma AI planning may receive `text` as the request (only for a person's message).
+    allow_cloud: bool,
 }

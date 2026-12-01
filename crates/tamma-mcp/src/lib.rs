@@ -240,6 +240,96 @@ pub static TOOLS: &[ToolDef] = &[
         args: &[s("kind", "Only connectors of this kind.")],
         route: |_| "connector.account.list",
     },
+    // Tamma's built-in tools. Each call is bound to the agent's own project by its token and
+    // decided by that project's automation level (a held call returns `needs_you`).
+    ToolDef {
+        name: "tamma_issue_read",
+        description: "Read an issue in full (title, body, labels, comments, linked pull requests) from the project's GitHub or Linear. `issue` is `#123`, `owner/repo#123`, an issue link or a Linear key like `ENG-12`.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("issue", "The issue reference.")],
+        route: |_| "orc.tool.issue.read",
+    },
+    ToolDef {
+        name: "tamma_issue_update",
+        description: "Update an issue: set `state` (open/closed), add or remove labels (comma-separated), post a `comment`, or link a pull request (`link_pr`). Retries with the same `command_id` never act twice.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            req("issue", "The issue reference."),
+            s("state", "open or closed."),
+            s("labels_add", "Labels to add, comma-separated."),
+            s("labels_remove", "Labels to remove, comma-separated."),
+            s("comment", "A comment to post."),
+            s("link_pr", "A pull request reference or link."),
+            s("command_id", "Idempotency key for retries."),
+        ],
+        route: |_| "orc.tool.issue.update",
+    },
+    ToolDef {
+        name: "tamma_watch_file",
+        description: "Wake the project's Tamma when files matching a glob (relative to the project, e.g. `docs/**/*.md`) change.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            req("path_glob", "Project-relative path or glob."),
+            s("label", "A short name for this watcher."),
+        ],
+        route: |_| "orc.tool.watch.file",
+    },
+    ToolDef {
+        name: "tamma_watch_alert",
+        description: "Wake the project's Tamma when issues matching labels/state change, or when open security alerts change (`source`: issues or security_alerts).",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            s("source", "issues (default) or security_alerts."),
+            s("labels", "Labels to match, comma-separated."),
+            s("state", "open (default), closed or all."),
+            s("repo", "owner/repo (default: the project's repository)."),
+            s("tracker", "github (default) or linear."),
+            Arg {name: "interval_minutes", description: "How often to check (5-1440, default 15).", ..LIMIT},
+            s("label", "A short name for this watcher."),
+        ],
+        route: |_| "orc.tool.watch.alert",
+    },
+    ToolDef {
+        name: "tamma_wake_schedule",
+        description: "Schedule a wake-up for the project's Tamma: a `cron` expression (with optional `tz`), a time (`at`, RFC 3339) or `in_minutes`.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            s("cron", "Five-field cron expression."),
+            s("tz", "IANA time zone for `cron`."),
+            s("at", "One-off time (RFC 3339)."),
+            Arg {name: "in_minutes", description: "One-off delay in minutes.", ..LIMIT},
+            s("label", "A short name for this wake-up."),
+        ],
+        route: |_| "orc.tool.wake.schedule",
+    },
+    ToolDef {
+        name: "tamma_watch_list",
+        description: "List the project's watchers and scheduled wake-ups.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[],
+        route: |_| "orc.tool.watch.list",
+    },
+    ToolDef {
+        name: "tamma_watch_cancel",
+        description: "Cancel one of the project's watchers or wake-ups.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("watch_id", "The watcher to cancel.")],
+        route: |_| "orc.tool.watch.cancel",
+    },
 ];
 
 fn tool(name: &str) -> Option<&'static ToolDef> {
@@ -252,6 +342,8 @@ impl ToolDef {
             "timeout_ms" => (1000, 600000),
             "before_ordinal" => (1, i64::MAX as u64),
             "limit" if self.name == "tamma_thread_messages" => (1, 100),
+            "interval_minutes" => (5, 1440),
+            "in_minutes" => (1, 527_040),
             _ => (1, 1000),
         }
     }
@@ -308,7 +400,13 @@ impl ToolDef {
                     matches!(v.as_str(), Some("auto" | "steer" | "queue"))
                 }
                 ArgType::Str => v.as_str().is_some_and(|s| {
-                    !s.is_empty() && s.len() <= if k == "text" { 32768 } else { 256 }
+                    !s.is_empty()
+                        && s.len()
+                            <= if matches!(k.as_str(), "text" | "comment") {
+                                32768
+                            } else {
+                                256
+                            }
                 }),
                 ArgType::Int => v
                     .as_u64()

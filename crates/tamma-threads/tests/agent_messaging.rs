@@ -173,6 +173,17 @@ fn identity_wrapper_revocation_and_limits() {
 }
 
 #[test]
+fn an_agent_token_identifies_its_thread_and_project_only() {
+    let h = Harness::new("human");
+    let (a, token, join) = h.agent();
+    let (thread, project) = h.t.agent_identity(&token).unwrap();
+    assert_eq!(thread, a);
+    assert_eq!(project.as_deref(), Some("p"));
+    assert!(h.t.agent_identity("tamma_agent_not-a-real-token").is_err());
+    h.end(join);
+}
+
+#[test]
 fn hop_depth_follows_consumed_messages() {
     let h = Harness::new("automated");
     let a = h.root("p");

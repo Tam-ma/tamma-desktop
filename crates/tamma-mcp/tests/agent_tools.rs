@@ -336,3 +336,85 @@ fn daemon_errors_keep_their_stable_code_and_retry_hint() {
     // And no frame ever carried the credential.
     assert!(!serde_json::to_string(&responses).unwrap().contains(TOKEN));
 }
+
+#[test]
+fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
+    // Without a credential the built-in tools are not offered at all.
+    let mut bare = McpServer::new(Plane::default(), ToolPolicy::agent());
+    let names = tool_names(&mut bare);
+    for t in [
+        "tamma_issue_read",
+        "tamma_watch_list",
+        "tamma_wake_schedule",
+    ] {
+        assert!(!names.contains(&t.to_owned()), "{t} needs a credential");
+    }
+
+    let mut server = McpServer::with_token(
+        Plane::default(),
+        ToolPolicy::agent(),
+        Some(TOKEN.to_owned()),
+    );
+    let mut requests = init_requests();
+    requests.push(call_request(
+        2,
+        "tamma_issue_read",
+        json!({"issue": "#123"}),
+    ));
+    requests.push(call_request(
+        3,
+        "tamma_issue_update",
+        json!({"issue": "#123", "labels_add": "bug, ui", "comment": "x".repeat(20_000)}),
+    ));
+    requests.push(call_request(
+        4,
+        "tamma_watch_alert",
+        json!({"labels": "security", "interval_minutes": 15}),
+    ));
+    requests.push(call_request(
+        5,
+        "tamma_wake_schedule",
+        json!({"in_minutes": 30}),
+    ));
+    requests.push(call_request(6, "tamma_watch_list", json!({})));
+    requests.push(call_request(
+        7,
+        "tamma_watch_cancel",
+        json!({"watch_id": "w1"}),
+    ));
+    // Out-of-range intervals and a spoofed project never reach the daemon.
+    requests.push(call_request(
+        8,
+        "tamma_watch_alert",
+        json!({"interval_minutes": 1}),
+    ));
+    requests.push(call_request(
+        9,
+        "tamma_issue_read",
+        json!({"issue": "#1", "project_id": "other"}),
+    ));
+    let responses = run(&mut server, &requests);
+    assert_eq!(responses[7]["result"]["isError"], true);
+    assert_eq!(responses[8]["result"]["isError"], true);
+    let plane = server.into_plane();
+    let methods: Vec<&str> = plane.calls.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        methods,
+        vec![
+            "orc.tool.issue.read",
+            "orc.tool.issue.update",
+            "orc.tool.watch.alert",
+            "orc.tool.wake.schedule",
+            "orc.tool.watch.list",
+            "orc.tool.watch.cancel",
+        ]
+    );
+    for (_, params) in &plane.calls {
+        assert_eq!(
+            params["agent_token"], TOKEN,
+            "every call carries the credential"
+        );
+        assert!(params.get("project_id").is_none());
+    }
+    assert_eq!(plane.calls[1].1["labels_add"], "bug, ui");
+}

@@ -1,0 +1,531 @@
+//! `tracker.issue.*`: one issue shape over GitHub Issues and the Linear cache, for Tamma's
+//! built-in issue tools.
+//!
+//! * `tracker.issue.read` — title, body, labels, comments and linked pull requests.
+//! * `tracker.issue.update` — state, labels, a comment and a pull request link, through the
+//!   governed mutation protocol (idempotent by `command_id`).
+//! * `tracker.issue.search` — issues (or open security alerts) matching a small query, for
+//!   alert watchers. Returns keys and update times only.
+//!
+//! GitHub reads go to the provider; Linear reads come from the offline cache. Linear updates
+//! are not offered here yet (the Linear tools take provider ids, not names).
+
+use std::collections::BTreeSet;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::accounts::{Account, Sel};
+use super::{parse, Commit, Connectors, Mutation};
+use crate::cache;
+use crate::error::{ConnectorError, Result};
+use crate::events::ev;
+use crate::forge::{id_str, s};
+use crate::http::{encode_segment, Api};
+use crate::ids::{validate_remote_id, validate_repo, ConnectorKind};
+
+/// Longest comment Tamma may post in one update.
+const MAX_COMMENT: usize = 64 * 1024;
+/// Most labels one update may add or remove.
+const MAX_LABELS: usize = 20;
+
+#[derive(Debug, Deserialize)]
+struct IssueRefParams {
+    #[serde(flatten)]
+    sel: Sel,
+    /// GitHub `owner/name` (with `number`).
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    number: Option<u64>,
+    /// Linear identifier such as `ENG-12` (instead of `repo` + `number`).
+    #[serde(default)]
+    key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueUpdateParams {
+    #[serde(flatten)]
+    sel: Sel,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    key: Option<String>,
+    /// `open` or `closed`.
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    labels_add: Vec<String>,
+    #[serde(default)]
+    labels_remove: Vec<String>,
+    #[serde(default)]
+    comment: Option<String>,
+    /// A pull request reference or URL to link from the issue.
+    #[serde(default)]
+    link_pr: Option<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueSearchParams {
+    #[serde(flatten)]
+    sel: Sel,
+    #[serde(default)]
+    repo: Option<String>,
+    /// `issues` (default) or `security_alerts`.
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+    /// `open` (default), `closed` or `all`.
+    #[serde(default)]
+    state: Option<String>,
+    /// Linear: limit to this team id.
+    #[serde(default)]
+    team_id: Option<String>,
+}
+
+/// Which tracker a request addresses.
+enum Target {
+    Github { repo: String, number: u64 },
+    Linear { key: String },
+}
+
+fn target(repo: Option<&str>, number: Option<u64>, key: Option<&str>) -> Result<Target> {
+    match (repo, number, key) {
+        (Some(repo), Some(number), None) => {
+            validate_repo(repo)?;
+            if number == 0 {
+                return Err(ConnectorError::invalid("`number` must be positive"));
+            }
+            Ok(Target::Github {
+                repo: repo.to_owned(),
+                number,
+            })
+        }
+        (None, None, Some(key)) => {
+            validate_remote_id("key", key)?;
+            Ok(Target::Linear {
+                key: key.to_owned(),
+            })
+        }
+        _ => Err(ConnectorError::invalid(
+            "pass `repo` and `number` for a GitHub issue, or `key` for a Linear issue",
+        )),
+    }
+}
+
+fn require_github(account: &Account) -> Result<()> {
+    if account.kind == ConnectorKind::Github {
+        Ok(())
+    } else {
+        Err(ConnectorError::unsupported(format!(
+            "issue tools support GitHub and Linear; `{}` is a {} account",
+            account.account_id, account.kind
+        )))
+    }
+}
+
+fn clean_labels(labels: &[String]) -> Result<Vec<String>> {
+    if labels.len() > MAX_LABELS {
+        return Err(ConnectorError::invalid(format!(
+            "at most {MAX_LABELS} labels per update"
+        )));
+    }
+    labels
+        .iter()
+        .map(|l| {
+            let t = l.trim();
+            if t.is_empty() || t.len() > 100 || t.chars().any(char::is_control) {
+                Err(ConnectorError::invalid(
+                    "labels must be 1-100 printable characters",
+                ))
+            } else {
+                Ok(t.to_owned())
+            }
+        })
+        .collect()
+}
+
+fn gh_labels(v: &Value) -> Vec<String> {
+    v["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().or_else(|| l.as_str()).map(str::to_owned))
+        .collect()
+}
+
+fn gh_issue(api: &Api<'_>, repo: &str, number: u64) -> Result<Value> {
+    let v = api.json("GET", &format!("/repos/{repo}/issues/{number}"), None)?;
+    if v["pull_request"].is_object() {
+        return Err(ConnectorError::invalid(format!(
+            "{repo}#{number} is a pull request, not an issue"
+        )));
+    }
+    Ok(v)
+}
+
+/// Pull requests that mention the issue (GitHub's `cross-referenced` timeline events).
+fn gh_linked_prs(api: &Api<'_>, repo: &str, number: u64) -> Result<Vec<Value>> {
+    let v = api.json(
+        "GET",
+        &format!("/repos/{repo}/issues/{number}/timeline?per_page=100"),
+        None,
+    )?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for e in v.as_array().into_iter().flatten() {
+        if e["event"].as_str() != Some("cross-referenced") {
+            continue;
+        }
+        let src = &e["source"]["issue"];
+        if !src["pull_request"].is_object() {
+            continue;
+        }
+        let from = src["repository"]["full_name"].as_str().unwrap_or(repo);
+        let reference = format!("{from}#{}", src["number"].as_u64().unwrap_or(0));
+        if !seen.insert(reference.clone()) {
+            continue;
+        }
+        let state = if src["pull_request"]["merged_at"].is_string() {
+            "merged".to_owned()
+        } else {
+            s(src, "state")
+        };
+        out.push(json!({"reference": reference, "url": s(src, "html_url"), "state": state}));
+    }
+    Ok(out)
+}
+
+impl Connectors {
+    pub(super) fn issue_read(&self, raw: Value) -> Result<Value> {
+        let p: IssueRefParams = parse(raw)?;
+        match target(p.repo.as_deref(), p.number, p.key.as_deref())? {
+            Target::Github { repo, number } => {
+                let account = self.resolve(&p.sel, "forge")?;
+                require_github(&account)?;
+                let (issue, comments, linked) = self.with_api(&account, None, |api| {
+                    let issue = gh_issue(api, &repo, number)?;
+                    let comments = api.json(
+                        "GET",
+                        &format!("/repos/{repo}/issues/{number}/comments?per_page=100"),
+                        None,
+                    )?;
+                    // The timeline is best effort: an Enterprise server without it still
+                    // returns the issue, and the gap is reported rather than hidden.
+                    let linked = gh_linked_prs(api, &repo, number).ok();
+                    Ok((issue, comments, linked))
+                })?;
+                let comments: Vec<Value> = comments
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        json!({"author": s(&c["user"], "login"), "body": s(c, "body"),
+                               "created_at": s(c, "created_at")})
+                    })
+                    .collect();
+                Ok(json!({"issue": {
+                    "tracker": "github",
+                    "reference": format!("{repo}#{number}"),
+                    "title": s(&issue, "title"),
+                    "body": s(&issue, "body"),
+                    "state": if issue["state"].as_str() == Some("closed") { "closed" } else { "open" },
+                    "labels": gh_labels(&issue),
+                    "comments": comments,
+                    "linked_prs": linked.clone().unwrap_or_default(),
+                    "linked_prs_complete": linked.is_some(),
+                    "url": s(&issue, "html_url"),
+                    "updated_at": s(&issue, "updated_at"),
+                }}))
+            }
+            Target::Linear { key } => {
+                let account = self.resolve(&p.sel, "linear")?;
+                let issue = self.linear_entity(&account, &key)?;
+                if issue.kind != "issue" {
+                    return Err(ConnectorError::invalid(format!(
+                        "`{key}` is a {}, not an issue",
+                        issue.kind
+                    )));
+                }
+                let acct = account.account_id.clone();
+                let comments = self.read(|c| {
+                    let mut out = Vec::new();
+                    for id in cache::sources(c, &acct, &issue.external_id, "issue")? {
+                        if let Some(e) = cache::get(c, &acct, "comment", &id)? {
+                            if !e.tombstone {
+                                out.push(json!({
+                                    "author": e.fields["author"].as_str().unwrap_or_default(),
+                                    "body": e.fields["body"].as_str().unwrap_or_default(),
+                                    "created_at": e.fields["created_at"].as_str().unwrap_or_default(),
+                                }));
+                            }
+                        }
+                    }
+                    Ok(out)
+                })?;
+                let closed = matches!(issue.state.as_deref(), Some("completed" | "canceled"));
+                Ok(json!({"issue": {
+                    "tracker": "linear",
+                    "reference": issue.key.clone().unwrap_or(key),
+                    "title": issue.title,
+                    "body": issue.fields["description"].as_str().unwrap_or_default(),
+                    "state": if closed { "closed" } else { "open" },
+                    "labels": issue.fields["labels"].as_array().cloned().unwrap_or_default(),
+                    "comments": comments,
+                    "linked_prs": [],
+                    "linked_prs_complete": false,
+                    "url": issue.fields["url"].as_str().unwrap_or_default(),
+                    "updated_at": issue.source_version,
+                }}))
+            }
+        }
+    }
+
+    pub(super) fn issue_update(&self, raw: Value, principal: &str) -> Result<Value> {
+        let raw_params = raw.clone();
+        let p: IssueUpdateParams = parse(raw)?;
+        let (repo, number) = match target(p.repo.as_deref(), p.number, p.key.as_deref())? {
+            Target::Github { repo, number } => (repo, number),
+            Target::Linear { .. } => {
+                return Err(ConnectorError::unsupported(
+                    "updating Linear issues from Tamma's issue tools is not available yet",
+                ))
+            }
+        };
+        let state = match p.state.as_deref() {
+            None => None,
+            Some(s @ ("open" | "closed")) => Some(s.to_owned()),
+            Some(other) => {
+                return Err(ConnectorError::invalid(format!(
+                    "`state` must be open or closed, not `{other}`"
+                )))
+            }
+        };
+        let add = clean_labels(&p.labels_add)?;
+        let remove = clean_labels(&p.labels_remove)?;
+        let mut body = p.comment.clone().unwrap_or_default().trim().to_owned();
+        if let Some(pr) = p
+            .link_pr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if pr.len() > 300 || pr.chars().any(char::is_control) {
+                return Err(ConnectorError::invalid(
+                    "`link_pr` is not a valid reference",
+                ));
+            }
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&format!("Linked pull request: {pr}"));
+        }
+        if body.len() > MAX_COMMENT {
+            return Err(ConnectorError::invalid(format!(
+                "comments are limited to {MAX_COMMENT} bytes"
+            )));
+        }
+        if state.is_none() && add.is_empty() && remove.is_empty() && body.is_empty() {
+            return Err(ConnectorError::invalid("no issue changes to apply"));
+        }
+        let account = self.resolve(&p.sel, "forge")?;
+        require_github(&account)?;
+        account.require_writable("pull_requests")?;
+        let target = format!("issue:{}:{repo}#{number}", account.account_id);
+        let acct = account.account_id.clone();
+        self.mutate(
+            Mutation {
+                scope: "tracker.issue.update",
+                principal,
+                command_id: p.command_id.clone(),
+                params: &raw_params,
+                action_key: "effect:tracker.issue.update",
+                confirmed: p.confirmed,
+                account: &account,
+                target,
+            },
+            || {
+                let (after, comment_id) = self.with_api(&account, None, |api| {
+                    let mut after = None;
+                    if state.is_some() || !add.is_empty() || !remove.is_empty() {
+                        let current = gh_issue(api, &repo, number)?;
+                        let mut patch = serde_json::Map::new();
+                        if let Some(s) = &state {
+                            patch.insert("state".into(), json!(s));
+                        }
+                        if !add.is_empty() || !remove.is_empty() {
+                            let mut labels: Vec<String> = gh_labels(&current)
+                                .into_iter()
+                                .filter(|l| !remove.iter().any(|r| r.eq_ignore_ascii_case(l)))
+                                .collect();
+                            for l in &add {
+                                if !labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                                    labels.push(l.clone());
+                                }
+                            }
+                            patch.insert("labels".into(), json!(labels));
+                        }
+                        after = Some(api.json(
+                            "PATCH",
+                            &format!("/repos/{repo}/issues/{number}"),
+                            Some(&Value::Object(patch)),
+                        )?);
+                    }
+                    let mut comment_id = None;
+                    if !body.is_empty() {
+                        let c = api.json(
+                            "POST",
+                            &format!("/repos/{repo}/issues/{number}/comments"),
+                            Some(&json!({"body": body})),
+                        )?;
+                        comment_id = Some(id_str(&c["id"]));
+                    }
+                    Ok((after, comment_id))
+                })?;
+                let mut response =
+                    json!({"reference": format!("{repo}#{number}"), "updated": true});
+                if let Some(a) = &after {
+                    response["state"] = json!(if a["state"].as_str() == Some("closed") {
+                        "closed"
+                    } else {
+                        "open"
+                    });
+                    response["labels"] = json!(gh_labels(a));
+                }
+                if let Some(id) = &comment_id {
+                    response["comment_id"] = json!(id);
+                }
+                let entity = format!("{repo}#{number}");
+                let commit: Commit = Box::new(move |tx| {
+                    ev(
+                        "TRACKER.MUTATION.SETTLED",
+                        json!({"account_id": acct, "tracker": "github", "operation": "issue.update",
+                               "entity_id": entity, "scope": repo, "status": "settled"}),
+                    )
+                    .tag("accountId", &acct)
+                    .emit(tx)
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    pub(super) fn issue_search(&self, raw: Value) -> Result<Value> {
+        let p: IssueSearchParams = parse(raw)?;
+        let labels = clean_labels(&p.labels)?;
+        let state = p.state.clone().unwrap_or_else(|| "open".into());
+        if !matches!(state.as_str(), "open" | "closed" | "all") {
+            return Err(ConnectorError::invalid(
+                "`state` must be open, closed or all",
+            ));
+        }
+        let source = p.source.clone().unwrap_or_else(|| "issues".into());
+        match (p.repo.as_deref(), source.as_str()) {
+            (Some(repo), "issues") => {
+                validate_repo(repo)?;
+                let account = self.resolve(&p.sel, "forge")?;
+                require_github(&account)?;
+                let mut path = format!(
+                    "/repos/{repo}/issues?state={state}&sort=updated&direction=desc&per_page=100"
+                );
+                if !labels.is_empty() {
+                    let l: Vec<String> = labels.iter().map(|l| encode_segment(l)).collect();
+                    path.push_str(&format!("&labels={}", l.join(",")));
+                }
+                let v = self.with_api(&account, None, |api| api.json("GET", &path, None))?;
+                let items: Vec<Value> = v
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|i| !i["pull_request"].is_object())
+                    .map(|i| {
+                        json!({"key": format!("#{}", i["number"].as_u64().unwrap_or(0)),
+                               "updated_at": s(i, "updated_at"), "labels": gh_labels(i)})
+                    })
+                    .collect();
+                Ok(json!({"items": items}))
+            }
+            (Some(repo), "security_alerts") => {
+                validate_repo(repo)?;
+                let account = self.resolve(&p.sel, "forge")?;
+                require_github(&account)?;
+                let v = self.with_api(&account, None, |api| {
+                    api.json(
+                        "GET",
+                        &format!("/repos/{repo}/dependabot/alerts?state=open&per_page=100"),
+                        None,
+                    )
+                })?;
+                let items: Vec<Value> = v
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| {
+                        json!({"key": format!("alert:{}", a["number"].as_u64().unwrap_or(0)),
+                               "updated_at": s(a, "updated_at"), "labels": []})
+                    })
+                    .collect();
+                Ok(json!({"items": items}))
+            }
+            (None, "issues") => {
+                let account = self.resolve(&p.sel, "linear")?;
+                let acct = account.account_id.clone();
+                let mut edges = Vec::new();
+                if let Some(team) = &p.team_id {
+                    validate_remote_id("team_id", team)?;
+                    edges.push(("team".to_owned(), team.clone()));
+                }
+                let filter = cache::IssueFilter {
+                    kind: "issue".into(),
+                    edges,
+                    state: None,
+                    text: None,
+                    after: None,
+                    limit: 500,
+                };
+                let (rows, _) = self.read(|c| cache::query(c, &acct, &filter))?;
+                let items: Vec<Value> = rows
+                    .into_iter()
+                    .filter(|e| {
+                        let closed = matches!(e.state.as_deref(), Some("completed" | "canceled"));
+                        match state.as_str() {
+                            "open" => !closed,
+                            "closed" => closed,
+                            _ => true,
+                        }
+                    })
+                    .filter(|e| {
+                        let have: Vec<&str> = e.fields["labels"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect();
+                        labels
+                            .iter()
+                            .all(|l| have.iter().any(|h| h.eq_ignore_ascii_case(l)))
+                    })
+                    .map(|e| {
+                        json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
+                               "updated_at": e.source_version,
+                               "labels": e.fields["labels"].as_array().cloned().unwrap_or_default()})
+                    })
+                    .collect();
+                Ok(json!({"items": items}))
+            }
+            (None, "security_alerts") => Err(ConnectorError::invalid(
+                "security alerts need a GitHub `repo`",
+            )),
+            _ => Err(ConnectorError::invalid(
+                "`source` must be issues or security_alerts",
+            )),
+        }
+    }
+}

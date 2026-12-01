@@ -201,6 +201,10 @@ pub struct Workflows {
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
     kicker: Mutex<Option<Kicker>>,
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
+    /// Runs a woken project's Tamma (installed by the host; `None` = wakes wait for recovery).
+    pub(crate) waker: Mutex<Option<crate::watch::Waker>>,
+    /// The issue tracker behind `issue.*` and alert watchers (installed by the host).
+    pub(crate) issues: Mutex<Option<Arc<dyn crate::issues::IssueTracker>>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -230,6 +234,8 @@ impl Workflows {
             project_folder: Mutex::new(None),
             kicker: Mutex::new(None),
             cloud: Default::default(),
+            waker: Mutex::new(None),
+            issues: Mutex::new(None),
         })
     }
 
@@ -243,6 +249,18 @@ impl Workflows {
 
     pub fn set_project_config(&self, resolve: ProjectConfig) {
         *lock(&self.project_config) = Some(resolve);
+    }
+
+    /// Installs the issue tracker behind `issue.read` / `issue.update` and alert watchers.
+    pub fn set_issue_tracker(&self, tracker: Arc<dyn crate::issues::IssueTracker>) {
+        *lock(&self.issues) = Some(tracker);
+    }
+
+    /// The installed issue tracker, or one that explains how to connect a tracker.
+    pub(crate) fn issue_tracker(&self) -> Arc<dyn crate::issues::IssueTracker> {
+        lock(&self.issues)
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::issues::NoIssueTracker))
     }
 
     /// Installs the background driver used by non-waiting starts, responses and schedules.
@@ -356,6 +374,7 @@ impl Workflows {
         let unknown = self.schedule_recover()?;
         let rerouted = self.redeliver_acceptance()?;
         let help_answered = self.recover_help_answers()?;
+        let wakes = self.watch_recover()?;
         let mut resumed = Vec::new();
         if self.cfg.resume_on_recover {
             for wf in self.running_workflows()? {
@@ -375,6 +394,7 @@ impl Workflows {
             "schedule_unknown": unknown,
             "acceptance_redelivered": rerouted,
             "help_answered": help_answered,
+            "wakes_redelivered": wakes,
             "resumed": resumed,
         }))
     }

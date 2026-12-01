@@ -37,11 +37,32 @@ pub struct GhCheck {
     pub log: String,
 }
 
+/// A fake issue with its comments and the pull requests that mention it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GhIssue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub open: bool,
+    pub labels: Vec<String>,
+    /// `(author, body)` in posting order.
+    pub comments: Vec<(String, String)>,
+    /// Pull request numbers (same repository) that cross-reference the issue.
+    pub linked_prs: Vec<u64>,
+    pub updated_at: String,
+    /// How many PATCH requests changed it (for idempotency tests).
+    pub patches: u32,
+}
+
 #[derive(Debug, Default)]
 struct Repo {
     branches: HashMap<String, String>,
     prs: BTreeMap<u64, GhPr>,
     reviews: u64,
+    issues: BTreeMap<u64, GhIssue>,
+    /// Open Dependabot alert numbers with their update times.
+    alerts: BTreeMap<u64, String>,
+    next_comment: u64,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +92,16 @@ fn pr_json(repo: &str, p: &GhPr) -> Value {
         "base": {"ref": p.base_ref},
         "html_url": format!("https://github.com/{repo}/pull/{}", p.number),
         "updated_at": p.updated_at,
+    })
+}
+
+fn issue_json(repo: &str, i: &GhIssue) -> Value {
+    json!({
+        "number": i.number, "title": i.title, "body": i.body,
+        "state": if i.open { "open" } else { "closed" },
+        "labels": i.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+        "html_url": format!("https://github.com/{repo}/issues/{}", i.number),
+        "updated_at": i.updated_at,
     })
 }
 
@@ -165,6 +196,51 @@ impl GitHub {
             p.merge_sha = Some(fake_sha(&format!("{repo}#{number}:{}", p.head_sha)));
             p.updated_at = now.to_owned();
         }
+    }
+
+    pub(super) fn add_issue(
+        &mut self,
+        repo: &str,
+        number: u64,
+        title: &str,
+        body: &str,
+        labels: &[&str],
+        now: &str,
+    ) {
+        self.repos
+            .entry(repo.to_owned())
+            .or_default()
+            .issues
+            .insert(
+                number,
+                GhIssue {
+                    number,
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    open: true,
+                    labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                    comments: Vec::new(),
+                    linked_prs: Vec::new(),
+                    updated_at: now.to_owned(),
+                    patches: 0,
+                },
+            );
+    }
+
+    pub(super) fn issue_mut(&mut self, repo: &str, number: u64) -> Option<&mut GhIssue> {
+        self.repos.get_mut(repo)?.issues.get_mut(&number)
+    }
+
+    pub(super) fn issue(&self, repo: &str, number: u64) -> Option<GhIssue> {
+        self.repos.get(repo)?.issues.get(&number).cloned()
+    }
+
+    pub(super) fn add_alert(&mut self, repo: &str, number: u64, now: &str) {
+        self.repos
+            .entry(repo.to_owned())
+            .or_default()
+            .alerts
+            .insert(number, now.to_owned());
     }
 
     pub(super) fn add_project(&mut self, id: &str, title: &str) {
@@ -373,6 +449,131 @@ pub(super) fn handle_rest(
                 &json!({"id": 900 + r.reviews, "state": state, "commit_id": p.head_sha,
                                    "comment_ids": (1..=n_comments).map(|i| base + i).collect::<Vec<_>>()}),
             )
+        }
+        ("GET", ["issues"]) => {
+            let state = query_param(query, "state").unwrap_or_else(|| "open".into());
+            let want: Vec<String> = query_param(query, "labels")
+                .map(|l| {
+                    l.split(',')
+                        .map(|x| x.replace("%20", " ").replace("%2D", "-"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let Some(r) = gh.repos.get(&repo) else {
+                return json_resp(200, &json!([]));
+            };
+            let mut items: Vec<Value> = r
+                .issues
+                .values()
+                .filter(|i| match state.as_str() {
+                    "open" => i.open,
+                    "closed" => !i.open,
+                    _ => true,
+                })
+                .filter(|i| want.iter().all(|w| i.labels.iter().any(|l| l == w)))
+                .map(|i| issue_json(&repo, i))
+                .collect();
+            // GitHub lists pull requests as issues too; callers must skip them.
+            items.extend(r.prs.values().filter(|p| p.open).map(|p| {
+                json!({"number": p.number, "title": p.title, "state": "open", "labels": [],
+                       "pull_request": {"url": "pr"}, "updated_at": p.updated_at})
+            }));
+            json_resp(200, &Value::Array(items))
+        }
+        (m, ["issues", n]) => {
+            let Ok(n) = n.parse::<u64>() else {
+                return err_resp(404, "Not Found");
+            };
+            let Some(r) = gh.repos.get_mut(&repo) else {
+                return err_resp(404, "Not Found");
+            };
+            if let Some(p) = r.prs.get(&n) {
+                let mut v = pr_json(&repo, p);
+                v["pull_request"] = json!({"url": "pr"});
+                return json_resp(200, &v);
+            }
+            let Some(i) = r.issues.get_mut(&n) else {
+                return err_resp(404, "Not Found");
+            };
+            if m == "PATCH" {
+                if let Some(s) = body["state"].as_str() {
+                    i.open = s != "closed";
+                }
+                if let Some(l) = body["labels"].as_array() {
+                    i.labels = l
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect();
+                }
+                i.patches += 1;
+                i.updated_at = now.to_owned();
+            }
+            json_resp(200, &issue_json(&repo, i))
+        }
+        (m, ["issues", n, "comments"]) => {
+            let Some(r) = gh.repos.get_mut(&repo) else {
+                return err_resp(404, "Not Found");
+            };
+            let Some(i) = n.parse::<u64>().ok().and_then(|n| r.issues.get_mut(&n)) else {
+                return err_resp(404, "Not Found");
+            };
+            if m == "POST" {
+                i.comments.push((
+                    user.login.clone(),
+                    body["body"].as_str().unwrap_or_default().to_owned(),
+                ));
+                i.updated_at = now.to_owned();
+                r.next_comment += 1;
+                return json_resp(
+                    201,
+                    &json!({"id": 7000 + r.next_comment, "body": body["body"]}),
+                );
+            }
+            let list: Vec<Value> = i
+                .comments
+                .iter()
+                .map(|(a, b)| json!({"user": {"login": a}, "body": b, "created_at": now}))
+                .collect();
+            json_resp(200, &Value::Array(list))
+        }
+        ("GET", ["issues", n, "timeline"]) => {
+            let Some(r) = gh.repos.get(&repo) else {
+                return err_resp(404, "Not Found");
+            };
+            let Some(i) = n.parse::<u64>().ok().and_then(|n| r.issues.get(&n)) else {
+                return err_resp(404, "Not Found");
+            };
+            let mut events: Vec<Value> = i
+                .linked_prs
+                .iter()
+                .map(|n| {
+                    let p = r.prs.get(n);
+                    let open = p.is_none_or(|p| p.open);
+                    let merged_at = p.filter(|p| p.merged).map(|p| json!(p.updated_at));
+                    json!({"event": "cross-referenced", "source": {"issue": {
+                        "number": n, "state": if open { "open" } else { "closed" },
+                        "html_url": format!("https://github.com/{repo}/pull/{n}"),
+                        "repository": {"full_name": repo},
+                        "pull_request": {"merged_at": merged_at.unwrap_or(Value::Null)},
+                    }}})
+                })
+                .collect();
+            // Ordinary timeline noise the reader must skip.
+            events.push(json!({"event": "labeled", "label": {"name": "triage"}}));
+            json_resp(200, &Value::Array(events))
+        }
+        ("GET", ["dependabot", "alerts"]) => {
+            let list: Vec<Value> = gh
+                .repos
+                .get(&repo)
+                .map(|r| {
+                    r.alerts
+                        .iter()
+                        .map(|(n, at)| json!({"number": n, "state": "open", "updated_at": at}))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json_resp(200, &Value::Array(list))
         }
         ("POST", ["pulls", _, "comments", id, "replies"]) => json_resp(
             201,

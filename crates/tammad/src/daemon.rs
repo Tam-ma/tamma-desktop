@@ -546,6 +546,7 @@ async fn open_workflows(
     native: Option<Arc<tamma_computer_use::NativeRuntime>>,
 ) -> Option<Arc<tamma_workflows::Workflows>> {
     let mut cfg = config.workflows.clone();
+    let workspace_for_issues = workspace.clone();
     if !config.workflow_ports_injected {
         cfg.ports = tamma_workflows::Ports::default();
         cfg.ports.runner = Arc::new(tamma_workflows::ports::ProcessRunner {
@@ -554,7 +555,7 @@ async fn open_workflows(
         if let Some(ws) = &workspace {
             cfg.ports.forge = Arc::new(crate::workflow_forge::WorkflowForge {
                 workspace: ws.clone(),
-                connectors,
+                connectors: connectors.clone(),
             });
         }
         if let Some(hub) = &hub {
@@ -592,6 +593,24 @@ async fn open_workflows(
                     if let Some(wf) = weak.upgrade() {
                         if let Err(e) = wf.drive(&workflow_id) {
                             tracing::warn!(workflow_id, error = %e, "background workflow drive failed");
+                        }
+                    }
+                });
+            }));
+            // Built-in issue tools read and update issues through the connector runtime.
+            wf.set_issue_tracker(Arc::new(crate::workflow_issues::ConnectorIssues {
+                workspace: workspace_for_issues,
+                connectors,
+            }));
+            // A fired watcher wakes only its own project's Tamma, off the request path.
+            let handle = tokio::runtime::Handle::current();
+            let weak = Arc::downgrade(&wf);
+            wf.set_waker(Arc::new(move |project_id: String, message_id: String| {
+                let weak = weak.clone();
+                handle.spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.orc_wake(&project_id, &message_id) {
+                            tracing::warn!(error = %e, "wake-up failed");
                         }
                     }
                 });
@@ -786,6 +805,9 @@ fn start_workflow_background(
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Err(e) = wf.schedule_tick() {
                             tracing::warn!(error = %e, "schedule tick failed");
+                        }
+                        if let Err(e) = wf.watch_tick() {
+                            tracing::warn!(error = %e, "watcher tick failed");
                         }
                     })
                     .await;

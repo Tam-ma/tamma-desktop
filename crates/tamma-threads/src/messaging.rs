@@ -150,6 +150,14 @@ struct Page {
 }
 
 impl Threads {
+    /// The thread and project an agent token speaks for, so daemon-side gates (Tamma's
+    /// built-in tools) bind a call to the agent's own project. Never returns the token.
+    pub fn agent_identity(&self, token: &str) -> Result<(String, Option<String>)> {
+        let token = AgentToken(token.to_owned());
+        let sender = self.read(|c| token.resolve(c))?;
+        Ok((sender.thread_id.unwrap_or_default(), sender.project))
+    }
+
     pub(crate) fn steer_execution(
         &self,
         thread: &str,
