@@ -861,7 +861,7 @@ async fn cloud_cancel_stops_active_child_provider_turn() {
     c.call("provider.routing.chain.set",json!({"chain":{"id":"planning","scope":{"role":"planner"},"entries":[{"instance_id":"parent","model":"model"}]}})).await.unwrap();
     c.call(
         "provider.account.register",
-        json!({"instance_id":"child","driver":"claude","account":"child","models":["model"]}),
+        json!({"instance_id":"child","driver":"claude","account_home":"isolated","account":"child","models":["model"]}),
     )
     .await
     .unwrap();
