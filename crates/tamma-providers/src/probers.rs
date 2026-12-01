@@ -219,6 +219,36 @@ pub fn local_runtime_snapshot(runtime: Value, now_ms: i64) -> UsageSnapshot {
 // Codex app-server.
 // ---------------------------------------------------------------------------------------------
 
+/// Claude Code stream-json `get_usage` → subscription windows. Utilization is a percentage.
+pub fn claude_usage_snapshot(body: &Value, now_ms: i64) -> Result<UsageSnapshot, ProviderError> {
+    if body["rate_limits_available"].as_bool() != Some(true) {
+        return Err(ProviderError::unsupported(
+            "Claude Code does not report limits for this account",
+        ));
+    }
+    let limits = body["rate_limits"]
+        .as_object()
+        .ok_or_else(|| invalid("Claude Code"))?;
+    let mut snapshot = UsageSnapshot::new(now_ms);
+    // Only the two account-wide windows are read. Omitted or model-scoped limits cannot clear a block.
+    snapshot.full = false;
+    for (key, id, kind, mins) in [
+        ("five_hour", "session", WindowKind::Session, SESSION_MINS),
+        ("seven_day", "weekly", WindowKind::Weekly, WEEK_MINS),
+    ] {
+        if let Some(value) = limits.get(key) {
+            if let Some(used) = value["utilization"].as_f64().and_then(clamp_pct) {
+                let mut w = window(id, kind, label_for(kind), used);
+                w.resets_at_ms = instant_ms(&value["resets_at"]);
+                w.window_duration_mins = Some(mins as u32);
+                snapshot.windows.push(w);
+            }
+        }
+    }
+    // A subscription may report no rolling windows (for example a spend-only plan).
+    Ok(snapshot)
+}
+
 /// `account/rateLimits/read` → windows, reset credits and plan metadata.
 ///
 /// Model-specific limit snapshots never overwrite the main allowance: the `codex` entry of
@@ -229,8 +259,15 @@ pub fn codex_rate_limits_snapshot(
 ) -> Result<UsageSnapshot, ProviderError> {
     let rl = result
         .pointer("/rateLimitsByLimitId/codex")
+        .filter(|limit| !limit.is_null())
         .or_else(|| result.get("rateLimits"))
         .unwrap_or(result);
+    if rl.is_null() && result.get("rateLimits").is_some_and(Value::is_null) {
+        return Err(ProviderError::new(
+            ErrorKind::AuthExpired,
+            "Sign in to Codex to check limits",
+        ));
+    }
     if !rl.is_object() {
         return Err(invalid("Codex account/rateLimits/read"));
     }

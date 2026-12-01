@@ -47,6 +47,11 @@ export interface LimitAccount {
   stale: boolean;
   unavailable: boolean;
   checkedAt: number | null;
+  credentialGeneration?: number;
+  checkEnabled?: boolean;
+  probeSupported?: boolean;
+  reason?: string;
+  failure?: string;
 }
 
 const KIND_ORDER: Record<WindowKind, number> = { session: 0, weekly: 1, monthly: 2, model: 3 };
@@ -108,6 +113,11 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         stale: b(o["stale"]),
         unavailable,
         checkedAt: nOrNull(o["checked_at_ms"]),
+        credentialGeneration: n(o["credential_generation"]),
+        probeSupported: o["probe_supported"] !== false,
+        checkEnabled: o["check_enabled"] !== false,
+        reason: s(obj(o["unavailable"])["reason"]),
+        failure: s(obj(o["unavailable"])["message"]),
       };
     })
     .filter((a): a is LimitAccount => a !== null);

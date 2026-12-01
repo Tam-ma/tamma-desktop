@@ -112,6 +112,62 @@ fi
 }
 
 #[test]
+fn usage_probe_follows_folder_changes_and_keeps_host_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let binary = home.join("claude");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+[ "$0" = "$HOME/claude" ] || exit 1
+if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
+IFS= read -r request || exit 1
+case "$request" in *'"subtype":"get_usage"'*) ;; *) exit 1 ;; esac
+cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/limits.json"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = HubConfig::new(home.join(".tamma/providers"));
+    config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+    let hub = ProviderHub::open(config, Arc::new(|_| {})).unwrap();
+    hub.register(
+        serde_json::from_value(json!({
+            "instance_id":"work", "driver":"claude", "account_home":"system", "config":{"binary":binary}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/claude-get-usage.json")).unwrap();
+    for (mode, folder, percent) in [
+        (json!("system"), ".claude", 12),
+        (json!("isolated"), ".tamma/providers/work/driver-home", 42),
+        (json!({"custom":"~/personal"}), "personal", 72),
+    ] {
+        hub.update(
+            serde_json::from_value(json!({"instance_id":"work","account_home":mode})).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            hub.quota_snapshot(Some("work")).unwrap()["accounts"][0]["checked_at_ms"].is_null()
+        );
+        let path = home.join(folder);
+        fs::create_dir_all(&path).unwrap();
+        let mut response = fixture.clone();
+        response["response"]["response"]["rate_limits"]["five_hour"]["utilization"] =
+            json!(percent);
+        fs::write(path.join("limits.json"), response.to_string()).unwrap();
+        let result = hub.probe("work").unwrap();
+        assert_eq!(
+            result["usage"]["windows"][0]["used_percent"].as_f64(),
+            Some(f64::from(percent))
+        );
+    }
+}
+
+#[test]
 fn relative_ambient_account_folder_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = HubConfig::new(temp.path().join("providers"));

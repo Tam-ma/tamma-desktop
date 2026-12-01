@@ -1315,12 +1315,13 @@ impl CodexDriver {
     /// One quiet app-server request (no thread, no turn, no spend). `Unsupported` when the
     /// instance uses `exec`, the CLI has no app-server, or the method is unknown — Tier 2/3
     /// usage stays active in every such case.
-    fn quiet_rpc(
+    fn quiet_rpc<T>(
         &self,
         ctx: &DriverContext,
         method: &str,
         params: Value,
-    ) -> Result<Value, ProviderError> {
+        decode: impl FnOnce(Value) -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
         if CodexTransport::from_config(&ctx.instance.config)? == CodexTransport::Exec {
             return Err(ProviderError::unsupported(
                 "quiet Codex probes need the app-server transport",
@@ -1336,13 +1337,13 @@ impl CodexDriver {
             }
         };
         let result = match conn.call(method, params, self.limits.request_timeout, &cancel) {
-            Ok(v) => Ok(v),
+            Ok(v) => decode(v),
             Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => Err(
                 ProviderError::unsupported(format!("the installed codex has no `{method}`")),
             ),
             Err(e) => Err(call_error(method, e, &mut conn)),
         };
-        if conn.alive() {
+        if result.is_ok() && conn.alive() {
             self.release(ctx, conn);
         }
         result
@@ -1946,11 +1947,22 @@ impl ProviderDriver for CodexDriver {
         &self,
         ctx: &DriverContext,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
-        let result = self.quiet_rpc(ctx, "account/rateLimits/read", Value::Null)?;
-        crate::probers::codex_rate_limits_snapshot(
-            &result,
-            crate::clock::Clock::now_ms(&crate::clock::SystemClock),
-        )
+        let program = Self::program(&ctx.instance);
+        let args = ["login", "status"].map(String::from);
+        if crate::setup::run_status_command(ctx, &program, &args).state
+            == crate::setup::AuthState::Required
+        {
+            return Err(ProviderError::new(
+                ErrorKind::AuthExpired,
+                "Sign in to Codex to check limits",
+            ));
+        }
+        self.quiet_rpc(ctx, "account/rateLimits/read", Value::Null, |result| {
+            crate::probers::codex_rate_limits_snapshot(
+                &result,
+                crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+            )
+        })
     }
 
     /// Explicit catalog refresh: paged `model/list` on the app-server.
@@ -1962,7 +1974,7 @@ impl ProviderDriver for CodexDriver {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
             };
-            let page = self.quiet_rpc(ctx, "model/list", params)?;
+            let page = self.quiet_rpc(ctx, "model/list", params, Ok)?;
             for id in crate::probers::model_ids(&page) {
                 if !out.contains(&id) {
                     out.push(id);

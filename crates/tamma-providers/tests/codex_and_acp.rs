@@ -1666,3 +1666,84 @@ fn acp_fails_closed_on_restricted_turns_before_launching() {
     }
     assert!(launcher.launches().is_empty(), "nothing launched");
 }
+
+#[test]
+fn quota_probes_only_initialize_and_read_limits() {
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let req = a.expect("account/rateLimits/read");
+        a.reply(
+            &req,
+            json!({"rateLimits":{"limitId":"codex","secondary":{
+                "usedPercent":24,"windowDurationMins":10080,"resetsAt":1784710800
+            }}}),
+        );
+        assert!(a.rx.recv_timeout(WAIT).is_err(), "unexpected extra RPC");
+    })]);
+    let f = fixture("codex", json!({}));
+    let reading = codex(&launcher).probe_usage(&f.ctx).unwrap();
+    assert_eq!(reading.windows[0].used_percent, 24.0);
+    assert_eq!(reading.windows[0].resets_at_ms, Some(1784710800000));
+    launcher.join();
+
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({"_meta":{"quotaMethod":"_account/quota"}}));
+        let req = a.expect("_account/quota");
+        a.reply(
+            &req,
+            json!({"windows":[{"id":"weekly","remainingFraction":0.25,
+            "windowDurationMins":10080,"resetsAt":"2026-07-22T09:00:00Z"}]}),
+        );
+        assert!(a.rx.recv_timeout(WAIT).is_err(), "unexpected extra RPC");
+    })]);
+    let f = fixture("antigravity", json!({}));
+    let reading = acp(DriverKind::Antigravity, &launcher)
+        .probe_usage(&f.ctx)
+        .unwrap();
+    assert_eq!(reading.windows[0].used_percent, 75.0);
+    assert_eq!(reading.windows[0].resets_at_ms, Some(1784710800000));
+    launcher.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn signed_out_codex_only_runs_login_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("codex");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = login ] && [ "$2" = status ] || exit 2
+echo 'Not logged in' >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launcher = MockLauncher::with(vec![]);
+    let f = fixture("codex", json!({"binary":binary}));
+    let err = codex(&launcher).probe_usage(&f.ctx).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::AuthExpired);
+    assert!(launcher.launches().is_empty());
+}
+
+#[test]
+fn null_codex_limits_require_sign_in_and_release_the_server() {
+    let launcher = MockLauncher::with(vec![script(|agent| {
+        codex_handshake(&agent);
+        let req = agent.expect("account/rateLimits/read");
+        agent.reply(&req, json!({"rateLimits": null}));
+        agent.wait_eof();
+    })]);
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate an older binary without a login-status command via the real status runner.
+    let f = fixture("codex", json!({"binary":dir.path().join("missing")}));
+    let driver = codex(&launcher);
+    assert_eq!(
+        driver.probe_usage(&f.ctx).unwrap_err().kind,
+        ErrorKind::AuthExpired
+    );
+    assert_eq!(launcher.kills(), 1);
+    launcher.join();
+}

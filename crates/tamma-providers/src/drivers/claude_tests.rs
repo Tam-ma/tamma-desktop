@@ -951,3 +951,35 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
         "only the allowlisted tool reaches the operator"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn usage_probe_sends_only_a_usage_control_request() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("claude");
+    let response: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/claude-get-usage.json")).unwrap();
+    let script = r#"#!/bin/sh
+if [ "$1" != auth ]; then
+  [ "$ENABLE_CLAUDEAI_MCP_SERVERS:$CLAUDE_CODE_AUTO_CONNECT_IDE:$CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL" = "false:0:1" ] || exit 1
+fi
+if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit; fi
+read -r frame
+case "$frame" in
+  *'"type":"user"'*) exit 2 ;;
+  *'"subtype":"get_usage"'*'"type":"control_request"'*) ;;
+  *) exit 3 ;;
+esac
+echo 'FIXTURE'
+"#
+    .replace("FIXTURE", &response.to_string());
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_dir, ctx) = context(json!({"binary":binary}));
+    let result = ClaudeDriver::new().probe_usage(&ctx).unwrap();
+    assert_eq!(result.windows.len(), 2);
+    assert_eq!(result.windows[0].used_percent, 12.0);
+    assert_eq!(result.windows[1].id, "weekly");
+    assert_eq!(result.windows[1].resets_at_ms, Some(1784710800000));
+}

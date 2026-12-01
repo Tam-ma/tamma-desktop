@@ -302,3 +302,19 @@ fn probe_errors_are_classified_without_leaking_the_credential() {
     let err = driver(HttpApi::OpenAi).probe_usage(&unbound).unwrap_err();
     assert_eq!(err.kind, ErrorKind::AuthExpired);
 }
+
+#[test]
+fn claude_usage_fixture_preserves_window_percentages_and_reset_times() {
+    let frame: Value =
+        serde_json::from_str(include_str!("fixtures/claude-get-usage.json")).unwrap();
+    let body = &frame["response"]["response"];
+    let read = tamma_providers::probers::claude_usage_snapshot(body, 42).unwrap();
+    assert_eq!(read.checked_at_ms, 42);
+    assert_eq!(read.windows.len(), 2);
+    assert_eq!(read.windows[0].kind, WindowKind::Session);
+    assert_eq!(read.windows[0].used_percent, 12.0);
+    assert_eq!(read.windows[0].resets_at_ms, Some(1784385540000));
+    assert_eq!(read.windows[1].kind, WindowKind::Weekly);
+    assert_eq!(read.windows[1].used_percent, 45.5);
+    assert_eq!(read.windows[1].resets_at_ms, Some(1784710800000));
+}
