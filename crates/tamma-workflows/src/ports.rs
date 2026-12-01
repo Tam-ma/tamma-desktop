@@ -991,6 +991,13 @@ pub struct ChatRequest {
     /// Optional run id for usage attribution (e.g. attributing Tamma's completion check to the run).
     #[serde(default)]
     pub run_id: Option<String>,
+    /// The account and model the person chose in the message box for this one turn;
+    /// `None` follows the project's routing order.
+    #[serde(default)]
+    pub model: Option<tamma_providers::hub::ModelPin>,
+    /// Reasoning options for that model (the hub checks them against what it advertises).
+    #[serde(default)]
+    pub options: Option<tamma_providers::driver::TurnOptions>,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -1053,6 +1060,8 @@ impl ChatModel for HubChat {
         if req.run_id.is_some() {
             spec.run_id = req.run_id.clone();
         }
+        spec.model = req.model.clone();
+        spec.options = req.options.clone();
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }
@@ -1082,8 +1091,14 @@ impl ChatModel for HubChat {
                 _ => text.push(line),
             }
         }
+        // The account the person chose could not answer and another one did: the reply
+        // opens with that sentence, so it is read and kept with the message.
+        let mut text = text.join("\n").trim().to_owned();
+        if let Some(note) = v["pin_fallback"]["note"].as_str().filter(|n| !n.is_empty()) {
+            text = format!("{note}\n\n{text}");
+        }
         Ok(ChatReply {
-            text: text.join("\n").trim().to_owned(),
+            text,
             tool_calls,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),

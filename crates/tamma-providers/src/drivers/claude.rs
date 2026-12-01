@@ -27,8 +27,8 @@ use serde_json::{json, Value};
 
 use crate::driver::{
     ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
-    HealthReport, Protocol, ProviderDriver, ProviderError, TurnEvent, TurnExecutionContext,
-    TurnOutcome, TurnRequest, UserQuestionRequest,
+    HealthReport, ModelOption, ModelOptionChoice, ModelOptionKind, Protocol, ProviderDriver,
+    ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
     classify_text, claude_result_from_value, claude_usage, safe_token, HarnessDriver, HarnessSpec,
@@ -954,6 +954,21 @@ impl ClaudeDriver {
                 if let Some(model) = model {
                     args.push(format!("--model={model}"));
                 }
+                if let Some(options) = &req.options {
+                    if let Some(level) = options.reasoning_effort.as_deref() {
+                        args.push(format!("--effort={}", safe_token("effort", level)?));
+                    }
+                    // `Some(false)` is an explicit Off: Claude Code keeps its own setting only
+                    // when nothing is said.
+                    if let Some(fast) = options.fast_mode {
+                        args.push("--settings".into());
+                        args.push(if fast {
+                            r#"{"fastMode":true}"#.to_owned()
+                        } else {
+                            r#"{"fastMode":false}"#.to_owned()
+                        });
+                    }
+                }
                 if let Some(id) = resume {
                     args.push(format!("--resume={id}"));
                     if req.fork_session {
@@ -1144,6 +1159,84 @@ pub(crate) const MODEL_ALIASES: &[&str] = &[
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
 ];
+
+/// What one Claude Code model accepts on a turn: the `--effort` levels it knows (its own
+/// default first in the sense of `is_default`) and whether the `fastMode` setting applies.
+/// After T3 Code's bundled catalog (`apps/server/src/provider/model-manifest.json`,
+/// `claudeAgent.profiles`): Opus 5.5 reasons at `medium` and has Fast mode; Sonnet 5.5 at
+/// `high` without it; Haiku 5.5 and Fable 5.2 at `medium` without it. A model the catalog
+/// does not name (a custom one) is offered nothing rather than a guess.
+struct ClaudeCaps {
+    default_effort: &'static str,
+    levels: &'static [(&'static str, &'static str)],
+    fast_mode: bool,
+}
+
+const LEVELS: &[(&str, &str)] = &[
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra high"),
+    ("max", "Max"),
+];
+
+fn capabilities(model: &str) -> Option<ClaudeCaps> {
+    // `claude-opus-5-5[1m]` is the same model as far as the dial goes.
+    let m = model
+        .split('[')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let (default_effort, fast_mode) = match m.as_str() {
+        "opus" | "claude-opus-5-5" => ("medium", true),
+        "sonnet" | "claude-sonnet-5-5" => ("high", false),
+        "haiku" | "claude-haiku-5-5" => ("medium", false),
+        "fable" | "claude-fable-5-2" => ("medium", false),
+        _ => return None,
+    };
+    Some(ClaudeCaps {
+        default_effort,
+        levels: LEVELS,
+        fast_mode,
+    })
+}
+
+/// `--effort` and the `fastMode` setting exist on the `stream_json` transport only; the
+/// bridge's start frame carries neither.
+pub(crate) fn model_options(config: &Value, model: &str) -> Vec<ModelOption> {
+    if !matches!(
+        ClaudeTransport::from_config(config),
+        Ok(ClaudeTransport::StreamJson)
+    ) {
+        return Vec::new();
+    }
+    let Some(caps) = capabilities(model) else {
+        return Vec::new();
+    };
+    let mut options = vec![ModelOption {
+        id: "reasoning_effort".into(),
+        label: "Reasoning effort".into(),
+        kind: ModelOptionKind::Select,
+        choices: caps
+            .levels
+            .iter()
+            .map(|(id, label)| ModelOptionChoice {
+                id: (*id).into(),
+                label: (*label).into(),
+                is_default: *id == caps.default_effort,
+            })
+            .collect(),
+    }];
+    if caps.fast_mode {
+        options.push(ModelOption {
+            id: "fast_mode".into(),
+            label: "Fast mode".into(),
+            kind: ModelOptionKind::Boolean,
+            choices: Vec::new(),
+        });
+    }
+    options
+}
 
 impl ProviderDriver for ClaudeDriver {
     fn catalog_is_builtin(&self) -> bool {

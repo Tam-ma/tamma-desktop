@@ -13,6 +13,10 @@ export interface DiffCursorWire {
 
 export interface SettingsEntry { instance_id: string; model: string }
 export interface SettingsOrder { role: string; entries: SettingsEntry[]; role_models?: {allow: string[]; deny: string[]} }
+/** The account and model a chat turn is pinned to (an empty `model` is the account's default). */
+export interface ChatModelPick { instance_id: string; model: string; options?: TurnOptions }
+/** Reasoning options for one turn; each value is checked by the daemon against the model. */
+export interface TurnOptions { reasoning_effort?: string; fast_mode?: boolean }
 export interface DecisionRoleModelPairWire { small: string; large: string }
 export interface DecisionPointPolicyWire {
   mode: "off" | "observe" | "recommend" | "act";
@@ -30,7 +34,7 @@ export type DaemonOp =
   | { op: "project_tamma_model_clear"; project_id: string }
   | { op: "tamma_status"; project_id?: string }
   | { op: "routing_order_set"; orders: SettingsOrder[]; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision: number }
-  | { op: "orc_chat"; project_id: string; text: string; command_id?: string }
+  | { op: "orc_chat"; project_id: string; text: string; command_id?: string; model?: ChatModelPick; options?: TurnOptions }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string }
   | { op: "workflow_status"; workflow_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
@@ -121,7 +125,7 @@ export type DaemonOp =
   | { op: "quota_redeem"; instance_id: string; credit_id: string; window_id?: string }
   | { op: "budget_status"; scope?: string }
   | { op: "handoff_plan"; workflow_id: string; target_instance_id: string }
-  | { op: "routing_simulate"; role?: string; task_type?: string; phase?: string; estimated_input_tokens?: number }
+  | { op: "routing_simulate"; role?: string; project_id?: string; task_type?: string; phase?: string; estimated_input_tokens?: number }
   // D9-4
   | { op: "thread_list"; project_id?: string; limit?: number }
   | { op: "thread_tree"; thread_id: string }

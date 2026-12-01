@@ -795,6 +795,7 @@ mod tests {
             fork_session: false,
             allowed_tools: None,
             max_turns: None,
+            options: None,
         };
         for driver in [DriverKind::ClaudeAgent, DriverKind::Codex] {
             let h = HarnessDriver::new(HarnessSpec::for_driver(&driver));

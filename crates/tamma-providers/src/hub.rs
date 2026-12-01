@@ -17,15 +17,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::chains::{
-    evaluate, sibling_subscriptions, CandidateDecision, ChainConfig, Exclusion, ModelTier, Oracle,
-    ProviderChain, RoutingRequest, SwitchContext, SwitchMode,
+    evaluate, sibling_subscriptions, CandidateDecision, ChainConfig, ChainEntry, Exclusion,
+    ModelTier, Oracle, ProviderChain, RoutingRequest, SwitchContext, SwitchMode,
 };
 use crate::clock::{rfc3339, Clock, SystemClock};
 use crate::cost::{format_usd, Attribution, Bucket, CostLedger, Micros, Period, PriceBook};
 use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
 use crate::driver::{
-    Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, McpServerSpec,
-    ProviderError, RedeemOutcome, TurnExecutionContext, TurnOutcome, TurnRequest,
+    check_turn_options, model_options, trim_turn_options, Capabilities, DriverContext,
+    DriverFactory, ErrorKind, HealthReport, McpServerSpec, ProviderError, RedeemOutcome,
+    TurnExecutionContext, TurnOptions, TurnOutcome, TurnRequest,
 };
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
@@ -428,6 +429,131 @@ pub struct TurnSpec {
     /// Hard model-turn budget (`>= 1`), same routing contract as `allowed_tools`.
     #[serde(default)]
     pub max_turns: Option<u16>,
+    /// Runs this turn on the account and model the person chose from the message box, ahead
+    /// of the routing order for this one turn. The account must still be admissible.
+    #[serde(default)]
+    pub model: Option<ModelPin>,
+    /// Reasoning options for that model; checked against the driver's advertised options.
+    #[serde(default)]
+    pub options: Option<TurnOptions>,
+}
+
+/// The account and model one turn is pinned to (`TurnSpec::model`). An empty `model` is the
+/// account's own default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPin {
+    pub instance_id: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// Why a pinned account could not be admitted: the first exclusion the selection reported
+/// (`quota_exhausted`, `auth_required`, `budget_denied`, …), or `cannot_run`.
+fn pin_exclusion(err: &HubError) -> String {
+    err.data
+        .as_ref()
+        .and_then(|d| d["exclusions"].as_array())
+        .and_then(|xs| xs.first())
+        .and_then(|x| x["reason"].as_str())
+        .unwrap_or("cannot_run")
+        .to_owned()
+}
+
+fn pin_error_reason(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::QuotaExhausted => "quota_exhausted",
+        ErrorKind::AuthExpired => "auth_required",
+        ErrorKind::BudgetExceeded => "budget_denied",
+        ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
+        ErrorKind::ContextOverflow => "context_overflow",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::Cancelled | ErrorKind::Unknown => "error",
+    }
+}
+
+/// Why a pinned account could not run, in the words the chat shows.
+fn pin_fallback_phrase(reason: &str) -> &'static str {
+    match reason {
+        "quota_exhausted" => "is out of quota",
+        "auth_required" => "needs to sign in again",
+        "budget_denied" => "is over its budget",
+        _ => "cannot run right now",
+    }
+}
+
+/// "Your chosen account is out of quota; used Codex (personal) gpt-5 instead."
+fn pin_fallback_note(
+    inner: &Inner,
+    fallback: &Value,
+    used_instance: &str,
+    used_model: &str,
+) -> String {
+    let label = |id: &str| -> String {
+        inner
+            .state
+            .registry
+            .get(id)
+            .map(|i| {
+                let tool = if i.display_name.is_empty() {
+                    i.driver.display_provider().to_owned()
+                } else {
+                    i.display_name.clone()
+                };
+                if i.account_label.is_empty() {
+                    tool
+                } else {
+                    format!("{tool} ({})", i.account_label)
+                }
+            })
+            .unwrap_or_else(|| id.to_owned())
+    };
+    let chosen = fallback["instance_id"].as_str().unwrap_or_default();
+    let reason = fallback["reason"].as_str().unwrap_or("cannot_run");
+    let used = label(used_instance);
+    let mut note = format!(
+        "Your chosen account {} {}; used {}{} instead",
+        label(chosen),
+        pin_fallback_phrase(reason),
+        used,
+        if used_model.is_empty() {
+            String::new()
+        } else {
+            format!(" {used_model}")
+        }
+    );
+    // Options the fallback model does not support were dropped: say which.
+    let dropped: Vec<&str> = fallback["dropped_options"]
+        .as_array()
+        .map(|xs| xs.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    if !dropped.is_empty() {
+        let list = match dropped.as_slice() {
+            [one] => (*one).to_owned(),
+            [first, last] => format!("{first} and {last}"),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            [] => String::new(),
+        };
+        note.push_str(&format!(
+            "; {} {} available there",
+            list,
+            if dropped.len() == 1 {
+                "isn't"
+            } else {
+                "aren't"
+            }
+        ));
+    }
+    note.push('.');
+    note
+}
+
+/// The name of a turn option when the pinned model's own label cannot be read.
+fn pin_option_name(id: &str) -> &'static str {
+    match id {
+        "reasoning_effort" => "Reasoning effort",
+        "fast_mode" => "Fast mode",
+        _ => "an option",
+    }
 }
 
 /// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
@@ -580,6 +706,9 @@ struct EpisodeInput<'a> {
     max_output_tokens: Option<u64>,
     budget_excluded: &'a BTreeSet<String>,
     manual: Option<(&'a str, Option<&'a str>)>,
+    /// The account and model a turn was pinned to from the message box: admitted for this
+    /// one turn even when the routing order does not list it.
+    pin: Option<(&'a str, &'a str)>,
     /// Accounts (fold keys) that cannot enforce this turn's restrictions.
     unenforcing: Option<&'a BTreeSet<String>>,
 }
@@ -983,7 +1112,30 @@ impl HubState {
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
     fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
-        let chain = self.resolve_turn_chain(inp.request, inp.fallback, inp.review_authors)?;
+        let mut chain = self.resolve_turn_chain(inp.request, inp.fallback, inp.review_authors)?;
+        // A pinned turn runs on its model first; the configured order follows it as fallback.
+        let manual = match inp.pin {
+            Some((target, model)) => {
+                if !chain
+                    .entries
+                    .iter()
+                    .any(|e| e.instance_id.eq_ignore_ascii_case(target) && e.model == model)
+                {
+                    chain.entries.insert(
+                        0,
+                        ChainEntry {
+                            instance_id: target.to_owned(),
+                            model: model.to_owned(),
+                            tier: None,
+                            allow_roles: Vec::new(),
+                            deny_roles: Vec::new(),
+                        },
+                    );
+                }
+                Some((target, Some(model)))
+            }
+            None => inp.manual,
+        };
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
         let was_suspended = prev.as_ref().is_some_and(|r| r.suspended.is_some());
@@ -1024,7 +1176,7 @@ impl HubState {
         );
         let mut decisions = plain.clone();
 
-        let outcome = if let Some((target, model)) = inp.manual {
+        let outcome = if let Some((target, model)) = manual {
             let pos = chain
                 .entries
                 .iter()
@@ -1178,6 +1330,19 @@ impl HubState {
             }
         };
 
+        // A turn pinned from the message box is a one-off: it never becomes the conversation's
+        // route, so the next unpinned turn re-resolves the configured order (and the pick
+        // cannot leak to another sender on the same route).
+        if inp.pin.is_some() {
+            return Ok(Episode {
+                workflow_id: inp.workflow_id.to_owned(),
+                task: inp.task.to_owned(),
+                chain_id: chain.id,
+                chain_revision: revision,
+                decisions,
+                outcome,
+            });
+        }
         let route = self
             .routes
             .entry(inp.workflow_id.to_owned())
@@ -1950,7 +2115,8 @@ impl ProviderHub {
         })
     }
 
-    /// `provider.account.list`.
+    /// `provider.account.list`. Each account also carries `model_options`: the reasoning
+    /// options its driver can apply per discovered model (models with none are left out).
     pub fn list(&self, include_removed: bool) -> Value {
         let inner = self.lock();
         let now = self.now();
@@ -1963,6 +2129,22 @@ impl ProviderHub {
                 let mut v = self.instance_view(i);
                 if let Some(o) = v.as_object_mut() {
                     o.insert("status".into(), json!(inner.state.account_status(i, now)));
+                    let mut options = serde_json::Map::new();
+                    for model in i.models.iter() {
+                        let supported = model_options(&i.driver, &i.config, model);
+                        if !supported.is_empty() {
+                            options.insert(model.clone(), json!(supported));
+                        }
+                    }
+                    // The account's own default (an empty model id) is only offered options when
+                    // the account names that default; otherwise what it runs is unknown.
+                    if let Some(default_model) = i.default_model.as_ref() {
+                        let supported = model_options(&i.driver, &i.config, default_model);
+                        if !supported.is_empty() {
+                            options.insert(String::new(), json!(supported));
+                        }
+                    }
+                    o.insert("model_options".into(), Value::Object(options));
                 }
                 v
             })
@@ -2340,6 +2522,7 @@ impl ProviderHub {
                 budget_excluded: &none,
                 manual: None,
                 unenforcing: None,
+                pin: None,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
                 continue;
@@ -2660,6 +2843,7 @@ impl ProviderHub {
                     .as_deref()
                     .map(|t| (t, spec.target_model.as_deref())),
                 unenforcing: None,
+                pin: None,
             },
         )?;
         let mut v = e.view();
@@ -2709,6 +2893,7 @@ impl ProviderHub {
                     .as_deref()
                     .map(|t| (t, spec.target_model.as_deref())),
                 unenforcing: None,
+                pin: None,
             },
         )?;
         inner.pending_model_hints.remove(&wf);
@@ -2810,10 +2995,40 @@ impl ProviderHub {
             .estimated_input_tokens
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
         let fallback = self.default_chain(&req);
+        // A pinned turn names a live account and a model that account discovered; an empty
+        // model is the account's own default. The pin holds for the first admission only: once
+        // that account cannot run, the turn follows the configured order and says so.
+        let mut pin: Option<(String, String)> = match &spec.model {
+            Some(pin) => {
+                let inner = self.lock();
+                let inst = inner.state.registry.live(&pin.instance_id)?;
+                let model = if pin.model.is_empty() {
+                    inst.default_model.clone().unwrap_or_default()
+                } else {
+                    pin.model.clone()
+                };
+                // A built-in catalog is a suggestion, not an entitlement list: an explicit
+                // model must be one this account lists, discovered or added by the person.
+                if !model.is_empty()
+                    && !inst.models.contains(&model)
+                    && !inst.custom_models.contains(&model)
+                {
+                    return Err(HubError::invalid(format!(
+                        "`{model}` is not a model of account `{}`",
+                        inst.instance_id
+                    )));
+                }
+                Some((inst.instance_id.to_string(), model))
+            }
+            None => None,
+        };
         let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
         let hint = self.model_hint(&spec.workflow_id, &req, &task, false);
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
+        // Set when the pinned account could not run and the turn fell back to the order.
+        let mut pin_fallback: Option<Value> = None;
+        let pinned = pin.clone();
         let max_rounds = {
             let inner = self.lock();
             inner
@@ -2834,22 +3049,42 @@ impl ProviderHub {
                         spec.workflow_id
                     )));
                 }
-                let mut e = inner.state.episode(
+                macro_rules! episode_input {
+                    ($pin:expr) => {
+                        EpisodeInput {
+                            review_authors: &spec.review_authors,
+                            fallback: fallback.as_ref(),
+                            workflow_id: &spec.workflow_id,
+                            request: &req,
+                            task: &task,
+                            project_id: spec.project_id.as_deref(),
+                            input_tokens,
+                            max_output_tokens: spec.max_output_tokens,
+                            budget_excluded: &budget_excluded,
+                            manual: None,
+                            unenforcing: unenforcing.as_ref(),
+                            pin: $pin,
+                        }
+                    };
+                }
+                let mut e = match inner.state.episode(
                     now,
-                    &EpisodeInput {
-                        review_authors: &spec.review_authors,
-                        fallback: fallback.as_ref(),
-                        workflow_id: &spec.workflow_id,
-                        request: &req,
-                        task: &task,
-                        project_id: spec.project_id.as_deref(),
-                        input_tokens,
-                        max_output_tokens: spec.max_output_tokens,
-                        budget_excluded: &budget_excluded,
-                        manual: None,
-                        unenforcing: unenforcing.as_ref(),
-                    },
-                )?;
+                    &episode_input!(pin.as_ref().map(|(i, m)| (i.as_str(), m.as_str()))),
+                ) {
+                    Ok(e) => e,
+                    // The pinned account cannot run now (out of quota, signed out, over
+                    // budget): this turn follows the configured order instead of failing.
+                    Err(err) if pin.is_some() => {
+                        pin_fallback = Some(json!({
+                            "instance_id": pin.as_ref().map(|(i, _)| i),
+                            "model": pin.as_ref().map(|(_, m)| m),
+                            "reason": pin_exclusion(&err),
+                        }));
+                        pin = None;
+                        inner.state.episode(now, &episode_input!(None))?
+                    }
+                    Err(err) => return Err(err),
+                };
                 let explanation = hint.as_ref().and_then(|h| h.apply(&mut e, &inner.state));
                 let mut events = inner.state.episode_events(&e, now, false);
                 let Some(selection) = e.selection().cloned() else {
@@ -2862,6 +3097,39 @@ impl ProviderHub {
                     return Ok(v);
                 };
                 let inst = inner.state.registry.live(&selection.instance_id)?.clone();
+                // Options come from the WebView: only what the model's driver advertises runs.
+                // A pinned turn that fell back keeps what the fallback model supports; the rest
+                // is dropped and named in the note, never held against the turn.
+                let supported = model_options(&inst.driver, &inst.config, &selection.model);
+                let options = match &spec.options {
+                    Some(options) if pin_fallback.is_some() => {
+                        let (kept, dropped) = trim_turn_options(options, &supported, &|id| {
+                            pinned
+                                .as_ref()
+                                .and_then(|(instance_id, model)| {
+                                    inner.state.registry.get(instance_id).map(|i| {
+                                        model_options(&i.driver, &i.config, model)
+                                            .into_iter()
+                                            .find(|o| o.id == id)
+                                            .map(|o| o.label)
+                                    })
+                                })
+                                .flatten()
+                                .unwrap_or_else(|| pin_option_name(id).to_owned())
+                        });
+                        if let Some(fallback) = pin_fallback.as_mut().and_then(Value::as_object_mut)
+                        {
+                            fallback.insert("dropped_options".into(), json!(dropped));
+                        }
+                        kept
+                    }
+                    other => {
+                        if let Some(options) = other {
+                            check_turn_options(options, &supported).map_err(HubError::invalid)?;
+                        }
+                        other.clone()
+                    }
+                };
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
                     inst.instance_id.as_str(),
@@ -2990,6 +3258,7 @@ impl ProviderHub {
                     fork_session: false,
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
+                    options,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -3048,6 +3317,15 @@ impl ProviderHub {
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "completed"}));
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
+                        if let Some(mut fallback) = pin_fallback.take() {
+                            fallback["note"] = json!(pin_fallback_note(
+                                inner,
+                                &fallback,
+                                &dispatch.selection.instance_id,
+                                &dispatch.selection.model
+                            ));
+                            o.insert("pin_fallback".into(), fallback);
+                        }
                     }
                     return Ok(v);
                 }
@@ -3069,6 +3347,15 @@ impl ProviderHub {
                             "selected": dispatch.selection,
                             "attempts": attempts,
                             "reconcile_required": err.outcome_uncertain,
+                        }));
+                    }
+                    // The pinned account failed mid-turn: the retry follows the configured
+                    // order (settle_failure already recorded the block and the exclusion).
+                    if let Some((instance_id, model)) = pin.take() {
+                        pin_fallback = Some(json!({
+                            "instance_id": instance_id,
+                            "model": model,
+                            "reason": pin_error_reason(err.kind),
                         }));
                     }
                 }

@@ -90,6 +90,77 @@ pub struct SettingsEntry {
     model: String,
 }
 
+/// The account and model chosen in the message box for one chat turn. An empty `model` is the
+/// account's own default.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatModelPick {
+    instance_id: String,
+    #[serde(default)]
+    model: String,
+}
+
+/// Reasoning options chosen with a model for one chat turn. tammad checks each against what
+/// the model supports; the host bounds the shape.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTurnOptions {
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    fast_mode: Option<bool>,
+}
+
+/// A model id or option level from the WebView: a short printable token without spaces.
+fn token(field: &str, v: &str, max: usize) -> Result<String, CommandError> {
+    let t = v.trim();
+    if t.is_empty() || t.len() > max || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(bad(format!(
+            "{field} must be 1-{max} characters without spaces"
+        )));
+    }
+    Ok(t.to_owned())
+}
+
+/// A model id, which may be empty (the account's default).
+fn model_id(field: &str, v: &str) -> Result<String, CommandError> {
+    if v.is_empty() {
+        return Ok(String::new());
+    }
+    token(field, v, 200)
+}
+
+fn chat_pick(pick: &Option<ChatModelPick>) -> Result<Option<Value>, CommandError> {
+    pick.as_ref()
+        .map(|p| {
+            Ok(json!({
+                "instance_id": id("instance_id", &p.instance_id)?,
+                "model": model_id("model", &p.model)?,
+            }))
+        })
+        .transpose()
+}
+
+fn chat_options(options: &Option<ChatTurnOptions>) -> Result<Option<Value>, CommandError> {
+    options
+        .as_ref()
+        .map(|o| {
+            let effort = o
+                .reasoning_effort
+                .as_deref()
+                .map(|e| token("reasoning_effort", e, 32))
+                .transpose()?;
+            if effort.is_none() && o.fast_mode.is_none() {
+                return Err(bad("choose a reasoning effort or fast mode"));
+            }
+            Ok(json!({
+                "reasoning_effort": effort,
+                "fast_mode": o.fast_mode,
+            }))
+        })
+        .transpose()
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonOp {
@@ -111,6 +182,11 @@ pub enum DaemonOp {
         command_id: Option<String>,
         project_id: String,
         text: String,
+        /// The account and model chosen in the message box for this one turn.
+        #[serde(default)]
+        model: Option<ChatModelPick>,
+        #[serde(default)]
+        options: Option<ChatTurnOptions>,
     },
     ThreadSend {
         thread_id: String,
@@ -474,6 +550,9 @@ pub enum DaemonOp {
     RoutingSimulate {
         #[serde(default)]
         role: Option<String>,
+        /// The project whose own order to dry-run (its own model choice, else the global one).
+        #[serde(default)]
+        project_id: Option<String>,
         #[serde(default)]
         task_type: Option<String>,
         #[serde(default)]
@@ -1290,6 +1369,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             project_id,
             text,
             command_id,
+            model,
+            options,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("text".into(), message(text)?);
@@ -1297,6 +1378,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 "command_id".into(),
                 json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
             );
+            put(&mut m, "model", chat_pick(model)?);
+            put(&mut m, "options", chat_options(options)?);
             "orc.chat"
         }
         DaemonOp::ThreadSend { thread_id, text } => {
@@ -2007,11 +2090,13 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         }
         DaemonOp::RoutingSimulate {
             role,
+            project_id,
             task_type,
             phase,
             estimated_input_tokens,
         } => {
             put(&mut m, "role", opt_id("role", role)?);
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
             put(&mut m, "task_type", opt_id("task_type", task_type)?);
             put(&mut m, "phase", opt_id("phase", phase)?);
             put(&mut m, "estimated_input_tokens", *estimated_input_tokens);
@@ -4082,6 +4167,69 @@ mod tests {
 
         assert!(!called, "picker error must not call project.add");
         assert_eq!(err.code, "DIALOG.CLOSED");
+    }
+
+    #[test]
+    fn routing_simulation_dry_runs_the_project_own_order() {
+        let (method, params) = plan(
+            &op(json!({"op":"routing_simulate","role":"orchestrator","project_id":"shop"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "provider.routing.simulate");
+        assert_eq!(
+            params,
+            json!({"role": "orchestrator", "project_id": "shop"})
+        );
+        let (_, params) =
+            plan(&op(json!({"op":"routing_simulate","role":"reviewer"})).unwrap()).unwrap();
+        assert_eq!(params, json!({"role": "reviewer"}));
+        assert!(plan(&op(json!({"op":"routing_simulate","project_id":""})).unwrap()).is_err());
+    }
+
+    #[test]
+    fn orc_chat_carries_the_model_pick_and_its_options() {
+        let (method, params) = plan(
+            &op(json!({"op":"orc_chat","project_id":"shop","text":"hi","model":{"instance_id":"claude-1","model":"opus"},
+                "options":{"reasoning_effort":"high","fast_mode":true}}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "orc.chat");
+        assert_eq!(
+            params["model"],
+            json!({"instance_id": "claude-1", "model": "opus"})
+        );
+        assert_eq!(
+            params["options"],
+            json!({"reasoning_effort": "high", "fast_mode": true})
+        );
+        // The account's own default model, and no options at all.
+        let (_, params) = plan(
+            &op(json!({"op":"orc_chat","project_id":"shop","text":"hi","model":{"instance_id":"claude-1"}}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            params["model"],
+            json!({"instance_id": "claude-1", "model": ""})
+        );
+        assert!(params.get("options").is_none());
+        // Only printable tokens reach the daemon, and an empty options object is refused.
+        let refused = |v: Value| plan(&op(v).unwrap()).is_err();
+        assert!(refused(
+            json!({"op":"orc_chat","project_id":"shop","text":"hi","model":{"instance_id":"claude-1","model":"--effort high"}})
+        ));
+        assert!(refused(
+            json!({"op":"orc_chat","project_id":"shop","text":"hi","options":{"reasoning_effort":"hi\ngh"}})
+        ));
+        assert!(refused(
+            json!({"op":"orc_chat","project_id":"shop","text":"hi","options":{"reasoning_effort":null,"fast_mode":null}})
+        ));
+        assert!(op(
+            json!({"op":"orc_chat","project_id":"shop","text":"hi","options":{"speed":"fast"}})
+        )
+        .is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
-use crate::driver::{FnApprovals, FnSink, McpServerSpec, TurnControl};
+use crate::driver::{FnApprovals, FnSink, McpServerSpec, TurnControl, TurnOptions};
 use crate::launch_env::LaunchEnv;
 use crate::profiles::ProfileLayout;
 use crate::registry::{InstanceSpec, Registry};
@@ -1052,4 +1052,80 @@ fn builtin_catalog_lists_full_ids_and_each_reaches_the_model_flag() {
         let flag = format!("--model={id}");
         assert!(launch.args.contains(&flag), "{flag} in {:?}", launch.args);
     }
+}
+
+#[test]
+fn options_reach_the_stream_json_argv_as_one_argument_each() {
+    let (_tmp, ctx) = context(json!({}));
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
+    req.options = Some(TurnOptions {
+        reasoning_effort: Some("xhigh".into()),
+        fast_mode: Some(true),
+    });
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert!(launch.args.iter().any(|a| a == "--effort=xhigh"));
+    assert!(launch.args.iter().any(|a| a == r#"{"fastMode":true}"#));
+
+    // An explicit Off is sent too, so Claude Code does not keep a Fast setting of its own.
+    req.options = Some(TurnOptions {
+        reasoning_effort: None,
+        fast_mode: Some(false),
+    });
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert!(!launch.args.iter().any(|a| a.starts_with("--effort")));
+    assert!(launch.args.iter().any(|a| a == r#"{"fastMode":false}"#));
+
+    // Nothing chosen: nothing said, Claude Code's own defaults apply.
+    req.options = None;
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert!(!launch.args.iter().any(|a| a == "--settings"));
+
+    // A level is a plain token: it can never split into another option.
+    req.options = Some(TurnOptions {
+        reasoning_effort: Some("high --dangerously-skip-permissions".into()),
+        fast_mode: None,
+    });
+    assert!(ClaudeDriver::new().prepare(&ctx, &req).is_err());
+}
+
+#[test]
+fn advertised_options_follow_the_claude_catalog_per_model() {
+    for (model, default, fast) in [
+        ("opus", "medium", true),
+        ("claude-opus-5-5", "medium", true),
+        ("claude-opus-5-5[1m]", "medium", true),
+        ("sonnet", "high", false),
+        ("claude-sonnet-5-5", "high", false),
+        ("haiku", "medium", false),
+        ("fable", "medium", false),
+    ] {
+        let options = super::model_options(&json!({}), model);
+        let effort = options
+            .iter()
+            .find(|o| o.id == "reasoning_effort")
+            .expect(model);
+        assert_eq!(
+            effort
+                .choices
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high", "xhigh", "max"],
+            "{model}"
+        );
+        assert_eq!(
+            effort
+                .choices
+                .iter()
+                .find(|c| c.is_default)
+                .map(|c| c.id.as_str()),
+            Some(default),
+            "{model}"
+        );
+        assert_eq!(options.iter().any(|o| o.id == "fast_mode"), fast, "{model}");
+    }
+    // A model the catalog does not name gets nothing, and so does the bridge transport.
+    assert!(super::model_options(&json!({}), "claude-3-opus").is_empty());
+    assert!(super::model_options(&json!({}), "").is_empty());
+    assert!(super::model_options(&json!({"transport": "agent_sdk"}), "opus").is_empty());
 }

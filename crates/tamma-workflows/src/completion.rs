@@ -1373,6 +1373,8 @@ impl Workflows {
                         allowed_tools: None,
                         workflow_id: None,
                         run_id: Some(wf.workflow_id.clone()),
+                        model: None,
+                        options: None,
                     });
                     #[derive(Deserialize)]
                     struct ReadOnlyAssessment {
@@ -1472,6 +1474,8 @@ impl Workflows {
                     allowed_tools: None,
                     workflow_id: None,
                     run_id: Some(wf.workflow_id.clone()),
+                    model: None,
+                    options: None,
                 });
                 #[derive(Deserialize)]
                 struct Assessment {

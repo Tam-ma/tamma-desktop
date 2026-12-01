@@ -40,9 +40,10 @@ import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
-import { arr, b, n, obj, s, sOrNull, type DaemonOp, type SettingsEntry } from "../ipc/daemon-ops";
+import { arr, b, n, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
+import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -94,6 +95,10 @@ export const REVIEWER_OPTIONS = [
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
   chatProvider = $state<string | null>(null);
+  /** The account and model the project's chat resolves to when no turn picks one. */
+  chatModel = $state<ChatModelPick | null>(null);
+  /** Accounts and models the message box can pick from, as `provider.account.list` discovered them. */
+  modelCatalog = $state<CatalogAccount[]>([]);
   state = $state<DaemonState>(initialDaemonState());
   connection = $state<ConnectionState>({
     phase: "idle",
@@ -670,7 +675,11 @@ export class DaemonStore {
     return result;
   }
 
-  async sendOrc(text: string, commandId?: string): Promise<string | null> {
+  /**
+   * Sends one chat message. `pick` is the account, model and options chosen in the message box
+   * for this turn; without it the project's own default model answers.
+   */
+  async sendOrc(text: string, commandId?: string, pick?: ChatModelPick | null): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
     if (commandId) pushThread(this.state, project_id, { kind: "message", id: commandId, at: Date.now(), role: "user", author: "you", streaming: false, text });
@@ -679,7 +688,16 @@ export class DaemonStore {
     this.wakeWatch?.();
     let result;
     try {
-      result = obj(await this.request("daemon_call", { op: { op: "orc_chat", project_id, text, ...(commandId ? { command_id: commandId } : {}) } }));
+      const options = pickOptions(pick);
+      result = obj(await this.request("daemon_call", {
+        op: {
+          op: "orc_chat",
+          project_id,
+          text,
+          ...(commandId ? { command_id: commandId } : {}),
+          ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
+        },
+      }));
     } catch (error) {
       if (echo) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item !== echo) ?? [];
       throw error;
@@ -891,42 +909,53 @@ export class DaemonStore {
     return current?.source === "task" || decisionId.startsWith("task-");
   }
 
-  /** Resolves the provider that will handle chat turns from routing + registered accounts. */
+  /**
+   * Resolves the account and model that will handle the project's next chat turn, the way the
+   * daemon's own routing would: a dry-run of the order (`routing_simulate`) skips accounts that
+   * are signed out, out of quota or cooling down; until an older daemon lacks it, the first
+   * entry with such an account stands in.
+   */
   async loadChatProvider(): Promise<string | null> {
-    const [accountsRaw, orderRaw] = await Promise.all([
+    const project_id = this.chatProjectId;
+    const [accountsRaw, orderRaw, simulated] = await Promise.all([
       this.call({ op: "provider_account_list" }).catch(() => null),
-      this.call({ op: "routing_order_get", role: "orchestrator", ...(this.chatProjectId ? { project_id: this.chatProjectId } : {}) }).catch(() => null),
+      this.call({ op: "routing_order_get", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
+      this.call({ op: "routing_simulate", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
     ]);
     const accounts = arr(obj(accountsRaw)["accounts"]).map(obj);
     const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
+    // The message box picks from the same discovered accounts: one group per account and model.
+    this.modelCatalog = catalogFromAccounts(accountsRaw);
+    // Same label as the picker's groups; an account without an account label names its model instead.
     const formatAccount = (a: Record<string, unknown>, model?: string | null): string => {
-      const display = sOrNull(a["display_name"]);
-      const driver = sOrNull(a["driver"]) ?? sOrNull(a["vendor"]) ?? "";
-      const acct = sOrNull(a["account"]);
-      const base = display ?? (driver ? providerLabel(driver) : s(a["instance_id"]));
-      const parts = [base];
-      const baseLower = base.toLowerCase();
-      if (acct && acct.toLowerCase() !== baseLower && !baseLower.includes(acct.toLowerCase()) && !acct.toLowerCase().includes(baseLower)) {
-        parts.push(acct);
-      } else if (!acct && model) {
-        parts.push(model);
-      }
-      return parts.join(" ").trim();
+      const base = accountLabel(a);
+      return !sOrNull(a["account"]) && model ? `${base} ${model}` : base;
     };
+    const show = (account: Record<string, unknown>, model: string | null): string | null => {
+      const label = formatAccount(account, model);
+      this.chatProvider = label || null;
+      this.chatModel = { instance_id: s(account["instance_id"]), model: model ?? "" };
+      return this.chatProvider;
+    };
+    const dryRun = obj(simulated);
+    const picked = dryRun["status"] === "selected" ? obj(dryRun["selected"]) : {};
+    const simulatedAccount = sOrNull(picked["instance_id"]);
+    const routed = enabled.find((a) => a["instance_id"] === simulatedAccount);
+    if (routed) return show(routed, sOrNull(picked["model"]));
     const entries = arr(obj(obj(orderRaw)["chain"])["entries"]).map(obj);
     for (const entry of entries) {
       const id = sOrNull(entry["instance_id"]);
       if (!id) continue;
-      const acct = enabled.find((a) => a["instance_id"] === id);
-      if (acct) {
-        const label = formatAccount(acct, sOrNull(entry["model"]));
-        this.chatProvider = label || null;
-        return this.chatProvider;
-      }
+      const acct = enabled.find((a) => a["instance_id"] === id && canRunNow(a));
+      if (acct) return show(acct, sOrNull(entry["model"]));
     }
-    const first = enabled[0];
-    this.chatProvider = first ? formatAccount(first) || null : null;
-    return this.chatProvider;
+    const first = enabled.find(canRunNow) ?? enabled[0];
+    if (!first) {
+      this.chatProvider = null;
+      this.chatModel = null;
+      return null;
+    }
+    return show(first, sOrNull(first["default_model"]));
   }
 
   private normalizeTaskItem(raw: unknown, existing?: LawhDecision): LawhDecision | null {
@@ -1277,6 +1306,20 @@ export class DaemonStore {
   subThread(id: string | null): SubThread | null {
     return id ? (this.state.subThreads.find((s) => s.id === id) ?? null) : null;
   }
+}
+
+/** False for an account that is signed out, being removed, out of quota or cooling down. */
+function canRunNow(account: Record<string, unknown>): boolean {
+  const state = s(account["state"]);
+  const status = s(account["status"]);
+  return state !== "auth_required" && state !== "sign_out_pending" && state !== "removed" && status !== "exhausted" && status !== "cooldown";
+}
+
+/** The turn's options as the daemon takes them; undefined (not `{}`) when none is set. */
+function pickOptions(pick: ChatModelPick | null | undefined): TurnOptions | undefined {
+  const options = pick?.options;
+  if (!options || (!options.reasoning_effort && typeof options.fast_mode !== "boolean")) return undefined;
+  return options;
 }
 
 /** The app-wide singleton. */
