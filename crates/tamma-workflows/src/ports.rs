@@ -368,6 +368,9 @@ pub enum Scripted {
         verdict: String,
         issues: Vec<Value>,
     },
+    /// A contract-valid Review of the request's exact subject with top-level fields merged from
+    /// the given JSON object (e.g. `summary`, `verdict`, `issues`, `acceptedVisualFindings`).
+    ReviewPatch(Value),
 }
 
 /// Deterministic agent: per-document-type queues, falling back to contract-valid defaults
@@ -471,6 +474,15 @@ impl Agent for ScriptedAgent {
                 let mut b = Self::default_body(req);
                 b["verdict"] = json!(verdict);
                 b["issues"] = json!(issues);
+                (Some(b.clone()), b.to_string())
+            }
+            Some(Scripted::ReviewPatch(patch)) => {
+                let mut b = Self::default_body(req);
+                if let (Some(dst), Some(src)) = (b.as_object_mut(), patch.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
                 (Some(b.clone()), b.to_string())
             }
             None => {

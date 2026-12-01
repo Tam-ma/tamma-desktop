@@ -120,6 +120,7 @@ export const PROJECTED_TYPES = [
   "WORKFLOW.STAGE.COMPLETED",
   "WORKFLOW.STAGE.FAILED",
   "WORKFLOW.EFFECT.COMPLETED",
+  "WORKFLOW.VISUAL_VERIFY.COMPLETED",
   "WORKFLOW.COMPLETION.CHECKED",
   "PROVIDER_RUN.TURN.STREAMED",
   "THREAD.MESSAGE.DELIVERED",
@@ -198,6 +199,7 @@ const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
   plan: { title: "Plan", agent: "planner" },
   test_spec: { title: "Plan tests", agent: "tester" },
   implement: { title: "Implement", agent: "implementer" },
+  visual_verify: { title: "Check app screens", agent: "tester" },
   diff_review: { title: "Review changes", agent: "reviewer" },
   push: { title: "Push changes", agent: "forge" },
   pr: { title: "Open pull request", agent: "forge" },
@@ -1367,6 +1369,72 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const project = str(p, "project_id");
       const base = str(p, "local_merge_base");
       if (project && base) state.localMergeBases[project] = base;
+      return;
+    }
+    case "WORKFLOW.VISUAL_VERIFY.COMPLETED": {
+      const workflowId = str(p, "workflow_id");
+      if (!workflowId) return;
+      const run = state.workflowRuns[workflowId];
+      const projectId = str(p, "project_id") ?? run?.projectId ?? "default";
+      const stageId = str(p, "stage_id") ?? "visual_verify";
+      const passed = bool(p, "passed") ?? false;
+      const skipped = bool(p, "skipped") ?? false;
+      const blocksCompletion = bool(p, "blocks_completion") ?? (!passed && !skipped);
+      const summary = str(p, "summary");
+      const skipReason = str(p, "skip_reason");
+      upsertWorkflowStageSubThread(state, {
+        workflowId,
+        projectId,
+        stageId,
+        status: blocksCompletion && !skipped ? "error" : "done",
+        ...(blocksCompletion && !skipped
+          ? {
+              failure: {
+                code: "VISUAL_VERIFY.FAILED",
+                message: summary ?? "Screen checks found problems that block completion.",
+                details: { finding_count: p["finding_count"], screenshot_count: p["screenshot_count"] },
+              },
+            }
+          : {}),
+      });
+      const subId = `${workflowId}:${stageId}`;
+      const sub = state.subThreads.find((s) => s.id === subId);
+      if (sub) {
+        const text =
+          summary ??
+          (skipped
+            ? `Screen checks skipped: ${skipReason ?? "not applicable"}`
+            : passed
+              ? "App screens passed visual checks."
+              : "App screen checks found problems on the app's screens.");
+        if (!sub.lines.some((l) => l.id === ev.event_id || l.text === text)) {
+          sub.lines.push({
+            id: ev.event_id,
+            who: "tool",
+            text,
+            at: at(ev),
+          });
+        }
+        const acceptances = Array.isArray(p["acceptances"]) ? (p["acceptances"] as Payload[]) : [];
+        for (const [idx, acc] of acceptances.entries()) {
+          const findingId = str(acc, "finding_id");
+          const acceptedBy = str(acc, "accepted_by");
+          const reason = str(acc, "reason");
+          if (!findingId || !acceptedBy) continue;
+          const accText = reason
+            ? `Accepted ${findingId} by ${acceptedBy}: ${reason}`
+            : `Accepted ${findingId} by ${acceptedBy}`;
+          if (!sub.lines.some((l) => l.text === accText)) {
+            sub.lines.push({
+              id: `${ev.event_id}:acc:${idx}`,
+              who: "user",
+              text: accText,
+              at: at(ev),
+            });
+          }
+        }
+      }
+      syncProjectWorkflowStatus(state, projectId);
       return;
     }
     case "WORKFLOW.COMPLETION.CHECKED": {

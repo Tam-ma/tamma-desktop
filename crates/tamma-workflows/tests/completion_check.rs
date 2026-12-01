@@ -1022,3 +1022,112 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
         "force_retest must re-run verification commands"
     );
 }
+
+#[test]
+fn visual_verify_blocking_finding_prevents_stamp_in_completion_check() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true]);
+    let s = start_local_adl(&wf, &repo, "shop", "Update header layout.");
+    assert_eq!(s["status"], "completed", "{s}");
+    assert_eq!(s["completion_check"]["verdict"], "all_done", "{s}");
+    let wf_id = s["workflow_id"].as_str().unwrap().to_owned();
+
+    // Inject an unaccepted blocking visual_verify finding into the persisted workflow outputs
+    // and re-run completion verification via workflow_resume.
+    let db_path = h
+        .base
+        .join("state")
+        .join("workflows")
+        .join("workflows.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let raw_outputs: String = conn
+        .query_row(
+            "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+            [&wf_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut outputs: Value = serde_json::from_str(&raw_outputs).unwrap();
+    outputs.as_object_mut().unwrap().remove("completion_check");
+    outputs["visual_verify"] = json!({
+        "passed": false,
+        "skipped": false,
+        "summary": "App screen checks found 1 problem.",
+        "blocks_completion": true,
+        "findings_accepted": false,
+        "acceptances": [],
+        "role": "tester",
+        "backend": "headless_chromium",
+        "headless": true,
+        "checks": {
+            "layout": {"passed": false, "issue_count": 1},
+            "console_errors": {"passed": true, "issue_count": 0},
+            "broken_links": {"passed": true, "issue_count": 0},
+            "broken_images": {"passed": true, "issue_count": 0},
+            "interactions": {"passed": true, "issue_count": 0},
+            "contrast": {"passed": true, "issue_count": 0}
+        },
+        "findings": [{
+            "id": "vf-1",
+            "check": "layout",
+            "severity": "blocking",
+            "message": "[initial] overlap (button#a <> button#b): elements overlap by 40x20px",
+            "accepted": false
+        }],
+        "screenshots": [],
+        "artifacts_dir_rel": "artifacts/test/visual-verify",
+        "governed_actions": ["agent-action:visual-verify"]
+    });
+    conn.execute(
+        "UPDATE workflows SET status = 'running', outputs = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![&wf_id, serde_json::to_string(&outputs).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Re-evaluating completion with an unaccepted visual blocker must withhold the stamp.
+    let blocked = wf
+        .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
+        .unwrap();
+    assert_eq!(
+        blocked["completion_check"]["verdict"], "not_finished",
+        "blocking visual finding must prevent all_done stamp: {blocked}"
+    );
+    let checks = blocked["completion_check"]["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["id"] == "visual_verify" && c["ok"] == false),
+        "expected failing visual_verify check in completion preconditions: {checks:?}"
+    );
+
+    // Once the user explicitly accepts the finding, completion_check passes again.
+    wf.accept_visual_findings(
+        json!({
+            "workflow_id": wf_id,
+            "finding_ids": ["vf-1"],
+            "reason": "Verified acceptable overlap"
+        }),
+        "user:owner",
+    )
+    .unwrap();
+    let unblocked = wf
+        .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
+        .unwrap();
+    assert_eq!(
+        unblocked["completion_check"]["verdict"], "all_done",
+        "accepted visual finding should allow completion stamp: {unblocked}"
+    );
+    let checks2 = unblocked["completion_check"]["checks"].as_array().unwrap();
+    assert!(
+        checks2
+            .iter()
+            .any(|c| c["id"] == "visual_verify" && c["ok"] == true),
+        "expected passing visual_verify check after acceptance: {checks2:?}"
+    );
+}

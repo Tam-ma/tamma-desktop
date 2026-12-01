@@ -16,6 +16,15 @@ pub(crate) fn detect(repo: &Path) -> Value {
                     found[key] = json!([NPM, "run", script]);
                 }
             }
+            for script in ["preview", "dev"] {
+                if package["scripts"][script]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    found["preview_command"] = json!([NPM, "run", script]);
+                    break;
+                }
+            }
             if found != json!({}) {
                 return found;
             }

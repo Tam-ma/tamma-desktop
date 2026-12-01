@@ -300,6 +300,17 @@ fn review() -> Shape {
                 256,
             ),
         ),
+        opt(
+            "acceptedVisualFindings",
+            arr(
+                obj(vec![
+                    req("findingId", stable_id()),
+                    req("reason", short_text()),
+                ]),
+                0,
+                64,
+            ),
+        ),
     ])
 }
 

@@ -300,7 +300,10 @@ impl Threads {
             .iter()
             .filter(|(key, _)| matches!(
                 key.as_str(),
-                "project.test_command" | "project.lint_command" | "project.build_command"
+                "project.test_command"
+                    | "project.lint_command"
+                    | "project.build_command"
+                    | "project.preview_command"
             ))
             .map(|(_, value)| value)
             .collect::<Vec<_>>());

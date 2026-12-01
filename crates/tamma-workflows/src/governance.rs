@@ -22,6 +22,9 @@ pub const DIAL_DEFAULT: u8 = 75;
 pub const ALWAYS_HUMAN: u8 = 101;
 /// Dynamic MCP calls collapse to this coarse key, shipped AlwaysHuman.
 pub const MCP_TOOL_INVOKE_KEY: &str = "effect:mcp.tool.invoke";
+/// Provisional browser-automation level (above `DIAL_DEFAULT` so it asks the user by default
+/// while the shipped action-levels matrix is still being approved).
+pub const PROVISIONAL_BROWSER_AUTOMATION_LEVEL: u8 = 85;
 
 /// The six action namespaces.
 pub const ACTION_NAMESPACES: &[&str] = &[
@@ -266,6 +269,54 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 true,
                 75,
                 "Trigger remote CI.",
+            ),
+            d(
+                "agent-action:visual-verify",
+                "ci-and-test",
+                "command",
+                true,
+                PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
+                "Run headless visual UI verification as the tester role (provisional browser automation level).",
+            ),
+            d(
+                "agent-action:visual-verify-accept-blocking",
+                "ci-and-test",
+                "mutating",
+                true,
+                ALWAYS_HUMAN,
+                "Accept a blocking visual verification finding so work can continue (always asks the user; provisional).",
+            ),
+            d(
+                "tool:browser.open",
+                "ci-and-test",
+                "command",
+                true,
+                PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
+                "Open a page in a headless browser session (provisional browser automation level).",
+            ),
+            d(
+                "tool:browser.click",
+                "ci-and-test",
+                "mutating",
+                true,
+                PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
+                "Click an element in a headless browser session (provisional browser automation level).",
+            ),
+            d(
+                "tool:browser.type",
+                "ci-and-test",
+                "mutating",
+                true,
+                PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
+                "Type text into an element in a headless browser session (provisional browser automation level).",
+            ),
+            d(
+                "tool:browser.screenshot",
+                "ci-and-test",
+                "read-only",
+                true,
+                PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
+                "Capture a screenshot in a headless browser session (provisional browser automation level).",
             ),
             d(
                 "tool:git_operations.read",

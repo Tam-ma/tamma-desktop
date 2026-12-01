@@ -1,0 +1,1743 @@
+//! Visual UI testing workflow verify stage integration tests.
+//!
+//! Covers:
+//! - always-run deterministic logic tests via `FakeBrowserBackend` (no Chrome required):
+//!   - missing Chrome and no-app-to-test skip cleanly ("Screen checks skipped: <reason>"),
+//!     never count as pass (`passed: false`), never block completion (`blocks_completion: false`);
+//!   - reviewer and user acceptance of visual findings (only unaccepted blocking findings stop completion);
+//!   - cross-origin navigation requires explicit per-URL human approval naming the URL;
+//!   - non-http(s) interaction schemes are refused;
+//!   - approval prompt discloses target URL and planned interactions;
+//!   - screenshot failures record a warning finding instead of being swallowed;
+//!   - `preview_command` validation error names `preview_command`;
+//! - real-Chrome headless integration tests (explicitly gated: fail loudly when
+//!   `TAMMA_REQUIRE_HEADLESS_CHROME=1`, otherwise print an explicit skip message if Chrome is absent):
+//!   - clean fixture + click/type/navigate + PNG artifacts outside repo + review feed + governance audits;
+//!   - excluded patterns (skip link revealed on focus, `.sr-only`, `text-overflow: ellipsis`,
+//!     `aria-hidden="true"`, below-the-fold `loading="lazy"` image, short transition) -> zero false positives;
+//!   - React-style controlled input (instance value tracker) -> `type` updates React state;
+//!   - failed initial navigate against closed loopback port -> zero leaked sessions, profiles, or Chrome processes;
+//!   - broken-layout detection and console-error detection feeding review and blocking completion;
+//!   - per-project UI auto-detection, dial-80 provisional gate, and disabled config.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{git, pending_task, respond, status, Harness};
+use serde_json::json;
+use tamma_computer_use::browser::{
+    find_chromium_binary, headless_launch_args, BackendKind, FakeBrowserBackend,
+    HeadlessChromiumBackend, Viewport,
+};
+use tamma_computer_use::{memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig};
+use tamma_workflows::documents::DocumentTypeKey;
+use tamma_workflows::governance::{
+    resolve_threshold, shipped_catalog, AutonomyPolicy, Decision, ALWAYS_HUMAN,
+    PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
+};
+use tamma_workflows::ports::{ImplementPhase, Scripted};
+use tamma_workflows::visual_verify::{
+    ACTION_BROWSER_CLICK, ACTION_BROWSER_OPEN, ACTION_BROWSER_SCREENSHOT, ACTION_BROWSER_TYPE,
+    ACTION_VISUAL_ACCEPT_BLOCKING, ACTION_VISUAL_VERIFY, EVENT_VISUAL_VERIFY_COMPLETED,
+    VISUAL_VERIFY_ROLE,
+};
+
+/// Minimal 1x1 PNG (valid image for the clean fixture page).
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+const CLEAN_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Clean Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; font-family: sans-serif; background: #ffffff; color: #111111; }
+    main { max-width: 720px; display: flex; flex-direction: column; gap: 16px; }
+    .row { display: flex; gap: 16px; align-items: center; }
+    input { padding: 8px 12px; border: 1px solid #333333; color: #111111; background: #ffffff; }
+    button { padding: 10px 18px; background: #0f4c81; color: #ffffff; border: 0; border-radius: 4px; cursor: pointer; }
+    a { color: #0f4c81; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="top">Fixture App</h1>
+    <p>High-contrast accessible copy.</p>
+    <img src="/pixel.png" width="32" height="32" alt="Badge" />
+    <div class="row">
+      <label for="name-input">Name</label>
+      <input id="name-input" name="name" type="text" placeholder="Enter name" />
+      <button id="save-btn" type="button" onclick="document.getElementById('status').textContent = 'Saved ' + document.getElementById('name-input').value">Save</button>
+    </div>
+    <p id="status">Ready</p>
+    <nav class="row">
+      <a href="/next">Next Page</a>
+      <a href="#top">Back to top</a>
+    </nav>
+  </main>
+</body>
+</html>"##;
+
+const NEXT_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Next Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; font-family: sans-serif; background: #ffffff; color: #111111; }
+    a { color: #0f4c81; }
+  </style>
+</head>
+<body>
+  <h1>Next Page Loaded</h1>
+  <p>Navigation succeeded cleanly.</p>
+  <a href="/clean">Return home</a>
+</body>
+</html>"##;
+
+/// Fixture containing standard accessibility & CSS patterns that MUST NOT trigger false positives:
+/// - skip-to-content link off-screen until `:focus`;
+/// - Tailwind-style `.sr-only` visually hidden label;
+/// - `text-overflow: ellipsis` truncated nav label;
+/// - `aria-hidden="true"` decorative element;
+/// - below-the-fold `loading="lazy"` image.
+const EXCLUDED_PATTERNS_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Accessible Patterns Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; font-family: sans-serif; background: #ffffff; color: #111111; }
+    .skip-link {
+      position: absolute;
+      left: -10000px;
+      top: 8px;
+      padding: 8px 12px;
+      background: #0f4c81;
+      color: #ffffff;
+    }
+    .skip-link:focus {
+      left: 16px;
+      z-index: 100;
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border-width: 0;
+    }
+    .nav-item {
+      display: inline-block;
+      max-width: 90px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #0f4c81;
+    }
+    .decorative-zero {
+      width: 0;
+      height: 0;
+      color: #eeeeee;
+    }
+    .spacer {
+      height: 6000px;
+    }
+    .unlabeled-skip {
+      position: absolute;
+      left: -9999px;
+      top: 8px;
+      padding: 6px 10px;
+      background: #0f4c81;
+      color: #ffffff;
+    }
+    .unlabeled-skip:focus {
+      left: 16px;
+    }
+    .scroll-strip {
+      width: 300px;
+      overflow-x: auto;
+      display: flex;
+      gap: 12px;
+    }
+    .scroll-strip button {
+      min-width: 200px;
+      flex-shrink: 0;
+      padding: 8px 12px;
+      background: #0f4c81;
+      color: #ffffff;
+      border: 0;
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <a class="unlabeled-skip" href="#main-content">Main</a>
+  <header>
+    <a class="nav-item" href="/next">Very long navigation label that intentionally truncates with ellipsis</a>
+    <span class="sr-only">Screen reader only context that is intentionally clipped into a 1px box</span>
+    <span class="decorative-zero" aria-hidden="true">decorative</span>
+  </header>
+  <main id="main-content">
+    <h1>Accessible App</h1>
+    <p>Standard UI and accessibility patterns should pass with zero false positives.</p>
+    <div class="scroll-strip">
+      <button type="button">First tab</button>
+      <button type="button">Second tab</button>
+    </div>
+    <div class="spacer"></div>
+    <img loading="lazy" src="/pixel.png" width="40" height="40" alt="Below fold lazy image" />
+  </main>
+</body>
+</html>"##;
+
+/// Fixture verifying N4 (overflow-x:hidden/auto ancestors do NOT hide genuinely off-screen
+/// interactive controls placed at negative coordinates) and N5 (the audit NEVER calls `.focus()`
+/// on off-screen buttons).
+const OVERFLOW_AND_FOCUS_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Overflow And Focus Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; font-family: sans-serif; background: #ffffff; color: #111111; }
+    .clip-wrap { overflow-x: hidden; width: 400px; }
+    .scroll-wrap { overflow-x: auto; width: 400px; }
+    .escaped-btn {
+      position: relative;
+      left: -500px;
+      padding: 8px 16px;
+      background: #0f4c81;
+      color: #ffffff;
+      border: 0;
+    }
+  </style>
+</head>
+<body>
+  <h1>Overflow Ancestor Test</h1>
+  <main class="clip-wrap">
+    <button id="hidden-off" class="escaped-btn" type="button" onfocus="console.error('HIDDEN_BTN_FOCUSED_BY_AUDIT')">Hidden Off</button>
+  </main>
+  <section class="scroll-wrap">
+    <button id="auto-off" class="escaped-btn" type="button" onfocus="console.error('AUTO_BTN_FOCUSED_BY_AUDIT')">Auto Off</button>
+  </section>
+</body>
+</html>"##;
+
+/// Fixture emulating React's `inputValueTracking.js` instance-level `value` property wrapper,
+/// where naive `el.value = text; el.dispatchEvent(new Event('input'))` fails to trigger React's
+/// `onChange`, while CDP `Input.insertText` / native prototype setter succeeds.
+const REACT_CONTROLLED_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>React Controlled Input Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; font-family: sans-serif; background: #ffffff; color: #111111; }
+    input, select { padding: 8px; border: 1px solid #333333; color: #111111; background: #ffffff; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Controlled Form</h1>
+    <label for="react-name">React Name</label>
+    <input id="react-name" name="react-name" type="text" value="" />
+    <p id="react-out">React state: (empty)</p>
+  </main>
+  <script>
+    (function setupReactTracker() {
+      const el = document.getElementById('react-name');
+      const out = document.getElementById('react-out');
+      const protoDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      let tracked = '';
+      // Emulate React's instance-level value setter that updates tracker BEFORE input fires.
+      Object.defineProperty(el, 'value', {
+        configurable: true,
+        get() { return protoDesc.get.call(this); },
+        set(v) {
+          tracked = String(v);
+          protoDesc.set.call(this, v);
+        }
+      });
+      el._valueTracker = {
+        getValue() { return tracked; },
+        setValue(v) { tracked = String(v); }
+      };
+      let reactState = '';
+      el.addEventListener('input', () => {
+        const current = protoDesc.get.call(el);
+        if (current !== tracked) {
+          tracked = current;
+          reactState = current;
+          out.textContent = 'React state: ' + reactState;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>"##;
+
+const BROKEN_LAYOUT_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Broken Layout Fixture</title>
+  <style>
+    body { margin: 0; padding: 16px; background: #ffffff; color: #111111; font-family: sans-serif; }
+    .overflow-box { width: 2400px; height: 40px; background: #eeeeee; }
+    .overlap-a { position: absolute; top: 80px; left: 40px; width: 140px; height: 44px; background: #111111; color: #ffffff; }
+    .overlap-b { position: absolute; top: 86px; left: 50px; width: 140px; height: 44px; background: #0f4c81; color: #ffffff; }
+    .zero-btn { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; display: inline-block; }
+    .invis-btn { opacity: 0; width: 100px; height: 32px; }
+    .low-contrast { color: #cccccc; background: #ffffff; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h1>Broken Page</h1>
+  <div class="overflow-box">Too wide for viewport</div>
+  <button class="overlap-a" type="button">Primary</button>
+  <button class="overlap-b" type="button">Secondary</button>
+  <button class="zero-btn" type="button">Zero</button>
+  <button class="invis-btn" type="button">Ghost</button>
+  <p class="low-contrast">Hard to read low contrast text</p>
+  <img src="/missing.png" alt="Broken asset" />
+  <a href="/does-not-exist">Dead link</a>
+  <a href="#no-such-section">Dead anchor</a>
+</body>
+</html>"##;
+
+const CONSOLE_ERROR_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Console Error Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; background: #ffffff; color: #111111; font-family: sans-serif; }
+  </style>
+</head>
+<body>
+  <h1>Console Error Page</h1>
+  <p>Clean layout, broken runtime script.</p>
+  <script>
+    console.error("Widget failed to initialize: missing state");
+    setTimeout(() => { throw new Error("Unhandled dashboard crash"); }, 5);
+  </script>
+</body>
+</html>"##;
+
+/// Explicitly gates real-Chrome tests:
+/// - In CI (`TAMMA_REQUIRE_HEADLESS_CHROME=1`), panics if Chrome is missing (never passes vacuously).
+/// - Locally without Chrome, prints a clear skip notice and returns `false`.
+fn require_or_skip_chromium() -> bool {
+    if find_chromium_binary().is_some() {
+        return true;
+    }
+    let required = std::env::var("TAMMA_REQUIRE_HEADLESS_CHROME")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    if required {
+        panic!(
+            "TAMMA_REQUIRE_HEADLESS_CHROME=1 is set, but no Chromium/Chrome binary was found on this host"
+        );
+    }
+    eprintln!(
+        "SKIPPED real-Chrome visual test: no Chromium/Chrome binary found on host (set TAMMA_REQUIRE_HEADLESS_CHROME=1 to fail instead)"
+    );
+    false
+}
+
+fn fake_native_runtime(root: &Path, fake: FakeBrowserBackend) -> Arc<NativeRuntime> {
+    let mut cfg = RuntimeConfig::new(root.to_owned());
+    let mut backends = Backends::platform_default();
+    backends.browser = vec![Arc::new(fake)];
+    cfg.backends = backends;
+    cfg.clock = Arc::new(ManualClock::new(0));
+    Arc::new(NativeRuntime::open(cfg, memory_sink().0).unwrap())
+}
+
+fn unavailable_chrome_runtime(root: &Path) -> Arc<NativeRuntime> {
+    let mut cfg = RuntimeConfig::new(root.to_owned());
+    let mut backends = Backends::platform_default();
+    backends.browser = vec![Arc::new(HeadlessChromiumBackend::with_binary(None))];
+    cfg.backends = backends;
+    cfg.clock = Arc::new(ManualClock::new(0));
+    Arc::new(NativeRuntime::open(cfg, memory_sink().0).unwrap())
+}
+
+struct FixtureServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FixtureServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                serve_fixture(stream);
+            }
+        });
+        FixtureServer {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.addr.port())
+    }
+}
+
+impl Drop for FixtureServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn serve_fixture(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 4096];
+    let Ok(n) = stream.read(&mut buf) else {
+        return;
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let path = parts
+        .next()
+        .unwrap_or("/")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/");
+    let (status, ct, body): (&str, &str, &[u8]) = match path {
+        "/clean" | "/" => ("200 OK", "text/html; charset=utf-8", CLEAN_HTML.as_bytes()),
+        "/next" => ("200 OK", "text/html; charset=utf-8", NEXT_HTML.as_bytes()),
+        "/excluded" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            EXCLUDED_PATTERNS_HTML.as_bytes(),
+        ),
+        "/overflow-and-focus" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            OVERFLOW_AND_FOCUS_HTML.as_bytes(),
+        ),
+        "/react" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            REACT_CONTROLLED_HTML.as_bytes(),
+        ),
+        "/broken-layout" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            BROKEN_LAYOUT_HTML.as_bytes(),
+        ),
+        "/console-error" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            CONSOLE_ERROR_HTML.as_bytes(),
+        ),
+        "/pixel.png" => ("200 OK", "image/png", TINY_PNG),
+        "/favicon.ico" => ("204 No Content", "image/x-icon", b""),
+        _ => ("404 Not Found", "text/plain; charset=utf-8", b"Not Found"),
+    };
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    if method != "HEAD" {
+        let _ = stream.write_all(body);
+    }
+}
+
+// =========================================================================
+// Always-run deterministic tests (no Chrome binary required)
+// =========================================================================
+
+#[test]
+fn governance_registers_provisional_browser_actions_and_launch_is_strictly_headless() {
+    let catalog = shipped_catalog();
+    let default_policy = AutonomyPolicy::default();
+    for key in [
+        ACTION_VISUAL_VERIFY,
+        ACTION_BROWSER_OPEN,
+        ACTION_BROWSER_CLICK,
+        ACTION_BROWSER_TYPE,
+        ACTION_BROWSER_SCREENSHOT,
+    ] {
+        let desc = catalog.get(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert_eq!(
+            desc.shipped_min_autonomy, PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
+            "{key} should carry provisional browser automation level"
+        );
+        assert!(
+            desc.description
+                .to_ascii_lowercase()
+                .contains("provisional"),
+            "{key} description must mark provisional status"
+        );
+        let at_default =
+            resolve_threshold(catalog, &default_policy, key, default_policy.global_dial);
+        assert_eq!(
+            at_default.decision,
+            Decision::Human,
+            "{key} at default dial"
+        );
+        let at_auto = resolve_threshold(
+            catalog,
+            &default_policy,
+            key,
+            PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
+        );
+        assert_eq!(at_auto.decision, Decision::Automated, "{key} at level");
+    }
+
+    // Accepting a blocking visual finding is ALWAYS human (101), never automated even at dial 100.
+    let accept_desc = catalog
+        .get(ACTION_VISUAL_ACCEPT_BLOCKING)
+        .expect("missing ACTION_VISUAL_ACCEPT_BLOCKING");
+    assert_eq!(accept_desc.shipped_min_autonomy, ALWAYS_HUMAN);
+    let at_100 = resolve_threshold(catalog, &default_policy, ACTION_VISUAL_ACCEPT_BLOCKING, 100);
+    assert_eq!(at_100.decision, Decision::Human);
+    assert!(at_100.always_escalate);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let args = headless_launch_args(
+        tmp.path(),
+        Viewport {
+            width: 1280,
+            height: 800,
+            scale_factor: 1,
+            mobile: false,
+        },
+    );
+    assert!(args.iter().any(|a| a == "--headless=new"));
+    assert!(args
+        .iter()
+        .any(|a| a == "--remote-debugging-address=127.0.0.1"));
+    assert!(
+        !args.iter().any(|a| a == "--no-sandbox"),
+        "default launch args must keep the Chromium sandbox enabled"
+    );
+    assert!(BackendKind::HeadlessChromium.is_headless());
+    assert!(!BackendKind::WryChild.is_headless());
+}
+
+#[test]
+fn fake_broker_missing_chrome_and_no_app_skip_without_passing_or_blocking() {
+    // 1. Missing Chrome skips cleanly with "Screen checks skipped: ...", never counts as pass, never blocks.
+    let (h, repo) = Harness::new().with_git();
+    let rt = unavailable_chrome_runtime(&h.base.join("native-unavail"));
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/app.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "SKIP-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "completed", "{s}");
+    let vv = &s["outputs"]["visual_verify"];
+    assert_eq!(vv["skipped"], true, "{vv}");
+    assert_eq!(
+        vv["passed"], false,
+        "skipped checks must NOT count as a pass: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], false, "{vv}");
+    assert_eq!(vv["skip_reason"], "headless_browser_unavailable");
+    assert!(
+        vv["summary"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Screen checks skipped:"),
+        "skipped summary must explain why: {vv}"
+    );
+    let vv_event = h
+        .events_of(EVENT_VISUAL_VERIFY_COMPLETED)
+        .into_iter()
+        .next()
+        .expect("visual verify event");
+    assert_eq!(vv_event["status"], "skipped");
+    assert_eq!(vv_event["passed"], false);
+    assert!(vv_event["summary"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("Screen checks skipped:"));
+
+    // 2. UI repo (package.json with react) but no preview_url/preview_command/index.html skips cleanly.
+    let (h2, repo2) = Harness::new().with_git();
+    std::fs::write(
+        repo2.join("package.json"),
+        r#"{"dependencies":{"react":"19.0.0"}}"#,
+    )
+    .unwrap();
+    git(&repo2, &["add", "package.json"]);
+    git(
+        &repo2,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "add react"],
+    );
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt2 = fake_native_runtime(&h2.base.join("native-noapp"), fake);
+    let h2 = h2.with_native(rt2);
+    let wf2 = h2.open();
+    wf2.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h2.implementer
+        .on(ImplementPhase::Green, &[("src/ui.txt", "ok\n")]);
+    h2.runner.outcomes(&[false, true]);
+
+    let s2 = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "SKIP-2",
+                "project_id": "react-no-preview",
+                "repo_path": repo2.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s2["status"], "completed", "{s2}");
+    let vv2 = &s2["outputs"]["visual_verify"];
+    assert_eq!(vv2["skipped"], true, "{vv2}");
+    assert_eq!(vv2["passed"], false, "{vv2}");
+    assert_eq!(vv2["blocks_completion"], false, "{vv2}");
+    assert_eq!(vv2["skip_reason"], "no_app_to_test");
+    assert!(vv2["summary"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("Screen checks skipped:"));
+}
+
+#[test]
+fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_stop_completion() {
+    let broken_audit = json!({
+        "title": "Demo",
+        "viewport_width": 1280.0,
+        "viewport_height": 800.0,
+        "scroll_width": 1600.0,
+        "scroll_height": 800.0,
+        "layout_issues": [
+            {"kind": "overflow", "selector": "div.wide", "detail": "clipped horizontal overflow (1600px > 1280px)"}
+        ],
+        "broken_images": [],
+        "broken_links": [],
+        "contrast_issues": [],
+        "contrast_measured_count": 2
+    });
+
+    // Case A: Reviewer summary quotes/negates free-text acceptance directive -> MUST NOT accept!
+    let (h1, repo1) = Harness::new().with_git();
+    let fake1 = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake1.set_console(vec![]);
+    fake1.set_visual_audit(broken_audit.clone());
+    let rt1 = fake_native_runtime(&h1.base.join("native-1"), fake1);
+    let h1 = h1.with_native(rt1);
+    h1.agent.push(
+        DocumentTypeKey::Review,
+        Scripted::Review {
+            verdict: "approve".to_owned(),
+            issues: vec![],
+        },
+    );
+    h1.agent.push(
+        DocumentTypeKey::Review,
+        Scripted::ReviewPatch(json!({
+            "verdict": "approve",
+            "summary": "I did NOT use `accept-visual-findings: all` because the overflow looks real. The brief also mentions acceptedVisualFindings.",
+            "issues": []
+        })),
+    );
+    let wf1 = h1.open();
+    wf1.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h1.implementer
+        .on(ImplementPhase::Green, &[("src/a.txt", "a\n")]);
+    h1.runner.outcomes(&[false, true]);
+
+    let s1 = wf1
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ACC-1",
+                "project_id": "web-app",
+                "repo_path": repo1.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s1["status"], "rejected",
+        "negated/quoted prose must NEVER accept blocking findings: {s1}"
+    );
+    assert_eq!(s1["outputs"]["visual_verify"]["blocks_completion"], true);
+    assert_eq!(
+        s1["outputs"]["visual_verify"]["findings"][0]["severity"],
+        "blocking"
+    );
+    assert_eq!(
+        s1["outputs"]["visual_verify"]["findings"][0]["accepted"],
+        false
+    );
+    assert!(s1["outputs"]["visual_verify"]["acceptances"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // User can explicitly accept visual findings on the run, recording who/which/why.
+    let id1 = s1["workflow_id"].as_str().unwrap();
+    let accepted = wf1
+        .accept_visual_findings(
+            json!({
+                "workflow_id": id1,
+                "finding_ids": ["vf-1"],
+                "reason": "Intentional wide table"
+            }),
+            "user:reviewer",
+        )
+        .unwrap();
+    assert_eq!(accepted["visual_verify"]["blocks_completion"], false);
+    assert_eq!(accepted["visual_verify"]["findings_accepted"], true);
+    assert_eq!(accepted["visual_verify"]["findings"][0]["accepted"], true);
+    assert_eq!(
+        accepted["visual_verify"]["findings"][0]["accepted_by"],
+        "user:reviewer"
+    );
+    assert_eq!(
+        accepted["visual_verify"]["findings"][0]["accepted_reason"],
+        "Intentional wide table"
+    );
+    assert_eq!(
+        accepted["visual_verify"]["acceptances"],
+        json!([{
+            "finding_id": "vf-1",
+            "accepted_by": "user:reviewer",
+            "reason": "Intentional wide table",
+        }])
+    );
+
+    // Case B: Reviewer proposes accepting a BLOCKING finding via structured `acceptedVisualFindings`
+    // at DIAL 100 -> MUST pause for explicit user approval (NEVER automatic at dial 100!).
+    let (h2, repo2) = Harness::new().with_git();
+    let fake2 = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake2.set_console(vec![]);
+    fake2.set_visual_audit(broken_audit);
+    let rt2 = fake_native_runtime(&h2.base.join("native-2"), fake2);
+    let h2 = h2.with_native(rt2);
+    h2.agent.push(
+        DocumentTypeKey::Review,
+        Scripted::Review {
+            verdict: "approve".to_owned(),
+            issues: vec![],
+        },
+    );
+    h2.agent.push(
+        DocumentTypeKey::Review,
+        Scripted::ReviewPatch(json!({
+            "verdict": "approve",
+            "summary": "Diff is sound; wide data container is intentional.",
+            "issues": [],
+            "acceptedVisualFindings": [
+                {
+                    "findingId": "vf-1",
+                    "reason": "Intentional wide data container verified in review"
+                }
+            ]
+        })),
+    );
+    let wf2 = h2.open();
+    wf2.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h2.implementer
+        .on(ImplementPhase::Green, &[("src/b.txt", "b\n")]);
+    h2.runner.outcomes(&[false, true]);
+
+    let s2 = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ACC-2",
+                "project_id": "web-app",
+                "repo_path": repo2.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s2["status"], "waiting",
+        "accepting a blocking visual finding must ALWAYS ask the user even at dial 100: {s2}"
+    );
+    let id2 = s2["workflow_id"].as_str().unwrap().to_owned();
+    let task2 = pending_task(&wf2, &id2);
+    assert_eq!(task2["action_key"], ACTION_VISUAL_ACCEPT_BLOCKING);
+    assert!(
+        task2["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Intentional wide data container verified in review"),
+        "approval task must show finding id and reason: {task2}"
+    );
+    assert!(
+        h2.forge.performed().is_empty(),
+        "must not push/PR/merge before user approves accepting blocking visual finding"
+    );
+
+    // User approves -> acceptance is recorded (who, finding, reason) and workflow completes!
+    let finished2 = respond(&wf2, &task2, "accept", json!({}));
+    assert_eq!(finished2["workflow"]["status"], "completed", "{finished2}");
+    let st2 = status(&wf2, &id2);
+    let vv2 = &st2["outputs"]["visual_verify"];
+    assert_eq!(vv2["blocks_completion"], false, "{vv2}");
+    assert_eq!(vv2["findings_accepted"], true, "{vv2}");
+    assert_eq!(vv2["accepted_by"], "local:test", "{vv2}");
+    assert_eq!(vv2["findings"][0]["accepted"], true, "{vv2}");
+    assert_eq!(
+        vv2["acceptances"],
+        json!([{
+            "finding_id": "vf-1",
+            "accepted_by": "local:test",
+            "reason": "Intentional wide data container verified in review",
+        }])
+    );
+    let vv_events = h2.events_of(EVENT_VISUAL_VERIFY_COMPLETED);
+    let last_vv = vv_events.last().expect("final visual verify event");
+    assert_eq!(last_vv["acceptances"], vv2["acceptances"]);
+    assert!(
+        !h2.forge.performed().is_empty(),
+        "once user approved accepting the blocking visual finding, push/PR/merge should run"
+    );
+}
+
+#[test]
+fn fake_broker_chrome_launch_failure_skips_with_plain_sandbox_hint() {
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_fail_open_tab(Some(
+        tamma_computer_use::CuError::unavailable(
+            "headless browser exited before opening CDP (exit status: 1)",
+        )
+        .with_data(json!({
+            "browser_launch_failed": true,
+            "sandbox_failed": true,
+        })),
+    ));
+    let rt = fake_native_runtime(&h.base.join("native-launch-fail"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/c.txt", "c\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "LAUNCH-FAIL",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "completed", "{s}");
+    let vv = &s["outputs"]["visual_verify"];
+    assert_eq!(vv["skipped"], true, "{vv}");
+    assert_eq!(vv["passed"], false, "{vv}");
+    assert_eq!(vv["blocks_completion"], false, "{vv}");
+    assert_eq!(vv["skip_reason"], "headless_browser_failed_to_start");
+    let summary = vv["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.starts_with("Screen checks skipped:")
+            && summary.contains("sandbox")
+            && summary.contains("TAMMA_HEADLESS_ALLOW_NO_SANDBOX=1"),
+        "expected plain-English sandbox hint in summary: {summary}"
+    );
+}
+
+#[test]
+fn fake_broker_cross_origin_navigation_requires_explicit_url_approval_and_blocks_bad_schemes() {
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-xo"), fake.clone());
+    let h = h.with_native(rt);
+    let wf = h.open();
+    // Even at dial 100, cross-origin navigation MUST ask the human and state the exact URL.
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/nav.txt", "nav\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "XO-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "visual_verify": {
+                    "enabled": true,
+                    "interactions": [
+                        { "kind": "navigate", "target": "https://metadata.example.invalid/secret", "label": "cross-origin" },
+                        { "kind": "navigate", "target": "file:///etc/passwd", "label": "bad-scheme" }
+                    ]
+                }
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s["status"], "waiting",
+        "cross-origin navigation must pause for explicit human approval even at dial 100: {s}"
+    );
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["action_key"], ACTION_BROWSER_OPEN);
+    assert!(
+        task["title"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https://metadata.example.invalid/secret"),
+        "approval title must state the exact cross-origin URL: {task}"
+    );
+    assert!(
+        task["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https://metadata.example.invalid/secret"),
+        "approval summary must state the exact cross-origin URL: {task}"
+    );
+    assert!(
+        fake.navigated_urls().is_empty(),
+        "browser must not navigate before cross-origin approval"
+    );
+
+    // User declines the cross-origin URL -> browser never visits it and records blocking findings.
+    let _ = respond(&wf, &task, "reject", json!({}));
+    let st = status(&wf, &id);
+    let urls = fake.navigated_urls();
+    assert!(
+        !urls.iter().any(|u| u.contains("metadata.example.invalid")),
+        "declined cross-origin URL must never be visited: {urls:?}"
+    );
+    assert!(
+        !urls.iter().any(|u| u.starts_with("file:")),
+        "non-http scheme must never be visited: {urls:?}"
+    );
+    let findings_text: String = st["outputs"]["visual_verify"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        findings_text.contains("differs from preview origin"),
+        "expected cross-origin block finding: {findings_text}"
+    );
+    assert!(
+        findings_text.contains("non-http(s)"),
+        "expected bad-scheme block finding: {findings_text}"
+    );
+}
+
+#[test]
+fn fake_broker_approval_prompt_discloses_url_and_screenshot_errors_and_validation_key() {
+    // 1. Validation error for bad `preview_command` must name `preview_command`, not `test_command`.
+    let (h_val, repo_val) = Harness::new().with_git();
+    let wf_val = h_val.open();
+    let err = wf_val
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "VAL-1",
+                "project_id": "web-app",
+                "repo_path": repo_val.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_command": [],
+            }),
+            "local:test",
+        )
+        .unwrap_err();
+    assert!(
+        err.message.contains("preview_command"),
+        "validation error must name preview_command: {}",
+        err.message
+    );
+    assert!(
+        !err.message.contains("test_command"),
+        "validation error must not blame test_command: {}",
+        err.message
+    );
+
+    // 2. Approval prompt discloses target URL + interactions, and screenshot failures are recorded as warnings.
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    fake.set_fail_screenshot(true);
+    let rt = fake_native_runtime(&h.base.join("native-shot"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 80}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/s.txt", "s\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "SHOT-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/settings",
+                "visual_verify": {
+                    "enabled": true,
+                    "interactions": [
+                        { "kind": "click", "target": "Sign in", "label": "click-signin" }
+                    ]
+                }
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["action_key"], ACTION_VISUAL_VERIFY);
+    let summary = task["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("http://127.0.0.1:4173/settings"),
+        "approval prompt must disclose target URL: {summary}"
+    );
+    assert!(
+        summary.contains("Sign in"),
+        "approval prompt must disclose planned interactions: {summary}"
+    );
+    assert!(
+        !summary.to_ascii_lowercase().contains("headless browser"),
+        "approval copy must avoid internal term 'headless browser': {summary}"
+    );
+    assert!(
+        !summary.to_ascii_lowercase().contains("run artifacts"),
+        "approval copy must avoid internal term 'run artifacts': {summary}"
+    );
+
+    let _ = respond(&wf, &task, "accept", json!({}));
+    let st = status(&wf, &id);
+    let vv = &st["outputs"]["visual_verify"];
+    let shot_warnings: Vec<_> = vv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["check"] == "screenshots" && f["severity"] == "warning")
+        .collect();
+    assert!(
+        !shot_warnings.is_empty(),
+        "screenshot persistence failure must be recorded as a warning finding, not swallowed: {vv}"
+    );
+}
+
+// =========================================================================
+// Real headless Chrome integration tests
+// =========================================================================
+
+#[test]
+fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    // Dial 90 automates visual verify (85), push (80), PR (85); merge (95) still asks human.
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/ui.txt", "clean ui change\n")],
+    );
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/clean"),
+                "visual_verify": {
+                    "enabled": true,
+                    "interactions": [
+                        { "kind": "type", "target": "Name", "value": "Ada", "label": "typed-name" },
+                        { "kind": "click", "target": "Save", "expect_text": "Saved Ada", "label": "clicked-save" },
+                        { "kind": "navigate", "target": "/next", "expect_text": "Next Page Loaded", "label": "nav-next" }
+                    ]
+                }
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+
+    // Accept the merge gate to finish the workflow.
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["action_key"], "effect:forge.pr.merge");
+    let finished = respond(&wf, &task, "accept", json!({}));
+    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+
+    let st = status(&wf, &id);
+    let vv = &st["outputs"]["visual_verify"];
+    assert_eq!(vv["passed"], true, "{vv}");
+    assert_eq!(vv["skipped"], false, "{vv}");
+    assert_eq!(vv["blocks_completion"], false, "{vv}");
+    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv["headless"], true);
+    assert_eq!(vv["backend"], "headless_chromium");
+    assert_eq!(vv["checks"]["layout"]["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["console_errors"]["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["broken_links"]["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["broken_images"]["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["interactions"]["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["interactions"]["executed_count"], 3, "{vv}");
+    assert_eq!(vv["checks"]["contrast"]["passed"], true, "{vv}");
+    assert!(
+        vv["checks"]["contrast"]["measured_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "WCAG AA contrast must be measured on clean fixture"
+    );
+    assert_eq!(st["completion_blockers"].as_array().unwrap().len(), 0);
+
+    // Screenshot artifacts saved strictly under the run's artifacts folder, outside repo & worktree.
+    let shots = vv["screenshots"].as_array().unwrap();
+    assert!(
+        shots.len() >= 4,
+        "expected initial + 3 interaction screenshots, got {}",
+        shots.len()
+    );
+    let artifacts_dir = wf.visual_verify_artifacts_dir(&id);
+    let canon_artifacts = std::fs::canonicalize(&artifacts_dir).unwrap();
+    let canon_repo = std::fs::canonicalize(&repo).unwrap();
+    assert!(
+        !canon_artifacts.starts_with(&canon_repo),
+        "artifacts must never live inside the project repo"
+    );
+    for shot in shots {
+        let fname = shot["filename"].as_str().unwrap();
+        let bytes = std::fs::read(artifacts_dir.join(fname)).unwrap();
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "screenshot {fname} must be a real PNG"
+        );
+    }
+    assert_eq!(
+        git(&repo, &["status", "--porcelain"]),
+        "",
+        "project repo must remain completely clean"
+    );
+
+    // Review step received the structured visual verification result.
+    let review_call = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.action == "review-diff")
+        .expect("diff_review call");
+    assert!(
+        review_call.brief.contains("PASSED"),
+        "diff_review must receive visual verification summary: {}",
+        review_call.brief
+    );
+
+    // Clear event emitted for completion check & zero host path leakage.
+    let events = h.events.lock().unwrap().clone();
+    let base_str = h.base.to_string_lossy().to_string();
+    let vv_event = events
+        .iter()
+        .find(|e| e.event_type == EVENT_VISUAL_VERIFY_COMPLETED)
+        .expect("WORKFLOW.VISUAL_VERIFY.COMPLETED event");
+    assert_eq!(vv_event.payload["passed"], true);
+    assert_eq!(vv_event.payload["blocks_completion"], false);
+    assert_eq!(vv_event.payload["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv_event.payload["headless"], true);
+    assert!(
+        !serde_json::to_string(&vv_event.payload)
+            .unwrap()
+            .contains(&base_str),
+        "visual verify event must not leak host absolute paths"
+    );
+
+    // Governance audit events recorded for each browser action used.
+    let audited_actions: Vec<String> = events
+        .iter()
+        .filter(|e| e.event_type == "DECISION.AUDIT.MADE")
+        .filter_map(|e| e.payload["actionId"].as_str().map(str::to_owned))
+        .collect();
+    for expected in [
+        ACTION_BROWSER_OPEN,
+        ACTION_BROWSER_SCREENSHOT,
+        ACTION_BROWSER_TYPE,
+        ACTION_BROWSER_CLICK,
+    ] {
+        assert!(
+            audited_actions.iter().any(|a| a == expected),
+            "expected DECISION.AUDIT.MADE for {expected}; got {audited_actions:?}"
+        );
+    }
+}
+
+#[test]
+fn headless_excluded_patterns_produce_zero_false_positives() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/a11y.txt", "a11y\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-EXCL",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/excluded"),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s["status"], "completed",
+        "skip link, .sr-only, text-overflow: ellipsis, aria-hidden, and below-fold lazy image must not fail: {s}"
+    );
+    let vv = &s["outputs"]["visual_verify"];
+    assert_eq!(vv["passed"], true, "{vv}");
+    assert_eq!(vv["blocks_completion"], false, "{vv}");
+    assert_eq!(vv["checks"]["layout"]["issue_count"], 0, "{vv}");
+    assert_eq!(vv["checks"]["broken_images"]["issue_count"], 0, "{vv}");
+    assert_eq!(vv["checks"]["contrast"]["issue_count"], 0, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings on excluded patterns: {vv}"
+    );
+}
+
+#[test]
+fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/of.txt", "of\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-OF",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/overflow-and-focus"),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "rejected", "{s}");
+    let vv = &s["outputs"]["visual_verify"];
+    let layout_text: String = vv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["check"] == "layout")
+        .filter_map(|f| f["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        layout_text.contains("button#hidden-off") && layout_text.contains("offscreen"),
+        "overflow-x:hidden ancestor must not hide off-screen button: {layout_text}"
+    );
+    assert!(
+        layout_text.contains("button#auto-off") && layout_text.contains("offscreen"),
+        "overflow-x:auto ancestor must not hide negatively escaped off-screen button: {layout_text}"
+    );
+    assert_eq!(
+        vv["checks"]["console_errors"]["issue_count"], 0,
+        "audit must NOT call .focus() on off-screen buttons: {vv}"
+    );
+}
+
+#[test]
+fn headless_same_document_hash_navigate_skips_full_load_timeout() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = RuntimeConfig::new(tmp.path().to_path_buf());
+    cfg.backends.browser = vec![Arc::new(HeadlessChromiumBackend::auto())];
+    let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+
+    let sess = rt
+        .browser
+        .open_headless_session("t-hash", Some(server.url("/clean")))
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    rt.browser
+        .navigate("t-hash", &sess.session_id, &server.url("/clean#top"))
+        .unwrap();
+    let elapsed = t0.elapsed();
+    let _ = rt.browser.close_session("t-hash", &sess.session_id);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "same-document #hash navigate should skip the 15s loadEventFired wait, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn headless_type_updates_react_controlled_input() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/react.txt", "react\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-REACT",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/react"),
+                "visual_verify": {
+                    "enabled": true,
+                    "interactions": [
+                        {
+                            "kind": "type",
+                            "target": "React Name",
+                            "value": "Ada Lovelace",
+                            "expect_text": "React state: Ada Lovelace",
+                            "label": "react-typed"
+                        }
+                    ]
+                }
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s["status"], "completed",
+        "type interaction must update React-style controlled input state: {s}"
+    );
+    let vv = &s["outputs"]["visual_verify"];
+    assert_eq!(vv["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["interactions"]["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["interactions"]["executed_count"], 1, "{vv}");
+}
+
+#[test]
+fn headless_failed_initial_navigate_cleans_up_chrome_and_ephemeral_profile() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    // Bind and immediately drop a loopback port so connection is refused cleanly.
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = RuntimeConfig::new(tmp.path().to_path_buf());
+    cfg.backends.browser = vec![Arc::new(HeadlessChromiumBackend::auto())];
+    let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+
+    let err = rt
+        .browser
+        .open_headless_session("t-dead-nav", Some(format!("http://127.0.0.1:{dead_port}/")))
+        .unwrap_err();
+    assert!(!err.message.is_empty(), "expected navigation error");
+
+    let counts = rt.browser.counts();
+    assert_eq!(counts.sessions, 0, "must not leak session on failed nav");
+    assert_eq!(
+        counts.open_profiles, 0,
+        "must not leak ephemeral profile on failed nav"
+    );
+    let eph_dir = tmp.path().join("browser-profiles").join(".ephemeral");
+    if eph_dir.exists() {
+        let remaining: Vec<_> = std::fs::read_dir(&eph_dir).unwrap().flatten().collect();
+        assert!(
+            remaining.is_empty(),
+            "ephemeral profile dir should be cleaned up, found {remaining:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        // Give the OS a brief moment to reap the killed process group, then verify no Chrome
+        // processes referencing this test's state dir remain alive.
+        std::thread::sleep(Duration::from_millis(150));
+        let marker = tmp.path().to_string_lossy().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "args="])
+            .output()
+            .unwrap();
+        let survivors: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains(&marker))
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            survivors.is_empty(),
+            "leftover Chrome processes after failed initial navigate: {survivors:?}"
+        );
+    }
+}
+
+#[test]
+fn broken_layout_detected_feeds_review_and_blocks_completion() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/broken.txt", "broken\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-2",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/broken-layout"),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    // Failing visual checks must block "done" when diff_review does not accept the findings.
+    assert_eq!(s["status"], "rejected", "{s}");
+    assert!(
+        h.forge.performed().is_empty(),
+        "failing visual checks must block push/PR/merge"
+    );
+
+    let vv = &s["outputs"]["visual_verify"];
+    assert_eq!(vv["passed"], false, "{vv}");
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv["headless"], true);
+    assert_eq!(
+        vv["checks"]["layout"]["passed"], false,
+        "broken layout (overflow/overlap/zero-size/invisible) must fail: {vv}"
+    );
+    assert_eq!(
+        vv["checks"]["broken_images"]["passed"], false,
+        "broken image must fail: {vv}"
+    );
+    assert_eq!(
+        vv["checks"]["broken_links"]["passed"], false,
+        "broken links must fail: {vv}"
+    );
+    assert_eq!(
+        vv["checks"]["contrast"]["passed"], false,
+        "WCAG AA contrast violation must fail: {vv}"
+    );
+
+    let layout_findings: String = vv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["check"] == "layout")
+        .filter_map(|f| f["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected_kind in [
+        "overflow",
+        "overlap",
+        "zero_size_interactive",
+        "invisible_interactive",
+    ] {
+        assert!(
+            layout_findings.contains(expected_kind),
+            "expected `{expected_kind}` in layout findings:\n{layout_findings}"
+        );
+    }
+
+    let blockers = s["completion_blockers"].as_array().unwrap();
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0]["kind"], "visual_verify");
+    assert_eq!(blockers[0]["blocks_completion"], true);
+
+    let review_call = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.action == "review-diff")
+        .expect("diff_review call");
+    assert!(
+        review_call.brief.contains("FAILED") && review_call.brief.contains("[blocking]"),
+        "diff_review must see severity-tagged visual findings: {}",
+        review_call.brief
+    );
+
+    let events = h.events.lock().unwrap().clone();
+    let vv_event = events
+        .iter()
+        .find(|e| e.event_type == EVENT_VISUAL_VERIFY_COMPLETED)
+        .expect("visual verify event");
+    assert_eq!(vv_event.payload["status"], "failed");
+    assert_eq!(vv_event.payload["passed"], false);
+    assert_eq!(vv_event.payload["blocks_completion"], true);
+}
+
+#[test]
+fn console_error_detected_and_blocks_completion() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/console.txt", "console\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-3",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/console-error"),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    assert_eq!(s["status"], "rejected", "{s}");
+    assert!(h.forge.performed().is_empty());
+
+    let vv = &s["outputs"]["visual_verify"];
+    assert_eq!(vv["passed"], false, "{vv}");
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert_eq!(vv["checks"]["console_errors"]["passed"], false, "{vv}");
+    assert!(
+        vv["checks"]["console_errors"]["issue_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "must record console errors: {vv}"
+    );
+    let console_findings: String = vv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["check"] == "console_errors")
+        .filter_map(|f| f["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        console_findings.contains("Widget failed to initialize"),
+        "console error text must be captured in findings: {console_findings}"
+    );
+}
+
+#[test]
+fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(
+        repo.join("index.html"),
+        r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Auto UI</title>
+        <style>body{background:#fff;color:#111;font-family:sans-serif;padding:24px}</style></head>
+        <body><h1>Auto Detected UI</h1><p>Clean static page.</p></body></html>"##,
+    )
+    .unwrap();
+    git(&repo, &["add", "index.html"]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "add ui"],
+    );
+
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 80}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/a.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-4",
+                "project_id": "auto-ui",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let task = pending_task(&wf, &id);
+    assert_eq!(
+        task["action_key"], ACTION_VISUAL_VERIFY,
+        "at dial 80, provisional visual_verify (85) must ask the user"
+    );
+
+    let _ = respond(&wf, &task, "accept", json!({}));
+    let st = status(&wf, &id);
+    let vv = &st["outputs"]["visual_verify"];
+    assert_eq!(vv["passed"], true, "{vv}");
+    assert_eq!(vv["skipped"], false, "{vv}");
+    assert_eq!(vv["headless"], true);
+    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+
+    // Explicitly disabled per project -> skips cleanly, never counts as pass.
+    let (h2, repo2) = Harness::new().with_git();
+    std::fs::write(
+        repo2.join("index.html"),
+        "<!doctype html><html><body><h1>Disabled</h1></body></html>",
+    )
+    .unwrap();
+    git(&repo2, &["add", "index.html"]);
+    git(
+        &repo2,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "add ui"],
+    );
+    let wf2 = h2.open();
+    wf2.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h2.implementer
+        .on(ImplementPhase::Green, &[("src/b.txt", "ok\n")]);
+    h2.runner.outcomes(&[false, true]);
+    let s2 = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-5",
+                "project_id": "disabled-ui",
+                "repo_path": repo2.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "disabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s2["status"], "completed", "{s2}");
+    assert_eq!(s2["outputs"]["visual_verify"]["skipped"], true);
+    assert_eq!(s2["outputs"]["visual_verify"]["passed"], false);
+    assert_eq!(
+        s2["outputs"]["visual_verify"]["skip_reason"],
+        "disabled_by_project_config"
+    );
+    assert!(s2["outputs"]["visual_verify"]["summary"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("Screen checks skipped:"));
+}

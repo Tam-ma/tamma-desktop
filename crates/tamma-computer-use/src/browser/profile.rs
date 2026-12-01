@@ -193,13 +193,14 @@ impl ProfileRegistry {
         let mut st = lock(&self.state);
         match handle.kind {
             ProfileKind::Ephemeral => {
-                let Some(dir) = st.ephemeral.remove(&handle.open_id) else {
+                let Some(dir) = st.ephemeral.get(&handle.open_id).cloned() else {
                     return Ok(false);
                 };
                 if dir.exists() {
                     reject_symlink(&dir)?;
-                    fs::remove_dir_all(&dir)?;
+                    remove_dir_all_with_retry(&dir)?;
                 }
+                st.ephemeral.remove(&handle.open_id);
                 Ok(true)
             }
             ProfileKind::Persistent => {
@@ -298,6 +299,30 @@ fn reject_symlink(path: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Removes an ephemeral profile directory, retrying briefly if browser helper processes are
+/// still flushing final lock/cache files as they exit.
+fn remove_dir_all_with_retry(dir: &Path) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..8u32 {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(
+                    25 * u64::from(attempt + 1),
+                ));
+            }
+        }
+    }
+    if !dir.exists() {
+        return Ok(());
+    }
+    Err(last_err
+        .map(Into::into)
+        .unwrap_or_else(|| CuError::internal("failed to remove ephemeral profile directory")))
 }
 
 /// Creates `dir` (and parents) and restricts it to the owner.

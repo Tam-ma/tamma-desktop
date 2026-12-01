@@ -121,8 +121,19 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: steps.check.outputs.has_cargo == 'true'
+      - name: Ensure Chromium is available for headless visual tests
+        if: steps.check.outputs.has_cargo == 'true'
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends chromium-browser || sudo apt-get install -y --no-install-recommends chromium
+          fi
+          command -v google-chrome || command -v chromium || command -v chromium-browser
       - name: Format, Clippy & Test
         if: steps.check.outputs.has_cargo == 'true'
+        env:
+          TAMMA_REQUIRE_HEADLESS_CHROME: "1"
+          TAMMA_HEADLESS_ALLOW_NO_SANDBOX: "1"
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings

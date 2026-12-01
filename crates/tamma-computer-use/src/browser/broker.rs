@@ -198,6 +198,11 @@ impl BrowserBroker {
         self.backends.values().map(|b| b.capabilities()).collect()
     }
 
+    /// Capabilities of one specific backend kind.
+    pub fn backend_capabilities(&self, kind: BackendKind) -> BackendCapabilities {
+        self.backend(kind).capabilities()
+    }
+
     pub fn counts(&self) -> BrowserCounts {
         let st = lock(&self.state);
         let now = self.auditor.now_ms();
@@ -283,7 +288,12 @@ impl BrowserBroker {
             if req.grant_id.is_some() {
                 return Err(CuError::invalid("in-app sessions do not take a grant"));
             }
-            let pid = req.profile.clone().unwrap_or_else(|| "default".to_owned());
+            let pid = if kind.is_headless() {
+                // Headless sessions always run in a fresh ephemeral profile; never touch persistent user state.
+                super::profile::EPHEMERAL.to_owned()
+            } else {
+                req.profile.clone().unwrap_or_else(|| "default".to_owned())
+            };
             let handle = self.profiles.open_profile(&pid)?;
             self.open_profile_event(&handle);
             match backend.open_tab(TabTarget::Profile(&handle)) {
@@ -294,7 +304,18 @@ impl BrowserBroker {
                 }
             }
         };
-        let doc = backend.document(&tab)?;
+        let doc = match backend.document(&tab) {
+            Ok(doc) => doc,
+            Err(e) => {
+                if !kind.is_external() {
+                    backend.close_tab(&tab);
+                }
+                if let Some(p) = &profile {
+                    let _ = self.profiles.close(p);
+                }
+                return Err(e);
+            }
+        };
         let session = Session {
             session_id: new_id("bs"),
             thread_id: thread_id.to_owned(),
@@ -328,7 +349,10 @@ impl BrowserBroker {
         st.sessions.insert(sid.clone(), session);
         drop(st);
         if let Some(url) = req.url {
-            self.navigate(thread_id, &sid, &url)?;
+            if let Err(e) = self.navigate(thread_id, &sid, &url) {
+                let _ = self.close_session(thread_id, &sid);
+                return Err(e);
+            }
         }
         let st = lock(&self.state);
         let s = st
@@ -702,6 +726,86 @@ impl BrowserBroker {
             |b, s, _| {
                 let shot = b.screenshot(&s.tab)?;
                 Ok(json!({"screenshot": shot, "delivery": "media_stream"}))
+            },
+        )
+    }
+
+    /// Opens a strictly headless browser session (never a visible window or hidden visible tab).
+    pub fn open_headless_session(
+        &self,
+        thread_id: &str,
+        url: Option<String>,
+    ) -> Result<SessionView> {
+        let caps = self.backend(BackendKind::HeadlessChromium).capabilities();
+        if !caps.headless {
+            return Err(CuError::forbidden(
+                codes::CONSENT_REQUIRED,
+                "visual verification requires a headless browser backend",
+            ));
+        }
+        self.open_session(
+            thread_id,
+            OpenSession {
+                backend: Some(BackendKind::HeadlessChromium),
+                profile: Some(super::profile::EPHEMERAL.to_owned()),
+                grant_id: None,
+                url,
+            },
+        )
+    }
+
+    /// Captures PNG screenshot bytes through the audited `PreviewOp::Screenshot` path.
+    pub fn capture_screenshot(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+    ) -> Result<ScreenshotCapture> {
+        self.run(
+            thread_id,
+            session_id,
+            PreviewOp::Screenshot,
+            None,
+            json!({"artifact": true}),
+            |b, s, _| b.capture_screenshot_png(&s.tab),
+        )
+    }
+
+    /// Runs the built-in read-only visual audit (layout, broken links/images, WCAG AA contrast)
+    /// inside a headless browser session.
+    pub fn visual_audit(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+    ) -> Result<super::visual_audit::PageVisualAudit> {
+        let val = self.evaluate_headless_json(
+            thread_id,
+            session_id,
+            super::visual_audit::VISUAL_AUDIT_SCRIPT,
+        )?;
+        super::visual_audit::parse_page_audit(val)
+    }
+
+    /// Evaluates a read-only inspection expression inside a headless browser session.
+    pub fn evaluate_headless_json(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        script: &str,
+    ) -> Result<Value> {
+        self.run(
+            thread_id,
+            session_id,
+            PreviewOp::Snapshot,
+            None,
+            json!({}),
+            |b, s, _| {
+                if !s.backend.is_headless() {
+                    return Err(CuError::forbidden(
+                        codes::CONSENT_REQUIRED,
+                        "headless page evaluation is only permitted on headless browser sessions",
+                    ));
+                }
+                b.evaluate_json(&s.tab, script)
             },
         )
     }

@@ -58,6 +58,10 @@ pub struct Backends {
 
 impl Backends {
     /// Real platform backends; anything the Desktop broker hosts reports itself unavailable.
+    ///
+    /// Headless Chromium is intentionally NOT registered globally on `platform_default()` so
+    /// generic `browser.*` RPC calls cannot bypass the workflow governance gate; visual
+    /// verification constructs its own governed headless runtime.
     pub fn platform_default() -> Self {
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
         Backends {
@@ -342,7 +346,7 @@ impl NativeRuntime {
         let bound = bind_thread(params, ctx)?;
         let params = &bound;
         if let Some(m) = method.strip_prefix("browser.") {
-            return self.browser_method(m, params);
+            return self.browser_method(m, params, ctx);
         }
         if let Some(m) = method.strip_prefix("device.session.") {
             return self.device_method(m, params);
@@ -356,7 +360,7 @@ impl NativeRuntime {
         Err(CuError::not_found(format!("unknown method `{method}`")))
     }
 
-    fn browser_method(&self, m: &str, params: &Value) -> Result<Value> {
+    fn browser_method(&self, m: &str, params: &Value, ctx: &CallContext) -> Result<Value> {
         #[derive(Deserialize)]
         struct Sid {
             thread_id: String,
@@ -392,7 +396,14 @@ impl NativeRuntime {
                     open: OpenSessionParams,
                 }
                 let o: O = p(params)?;
-                to_value(self.browser.open_session(&o.thread_id, o.open.into())?)
+                let req: OpenSession = o.open.into();
+                if req.backend == Some(BackendKind::HeadlessChromium) && !ctx.human_present {
+                    return Err(CuError::forbidden(
+                        crate::error::codes::CONSENT_REQUIRED,
+                        "headless browser sessions must go through workflow governance",
+                    ));
+                }
+                to_value(self.browser.open_session(&o.thread_id, req)?)
             }
             "session.get" => {
                 let s = sid(params)?;

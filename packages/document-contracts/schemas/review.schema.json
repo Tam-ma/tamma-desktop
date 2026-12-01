@@ -4,6 +4,29 @@
   "additionalProperties": false,
   "description": "Body of the Review Typed Work Document (document type 'review').",
   "properties": {
+    "acceptedVisualFindings": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "findingId": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "findingId",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "maxItems": 64,
+      "type": "array"
+    },
     "issues": {
       "items": {
         "additionalProperties": false,

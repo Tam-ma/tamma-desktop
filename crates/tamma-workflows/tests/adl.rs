@@ -53,13 +53,14 @@ fn dry_run_stops_before_mutating_stages_and_reports_routing() {
             "plan",
             "test_spec",
             "implement",
+            "visual_verify",
             "diff_review",
             "push",
             "pr",
             "merge"
         ]
     );
-    let merge = &s["outputs"]["planned"][8];
+    let merge = &s["outputs"]["planned"][9];
     assert_eq!(
         merge["decision"], "human",
         "merge (95) needs a human at dial 80"

@@ -122,6 +122,14 @@ pub enum StageDef {
         plan_stage: String,
         test_spec_stage: String,
     },
+    /// Headless visual UI verification run by the tester/QA role.
+    VisualVerify {
+        stage_id: String,
+        role: String,
+        implement_stage: String,
+        plan_stage: String,
+        test_spec_stage: String,
+    },
     Cloud {
         playbook: String,
     },
@@ -137,7 +145,9 @@ impl StageDef {
         match self {
             StageDef::Cloud { playbook } => playbook,
             StageDef::Lifecycle { spec, .. } => &spec.stage_id,
-            StageDef::Implement { stage_id, .. } | StageDef::Effect { stage_id, .. } => stage_id,
+            StageDef::Implement { stage_id, .. }
+            | StageDef::VisualVerify { stage_id, .. }
+            | StageDef::Effect { stage_id, .. } => stage_id,
         }
     }
 
@@ -152,6 +162,7 @@ impl StageDef {
             StageDef::Cloud { .. } => "platform-task:workflow.control".into(),
             StageDef::Lifecycle { spec, .. } => spec.document_type.action_key(),
             StageDef::Implement { .. } => "agent-action:implement-task".into(),
+            StageDef::VisualVerify { .. } => crate::visual_verify::ACTION_VISUAL_VERIFY.into(),
             StageDef::Effect { action_key, .. } => action_key.clone(),
         }
     }
@@ -161,6 +172,7 @@ impl StageDef {
             StageDef::Cloud { .. } => "Tamma AI",
             StageDef::Lifecycle { spec, .. } => &spec.role,
             StageDef::Implement { .. } => "implementer",
+            StageDef::VisualVerify { role, .. } => role,
             StageDef::Effect { .. } => "forge",
         }
     }
@@ -257,13 +269,20 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             id: "adl.issue-to-pr".into(),
             version: 1,
             title: "Fix and merge".into(),
-            description: "Research → ambiguity → plan → test spec → isolated worktree TDD (local CI/debug loop) → diff review → acceptance → governed push / PR / merge.".into(),
+            description: "Research → ambiguity → plan → test spec → isolated worktree TDD (local CI/debug loop) → visual UI check → diff review → acceptance → governed push / PR / merge.".into(),
             stages: vec![
                 research.clone(),
                 ambiguity.clone(),
                 plan.clone(),
                 test_spec,
                 StageDef::Implement { stage_id: "implement".into(), plan_stage: "plan".into(), test_spec_stage: "test_spec".into() },
+                StageDef::VisualVerify {
+                    stage_id: "visual_verify".into(),
+                    role: crate::visual_verify::VISUAL_VERIFY_ROLE.into(),
+                    implement_stage: "implement".into(),
+                    plan_stage: "plan".into(),
+                    test_spec_stage: "test_spec".into(),
+                },
                 diff_review,
                 StageDef::Effect { stage_id: "push".into(), action_key: "effect:git.push".into() },
                 StageDef::Effect { stage_id: "pr".into(), action_key: "effect:forge.pr.create".into() },
@@ -374,7 +393,7 @@ pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> 
 }
 
 /// Result of one engine step.
-enum Step {
+pub(crate) enum Step {
     RevisitImplementation,
     Done {
         capture: Option<Value>,
@@ -464,6 +483,7 @@ fn stage_title(stage_id: &str) -> &str {
         "plan" => "Plan",
         "test_spec" => "Plan tests",
         "implement" => "Implement",
+        "visual_verify" => "Check app screens",
         "diff_review" => "Review changes",
         "push" => "Push changes",
         "pr" => "Open pull request",
@@ -591,6 +611,12 @@ struct StartParams {
     lint_command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visual_verify: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -742,11 +768,16 @@ impl Workflows {
         }) {
             self.require_git_identity(repo)?;
         }
-        let mut confirmed: Vec<Vec<String>> = [&p.test_command, &p.lint_command, &p.build_command]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+        let mut confirmed: Vec<Vec<String>> = [
+            &p.test_command,
+            &p.lint_command,
+            &p.build_command,
+            &p.preview_command,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
         if let (Some(repo), Some(resolve)) = (&repo_path, lock(&self.project_config).clone()) {
             let config = resolve(repo)?;
             let trusted: Vec<Vec<String>> =
@@ -755,6 +786,7 @@ impl Workflows {
                 (&mut p.test_command, "test_command"),
                 (&mut p.lint_command, "lint_command"),
                 (&mut p.build_command, "build_command"),
+                (&mut p.preview_command, "preview_command"),
             ] {
                 if command.is_none() && config[key].as_array().is_some_and(|a| !a.is_empty()) {
                     *command =
@@ -766,20 +798,46 @@ impl Workflows {
                     }
                 }
             }
+            if p.preview_url.is_none() {
+                if let Some(url) = config["preview_url"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    p.preview_url = Some(url.to_owned());
+                }
+            }
+            if p.visual_verify.is_none() && !config["visual_verify"].is_null() {
+                p.visual_verify = Some(config["visual_verify"].clone());
+            }
         }
-        for cmd in [&p.test_command, &p.lint_command, &p.build_command]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(url) = &p.preview_url {
+            if url.len() > 2048
+                || url.chars().any(char::is_control)
+                || !(url.starts_with("http://") || url.starts_with("https://"))
+            {
+                return Err(WorkflowError::invalid(
+                    "`preview_url` must be an http(s) URL",
+                ));
+            }
+        }
+        for (field_name, cmd_opt) in [
+            ("test_command", &p.test_command),
+            ("lint_command", &p.lint_command),
+            ("build_command", &p.build_command),
+            ("preview_command", &p.preview_command),
+        ] {
+            let Some(cmd) = cmd_opt else {
+                continue;
+            };
             if cmd.is_empty()
                 || cmd.len() > 64
                 || cmd
                     .iter()
                     .any(|a| a.is_empty() || a.len() > 4096 || a.contains('\0'))
             {
-                return Err(WorkflowError::invalid(
-                    "`test_command` must be a non-empty argv (≤ 64 args)",
-                ));
+                return Err(WorkflowError::invalid(format!(
+                    "`{field_name}` must be a non-empty argv (≤ 64 args)"
+                )));
             }
         }
         let now = self.now();
@@ -794,7 +852,9 @@ impl Workflows {
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
             let params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
-                "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command, "brief": p.brief, "title": p.title, "input": p.input,
+                "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command,
+                "preview_command": p.preview_command, "preview_url": p.preview_url, "visual_verify": p.visual_verify,
+                "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
             });
             tx.execute(
@@ -860,7 +920,14 @@ impl Workflows {
                     };
                     json!({
                         "stage_id": s.id(),
-                        "kind": match s { StageDef::Cloud { .. } => "cloud", StageDef::Lifecycle { .. } => "lifecycle", StageDef::Implement { .. } => "implement", StageDef::Effect { .. } => "effect" },
+                        "kind": match s {
+                            StageDef::Cloud { .. } => "cloud",
+                            StageDef::Lifecycle { .. } => "lifecycle",
+                            StageDef::Implement { .. } => "implement",
+                            StageDef::VisualVerify { .. } => "visual_verify",
+                            StageDef::Effect { .. } => "effect",
+                        },
+                        "role": s.agent(),
                         "action_key": s.action_key(),
                         "state": state,
                         "failure": if state == "error" { wf.escalation.as_ref() } else { None },
@@ -879,6 +946,11 @@ impl Workflows {
             v["stages"] = json!(stages);
             v["open_bookmarks"] = json!(open);
             v["pending_tasks"] = json!(tasks);
+            let blockers: Vec<Value> = crate::visual_verify::completion_blocker(&wf).into_iter().collect();
+            v["completion_blockers"] = json!(blockers);
+            if let Some(vv) = wf.outputs.get("visual_verify") {
+                v["visual_verify"] = vv.clone();
+            }
             Ok(v)
         })?;
         // Terminal status and its completion-check event share a commit. Let a concurrent
@@ -1971,6 +2043,15 @@ impl Workflows {
                         .as_str()
                         .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
                     ctx.brief_extra.push(format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
+                    if let Some(vv) = wf.outputs.get("visual_verify").and_then(|v| {
+                        serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
+                            v.clone(),
+                        )
+                        .ok()
+                    }) {
+                        ctx.brief_extra
+                            .push(crate::visual_verify::format_review_brief(&vv));
+                    }
                     ctx.review_authors =
                         serde_json::from_value(output["authors"].clone()).unwrap_or_default();
                 }
@@ -1994,6 +2075,15 @@ impl Workflows {
                 plan_stage,
                 test_spec_stage,
             } => self.run_implement(wf, stage_id, plan_stage, test_spec_stage)?,
+            StageDef::VisualVerify {
+                stage_id,
+                implement_stage,
+                plan_stage,
+                test_spec_stage,
+                ..
+            } => {
+                self.run_visual_verify(wf, stage_id, implement_stage, plan_stage, test_spec_stage)?
+            }
             StageDef::Effect {
                 stage_id,
                 action_key,
@@ -2128,6 +2218,149 @@ impl Workflows {
             });
         }
         if !needs_changes {
+            if let Some(raw_vv) = wf.outputs.get("visual_verify") {
+                if let Ok(mut vv) = serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
+                    raw_vv.clone(),
+                ) {
+                    let proposals =
+                        crate::visual_verify::extract_review_finding_acceptances(&review);
+                    let mut warning_proposals = Vec::new();
+                    let mut blocking_proposals = Vec::new();
+                    for p in proposals {
+                        if let Some(f) = vv
+                            .findings
+                            .iter()
+                            .find(|f| f.id == p.finding_id && !f.accepted)
+                        {
+                            if f.severity == "blocking" {
+                                blocking_proposals.push(p);
+                            } else {
+                                warning_proposals.push(p);
+                            }
+                        }
+                    }
+
+                    let mut persisted = false;
+                    if !warning_proposals.is_empty()
+                        && crate::visual_verify::record_finding_acceptances(
+                            &mut vv,
+                            &warning_proposals,
+                            "diff_review",
+                        )
+                    {
+                        persisted = true;
+                    }
+
+                    // Accepting any BLOCKING finding MUST go through always-ask human governance
+                    // (never automatic, even at dial 100).
+                    if !blocking_proposals.is_empty() {
+                        let accept_stage = format!("visual_verify:accept-r{round}");
+                        let details: Vec<String> = blocking_proposals
+                            .iter()
+                            .map(|p| {
+                                let msg = vv
+                                    .findings
+                                    .iter()
+                                    .find(|f| f.id == p.finding_id)
+                                    .map(|f| f.message.as_str())
+                                    .unwrap_or("");
+                                format!("{} ({msg}) — Reason: {}", p.finding_id, p.reason)
+                            })
+                            .collect();
+                        let summary = format!(
+                            "The reviewer asked to accept blocking screen check findings so this work can continue: {}.",
+                            details.join("; ")
+                        );
+                        let subject = json!({
+                            "kind": "action",
+                            "id": accept_stage,
+                            "action_key": crate::visual_verify::ACTION_VISUAL_ACCEPT_BLOCKING,
+                            "findings": blocking_proposals.iter().map(|p| json!({
+                                "finding_id": p.finding_id,
+                                "reason": p.reason,
+                            })).collect::<Vec<_>>(),
+                        });
+                        match self.action_gate_human_required(
+                            wf,
+                            &accept_stage,
+                            crate::visual_verify::ACTION_VISUAL_ACCEPT_BLOCKING,
+                            "Accept blocking screen check findings?",
+                            &summary,
+                            subject,
+                        )? {
+                            Some(Step::Waiting { bookmark_id, kind }) => {
+                                return Ok(Step::Waiting { bookmark_id, kind });
+                            }
+                            Some(Step::Rejected { .. }) => {
+                                // User declined accepting the blocking findings; leave them blocking.
+                            }
+                            Some(other) => return Ok(other),
+                            None => {
+                                let revision = format!("g{}", wf.generation);
+                                let bm_id = crate::tasks::bookmark_id(
+                                    &wf.workflow_id,
+                                    wf.generation,
+                                    "action",
+                                    &accept_stage,
+                                    &revision,
+                                    0,
+                                );
+                                let approver = self
+                                    .read(|c| {
+                                        Ok(crate::tasks::get_bookmark(c, &bm_id)?
+                                            .and_then(|b| b.response)
+                                            .and_then(|r| r["by"].as_str().map(str::to_owned)))
+                                    })?
+                                    .unwrap_or_else(|| "user".to_owned());
+                                if crate::visual_verify::record_finding_acceptances(
+                                    &mut vv,
+                                    &blocking_proposals,
+                                    &approver,
+                                ) {
+                                    persisted = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if persisted {
+                        let mut outputs = wf.outputs.clone();
+                        outputs.insert("visual_verify".to_owned(), serde_json::to_value(&vv)?);
+                        let now = self.now();
+                        self.tx(|tx| {
+                            tx.execute(
+                                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                                params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
+                            )?;
+                            crate::visual_verify::emit_visual_verify_event(
+                                tx,
+                                wf,
+                                "visual_verify",
+                                &vv,
+                            )
+                        })?;
+                    }
+                    if vv.blocks_completion {
+                        let mut updated_wf = wf.clone();
+                        updated_wf
+                            .outputs
+                            .insert("visual_verify".to_owned(), serde_json::to_value(&vv)?);
+                        let reason = crate::visual_verify::completion_blocker(&updated_wf)
+                            .and_then(|b| b["reason"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| {
+                                "App screen checks found blocking problems.".to_owned()
+                            });
+                        return Ok(Step::Rejected { reason });
+                    }
+                }
+            } else if let Some(blocker) = crate::visual_verify::completion_blocker(wf) {
+                return Ok(Step::Rejected {
+                    reason: blocker["reason"]
+                        .as_str()
+                        .unwrap_or("App screen checks found blocking problems.")
+                        .to_owned(),
+                });
+            }
             return Ok(Step::Done {
                 capture: None,
                 document_id: Some(document_id),
@@ -2506,15 +2739,76 @@ impl Workflows {
 
     /// Opens (or re-reads) a governed approval gate for `action_key` on this stage. Returns
     /// `Ok(None)` when approved, `Some(step)` when waiting or declined.
-    fn action_gate(
+    pub(crate) fn action_gate(
         &self,
         wf: &WorkflowRow,
         stage_id: &str,
         action_key: &str,
         title: &str,
     ) -> Result<Option<Step>> {
+        self.action_gate_inner(wf, stage_id, action_key, title, None, None, false)
+    }
+
+    /// Governed approval gate with explicit summary and structured subject metadata.
+    pub(crate) fn action_gate_with_details(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        title: &str,
+        summary: &str,
+        subject: Value,
+    ) -> Result<Option<Step>> {
+        self.action_gate_inner(
+            wf,
+            stage_id,
+            action_key,
+            title,
+            Some(summary),
+            Some(subject),
+            false,
+        )
+    }
+
+    /// Approval gate that always asks the user regardless of autonomy dial (used for cross-origin
+    /// navigations and remote mutating interactions).
+    pub(crate) fn action_gate_human_required(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        title: &str,
+        summary: &str,
+        subject: Value,
+    ) -> Result<Option<Step>> {
+        self.action_gate_inner(
+            wf,
+            stage_id,
+            action_key,
+            title,
+            Some(summary),
+            Some(subject),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn action_gate_inner(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        title: &str,
+        summary_override: Option<&str>,
+        subject_override: Option<Value>,
+        force_human: bool,
+    ) -> Result<Option<Step>> {
         let now = self.now();
-        let resolved = self.read(|c| crate::policy::decide(c, action_key))?;
+        let mut resolved = self.read(|c| crate::policy::decide(c, action_key))?;
+        if force_human && resolved.decision == Decision::Automated {
+            resolved.decision = Decision::Human;
+            resolved.always_escalate = true;
+        }
         let revision = format!("g{}", wf.generation);
         // The project's Tamma decides through the shared module (same outcome as the policy
         // read) and records it in the project's agent channel once per gate, after the final
@@ -2570,35 +2864,53 @@ impl Workflows {
             subject_revision: &revision,
             attempt: 0,
         };
+        let default_summary = match action_key {
+            "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
+            "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
+            "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
+            "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
+            "agent-action:visual-verify" => "This opens the app in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.",
+            _ => title,
+        };
+        let summary_text = summary_override.unwrap_or(default_summary).to_owned();
+        let subject_val = subject_override
+            .unwrap_or_else(|| json!({"kind": "action", "id": stage_id, "action_key": action_key}));
         let bm = self.tx(|tx| {
             // A cancellation can race the policy lookup. Do not open a task on a terminal run.
-            let current=load_workflow(tx,&wf.workflow_id)?;
-            if current.generation!=wf.generation || !matches!(current.status.as_str(),"running"|"waiting") {
+            let current = load_workflow(tx, &wf.workflow_id)?;
+            if current.generation != wf.generation
+                || !matches!(current.status.as_str(), "running" | "waiting")
+            {
                 return Err(WorkflowError::conflict("This run is no longer active."));
             }
-            let (bm, fresh) = open_bookmark(tx, &gate, &json!({"action_key": action_key, "stage_id": stage_id}), "action-approval/v1", &now)?;
+            let (bm, fresh) = open_bookmark(
+                tx,
+                &gate,
+                &json!({"action_key": action_key, "stage_id": stage_id}),
+                "action-approval/v1",
+                &now,
+            )?;
             if fresh {
                 route(tx)?;
             }
             if bm.is_open() {
-                create_task(tx, &bm.bookmark_id, &NewTask {
-                    kind: "action",
-                    workflow_id: wf.workflow_id.clone(),
-                    issue_id: wf.issue_id.clone(),
-                    project_id: wf.project_id.clone(),
-                    title: title.to_owned(),
-                    summary: match action_key {
-                        "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
-                        "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
-                        "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
-                        "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
-                        _ => title,
-                    }.into(),
-                    subject: json!({"kind": "action", "id": stage_id, "action_key": action_key}),
-                    action_key: action_key.to_owned(),
-                    reason: "Your approval is required.".into(),
-                    always_escalate: resolved.always_escalate,
-                }, &now)?;
+                create_task(
+                    tx,
+                    &bm.bookmark_id,
+                    &NewTask {
+                        kind: "action",
+                        workflow_id: wf.workflow_id.clone(),
+                        issue_id: wf.issue_id.clone(),
+                        project_id: wf.project_id.clone(),
+                        title: title.to_owned(),
+                        summary: summary_text.clone(),
+                        subject: subject_val.clone(),
+                        action_key: action_key.to_owned(),
+                        reason: "Your approval is required.".into(),
+                        always_escalate: resolved.always_escalate,
+                    },
+                    &now,
+                )?;
             }
             Ok(bm)
         })?;
@@ -3326,7 +3638,7 @@ mod tests {
                 }
             }
         }
-        // The ADL order: research → plan → TDD → review → PR / merge.
+        // The ADL order: research → plan → TDD → visual verify → review → PR / merge.
         let adl = definition("adl.issue-to-pr").expect("adl");
         let ids: Vec<&str> = adl.stages.iter().map(StageDef::id).collect();
         assert_eq!(
@@ -3337,6 +3649,7 @@ mod tests {
                 "plan",
                 "test_spec",
                 "implement",
+                "visual_verify",
                 "diff_review",
                 "push",
                 "pr",
@@ -3346,6 +3659,7 @@ mod tests {
         assert_eq!(adl.title, "Fix and merge");
         assert_eq!(stage_title("ambiguity"), "Clarity check");
         assert_eq!(stage_title("research"), "Research");
+        assert_eq!(stage_title("visual_verify"), "Check app screens");
         assert_eq!(stage_title("diff_review"), "Review changes");
     }
 }

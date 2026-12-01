@@ -241,6 +241,15 @@ export const ReviewBody = z
         }),
       )
       .max(256),
+    acceptedVisualFindings: z
+      .array(
+        z.strictObject({
+          findingId: StableId,
+          reason: ShortText,
+        }),
+      )
+      .max(64)
+      .optional(),
   })
   .superRefine((doc, ctx) => {
     checkUnique(ctx, doc.issues, (x) => x.id, "REVIEW.DUPLICATE_ISSUE_ID", (i) => ["issues", i, "id"]);
