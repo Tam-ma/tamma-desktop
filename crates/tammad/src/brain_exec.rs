@@ -231,6 +231,8 @@ Return a JSON object with:
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns: Some(max_turns),
+            model: None,
+            options: None,
         };
         drop(input);
         let scope = spec.cwd.clone();

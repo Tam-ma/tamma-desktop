@@ -331,6 +331,81 @@ impl McpServerSpec {
     }
 }
 
+/// Reasoning options a person chose for one turn. Each field is the id of a choice the model
+/// advertises through [`ProviderDriver::model_options`]; `None` keeps the tool's own default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnOptions {
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
+}
+
+impl TurnOptions {
+    pub fn is_empty(&self) -> bool {
+        self.reasoning_effort.is_none() && self.fast_mode.is_none()
+    }
+}
+
+/// One option a model supports, as shown in the message box (`provider.account.list` →
+/// `model_options`). `select` offers fixed choices (one may be the tool's default); `boolean`
+/// is a switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: ModelOptionKind,
+    #[serde(default)]
+    pub choices: Vec<ModelOptionChoice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelOptionKind {
+    Select,
+    Boolean,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOptionChoice {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+impl ModelOption {
+    /// The choice ids a select offers, or on/off for a boolean.
+    pub fn choice_ids(&self) -> Vec<&str> {
+        match self.kind {
+            ModelOptionKind::Select => self.choices.iter().map(|c| c.id.as_str()).collect(),
+            ModelOptionKind::Boolean => vec!["true", "false"],
+        }
+    }
+}
+
+/// `Err(what)` when a chosen option is not one the model advertises, or picks a choice it
+/// does not offer. The model's own list is the only source of truth.
+pub fn check_turn_options(options: &TurnOptions, supported: &[ModelOption]) -> Result<(), String> {
+    for (id, chosen) in [
+        ("reasoning_effort", options.reasoning_effort.as_deref()),
+        (
+            "fast_mode",
+            options.fast_mode.map(|b| if b { "true" } else { "false" }),
+        ),
+    ] {
+        let Some(chosen) = chosen else { continue };
+        let Some(option) = supported.iter().find(|o| o.id == id) else {
+            return Err(format!("`{id}` is not an option of this model"));
+        };
+        if !option.choice_ids().contains(&chosen) {
+            return Err(format!("`{chosen}` is not a `{id}` level of this model"));
+        }
+    }
+    Ok(())
+}
+
 /// One turn dispatch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnRequest {
@@ -361,6 +436,9 @@ pub struct TurnRequest {
     /// Hard budget of model turns (agentic steps), `>= 1`. Same fail-closed contract.
     #[serde(default)]
     pub max_turns: Option<u16>,
+    /// Reasoning options the person chose for this turn (see [`ProviderDriver::model_options`]).
+    #[serde(default)]
+    pub options: Option<TurnOptions>,
 }
 
 impl TurnRequest {
@@ -383,6 +461,7 @@ impl TurnRequest {
             fork_session: false,
             allowed_tools: None,
             max_turns: None,
+            options: None,
         }
     }
 
@@ -595,6 +674,13 @@ pub trait ProviderDriver: Send + Sync + Debug {
         Err(ProviderError::unsupported(
             "model discovery is not supported by this driver",
         ))
+    }
+
+    /// The reasoning options this account's driver can apply to `model` on a turn, in the order
+    /// they are shown. Empty when the model has none (the default). Read from the instance's
+    /// configuration only: no process is started and no request is made.
+    fn model_options(&self, _instance: &ProviderInstance, _model: &str) -> Vec<ModelOption> {
+        Vec::new()
     }
 
     /// Explicit sign-in status check (`provider.account.setup.check`): the harness's official

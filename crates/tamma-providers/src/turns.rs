@@ -168,6 +168,8 @@ impl TurnStartSpec {
             mcp_servers: Vec::new(),
             allowed_tools: self.allowed_tools.clone(),
             max_turns: self.max_turns,
+            model: None,
+            options: None,
         }
     }
 

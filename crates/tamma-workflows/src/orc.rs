@@ -347,6 +347,11 @@ struct ChatParams {
     project_id: Option<String>,
     #[serde(default)]
     command_id: Option<String>,
+    /// The account and model chosen in the message box for this one turn.
+    #[serde(default)]
+    model: Option<tamma_providers::hub::ModelPin>,
+    #[serde(default)]
+    options: Option<tamma_providers::driver::TurnOptions>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1225,6 +1230,8 @@ impl Workflows {
             allowed_tools: None,
             workflow_id: None,
             run_id: None,
+            model: p.model.clone(),
+            options: p.options.clone(),
         };
         let mut tool_results = Vec::new();
         let mut provider = None;

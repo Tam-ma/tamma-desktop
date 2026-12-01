@@ -991,6 +991,13 @@ pub struct ChatRequest {
     /// Optional run id for usage attribution (e.g. attributing Tamma's completion check to the run).
     #[serde(default)]
     pub run_id: Option<String>,
+    /// The account and model the person chose in the message box for this one turn;
+    /// `None` follows the project's routing order.
+    #[serde(default)]
+    pub model: Option<tamma_providers::hub::ModelPin>,
+    /// Reasoning options for that model (the hub checks them against what it advertises).
+    #[serde(default)]
+    pub options: Option<tamma_providers::driver::TurnOptions>,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -1053,6 +1060,8 @@ impl ChatModel for HubChat {
         if req.run_id.is_some() {
             spec.run_id = req.run_id.clone();
         }
+        spec.model = req.model.clone();
+        spec.options = req.options.clone();
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }

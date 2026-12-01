@@ -17,15 +17,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::chains::{
-    evaluate, sibling_subscriptions, CandidateDecision, ChainConfig, Exclusion, ModelTier, Oracle,
-    ProviderChain, RoutingRequest, SwitchContext, SwitchMode,
+    evaluate, sibling_subscriptions, CandidateDecision, ChainConfig, ChainEntry, Exclusion,
+    ModelTier, Oracle, ProviderChain, RoutingRequest, SwitchContext, SwitchMode,
 };
 use crate::clock::{rfc3339, Clock, SystemClock};
 use crate::cost::{format_usd, Attribution, Bucket, CostLedger, Micros, Period, PriceBook};
 use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
 use crate::driver::{
-    Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport, McpServerSpec,
-    ProviderError, RedeemOutcome, TurnExecutionContext, TurnOutcome, TurnRequest,
+    check_turn_options, Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport,
+    McpServerSpec, ProviderError, RedeemOutcome, TurnExecutionContext, TurnOptions, TurnOutcome,
+    TurnRequest,
 };
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
@@ -428,6 +429,22 @@ pub struct TurnSpec {
     /// Hard model-turn budget (`>= 1`), same routing contract as `allowed_tools`.
     #[serde(default)]
     pub max_turns: Option<u16>,
+    /// Runs this turn on the account and model the person chose from the message box, ahead
+    /// of the routing order for this one turn. The account must still be admissible.
+    #[serde(default)]
+    pub model: Option<ModelPin>,
+    /// Reasoning options for that model; checked against the driver's advertised options.
+    #[serde(default)]
+    pub options: Option<TurnOptions>,
+}
+
+/// The account and model one turn is pinned to (`TurnSpec::model`). An empty `model` is the
+/// account's own default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPin {
+    pub instance_id: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 /// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
@@ -580,6 +597,9 @@ struct EpisodeInput<'a> {
     max_output_tokens: Option<u64>,
     budget_excluded: &'a BTreeSet<String>,
     manual: Option<(&'a str, Option<&'a str>)>,
+    /// The account and model a turn was pinned to from the message box: admitted for this
+    /// one turn even when the routing order does not list it.
+    pin: Option<(&'a str, &'a str)>,
     /// Accounts (fold keys) that cannot enforce this turn's restrictions.
     unenforcing: Option<&'a BTreeSet<String>>,
 }
@@ -983,7 +1003,30 @@ impl HubState {
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
     fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
-        let chain = self.resolve_turn_chain(inp.request, inp.fallback, inp.review_authors)?;
+        let mut chain = self.resolve_turn_chain(inp.request, inp.fallback, inp.review_authors)?;
+        // A pinned turn runs on its model first; the configured order follows it as fallback.
+        let manual = match inp.pin {
+            Some((target, model)) => {
+                if !chain
+                    .entries
+                    .iter()
+                    .any(|e| e.instance_id.eq_ignore_ascii_case(target) && e.model == model)
+                {
+                    chain.entries.insert(
+                        0,
+                        ChainEntry {
+                            instance_id: target.to_owned(),
+                            model: model.to_owned(),
+                            tier: None,
+                            allow_roles: Vec::new(),
+                            deny_roles: Vec::new(),
+                        },
+                    );
+                }
+                Some((target, Some(model)))
+            }
+            None => inp.manual,
+        };
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
         let was_suspended = prev.as_ref().is_some_and(|r| r.suspended.is_some());
@@ -1024,7 +1067,7 @@ impl HubState {
         );
         let mut decisions = plain.clone();
 
-        let outcome = if let Some((target, model)) = inp.manual {
+        let outcome = if let Some((target, model)) = manual {
             let pos = chain
                 .entries
                 .iter()
@@ -1950,7 +1993,8 @@ impl ProviderHub {
         })
     }
 
-    /// `provider.account.list`.
+    /// `provider.account.list`. Each account also carries `model_options`: the reasoning
+    /// options its driver can apply per discovered model (models with none are left out).
     pub fn list(&self, include_removed: bool) -> Value {
         let inner = self.lock();
         let now = self.now();
@@ -1963,6 +2007,25 @@ impl ProviderHub {
                 let mut v = self.instance_view(i);
                 if let Some(o) = v.as_object_mut() {
                     o.insert("status".into(), json!(inner.state.account_status(i, now)));
+                    let driver = self.factory.driver(i);
+                    let mut options = serde_json::Map::new();
+                    let default_model = i
+                        .default_model
+                        .clone()
+                        .or_else(|| i.models.first().cloned())
+                        .unwrap_or_default();
+                    for model in i.models.iter().chain(std::iter::once(&String::new())) {
+                        let id = if model.is_empty() {
+                            &default_model
+                        } else {
+                            model
+                        };
+                        let supported = driver.model_options(i, id);
+                        if !supported.is_empty() {
+                            options.insert(model.clone(), json!(supported));
+                        }
+                    }
+                    o.insert("model_options".into(), Value::Object(options));
                 }
                 v
             })
@@ -2340,6 +2403,7 @@ impl ProviderHub {
                 budget_excluded: &none,
                 manual: None,
                 unenforcing: None,
+                pin: None,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
                 continue;
@@ -2660,6 +2724,7 @@ impl ProviderHub {
                     .as_deref()
                     .map(|t| (t, spec.target_model.as_deref())),
                 unenforcing: None,
+                pin: None,
             },
         )?;
         let mut v = e.view();
@@ -2709,6 +2774,7 @@ impl ProviderHub {
                     .as_deref()
                     .map(|t| (t, spec.target_model.as_deref())),
                 unenforcing: None,
+                pin: None,
             },
         )?;
         inner.pending_model_hints.remove(&wf);
@@ -2810,6 +2876,20 @@ impl ProviderHub {
             .estimated_input_tokens
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
         let fallback = self.default_chain(&req);
+        // A pinned turn names a live account; an empty model is the account's own default.
+        let pin: Option<(String, String)> = match &spec.model {
+            Some(pin) => {
+                let inner = self.lock();
+                let inst = inner.state.registry.live(&pin.instance_id)?;
+                let model = if pin.model.is_empty() {
+                    inst.default_model.clone().unwrap_or_default()
+                } else {
+                    pin.model.clone()
+                };
+                Some((inst.instance_id.to_string(), model))
+            }
+            None => None,
+        };
         let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
         let hint = self.model_hint(&spec.workflow_id, &req, &task, false);
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
@@ -2848,6 +2928,7 @@ impl ProviderHub {
                         budget_excluded: &budget_excluded,
                         manual: None,
                         unenforcing: unenforcing.as_ref(),
+                        pin: pin.as_ref().map(|(i, m)| (i.as_str(), m.as_str())),
                     },
                 )?;
                 let explanation = hint.as_ref().and_then(|h| h.apply(&mut e, &inner.state));
@@ -2862,6 +2943,14 @@ impl ProviderHub {
                     return Ok(v);
                 };
                 let inst = inner.state.registry.live(&selection.instance_id)?.clone();
+                // Options come from the WebView: only what the model's driver advertises runs.
+                if let Some(options) = &spec.options {
+                    let supported = self
+                        .factory
+                        .driver(&inst)
+                        .model_options(&inst, &selection.model);
+                    check_turn_options(options, &supported).map_err(HubError::invalid)?;
+                }
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
                     inst.instance_id.as_str(),
@@ -2990,6 +3079,7 @@ impl ProviderHub {
                     fork_session: false,
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
+                    options: spec.options.clone(),
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);

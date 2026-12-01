@@ -90,6 +90,70 @@ pub struct SettingsEntry {
     model: String,
 }
 
+/// The account and model chosen in the message box for one chat turn. An empty `model` is the
+/// account's own default.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatModelPick {
+    instance_id: String,
+    #[serde(default)]
+    model: String,
+}
+
+/// Reasoning options chosen with a model for one chat turn. tammad checks each against what
+/// the model supports; the host bounds the shape.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTurnOptions {
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    fast_mode: Option<bool>,
+}
+
+/// A model id or option level from the WebView: a short printable token without spaces.
+fn token(field: &str, v: &str, max: usize) -> Result<String, CommandError> {
+    let t = v.trim();
+    if t.is_empty() || t.len() > max || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(bad(format!("{field} must be 1-{max} characters without spaces")));
+    }
+    Ok(t.to_owned())
+}
+
+/// A model id, which may be empty (the account's default).
+fn model_id(field: &str, v: &str) -> Result<String, CommandError> {
+    if v.is_empty() {
+        return Ok(String::new());
+    }
+    token(field, v, 200)
+}
+
+fn chat_pick(pick: &Option<ChatModelPick>) -> Result<Option<Value>, CommandError> {
+    pick.as_ref()
+        .map(|p| {
+            Ok(json!({
+                "instance_id": id("instance_id", &p.instance_id)?,
+                "model": model_id("model", &p.model)?,
+            }))
+        })
+        .transpose()
+}
+
+fn chat_options(options: &Option<ChatTurnOptions>) -> Result<Option<Value>, CommandError> {
+    options.as_ref()
+        .map(|o| {
+            let effort = o.reasoning_effort.as_deref().map(|e| token("reasoning_effort", e, 32)).transpose()?;
+            if effort.is_none() && o.fast_mode.is_none() {
+                return Err(bad("choose a reasoning effort or fast mode"));
+            }
+            Ok(json!({
+                "reasoning_effort": effort,
+                "fast_mode": o.fast_mode,
+            }))
+        })
+        .transpose()
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonOp {
@@ -111,6 +175,11 @@ pub enum DaemonOp {
         command_id: Option<String>,
         project_id: String,
         text: String,
+        /// The account and model chosen in the message box for this one turn.
+        #[serde(default)]
+        model: Option<ChatModelPick>,
+        #[serde(default)]
+        options: Option<ChatTurnOptions>,
     },
     ThreadSend {
         thread_id: String,
@@ -1290,6 +1359,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             project_id,
             text,
             command_id,
+            model,
+            options,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("text".into(), message(text)?);
@@ -1297,6 +1368,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 "command_id".into(),
                 json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
             );
+            put(&mut m, "model", chat_pick(model)?);
+            put(&mut m, "options", chat_options(options)?);
             "orc.chat"
         }
         DaemonOp::ThreadSend { thread_id, text } => {

@@ -34,8 +34,9 @@ use serde_json::{json, Map, Value};
 
 use crate::driver::{
     ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
-    HealthReport, McpServerSpec, Protocol, ProviderDriver, ProviderError, TokenUsage, TurnControl,
-    TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest, UserQuestionRequest,
+    HealthReport, McpServerSpec, ModelOption, ModelOptionChoice, ModelOptionKind, Protocol,
+    ProviderDriver, ProviderError, TokenUsage, TurnControl, TurnEvent, TurnExecutionContext,
+    TurnOptions, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
     classify_text, parse_codex_events, safe_token, HarnessDriver, HarnessSpec,
@@ -780,6 +781,14 @@ pub fn codex_initialize_params() -> Value {
 }
 
 /// Codex per-thread config overrides injecting MCP servers (`mcp_servers.<name>`).
+/// `minimal` → `Minimal` (a shown level keeps its wire id, capitalised).
+fn title_case(id: &str) -> String {
+    let mut chars = id.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
 pub fn codex_mcp_config(servers: &[McpServerSpec]) -> Map<String, Value> {
     let mut config = Map::new();
     for s in servers {
@@ -1380,12 +1389,20 @@ impl CodexDriver {
         self.pool.put(slot, conn);
     }
 
-    fn thread_params(ctx: &DriverContext, model: &str, servers: &[McpServerSpec]) -> Value {
+    fn thread_params(
+        ctx: &DriverContext,
+        model: &str,
+        servers: &[McpServerSpec],
+        options: Option<&TurnOptions>,
+    ) -> Value {
         let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
-        let config = codex_mcp_config(servers);
+        let mut config = codex_mcp_config(servers);
+        if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
+            config.insert("model_reasoning_effort".into(), json!(level));
+        }
         if !config.is_empty() {
             p["config"] = Value::Object(config);
         }
@@ -1413,7 +1430,7 @@ impl CodexDriver {
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        let mut params = Self::thread_params(ctx, model, servers);
+        let mut params = Self::thread_params(ctx, model, &servers, req.options.as_ref());
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
                 params["threadId"] = json!(safe_token("native thread id", id)?);
@@ -1736,6 +1753,16 @@ impl CodexDriver {
                 a.push(format!("--config=mcp_servers.{}.env={{{pairs}}}", s.name));
             }
         }
+        if let Some(level) = req
+            .options
+            .as_ref()
+            .and_then(|o| o.reasoning_effort.as_deref())
+        {
+            a.push(format!(
+                "--config=model_reasoning_effort={}",
+                Value::String(safe_token("effort", level)?.to_owned())
+            ));
+        }
         a.push("--".into());
         a.push(prompt_text(req));
         Ok(a)
@@ -1929,6 +1956,33 @@ impl CodexDriver {
 }
 
 impl ProviderDriver for CodexDriver {
+    /// `model_reasoning_effort` for the reasoning models: the `gpt-5` family also offers
+    /// `minimal`. Other models have no reasoning dial.
+    fn model_options(&self, _instance: &ProviderInstance, model: &str) -> Vec<ModelOption> {
+        let m = model.to_ascii_lowercase();
+        let levels: &[&str] =
+            if m.starts_with("gpt-5") || m.starts_with("gpt-6") || m.contains("codex") {
+                &["minimal", "low", "medium", "high"]
+            } else if m.starts_with('o') && m.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+                &["low", "medium", "high"]
+            } else {
+                return Vec::new();
+            };
+        vec![ModelOption {
+            id: "reasoning_effort".into(),
+            label: "Reasoning effort".into(),
+            kind: ModelOptionKind::Select,
+            choices: levels
+                .iter()
+                .map(|id| ModelOptionChoice {
+                    id: (*id).into(),
+                    label: title_case(id),
+                    is_default: *id == "medium",
+                })
+                .collect(),
+        }]
+    }
+
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut caps = match CodexTransport::from_config(&ctx.instance.config) {
             Ok(CodexTransport::Exec) => {

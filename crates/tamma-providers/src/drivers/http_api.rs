@@ -30,12 +30,14 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
 
 use crate::driver::{
-    Capabilities, CollectingSink, DriverContext, ErrorKind, HealthReport, HealthStatus, Protocol,
-    ProviderDriver, ProviderError, TokenUsage, TurnControl, TurnEvent, TurnEventSink,
-    TurnExecutionContext, TurnOutcome, TurnRequest,
+    Capabilities, CollectingSink, DriverContext, ErrorKind, HealthReport, HealthStatus,
+    ModelOption, ModelOptionChoice, ModelOptionKind, Protocol, ProviderDriver, ProviderError,
+    TokenUsage, TurnControl, TurnEvent, TurnEventSink, TurnExecutionContext, TurnOutcome,
+    TurnRequest,
 };
 use crate::drivers::harness::classify_text;
 use crate::ids::DriverKind;
+use crate::registry::ProviderInstance;
 use crate::usage::{UsageSnapshot, WindowKind};
 
 /// Largest single SSE event / NDJSON line accepted from an endpoint.
@@ -54,6 +56,14 @@ pub enum HttpApi {
     OpenRouter,
     Ollama,
     LmStudio,
+}
+
+/// `o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`: the OpenAI models with a reasoning dial.
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.starts_with("gpt-5")
+        || m.starts_with("gpt-6")
+        || (m.starts_with('o') && m.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
 }
 
 impl HttpApi {
@@ -343,7 +353,7 @@ impl HttpApiDriver {
             }
             b
         };
-        let (path, body, dialect) = match self.api {
+        let (path, mut body, dialect) = match self.api {
             HttpApi::Anthropic => {
                 headers.insert(
                     HeaderName::from_static("anthropic-version"),
@@ -404,6 +414,22 @@ impl HttpApiDriver {
                 ("/api/chat", body, Dialect::Ollama)
             }
         };
+        // The OpenAI reasoning dial: Responses take `reasoning.effort`, Chat Completions
+        // `reasoning_effort`. Anthropic, OpenRouter, Ollama and LM Studio get none.
+        if self.api == HttpApi::OpenAi {
+            if let Some(effort) = req
+                .options
+                .as_ref()
+                .and_then(|o| o.reasoning_effort.as_deref())
+            {
+                let effort = crate::drivers::harness::safe_token("effort", effort)?;
+                match dialect {
+                    Dialect::Responses => body["reasoning"] = json!({"effort": effort}),
+                    Dialect::Chat => body["reasoning_effort"] = json!(effort),
+                    _ => {}
+                }
+            }
+        }
         Ok(Plan {
             url: format!("{base}{path}"),
             headers,
@@ -1443,6 +1469,27 @@ async fn stream_turn(
 }
 
 impl ProviderDriver for HttpApiDriver {
+    /// `reasoning_effort` for OpenAI's reasoning models (`o1`/`o3`/`o4`/`gpt-5` and later) on
+    /// both OpenAI wire dialects. The other APIs expose no reasoning dial here.
+    fn model_options(&self, _instance: &ProviderInstance, model: &str) -> Vec<ModelOption> {
+        if self.api != HttpApi::OpenAi || !is_openai_reasoning_model(model) {
+            return Vec::new();
+        }
+        vec![ModelOption {
+            id: "reasoning_effort".into(),
+            label: "Reasoning effort".into(),
+            kind: ModelOptionKind::Select,
+            choices: [("low", "Low"), ("medium", "Medium"), ("high", "High")]
+                .iter()
+                .map(|(id, label)| ModelOptionChoice {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                    is_default: *id == "medium",
+                })
+                .collect(),
+        }]
+    }
+
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::Http);
         c.structured_turns = true;
