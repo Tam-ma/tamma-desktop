@@ -1634,3 +1634,202 @@ fn a_stuck_run_does_not_hold_the_queue_forever() {
     assert_eq!(workflows(&f), 4);
     assert_eq!(states(&f, P).values().filter(|s| *s == "queued").count(), 0);
 }
+
+/// Holds the first issue update (a start's verdict comment) until the test releases it, so the
+/// test can act while that start is part way through.
+#[derive(Debug)]
+struct HoldFirstUpdate {
+    inner: Arc<RecordingIssues>,
+    first: std::sync::atomic::AtomicBool,
+    reached: std::sync::Barrier,
+    release: std::sync::Barrier,
+}
+
+impl HoldFirstUpdate {
+    fn new(inner: Arc<RecordingIssues>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            first: std::sync::atomic::AtomicBool::new(true),
+            reached: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        })
+    }
+}
+
+impl tamma_workflows::issues::IssueTracker for HoldFirstUpdate {
+    fn read(
+        &self,
+        ctx: &tamma_workflows::issues::IssueContext,
+        issue: &tamma_workflows::issues::IssueRef,
+    ) -> Result<Issue, tamma_workflows::ports::PortError> {
+        self.inner.read(ctx, issue)
+    }
+    fn update(
+        &self,
+        ctx: &tamma_workflows::issues::IssueContext,
+        issue: &tamma_workflows::issues::IssueRef,
+        change: &tamma_workflows::issues::IssueChange,
+        command_id: &str,
+        confirmed: bool,
+    ) -> Result<Value, tamma_workflows::ports::PortError> {
+        if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reached.wait();
+            self.release.wait();
+        }
+        self.inner.update(ctx, issue, change, command_id, confirmed)
+    }
+    fn search(
+        &self,
+        ctx: &tamma_workflows::issues::IssueContext,
+        query: &tamma_workflows::issues::AlertQuery,
+    ) -> Result<Vec<AlertItem>, tamma_workflows::ports::PortError> {
+        self.inner.search(ctx, query)
+    }
+}
+
+fn intake_workflow(f: &Fx, issue: &str) -> Option<String> {
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.query_row(
+        "SELECT workflow_id FROM intakes WHERE issue = ?1",
+        [issue],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn asking_again_after_a_cut_off_start_follows_the_run_it_created() {
+    let f = fx(75);
+    f.issues.add(clear_issue("acme/app#131", &[]));
+    let first = work(&f, &person(), "#131");
+    let wf_id = first["workflow_id"].as_str().unwrap().to_owned();
+    // Cut off after the run was created, before the intake recorded it; long enough ago
+    // that the claim is stale, and no tick has run since.
+    sql(
+        &f,
+        "UPDATE intakes SET state = 'starting', workflow_id = NULL, claimed_at_ms = 0
+         WHERE issue = '#131'",
+    );
+    let again = work(&f, &person(), "#131");
+    assert!(
+        again["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already working"),
+        "{again}"
+    );
+    assert_eq!(again["workflow_id"], wf_id.as_str());
+    assert_eq!(intake_state(&f, "#131"), "running");
+    assert_eq!(intake_workflow(&f, "#131").as_deref(), Some(wf_id.as_str()));
+    assert_eq!(workflows(&f), 1);
+}
+
+#[test]
+fn a_start_that_lost_its_claim_creates_no_run() {
+    // Fully automatic, so the start's verdict comment reaches the tracker (and is held there).
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#132", &[]));
+    let hold = HoldFirstUpdate::new(f.issues.clone());
+    f.wf.set_issue_tracker(hold.clone());
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| work(&f, &person(), "#132"));
+        hold.reached.wait();
+        // The first start stalls past the stale limit: recovery settles it and the person
+        // asks again, which starts the run.
+        f.h.clock.advance(11 * 60_000);
+        f.wf.intake_tick().unwrap();
+        assert_eq!(intake_state(&f, "#132"), "failed");
+        let again = work(&f, &person(), "#132");
+        assert_eq!(again["state"], "running", "{again}");
+        // The stalled start resumes: it no longer owns the issue, so it starts nothing.
+        hold.release.wait();
+        let late = slow.join().unwrap();
+        assert!(
+            late["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("already working"),
+            "{late}"
+        );
+        assert_eq!(late["workflow_id"], again["workflow_id"]);
+    });
+    assert_eq!(workflows(&f), 1);
+    assert_eq!(intake_state(&f, "#132"), "running");
+}
+
+#[test]
+fn a_persons_cut_off_start_is_not_rerun_as_a_watcher_start() {
+    let f = fx(75);
+    f.issues.add(clear_issue("acme/app#133", &[]));
+    work(&f, &person(), "#133");
+    // A later attempt cut off before it created its run.
+    sql(
+        &f,
+        "UPDATE intakes SET state = 'starting', workflow_id = NULL, claimed_at_ms = 0,
+            attempt = attempt + 1
+         WHERE issue = '#133'",
+    );
+    let tick = f.wf.intake_tick().unwrap();
+    assert_eq!(tick["recovered"], 1, "{tick}");
+    assert_eq!(intake_state(&f, "#133"), "failed");
+    assert_eq!(workflows(&f), 1);
+    let said = chat(&f);
+    assert!(
+        said.iter()
+            .any(|m| m.contains("#133 was cut off") && m.contains("work on issue #133")),
+        "{said:?}"
+    );
+    assert!(
+        !said.iter().any(|m| m.contains("A watcher found #133")),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn recovery_and_a_new_request_together_start_one_run() {
+    let f = fx(100);
+    for n in 141..149 {
+        f.issues
+            .add(clear_issue(&format!("acme/app#{n}"), &["tamma"]));
+    }
+    let searches = ProjectSearches::new(f.issues.clone(), 0);
+    f.wf.set_issue_tracker(searches.clone());
+    start_work_watcher(&f, P);
+    searches.push(P, &(141..149).collect::<Vec<_>>());
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    // Park the batch; each round below races one issue on its own.
+    sql(
+        &f,
+        "UPDATE intakes SET state = 'stopped' WHERE state = 'queued'",
+    );
+    for n in 141..149 {
+        let issue = format!("#{n}");
+        // A watcher's start cut off by a restart, recovered while a person asks for it.
+        sql(
+            &f,
+            &format!(
+                "UPDATE intakes SET state = 'starting', claimed_at_ms = 0 WHERE issue = '{issue}'"
+            ),
+        );
+        let before = workflows(&f);
+        std::thread::scope(|scope| {
+            scope.spawn(|| f.wf.intake_tick().unwrap());
+            scope.spawn(|| work(&f, &person(), &issue));
+        });
+        f.wf.intake_tick().unwrap();
+        assert_eq!(workflows(&f), before + 1, "{issue}");
+        assert_eq!(intake_state(&f, &issue), "running", "{issue}");
+        // Make room for the next one.
+        let wf = intake_workflow(&f, &issue).unwrap();
+        sql(
+            &f,
+            &format!("UPDATE workflows SET status = 'completed' WHERE workflow_id = '{wf}'"),
+        );
+        sql(
+            &f,
+            &format!("UPDATE intakes SET state = 'stopped' WHERE issue = '{issue}'"),
+        );
+    }
+}

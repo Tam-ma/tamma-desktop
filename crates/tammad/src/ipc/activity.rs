@@ -2590,6 +2590,15 @@ mod tests {
             "Tamma closed an issue"
         );
         assert_eq!(
+            title(json!({"issue": "sk-0123456789abcdefghij", "state": "closed"})).0,
+            "Tamma closed an issue"
+        );
+        // A Linear key whose team is "SK" is an issue reference, not a key.
+        assert_eq!(
+            title(json!({"issue": "SK-12", "state": "closed"})).0,
+            "Tamma closed issue SK-12"
+        );
+        assert_eq!(
             title(json!({"issue": "#12", "state": "awaiting_check"})).0,
             "Work on issue #12 is finished; the completion check comes next"
         );

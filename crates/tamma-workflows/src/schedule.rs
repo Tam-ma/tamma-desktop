@@ -159,7 +159,11 @@ impl Cron {
                 break;
             }
             prev_ran = runs;
-            day = day.next_day()?;
+            match day.next_day() {
+                Some(next) => day = next,
+                // The end of the calendar: what was found so far stands.
+                None => break,
+            }
         }
         match (within, across) {
             (Some(a), Some(b)) => Some(a.min(b)),

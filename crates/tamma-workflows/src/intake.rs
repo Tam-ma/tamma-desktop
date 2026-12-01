@@ -383,6 +383,21 @@ fn is_active(row: &IntakeRow, now_ms: i64) -> bool {
                 .is_some_and(|at| now_ms - at < STALE_CLAIM_MS))
 }
 
+/// The run an attempt's start already created, from `workflow.start`'s receipt (a start cut
+/// off between creating its run and recording it on the intake).
+fn started_run(tx: &rusqlite::Connection, intake_id: &str, attempt: i64) -> Result<Option<String>> {
+    let response: Option<String> = tx
+        .query_row(
+            "SELECT response FROM receipts WHERE scope = 'workflow.start' AND command_id = ?1",
+            [format!("{intake_id}-{attempt}")],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(response
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|v| v["workflow_id"].as_str().map(str::to_owned)))
+}
+
 /// The start-work queue starts at most this many runs at once in one project, and at most
 /// [`MAX_RUNS_TOTAL`] across projects. A run counts while it is being started or is running
 /// and alive (driven now, or changed within [`STALE_CLAIM_MS`]): a run nothing drives any
@@ -805,9 +820,24 @@ impl Workflows {
                     if is_active(&p, now_ms)
                         && !(p.state == "starting" && claim == Some(p.intake_id.as_str())) =>
                 {
-                    return Ok(Err(p))
+                    return Ok(Err((p, false)))
                 }
                 Some(p) => {
+                    // A start cut off after it created its run: follow that run, never a second.
+                    if p.state == "starting" && p.workflow_id.is_none() {
+                        if let Some(w) = started_run(tx, &p.intake_id, p.attempt)? {
+                            tx.execute(
+                                "UPDATE intakes SET state = 'running', workflow_id = ?2,
+                                    last_status = 'running', updated_at = ?3
+                                 WHERE intake_id = ?1 AND state = 'starting' AND attempt = ?4
+                                   AND workflow_id IS NULL",
+                                params![p.intake_id, w, now, p.attempt],
+                            )?;
+                            let followed = load_intake(tx, &project_id, &key)?
+                                .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
+                            return Ok(Err((followed, true)));
+                        }
+                    }
                     tx.execute(
                         "UPDATE intakes SET attempt = attempt + 1, verdict = ?2, state = ?3,
                             workflow_id = NULL, last_status = NULL, done = 0, claimed_at_ms = ?4,
@@ -841,145 +871,227 @@ impl Workflows {
         })?;
         let row = match claim {
             Ok(row) => row,
-            Err(active) => {
+            Err((active, followed)) => {
+                if followed {
+                    self.intake_event(
+                        "ORC.INTAKE.UPDATED",
+                        &active,
+                        json!({"status": "running", "recovered": true}),
+                    )?;
+                }
                 return Ok(json!({
                     "intake_id": active.intake_id, "state": active.state,
                     "workflow_id": active.workflow_id,
                     "message": format!("Tamma is already working on {key}."),
-                }))
+                }));
             }
         };
-        self.intake_event(
-            "ORC.INTAKE.VERDICT",
-            &row,
-            json!({
-                "verdict": v.kind,
-                "pauses": v.pauses.len(),
-                "questions": v.questions.len(),
-                "risk": if v.risk.is_some() { "high" } else { "normal" },
-                "dial": forecast.dial,
-                "origin": origin,
-            }),
-        )?;
+        // From here the claim is this call's, identified by its attempt and claim time. Any
+        // error releases it (so the issue does not sit in `starting` until it goes stale).
+        let token = std::cell::Cell::new(row.claimed_at_ms);
+        let result = (|| -> Result<Value> {
+            self.intake_event(
+                "ORC.INTAKE.VERDICT",
+                &row,
+                json!({
+                    "verdict": v.kind,
+                    "pauses": v.pauses.len(),
+                    "questions": v.questions.len(),
+                    "risk": if v.risk.is_some() { "high" } else { "normal" },
+                    "dial": forecast.dial,
+                    "origin": origin,
+                }),
+            )?;
 
-        // Tell the person in chat and on the issue.
-        let steps: Vec<String> = definition(INTAKE_DEFINITION)
-            .map(|d| {
-                d.stages
-                    .iter()
-                    .map(|s| format!("{} ({})", stage_title(s.id()), s.agent()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let plan_line = format!("Plan: {}.", steps.join(" → "));
-        let next = match v.kind {
-            VerdictKind::NeedsYouFirst => format!(
+            // Tell the person in chat and on the issue.
+            let steps: Vec<String> = definition(INTAKE_DEFINITION)
+                .map(|d| {
+                    d.stages
+                        .iter()
+                        .map(|s| format!("{} ({})", stage_title(s.id()), s.agent()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let plan_line = format!("Plan: {}.", steps.join(" → "));
+            let next = match v.kind {
+                VerdictKind::NeedsYouFirst => format!(
                 "Tamma will not start until you answer. Then say \"work on issue {key}\" again."
             ),
-            _ => "Starting now.".to_owned(),
-        };
-        let chat_text = format!(
-            "{key}: \"{}\"\n{}\n{plan_line}\n{next}",
-            one_line(&found.title, 120),
-            v.headline
-        );
-        let comment_text = format!(
-            "Tamma's up-front verdict for this issue: **{}**\n\n{plan_line}\n\n{next}",
-            v.headline
-        );
-        let comment = self.intake_comment(
-            caller,
-            &key,
-            &comment_text,
-            &format!("{}-{}-verdict", row.intake_id, row.attempt),
-            false,
-        );
-        let note = post_note(&comment, false);
-        self.intake_say(&project_id, &format!("{chat_text}{note}"))?;
-
-        if v.kind == VerdictKind::NeedsYouFirst {
-            return Ok(json!({
-                "intake_id": row.intake_id, "state": "needs_you", "verdict": v.kind,
-                "headline": v.headline, "questions": v.questions, "comment": comment,
-            }));
-        }
-
-        // 4. Start the flow (its own gates still apply at run time). The verdict above already
-        // held the start back unless the `workflow.control` gate allows it for this caller; the
-        // flow's start carries no check commands, so nothing else needs a proposal.
-        let may_start = start_gate == crate::governance::Decision::Automated
-            || (person && start_gate == crate::governance::Decision::Human);
-        let start = if may_start {
-            // Issue text is written by whoever filed the issue: every agent of the flow gets it
-            // fenced as data, and the run's own title names only the issue.
-            let brief = format!(
-                "{UNTRUSTED_NOTE}\n\nThe issue to work on ({key}):\n{}",
-                fence_untrusted(&clip(
-                    &format!("Title: {}\n\n{}", found.title.trim(), found.body.trim()),
-                    8000
-                ))
+                _ => "Starting now.".to_owned(),
+            };
+            let chat_text = format!(
+                "{key}: \"{}\"\n{}\n{plan_line}\n{next}",
+                one_line(&found.title, 120),
+                v.headline
             );
-            self.workflow_start(
-                json!({
-                    "definition_id": INTAKE_DEFINITION,
-                    "project_id": project_id,
-                    "issue_id": stable_issue_id(tracker, &found.reference),
-                    "title": format!("Work on {key}"),
-                    "brief": brief,
-                    "wait": false,
-                    "command_id": format!("{}-{}", row.intake_id, row.attempt),
-                }),
-                &caller.principal(),
-            )
-        } else {
-            Err(WorkflowError::invalid("Starting work needs your OK."))
-        };
-        let now = self.now();
-        match start {
-            Ok(status) => {
-                let workflow_id = status["workflow_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                self.tx(|tx| {
-                    tx.execute(
-                        "UPDATE intakes SET state = 'running', workflow_id = ?2, last_status = 'running',
-                            updated_at = ?3 WHERE intake_id = ?1",
-                        params![row.intake_id, workflow_id, now],
-                    )?;
-                    Ok(())
-                })?;
-                let row = self
-                    .read(|c| load_intake(c, &project_id, &key))?
-                    .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
-                self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "running"}))?;
-                Ok(json!({
-                    "intake_id": row.intake_id, "state": "running", "verdict": v.kind,
-                    "headline": v.headline, "workflow_id": workflow_id, "comment": comment,
-                }))
+            let comment_text = format!(
+                "Tamma's up-front verdict for this issue: **{}**\n\n{plan_line}\n\n{next}",
+                v.headline
+            );
+            let comment = self.intake_comment(
+                caller,
+                &key,
+                &comment_text,
+                &format!("{}-{}-verdict", row.intake_id, row.attempt),
+                false,
+            );
+            let note = post_note(&comment, false);
+            self.intake_say(&project_id, &format!("{chat_text}{note}"))?;
+
+            if v.kind == VerdictKind::NeedsYouFirst {
+                return Ok(json!({
+                    "intake_id": row.intake_id, "state": "needs_you", "verdict": v.kind,
+                    "headline": v.headline, "questions": v.questions, "comment": comment,
+                }));
             }
-            Err(e) => {
-                self.tx(|tx| {
-                    tx.execute(
-                        "UPDATE intakes SET state = 'failed', updated_at = ?2 WHERE intake_id = ?1",
-                        params![row.intake_id, now],
-                    )?;
-                    Ok(())
+
+            // 4. Start the flow (its own gates still apply at run time). The verdict above already
+            // held the start back unless the `workflow.control` gate allows it for this caller; the
+            // flow's start carries no check commands, so nothing else needs a proposal.
+            let may_start = start_gate == crate::governance::Decision::Automated
+                || (person && start_gate == crate::governance::Decision::Human);
+            // Renew the claim just before the run is created. A start that lost it (it stalled
+            // past the stale limit and was recovered, or a newer attempt took over) creates
+            // nothing.
+            if may_start {
+                let renewed = self.now_ms();
+                let owned = self.tx(|tx| {
+                    Ok(tx.execute(
+                        "UPDATE intakes SET claimed_at_ms = ?4, updated_at = ?5
+                     WHERE intake_id = ?1 AND state = 'starting' AND attempt = ?2
+                       AND claimed_at_ms IS ?3 AND workflow_id IS NULL",
+                        params![row.intake_id, row.attempt, token.get(), renewed, self.now()],
+                    )? == 1)
                 })?;
-                let reason = tamma_core::redact::sanitize(&e.message, 300);
-                self.intake_say(
-                    &project_id,
-                    &format!("Tamma could not start work on {key}: {reason}"),
-                )?;
-                let row = self
-                    .read(|c| load_intake(c, &project_id, &key))?
-                    .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
-                self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "failed"}))?;
-                Ok(
-                    json!({"intake_id": row.intake_id, "state": "failed", "verdict": v.kind, "headline": v.headline}),
+                if !owned {
+                    return self.intake_superseded(&project_id, &key);
+                }
+                token.set(Some(renewed));
+            }
+            let start = if may_start {
+                // Issue text is written by whoever filed the issue: every agent of the flow gets it
+                // fenced as data, and the run's own title names only the issue.
+                let brief = format!(
+                    "{UNTRUSTED_NOTE}\n\nThe issue to work on ({key}):\n{}",
+                    fence_untrusted(&clip(
+                        &format!("Title: {}\n\n{}", found.title.trim(), found.body.trim()),
+                        8000
+                    ))
+                );
+                self.workflow_start(
+                    json!({
+                        "definition_id": INTAKE_DEFINITION,
+                        "project_id": project_id,
+                        "issue_id": stable_issue_id(tracker, &found.reference),
+                        "title": format!("Work on {key}"),
+                        "brief": brief,
+                        "wait": false,
+                        "command_id": format!("{}-{}", row.intake_id, row.attempt),
+                    }),
+                    &caller.principal(),
                 )
+            } else {
+                Err(WorkflowError::invalid("Starting work needs your OK."))
+            };
+            let now = self.now();
+            match start {
+                Ok(status) => {
+                    let workflow_id = status["workflow_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let recorded = self.tx(|tx| {
+                    Ok(tx.execute(
+                        "UPDATE intakes SET state = 'running', workflow_id = ?2, last_status = 'running',
+                            updated_at = ?3
+                         WHERE intake_id = ?1 AND state = 'starting' AND attempt = ?4
+                           AND workflow_id IS NULL",
+                        params![row.intake_id, workflow_id, now, row.attempt],
+                    )? == 1)
+                })?;
+                    if !recorded {
+                        // The claim was lost while the run was being created. Unless the intake
+                        // already follows this very run (recovery found its receipt), cancel it:
+                        // the issue never has two runs.
+                        let follows = self
+                            .read(|c| load_intake(c, &project_id, &key))?
+                            .and_then(|r| r.workflow_id)
+                            == Some(workflow_id.clone());
+                        if !follows {
+                            if let Err(e) = self.workflow_cancel(
+                                json!({
+                                    "workflow_id": workflow_id,
+                                    "reason": "Another start of this issue took over.",
+                                }),
+                                &caller.principal(),
+                            ) {
+                                tracing::warn!(error = %e, "could not cancel a superseded start");
+                            }
+                            return self.intake_superseded(&project_id, &key);
+                        }
+                    }
+                    let row = self
+                        .read(|c| load_intake(c, &project_id, &key))?
+                        .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
+                    self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "running"}))?;
+                    Ok(json!({
+                        "intake_id": row.intake_id, "state": "running", "verdict": v.kind,
+                        "headline": v.headline, "workflow_id": workflow_id, "comment": comment,
+                    }))
+                }
+                Err(e) => {
+                    self.tx(|tx| {
+                        tx.execute(
+                            "UPDATE intakes SET state = 'failed', updated_at = ?2
+                         WHERE intake_id = ?1 AND state = 'starting' AND attempt = ?3
+                           AND workflow_id IS NULL",
+                            params![row.intake_id, now, row.attempt],
+                        )?;
+                        Ok(())
+                    })?;
+                    let reason = tamma_core::redact::sanitize(&e.message, 300);
+                    self.intake_say(
+                        &project_id,
+                        &format!("Tamma could not start work on {key}: {reason}"),
+                    )?;
+                    let row = self
+                        .read(|c| load_intake(c, &project_id, &key))?
+                        .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
+                    self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "failed"}))?;
+                    Ok(
+                        json!({"intake_id": row.intake_id, "state": "failed", "verdict": v.kind, "headline": v.headline}),
+                    )
+                }
+            }
+        })();
+        if result.is_err() {
+            let released = self.tx(|tx| {
+                tx.execute(
+                    "UPDATE intakes SET state = 'failed', updated_at = ?4
+                     WHERE intake_id = ?1 AND state = 'starting' AND attempt = ?2
+                       AND claimed_at_ms IS ?3 AND workflow_id IS NULL",
+                    params![row.intake_id, row.attempt, token.get(), self.now()],
+                )?;
+                Ok(())
+            });
+            if let Err(e) = released {
+                tracing::warn!(error = %e, "could not release an issue's start");
             }
         }
+        result
+    }
+
+    /// What a start that lost its claim to another one returns: the current state, as if
+    /// asked while that other start runs.
+    fn intake_superseded(&self, project_id: &str, key: &str) -> Result<Value> {
+        let current = self
+            .read(|c| load_intake(c, project_id, key))?
+            .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
+        Ok(json!({
+            "intake_id": current.intake_id, "state": current.state,
+            "workflow_id": current.workflow_id,
+            "message": format!("Tamma is already working on {key}."),
+        }))
     }
 
     /// Step 5, progress: posts a short update when an intake's run waits for the person,
@@ -1414,8 +1526,9 @@ impl Workflows {
                 tracing::warn!(error = %e, "a queued issue could not be taken on");
                 "failed".to_owned()
             });
-            // A start held for the person, refused or failed before intake ran releases the
-            // claim: the issue waits for the person to ask, like any other.
+            // A start held for the person, refused or failed before intake claimed the issue
+            // releases the queue's claim: the issue waits for the person to ask, like any
+            // other. (Once intake has claimed it, intake itself releases it on an error.)
             let now = self.now();
             self.tx(|tx| {
                 tx.execute(
@@ -1467,71 +1580,70 @@ impl Workflows {
         Ok(started)
     }
 
-    /// A start cut off by a restart (`starting` past [`STALE_CLAIM_MS`], no run recorded):
-    /// if its run was in fact started, the intake follows it; otherwise the issue goes back to
-    /// the queue.
+    /// A start cut off by a restart (`starting` past [`STALE_CLAIM_MS`], no run recorded).
+    /// If its run was in fact created, the intake follows it. Otherwise an issue a watcher
+    /// queued goes back to the queue, and any other start (a person's or Tamma's own request)
+    /// ends as failed with a note, so it is never re-run under another caller.
     fn intake_recover_stale_starts(&self) -> Result<usize> {
         let (now, cutoff) = (self.now(), self.now_ms() - STALE_CLAIM_MS);
-        let rows: Vec<IntakeRow> = self.read(|c| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT {INTAKE_COLUMNS} FROM intakes
-                 WHERE state = 'starting' AND workflow_id IS NULL
-                   AND COALESCE(claimed_at_ms, 0) < ?1"
-            ))?;
-            let rows = stmt
-                .query_map([cutoff], intake_row)?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(rows)
-        })?;
-        let mut recovered = 0;
-        for mut row in rows {
-            let followed = self.tx(|tx| {
-                let started: Option<String> = tx
-                    .query_row(
-                        "SELECT response FROM receipts WHERE scope = 'workflow.start' AND command_id = ?1",
-                        [format!("{}-{}", row.intake_id, row.attempt)],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let workflow_id = started
-                    .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-                    .and_then(|v| v["workflow_id"].as_str().map(str::to_owned));
-                let moved = match &workflow_id {
-                    Some(w) => tx.execute(
-                        "UPDATE intakes SET state = 'running', workflow_id = ?2,
-                            last_status = 'running', updated_at = ?3
-                         WHERE intake_id = ?1 AND state = 'starting' AND workflow_id IS NULL",
-                        params![row.intake_id, w, now],
-                    )?,
-                    None => tx.execute(
-                        "UPDATE intakes SET state = 'queued', claimed_at_ms = NULL,
-                            queue_seq = COALESCE(queue_seq,
-                                (SELECT COALESCE(MAX(queue_seq), 0) + 1 FROM intakes)),
-                            updated_at = ?2
-                         WHERE intake_id = ?1 AND state = 'starting' AND workflow_id IS NULL",
-                        params![row.intake_id, now],
-                    )?,
-                };
-                Ok((moved == 1).then_some(workflow_id))
-            })?;
-            let Some(workflow_id) = followed else {
-                continue;
+        // Read and settle in one transaction; each change is guarded by the attempt and the
+        // stale claim it saw, so a fresh claim is never undone.
+        let settled: Vec<IntakeRow> = self.tx(|tx| {
+            let stale: Vec<(IntakeRow, bool)> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {INTAKE_COLUMNS},
+                            COALESCE(origin = 'tamma' AND queue_seq IS NOT NULL, 0)
+                     FROM intakes
+                     WHERE state = 'starting' AND workflow_id IS NULL
+                       AND COALESCE(claimed_at_ms, 0) < ?1"
+                ))?;
+                let rows = stmt
+                    .query_map([cutoff], |r| Ok((intake_row(r)?, r.get::<_, bool>(8)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                rows
             };
-            recovered += 1;
-            row.state = if workflow_id.is_some() {
-                "running"
-            } else {
-                "queued"
+            let mut settled = Vec::new();
+            for (mut row, queued) in stale {
+                let workflow_id = started_run(tx, &row.intake_id, row.attempt)?;
+                let state = match (&workflow_id, queued) {
+                    (Some(_), _) => "running",
+                    (None, true) => "queued",
+                    (None, false) => "failed",
+                };
+                let moved = tx.execute(
+                    "UPDATE intakes SET state = ?2, workflow_id = ?3,
+                        last_status = CASE WHEN ?3 IS NULL THEN last_status ELSE 'running' END,
+                        claimed_at_ms = CASE WHEN ?2 = 'queued' THEN NULL ELSE claimed_at_ms END,
+                        updated_at = ?4
+                     WHERE intake_id = ?1 AND state = 'starting' AND workflow_id IS NULL
+                       AND attempt = ?5 AND COALESCE(claimed_at_ms, 0) < ?6",
+                    params![row.intake_id, state, workflow_id, now, row.attempt, cutoff],
+                )?;
+                if moved == 1 {
+                    row.state = state.to_owned();
+                    row.workflow_id = workflow_id;
+                    settled.push(row);
+                }
             }
-            .to_owned();
-            row.workflow_id = workflow_id;
+            Ok(settled)
+        })?;
+        for row in &settled {
+            if row.state == "failed" {
+                self.intake_say_or_log(
+                    &row.project_id,
+                    &format!(
+                        "Starting work on {0} was cut off when Tamma stopped. Say \"work on issue {0}\" to try again.",
+                        row.issue
+                    ),
+                );
+            }
             self.intake_event(
                 "ORC.INTAKE.UPDATED",
-                &row,
+                row,
                 json!({"status": row.state, "recovered": true}),
             )?;
         }
-        Ok(recovered)
+        Ok(settled.len())
     }
 }
 
