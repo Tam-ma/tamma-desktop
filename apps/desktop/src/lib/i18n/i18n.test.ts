@@ -59,6 +59,7 @@ const englishFallback = new Set([
   "visualVerify.passed",
   "visualVerify.failed",
   "visualVerify.skipped",
+  "visualVerify.skippedWithReason",
   "visualVerify.blockedCompletion",
 ]);
 

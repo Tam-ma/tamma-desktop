@@ -906,9 +906,10 @@ export const en = {
   "fastDecisions.act.saveError": "Could not update this fast decisions setting.",
   "fastDecisions.sharedDecisionsLabel": "Shared decisions",
   "visualVerify.stageTitle": "Check app screens",
-  "visualVerify.passed": "App screens checked with no visual issues.",
-  "visualVerify.failed": "App screen checks found {count} issue(s).",
-  "visualVerify.skipped": "App screen checks skipped for this project.",
+  "visualVerify.passed": "App screens passed visual checks.",
+  "visualVerify.failed": "App screen checks found problems on the app's screens.",
+  "visualVerify.skipped": "Screen checks skipped for this project.",
+  "visualVerify.skippedWithReason": "Screen checks skipped: {reason}",
   "visualVerify.blockedCompletion": "Visual screen checks must pass before this work can finish.",
 } as const;
 

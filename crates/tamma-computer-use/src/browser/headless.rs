@@ -2,9 +2,10 @@
 //!
 //! Always launches with `--headless=new` and an ephemeral profile directory (never a visible
 //! window, never a hidden visible browser tab, never the user's persistent profile). Child
-//! browser processes are terminated on `close_tab` and on `Drop`.
+//! browser processes are placed in their own process group and terminated as a whole group
+//! on every error path, on `close_tab`, and on `Drop`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -22,9 +23,14 @@ use crate::error::{CuError, Result};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 const NAV_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_CDP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Environment variable to override the Chromium / Chrome binary path.
 pub const HEADLESS_BROWSER_ENV: &str = "TAMMA_HEADLESS_BROWSER";
+
+/// Environment variable allowing a Linux container fallback to `--no-sandbox` ONLY if
+/// sandboxed Chromium startup fails before opening CDP. Never enabled by default.
+pub const HEADLESS_ALLOW_NO_SANDBOX_ENV: &str = "TAMMA_HEADLESS_ALLOW_NO_SANDBOX";
 
 /// Default viewport for headless visual verification.
 pub const DEFAULT_VIEWPORT: Viewport = Viewport {
@@ -103,12 +109,12 @@ pub fn find_chromium_binary() -> Option<PathBuf> {
     None
 }
 
-/// Builds the strictly headless Chromium launch arguments.
+/// Builds the strictly headless, sandboxed Chromium launch arguments.
 ///
-/// Exposed for unit verification that `--headless=new`, loopback-only debugging and an isolated
-/// ephemeral `--user-data-dir` are always present.
+/// Exposed for unit verification that `--headless=new`, loopback-only debugging, an isolated
+/// ephemeral `--user-data-dir`, and no `--no-sandbox` are always present by default.
 pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<String> {
-    let mut args = vec![
+    vec![
         "--headless=new".to_owned(),
         "--disable-gpu".to_owned(),
         "--no-first-run".to_owned(),
@@ -124,20 +130,93 @@ pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<Strin
         "--remote-debugging-address=127.0.0.1".to_owned(),
         format!("--user-data-dir={}", profile_dir.display()),
         format!("--window-size={},{}", viewport.width, viewport.height),
-    ];
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var("CI").is_ok() {
-            args.push("--no-sandbox".to_owned());
+        "about:blank".to_owned(),
+    ]
+}
+
+/// RAII guard for a Chromium process spawned in its own process group.
+///
+/// Guarantees that the browser AND every helper/renderer/GPU subprocess it spawned are
+/// terminated and reaped on every error path, on normal close, and on drop.
+#[derive(Debug)]
+struct ChromeProcessGuard {
+    child: Child,
+    pid: u32,
+}
+
+impl ChromeProcessGuard {
+    fn spawn(bin: &Path, args: &[String]) -> Result<Self> {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| CuError::unavailable(format!("failed to launch headless browser: {e}")))?;
+        let pid = child.id();
+        Ok(ChromeProcessGuard { child, pid })
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn wait_briefly(&mut self, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
-    args.push("about:blank".to_owned());
-    args
+
+    fn terminate_group(&mut self) {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{killpg, Signal};
+            use nix::unistd::Pid;
+            if let Ok(pgid) = i32::try_from(self.pid) {
+                if pgid > 0 {
+                    let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
+                    let _ = self.wait_briefly(Duration::from_millis(300));
+                    let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let pid_s = self.pid.to_string();
+            let _ = Command::new("taskkill")
+                .args(["/PID", pid_s.as_str(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ChromeProcessGuard {
+    fn drop(&mut self) {
+        self.terminate_group();
+    }
 }
 
 #[derive(Debug)]
 struct HeadlessTab {
-    child: Child,
+    process: ChromeProcessGuard,
     cdp: CdpClient,
     session_id: String,
     target_id: String,
@@ -146,6 +225,7 @@ struct HeadlessTab {
     viewport: Viewport,
     console: Vec<ConsoleEntry>,
     network: Vec<NetworkEntry>,
+    in_flight: HashSet<String>,
 }
 
 impl HeadlessTab {
@@ -224,6 +304,19 @@ impl HeadlessTab {
                         });
                     }
                 }
+                "Network.requestWillBeSent" => {
+                    let rtype = ev.params["type"].as_str().unwrap_or_default();
+                    if !matches!(rtype, "WebSocket" | "EventSource") {
+                        if let Some(req_id) = ev.params["requestId"].as_str() {
+                            self.in_flight.insert(req_id.to_owned());
+                        }
+                    }
+                }
+                "Network.loadingFinished" => {
+                    if let Some(req_id) = ev.params["requestId"].as_str() {
+                        self.in_flight.remove(req_id);
+                    }
+                }
                 "Network.responseReceived" => {
                     let resp = &ev.params["response"];
                     let url = resp["url"].as_str().unwrap_or_default().to_owned();
@@ -243,6 +336,9 @@ impl HeadlessTab {
                     }
                 }
                 "Network.loadingFailed" => {
+                    if let Some(req_id) = ev.params["requestId"].as_str() {
+                        self.in_flight.remove(req_id);
+                    }
                     let err = ev.params["errorText"].as_str().unwrap_or("load failed");
                     let rtype = ev.params["type"]
                         .as_str()
@@ -275,14 +371,19 @@ impl HeadlessTab {
     }
 
     fn shutdown(mut self) {
-        let _ = self.cdp.send(
+        let _ = self.cdp.send_with_timeout(
             None,
             "Target.closeTarget",
             json!({"targetId": self.target_id}),
+            SHUTDOWN_CDP_TIMEOUT,
         );
-        let _ = self.cdp.send(None, "Browser.close", json!({}));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self
+            .cdp
+            .send_with_timeout(None, "Browser.close", json!({}), SHUTDOWN_CDP_TIMEOUT);
+        // Give Browser.close a brief window to shut down helpers cleanly before group kill.
+        let _ = self.process.wait_briefly(Duration::from_millis(250));
+        // Dropping `self.process` kills the entire process group and reaps the child.
+        drop(self.process);
     }
 }
 
@@ -347,6 +448,32 @@ impl HeadlessChromiumBackend {
         }
         Ok(res["result"]["value"].clone())
     }
+
+    /// Bounded settle wait after navigation or user interaction:
+    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded);
+    /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
+    ///    non-infinite CSS animations/transitions, and two animation frames.
+    fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        let mut quiet_since: Option<Instant> = None;
+        loop {
+            t.drain_cdp();
+            if t.in_flight.is_empty() {
+                let start = *quiet_since.get_or_insert_with(Instant::now);
+                if start.elapsed() >= Duration::from_millis(80) {
+                    break;
+                }
+            } else {
+                quiet_since = None;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = Self::eval_in_tab(t, SETTLE_JS, true);
+        t.drain_cdp();
+    }
 }
 
 impl Drop for HeadlessState {
@@ -357,7 +484,39 @@ impl Drop for HeadlessState {
     }
 }
 
-fn wait_for_devtools_port(profile_dir: &Path, child: &mut Child) -> Result<String> {
+fn spawn_and_wait_cdp(
+    bin: &Path,
+    profile_dir: &Path,
+    viewport: Viewport,
+) -> Result<(ChromeProcessGuard, String)> {
+    let args = headless_launch_args(profile_dir, viewport);
+    let mut guard = ChromeProcessGuard::spawn(bin, &args)?;
+    match wait_for_devtools_port(profile_dir, &mut guard) {
+        Ok(ws_url) => Ok((guard, ws_url)),
+        Err(first_err) => {
+            drop(guard);
+            #[cfg(target_os = "linux")]
+            {
+                let allow_fallback = std::env::var(HEADLESS_ALLOW_NO_SANDBOX_ENV)
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+                if allow_fallback {
+                    let mut fallback_args = headless_launch_args(profile_dir, viewport);
+                    if let Some(last) = fallback_args.pop() {
+                        fallback_args.push("--no-sandbox".to_owned());
+                        fallback_args.push(last);
+                    }
+                    let mut retry_guard = ChromeProcessGuard::spawn(bin, &fallback_args)?;
+                    let ws_url = wait_for_devtools_port(profile_dir, &mut retry_guard)?;
+                    return Ok((retry_guard, ws_url));
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+fn wait_for_devtools_port(profile_dir: &Path, process: &mut ChromeProcessGuard) -> Result<String> {
     let port_file = profile_dir.join("DevToolsActivePort");
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
@@ -372,7 +531,7 @@ fn wait_for_devtools_port(profile_dir: &Path, child: &mut Child) -> Result<Strin
                 }
             }
         }
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(status)) = process.try_wait() {
             return Err(CuError::unavailable(format!(
                 "headless browser exited before opening CDP ({status})"
             )));
@@ -395,6 +554,37 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     Some((w, h))
 }
+
+const SETTLE_JS: &str = r##"(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const deadline = Date.now() + 900;
+  // Wait briefly for document.readyState === 'complete'.
+  while (document.readyState !== 'complete' && Date.now() < deadline) {
+    await sleep(25);
+  }
+  // Wait for web fonts (bounded so slow/broken fonts never stall).
+  if (document.fonts && document.fonts.ready) {
+    await Promise.race([document.fonts.ready.catch(() => {}), sleep(350)]);
+  }
+  // Wait for finite CSS transitions/animations (skip infinite spinners).
+  if (typeof document.getAnimations === 'function') {
+    const animDeadline = Math.min(deadline, Date.now() + 500);
+    while (Date.now() < animDeadline) {
+      const running = document.getAnimations().filter((a) => {
+        if (a.playState !== 'running') return false;
+        const timing = a.effect && typeof a.effect.getComputedTiming === 'function'
+          ? a.effect.getComputedTiming()
+          : null;
+        return !timing || timing.iterations !== Infinity;
+      });
+      if (running.length === 0) break;
+      await sleep(30);
+    }
+  }
+  // Two animation frames for final layout & paint settle.
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  return true;
+})()"##;
 
 const SNAPSHOT_JS: &str = r##"(() => {
   const sel = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"]';
@@ -509,73 +699,38 @@ impl BrowserBackend for HeadlessChromiumBackend {
         }
 
         let viewport = DEFAULT_VIEWPORT;
-        let args = headless_launch_args(&profile.dir, viewport);
-        let mut child = Command::new(bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| CuError::unavailable(format!("failed to launch headless browser: {e}")))?;
+        // `process` is a Drop guard: any `?` below terminates the whole Chromium process group.
+        let (process, ws_url) = spawn_and_wait_cdp(bin, &profile.dir, viewport)?;
+        let mut cdp = CdpClient::connect(&ws_url, STARTUP_TIMEOUT)?;
 
-        let ws_url = match wait_for_devtools_port(&profile.dir, &mut child) {
-            Ok(url) => url,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-
-        let mut cdp = match CdpClient::connect(&ws_url, STARTUP_TIMEOUT) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-
-        let setup = (|| -> Result<(String, String)> {
-            let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
-            let target_id = created["targetId"]
-                .as_str()
-                .ok_or_else(|| CuError::internal("CDP Target.createTarget missing targetId"))?
-                .to_owned();
-            let attached = cdp.send(
-                None,
-                "Target.attachToTarget",
-                json!({"targetId": target_id, "flatten": true}),
-            )?;
-            let session_id = attached["sessionId"]
-                .as_str()
-                .ok_or_else(|| CuError::internal("CDP Target.attachToTarget missing sessionId"))?
-                .to_owned();
-            cdp.send(Some(&session_id), "Page.enable", json!({}))?;
-            cdp.send(Some(&session_id), "Runtime.enable", json!({}))?;
-            cdp.send(Some(&session_id), "Log.enable", json!({}))?;
-            cdp.send(Some(&session_id), "Network.enable", json!({}))?;
-            cdp.send(
-                Some(&session_id),
-                "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": viewport.width,
-                    "height": viewport.height,
-                    "deviceScaleFactor": viewport.scale_factor,
-                    "mobile": viewport.mobile,
-                }),
-            )?;
-            Ok((target_id, session_id))
-        })();
-
-        let (target_id, session_id) = match setup {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
+        let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
+        let target_id = created["targetId"]
+            .as_str()
+            .ok_or_else(|| CuError::internal("CDP Target.createTarget missing targetId"))?
+            .to_owned();
+        let attached = cdp.send(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+        )?;
+        let session_id = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| CuError::internal("CDP Target.attachToTarget missing sessionId"))?
+            .to_owned();
+        cdp.send(Some(&session_id), "Page.enable", json!({}))?;
+        cdp.send(Some(&session_id), "Runtime.enable", json!({}))?;
+        cdp.send(Some(&session_id), "Log.enable", json!({}))?;
+        cdp.send(Some(&session_id), "Network.enable", json!({}))?;
+        cdp.send(
+            Some(&session_id),
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": viewport.width,
+                "height": viewport.height,
+                "deviceScaleFactor": viewport.scale_factor,
+                "mobile": viewport.mobile,
+            }),
+        )?;
 
         let mut st = lock(&self.state);
         st.next_tab += 1;
@@ -583,7 +738,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
         st.tabs.insert(
             tab_id.clone(),
             HeadlessTab {
-                child,
+                process,
                 cdp,
                 session_id,
                 target_id,
@@ -592,6 +747,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 viewport,
                 console: Vec::new(),
                 network: Vec::new(),
+                in_flight: HashSet::new(),
             },
         );
         Ok(tab_id)
@@ -618,6 +774,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
         self.with_tab(tab, |t| {
             t.console.clear();
             t.network.clear();
+            t.in_flight.clear();
             let nav = t
                 .cdp
                 .send(Some(&t.session_id), "Page.navigate", json!({"url": url}))?;
@@ -640,13 +797,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                     )));
                 }
             }
-            // Wait one animation frame + microtask settle so layout & images stabilize.
-            let _ = Self::eval_in_tab(
-                t,
-                "new Promise(r => requestAnimationFrame(() => setTimeout(r, 50)))",
-                true,
-            );
-            t.drain_cdp();
+            Self::wait_for_settle(t, Duration::from_millis(1500));
             let current_url = Self::eval_in_tab(t, "window.location.href", false)?
                 .as_str()
                 .map(str::to_owned)
@@ -685,27 +836,29 @@ impl BrowserBackend for HeadlessChromiumBackend {
         let node_json =
             serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
         let script = format!(
-            r#"(async () => {{
+            r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
                 if (!el) return {{ ok: false, reason: 'element not found' }};
                 el.scrollIntoView({{ block: 'center', inline: 'center' }});
                 el.focus();
                 el.click();
-                await new Promise(r => requestAnimationFrame(() => setTimeout(r, 60)));
-                return {{ ok: true, href: window.location.href }};
+                return {{ ok: true }};
             }})()"#
         );
         self.with_tab(tab, |t| {
-            let res = Self::eval_in_tab(t, &script, true)?;
+            let res = Self::eval_in_tab(t, &script, false)?;
             if res["ok"] != true {
                 return Err(CuError::not_found(
                     res["reason"].as_str().unwrap_or("element not found"),
                 ));
             }
-            if let Some(href) = res["href"].as_str() {
-                if href != t.url {
-                    t.url = href.to_owned();
-                    t.document_seq += 1;
+            Self::wait_for_settle(t, Duration::from_millis(1500));
+            if let Ok(href_val) = Self::eval_in_tab(t, "window.location.href", false) {
+                if let Some(href) = href_val.as_str() {
+                    if href != t.url {
+                        t.url = href.to_owned();
+                        t.document_seq += 1;
+                    }
                 }
             }
             t.drain_cdp();
@@ -718,31 +871,173 @@ impl BrowserBackend for HeadlessChromiumBackend {
             serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
         let text_json =
             serde_json::to_string(text).map_err(|_| CuError::invalid("invalid input text"))?;
+        // Step 1: focus & select existing text so CDP Input.insertText replaces it natively
+        // (working transparently with React/Vue/Svelte controlled inputs and native inputs).
+        let prep_script = format!(
+            r#"(() => {{
+                const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
+                if (!el) return {{ ok: false, reason: 'element not found' }};
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'select') return {{ ok: true, is_select: true }};
+                el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                el.focus();
+                const isInput = tag === 'input' || tag === 'textarea';
+                const hadValue = isInput ? String(el.value ?? '').length > 0 : (el.textContent || '').length > 0;
+                if (isInput && typeof el.select === 'function') {{
+                    try {{ el.select(); }} catch (_e) {{}}
+                }} else if (el.isContentEditable) {{
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    const sel = window.getSelection();
+                    if (sel) {{ sel.removeAllRanges(); sel.addRange(range); }}
+                }}
+                const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+                const supportsInsertText = tag === 'textarea' || el.isContentEditable || (
+                    tag === 'input' && !['date', 'datetime-local', 'month', 'week', 'time', 'color', 'range'].includes(inputType)
+                );
+                return {{ ok: true, is_select: false, supports_insert_text: supportsInsertText, had_value: hadValue }};
+            }})()"#
+        );
+
+        let is_select = self.with_tab(tab, |t| {
+            let prep = Self::eval_in_tab(t, &prep_script, false)?;
+            if prep["ok"] != true {
+                return Err(CuError::not_found(
+                    prep["reason"].as_str().unwrap_or("element not found"),
+                ));
+            }
+            if prep["is_select"] == true {
+                return Ok(true);
+            }
+            if prep["supports_insert_text"] == true {
+                if text.is_empty() {
+                    if prep["had_value"] == true {
+                        let _ = t.cdp.send(
+                            Some(&t.session_id),
+                            "Input.dispatchKeyEvent",
+                            json!({
+                                "type": "rawKeyDown",
+                                "key": "Backspace",
+                                "code": "Backspace",
+                                "windowsVirtualKeyCode": 8,
+                            }),
+                        );
+                        let _ = t.cdp.send(
+                            Some(&t.session_id),
+                            "Input.dispatchKeyEvent",
+                            json!({
+                                "type": "keyUp",
+                                "key": "Backspace",
+                                "code": "Backspace",
+                                "windowsVirtualKeyCode": 8,
+                            }),
+                        );
+                    }
+                } else {
+                    t.cdp.send(
+                        Some(&t.session_id),
+                        "Input.insertText",
+                        json!({"text": text}),
+                    )?;
+                }
+            }
+
+            // Step 2: verify value and fall back to the native prototype setter (bypassing
+            // React's instance-level value tracker) if needed, then fire change.
+            let finalize_script = format!(
+                r#"(() => {{
+                    const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
+                    if (!el) return {{ ok: false, reason: 'element not found' }};
+                    const tag = el.tagName.toLowerCase();
+                    const desired = {text_json};
+                    if (tag === 'input' || tag === 'textarea') {{
+                        if (el.value !== desired) {{
+                            const prev = el.value;
+                            const proto = tag === 'textarea'
+                                ? window.HTMLTextAreaElement.prototype
+                                : window.HTMLInputElement.prototype;
+                            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                            if (desc && typeof desc.set === 'function') {{
+                                desc.set.call(el, desired);
+                            }} else {{
+                                el.value = desired;
+                            }}
+                            if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {{
+                                el._valueTracker.setValue(prev);
+                            }}
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        }}
+                    }}
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    return {{ ok: true }};
+                }})()"#
+            );
+            let fin = Self::eval_in_tab(t, &finalize_script, false)?;
+            if fin["ok"] != true {
+                return Err(CuError::not_found(
+                    fin["reason"].as_str().unwrap_or("element not found"),
+                ));
+            }
+            Self::wait_for_settle(t, Duration::from_millis(800));
+            Ok(false)
+        })?;
+
+        if is_select {
+            return self.select(tab, node, text);
+        }
+        Ok(())
+    }
+
+    fn select(&self, tab: &str, node: &str, value: &str) -> Result<()> {
+        let node_json =
+            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
+        let value_json =
+            serde_json::to_string(value).map_err(|_| CuError::invalid("invalid select value"))?;
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
                 if (!el) return {{ ok: false, reason: 'element not found' }};
+                if (el.tagName.toLowerCase() !== 'select') return {{ ok: false, not_select: true }};
+                const target = {value_json};
+                const lower = target.toLowerCase();
+                const opts = Array.from(el.options || []);
+                const match = opts.find((o) => o.value === target)
+                    || opts.find((o) => (o.textContent || '').trim() === target)
+                    || opts.find((o) => o.value.toLowerCase() === lower || (o.textContent || '').trim().toLowerCase() === lower);
+                if (!match) return {{ ok: false, reason: 'option not found' }};
+                const prev = el.value;
                 el.focus();
-                el.value = {text_json};
+                const desc = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value');
+                if (desc && typeof desc.set === 'function') {{
+                    desc.set.call(el, match.value);
+                }} else {{
+                    el.value = match.value;
+                }}
+                if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {{
+                    el._valueTracker.setValue(prev);
+                }}
                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                 el.dispatchEvent(new Event('change', {{ bubbles: true }}));
                 return {{ ok: true }};
             }})()"#
         );
-        self.with_tab(tab, |t| {
+        let fallback_to_type = self.with_tab(tab, |t| {
             let res = Self::eval_in_tab(t, &script, false)?;
+            if res["not_select"] == true {
+                return Ok(true);
+            }
             if res["ok"] != true {
                 return Err(CuError::not_found(
-                    res["reason"].as_str().unwrap_or("element not found"),
+                    res["reason"].as_str().unwrap_or("option not found"),
                 ));
             }
-            t.drain_cdp();
-            Ok(())
-        })
-    }
-
-    fn select(&self, tab: &str, node: &str, value: &str) -> Result<()> {
-        self.type_text(tab, node, value)
+            Self::wait_for_settle(t, Duration::from_millis(800));
+            Ok(false)
+        })?;
+        if fallback_to_type {
+            return self.type_text(tab, node, value);
+        }
+        Ok(())
     }
 
     fn screenshot(&self, tab: &str) -> Result<ScreenshotInfo> {
@@ -839,7 +1134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_args_are_strictly_headless_loopback_and_ephemeral() {
+    fn launch_args_are_strictly_headless_loopback_ephemeral_and_sandboxed() {
         let profile = Path::new("/tmp/tamma-ephemeral-test");
         let args = headless_launch_args(profile, DEFAULT_VIEWPORT);
         assert!(
@@ -859,6 +1154,10 @@ mod tests {
             args.iter()
                 .any(|a| a == &format!("--user-data-dir={}", profile.display())),
             "must isolate profile directory"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--no-sandbox"),
+            "sandbox must stay enabled by default: {args:?}"
         );
     }
 

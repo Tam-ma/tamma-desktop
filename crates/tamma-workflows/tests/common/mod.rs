@@ -28,6 +28,7 @@ pub struct Harness {
     pub faults: Arc<Faults>,
     pub events: Arc<Mutex<Vec<WorkflowEvent>>>,
     pub workspace: Option<Arc<tamma_git::Workspace>>,
+    pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
 }
 
 impl Harness {
@@ -46,7 +47,13 @@ impl Harness {
             faults: Faults::new(),
             events: Arc::new(Mutex::new(Vec::new())),
             workspace: None,
+            native: None,
         }
+    }
+
+    pub fn with_native(mut self, native: Arc<tamma_computer_use::NativeRuntime>) -> Self {
+        self.native = Some(native);
+        self
     }
 
     /// Adds a real daemon-managed Git workspace and a source repository.
@@ -78,6 +85,7 @@ impl Harness {
             chat: self.chat.clone(),
             workspace: self.workspace.clone(),
             hub: None,
+            native: self.native.clone(),
             ..Ports::default()
         };
         cfg.clock = self.clock.clone();

@@ -460,3 +460,57 @@ fn headless_sessions_enforce_ephemeral_profile_and_never_open_visible_tab() {
     .unwrap();
     assert_eq!(closed["ephemeral_cleaned"], true);
 }
+
+#[test]
+fn open_session_cleans_up_session_and_ephemeral_profile_when_initial_navigate_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(0);
+    let headless = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    headless.fail_navigate_on("127.0.0.1:1");
+    let rt = runtime(dir.path(), &clock, std::slice::from_ref(&headless));
+
+    let err = rt
+        .browser
+        .open_headless_session("t-fail", Some("http://127.0.0.1:1/".to_owned()))
+        .unwrap_err();
+    assert!(err.message.contains("ERR_CONNECTION_REFUSED"), "{err}");
+    let counts = rt.browser.counts();
+    assert_eq!(
+        counts.sessions, 0,
+        "failed initial navigate must not leak session"
+    );
+    assert_eq!(
+        counts.open_profiles, 0,
+        "failed initial navigate must clean up ephemeral profile"
+    );
+}
+
+#[test]
+fn generic_agent_rpc_cannot_open_headless_chromium_without_governance() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(0);
+
+    // 1. Default platform backends do not expose headless Chromium globally.
+    let mut cfg = RuntimeConfig::new(dir.path().join("default"));
+    cfg.clock = Arc::new(clock.clone());
+    let default_rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+    assert!(
+        !default_rt
+            .browser
+            .backend_capabilities(BackendKind::HeadlessChromium)
+            .available,
+        "HeadlessChromium must not be registered globally on platform_default()"
+    );
+
+    // 2. Even when attached, unattested agent RPC calls cannot open headless Chromium directly.
+    let headless = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    let rt = runtime(&dir.path().join("with-headless"), &clock, &[headless]);
+    let err = rt
+        .dispatch(
+            "browser.session.open",
+            &json!({"thread_id": "t-agent", "backend": "headless_chromium", "url": "http://127.0.0.1:8080/"}),
+            &CallContext::agent("agent-1"),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, codes::CONSENT_REQUIRED);
+}

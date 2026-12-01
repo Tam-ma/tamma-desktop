@@ -7,11 +7,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::backend::*;
 use crate::audit::lock;
 use crate::error::{CuError, Result};
+
+/// Minimal valid 1x1 PNG used by `FakeBrowserBackend::capture_screenshot_png` for tests.
+const FAKE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
 
 #[derive(Debug)]
 struct Tab {
@@ -32,6 +42,18 @@ struct FakeState {
     typed: HashMap<(String, String), String>,
     selected: HashMap<(String, String), String>,
     clicks: u64,
+    /// Optional scripted audit JSON returned by `evaluate_json` for visual-verify tests.
+    visual_audit_json: Option<Value>,
+    /// Optional scripted innerText returned by `evaluate_json` when checking `expect_text`.
+    page_text: Option<String>,
+    /// Optional custom console entries (replaces default fixture entries when set).
+    console_override: Option<Vec<ConsoleEntry>>,
+    /// When set, `navigate` fails with `Unavailable` whenever the URL contains this substring.
+    fail_navigate_contains: Option<String>,
+    /// When true, `capture_screenshot_png` fails to simulate screenshot write/capture errors.
+    fail_screenshot: bool,
+    /// URLs passed to `navigate` (test evidence).
+    navigated_urls: Vec<String>,
 }
 
 /// The fake backend; clones share state.
@@ -115,6 +137,37 @@ impl FakeBrowserBackend {
 
     pub fn recording(&self, tab: &str) -> bool {
         lock(&self.state).tabs.get(tab).is_some_and(|t| t.recording)
+    }
+
+    /// Configures a deterministic [`super::visual_audit::PageVisualAudit`] JSON payload for
+    /// headless visual-verify logic tests (without launching Chrome).
+    pub fn set_visual_audit(&self, audit: Value) {
+        lock(&self.state).visual_audit_json = Some(audit);
+    }
+
+    /// Configures page body text returned by `evaluate_json` for `expect_text` assertions.
+    pub fn set_page_text(&self, text: impl Into<String>) {
+        lock(&self.state).page_text = Some(text.into());
+    }
+
+    /// Replaces the default fake console entries (pass `vec![]` for a clean console).
+    pub fn set_console(&self, entries: Vec<ConsoleEntry>) {
+        lock(&self.state).console_override = Some(entries);
+    }
+
+    /// Causes `navigate` to fail whenever the URL contains `needle`.
+    pub fn fail_navigate_on(&self, needle: impl Into<String>) {
+        lock(&self.state).fail_navigate_contains = Some(needle.into());
+    }
+
+    /// Causes `capture_screenshot_png` to return an error.
+    pub fn set_fail_screenshot(&self, fail: bool) {
+        lock(&self.state).fail_screenshot = fail;
+    }
+
+    /// Returns all URLs passed to `navigate` (in order).
+    pub fn navigated_urls(&self) -> Vec<String> {
+        lock(&self.state).navigated_urls.clone()
     }
 
     fn cookies_path(store: &std::path::Path) -> PathBuf {
@@ -259,11 +312,22 @@ impl BrowserBackend for FakeBrowserBackend {
 
     fn navigate(&self, tab: &str, url: &str) -> Result<DocumentInfo> {
         self.require(PreviewOp::Navigate)?;
-        self.with_tab(tab, |t| {
-            t.url = url.to_owned();
-            t.document_seq += 1;
-            Ok(Self::doc(tab, t))
-        })
+        let mut st = lock(&self.state);
+        if let Some(needle) = st.fail_navigate_contains.as_deref() {
+            if url.contains(needle) {
+                return Err(CuError::unavailable(format!(
+                    "navigation failed: net::ERR_CONNECTION_REFUSED ({url})"
+                )));
+            }
+        }
+        st.navigated_urls.push(url.to_owned());
+        let t = st
+            .tabs
+            .get_mut(tab)
+            .ok_or_else(|| CuError::not_found("tab is closed"))?;
+        t.url = url.to_owned();
+        t.document_seq += 1;
+        Ok(Self::doc(tab, t))
     }
 
     fn snapshot(&self, tab: &str) -> Result<Vec<DomNode>> {
@@ -342,24 +406,73 @@ impl BrowserBackend for FakeBrowserBackend {
         })
     }
 
+    fn capture_screenshot_png(&self, tab: &str) -> Result<ScreenshotCapture> {
+        self.require(PreviewOp::Screenshot)?;
+        if lock(&self.state).fail_screenshot {
+            return Err(CuError::internal("simulated screenshot failure"));
+        }
+        let info = self.screenshot(tab)?;
+        let bytes = FAKE_PNG.to_vec();
+        Ok(ScreenshotCapture {
+            info: ScreenshotInfo {
+                width: info.width,
+                height: info.height,
+                bytes: bytes.len(),
+                digest: hex::encode(Sha256::digest(&bytes)),
+            },
+            png_bytes: bytes,
+        })
+    }
+
+    fn evaluate_json(&self, tab: &str, script: &str) -> Result<Value> {
+        let st = lock(&self.state);
+        if !st.tabs.contains_key(tab) {
+            return Err(CuError::not_found("tab is closed"));
+        }
+        if script.contains("document.body.innerText") {
+            return Ok(Value::String(st.page_text.clone().unwrap_or_default()));
+        }
+        if let Some(audit) = &st.visual_audit_json {
+            return Ok(audit.clone());
+        }
+        Ok(json!({
+            "title": "Fake Page",
+            "viewport_width": 1280.0,
+            "viewport_height": 800.0,
+            "scroll_width": 1280.0,
+            "scroll_height": 800.0,
+            "layout_issues": [],
+            "broken_images": [],
+            "broken_links": [],
+            "contrast_issues": [],
+            "contrast_measured_count": 3
+        }))
+    }
+
     fn console(&self, tab: &str) -> Result<Vec<ConsoleEntry>> {
         self.require(PreviewOp::Console)?;
-        self.with_tab(tab, |t| {
-            Ok(vec![
-                ConsoleEntry {
-                    level: "info".into(),
-                    text: format!("loaded {}", t.url),
-                },
-                ConsoleEntry {
-                    level: "error".into(),
-                    text: "auth failed: Authorization: Bearer abc.def.ghi".into(),
-                },
-                ConsoleEntry {
-                    level: "warning".into(),
-                    text: "deprecated api".into(),
-                },
-            ])
-        })
+        let st = lock(&self.state);
+        let t = st
+            .tabs
+            .get(tab)
+            .ok_or_else(|| CuError::not_found("tab is closed"))?;
+        if let Some(entries) = &st.console_override {
+            return Ok(entries.clone());
+        }
+        Ok(vec![
+            ConsoleEntry {
+                level: "info".into(),
+                text: format!("loaded {}", t.url),
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text: "auth failed: Authorization: Bearer abc.def.ghi".into(),
+            },
+            ConsoleEntry {
+                level: "warning".into(),
+                text: "deprecated api".into(),
+            },
+        ])
     }
 
     fn network(&self, tab: &str) -> Result<Vec<NetworkEntry>> {

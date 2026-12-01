@@ -1,9 +1,11 @@
 //! Structured in-page visual UI audit evaluated inside a headless browser session.
 //!
 //! Checks:
-//! - broken layout (overflow, overlap, off-screen elements, zero-size or invisible interactive elements);
-//! - broken links (empty/invalid href, missing fragment anchors, same-origin loopback HTTP >= 400);
-//! - broken images (`!complete || naturalWidth === 0`);
+//! - broken layout (overflow, overlap, off-screen elements, zero-size or invisible interactive elements),
+//!   explicitly excluding intentional accessibility/CSS patterns (`.sr-only` / visually hidden,
+//!   focus-revealed skip links, `text-overflow: ellipsis` / line-clamp truncation, `aria-hidden` / `inert`);
+//! - broken links (empty/invalid href, missing fragment anchors, bounded same-origin loopback HTTP >= 400);
+//! - broken images (`!complete || naturalWidth === 0`, skipping unloaded below-the-fold `loading="lazy"` images);
 //! - WCAG AA contrast where solid foreground and background colors can be measured.
 
 use serde::{Deserialize, Serialize};
@@ -83,10 +85,15 @@ pub fn parse_page_audit(value: Value) -> Result<PageVisualAudit> {
 
 /// Async JavaScript audit expression evaluated in the headless page (`awaitPromise: true`).
 ///
-/// Strictly read-only with respect to page state; link checks only fetch same-origin loopback
-/// URLs (`127.0.0.1` / `localhost` / `[::1]`) and never make external network calls.
+/// Link checks are strictly same-origin loopback only, capped by count (20), concurrency (4),
+/// per-request timeout (3s), and total budget (8s).
 pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
   const MAX_FINDINGS = 30;
+  const MAX_LINK_CHECKS = 20;
+  const LINK_CONCURRENCY = 4;
+  const LINK_TIMEOUT_MS = 3000;
+  const LINK_BUDGET_MS = 8000;
+
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
   const sw = document.documentElement.scrollWidth || 0;
@@ -106,12 +113,136 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
   const isDisplayed = (el) => {
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+      if (
+        cur.hasAttribute('hidden') ||
+        cur.hasAttribute('inert') ||
+        cur.getAttribute('aria-hidden') === 'true'
+      ) {
+        return false;
+      }
       const st = window.getComputedStyle(cur);
       if (st.display === 'none') return false;
       cur = cur.parentElement;
     }
     return true;
+  };
+
+  const SR_ONLY_CLASS_RE = /(?:^|\s)(?:sr-only|visually-hidden|visuallyhidden|screen-reader-text|screen-reader-only|u-sr-only)(?:\s|$)/i;
+
+  const isVisuallyHiddenSelf = (el, st, r) => {
+    if (!el || el.nodeType !== 1) return false;
+    const clip = (st.clip || '').replace(/\s+/g, '');
+    if (clip === 'rect(0px,0px,0px,0px)' || clip === 'rect(0,0,0,0)' || clip === 'rect(1px,1px,1px,1px)') {
+      return true;
+    }
+    if (st.clipPath && /inset\(\s*50%/i.test(st.clipPath)) {
+      return true;
+    }
+    const clipped = st.overflow === 'hidden' || st.overflow === 'clip'
+      || st.overflowX === 'hidden' || st.overflowX === 'clip';
+    if (
+      r.width <= 1.5 &&
+      r.height <= 1.5 &&
+      clipped &&
+      (st.position === 'absolute' || st.position === 'fixed')
+    ) {
+      return true;
+    }
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (SR_ONLY_CLASS_RE.test(cls) && (clipped || r.width <= 2 || r.height <= 2 || r.left < -100 || r.top < -100)) {
+      return true;
+    }
+    return false;
+  };
+
+  const isVisuallyHidden = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      const r = cur.getBoundingClientRect();
+      if (isVisuallyHiddenSelf(cur, st, r)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  const skipLinkCache = new WeakMap();
+  const isFocusRevealedSkipLink = (el) => {
+    if (skipLinkCache.has(el)) return skipLinkCache.get(el);
+    let result = false;
+    if (el && el.nodeType === 1) {
+      const st = window.getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      const positioned = st.position === 'absolute' || st.position === 'fixed';
+      const offTopOrLeft = r.left < -1 || r.bottom < 0;
+      const isTinyOrHidden = r.width <= 2 || r.height <= 2 || isVisuallyHiddenSelf(el, st, r);
+      const tag = el.tagName ? el.tagName.toLowerCase() : '';
+      const href = (el.getAttribute('href') || '').trim();
+      const text = (el.textContent || el.getAttribute('aria-label') || '').trim();
+      const ident = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ${text}`;
+      if (tag === 'a' && href.startsWith('#') && /\bskip\b|jump\s+to/i.test(ident) && (positioned || offTopOrLeft || isTinyOrHidden)) {
+        result = true;
+      } else if ((positioned && offTopOrLeft) || isTinyOrHidden) {
+        // Test whether focusing this interactive element reveals it cleanly on screen.
+        if (typeof el.focus === 'function') {
+          const prevActive = document.activeElement;
+          try {
+            el.focus({ preventScroll: true });
+            const fr = el.getBoundingClientRect();
+            const fst = window.getComputedStyle(el);
+            if (
+              fr.width > 2 &&
+              fr.height > 2 &&
+              fr.left >= -1 &&
+              fr.top >= -1 &&
+              (vw === 0 || fr.right <= vw + 2) &&
+              fst.visibility !== 'hidden' &&
+              parseFloat(fst.opacity) > 0
+            ) {
+              result = true;
+            }
+          } catch (_e) {
+            // ignore non-focusable
+          } finally {
+            try { el.blur(); } catch (_e) {}
+            if (prevActive && prevActive !== el && typeof prevActive.focus === 'function') {
+              try { prevActive.focus({ preventScroll: true }); } catch (_e) {}
+            }
+          }
+        }
+      }
+    }
+    skipLinkCache.set(el, result);
+    return result;
+  };
+
+  const isIntentionalTruncation = (el, st) => {
+    if (st.textOverflow === 'ellipsis') return true;
+    const clamp = st.webkitLineClamp || st.lineClamp;
+    if (clamp && clamp !== 'none' && clamp !== '0') return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/(?:^|\s)(?:truncate|text-truncate|line-clamp-\d+)(?:\s|$)/.test(cls)) return true;
+    return false;
+  };
+
+  const isClippedByInViewportAncestor = (el) => {
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      if (
+        st.overflowX === 'hidden' ||
+        st.overflowX === 'clip' ||
+        st.overflowX === 'scroll' ||
+        st.overflowX === 'auto'
+      ) {
+        const cr = cur.getBoundingClientRect();
+        if (cr.left >= -2 && (vw === 0 || cr.right <= vw + 2)) {
+          return true;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
   };
 
   const layoutIssues = [];
@@ -134,6 +265,7 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
   for (const el of interactiveEls) {
     if (!isDisplayed(el)) continue;
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    if (isVisuallyHidden(el) || isFocusRevealedSkipLink(el)) continue;
     const st = window.getComputedStyle(el);
     const r = el.getBoundingClientRect();
     const sel = describeEl(el);
@@ -145,9 +277,9 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
       pushLayout('invisible_interactive', sel, `interactive element is invisible (visibility=${st.visibility}, opacity=${st.opacity})`);
       continue;
     }
-    if (vw > 0 && (r.right > vw + 1 || r.left < -1)) {
+    if (vw > 0 && (r.right > vw + 1 || r.left < -1) && !isClippedByInViewportAncestor(el)) {
       pushLayout('offscreen', sel, `interactive element extends outside viewport horizontally (left=${Math.round(r.left)}, right=${Math.round(r.right)}, viewport=${Math.round(vw)})`);
-    } else if (window.scrollY === 0 && r.bottom < 0) {
+    } else if (window.scrollY === 0 && r.bottom < 0 && !isClippedByInViewportAncestor(el)) {
       pushLayout('offscreen', sel, `interactive element is above the viewport (bottom=${Math.round(r.bottom)})`);
     }
     visibleInteractive.push({ el, sel, r, z: parseInt(st.zIndex, 10) || 0, pe: st.pointerEvents });
@@ -157,17 +289,19 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
   const allEls = Array.from(document.querySelectorAll('body *')).slice(0, 600);
   for (const el of allEls) {
     if (!isDisplayed(el)) continue;
+    if (isVisuallyHidden(el) || isFocusRevealedSkipLink(el)) continue;
     const st = window.getComputedStyle(el);
     if (st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) continue;
-    if (vw > 0 && (r.right > vw + 2 || r.left < -2)) {
+    if (vw > 0 && (r.right > vw + 2 || r.left < -2) && !isClippedByInViewportAncestor(el)) {
       const sel = describeEl(el);
       if (!layoutIssues.some((x) => x.kind === 'offscreen' && x.selector === sel)) {
         pushLayout('offscreen', sel, `element extends outside viewport (left=${Math.round(r.left)}, right=${Math.round(r.right)}, viewport=${Math.round(vw)})`);
       }
     }
     if (
+      !isIntentionalTruncation(el, st) &&
       el.clientWidth > 0 &&
       el.scrollWidth > el.clientWidth + 2 &&
       (st.overflowX === 'hidden' || st.overflowX === 'clip')
@@ -196,11 +330,18 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
     }
   }
 
-  // 2. Broken images.
+  // 2. Broken images (skip unloaded below-the-fold lazy images).
   const brokenImages = [];
   for (const img of Array.from(document.querySelectorAll('img')).slice(0, 200)) {
-    if (!isDisplayed(img)) continue;
+    if (!isDisplayed(img) || isVisuallyHidden(img)) continue;
     const src = img.getAttribute('src') || '';
+    const r = img.getBoundingClientRect();
+    const isLazyOffscreen =
+      (img.loading === 'lazy' || (img.getAttribute('loading') || '').toLowerCase() === 'lazy') &&
+      !img.complete &&
+      vh > 0 &&
+      r.top > vh;
+    if (isLazyOffscreen) continue;
     if (!src.trim()) {
       brokenImages.push({ selector: describeEl(img), src: '', reason: 'image has empty src' });
     } else if (!img.complete || img.naturalWidth === 0) {
@@ -209,11 +350,13 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
     if (brokenImages.length >= MAX_FINDINGS) break;
   }
 
-  // 3. Broken links (empty, invalid, broken fragment anchors, and same-origin loopback HTTP >= 400).
+  // 3. Broken links (empty, invalid, missing anchors, and bounded same-origin loopback checks).
   const brokenLinks = [];
   const origin = window.location.origin;
   const isLoopbackOrigin = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin);
-  const checkedUrls = new Map();
+  const fetchQueue = [];
+  const queuedUrls = new Set();
+
   for (const a of Array.from(document.querySelectorAll('a')).slice(0, 100)) {
     if (!isDisplayed(a)) continue;
     const rawHref = a.getAttribute('href');
@@ -229,31 +372,17 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
       }
     } else if (/^javascript:/i.test(trimmed)) {
       brokenLinks.push({ selector: sel, href: trimmed, reason: 'javascript: placeholder href' });
-    } else if (isLoopbackOrigin && checkedUrls.size < 30) {
+    } else if (isLoopbackOrigin && queuedUrls.size < MAX_LINK_CHECKS) {
       try {
         const resolved = new URL(trimmed, window.location.href);
         if (resolved.origin === origin && (resolved.protocol === 'http:' || resolved.protocol === 'https:')) {
           const checkUrl = resolved.origin + resolved.pathname + resolved.search;
-          let status = checkedUrls.get(checkUrl);
-          if (status === undefined) {
-            try {
-              let resp = await fetch(checkUrl, { method: 'HEAD', credentials: 'same-origin' });
-              if (resp.status === 405) {
-                resp = await fetch(checkUrl, { method: 'GET', credentials: 'same-origin' });
-              }
-              status = resp.status;
-            } catch (_e) {
-              status = 0;
-            }
-            checkedUrls.set(checkUrl, status);
-          }
-          if (status === 0 || status >= 400) {
-            brokenLinks.push({
-              selector: sel,
-              href: trimmed,
-              reason: status === 0 ? 'link request failed' : `link returned HTTP ${status}`,
-              status: status > 0 ? status : null,
-            });
+          if (!queuedUrls.has(checkUrl)) {
+            queuedUrls.add(checkUrl);
+            fetchQueue.push({ checkUrl, items: [{ sel, href: trimmed }] });
+          } else {
+            const entry = fetchQueue.find((q) => q.checkUrl === checkUrl);
+            if (entry) entry.items.push({ sel, href: trimmed });
           }
         }
       } catch (_e) {
@@ -261,6 +390,56 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
       }
     }
     if (brokenLinks.length >= MAX_FINDINGS) break;
+  }
+
+  if (fetchQueue.length > 0 && brokenLinks.length < MAX_FINDINGS) {
+    const budgetDeadline = Date.now() + LINK_BUDGET_MS;
+    const timedFetch = async (url, method) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), LINK_TIMEOUT_MS);
+      try {
+        return await fetch(url, { method, credentials: 'same-origin', signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < fetchQueue.length && Date.now() < budgetDeadline && brokenLinks.length < MAX_FINDINGS) {
+        const job = fetchQueue[cursor++];
+        let status = 0;
+        let timedOut = false;
+        try {
+          let resp = await timedFetch(job.checkUrl, 'HEAD');
+          if (resp.status === 405) {
+            resp = await timedFetch(job.checkUrl, 'GET');
+          }
+          status = resp.status;
+        } catch (err) {
+          timedOut = err && err.name === 'AbortError';
+          status = 0;
+        }
+        if (status === 0 || status >= 400) {
+          for (const item of job.items) {
+            if (brokenLinks.length >= MAX_FINDINGS) break;
+            brokenLinks.push({
+              selector: item.sel,
+              href: item.href,
+              reason: timedOut
+                ? 'link request timed out'
+                : status === 0
+                  ? 'link request failed'
+                  : `link returned HTTP ${status}`,
+              status: status > 0 ? status : null,
+            });
+          }
+        }
+      }
+    };
+    const workers = [];
+    const count = Math.min(LINK_CONCURRENCY, fetchQueue.length);
+    for (let i = 0; i < count; i++) workers.push(worker());
+    await Promise.all(workers);
   }
 
   // 4. WCAG AA contrast where foreground and solid background can be measured.
@@ -314,7 +493,7 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
   const contrastIssues = [];
   let contrastMeasuredCount = 0;
   for (const el of allEls) {
-    if (!isDisplayed(el)) continue;
+    if (!isDisplayed(el) || isVisuallyHidden(el) || isFocusRevealedSkipLink(el)) continue;
     const directText = Array.from(el.childNodes)
       .filter((n) => n.nodeType === 3)
       .map((n) => n.textContent || '')

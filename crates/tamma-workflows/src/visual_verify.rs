@@ -11,11 +11,14 @@
 //! - basic interactions named in the plan / acceptance criteria / test spec (`click`, `type`, `navigate`);
 //! - WCAG AA contrast where foreground and solid background colors can be measured.
 //!
-//! Screenshot artifacts are saved strictly under the workflow run's artifacts folder
+//! Screenshot files are saved strictly under the workflow run's artifacts folder
 //! (`<workflows_dir>/artifacts/<workflow_id>/visual-verify/`), never inside the project repo or
-//! worktree. Failing visual checks set `blocks_completion: true` and emit
-//! `WORKFLOW.VISUAL_VERIFY.COMPLETED` for the review step and the completion check.
+//! worktree. Findings carry severity (`blocking` / `warning`) and can be accepted by the reviewer
+//! or user; only unaccepted blocking findings block completion. Missing browser or missing app
+//! skips cleanly with `"Screen checks skipped: <reason>"` (never counted as a pass, never
+//! blocking completion).
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -26,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tamma_computer_use::browser::{BackendKind, BrowserBroker, PageVisualAudit};
+use tamma_computer_use::browser::{
+    backend::origin_of, BackendKind, BrowserBroker, HeadlessChromiumBackend, PageVisualAudit,
+};
 use tamma_computer_use::redact::{scrub_text, strip_url_credentials};
 use tamma_decide::StageKind;
 
@@ -245,7 +250,10 @@ pub fn plan_requests_visual_verify(
         "visual check",
         "ui test",
         "ui verification",
-        "screenshot",
+        "screenshot test",
+        "capture screenshot",
+        "take screenshot",
+        "take screenshots",
         "browser test",
         "layout check",
         "broken layout",
@@ -452,33 +460,41 @@ impl VisualChecks {
             && self.contrast.passed
     }
 
+    /// Skipped checks never count as passing (`passed: false`, `issue_count: 0`).
     fn skipped() -> Self {
-        let ok = CheckStatus {
-            passed: true,
+        let skipped = CheckStatus {
+            passed: false,
             issue_count: 0,
             measured_count: None,
             executed_count: None,
         };
         VisualChecks {
-            layout: ok.clone(),
-            console_errors: ok.clone(),
-            broken_links: ok.clone(),
-            broken_images: ok.clone(),
-            interactions: ok.clone(),
-            contrast: ok,
+            layout: skipped.clone(),
+            console_errors: skipped.clone(),
+            broken_links: skipped.clone(),
+            broken_images: skipped.clone(),
+            interactions: skipped.clone(),
+            contrast: skipped,
         }
     }
 }
 
-/// One short, non-secret visual finding.
+/// One short, non-secret visual finding with severity and reviewer/user acceptance state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualFinding {
+    #[serde(default)]
+    pub id: String,
     pub check: String,
+    /// `"blocking"` or `"warning"`. Only unaccepted `"blocking"` findings block completion.
     pub severity: String,
     pub message: String,
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by: Option<String>,
 }
 
-/// Metadata for one screenshot saved under the run's artifacts folder (outside the repo).
+/// Metadata for one screenshot saved outside the repo under the workflow's folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenshotArtifact {
     pub state: String,
@@ -494,12 +510,23 @@ pub struct ScreenshotArtifact {
 /// Structured result produced by the `visual_verify` workflow stage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualVerifyResult {
+    /// True only when checks actually ran and passed (never true when skipped).
     pub passed: bool,
     pub skipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
-    /// True whenever visual checks ran and failed; consumed by review and completion checks.
+    /// Short plain-English status line shown on the run (e.g. `"Screen checks skipped: ..."`).
+    #[serde(default)]
+    pub summary: String,
+    /// True whenever visual checks ran and left unaccepted blocking findings.
     pub blocks_completion: bool,
+    /// True when blocking findings were explicitly accepted by the reviewer or user.
+    #[serde(default)]
+    pub findings_accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_reason: Option<String>,
     /// Always `"tester"`, never a provider name.
     pub role: String,
     pub backend: String,
@@ -514,12 +541,17 @@ pub struct VisualVerifyResult {
 }
 
 impl VisualVerifyResult {
-    pub fn skipped_result(workflow_id: &str, reason: &str) -> Self {
+    /// Constructs a skipped result that never counts as a pass and never blocks completion.
+    pub fn skipped_result(workflow_id: &str, code: &str, human_reason: &str) -> Self {
         VisualVerifyResult {
-            passed: true,
+            passed: false,
             skipped: true,
-            skip_reason: Some(reason.to_owned()),
+            skip_reason: Some(code.to_owned()),
+            summary: format!("Screen checks skipped: {human_reason}"),
             blocks_completion: false,
+            findings_accepted: false,
+            accepted_by: None,
+            accepted_reason: None,
             role: VISUAL_VERIFY_ROLE.to_owned(),
             backend: BackendKind::HeadlessChromium.as_str().to_owned(),
             headless: true,
@@ -532,15 +564,132 @@ impl VisualVerifyResult {
         }
     }
 
+    pub fn has_unaccepted_blocking(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|f| f.severity == "blocking" && !f.accepted)
+    }
+
     pub fn event_status(&self) -> &'static str {
         if self.skipped {
             "skipped"
-        } else if self.passed {
+        } else if self.passed || !self.blocks_completion {
             "passed"
         } else {
             "failed"
         }
     }
+}
+
+/// Applies reviewer or user acceptance to visual findings, updating `blocks_completion` so only
+/// unaccepted blocking findings stop completion.
+pub fn apply_finding_acceptance(
+    result: &mut VisualVerifyResult,
+    accepted_ids: Option<&[String]>,
+    accept_all: bool,
+    by: &str,
+    reason: Option<&str>,
+) -> bool {
+    let mut changed = false;
+    for f in &mut result.findings {
+        let matches = accept_all
+            || accepted_ids
+                .is_some_and(|ids| ids.iter().any(|id| id == &f.id || id == "all" || id == "*"));
+        if matches && !f.accepted {
+            f.accepted = true;
+            f.accepted_by = Some(by.to_owned());
+            changed = true;
+        }
+    }
+    if changed || accept_all {
+        let still_blocking = !result.skipped && result.has_unaccepted_blocking();
+        result.blocks_completion = still_blocking;
+        if !still_blocking && !result.findings.is_empty() {
+            result.findings_accepted = true;
+            result.accepted_by = Some(by.to_owned());
+            if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+                result.accepted_reason = Some(r.to_owned());
+            }
+            result.summary = format!("Screen check findings accepted by {by}.");
+        }
+    }
+    changed
+}
+
+/// Inspects a `diff_review` document for explicit reviewer acceptance of visual findings.
+///
+/// Works strictly within the closed `Review` document schema (`subject`, `verdict`, `summary`,
+/// `issues`):
+/// - In `summary`: `accept-visual-findings: all` or `accept-visual-findings: vf-1, vf-2`
+/// - In `issues`: an entry whose `id` matches a visual finding ID (`vf-N`) with non-blocking
+///   severity (`minor` / `nit`) and `proposedAction` mentioning `accept`, `allow`, or `intentional`.
+pub fn accept_findings_from_review(result: &mut VisualVerifyResult, review: &Value) -> bool {
+    let mut accept_all = review["visual_findings_accepted"] == true
+        || review["accepted_visual_findings"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    let mut ids: Vec<String> = review["accepted_visual_findings"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(summary) = review["summary"].as_str() {
+        static ACCEPT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)accept-visual-findings\s*:\s*([a-z0-9_,\-\s*]+)")
+                .expect("accept-visual-findings regex compiles")
+        });
+        for cap in ACCEPT_RE.captures_iter(summary) {
+            for token in cap[1].split([',', ' ', '\t']) {
+                let t = token.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.eq_ignore_ascii_case("all") || t == "*" {
+                    accept_all = true;
+                } else if t.starts_with("vf-") || t.starts_with("VF-") {
+                    ids.push(t.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    if let Some(issues) = review["issues"].as_array() {
+        for item in issues {
+            let sev = item["severity"].as_str().unwrap_or_default();
+            let id = item["id"].as_str().unwrap_or_default();
+            let action = item["proposedAction"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let is_non_blocking = matches!(sev, "minor" | "nit");
+            let accepts = action.contains("accept")
+                || action.contains("allow")
+                || action.contains("intentional")
+                || action.contains("ignore");
+            if is_non_blocking && accepts && !id.is_empty() {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+
+    if !accept_all && ids.is_empty() {
+        return false;
+    }
+    let reason = review["visual_findings_reason"]
+        .as_str()
+        .or_else(|| review["summary"].as_str());
+    apply_finding_acceptance(
+        result,
+        (!ids.is_empty()).then_some(ids.as_slice()),
+        accept_all,
+        "diff_review",
+        reason,
+    )
 }
 
 /// Relative artifacts directory inside `TAMMA_HOME/workflows` for one workflow run.
@@ -552,18 +701,27 @@ pub fn artifacts_rel_dir(workflow_id: &str) -> String {
 pub fn format_review_brief(result: &VisualVerifyResult) -> String {
     if result.skipped {
         return format!(
-            "Visual UI verification (role: {}): skipped ({}).",
+            "Visual UI verification (role: {}): {}",
             result.role,
-            result.skip_reason.as_deref().unwrap_or("not applicable")
+            if result.summary.is_empty() {
+                format!(
+                    "Screen checks skipped: {}",
+                    result.skip_reason.as_deref().unwrap_or("not applicable")
+                )
+            } else {
+                result.summary.clone()
+            }
         );
     }
     let verdict = if result.passed {
         "PASSED"
+    } else if !result.blocks_completion {
+        "ACCEPTED (findings accepted)"
     } else {
-        "FAILED (blocks completion)"
+        "FAILED (blocking findings — blocks completion unless fixed or explicitly accepted)"
     };
     let mut lines = vec![format!(
-        "Visual UI verification (role: {}, headless {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
+        "Visual UI verification (role: {}, background {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
         result.role,
         result.backend,
         verdict,
@@ -575,8 +733,18 @@ pub fn format_review_brief(result: &VisualVerifyResult) -> String {
         if result.checks.contrast.passed { "pass" } else { "fail" },
         result.screenshots.len(),
     )];
-    for f in result.findings.iter().take(10) {
-        lines.push(format!("- [{}] {}", f.check, f.message));
+    for f in result.findings.iter().take(12) {
+        let state = if f.accepted { " accepted" } else { "" };
+        lines.push(format!(
+            "- [{}][{}{}] ({}) {}",
+            f.id, f.severity, state, f.check, f.message
+        ));
+    }
+    if result.blocks_completion {
+        lines.push(
+            "If these visual findings are intentional or acceptable, include `accept-visual-findings: all` (or specific IDs like `accept-visual-findings: vf-1`) in your review summary, or downgrade them as minor/nit issues with proposedAction `accept`; otherwise request changes to fix them."
+                .to_owned(),
+        );
     }
     if !result.screenshots.is_empty() {
         let refs: Vec<&str> = result
@@ -584,52 +752,132 @@ pub fn format_review_brief(result: &VisualVerifyResult) -> String {
             .iter()
             .map(|s| s.artifact_rel_path.as_str())
             .collect();
-        lines.push(format!("Screenshot artifacts: {}", refs.join(", ")));
+        lines.push(format!("Saved screenshots: {}", refs.join(", ")));
     }
     lines.join("\n")
 }
 
-/// Returns a structured completion-blocker descriptor when visual verification failed.
+/// Returns a structured completion-blocker descriptor when visual verification has unaccepted
+/// blocking findings.
 pub fn completion_blocker(wf: &WorkflowRow) -> Option<Value> {
     let out = wf.outputs.get("visual_verify")?;
+    if out["skipped"].as_bool() == Some(true) {
+        return None;
+    }
     if out["blocks_completion"].as_bool() != Some(true) {
         return None;
     }
-    let findings = out["findings"]
+    let blocking_findings: Vec<&str> = out["findings"]
         .as_array()
         .map(|a| {
             a.iter()
+                .filter(|f| {
+                    f["accepted"].as_bool() != Some(true)
+                        && f["severity"].as_str().unwrap_or("blocking") != "warning"
+                })
                 .filter_map(|f| f["message"].as_str())
-                .take(5)
-                .collect::<Vec<_>>()
+                .collect()
         })
         .unwrap_or_default();
-    let reason = if findings.is_empty() {
-        "Visual UI checks failed.".to_owned()
+    if out["findings"].as_array().is_some_and(|a| !a.is_empty()) && blocking_findings.is_empty() {
+        return None;
+    }
+    let preview: Vec<&str> = blocking_findings.iter().copied().take(5).collect();
+    let reason = if preview.is_empty() {
+        "App screen checks found blocking problems.".to_owned()
     } else {
-        format!("Visual UI checks failed: {}", findings.join("; "))
+        format!(
+            "App screen checks found blocking problems: {}",
+            preview.join("; ")
+        )
     };
     Some(json!({
         "kind": "visual_verify",
         "stage_id": "visual_verify",
         "role": out["role"].as_str().unwrap_or(VISUAL_VERIFY_ROLE),
         "blocks_completion": true,
-        "finding_count": out["findings"].as_array().map_or(0, Vec::len),
+        "finding_count": blocking_findings.len(),
         "reason": reason,
     }))
 }
 
-/// True when the workflow's visual UI check failed and blocks completion ("done").
+/// True when the workflow's visual UI check failed with unaccepted blocking findings.
 pub fn blocks_completion(wf: &WorkflowRow) -> bool {
     completion_blocker(wf).is_some()
 }
 
+/// RAII guard for a spawned `preview_command` dev server in its own process group.
+///
+/// Guarantees that the launcher AND all descendant server processes (e.g. vite/next spawned by
+/// `npm run dev` / `pnpm dev`) are terminated on timeout, error, or stage exit.
+#[derive(Debug)]
+pub struct PreviewProcessGuard {
+    child: Child,
+    pid: u32,
+}
+
+impl PreviewProcessGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        PreviewProcessGuard { child, pid }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn wait_briefly(&mut self, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn terminate_group(&mut self) {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{killpg, Signal};
+            use nix::unistd::Pid;
+            if let Ok(pgid) = i32::try_from(self.pid) {
+                if pgid > 0 {
+                    let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
+                    let _ = self.wait_briefly(Duration::from_millis(400));
+                    let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let pid_s = self.pid.to_string();
+            let _ = Command::new("taskkill")
+                .args(["/PID", pid_s.as_str(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PreviewProcessGuard {
+    fn drop(&mut self) {
+        self.terminate_group();
+    }
+}
+
 /// Guard that stops a spawned preview server or in-process static loopback server on drop.
-enum AppUnderTest {
+#[derive(Debug)]
+pub enum AppUnderTest {
     ExternalUrl,
-    PreviewProcess {
-        child: Child,
-    },
+    PreviewProcess(PreviewProcessGuard),
     StaticServer {
         stop: Arc<AtomicBool>,
         addr: std::net::SocketAddr,
@@ -639,18 +887,11 @@ enum AppUnderTest {
 
 impl Drop for AppUnderTest {
     fn drop(&mut self) {
-        match self {
-            AppUnderTest::ExternalUrl => {}
-            AppUnderTest::PreviewProcess { child } => {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            AppUnderTest::StaticServer { stop, addr, handle } => {
-                stop.store(true, Ordering::SeqCst);
-                let _ = TcpStream::connect_timeout(addr, Duration::from_millis(100));
-                if let Some(h) = handle.take() {
-                    let _ = h.join();
-                }
+        if let AppUnderTest::StaticServer { stop, addr, handle } = self {
+            stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect_timeout(addr, Duration::from_millis(100));
+            if let Some(h) = handle.take() {
+                let _ = h.join();
             }
         }
     }
@@ -674,7 +915,7 @@ pub fn ensure_safe_artifacts_dir(
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     "VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO",
-                    "visual verification artifacts must be written outside the project repository",
+                    "visual verification screenshots must be written outside the project repository",
                 ));
             }
         }
@@ -682,10 +923,156 @@ pub fn ensure_safe_artifacts_dir(
     Ok(canon_dir)
 }
 
+/// Returns true when `url` targets a loopback address (`127.0.0.1`, `localhost`, `[::1]`).
+pub fn is_loopback_url(url: &str) -> bool {
+    let origin = origin_of(url).to_ascii_lowercase();
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        rest.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn find_static_index_dir(inspect_root: Option<&Path>) -> Option<PathBuf> {
+    let root = inspect_root?;
+    [
+        root.to_path_buf(),
+        root.join("dist"),
+        root.join("build"),
+        root.join("public"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.join("index.html").is_file())
+}
+
+fn describe_interactions_for_gate(interactions: &[VisualInteraction]) -> String {
+    if interactions.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = interactions
+        .iter()
+        .take(6)
+        .map(|s| match s.kind {
+            InteractionKind::Click => format!("click {:?}", s.target),
+            InteractionKind::Type => format!("type into {:?}", s.target),
+            InteractionKind::Navigate => format!("open {:?}", strip_url_credentials(&s.target)),
+        })
+        .collect();
+    let suffix = if interactions.len() > 6 {
+        format!(" (+{} more)", interactions.len() - 6)
+    } else {
+        String::new()
+    };
+    format!(" Planned steps: {}{suffix}.", items.join(", "))
+}
+
+enum HeadlessBrokerHandle<'a> {
+    Borrowed(&'a BrowserBroker),
+    Owned(Box<tamma_computer_use::NativeRuntime>),
+}
+
+impl HeadlessBrokerHandle<'_> {
+    fn broker(&self) -> &BrowserBroker {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(rt) => &rt.browser,
+        }
+    }
+}
+
 impl Workflows {
-    /// Absolute path on disk to a workflow run's visual-verification artifacts directory.
+    /// Absolute path on disk to a workflow run's visual-verification screenshots directory.
     pub fn visual_verify_artifacts_dir(&self, workflow_id: &str) -> PathBuf {
         self.cfg.dir.join(artifacts_rel_dir(workflow_id))
+    }
+
+    /// Resolves the governed headless browser broker for visual verification.
+    ///
+    /// Uses an injected headless backend from `ports.native` when tests configure one, and
+    /// otherwise opens a dedicated headless runtime with `HeadlessChromiumBackend::auto()` so
+    /// generic `browser.*` RPC callers cannot bypass workflow governance.
+    fn resolve_headless_broker(&self) -> Result<HeadlessBrokerHandle<'_>> {
+        if let Some(rt) = self.cfg.ports.native.as_ref() {
+            let caps = rt
+                .browser
+                .backend_capabilities(BackendKind::HeadlessChromium);
+            let explicitly_configured_unavailable = caps
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no Chromium-based browser binary"));
+            if caps.available || explicitly_configured_unavailable {
+                return Ok(HeadlessBrokerHandle::Borrowed(&rt.browser));
+            }
+        }
+        let native_root = self.cfg.dir.join("native-headless");
+        let mut cfg = tamma_computer_use::RuntimeConfig::new(native_root);
+        cfg.backends.browser = vec![Arc::new(HeadlessChromiumBackend::auto())];
+        let rt = tamma_computer_use::NativeRuntime::open(cfg, tamma_computer_use::memory_sink().0)
+            .map_err(|e| WorkflowError::internal(format!("background browser runtime: {e}")))?;
+        Ok(HeadlessBrokerHandle::Owned(Box::new(rt)))
+    }
+
+    /// Allows the user to explicitly accept visual findings on a workflow run, clearing
+    /// `blocks_completion` once every blocking finding has been accepted.
+    pub fn accept_visual_findings(&self, params: Value, principal: &str) -> Result<Value> {
+        let workflow_id = params["workflow_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| WorkflowError::invalid("`workflow_id` is required"))?;
+        let accept_all = params["accept_all"] == true
+            || params["finding_ids"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+        let finding_ids: Option<Vec<String>> = params["finding_ids"].as_array().map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+        let reason = params["reason"].as_str();
+        let by = if principal.trim().is_empty() {
+            "user"
+        } else {
+            principal
+        };
+
+        let updated = self.tx(|tx| {
+            let wf = crate::engine::load_workflow(tx, workflow_id)?;
+            let Some(raw) = wf.outputs.get("visual_verify") else {
+                return Err(WorkflowError::not_found(
+                    "no visual verification result on this workflow",
+                ));
+            };
+            let mut result: VisualVerifyResult = serde_json::from_value(raw.clone())?;
+            apply_finding_acceptance(
+                &mut result,
+                finding_ids.as_deref(),
+                accept_all || finding_ids.is_none(),
+                by,
+                reason,
+            );
+            let mut outputs = wf.outputs.clone();
+            let val = serde_json::to_value(&result)?;
+            outputs.insert("visual_verify".to_owned(), val.clone());
+            let now = self.now();
+            tx.execute(
+                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                rusqlite::params![workflow_id, serde_json::to_string(&outputs)?, now],
+            )?;
+            emit_visual_verify_event(tx, &wf, "visual_verify", &result)?;
+            Ok(val)
+        })?;
+        Ok(json!({
+            "workflow_id": workflow_id,
+            "visual_verify": updated,
+        }))
     }
 
     /// Evaluates one browser automation action through the shared [`DecisionModule`] and emits
@@ -759,8 +1146,11 @@ impl Workflows {
     ) -> Result<crate::engine::Step> {
         let mode = VisualVerifyMode::parse_value(&wf.params["visual_verify"]);
         if mode == VisualVerifyMode::Disabled {
-            let skipped =
-                VisualVerifyResult::skipped_result(&wf.workflow_id, "disabled_by_project_config");
+            let skipped = VisualVerifyResult::skipped_result(
+                &wf.workflow_id,
+                "disabled_by_project_config",
+                "turned off in project settings.",
+            );
             return self.finish_visual_verify(wf, stage_id, skipped);
         }
 
@@ -822,17 +1212,105 @@ impl Workflows {
         };
 
         if !should_run {
-            let skipped = VisualVerifyResult::skipped_result(&wf.workflow_id, "no_ui_detected");
+            let skipped = VisualVerifyResult::skipped_result(
+                &wf.workflow_id,
+                "no_ui_detected",
+                "no web or desktop interface detected.",
+            );
             return self.finish_visual_verify(wf, stage_id, skipped);
         }
 
+        // Skip cleanly if there is no app URL, preview command, or static page to open.
+        let static_dir = find_static_index_dir(inspect_root);
+        if preview_url.is_none() && preview_command.is_none() && static_dir.is_none() {
+            let skipped = VisualVerifyResult::skipped_result(
+                &wf.workflow_id,
+                "no_app_to_test",
+                "no preview URL, preview command, or built page found to open.",
+            );
+            return self.finish_visual_verify(wf, stage_id, skipped);
+        }
+
+        // Skip cleanly if no compatible Chromium browser is available on this host.
+        let broker_handle = self.resolve_headless_broker()?;
+        let broker = broker_handle.broker();
+        if !broker
+            .backend_capabilities(BackendKind::HeadlessChromium)
+            .available
+        {
+            let skipped = VisualVerifyResult::skipped_result(
+                &wf.workflow_id,
+                "headless_browser_unavailable",
+                "no compatible background browser found on this machine.",
+            );
+            return self.finish_visual_verify(wf, stage_id, skipped);
+        }
+
+        let interactions = extract_interactions(&wf.params, &plan, test_spec.as_ref());
+
+        // Build transparent approval prompt stating target URL, preview command, and interactions.
+        let target_desc = match (&preview_url, &preview_command) {
+            (Some(u), Some(cmd)) => format!(
+                "Starts `{}` and opens {}",
+                cmd.first().map(String::as_str).unwrap_or("preview"),
+                strip_url_credentials(u)
+            ),
+            (Some(u), None) => format!("Opens {}", strip_url_credentials(u)),
+            (None, Some(cmd)) => format!(
+                "Starts `{}` and opens its local preview URL",
+                cmd.first().map(String::as_str).unwrap_or("preview")
+            ),
+            (None, None) => "Serves the project's local HTML page on loopback".to_owned(),
+        };
+        let gate_summary = format!(
+            "{target_desc} in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.{}",
+            describe_interactions_for_gate(&interactions)
+        );
+        let gate_subject = json!({
+            "kind": "action",
+            "id": stage_id,
+            "action_key": ACTION_VISUAL_VERIFY,
+            "target_url": preview_url.as_deref().map(strip_url_credentials),
+            "preview_command": preview_command.as_ref().and_then(|c| c.first()).cloned(),
+            "interactions": interactions.iter().map(|i| json!({
+                "kind": i.kind,
+                "target": match i.kind {
+                    InteractionKind::Navigate => strip_url_credentials(&i.target),
+                    _ => i.target.clone(),
+                },
+            })).collect::<Vec<_>>(),
+        });
+
+        let has_mutating_interactions = interactions
+            .iter()
+            .any(|i| matches!(i.kind, InteractionKind::Click | InteractionKind::Type));
+        let remote_target = preview_url.as_deref().is_some_and(|u| !is_loopback_url(u));
+        let allow_remote_interactions =
+            wf.params["visual_verify"]["allow_remote_interactions"] == true;
+        let force_human_gate =
+            remote_target && has_mutating_interactions && !allow_remote_interactions;
+
         // Governance gate for the visual verify step (provisional browser automation level).
-        if let Some(step) = self.action_gate(
-            wf,
-            stage_id,
-            ACTION_VISUAL_VERIFY,
-            "Check the app's screens in a headless browser?",
-        )? {
+        let gate_step = if force_human_gate {
+            self.action_gate_human_required(
+                wf,
+                stage_id,
+                ACTION_VISUAL_VERIFY,
+                "Check a remote URL and interact with its page?",
+                &gate_summary,
+                gate_subject,
+            )?
+        } else {
+            self.action_gate_with_details(
+                wf,
+                stage_id,
+                ACTION_VISUAL_VERIFY,
+                "Check the app's screens automatically?",
+                &gate_summary,
+                gate_subject,
+            )?
+        };
+        if let Some(step) = gate_step {
             return Ok(step);
         }
         let stage_approved_by_user = self.read(|c| {
@@ -850,6 +1328,66 @@ impl Workflows {
                 .is_some_and(|r| r["decision"] == "accept"))
         })?;
 
+        // Check cross-origin navigation steps BEFORE launching any dev server or browser.
+        // Any navigation to an origin other than the preview origin needs its own human approval
+        // stating the exact URL.
+        let allowed_origins: HashSet<String> = wf.params["visual_verify"]["allowed_origins"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).map(origin_of).collect())
+            .unwrap_or_default();
+        let known_preview_origin = preview_url.as_deref().map(origin_of);
+        let mut approved_cross_origins: HashSet<String> = allowed_origins;
+        let mut declined_cross_origins: HashSet<String> = HashSet::new();
+
+        for (idx, step) in interactions.iter().enumerate() {
+            if step.kind != InteractionKind::Navigate {
+                continue;
+            }
+            let trimmed = step.target.trim();
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                continue;
+            }
+            let nav_origin = origin_of(trimmed);
+            if known_preview_origin.as_deref() == Some(nav_origin.as_str())
+                || approved_cross_origins.contains(&nav_origin)
+            {
+                continue;
+            }
+            let clean_url = strip_url_credentials(trimmed);
+            let origin_stage = format!("{stage_id}:origin-{idx}");
+            let title = format!("Allow opening {clean_url} during screen checks?");
+            let summary = format!(
+                "A planned screen check wants to open {clean_url}, which is on a different origin ({nav_origin}) from the app preview. Approve only if you expect tests to visit this URL."
+            );
+            let subject = json!({
+                "kind": "action",
+                "id": origin_stage,
+                "action_key": ACTION_BROWSER_OPEN,
+                "url": clean_url,
+                "origin": nav_origin,
+                "cross_origin": true,
+            });
+            match self.action_gate_human_required(
+                wf,
+                &origin_stage,
+                ACTION_BROWSER_OPEN,
+                &title,
+                &summary,
+                subject,
+            )? {
+                Some(crate::engine::Step::Waiting { bookmark_id, kind }) => {
+                    return Ok(crate::engine::Step::Waiting { bookmark_id, kind });
+                }
+                Some(crate::engine::Step::Rejected { .. }) => {
+                    declined_cross_origins.insert(nav_origin);
+                }
+                Some(other) => return Ok(other),
+                None => {
+                    approved_cross_origins.insert(nav_origin);
+                }
+            }
+        }
+
         let artifacts_dir = ensure_safe_artifacts_dir(
             &self.cfg.dir,
             &wf.workflow_id,
@@ -857,33 +1395,23 @@ impl Workflows {
             worktree_path.as_deref(),
         )?;
 
-        let interactions = extract_interactions(&wf.params, &plan, test_spec.as_ref());
-
         // Start or locate the app under test.
         let (target_url, _app_guard) =
-            match resolve_app_under_test(preview_url, preview_command, inspect_root) {
+            match resolve_app_under_test(preview_url, preview_command, inspect_root, static_dir) {
                 Ok(pair) => pair,
-                Err(reason) => {
+                Err(AppResolveError::NoApp(reason)) => {
+                    let skipped = VisualVerifyResult::skipped_result(
+                        &wf.workflow_id,
+                        "no_app_to_test",
+                        &reason,
+                    );
+                    return self.finish_visual_verify(wf, stage_id, skipped);
+                }
+                Err(AppResolveError::StartFailed(reason)) => {
                     let result = failed_setup_result(&wf.workflow_id, &reason);
                     return self.finish_visual_verify(wf, stage_id, result);
                 }
             };
-
-        // Obtain the headless browser broker (daemon's NativeRuntime, or a local headless runtime
-        // rooted under workflows state dir, never inside the repo).
-        let owned_runtime;
-        let broker: &BrowserBroker = if let Some(rt) = self.cfg.ports.native.as_ref() {
-            &rt.browser
-        } else {
-            let native_root = self.cfg.dir.join("native-headless");
-            let cfg = tamma_computer_use::RuntimeConfig::new(native_root);
-            owned_runtime = tamma_computer_use::NativeRuntime::open(
-                cfg,
-                tamma_computer_use::memory_sink().0,
-            )
-            .map_err(|e| WorkflowError::internal(format!("headless browser runtime: {e}")))?;
-            &owned_runtime.browser
-        };
 
         let result = self.execute_headless_checks(
             wf,
@@ -891,6 +1419,8 @@ impl Workflows {
             broker,
             &target_url,
             &interactions,
+            &approved_cross_origins,
+            &declined_cross_origins,
             &artifacts_dir,
             stage_approved_by_user,
         )?;
@@ -905,6 +1435,8 @@ impl Workflows {
         broker: &BrowserBroker,
         target_url: &str,
         interactions: &[VisualInteraction],
+        approved_cross_origins: &HashSet<String>,
+        declined_cross_origins: &HashSet<String>,
         artifacts_dir: &Path,
         stage_approved_by_user: bool,
     ) -> Result<VisualVerifyResult> {
@@ -918,9 +1450,16 @@ impl Workflows {
         let session = match broker.open_headless_session(&thread_id, Some(target_url.to_owned())) {
             Ok(s) => s,
             Err(e) => {
+                if e.message.contains("no Chromium-based browser binary") {
+                    return Ok(VisualVerifyResult::skipped_result(
+                        &wf.workflow_id,
+                        "headless_browser_unavailable",
+                        "no compatible background browser found on this machine.",
+                    ));
+                }
                 return Ok(failed_setup_result(
                     &wf.workflow_id,
-                    &format!("headless browser session failed: {e}"),
+                    &format!("could not open the app in the background browser: {e}"),
                 ));
             }
         };
@@ -943,7 +1482,7 @@ impl Workflows {
         let mut screenshots = Vec::new();
         let mut findings = Vec::new();
 
-        // 2. Capture initial screenshot.
+        // 2. Capture initial screenshot (record warning finding if capture/save fails).
         self.audit_browser_action(
             wf,
             stage_id,
@@ -951,7 +1490,7 @@ impl Workflows {
             stage_approved_by_user,
         )?;
         governed_actions.push(ACTION_BROWSER_SCREENSHOT.to_owned());
-        if let Ok(shot) = capture_and_save(
+        match capture_and_save(
             broker,
             &thread_id,
             &session.session_id,
@@ -960,19 +1499,44 @@ impl Workflows {
             1,
             "initial",
         ) {
-            screenshots.push(shot);
+            Ok(shot) => screenshots.push(shot),
+            Err(err) => {
+                push_finding(
+                    &mut findings,
+                    "screenshots",
+                    "warning",
+                    format!("[initial] could not save screenshot: {}", err.message),
+                );
+            }
         }
 
         // 3. Initial DOM/layout/links/images/contrast audit + console errors.
-        let initial_audit = broker
-            .visual_audit(&thread_id, &session.session_id)
-            .map_err(|e| WorkflowError::internal(format!("visual audit failed: {e}")))?;
-        let mut layout_issues = initial_audit.layout_issues.len();
-        let mut broken_images = initial_audit.broken_images.len();
-        let mut broken_links = initial_audit.broken_links.len();
-        let mut contrast_issues = initial_audit.contrast_issues.len();
-        let mut contrast_measured = initial_audit.contrast_measured_count;
-        collect_audit_findings(&initial_audit, "initial", &mut findings);
+        let mut layout_issues = 0usize;
+        let mut broken_images = 0usize;
+        let mut broken_links = 0usize;
+        let mut contrast_issues = 0usize;
+        let mut contrast_measured = 0u32;
+        let mut interaction_failures = 0usize;
+
+        match broker.visual_audit(&thread_id, &session.session_id) {
+            Ok(initial_audit) => {
+                layout_issues += initial_audit.layout_issues.len();
+                broken_images += initial_audit.broken_images.len();
+                broken_links += initial_audit.broken_links.len();
+                contrast_issues += initial_audit.contrast_issues.len();
+                contrast_measured = contrast_measured.max(initial_audit.contrast_measured_count);
+                collect_audit_findings(&initial_audit, "initial", &mut findings);
+            }
+            Err(err) => {
+                interaction_failures += 1;
+                push_finding(
+                    &mut findings,
+                    "audit",
+                    "blocking",
+                    format!("[initial] screen audit failed: {}", err.message),
+                );
+            }
+        }
 
         let mut seen_console_errors = 0usize;
         let mut console_errors = collect_console_errors(
@@ -985,7 +1549,7 @@ impl Workflows {
         );
 
         // 4. Execute basic interactions named in the plan / acceptance criteria.
-        let mut interaction_failures = 0usize;
+        let preview_origin = origin_of(target_url);
         let mut interactions_executed = 0usize;
         let mut shot_index = 2usize;
 
@@ -1018,27 +1582,45 @@ impl Workflows {
                     )
                 });
 
-            let step_res =
-                match step.kind {
-                    InteractionKind::Navigate => {
-                        let nav_url = resolve_interaction_url(target_url, &step.target);
-                        seen_console_errors = 0;
-                        broker
-                            .navigate(&thread_id, &session.session_id, &nav_url)
-                            .map(|_| ())
+            let step_res = match step.kind {
+                InteractionKind::Navigate => {
+                    match resolve_interaction_url(target_url, &step.target) {
+                        Err(reason) => Err(tamma_computer_use::CuError::invalid(reason)),
+                        Ok(nav_url) => {
+                            let nav_origin = origin_of(&nav_url);
+                            let origin_allowed = nav_origin == preview_origin
+                                || (approved_cross_origins.contains(&nav_origin)
+                                    && !declined_cross_origins.contains(&nav_origin));
+                            if !origin_allowed {
+                                Err(tamma_computer_use::CuError::forbidden(
+                                    tamma_computer_use::codes::CONSENT_REQUIRED,
+                                    format!(
+                                        "navigation to {} blocked: origin {nav_origin} differs from preview origin {preview_origin}",
+                                        strip_url_credentials(&nav_url)
+                                    ),
+                                ))
+                            } else {
+                                seen_console_errors = 0;
+                                broker
+                                    .navigate(&thread_id, &session.session_id, &nav_url)
+                                    .map(|_| ())
+                            }
+                        }
                     }
-                    InteractionKind::Click => broker
-                        .snapshot(&thread_id, &session.session_id)
-                        .and_then(|snap| match find_node_ref(&snap, &step.target, false) {
-                            Some(r) => broker
-                                .click(&thread_id, &session.session_id, &r)
-                                .map(|_| ()),
-                            None => Err(tamma_computer_use::CuError::not_found(format!(
-                                "no element matching {:?}",
-                                step.target
-                            ))),
-                        }),
-                    InteractionKind::Type => broker
+                }
+                InteractionKind::Click => broker
+                    .snapshot(&thread_id, &session.session_id)
+                    .and_then(|snap| match find_node_ref(&snap, &step.target, false) {
+                        Some(r) => broker
+                            .click(&thread_id, &session.session_id, &r)
+                            .map(|_| ()),
+                        None => Err(tamma_computer_use::CuError::not_found(format!(
+                            "no element matching {:?}",
+                            step.target
+                        ))),
+                    }),
+                InteractionKind::Type => {
+                    broker
                         .snapshot(&thread_id, &session.session_id)
                         .and_then(|snap| match find_node_ref(&snap, &step.target, true) {
                             Some(r) => broker
@@ -1053,15 +1635,16 @@ impl Workflows {
                                 "no input matching {:?}",
                                 step.target
                             ))),
-                        }),
-                };
+                        })
+                }
+            };
 
             if let Err(err) = step_res {
                 interaction_failures += 1;
                 push_finding(
                     &mut findings,
                     "interactions",
-                    "error",
+                    "blocking",
                     format!("{state_name}: {}", scrub_text(&err.message)),
                 );
             } else if let Some(expected) = step.expect_text.as_deref().filter(|s| !s.is_empty()) {
@@ -1079,7 +1662,7 @@ impl Workflows {
                     push_finding(
                         &mut findings,
                         "interactions",
-                        "error",
+                        "blocking",
                         format!(
                             "{state_name}: expected text {:?} not found after interaction",
                             expected.chars().take(64).collect::<String>()
@@ -1095,7 +1678,7 @@ impl Workflows {
                 ACTION_BROWSER_SCREENSHOT,
                 stage_approved_by_user,
             )?;
-            if let Ok(shot) = capture_and_save(
+            match capture_and_save(
                 broker,
                 &thread_id,
                 &session.session_id,
@@ -1104,16 +1687,37 @@ impl Workflows {
                 shot_index,
                 &state_name,
             ) {
-                screenshots.push(shot);
-                shot_index += 1;
+                Ok(shot) => {
+                    screenshots.push(shot);
+                    shot_index += 1;
+                }
+                Err(err) => {
+                    push_finding(
+                        &mut findings,
+                        "screenshots",
+                        "warning",
+                        format!("[{state_name}] could not save screenshot: {}", err.message),
+                    );
+                }
             }
-            if let Ok(audit) = broker.visual_audit(&thread_id, &session.session_id) {
-                layout_issues += audit.layout_issues.len();
-                broken_images += audit.broken_images.len();
-                broken_links += audit.broken_links.len();
-                contrast_issues += audit.contrast_issues.len();
-                contrast_measured = contrast_measured.max(audit.contrast_measured_count);
-                collect_audit_findings(&audit, &state_name, &mut findings);
+            match broker.visual_audit(&thread_id, &session.session_id) {
+                Ok(audit) => {
+                    layout_issues += audit.layout_issues.len();
+                    broken_images += audit.broken_images.len();
+                    broken_links += audit.broken_links.len();
+                    contrast_issues += audit.contrast_issues.len();
+                    contrast_measured = contrast_measured.max(audit.contrast_measured_count);
+                    collect_audit_findings(&audit, &state_name, &mut findings);
+                }
+                Err(err) => {
+                    interaction_failures += 1;
+                    push_finding(
+                        &mut findings,
+                        "audit",
+                        "blocking",
+                        format!("[{state_name}] screen audit failed: {}", err.message),
+                    );
+                }
             }
             console_errors += collect_console_errors(
                 broker,
@@ -1163,13 +1767,31 @@ impl Workflows {
                 executed_count: None,
             },
         };
-        let passed = checks.all_passed();
+        let has_blocking = findings
+            .iter()
+            .any(|f| f.severity == "blocking" && !f.accepted);
+        let passed = checks.all_passed() && !has_blocking;
+        let blocking_count = findings
+            .iter()
+            .filter(|f| f.severity == "blocking" && !f.accepted)
+            .count();
+        let summary = if passed {
+            "App screens passed visual checks.".to_owned()
+        } else if blocking_count == 1 {
+            "App screen checks found 1 problem.".to_owned()
+        } else {
+            format!("App screen checks found {blocking_count} problems.")
+        };
 
         Ok(VisualVerifyResult {
             passed,
             skipped: false,
             skip_reason: None,
-            blocks_completion: !passed,
+            summary,
+            blocks_completion: has_blocking,
+            findings_accepted: false,
+            accepted_by: None,
+            accepted_reason: None,
             role: VISUAL_VERIFY_ROLE.to_owned(),
             backend: session.backend.as_str().to_owned(),
             headless: session.capabilities.headless && session.backend.is_headless(),
@@ -1189,37 +1811,7 @@ impl Workflows {
         result: VisualVerifyResult,
     ) -> Result<crate::engine::Step> {
         let output = serde_json::to_value(&result)?;
-        self.tx(|tx| {
-            crate::events::ev(
-                EVENT_VISUAL_VERIFY_COMPLETED,
-                json!({
-                    "workflow_id": wf.workflow_id,
-                    "project_id": wf.project_id,
-                    "issue_id": wf.issue_id,
-                    "stage_id": stage_id,
-                    "role": result.role,
-                    "status": result.event_status(),
-                    "passed": result.passed,
-                    "skipped": result.skipped,
-                    "skip_reason": result.skip_reason,
-                    "blocks_completion": result.blocks_completion,
-                    "headless": result.headless,
-                    "backend": result.backend,
-                    "checks": result.checks,
-                    "finding_count": result.findings.len(),
-                    "findings": result.findings,
-                    "screenshot_count": result.screenshots.len(),
-                    "screenshots": result.screenshots,
-                    "artifacts_dir_rel": result.artifacts_dir_rel,
-                    "governed_actions": result.governed_actions,
-                }),
-            )
-            .tag("workflowId", &wf.workflow_id)
-            .tag("issueId", &wf.issue_id)
-            .tag("projectId", &wf.project_id)
-            .emit(tx)
-        })?;
-
+        self.tx(|tx| emit_visual_verify_event(tx, wf, stage_id, &result))?;
         Ok(crate::engine::Step::Done {
             capture: None,
             document_id: None,
@@ -1228,24 +1820,73 @@ impl Workflows {
     }
 }
 
+pub(crate) fn emit_visual_verify_event(
+    tx: &rusqlite::Transaction<'_>,
+    wf: &WorkflowRow,
+    stage_id: &str,
+    result: &VisualVerifyResult,
+) -> Result<()> {
+    let mut payload = json!({
+        "workflow_id": wf.workflow_id,
+        "project_id": wf.project_id,
+        "issue_id": wf.issue_id,
+        "stage_id": stage_id,
+        "role": result.role,
+        "status": result.event_status(),
+        "summary": result.summary,
+        "passed": result.passed,
+        "skipped": result.skipped,
+        "blocks_completion": result.blocks_completion,
+        "findings_accepted": result.findings_accepted,
+        "headless": result.headless,
+        "backend": result.backend,
+        "checks": result.checks,
+        "finding_count": result.findings.len(),
+        "findings": result.findings,
+        "screenshot_count": result.screenshots.len(),
+        "screenshots": result.screenshots,
+        "artifacts_dir_rel": result.artifacts_dir_rel,
+        "governed_actions": result.governed_actions,
+    });
+    if let Some(reason) = &result.skip_reason {
+        payload["skip_reason"] = Value::String(reason.clone());
+    }
+    if let Some(by) = &result.accepted_by {
+        payload["accepted_by"] = Value::String(by.clone());
+    }
+    crate::events::ev(EVENT_VISUAL_VERIFY_COMPLETED, payload)
+        .tag("workflowId", &wf.workflow_id)
+        .tag("issueId", &wf.issue_id)
+        .tag("projectId", &wf.project_id)
+        .emit(tx)
+}
+
 fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
     let mut checks = VisualChecks::skipped();
     checks.interactions.passed = false;
     checks.interactions.issue_count = 1;
+    let clean = scrub_text(reason);
     VisualVerifyResult {
         passed: false,
         skipped: false,
         skip_reason: None,
+        summary: format!("App screen checks failed to start: {clean}"),
         blocks_completion: true,
+        findings_accepted: false,
+        accepted_by: None,
+        accepted_reason: None,
         role: VISUAL_VERIFY_ROLE.to_owned(),
         backend: BackendKind::HeadlessChromium.as_str().to_owned(),
         headless: true,
         url: None,
         checks,
         findings: vec![VisualFinding {
+            id: "vf-1".to_owned(),
             check: "setup".to_owned(),
-            severity: "error".to_owned(),
-            message: scrub_text(reason),
+            severity: "blocking".to_owned(),
+            message: clean,
+            accepted: false,
+            accepted_by: None,
         }],
         screenshots: Vec::new(),
         artifacts_dir_rel: artifacts_rel_dir(workflow_id),
@@ -1259,10 +1900,14 @@ fn push_finding(out: &mut Vec<VisualFinding>, check: &str, severity: &str, messa
     }
     let clean = scrub_text(&message);
     if !out.iter().any(|f| f.check == check && f.message == clean) {
+        let id = format!("vf-{}", out.len() + 1);
         out.push(VisualFinding {
+            id,
             check: check.to_owned(),
             severity: severity.to_owned(),
             message: clean,
+            accepted: false,
+            accepted_by: None,
         });
     }
 }
@@ -1272,7 +1917,7 @@ fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<Vi
         push_finding(
             out,
             "layout",
-            "error",
+            "blocking",
             format!(
                 "[{state}] {} ({}): {}",
                 issue.kind, issue.selector, issue.detail
@@ -1283,7 +1928,7 @@ fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<Vi
         push_finding(
             out,
             "broken_images",
-            "error",
+            "blocking",
             format!(
                 "[{state}] {} ({}): {}",
                 img.selector,
@@ -1296,7 +1941,7 @@ fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<Vi
         push_finding(
             out,
             "broken_links",
-            "error",
+            "blocking",
             format!(
                 "[{state}] {} ({}): {}",
                 link.selector,
@@ -1309,7 +1954,7 @@ fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<Vi
         push_finding(
             out,
             "contrast",
-            "error",
+            "blocking",
             format!(
                 "[{state}] {}: contrast {:.2}:1 < {:.1}:1 ({} on {})",
                 c.selector, c.ratio, c.required, c.foreground, c.background
@@ -1347,7 +1992,7 @@ fn collect_console_errors(
             push_finding(
                 out,
                 "console_errors",
-                "error",
+                "blocking",
                 format!("[{state}] console error: {text}"),
             );
         }
@@ -1369,7 +2014,7 @@ fn capture_and_save(
     let filename = format!("{index:02}-{slug}.png");
     let full_path = artifacts_dir.join(&filename);
     std::fs::write(&full_path, &shot.png_bytes).map_err(|e| {
-        tamma_computer_use::CuError::internal(format!("writing screenshot artifact: {e}"))
+        tamma_computer_use::CuError::internal(format!("writing screenshot file: {e}"))
     })?;
     Ok(ScreenshotArtifact {
         state: state.to_owned(),
@@ -1431,58 +2076,96 @@ fn find_node_ref(snapshot: &Value, target: &str, prefer_input: bool) -> Option<S
         .map(|(_, r)| r)
 }
 
-fn resolve_interaction_url(base_url: &str, target: &str) -> String {
+/// Resolves a planned navigation target against `base_url`, refusing non-http(s) schemes.
+pub fn resolve_interaction_url(
+    base_url: &str,
+    target: &str,
+) -> std::result::Result<String, String> {
     let trimmed = target.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.to_owned();
+    if trimmed.is_empty() {
+        return Err("navigation target is empty".to_owned());
     }
-    let origin = tamma_computer_use::browser::backend::origin_of(base_url);
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(trimmed.to_owned());
+    }
+    // Reject explicit non-http(s) schemes like file:, javascript:, data:, chrome:, etc.
+    if let Some(colon) = trimmed.find(':') {
+        let before_slash = trimmed.find('/').is_none_or(|slash| colon < slash);
+        if before_slash {
+            return Err(format!(
+                "refused non-http(s) navigation target {:?}",
+                &trimmed[..colon + 1]
+            ));
+        }
+    }
+    if trimmed.starts_with("//") {
+        return Err("protocol-relative navigation URLs are not allowed".to_owned());
+    }
+    let origin = origin_of(base_url);
     if origin == "null" {
-        return trimmed.to_owned();
+        return Err("preview base URL has no valid origin".to_owned());
     }
     if trimmed.starts_with('/') {
-        format!("{origin}{trimmed}")
+        Ok(format!("{origin}{trimmed}"))
     } else {
-        format!("{origin}/{trimmed}")
+        Ok(format!("{origin}/{trimmed}"))
     }
+}
+
+enum AppResolveError {
+    NoApp(String),
+    StartFailed(String),
 }
 
 fn resolve_app_under_test(
     preview_url: Option<String>,
     preview_command: Option<Vec<String>>,
     inspect_root: Option<&Path>,
-) -> std::result::Result<(String, AppUnderTest), String> {
+    static_dir: Option<PathBuf>,
+) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
     if let Some(cmd) = preview_command {
-        let cwd = inspect_root
-            .ok_or_else(|| "preview_command configured without a project directory".to_owned())?;
-        return start_preview_command(cwd, &cmd, preview_url);
+        let cwd = inspect_root.ok_or_else(|| {
+            AppResolveError::NoApp("preview_command configured without a project directory.".into())
+        })?;
+        return start_preview_command(cwd, &cmd, preview_url).map_err(AppResolveError::StartFailed);
     }
     if let Some(url) = preview_url {
         return Ok((url, AppUnderTest::ExternalUrl));
     }
-    if let Some(root) = inspect_root {
-        for candidate in [
-            root.to_path_buf(),
-            root.join("dist"),
-            root.join("build"),
-            root.join("public"),
-        ] {
-            if candidate.join("index.html").is_file() {
-                return start_static_server(candidate);
-            }
-        }
+    if let Some(dir) = static_dir {
+        return start_static_server(dir).map_err(AppResolveError::StartFailed);
     }
-    Err(
-        "UI detected, but no preview_url, preview_command, or static index.html is configured"
-            .to_owned(),
-    )
+    Err(AppResolveError::NoApp(
+        "no preview URL, preview command, or built page found to open.".to_owned(),
+    ))
 }
 
-fn start_preview_command(
+/// Starts `preview_command` in its own process group and waits for its loopback URL to accept
+/// connections. The returned [`AppUnderTest`] terminates the entire process group on drop.
+pub fn start_preview_command(
     cwd: &Path,
     argv: &[String],
     expected_url: Option<String>,
 ) -> std::result::Result<(String, AppUnderTest), String> {
+    start_preview_command_with_timeout(cwd, argv, expected_url, PREVIEW_START_TIMEOUT)
+}
+
+/// Variant of [`start_preview_command`] with a custom startup timeout (for deterministic tests).
+pub fn start_preview_command_with_timeout(
+    cwd: &Path,
+    argv: &[String],
+    expected_url: Option<String>,
+    timeout: Duration,
+) -> std::result::Result<(String, AppUnderTest), String> {
+    if let Some(u) = expected_url.as_deref() {
+        if !is_loopback_url(u) {
+            return Err(format!(
+                "preview_command only serves local previews; preview_url {} is not a loopback address",
+                strip_url_credentials(u)
+            ));
+        }
+    }
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| "preview_command is empty".to_owned())?;
@@ -1493,6 +2176,11 @@ fn start_preview_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     for key in [
         "PATH",
         "HOME",
@@ -1523,29 +2211,34 @@ fn start_preview_command(
         std::thread::spawn(move || scan_stream_for_url(stderr, tx));
     }
 
-    let deadline = Instant::now() + PREVIEW_START_TIMEOUT;
+    // Wrap immediately in PreviewProcessGuard so any early return/timeout kills the whole group.
+    let mut guard = PreviewProcessGuard::new(child);
+
+    let deadline = Instant::now() + timeout;
+    let mut discovered_url: Option<String> = None;
     let url = loop {
-        if let Some(u) = expected_url.as_ref() {
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            return Err(format!("preview_command exited early ({status})"));
+        }
+        if let Ok(found) = rx.recv_timeout(Duration::from_millis(80)) {
+            discovered_url = Some(found);
+        }
+        if let Some(found) = discovered_url.as_ref() {
+            let target = expected_url.as_deref().unwrap_or(found.as_str());
+            if probe_loopback_ready(target) {
+                break target.to_owned();
+            }
+        } else if let Some(u) = expected_url.as_ref() {
             if probe_loopback_ready(u) {
                 break u.clone();
             }
         }
-        if let Ok(found) = rx.recv_timeout(Duration::from_millis(100)) {
-            let target = expected_url.clone().unwrap_or(found);
-            if probe_loopback_ready(&target) {
-                break target;
-            }
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("preview_command exited early ({status})"));
-        }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(guard);
             return Err("timed out waiting for preview_command to serve a local URL".to_owned());
         }
     };
-    Ok((url, AppUnderTest::PreviewProcess { child }))
+    Ok((url, AppUnderTest::PreviewProcess(guard)))
 }
 
 fn scan_stream_for_url(stream: impl Read, tx: std::sync::mpsc::Sender<String>) {
@@ -1614,118 +2307,204 @@ fn serve_static_request(mut stream: TcpStream, root: &Path) {
     let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
-    let clean_path = raw_path.split(['?', '#']).next().unwrap_or("/");
-    let rel = clean_path.trim_start_matches('/');
-    let rel = if rel.is_empty() { "index.html" } else { rel };
-    let Some(file_path) = crate::ports::contained(root, rel) else {
-        let _ = stream
-            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        return;
-    };
-    let target = if file_path.is_dir() {
-        file_path.join("index.html")
+    let path_only = raw_path.split(['?', '#']).next().unwrap_or("/");
+    let rel = if path_only == "/" {
+        "index.html"
     } else {
-        file_path
+        path_only.trim_start_matches('/')
     };
-    match std::fs::read(&target) {
-        Ok(bytes) => {
-            let ct = match target.extension().and_then(|e| e.to_str()) {
-                Some("html") => "text/html; charset=utf-8",
-                Some("css") => "text/css; charset=utf-8",
-                Some("js" | "mjs") => "application/javascript; charset=utf-8",
-                Some("json") => "application/json",
-                Some("svg") => "image/svg+xml",
-                Some("png") => "image/png",
-                Some("jpg" | "jpeg") => "image/jpeg",
-                _ => "application/octet-stream",
-            };
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                bytes.len()
-            );
-            let _ = stream.write_all(hdr.as_bytes());
-            if method != "HEAD" {
-                let _ = stream.write_all(&bytes);
-            }
-        }
-        Err(_) if rel == "favicon.ico" => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-        }
-        Err(_) => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found",
-            );
-        }
+    let candidate = root.join(rel);
+    let canon_root = std::fs::canonicalize(root).ok();
+    let canon_file = std::fs::canonicalize(&candidate).ok();
+    let allowed = match (canon_root, canon_file) {
+        (Some(r), Some(f)) if f.starts_with(&r) && f.is_file() => Some(f),
+        _ => None,
+    };
+    let (status, ct, body) = match allowed.and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
+        Some((f, bytes)) => ("200 OK", content_type_for(&f), bytes),
+        None if rel == "favicon.ico" => ("204 No Content", "image/x-icon", Vec::new()),
+        None => (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"Not Found".to_vec(),
+        ),
+    };
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if method != "HEAD" {
+        let _ = stream.write_all(&body);
+    }
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]
-    fn detects_web_and_desktop_frontends_and_skips_backend_only_repos() {
-        let backend = tempfile::tempdir().unwrap();
+    fn detects_web_and_desktop_ui_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!detect_project_ui(tmp.path()).has_ui);
+
         std::fs::write(
-            backend.path().join("Cargo.toml"),
-            "[package]\nname = \"api\"\n",
+            tmp.path().join("package.json"),
+            r#"{"dependencies":{"react":"19.0.0"}}"#,
         )
         .unwrap();
-        assert!(!detect_project_ui(backend.path()).has_ui);
+        let d = detect_project_ui(tmp.path());
+        assert!(d.has_ui);
+        assert!(d.signals.iter().any(|s| s.contains("react")));
 
-        let web = tempfile::tempdir().unwrap();
+        let mono = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(mono.path().join("apps/desktop/src-tauri")).unwrap();
         std::fs::write(
-            web.path().join("package.json"),
-            r#"{"dependencies":{"react":"^19.0.0"}}"#,
-        )
-        .unwrap();
-        let d = detect_project_ui(web.path());
-        assert!(d.has_ui, "{d:?}");
-
-        let desktop = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(desktop.path().join("apps/desktop/src-tauri")).unwrap();
-        std::fs::write(
-            desktop
-                .path()
-                .join("apps/desktop/src-tauri/tauri.conf.json"),
+            mono.path().join("apps/desktop/src-tauri/tauri.conf.json"),
             "{}",
         )
         .unwrap();
-        assert!(detect_project_ui(desktop.path()).has_ui);
+        assert!(detect_project_ui(mono.path()).has_ui);
     }
 
     #[test]
-    fn extracts_declarative_interactions_from_plan_and_test_spec() {
+    fn extracts_declarative_interactions_from_plan() {
         let plan = json!({
-            "summary": "Verify UI form flow with visual check",
+            "summary": "Verify login form with visual test",
             "tasks": [{
-                "id": "T1",
-                "title": "Submit form",
-                "description": "Type \"Ada\" into \"Name\" and click \"Save\" then navigate \"/done\""
+                "title": "Check form",
+                "acceptanceCriteria": [
+                    "type \"ada@example.com\" into \"Email\"",
+                    "click \"Submit\"",
+                    "navigate \"/dashboard\""
+                ]
             }]
         });
         assert!(plan_requests_visual_verify(&plan, None, None));
         let steps = extract_interactions(&json!({}), &plan, None);
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[0].kind, InteractionKind::Type);
-        assert_eq!(steps[0].target, "Name");
-        assert_eq!(steps[0].value.as_deref(), Some("Ada"));
+        assert_eq!(steps[0].target, "Email");
+        assert_eq!(steps[0].value.as_deref(), Some("ada@example.com"));
         assert_eq!(steps[1].kind, InteractionKind::Click);
-        assert_eq!(steps[1].target, "Save");
+        assert_eq!(steps[1].target, "Submit");
         assert_eq!(steps[2].kind, InteractionKind::Navigate);
-        assert_eq!(steps[2].target, "/done");
+        assert_eq!(steps[2].target, "/dashboard");
+    }
+
+    #[test]
+    fn casual_readme_screenshot_mention_does_not_trigger_visual_verify() {
+        let plan = json!({
+            "summary": "Add a screenshot to the README for the CLI tool",
+            "tasks": [{"title": "Update README with a screenshot"}]
+        });
+        assert!(!plan_requests_visual_verify(
+            &plan,
+            None,
+            Some("Add a screenshot to the README")
+        ));
     }
 
     #[test]
     fn refuses_artifacts_dir_inside_repo() {
-        let repo = tempfile::tempdir().unwrap();
-        let err =
-            ensure_safe_artifacts_dir(repo.path(), "wf-1", Some(repo.path()), None).unwrap_err();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let bad_wf_dir = repo.join(".tamma");
+        std::fs::create_dir_all(&bad_wf_dir).unwrap();
+        let err = ensure_safe_artifacts_dir(&bad_wf_dir, "wf-1", Some(&repo), None).unwrap_err();
         assert_eq!(
             err.stable_code(),
             Some("VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO")
         );
+    }
+
+    #[test]
+    fn resolve_interaction_url_blocks_non_http_schemes() {
+        assert_eq!(
+            resolve_interaction_url("http://127.0.0.1:4173/app", "/next").unwrap(),
+            "http://127.0.0.1:4173/next"
+        );
+        assert!(resolve_interaction_url("http://127.0.0.1:4173/", "file:///etc/passwd").is_err());
+        assert!(resolve_interaction_url("http://127.0.0.1:4173/", "javascript:alert(1)").is_err());
+        assert!(resolve_interaction_url("http://127.0.0.1:4173/", "//evil.example/x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_command_kills_entire_process_group_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        // Bind a free port for a tiny listener or spawn a Python/shell server + background sleep child.
+        // We use `sh -c` which spawns a grandchild `sleep 60` in the same process group, prints a
+        // loopback URL served by a local TcpListener in this test, and waits.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; echo 'http://127.0.0.1:{port}/'; wait",
+            pid_file.display()
+        );
+        let argv = vec!["sh".to_owned(), "-c".to_owned(), script];
+        let (url, guard) =
+            start_preview_command_with_timeout(tmp.path(), &argv, None, Duration::from_secs(5))
+                .expect("preview command should start");
+        assert!(url.contains(&port.to_string()));
+
+        // Wait briefly for pid_file to be written.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "grandchild pid was never written"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        // Confirm grandchild is alive before drop.
+        assert!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(grandchild_pid), None).is_ok(),
+            "grandchild should be running before drop"
+        );
+
+        // Drop the guard -> entire process group (launcher + grandchild) must be dead.
+        drop(guard);
+        drop(listener);
+
+        let wait_dead = Instant::now() + Duration::from_secs(2);
+        loop {
+            if nix::sys::signal::kill(nix::unistd::Pid::from_raw(grandchild_pid), None).is_err() {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_dead,
+                "grandchild process {grandchild_pid} survived PreviewProcessGuard drop!"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }

@@ -1377,23 +1377,45 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = state.workflowRuns[workflowId];
       const projectId = str(p, "project_id") ?? run?.projectId ?? "default";
       const stageId = str(p, "stage_id") ?? "visual_verify";
-      const passed = bool(p, "passed") ?? true;
+      const passed = bool(p, "passed") ?? false;
       const skipped = bool(p, "skipped") ?? false;
+      const blocksCompletion = bool(p, "blocks_completion") ?? (!passed && !skipped);
+      const summary = str(p, "summary");
+      const skipReason = str(p, "skip_reason");
       upsertWorkflowStageSubThread(state, {
         workflowId,
         projectId,
         stageId,
-        status: !passed && !skipped ? "error" : "done",
-        ...(!passed && !skipped
+        status: blocksCompletion && !skipped ? "error" : "done",
+        ...(blocksCompletion && !skipped
           ? {
               failure: {
                 code: "VISUAL_VERIFY.FAILED",
-                message: "Screen checks found visual issues that block completion.",
+                message: summary ?? "Screen checks found problems that block completion.",
                 details: { finding_count: p["finding_count"], screenshot_count: p["screenshot_count"] },
               },
             }
           : {}),
       });
+      const subId = `${workflowId}:${stageId}`;
+      const sub = state.subThreads.find((s) => s.id === subId);
+      if (sub) {
+        const text =
+          summary ??
+          (skipped
+            ? `Screen checks skipped: ${skipReason ?? "not applicable"}`
+            : passed
+              ? "App screens passed visual checks."
+              : "App screen checks found problems on the app's screens.");
+        if (!sub.lines.some((l) => l.id === ev.event_id || l.text === text)) {
+          sub.lines.push({
+            id: ev.event_id,
+            who: "tool",
+            text,
+            at: at(ev),
+          });
+        }
+      }
       syncProjectWorkflowStatus(state, projectId);
       return;
     }

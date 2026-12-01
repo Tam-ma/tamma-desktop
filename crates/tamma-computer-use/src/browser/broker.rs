@@ -198,6 +198,11 @@ impl BrowserBroker {
         self.backends.values().map(|b| b.capabilities()).collect()
     }
 
+    /// Capabilities of one specific backend kind.
+    pub fn backend_capabilities(&self, kind: BackendKind) -> BackendCapabilities {
+        self.backend(kind).capabilities()
+    }
+
     pub fn counts(&self) -> BrowserCounts {
         let st = lock(&self.state);
         let now = self.auditor.now_ms();
@@ -299,7 +304,18 @@ impl BrowserBroker {
                 }
             }
         };
-        let doc = backend.document(&tab)?;
+        let doc = match backend.document(&tab) {
+            Ok(doc) => doc,
+            Err(e) => {
+                if !kind.is_external() {
+                    backend.close_tab(&tab);
+                }
+                if let Some(p) = &profile {
+                    let _ = self.profiles.close(p);
+                }
+                return Err(e);
+            }
+        };
         let session = Session {
             session_id: new_id("bs"),
             thread_id: thread_id.to_owned(),
@@ -333,7 +349,10 @@ impl BrowserBroker {
         st.sessions.insert(sid.clone(), session);
         drop(st);
         if let Some(url) = req.url {
-            self.navigate(thread_id, &sid, &url)?;
+            if let Err(e) = self.navigate(thread_id, &sid, &url) {
+                let _ = self.close_session(thread_id, &sid);
+                return Err(e);
+            }
         }
         let st = lock(&self.state);
         let s = st

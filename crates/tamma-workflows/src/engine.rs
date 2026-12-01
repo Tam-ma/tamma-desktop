@@ -820,24 +820,24 @@ impl Workflows {
                 ));
             }
         }
-        for cmd in [
-            &p.test_command,
-            &p.lint_command,
-            &p.build_command,
-            &p.preview_command,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for (field_name, cmd_opt) in [
+            ("test_command", &p.test_command),
+            ("lint_command", &p.lint_command),
+            ("build_command", &p.build_command),
+            ("preview_command", &p.preview_command),
+        ] {
+            let Some(cmd) = cmd_opt else {
+                continue;
+            };
             if cmd.is_empty()
                 || cmd.len() > 64
                 || cmd
                     .iter()
                     .any(|a| a.is_empty() || a.len() > 4096 || a.contains('\0'))
             {
-                return Err(WorkflowError::invalid(
-                    "`test_command` must be a non-empty argv (≤ 64 args)",
-                ));
+                return Err(WorkflowError::invalid(format!(
+                    "`{field_name}` must be a non-empty argv (≤ 64 args)"
+                )));
             }
         }
         let now = self.now();
@@ -2218,11 +2218,45 @@ impl Workflows {
             });
         }
         if !needs_changes {
-            if let Some(blocker) = crate::visual_verify::completion_blocker(wf) {
+            if let Some(raw_vv) = wf.outputs.get("visual_verify") {
+                if let Ok(mut vv) = serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
+                    raw_vv.clone(),
+                ) {
+                    if crate::visual_verify::accept_findings_from_review(&mut vv, &review) {
+                        let mut outputs = wf.outputs.clone();
+                        outputs.insert("visual_verify".to_owned(), serde_json::to_value(&vv)?);
+                        let now = self.now();
+                        self.tx(|tx| {
+                            tx.execute(
+                                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                                params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
+                            )?;
+                            crate::visual_verify::emit_visual_verify_event(
+                                tx,
+                                wf,
+                                "visual_verify",
+                                &vv,
+                            )
+                        })?;
+                    }
+                    if vv.blocks_completion {
+                        let mut updated_wf = wf.clone();
+                        updated_wf
+                            .outputs
+                            .insert("visual_verify".to_owned(), serde_json::to_value(&vv)?);
+                        let reason = crate::visual_verify::completion_blocker(&updated_wf)
+                            .and_then(|b| b["reason"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| {
+                                "App screen checks found blocking problems.".to_owned()
+                            });
+                        return Ok(Step::Rejected { reason });
+                    }
+                }
+            } else if let Some(blocker) = crate::visual_verify::completion_blocker(wf) {
                 return Ok(Step::Rejected {
                     reason: blocker["reason"]
                         .as_str()
-                        .unwrap_or("Visual UI checks failed and block completion.")
+                        .unwrap_or("App screen checks found blocking problems.")
                         .to_owned(),
                 });
             }
@@ -2611,8 +2645,69 @@ impl Workflows {
         action_key: &str,
         title: &str,
     ) -> Result<Option<Step>> {
+        self.action_gate_inner(wf, stage_id, action_key, title, None, None, false)
+    }
+
+    /// Governed approval gate with explicit summary and structured subject metadata.
+    pub(crate) fn action_gate_with_details(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        title: &str,
+        summary: &str,
+        subject: Value,
+    ) -> Result<Option<Step>> {
+        self.action_gate_inner(
+            wf,
+            stage_id,
+            action_key,
+            title,
+            Some(summary),
+            Some(subject),
+            false,
+        )
+    }
+
+    /// Approval gate that always asks the user regardless of autonomy dial (used for cross-origin
+    /// navigations and remote mutating interactions).
+    pub(crate) fn action_gate_human_required(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        title: &str,
+        summary: &str,
+        subject: Value,
+    ) -> Result<Option<Step>> {
+        self.action_gate_inner(
+            wf,
+            stage_id,
+            action_key,
+            title,
+            Some(summary),
+            Some(subject),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn action_gate_inner(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        title: &str,
+        summary_override: Option<&str>,
+        subject_override: Option<Value>,
+        force_human: bool,
+    ) -> Result<Option<Step>> {
         let now = self.now();
-        let resolved = self.read(|c| crate::policy::decide(c, action_key))?;
+        let mut resolved = self.read(|c| crate::policy::decide(c, action_key))?;
+        if force_human && resolved.decision == Decision::Automated {
+            resolved.decision = Decision::Human;
+            resolved.always_escalate = true;
+        }
         let revision = format!("g{}", wf.generation);
         // The project's Tamma decides through the shared module (same outcome as the policy
         // read) and records it in the project's agent channel once per gate, after the final
@@ -2668,36 +2763,53 @@ impl Workflows {
             subject_revision: &revision,
             attempt: 0,
         };
+        let default_summary = match action_key {
+            "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
+            "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
+            "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
+            "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
+            "agent-action:visual-verify" => "This opens the app in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.",
+            _ => title,
+        };
+        let summary_text = summary_override.unwrap_or(default_summary).to_owned();
+        let subject_val = subject_override
+            .unwrap_or_else(|| json!({"kind": "action", "id": stage_id, "action_key": action_key}));
         let bm = self.tx(|tx| {
             // A cancellation can race the policy lookup. Do not open a task on a terminal run.
-            let current=load_workflow(tx,&wf.workflow_id)?;
-            if current.generation!=wf.generation || !matches!(current.status.as_str(),"running"|"waiting") {
+            let current = load_workflow(tx, &wf.workflow_id)?;
+            if current.generation != wf.generation
+                || !matches!(current.status.as_str(), "running" | "waiting")
+            {
                 return Err(WorkflowError::conflict("This run is no longer active."));
             }
-            let (bm, fresh) = open_bookmark(tx, &gate, &json!({"action_key": action_key, "stage_id": stage_id}), "action-approval/v1", &now)?;
+            let (bm, fresh) = open_bookmark(
+                tx,
+                &gate,
+                &json!({"action_key": action_key, "stage_id": stage_id}),
+                "action-approval/v1",
+                &now,
+            )?;
             if fresh {
                 route(tx)?;
             }
             if bm.is_open() {
-                create_task(tx, &bm.bookmark_id, &NewTask {
-                    kind: "action",
-                    workflow_id: wf.workflow_id.clone(),
-                    issue_id: wf.issue_id.clone(),
-                    project_id: wf.project_id.clone(),
-                    title: title.to_owned(),
-                    summary: match action_key {
-                        "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
-                        "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
-                        "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
-                        "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
-                        "agent-action:visual-verify" => "This checks the app's screens in a headless browser and saves screenshots to run artifacts.",
-                        _ => title,
-                    }.into(),
-                    subject: json!({"kind": "action", "id": stage_id, "action_key": action_key}),
-                    action_key: action_key.to_owned(),
-                    reason: "Your approval is required.".into(),
-                    always_escalate: resolved.always_escalate,
-                }, &now)?;
+                create_task(
+                    tx,
+                    &bm.bookmark_id,
+                    &NewTask {
+                        kind: "action",
+                        workflow_id: wf.workflow_id.clone(),
+                        issue_id: wf.issue_id.clone(),
+                        project_id: wf.project_id.clone(),
+                        title: title.to_owned(),
+                        summary: summary_text.clone(),
+                        subject: subject_val.clone(),
+                        action_key: action_key.to_owned(),
+                        reason: "Your approval is required.".into(),
+                        always_escalate: resolved.always_escalate,
+                    },
+                    &now,
+                )?;
             }
             Ok(bm)
         })?;
