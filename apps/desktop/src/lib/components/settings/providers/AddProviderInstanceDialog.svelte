@@ -5,6 +5,7 @@
   CLI's own login flow in an interactive terminal. Never asks for API keys.
 -->
 <script lang="ts">
+  import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { untrack } from "svelte";
@@ -209,7 +210,7 @@
         op: {
           op: "provider_account_register",
           instance_id: cleanId,
-          account_home: accountHome,
+          account_home: typeof accountHome === "object" ? {custom: accountHome.custom.trim()} : accountHome,
           driver: selectedDriver,
           display_name: displayName,
           billing: "subscription",
@@ -246,7 +247,7 @@
       }
       onCreated(inst, det);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = toTransportError(e).message;
     } finally {
       creating = false;
     }

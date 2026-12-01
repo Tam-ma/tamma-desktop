@@ -79,8 +79,15 @@ impl AccountFolders<'_> {
         mode: &AccountHome,
         driver: &DriverKind,
     ) -> Result<(), HubError> {
-        if *mode == AccountHome::System || *driver == DriverKind::Codex {
-            if let Some(var) = driver.profile_env_var() {
+        if *mode == AccountHome::System
+            || (*driver == DriverKind::Codex && *mode == AccountHome::Isolated)
+        {
+            let var = if *driver == DriverKind::OpenCode {
+                Some("XDG_DATA_HOME")
+            } else {
+                driver.profile_env_var()
+            };
+            if let Some(var) = var {
                 if self.env(var).is_some_and(|path| !path.is_absolute()) {
                     return Err(HubError::invalid(format!(
                         "{var} must contain an absolute folder path"
@@ -97,7 +104,7 @@ impl AccountFolders<'_> {
         driver: &DriverKind,
         id: &ProviderInstanceId,
     ) -> Result<(), HubError> {
-        if *driver == DriverKind::Codex && *mode != AccountHome::System {
+        if *driver == DriverKind::Codex && *mode == AccountHome::Isolated {
             let shared = self
                 .folder(&AccountHome::System, driver, id)
                 .filter(|p| p.is_absolute())
@@ -124,6 +131,9 @@ impl AccountFolders<'_> {
                     "This tool does not support a custom account folder",
                 ));
             }
+            if let Some(raw) = path.to_str() {
+                *path = PathBuf::from(raw.trim());
+            }
             if let Ok(relative) = path.strip_prefix("~") {
                 *path = self
                     .home()
@@ -132,15 +142,34 @@ impl AccountFolders<'_> {
             }
             check_custom_path(path)?;
             *path = resolved(path)?;
-            if path.starts_with(resolved(self.layout.root())?) {
+            let providers = resolved(self.layout.root())?;
+            let state = if providers
+                .file_name()
+                .is_some_and(|name| name == "providers")
+            {
+                providers.parent().unwrap_or(&providers)
+            } else {
+                &providers
+            };
+            if identity(path).starts_with(identity(state)) {
                 return Err(HubError::invalid(
-                    "Choose a folder outside Tamma's managed profiles",
+                    "Choose an account folder outside Tamma's state directory",
+                ));
+            }
+            if path.ancestors().any(|dir| {
+                dir.join(".git").exists()
+                    || (dir.join("HEAD").is_file()
+                        && dir.join("objects").is_dir()
+                        && dir.join("refs").is_dir())
+            }) {
+                return Err(HubError::invalid(
+                    "Choose an account folder outside a Git repository",
                 ));
             }
         }
         let folder = self
             .folder(mode, driver, id)
-            .map(|p| resolved(&p))
+            .map(|p| resolved(&p).map(|canonical| identity(&canonical)))
             .transpose()?;
         for other in registry.list(false) {
             if other.instance_id.fold_key() == id.fold_key() {
@@ -150,9 +179,15 @@ impl AccountFolders<'_> {
                 && other.account_home == AccountHome::System
                 && other.driver == *driver
                 && driver.default_billing() == crate::ids::Billing::Subscription;
-            let other_folder = self.folder(&other.account_home, &other.driver, &other.instance_id);
+            let other_folder = self
+                .folder(&other.account_home, &other.driver, &other.instance_id)
+                .filter(|p| p.is_absolute());
             if same_system
-                || folder.is_some() && other_folder.map(|p| resolved(&p)).transpose()? == folder
+                || folder.is_some()
+                    && other_folder
+                        .map(|p| resolved(&p).map(|canonical| identity(&canonical)))
+                        .transpose()?
+                        == folder
             {
                 return Err(HubError::conflict(format!(
                     "Account folder already used by {}",
@@ -160,23 +195,53 @@ impl AccountFolders<'_> {
                 )));
             }
         }
-        if let AccountHome::Custom(path) = mode {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&*path)?;
-            check_custom_path(path)?;
-        }
         Ok(())
     }
 }
 
+// Use the same comparison for existing directories and missing path components.
+fn identity(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_owned()
+    }
+}
+
+pub(crate) fn create_custom(mode: &AccountHome) -> Result<(), HubError> {
+    if let AccountHome::Custom(path) = mode {
+        check_custom_path(path)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)?;
+        check_custom_path(path)?;
+    }
+    Ok(())
+}
+
 // Check again at launch because an external folder can be replaced after registration.
 pub(crate) fn check_custom_path(path: &Path) -> Result<(), HubError> {
+    // Reject namespace syntax before any filesystem call, including alternate separators.
+    if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .get(..2)
+        .is_some_and(|p| p.iter().all(|c| matches!(c, b'/' | b'\\')))
+    {
+        return Err(HubError::invalid(
+            "Choose a local folder outside Windows device or network namespaces",
+        ));
+    }
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Err(HubError::invalid("Choose a local drive folder"));
+    }
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(HubError::invalid(
             "Choose an absolute folder path without '..'",
@@ -206,5 +271,98 @@ pub(crate) fn resolved(path: &Path) -> Result<PathBuf, HubError> {
             Ok(resolved(parent)?.join(name))
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+    #[cfg(any(target_os = "macos", windows))]
+    use crate::registry::InstanceSpec;
+
+    #[test]
+    fn custom_codex_preserves_its_existing_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(temp.path()).unwrap();
+        let custom = home.join("work");
+        std::fs::create_dir_all(custom.join("sessions")).unwrap();
+        std::fs::write(custom.join("sessions/existing"), b"fixture").unwrap();
+        let layout = ProfileLayout::new(home.join("state/providers")).unwrap();
+        let ambient = vec![(
+            "CODEX_HOME".into(),
+            home.join("normal").display().to_string(),
+        )];
+        let folders = AccountFolders {
+            layout: &layout,
+            ambient: &ambient,
+        };
+        folders
+            .prepare_codex(
+                &AccountHome::Custom(custom.clone()),
+                &DriverKind::Codex,
+                &ProviderInstanceId::parse("work").unwrap(),
+            )
+            .unwrap();
+        assert!(!custom.join("plugins").exists());
+        assert!(!home.join("normal").exists());
+        assert_eq!(
+            std::fs::read(custom.join("sessions/existing")).unwrap(),
+            b"fixture"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn reserves_uncreated_default_folder_across_case_variants() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(temp.path()).unwrap();
+        let ambient = vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            home.join(".claude").display().to_string(),
+        )];
+        let layout = ProfileLayout::new(home.join("state/providers")).unwrap();
+        let folders = AccountFolders {
+            layout: &layout,
+            ambient: &ambient,
+        };
+        let mut accounts = Registry::default();
+        accounts
+            .create(
+                InstanceSpec {
+                    instance_id: "normal".into(),
+                    driver: "claude".into(),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let conflict = folders.validate(
+            &mut AccountHome::Custom(home.join(".CLAUDE")),
+            &DriverKind::ClaudeAgent,
+            &ProviderInstanceId::parse("work").unwrap(),
+            &accounts,
+        );
+        assert!(
+            conflict.is_err(),
+            "Case variant claimed the reserved folder"
+        );
+        assert!(!home.join(".CLAUDE").exists());
+    }
+
+    #[test]
+    fn rejects_windows_network_device_and_verbatim_namespaces() {
+        for input in [
+            "//localhost/share/config",
+            "//./C:/config",
+            "//?/C:/folder/../config",
+            r"\\localhost\share\config",
+            r"\\.\C:\config",
+            r"\\?\C:\folder\..\config",
+        ] {
+            assert!(
+                check_custom_path(Path::new(input)).is_err(),
+                "accepted {input}"
+            );
+        }
     }
 }

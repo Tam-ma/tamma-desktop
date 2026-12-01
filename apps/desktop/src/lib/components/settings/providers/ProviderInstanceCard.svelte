@@ -4,6 +4,7 @@
   CLI subscriptions only — no API-key fields or credential-vault controls.
 -->
 <script lang="ts">
+  import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { t } from "../../../i18n/i18n.svelte";
@@ -92,9 +93,9 @@
     busy = "folder";
     sectionError = null;
     try {
-      await onUpdateFolder?.(folderDraft);
+      await onUpdateFolder?.(typeof folderDraft === "object" ? {custom: folderDraft.custom.trim()} : folderDraft);
     } catch (e) {
-      sectionError = String(e);
+      sectionError = toTransportError(e).message;
     } finally {
       busy = null;
     }

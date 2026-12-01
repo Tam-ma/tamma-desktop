@@ -15,6 +15,23 @@ fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
+// Windows junctions are directory reparse points, including when their target is missing.
+fn is_directory_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn points_to(link: &Path, expected: &Path) -> bool {
+    fs::read_link(link).is_ok_and(|target| tamma_core::paths::simplified(&target) == expected)
+}
+
 pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
     let account = tamma_core::paths::canonicalize(account)?;
     let shared = crate::account_folder::resolved(shared)?;
@@ -49,10 +66,23 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
         }
     }
 
-    // Check all conflicts before adding any links to an existing signed-in directory.
+    // Older managed accounts can already contain real session or extension directories.
+    // Leave these private, and only set up sharing for missing entries and our own links.
+    let mut links = Vec::new();
     for name in SHARED {
         let target = shared.join(name);
         let link = account.join(name);
+        match fs::symlink_metadata(&link) {
+            Ok(meta) if meta.is_dir() && !is_directory_link(&meta) => continue,
+            Ok(_) if points_to(&link, &target) => {}
+            Ok(_) => {
+                return Err(HubError::conflict(format!(
+                    "The selected Codex folder already contains a different {name} entry"
+                )))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_dir() && tamma_core::paths::canonicalize(&target)? == target => {}
             Ok(_) => {
@@ -63,21 +93,10 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        match fs::symlink_metadata(&link) {
-            Ok(_) if tamma_core::paths::canonicalize(&link).is_ok_and(|p| p == target) => {}
-            Ok(_) => {
-                return Err(HubError::conflict(format!(
-                    "The selected Codex folder already contains a different {name} entry"
-                )))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        links.push((name, link, target));
     }
-    for name in SHARED {
-        let target = shared.join(name);
+    for (name, link, target) in links {
         fs::create_dir_all(&target)?;
-        let link = account.join(name);
         if let Err(e) = link_directory(&target, &link) {
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return Err(HubError::invalid(format!(
@@ -85,7 +104,7 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
                 )));
             }
         }
-        if tamma_core::paths::canonicalize(&link)? != target {
+        if !points_to(&link, &target) || tamma_core::paths::canonicalize(&link)? != target {
             return Err(HubError::conflict(format!(
                 "Unexpected target for Codex {name}"
             )));
@@ -97,6 +116,39 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_regression_migrates_private_sessions_without_moving_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let account = tmp.path().join("account");
+        let normal = tmp.path().join("normal");
+        fs::create_dir_all(account.join("sessions")).unwrap();
+        fs::write(account.join("sessions/history"), b"fixture").unwrap();
+        for _ in 0..2 {
+            prepare(&normal, &account).unwrap();
+        }
+        assert_eq!(
+            fs::read(account.join("sessions/history")).unwrap(),
+            b"fixture"
+        );
+        assert!(!normal.join("sessions/history").exists());
+        assert_eq!(
+            fs::canonicalize(account.join("skills")).unwrap(),
+            fs::canonicalize(normal.join("skills")).unwrap()
+        );
+    }
+    #[test]
+    fn review_regression_repairs_missing_target_of_valid_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let account = tmp.path().join("account");
+        let normal = tmp.path().join("normal");
+        fs::create_dir(&account).unwrap();
+        prepare(&normal, &account).unwrap();
+        fs::remove_dir(normal.join("sessions")).unwrap();
+        prepare(&normal, &account).unwrap();
+        fs::write(account.join("sessions/new"), b"fixture").unwrap();
+        assert!(normal.join("sessions/new").is_file());
+    }
+
     #[test]
     fn sessions_and_extensions_are_shared_but_credentials_stay_private() {
         let tmp = tempfile::tempdir().unwrap();

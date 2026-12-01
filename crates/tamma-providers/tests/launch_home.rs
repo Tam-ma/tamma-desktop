@@ -79,3 +79,39 @@ fn custom_antigravity_keeps_its_login_in_the_selected_folder() {
     assert_eq!(env.get("GEMINI_HOME"), folder.to_str());
     assert_eq!(env.get("AGY_ACP_FORCE_FILE_STORAGE"), Some("1"));
 }
+
+#[test]
+fn managed_registry_accounts_use_each_agents_directory_variable() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = ProfileLayout::new(temp.path().join("providers")).unwrap();
+    let mut registry = Registry::default();
+    for (slug, var) in [
+        ("kimi-code", "KIMI_CODE_HOME"),
+        ("kimi", "KIMI_SHARE_DIR"),
+        ("goose", "GOOSE_PATH_ROOT"),
+        ("glm-acp-agent", "XDG_CONFIG_HOME"),
+        ("qwen-code", "QWEN_HOME"),
+        ("codex-acp", "CODEX_HOME"),
+        ("gemini", "GEMINI_HOME"),
+    ] {
+        let instance = registry
+            .create(
+                InstanceSpec {
+                    instance_id: slug.into(),
+                    driver: format!("acpRegistry:{slug}"),
+                    account_home: AccountHome::Isolated,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let profile = layout
+            .ensure(&instance.instance_id, &instance.driver)
+            .unwrap();
+        let env = LaunchEnv::build(instance, &profile, &[(var.into(), "host".into())], None);
+        assert_eq!(env.get(var), profile.driver_home.as_ref().unwrap().to_str());
+        if slug == "goose" {
+            assert_eq!(env.get("GOOSE_DISABLE_KEYRING"), Some("1"));
+        }
+    }
+}

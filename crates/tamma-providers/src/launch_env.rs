@@ -56,6 +56,10 @@ const ISOLATION_VARS: &[&str] = &[
     "GEMINI_HOME",
     "CURSOR_CONFIG_DIR",
     "PI_CODING_AGENT_DIR",
+    "GOOSE_PATH_ROOT",
+    "KIMI_CODE_HOME",
+    "KIMI_SHARE_DIR",
+    "QWEN_HOME",
     "PATH",
 ];
 
@@ -226,6 +230,10 @@ impl LaunchEnv {
                     "GEMINI_HOME",
                     "CURSOR_CONFIG_DIR",
                     "PI_CODING_AGENT_DIR",
+                    "GOOSE_PATH_ROOT",
+                    "KIMI_CODE_HOME",
+                    "KIMI_SHARE_DIR",
+                    "QWEN_HOME",
                 ]
                 .contains(&ku.as_str())
                     || Some(ku.as_str()) == instance.driver.profile_env_var());
@@ -266,6 +274,11 @@ impl LaunchEnv {
             if !is_forbidden_override(k) {
                 vars.insert(k.clone(), v.clone());
             }
+        }
+        if instance.account_home != crate::registry::AccountHome::System
+            && matches!(&instance.driver, crate::ids::DriverKind::AcpRegistry(id) if id == "goose")
+        {
+            vars.insert("GOOSE_DISABLE_KEYRING".into(), "1".into());
         }
         let mut secret_keys = Vec::new();
         if let (Some(secret), Some(var)) = (secret, instance.driver.api_key_env_var()) {

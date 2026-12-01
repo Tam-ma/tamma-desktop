@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { toTransportError } from "../../../ipc/transport";
   import { invoke } from "@tauri-apps/api/core";
   import { t } from "../../../i18n/i18n.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
@@ -17,7 +18,7 @@
       const path = await invoke<string | null>("pick_account_folder");
       if (path) home = { custom: path };
     } catch (e) {
-      error = String(e);
+      error = toTransportError(e).message;
     }
   }
 </script>

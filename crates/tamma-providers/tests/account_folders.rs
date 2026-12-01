@@ -29,7 +29,7 @@ fi
     .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let open = || {
-        let mut config = HubConfig::new(home.join("providers"));
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
         ProviderHub::open(config, Arc::new(|_| {})).unwrap()
     };
@@ -54,8 +54,15 @@ fi
         assert!(home.join(format!(".claude-{id}")).is_dir());
     }
     assert!(register("duplicate", json!({"custom": "~/.claude-work"})).is_err());
-    assert!(register("inside", json!({"custom": "~/providers/work/other"})).is_err());
-    assert!(!home.join("providers/work/other").exists());
+    assert!(register("inside", json!({"custom": "~/.tamma/providers/work/other"})).is_err());
+    assert!(!home.join(".tamma/providers/work/other").exists());
+    fs::create_dir_all(home.join("repo/.git")).unwrap();
+    assert!(register("repo", json!({"custom": "~/repo/nested"})).is_err());
+    assert!(register("state", json!({"custom": "~/.tamma/nested"})).is_err());
+    assert!(register("default", json!({"custom": "~/unused"})).is_err());
+    assert!(!home.join("unused").exists());
+    assert!(!home.join("repo/nested").exists());
+    assert!(!home.join(".tamma/nested").exists());
     fs::write(home.join("file"), b"").unwrap();
     assert!(register("invalid", json!({"custom": "~/file"})).is_err());
     symlink(home.join(".claude-work"), home.join("alias")).unwrap();

@@ -1577,6 +1577,7 @@ impl ProviderHub {
             &registry,
         )?;
         let mut inst = registry.create(instance_spec, now)?.clone();
+        crate::account_folder::create_custom(&inst.account_home)?;
         self.layout.ensure(&inst.instance_id, &inst.driver)?;
         folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
         if let Some(c) = &credential {
@@ -3380,21 +3381,27 @@ impl ProviderHub {
             .check_generation(&spec.instance_id, spec.expected_generation)?;
         let old = inner.state.registry.live(&spec.instance_id)?;
         let old_generation = old.credential_generation;
+        let changing_folder = spec.account_home.is_some();
+        let ambient = self.ambient_vars();
+        let folders = crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &ambient,
+        };
         if let Some(home) = &mut spec.account_home {
-            let ambient = self.ambient_vars();
-            let folders = crate::account_folder::AccountFolders {
-                layout: &self.layout,
-                ambient: &ambient,
-            };
             folders.validate(home, &old.driver, &old.instance_id, &inner.state.registry)?;
-            if old.driver == crate::ids::DriverKind::Codex
-                && *home == crate::registry::AccountHome::Isolated
-            {
-                self.layout.ensure(&old.instance_id, &old.driver)?;
-            }
-            folders.prepare_codex(home, &old.driver, &old.instance_id)?;
         }
-        let inst = inner.state.registry.update(spec)?.clone();
+        let mut registry = inner.state.registry.clone();
+        let inst = registry.update(spec)?.clone();
+        if changing_folder {
+            crate::account_folder::create_custom(&inst.account_home)?;
+            if inst.driver == crate::ids::DriverKind::Codex
+                && inst.account_home == crate::registry::AccountHome::Isolated
+            {
+                self.layout.ensure(&inst.instance_id, &inst.driver)?;
+                folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
+            }
+        }
+        inner.state.registry = registry;
         if old_generation != inst.credential_generation {
             Self::fence_instance(&mut inner, inst.instance_id.as_str());
             inner.state.usage.insert(

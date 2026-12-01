@@ -666,6 +666,7 @@ async fn idempotent_explicit_credit_redemption() {
 #[tokio::test]
 async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     let home = Home::new();
+    let account_dir = tempfile::tempdir().unwrap();
     let factory = ScriptedFactory::new();
     let daemon = start(&home, &factory).await;
     let mut c = client(&daemon).await;
@@ -676,7 +677,7 @@ async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     .await;
     register(
         &mut c,
-        json!({"instance_id": "claude-personal", "driver": "claude", "account_home": {"custom": home.dir.path().canonicalize().unwrap().join(".claude-work")}}),
+        json!({"instance_id": "claude-personal", "driver": "claude", "account_home": {"custom": account_dir.path().canonicalize().unwrap().join(".claude-work")}}),
     )
     .await;
     register(
