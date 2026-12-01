@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-inherited-account-folders"
+description = "Enables the inherited_account_folders command without any pre-configured scope."
+commands.allow = ["inherited_account_folders"]
+
+[[permission]]
+identifier = "deny-inherited-account-folders"
+description = "Denies the inherited_account_folders command without any pre-configured scope."
+commands.deny = ["inherited_account_folders"]
