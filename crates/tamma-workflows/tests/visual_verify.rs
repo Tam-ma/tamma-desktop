@@ -687,6 +687,11 @@ fn fake_broker_missing_chrome_and_no_app_skip_without_passing_or_blocking() {
     h2.implementer
         .on(ImplementPhase::Green, &[("src/ui.txt", "ok\n")]);
     h2.runner.outcomes(&[false, true]);
+    // A React-only project gets the design step first.
+    h2.agent.push_body(
+        tamma_workflows::documents::DocumentTypeKey::UxSpec,
+        common::new_project_design_brief(),
+    );
 
     let s2 = wf2
         .workflow_start(

@@ -1249,7 +1249,7 @@ fn visual_verify_blocking_finding_prevents_stamp_in_completion_check() {
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true, true]);
-    let s = start_local_adl(&wf, &repo, "shop", "Update header layout.");
+    let s = start_local_adl(&wf, &repo, "shop", "Update the header parser.");
     assert_eq!(s["status"], "completed", "{s}");
     assert_eq!(s["completion_check"]["verdict"], "all_done", "{s}");
     let wf_id = s["workflow_id"].as_str().unwrap().to_owned();

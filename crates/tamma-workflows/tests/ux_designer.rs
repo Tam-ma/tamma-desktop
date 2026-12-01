@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{git, pending_task, respond, status, Harness};
+use common::{design_brief, git, new_project_design_brief, pending_task, respond, status, Harness};
 use serde_json::{json, Value};
 use tamma_providers::clock::SystemClock;
 use tamma_providers::driver::{TokenUsage, TurnOutcome};
@@ -16,70 +16,6 @@ use tamma_workflows::ports::{
     Agent, AgentOutput, AgentRequest, HubAgent, PortError, Scripted, ScriptedAgent,
 };
 use tamma_workflows::Workflows;
-
-fn design_brief() -> Value {
-    let states = || {
-        json!({
-            "empty": {"description": "Show the saved-preferences explanation and one clear action."},
-            "loading": {"description": "Keep the layout stable with labelled loading rows."},
-            "error": {"description": "Show an inline error and a keyboard-focusable retry action."},
-            "longContent": {"description": "Wrap labels and keep actions reachable without horizontal scrolling."},
-            "rtl": {"description": "Mirror the layout while preserving the reading and focus order."}
-        })
-    };
-    json!({
-        "screens": [{
-            "id": "settings",
-            "name": "Preferences",
-            "purpose": "Review and save project preferences.",
-            "layout": "A single settings column with section headings and a sticky save row.",
-            "components": ["FixtureButton"],
-            "copy": "Preferences, Save changes, Changes saved, Try again.",
-            "states": states(),
-            "accessibility": "The heading receives focus on entry; every control has a visible focus indicator."
-        }],
-        "flows": [{
-            "id": "save",
-            "name": "Save preferences",
-            "steps": [{"screenId": "settings", "action": "Change a preference and activate Save changes."}]
-        }],
-        "designSystem": {
-            "summary": "Reuse the fixture accent and the existing compact button treatment.",
-            "sourceFiles": ["src/theme.css", "src/FixtureButton.svelte"],
-            "tokens": [{"name": "--fixture-accent", "value": "#315b7d"}],
-            "components": ["FixtureButton"]
-        },
-        "accessibility": {
-            "contrast": "Text and controls meet WCAG AA contrast in every state.",
-            "focusOrder": "Focus follows the heading, fields, save action, then status message.",
-            "keyboard": "Tab and Shift+Tab traverse controls; Enter and Space activate buttons."
-        },
-        "responsive": {
-            "breakpoints": [{
-                "name": "compact",
-                "range": "below 720px",
-                "layout": "Use one column and full-width actions without truncating copy."
-            }]
-        },
-        "avoid": [
-            "Do not introduce purple gradients.",
-            "Do not use emoji as interface icons.",
-            "Do not add a centred marketing hero."
-        ],
-        "checkableItems": [
-            {"id": "check-token", "section": "design_system", "expectation": "The accent resolves to the fixture token value #315b7d."},
-            {"id": "check-layout", "section": "layout", "screenId": "settings", "expectation": "The settings column and sticky save row match the brief."},
-            {"id": "check-empty", "section": "empty", "screenId": "settings", "expectation": "The empty explanation and action are visible."},
-            {"id": "check-loading", "section": "loading", "screenId": "settings", "expectation": "Loading rows preserve the layout."},
-            {"id": "check-error", "section": "error", "screenId": "settings", "expectation": "The inline error exposes a focusable retry action."},
-            {"id": "check-long", "section": "long_content", "screenId": "settings", "expectation": "Long copy wraps without horizontal scrolling."},
-            {"id": "check-rtl", "section": "rtl", "screenId": "settings", "expectation": "RTL mirrors layout without reversing focus order."},
-            {"id": "check-copy", "section": "copy", "screenId": "settings", "expectation": "The specified labels and feedback copy appear verbatim."},
-            {"id": "check-a11y", "section": "accessibility", "screenId": "settings", "expectation": "AA contrast, focus order and keyboard activation are observable."},
-            {"id": "check-responsive", "section": "responsive", "screenId": "settings", "expectation": "Below 720px the compact layout uses full-width actions."}
-        ]
-    })
-}
 
 fn fixture_project(repo: &std::path::Path) {
     std::fs::create_dir(repo.join("src")).unwrap();
@@ -951,6 +887,7 @@ fn every_way_of_changing_the_live_repo_from_a_design_turn_is_caught() {
         (
             "write a hook",
             Box::new(|_, repo, _| {
+                std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
                 std::fs::write(repo.join(".git/hooks/post-checkout"), "#!/bin/sh\n").unwrap();
             }),
         ),
@@ -1169,4 +1106,25 @@ fn cancelling_a_workflow_removes_its_design_snapshots() {
     wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
         .unwrap();
     assert_eq!(leftover_snapshots(&h), vec!["wf-other.0001".to_owned()]);
+}
+
+#[test]
+fn a_ui_project_without_a_design_system_yet_can_still_be_designed() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"react":"19.0.0"}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "package.json"]);
+    git(&repo, &["commit", "-qm", "add react"]);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let brief = new_project_design_brief();
+    h.agent.push_body(K::UxSpec, brief.clone());
+    let run = start(&wf, &repo, "Add a preferences screen");
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["outputs"]["ux_design"]["brief"], brief);
 }
