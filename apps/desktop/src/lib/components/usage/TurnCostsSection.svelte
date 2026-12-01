@@ -19,26 +19,35 @@
   let group = $state<TotalsDimension>("role");
   let result = $state<TotalsResult | null>(null);
   let failed = $state(false);
-  // Re-read when new turns land (the projection appends one usage row per turn).
+  // Re-read when new turns land (the projection appends one usage row per turn), debounced so
+  // a burst of turns costs one read; the first read and grouping changes are immediate.
   const turnsSeen = $derived(daemon.state.usage.length);
+  const REREAD_MS = 2_000;
+  let lastQuery = "";
 
   $effect(() => {
     void turnsSeen;
-    const query = { group_by: [...GROUPS], ...(since !== null ? { since_ms: since } : {}) };
+    const query = { group_by: [group], ...(since !== null ? { since_ms: since } : {}) };
+    const key = JSON.stringify(query);
+    const delay = key === lastQuery ? REREAD_MS : 0;
+    lastQuery = key;
     let live = true;
-    usage
-      .turnTotals(query)
-      .then((r) => {
-        if (live) {
-          result = r;
-          failed = false;
-        }
-      })
-      .catch(() => {
-        if (live) failed = true;
-      });
+    const timer = setTimeout(() => {
+      usage
+        .turnTotals(query)
+        .then((r) => {
+          if (live) {
+            result = r;
+            failed = false;
+          }
+        })
+        .catch(() => {
+          if (live) failed = true;
+        });
+    }, delay);
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   });
 
@@ -109,8 +118,9 @@
     {#if result.total.unpricedModels.length > 0}
       <p class="px-3 pt-1 text-2xs text-warn" data-testid="turn-costs-unpriced">{i18n.t("turnCosts.unpriced", { models: result.total.unpricedModels.join(", ") })}</p>
     {/if}
-    {#if result.priceTableVersion}
-      <p class="px-3 pb-3 pt-1 text-2xs text-faint">{i18n.t("turnCosts.priceTable", { version: result.priceTableVersion })}</p>
+    {#if result.total.priceTableVersions.length > 0}
+      <!-- The versions the summed records were priced with (never re-priced). -->
+      <p class="px-3 pb-3 pt-1 text-2xs text-faint" data-testid="turn-costs-versions">{i18n.t("turnCosts.priceTable", { version: result.total.priceTableVersions.join(", ") })}</p>
     {/if}
   {/if}
 </section>

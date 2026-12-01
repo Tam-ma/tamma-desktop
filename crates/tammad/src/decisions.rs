@@ -216,6 +216,8 @@ pub(crate) fn decision_usage_record(
             usage_source: UsageSource::Turn,
             duration_ms: Some(e.latency_ms),
             provider_reported_cost_micros: None,
+            // One request per decision.
+            single_request: true,
         },
     )
 }

@@ -1073,13 +1073,7 @@ impl Acc {
             cache_read: true,
             cache_write: false,
         };
-        self.usage = TokenUsage {
-            input_tokens: input.saturating_sub(cached),
-            output_tokens: output.saturating_sub(reasoning),
-            cached_input_tokens: cached,
-            reasoning_tokens: reasoning,
-            cache_write_input_tokens: 0,
-        };
+        self.usage = TokenUsage::from_inclusive(input, cached, output, reasoning, 0);
     }
 }
 
@@ -1443,6 +1437,8 @@ async fn stream_turn(
         model: acc.model,
         usage_reported: Some(acc.reported),
         usage_from_session_log: false,
+        // One HTTP completion per turn.
+        single_request: true,
     })
 }
 

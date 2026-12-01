@@ -1035,6 +1035,7 @@ impl AcpDriver {
                 model: None,
                 usage_reported: Some(st.reported()),
                 usage_from_session_log: false,
+                single_request: false,
             };
             if !st.reported().any() {
                 self.fill_from_session_log(ctx, &st.session_id, started_wall_ms, &mut outcome);

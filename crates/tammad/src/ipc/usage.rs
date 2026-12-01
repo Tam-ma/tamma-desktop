@@ -6,6 +6,8 @@
 //! | `provider.usage.totals` | Totals for a filter (project, run, account, role, time range), overall and per requested dimension (`run`, `role`, `agent`, `account`, `project`, `model`, `day`, `week`) |
 //! | `provider.usage.turns` | The newest matching records (bounded), for drill-down |
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_core::{ErrorCode, EventFilter, EventType, Seq};
@@ -39,32 +41,56 @@ pub(crate) fn is_usage_method(method: &str) -> bool {
     matches!(method, "provider.usage.totals" | "provider.usage.turns")
 }
 
+/// Records read so far per store: the last event seq seen and the parsed records. Each call
+/// reads only events appended since the previous call, so totals never rescan history.
+type RecordCache = std::collections::HashMap<String, (Seq, Arc<Vec<TurnUsageRecord>>)>;
+
+fn record_cache() -> std::sync::MutexGuard<'static, RecordCache> {
+    static CACHE: OnceLock<Mutex<RecordCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
 /// Every stored turn record, oldest first. Records that fail to parse are skipped.
-pub(crate) fn turn_records(store: &Store) -> Result<Vec<TurnUsageRecord>, RpcError> {
+pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, RpcError> {
+    let internal = |e: String| RpcError::new(ErrorCode::Internal, e);
     let ty = EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
-    let mut out = Vec::new();
-    let mut after = Seq::ZERO;
+        .map_err(|e| internal(e.to_string()))?;
+    let key = format!("{}|{}", store.store_id(), store.db_path().display());
+    let head = store.head().map_err(|e| internal(e.to_string()))?;
+    let (mut after, mut records) = match record_cache().get(&key) {
+        // A head behind the cursor means the store was replaced: start over.
+        Some((seq, recs)) if *seq <= head => (*seq, recs.as_ref().clone()),
+        _ => (Seq::ZERO, Vec::new()),
+    };
+    if after == head {
+        if let Some((_, recs)) = record_cache().get(&key) {
+            return Ok(recs.clone());
+        }
+    }
     loop {
         let mut q = EventQuery::after(after);
         q.filter = EventFilter {
             types: vec![ty.clone()],
             tags: Vec::new(),
         };
-        let page = store
-            .read_page(&q)
-            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
-        out.extend(
+        let page = store.read_page(&q).map_err(|e| internal(e.to_string()))?;
+        records.extend(
             page.events
                 .iter()
                 .filter_map(|e| serde_json::from_value::<TurnUsageRecord>(e.payload.clone()).ok()),
         );
         if !page.has_more || page.next_after_seq <= after {
+            after = page.next_after_seq.max(after);
             break;
         }
         after = page.next_after_seq;
     }
-    Ok(out)
+    let records = Arc::new(records);
+    record_cache().insert(key, (after.max(head), records.clone()));
+    Ok(records)
 }
 
 pub(crate) fn call(
@@ -77,7 +103,7 @@ pub(crate) fn call(
         "provider.usage.totals" => {
             let p: TotalsParams = params(raw)?;
             let records = turn_records(store)?;
-            let summary = summarize(&records, &p.filter, &p.group_by);
+            let summary = summarize(records.iter(), &p.filter, &p.group_by);
             Ok(json!({
                 "price_table_version": pricing_version,
                 "total": summary.total,
@@ -138,6 +164,7 @@ mod tests {
                 usage_source: UsageSource::Turn,
                 duration_ms: Some(5),
                 provider_reported_cost_micros: None,
+                single_request: false,
             }
         ))
     }
@@ -201,5 +228,23 @@ mod tests {
             Some(json!({"group_by": ["nonsense"]}))
         )
         .is_err());
+
+        // New turns are picked up incrementally (only events after the cached seq are read).
+        let ty = EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED).unwrap();
+        store
+            .append(AppendRequest::events(vec![NewEvent::new(
+                ty,
+                record("4", "reviewer", Some("r1"), Some(10)),
+            )]))
+            .unwrap();
+        let again = call(
+            &store,
+            None,
+            "provider.usage.totals",
+            Some(json!({"run_id": "r1"})),
+        )
+        .unwrap();
+        assert_eq!(again["total"]["turns"], 3);
+        assert_eq!(turn_records(&store).unwrap().len(), 4);
     }
 }

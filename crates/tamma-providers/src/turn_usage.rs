@@ -191,6 +191,9 @@ pub struct TurnUsageRecord {
     /// Why the cost is not a plain list price (see [`cost_note`]); empty for a list price.
     #[serde(default)]
     pub cost_notes: Vec<String>,
+    /// The context tier the unit prices come from (its prompt threshold), when one applied.
+    #[serde(default)]
+    pub price_tier_above_tokens: Option<u64>,
 }
 
 /// Facts about one finished turn, before pricing.
@@ -211,6 +214,9 @@ pub struct TurnFacts {
     pub usage_source: UsageSource,
     pub duration_ms: Option<u64>,
     pub provider_reported_cost_micros: Option<Micros>,
+    /// The turn was one model request, so its prompt size is that request's prompt size (and a
+    /// context tier can be applied exactly).
+    pub single_request: bool,
 }
 
 /// Canonical role id for records: legacy `orc` is `orchestrator`; empty is `agent`.
@@ -223,8 +229,11 @@ pub fn canonical_role(role: Option<&str>) -> String {
 }
 
 /// `sonnet` → the discovered `claude-sonnet-4-5`, when the alias names exactly one model.
-/// (A user-added alias may itself sit in the list; the full id it names still wins.)
+/// An id that is itself in the catalog always wins (`gpt-5` never becomes `gpt-5-mini`).
 fn resolve_alias(model: &str, discovered: &[String]) -> String {
+    if let Some(exact) = discovered.iter().find(|m| m.eq_ignore_ascii_case(model)) {
+        return exact.clone();
+    }
     let lower = model.to_ascii_lowercase();
     let hits: Vec<&String> = discovered
         .iter()
@@ -293,8 +302,8 @@ pub mod cost_note {
     pub const TOKENS_NOT_REPORTED: &str = "tokens_not_reported";
     /// A price used for tokens this turn is derived, not published.
     pub const DERIVED_PRICE: &str = "derived_price";
-    /// The prompt may have crossed the model's long-context price tier; the standard price was
-    /// used because per-request prompt sizes are not known.
+    /// The turn's prompt total crossed a context price tier, but the turn spanned several
+    /// requests whose individual prompt sizes are not known, so the standard price was used.
     pub const LONG_CONTEXT_POSSIBLE: &str = "long_context_possible";
 }
 
@@ -302,6 +311,7 @@ pub mod cost_note {
 pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
     let resolved = pricing.resolve(&f.model);
     let mut notes: Vec<String> = Vec::new();
+    let mut tier: Option<u64> = None;
     let (cost, basis, prices) = match &resolved {
         None => {
             notes.push(cost_note::PRICE_UNKNOWN.into());
@@ -314,7 +324,32 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
             (None, basis, UnitPrices::default())
         }
         Some(r) => {
-            let p = r.prices;
+            let prompt = [f.tokens.input, f.tokens.cache_read, f.tokens.cache_write]
+                .iter()
+                .filter_map(|t| t.0)
+                .fold(0u64, u64::saturating_add);
+            // The highest context tier the prompt crosses.
+            let crossed = r
+                .tiers
+                .iter()
+                .filter(|t| prompt > t.above_prompt_tokens)
+                .max_by_key(|t| t.above_prompt_tokens);
+            let p = match crossed {
+                Some(t) if f.single_request => {
+                    tier = Some(t.above_prompt_tokens);
+                    UnitPrices {
+                        input: t.prices.input.or(r.prices.input),
+                        output: t.prices.output.or(r.prices.output),
+                        cache_read: t.prices.cache_read.or(r.prices.cache_read),
+                        cache_write: t.prices.cache_write.or(r.prices.cache_write),
+                    }
+                }
+                Some(_) => {
+                    notes.push(cost_note::LONG_CONTEXT_POSSIBLE.into());
+                    r.prices
+                }
+                None => r.prices,
+            };
             let output = match (f.tokens.output.0, f.tokens.reasoning.0) {
                 (Some(o), Some(x)) => Some(o.saturating_add(x)),
                 (o, x) => o.or(x),
@@ -344,10 +379,6 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
                     None => missing = true,
                 }
             }
-            let prompt = [f.tokens.input, f.tokens.cache_read, f.tokens.cache_write]
-                .iter()
-                .filter_map(|t| t.0)
-                .fold(0u64, u64::saturating_add);
             if !r.exact {
                 notes.push(cost_note::FAMILY_PRICE.into());
             }
@@ -356,11 +387,6 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
             }
             if derived_used {
                 notes.push(cost_note::DERIVED_PRICE.into());
-            }
-            if r.long_context
-                .is_some_and(|lc| prompt > lc.above_prompt_tokens)
-            {
-                notes.push(cost_note::LONG_CONTEXT_POSSIBLE.into());
             }
             let cost = (counted && !overflow)
                 .then(|| Micros::try_from(total).ok())
@@ -399,6 +425,7 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
         price_source: resolved.as_ref().map(|r| r.source),
         price_model: resolved.map(|r| r.model),
         cost_notes: notes,
+        price_tier_above_tokens: tier,
         unit_prices_per_mtok: prices,
         provider_reported_cost_usd: f.provider_reported_cost_micros.map(format_usd),
     }
@@ -657,6 +684,7 @@ mod tests {
             usage_source: UsageSource::Turn,
             duration_ms: Some(1_000),
             provider_reported_cost_micros: None,
+            single_request: false,
         }
     }
 
@@ -743,6 +771,33 @@ mod tests {
     }
 
     #[test]
+    fn codex_cached_and_reasoning_tokens_are_billed_once() {
+        // GLM's review probe: a 100K-token prompt, 90% served from cache, and 10K output of
+        // which 8K is reasoning, on gpt-5 ($1.25 in / $10 out / $0.125 cache read per Mtok).
+        let breakdown = serde_json::json!({
+            "inputTokens": 100_000, "cachedInputTokens": 90_000,
+            "outputTokens": 10_000, "reasoningOutputTokens": 8_000
+        });
+        let usage = crate::drivers::codex::codex_usage(&breakdown);
+        let reported = crate::drivers::codex::codex_usage_reported(&breakdown);
+        let mut f = facts(
+            "t",
+            "implementer",
+            "gpt-5",
+            TurnTokens::from_usage(&usage, Some(reported)),
+        );
+        f.tokens.cache_write = TokenCount::NOT_REPORTED;
+        let r = price_turn(&Pricing::shipped(), f);
+        // 10K × 1.25 + 90K × 0.125 + 10K × 10 = $0.12375 (not $0.31625).
+        assert_eq!(r.equivalent_cost_micros, Some(123_750));
+        assert_eq!(r.cost_basis, CostBasis::ListPrice);
+        assert_eq!(r.tokens.input, TokenCount::reported(10_000));
+        assert_eq!(r.tokens.cache_read, TokenCount::reported(90_000));
+        assert_eq!(r.tokens.output, TokenCount::reported(2_000));
+        assert_eq!(r.tokens.reasoning, TokenCount::reported(8_000));
+    }
+
+    #[test]
     fn unbilled_kinds_do_not_make_a_list_price_an_estimate() {
         // OpenAI models do not bill cache writes; Codex never reports them.
         let mut t = full(1_000, 100, 10, 0);
@@ -755,12 +810,12 @@ mod tests {
     #[test]
     fn unknown_prices_are_estimated_with_a_reason_and_listed() {
         let p = Pricing::shipped();
-        // Models this user runs that have no published price in the table: never guessed.
+        // Models with no price in the table: never guessed.
         let recs: Vec<TurnUsageRecord> = [
-            "gpt-6.2-astra",
-            "gemini-4-neon",
-            "kimi-code/k3.1-pro",
-            "glm-5.1",
+            "gpt-9-unreleased",
+            "gemini-9-pro",
+            "kimi-code/kimi-for-coding",
+            "glm-9",
             "claude-opus-9",
         ]
         .iter()
@@ -778,14 +833,14 @@ mod tests {
         assert!(s
             .total
             .unpriced_models
-            .contains(&"gpt-6.2-astra".to_owned()));
+            .contains(&"gpt-9-unreleased".to_owned()));
         // Unknown price and nothing reported: not reported.
         let r = price_turn(&p, facts("t", "qa", "mystery-1", TurnTokens::default()));
         assert_eq!(r.cost_basis, CostBasis::NotReported);
     }
 
     #[test]
-    fn current_claude_prices_derived_cache_and_long_context() {
+    fn generated_table_prices_and_context_tiers() {
         let p = Pricing::shipped();
         let r = price_turn(
             &p,
@@ -811,7 +866,7 @@ mod tests {
             ),
         );
         assert_eq!(r.equivalent_cost_micros, Some(48_000_000));
-        // Haiku 5.5: cache prices are derived, so a turn that used the cache is an estimate.
+        // Haiku 5.5 cache prices now come from the table: a list price.
         let r = price_turn(
             &p,
             facts(
@@ -821,26 +876,35 @@ mod tests {
                 full(50_000, 1_000, 10_000, 0),
             ),
         );
-        assert_eq!(r.cost_basis, CostBasis::Estimated);
-        assert_eq!(r.cost_notes, vec![cost_note::DERIVED_PRICE.to_owned()]);
-        let r = price_turn(
-            &p,
-            facts("t", "qa", "claude-haiku-5-5", full(50_000, 1_000, 0, 0)),
-        );
-        assert_eq!(
-            r.cost_basis,
-            CostBasis::ListPrice,
-            "no cache tokens, published prices only"
-        );
-        // Over 100K prompt tokens in a turn: the long tier may apply → estimated.
-        let r = price_turn(
+        assert_eq!(r.cost_basis, CostBasis::ListPrice);
+        assert_eq!(r.unit_prices_per_mtok.cache_read, Some(0.01));
+
+        // A multi-request CLI turn whose prompt total crosses 100K: standard price, estimated.
+        let multi = price_turn(
             &p,
             facts("t", "qa", "claude-haiku-5-5", full(150_000, 1_000, 0, 0)),
         );
-        assert_eq!(r.cost_basis, CostBasis::Estimated);
-        assert!(r
-            .cost_notes
-            .contains(&cost_note::LONG_CONTEXT_POSSIBLE.to_owned()));
+        assert_eq!(multi.cost_basis, CostBasis::Estimated);
+        assert_eq!(
+            multi.cost_notes,
+            vec![cost_note::LONG_CONTEXT_POSSIBLE.to_owned()]
+        );
+        assert_eq!(multi.unit_prices_per_mtok.input, Some(0.1));
+        assert_eq!(multi.price_tier_above_tokens, None);
+        // One request with a known 150K prompt: the tier applies exactly, at list price.
+        let mut one = facts("t", "qa", "claude-haiku-5-5", full(150_000, 1_000, 0, 0));
+        one.single_request = true;
+        let one = price_turn(&p, one);
+        assert_eq!(one.cost_basis, CostBasis::ListPrice);
+        assert_eq!(one.price_tier_above_tokens, Some(100_000));
+        assert_eq!(one.unit_prices_per_mtok.input, Some(0.5));
+        assert_eq!(one.equivalent_cost_micros, Some(75_000 + 2_500));
+        // Below the threshold nothing changes, single request or not.
+        let mut small = facts("t", "qa", "gpt-6.2-astra", full(200_000, 1_000, 0, 0));
+        small.single_request = true;
+        let small = price_turn(&p, small);
+        assert_eq!(small.price_tier_above_tokens, None);
+        assert_eq!(small.unit_prices_per_mtok.input, Some(8.0));
     }
 
     #[test]
@@ -969,6 +1033,12 @@ mod tests {
         assert_eq!(
             (m.as_str(), src),
             ("claude-opus-4-8", ModelSource::Reported)
+        );
+        // An exact catalog id is never swapped for its only substring sibling.
+        let codex = vec!["gpt-5".to_owned(), "gpt-5-mini".to_owned()];
+        assert_eq!(
+            resolve_model(None, "gpt-5", None, &codex, "codex").0,
+            "gpt-5"
         );
         assert_eq!(canonical_role(Some("orc")), "orchestrator");
         assert_eq!(canonical_role(None), "agent");

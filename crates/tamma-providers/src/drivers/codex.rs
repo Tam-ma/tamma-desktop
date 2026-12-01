@@ -874,14 +874,17 @@ pub fn codex_rate_limit_events(params: &Value) -> Vec<TurnEvent> {
 }
 
 /// `thread/tokenUsage/updated` breakdown → [`TokenUsage`].
+/// Codex counts are inclusive (`inputTokens` includes `cachedInputTokens`, `outputTokens`
+/// includes `reasoningOutputTokens`); they are normalized to disjoint buckets here so cached and
+/// reasoning tokens are billed once.
 pub fn codex_usage(breakdown: &Value) -> TokenUsage {
-    TokenUsage {
-        input_tokens: u64_at(breakdown, "inputTokens"),
-        output_tokens: u64_at(breakdown, "outputTokens"),
-        cached_input_tokens: u64_at(breakdown, "cachedInputTokens"),
-        reasoning_tokens: u64_at(breakdown, "reasoningOutputTokens"),
-        cache_write_input_tokens: u64_at(breakdown, "cacheWriteInputTokens"),
-    }
+    TokenUsage::from_inclusive(
+        u64_at(breakdown, "inputTokens"),
+        u64_at(breakdown, "cachedInputTokens"),
+        u64_at(breakdown, "outputTokens"),
+        u64_at(breakdown, "reasoningOutputTokens"),
+        u64_at(breakdown, "cacheWriteInputTokens"),
+    )
 }
 
 /// Which Codex breakdown fields were present.
@@ -1588,6 +1591,7 @@ impl CodexDriver {
             model: thread_model,
             usage_reported: Some(st.usage_reported),
             usage_from_session_log: false,
+            single_request: false,
         });
         let reusable = conn.alive();
         (result, reusable)

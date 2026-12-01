@@ -1262,6 +1262,7 @@ mod tests {
                     model: Some("jev".into()),
                     latency_ms: 1,
                     input_tokens: 0,
+                    output_tokens: None,
                     cost_usd: 0.0,
                 }
             }

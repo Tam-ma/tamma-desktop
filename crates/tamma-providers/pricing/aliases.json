@@ -1,0 +1,15 @@
+{
+  "note": "Tamma's model aliases, added to the generated price table. Claude Code's opus/sonnet/haiku/fable aliases resolve to the current generation; the model id a tool reports always wins over an alias. Kimi Code logs ids like kimi-code/k3.1-pro (the provider prefix is dropped before lookup). kimi-for-coding is deliberately not mapped: it is a routing name, so its turns are priced only when Kimi reports the underlying model. Effort suffixes (-high, -medium, -low, -minimal, -xhigh) are stripped at lookup when no exact model matches.",
+  "aliases": {
+    "claude-opus-5-5": ["opus"],
+    "claude-sonnet-5-5": ["sonnet"],
+    "claude-haiku-5-5": ["haiku"],
+    "claude-fable-5-2": ["fable"],
+    "kimi-k3": ["k3"],
+    "kimi-k3.1-pro": ["k3.1-pro"],
+    "kimi-k3.1-pro-highspeed": ["k3.1-pro-highspeed"]
+  },
+  "families": [
+    {"prefix": "jev", "model": "jev", "exact": true}
+  ]
+}

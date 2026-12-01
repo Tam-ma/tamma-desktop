@@ -401,9 +401,11 @@ pub fn zai_plan(
     let (status, body) = get(&url, &key)?;
     let code = body.get("code").and_then(Value::as_i64);
     if matches!(status, 401 | 403) || matches!(code, Some(401 | 403)) {
+        // A limits-check failure is not a sign-in failure: the account keeps routing and its
+        // last-good readings stay, marked stale (never `AuthExpired`, which signs it out).
         return Err(ProviderError::new(
-            ErrorKind::AuthExpired,
-            "Z.ai refused the saved key",
+            ErrorKind::Unavailable,
+            "Z.ai refused the saved key for the limits check",
         ));
     }
     if !(200..300).contains(&status) {
@@ -634,6 +636,14 @@ mod tests {
         assert_eq!(
             zai_plan(None, None, None, NOW, &get).unwrap_err().kind,
             ErrorKind::Unsupported
+        );
+        let refused = |_: &str, _: &str| Ok((401, json!({"code": 401})));
+        assert_eq!(
+            zai_plan(Some("k"), None, None, NOW, &refused)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unavailable,
+            "a refused limits check never signs the account out"
         );
     }
 

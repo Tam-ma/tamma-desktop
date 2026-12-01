@@ -1,0 +1,25 @@
+{
+  "note": "Owner-provided prices (USD per million tokens, snapshot 2026-11-30), used only for models the LiteLLM source does not list. Jev is TypeSafe's decision service, priced per service.",
+  "models": [
+    {"provider": "anthropic", "model": "claude-fable-5-2", "input": 8, "output": 40, "cache_read": 0.2, "cache_write": 10},
+    {"provider": "anthropic", "model": "claude-opus-5-5", "input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5},
+    {"provider": "anthropic", "model": "claude-sonnet-5-5", "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5},
+    {"provider": "anthropic", "model": "claude-haiku-5-5", "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125,
+     "tiers": [{"above_prompt_tokens": 100000, "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write": 0.625}]},
+    {"provider": "openai", "model": "gpt-6.2-astra", "input": 8, "output": 40, "cache_read": 0.4, "cache_write": 10},
+    {"provider": "openai", "model": "gpt-6.2-sol", "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5},
+    {"provider": "openai", "model": "gpt-6-astra", "input": 10, "output": 50, "cache_read": 1.0, "cache_write": 12.5},
+    {"provider": "google", "model": "gemini-4-neon", "input": 3, "output": 15, "cache_read": 0.15, "cache_write": null},
+    {"provider": "google", "model": "gemini-4-carbon", "input": 2, "output": 10, "cache_read": 0.1, "cache_write": null},
+    {"provider": "moonshot", "model": "kimi-k3", "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3},
+    {"provider": "moonshot", "model": "kimi-k3.1-pro", "input": 2, "output": 10, "cache_read": 0.2, "cache_write": 2},
+    {"provider": "moonshot", "model": "kimi-k3.1-pro-highspeed", "input": 4, "output": 20, "cache_read": 0.2, "cache_write": 4},
+    {"provider": "zhipu", "model": "glm-5", "input": 1.0, "output": 3.2, "cache_read": 0.2, "cache_write": 0},
+    {"provider": "zhipu", "model": "glm-5-code", "input": 1.2, "output": 5.0, "cache_read": 0.3, "cache_write": 0},
+    {"provider": "zhipu", "model": "glm-5.1", "input": 1.4, "output": 4.4, "cache_read": 0.26, "cache_write": 0},
+    {"provider": "zhipu", "model": "glm-5.2", "input": 1.4, "output": 4.4, "cache_read": 0.26, "cache_write": 0},
+    {"provider": "zhipu", "model": "glm-5.3", "input": 1.4, "output": 4.4, "cache_read": 0.26, "cache_write": 0},
+    {"provider": "zhipu", "model": "glm-5.3-flash", "input": 0.15, "output": 0.5, "cache_read": 0.03, "cache_write": 0},
+    {"provider": "typesafe", "model": "jev", "input": 0.042, "output": null, "cache_read": null, "cache_write": null}
+  ]
+}

@@ -410,6 +410,20 @@ impl TurnRequest {
     }
 }
 
+/// Token counts in **disjoint** buckets: `input_tokens` excludes cache reads and cache writes,
+/// `output_tokens` excludes `reasoning_tokens`. Drivers normalize at their boundary:
+///
+/// | Source | Reports | Normalization |
+/// |---|---|---|
+/// | Claude Code / Anthropic API | disjoint (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`) | none |
+/// | OpenAI APIs (chat, responses) | prompt incl. cached, completion incl. reasoning | [`TokenUsage::from_inclusive`] |
+/// | Codex (`exec --json`, app-server) | same inclusive semantics as the OpenAI API | [`TokenUsage::from_inclusive`] |
+/// | Ollama | prompt / eval counts, no cache or reasoning | none |
+/// | Kimi Code session log | disjoint (`inputOther`, `inputCacheRead`, `inputCacheCreation`, `output`) | none |
+/// | Gemini CLI | `stats.input` excludes `cached` | uses `input`, not `input_tokens` |
+/// | OpenCode | disjoint `tokens.input` / `cache.read` / `cache.write`, `output` / `reasoning` | none |
+/// | Cursor / Pi | input and output only | none |
+/// | ACP `Usage` | the spec does not say whether `inputTokens` includes cached reads; agents seen so far report disjoint counts | none |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
@@ -484,6 +498,26 @@ impl UsageReported {
 }
 
 impl TokenUsage {
+    /// Normalizes OpenAI-style *inclusive* counts (prompt tokens that include cached reads,
+    /// output tokens that include reasoning) into the disjoint buckets every consumer bills:
+    /// `input_tokens` excludes cache reads and `output_tokens` excludes reasoning, so each token
+    /// is billed exactly once (cache reads at the cache rate, reasoning at the output rate).
+    pub fn from_inclusive(
+        input_incl_cached: u64,
+        cached: u64,
+        output_incl_reasoning: u64,
+        reasoning: u64,
+        cache_write: u64,
+    ) -> Self {
+        TokenUsage {
+            input_tokens: input_incl_cached.saturating_sub(cached),
+            output_tokens: output_incl_reasoning.saturating_sub(reasoning),
+            cached_input_tokens: cached,
+            reasoning_tokens: reasoning,
+            cache_write_input_tokens: cache_write,
+        }
+    }
+
     pub fn total(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.output_tokens)
@@ -520,6 +554,9 @@ pub struct TurnOutcome {
     /// Where the counts came from when not the turn itself (e.g. the tool's session log).
     #[serde(default)]
     pub usage_from_session_log: bool,
+    /// The turn was exactly one model request (its prompt size is known per request).
+    #[serde(default)]
+    pub single_request: bool,
 }
 
 /// Confirmed reset-credit redemption outcomes.
@@ -1063,6 +1100,7 @@ mod streaming_tests {
                 model: None,
                 usage_reported: None,
                 usage_from_session_log: false,
+                single_request: false,
             })
         }
     }

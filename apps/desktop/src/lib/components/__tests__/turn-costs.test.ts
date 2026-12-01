@@ -117,9 +117,11 @@ describe("models without a published price", () => {
 
 describe("Usage page breakdown", () => {
   it("groups every turn by role and account", async () => {
-    vi.spyOn(daemon, "request").mockResolvedValue(totals as never);
+    const req = vi.spyOn(daemon, "request").mockResolvedValue(totals as never);
     render(TurnCostsSection, { props: { since: null } });
     await waitFor(() => expect(screen.getAllByTestId("turn-costs-row")).toHaveLength(2));
+    // Only the shown grouping is queried.
+    expect(req).toHaveBeenCalledWith("daemon_call", { op: { op: "usage_totals", group_by: ["role"] } });
     const byRole = screen.getAllByTestId("turn-costs-row").map((r) => r.textContent ?? "");
     expect(byRole[0]).toContain("Developer"); // most expensive first
     expect(byRole[1]).toContain("Tamma");

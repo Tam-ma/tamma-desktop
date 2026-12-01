@@ -484,6 +484,7 @@ impl ProviderDriver for ScriptedDriver {
             model: None,
             usage_reported: None,
             usage_from_session_log: false,
+            single_request: false,
         })
     }
 
@@ -629,6 +630,7 @@ impl ScriptedDriver {
             model: None,
             usage_reported: None,
             usage_from_session_log: false,
+            single_request: false,
         };
         sink.on_event(TurnEvent::TurnCompleted(outcome.clone()));
         Ok(outcome)

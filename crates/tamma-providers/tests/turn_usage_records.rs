@@ -28,6 +28,7 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
         model: model.map(str::to_owned),
         usage_reported: reported,
         usage_from_session_log: false,
+        single_request: false,
     }
 }
 
@@ -156,10 +157,10 @@ fn unreported_usage_is_not_zero_and_the_account_default_is_resolved() {
     fx.run("implementer", None);
     let rec = fx.records().pop().unwrap();
     assert!(!rec.model.is_empty(), "the model is never empty");
-    assert_eq!(
-        rec.model, "claude-sonnet-4-5",
-        "default alias resolved against the catalog"
-    );
+    // The account lists several Sonnet generations, so the alias names no single model: it is
+    // kept, and the price table maps Claude Code's `sonnet` to the current generation.
+    assert_eq!(rec.model, "sonnet");
+    assert_eq!(rec.price_model.as_deref(), Some("claude-sonnet-5-5"));
     assert_eq!(json_source(&rec), "account_default");
     let json = serde_json::to_value(&rec).unwrap();
     assert_eq!(json["tokens"]["input"], "not_reported");

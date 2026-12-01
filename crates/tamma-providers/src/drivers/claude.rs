@@ -674,6 +674,7 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
             (a, b) => a.or(b),
         },
         usage_from_session_log: false,
+        single_request: false,
     }
 }
 

@@ -13,8 +13,10 @@
 //! token counts and a model id. (Idea credit: the community t3code-usage-dashboard project,
 //! which prices Kimi session logs at Moonshot API rates.)
 
-use std::io::{BufRead, BufReader};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -22,8 +24,25 @@ use crate::driver::{TokenUsage, UsageReported};
 
 /// Largest log read (bytes); larger logs are skipped rather than read in full.
 const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
-/// Workspace directories scanned when the session index has no entry.
-const MAX_WORKSPACES: usize = 4_096;
+/// Workspace directories scanned to find a session the first time it is seen.
+const MAX_WORKSPACES: usize = 1_024;
+/// Sessions / logs remembered (folder and read offset) before the caches are reset.
+const MAX_CACHED: usize = 512;
+
+/// Per-process caches: session folder by (home, id), and how far each log has been read. A
+/// turn reads only the bytes appended since the previous turn of the same session.
+#[derive(Default)]
+struct Caches {
+    dirs: HashMap<(PathBuf, String), PathBuf>,
+    offsets: HashMap<PathBuf, u64>,
+}
+
+fn caches() -> std::sync::MutexGuard<'static, Caches> {
+    static C: OnceLock<Mutex<Caches>> = OnceLock::new();
+    C.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
 
 /// Usage summed from a session log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +71,10 @@ pub fn kimi_session_dir(home: &Path, session_id: &str) -> Option<PathBuf> {
     } else {
         vec![format!("session_{session_id}"), session_id.to_owned()]
     };
+    let key = (home.to_path_buf(), session_id.to_owned());
+    if let Some(dir) = caches().dirs.get(&key).filter(|d| d.is_dir()) {
+        return Some(dir.clone());
+    }
     let sessions = home.join("sessions");
     let entries = std::fs::read_dir(&sessions).ok()?;
     for ws in entries.flatten().take(MAX_WORKSPACES) {
@@ -61,6 +84,11 @@ pub fn kimi_session_dir(home: &Path, session_id: &str) -> Option<PathBuf> {
         for name in &names {
             let dir = ws.path().join(name);
             if dir.is_dir() {
+                let mut c = caches();
+                if c.dirs.len() >= MAX_CACHED {
+                    c.dirs.clear();
+                }
+                c.dirs.insert(key, dir.clone());
                 return Some(dir);
             }
         }
@@ -76,20 +104,51 @@ pub fn kimi_turn_usage(home: &Path, session_id: &str, since_ms: i64) -> Option<L
     if !meta.is_file() || meta.len() > MAX_LOG_BYTES {
         return None;
     }
-    let file = std::fs::File::open(&log).ok()?;
-    parse_kimi_wire(BufReader::new(file), since_ms)
+    let mut file = std::fs::File::open(&log).ok()?;
+    // Resume where the previous turn stopped; a shorter file was rewritten, so start over.
+    let start = caches()
+        .offsets
+        .get(&log)
+        .copied()
+        .filter(|o| *o <= meta.len())
+        .unwrap_or(0);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let (usage, consumed) = parse_kimi_wire_from(BufReader::new(file), since_ms);
+    let mut c = caches();
+    if c.offsets.len() >= MAX_CACHED {
+        c.offsets.clear();
+    }
+    c.offsets.insert(log, start + consumed);
+    usage
 }
 
 /// Parses a Kimi `wire.jsonl` stream (see the module docs).
 pub fn parse_kimi_wire(reader: impl BufRead, since_ms: i64) -> Option<LoggedUsage> {
+    parse_kimi_wire_from(reader, since_ms).0
+}
+
+/// Like [`parse_kimi_wire`], also returning how many bytes of complete lines were consumed (a
+/// trailing line still being written is left for the next read).
+fn parse_kimi_wire_from(mut reader: impl BufRead, since_ms: i64) -> (Option<LoggedUsage>, u64) {
     let mut out = LoggedUsage {
         usage: TokenUsage::default(),
         reported: UsageReported::default(),
         model: None,
         records: 0,
     };
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    let mut consumed = 0u64;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.last() != Some(&b'\n') {
+            break;
+        }
+        consumed += buf.len() as u64;
+        let line = String::from_utf8_lossy(&buf);
         if !line.contains("usage.record") {
             continue;
         }
@@ -129,7 +188,7 @@ pub fn parse_kimi_wire(reader: impl BufRead, since_ms: i64) -> Option<LoggedUsag
         }
         out.records += 1;
     }
-    (out.records > 0).then_some(out)
+    ((out.records > 0).then_some(out), consumed)
 }
 
 #[cfg(test)]
@@ -160,13 +219,34 @@ not json usage.record
     }
 
     #[test]
+    fn later_turns_read_only_appended_lines() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions/wd_y/session_inc-1/agents/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("wire.jsonl");
+        std::fs::write(&log, WIRE).unwrap();
+        let first = kimi_turn_usage(home.path(), "inc-1", 0).unwrap();
+        assert_eq!(first.records, 2);
+        // Nothing new: nothing counted (old lines are not re-read).
+        assert!(kimi_turn_usage(home.path(), "inc-1", 0).is_none());
+        // A partial line is left for the next read.
+        let rec = r#"{"type":"usage.record","model":"m","usage":{"inputOther":4,"output":1},"usageScope":"turn","time":3000}"#;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut f, rec.as_bytes()).unwrap();
+        assert!(kimi_turn_usage(home.path(), "inc-1", 0).is_none());
+        std::io::Write::write_all(&mut f, b"\n").unwrap();
+        let next = kimi_turn_usage(home.path(), "inc-1", 0).unwrap();
+        assert_eq!((next.records, next.usage.input_tokens), (1, 4));
+    }
+
+    #[test]
     fn finds_the_session_by_id_and_refuses_odd_ids() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("sessions/wd_x/session_abc-1/agents/main");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("wire.jsonl"), WIRE).unwrap();
         assert!(kimi_turn_usage(home.path(), "abc-1", 0).is_some());
-        assert!(kimi_turn_usage(home.path(), "session_abc-1", 0).is_some());
+        assert!(kimi_session_dir(home.path(), "session_abc-1").is_some());
         assert!(kimi_turn_usage(home.path(), "../etc", 0).is_none());
         assert!(kimi_turn_usage(home.path(), "missing", 0).is_none());
     }

@@ -3422,6 +3422,7 @@ impl ProviderHub {
                 usage_source,
                 duration_ms: u64::try_from(now.saturating_sub(d.started_at_ms)).ok(),
                 provider_reported_cost_micros: outcome.reported_cost_micros,
+                single_request: outcome.single_request,
             },
         )
     }
