@@ -12,8 +12,8 @@
     custom: boolean;
     /** Short tool name for messages, e.g. "Claude". */
     toolName?: string;
-    /** The folder "Normal sign-in" uses, e.g. "~/.claude". */
-    normalFolder?: string | null;
+    /** The folder "Normal sign-in" uses, e.g. "~/.claude", and what redirects it, if anything. */
+    normalFolder?: { folder: string; source: string | null } | null;
     /** Another account that already signs in through this tool's normal folder. */
     normalInUse?: FolderAccount | null;
   } = $props();
@@ -47,7 +47,11 @@
       {#if normalInUse}
         <option value="system" disabled>{t("provider.systemInUse", { name: normalInUse.displayName })}</option>
       {:else}
-        <option value="system">{normalFolder ? t("provider.systemAt", { folder: normalFolder }) : t("provider.system")}</option>
+        <option value="system">{normalFolder
+          ? normalFolder.source
+            ? t("provider.systemAtFrom", { folder: normalFolder.folder, source: normalFolder.source })
+            : t("provider.systemAt", { folder: normalFolder.folder })
+          : t("provider.system")}</option>
       {/if}
       <option value="isolated">{t("provider.isolated")}</option>
       {#if custom}<option value="custom">{t("provider.custom")}</option>{/if}

@@ -31,6 +31,8 @@ export interface ProviderInstance {
   readonly profileEnvVar?: string | null;
   readonly accountHome?: AccountHome;
   readonly accountFolder?: string;
+  /** Session variable (e.g. XDG_CONFIG_HOME) that redirects a Normal sign-in folder. */
+  readonly accountFolderSource?: string;
   readonly account: string;
   readonly plan: string;
   readonly enabled: boolean;
@@ -115,6 +117,7 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
       ? { custom: String(obj(o["account_home"])["custom"]) }
       : o["account_home"] === "isolated" ? "isolated" : "system",
     ...(typeof o["account_folder"] === "string" ? {accountFolder: o["account_folder"]} : {}),
+    ...(typeof o["account_folder_source"] === "string" ? {accountFolderSource: o["account_folder_source"]} : {}),
     account: s(o["account"]).trim(),
     plan: s(o["plan"]).trim(),
     enabled,

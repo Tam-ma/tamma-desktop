@@ -82,6 +82,7 @@ export interface FolderAccount {
   readonly displayName: string;
   readonly accountHome?: AccountHome;
   readonly accountFolder?: string;
+  readonly accountFolderSource?: string;
 }
 
 const REGISTRY_SYSTEM_TOOL: Readonly<Record<string, string>> = {
@@ -121,30 +122,18 @@ export function normalFolderOwner(
 }
 
 /**
- * Each tool's default folder, with home shown as `~`. Mirrors `tamma_core::tool_folders` and
- * `account_folder.rs`: "Normal sign-in" always means this folder, whatever Tamma was opened with.
+ * The folder "Normal sign-in" uses for this tool, as the backend resolved it: always the tool's
+ * own default, unless a session-wide XDG folder redirects it (then `source` names it).
  */
-const NORMAL_FOLDER_BY_VAR: Readonly<Record<string, string>> = {
-  CLAUDE_CONFIG_DIR: "~/.claude",
-  CODEX_HOME: "~/.codex",
-  CURSOR_CONFIG_DIR: "~/.cursor",
-  PI_CODING_AGENT_DIR: "~/.pi/agent",
-  GEMINI_HOME: "~/.gemini",
-  KIMI_CODE_HOME: "~/.kimi-code",
-  KIMI_SHARE_DIR: "~/.kimi",
-  QWEN_HOME: "~/.qwen",
-};
-
-/** The folder "Normal sign-in" uses for this tool, preferring what the backend resolved. */
 export function normalFolderFor(
   accounts: readonly FolderAccount[],
   driver: string,
-  profileEnvVar: string | null | undefined,
-): string | null {
-  const resolved = normalFolderOwner(accounts, driver)?.accountFolder;
-  if (resolved) return resolved;
-  if (systemTool(driver) === "opencode") return "~/.local/share/opencode";
-  return profileEnvVar ? NORMAL_FOLDER_BY_VAR[profileEnvVar] ?? null : null;
+  normalFolders: Readonly<Record<string, { folder: string; source: string | null }>>,
+): { folder: string; source: string | null } | null {
+  const known = normalFolders[driver] ?? normalFolders[systemTool(driver)];
+  if (known) return known;
+  const owner = normalFolderOwner(accounts, driver);
+  return owner?.accountFolder ? { folder: owner.accountFolder, source: owner.accountFolderSource ?? null } : null;
 }
 
 /** Tool account-folder variables and the tool each belongs to (the wizard's driver ids). */

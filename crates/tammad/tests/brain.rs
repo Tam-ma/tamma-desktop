@@ -1156,8 +1156,8 @@ async fn non_enforcing_ranked_account_surfaces_restrictions_unenforced() {
         ambient: AmbientEnv::Fixed(vec![
             ("PATH".into(), "/usr/bin:/bin".into()),
             (
-                "CODEX_HOME".into(),
-                home.root.path().join("codex-home").display().to_string(),
+                "HOME".into(),
+                home.root.path().join("home").display().to_string(),
             ),
         ]),
         default_mcp_servers: Vec::new(),

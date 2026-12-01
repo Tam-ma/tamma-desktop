@@ -5,12 +5,17 @@
 //! account-folder variables such as `CLAUDE_CONFIG_DIR` are never passed on to the background
 //! service or to tool processes. When one was set, Settings tells the user once and offers to
 //! add that folder as its own account.
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use tamma_core::tool_folders::{default_folder, is_tool_folder_var, TOOL_FOLDER_VARS};
 
-/// The launch environment without any tool account-folder variable.
+/// The launch environment without any tool account-folder variable. Values that are not valid
+/// Unicode are skipped rather than aborting.
 pub fn launch_env() -> Vec<(String, String)> {
-    tamma_core::tool_folders::without_tool_folder_vars(std::env::vars())
+    tamma_core::tool_folders::without_tool_folder_vars(
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    )
 }
 
 /// Removes every tool account-folder variable from a child command's environment.
@@ -20,12 +25,31 @@ pub fn scrub(cmd: &mut std::process::Command) {
     }
 }
 
-fn home_dir(env: &[(String, String)]) -> Option<PathBuf> {
+fn home_dir(env: &[(OsString, OsString)]) -> Option<PathBuf> {
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     env.iter()
         .rev()
-        .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
+        .find(|(k, v)| k.to_str().is_some_and(|k| k.eq_ignore_ascii_case(key)) && !v.is_empty())
         .map(|(_, v)| PathBuf::from(v))
+}
+
+/// Lexically resolves `.` and `..`, and folds case where the file system usually ignores it.
+fn comparable(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(out.to_string_lossy().to_lowercase())
+    } else {
+        out
+    }
 }
 
 /// Shows the home folder as `~`.
@@ -48,11 +72,11 @@ pub struct InheritedFolder {
 }
 
 /// Lists inherited tool folders that point somewhere other than the tool's default.
-pub fn inherited_folders(env: &[(String, String)]) -> Vec<InheritedFolder> {
+pub fn inherited_folders(env: &[(OsString, OsString)]) -> Vec<InheritedFolder> {
     let home = home_dir(env);
     let mut found = Vec::new();
     for (key, value) in env {
-        let value = value.trim();
+        let Some(key) = key.to_str() else { continue };
         if value.is_empty() || !is_tool_folder_var(key) {
             continue;
         }
@@ -74,10 +98,9 @@ pub fn inherited_folders(env: &[(String, String)]) -> Vec<InheritedFolder> {
             _ => raw,
         };
         let default = default_folder(variable).and_then(|rel| Some(home.as_ref()?.join(rel)));
-        let normalize = |p: &Path| p.components().collect::<PathBuf>();
         if default
             .as_deref()
-            .is_some_and(|d| normalize(d) == normalize(&path))
+            .is_some_and(|d| comparable(d) == comparable(&path))
         {
             continue;
         }
@@ -93,7 +116,7 @@ pub fn inherited_folders(env: &[(String, String)]) -> Vec<InheritedFolder> {
 /// Tool account-folder variables Tamma was launched with, which it now ignores.
 #[tauri::command]
 pub fn inherited_account_folders() -> Vec<InheritedFolder> {
-    inherited_folders(&std::env::vars().collect::<Vec<_>>())
+    inherited_folders(&std::env::vars_os().collect::<Vec<_>>())
 }
 
 /// How the account-folder picker opens.
@@ -107,7 +130,7 @@ pub struct PickerOptions {
     pub shows_hidden: bool,
 }
 
-pub fn picker_options(env: &[(String, String)]) -> PickerOptions {
+pub fn picker_options(env: &[(OsString, OsString)]) -> PickerOptions {
     PickerOptions {
         start: home_dir(env),
         shows_hidden: cfg!(target_os = "macos"),
@@ -117,10 +140,8 @@ pub fn picker_options(env: &[(String, String)]) -> PickerOptions {
 #[cfg(target_os = "macos")]
 pub fn pick_folder_macos(options: &PickerOptions) -> Option<PathBuf> {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::NSOpenPanel;
-    use objc2_foundation::{NSString, NSURL};
-    // `NSModalResponseOK`.
-    const OK: isize = 1;
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::NSURL;
     let mtm = MainThreadMarker::new()?;
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(false);
@@ -129,24 +150,24 @@ pub fn pick_folder_macos(options: &PickerOptions) -> Option<PathBuf> {
     panel.setCanCreateDirectories(true);
     panel.setShowsHiddenFiles(options.shows_hidden);
     if let Some(start) = &options.start {
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&start.to_string_lossy()));
-        panel.setDirectoryURL(Some(&url));
+        if let Some(url) = NSURL::from_directory_path(start) {
+            panel.setDirectoryURL(Some(&url));
+        }
     }
-    if panel.runModal() != OK {
+    if panel.runModal() != NSModalResponseOK {
         return None;
     }
-    let path = panel.URL()?.path()?;
-    Some(PathBuf::from(path.to_string()))
+    panel.URL()?.to_file_path()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    fn env(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         pairs
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
             .collect()
     }
 
@@ -191,6 +212,40 @@ mod tests {
             }]
         );
         assert!(launch_env().iter().all(|(k, _)| !is_tool_folder_var(k)));
+    }
+
+    #[test]
+    fn the_default_folder_matches_regardless_of_dots_and_case_where_the_system_ignores_case() {
+        let home = if cfg!(windows) {
+            "C:\\Users\\someone"
+        } else {
+            "/home/someone"
+        };
+        let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let dotted = PathBuf::from(home).join("x").join("..").join(".codex");
+        assert!(inherited_folders(&env(&[
+            (home_key, home),
+            ("CODEX_HOME", &dotted.to_string_lossy())
+        ]))
+        .is_empty());
+        let upper = PathBuf::from(home).join(".CLAUDE");
+        let found = inherited_folders(&env(&[
+            (home_key, home),
+            ("CLAUDE_CONFIG_DIR", &upper.to_string_lossy()),
+        ]));
+        assert_eq!(found.is_empty(), cfg!(any(windows, target_os = "macos")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn values_that_are_not_unicode_do_not_abort() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![b'/', 0xff, b'x']);
+        let found = inherited_folders(&[
+            (OsString::from("HOME"), OsString::from("/home/someone")),
+            (OsString::from("CLAUDE_CONFIG_DIR"), bad),
+        ]);
+        assert_eq!(found.len(), 1);
     }
 
     #[test]

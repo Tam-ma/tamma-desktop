@@ -15,6 +15,25 @@ import {
   type ProviderInstance,
 } from "./providerStatus";
 
+export interface NormalFolder {
+  readonly folder: string;
+  /** Session variable that redirects it, e.g. XDG_CONFIG_HOME. */
+  readonly source: string | null;
+}
+
+/** Reads the backend's `normal_folders` map. */
+export function parseNormalFolders(raw: unknown): Record<string, NormalFolder> {
+  const out: Record<string, NormalFolder> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [driver, value] of Object.entries(raw as Record<string, unknown>)) {
+    const v = value as { folder?: unknown; source?: unknown } | null;
+    if (v && typeof v.folder === "string") {
+      out[driver] = { folder: v.folder, source: typeof v.source === "string" ? v.source : null };
+    }
+  }
+  return out;
+}
+
 export const PROVIDERS_STORAGE_KEY = "tamma.desktop.providers.v1";
 
 export interface InstanceModelPrefs {
@@ -115,6 +134,8 @@ export class ProviderSettingsStore {
   modelPrefs = $state<Record<string, InstanceModelPrefs>>({});
   detectionsByInstance = $state<Record<string, ProviderDetection>>({});
   detectionsByDriver = $state<Record<string, ProviderDetection>>({});
+  /** Each tool's Normal sign-in folder as the backend resolves it (never persisted). */
+  normalFolders = $state<Record<string, NormalFolder>>({});
 
   constructor(private readonly storage: Storage | null = safeStorage()) {
     this.load();

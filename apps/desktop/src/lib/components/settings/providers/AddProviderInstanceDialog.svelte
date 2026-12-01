@@ -54,6 +54,7 @@
     open = $bindable(false),
     initialDriver,
     initialHome,
+    initialFolderVariable,
     existingIds,
     daemonOffline = false,
     onCreated,
@@ -62,6 +63,8 @@
     initialDriver?: ProviderDriverKind | undefined;
     /** Folder to start with, e.g. an existing folder Tamma was opened with. */
     initialHome?: AccountHome | undefined;
+    /** The folder variable of `initialDriver`, known before the agent list loads. */
+    initialFolderVariable?: string | undefined;
     existingIds: ReadonlySet<string>;
     daemonOffline?: boolean;
     onCreated: (instance: ProviderInstance, detection: ProviderDetection | null) => void;
@@ -91,11 +94,15 @@
   let createdInstance = $state<ProviderInstance | null>(null);
 
   const selectedMeta = $derived(agents.find((agent) => agent.driverKind === selectedDriver) ?? getDriverMeta(selectedDriver) ?? FEATURED_DRIVERS[0]!);
-  const folderVariable = $derived(selectedMeta.profileEnvVar ?? providerSettingsStore.instances.find(i => i.driver === selectedDriver)?.profileEnvVar);
+  const folderVariable = $derived(
+    selectedMeta.profileEnvVar
+      ?? providerSettingsStore.instances.find(i => i.driver === selectedDriver)?.profileEnvVar
+      ?? (selectedDriver === initialDriver ? initialFolderVariable : undefined),
+  );
   const isolationUnavailable = $derived(selectedDriver.startsWith("acpRegistry:") && !folderVariable);
   // Only one account per tool can use the tool's normal folder; the backend enforces this too.
   const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, selectedDriver, undefined, "subscription"));
-  const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, selectedDriver, folderVariable));
+  const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, selectedDriver, providerSettingsStore.normalFolders));
   const onlyAccountTaken = $derived(isolationUnavailable && !!normalOwner);
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
@@ -142,7 +149,8 @@
     selectedDriver = initialDriver ?? "claudeAgent";
     resetFolder(selectedDriver);
     if (initialHome) accountHome = typeof initialHome === "object" ? { custom: initialHome.custom } : initialHome;
-    showMore = false;
+    // A tool listed under "Show more" is shown selected.
+    showMore = MORE_DRIVERS.some((d) => d.driverKind === selectedDriver);
     drafts = {};
     probeResult = null;
     creating = false;

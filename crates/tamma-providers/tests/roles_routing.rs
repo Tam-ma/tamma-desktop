@@ -36,10 +36,7 @@ fn open(dir: &std::path::Path) -> (Arc<ScriptedFactory>, Arc<ProviderHub>, Event
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![
                     ("PATH".into(), "/usr/bin:/bin".into()),
-                    (
-                        "CODEX_HOME".into(),
-                        dir.join("codex-home").display().to_string(),
-                    ),
+                    ("HOME".into(), dir.join("home").display().to_string()),
                 ]),
                 default_mcp_servers: Vec::new(),
             },

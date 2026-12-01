@@ -263,10 +263,7 @@ fn default_chain_fails_closed_and_reviews_stay_on_enforcing_accounts() {
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![
                     ("PATH".into(), "/usr/bin:/bin".into()),
-                    (
-                        "CODEX_HOME".into(),
-                        dir.path().join("codex-home").display().to_string(),
-                    ),
+                    ("HOME".into(), dir.path().join("home").display().to_string()),
                 ]),
                 default_mcp_servers: Vec::new(),
             },

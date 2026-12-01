@@ -28,6 +28,24 @@ fn is_directory_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
+/// Whether `link` points at `<some normal Codex home>/<name>`, the shape of links we create.
+fn is_shared_link_shape(link: &Path, name: &str) -> bool {
+    fs::read_link(link)
+        .is_ok_and(|target| target.is_absolute() && target.file_name().is_some_and(|f| f == name))
+}
+
+fn remove_link(link: &Path) -> io::Result<()> {
+    // A Windows junction is removed like a directory; neither call touches the target.
+    #[cfg(windows)]
+    {
+        fs::remove_dir(link)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(link)
+    }
+}
+
 fn points_to(link: &Path, expected: &Path) -> bool {
     fs::read_link(link).is_ok_and(|target| tamma_core::paths::simplified(&target) == expected)
 }
@@ -75,6 +93,12 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
         match fs::symlink_metadata(&link) {
             Ok(meta) if meta.is_dir() && !is_directory_link(&meta) => continue,
             Ok(_) if points_to(&link, &target) => {}
+            // A link of ours to an older normal Codex home (for example one Tamma inherited from
+            // CODEX_HOME before it stopped doing so). Repoint only the link; the old folder and
+            // everything in it stay where they are.
+            Ok(meta) if is_directory_link(&meta) && is_shared_link_shape(&link, name) => {
+                remove_link(&link)?;
+            }
             Ok(_) => {
                 return Err(HubError::conflict(format!(
                     "The selected Codex folder already contains a different {name} entry"
@@ -205,5 +229,35 @@ mod tests {
         fs::remove_file(account.join("plugins")).unwrap();
         link_directory(&account, &shared.join("skills")).unwrap();
         assert!(prepare(&shared, &account).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_an_older_normal_home_are_repointed_without_touching_its_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let account = tmp.path().join("account");
+        let old_home = tmp.path().join("inherited-codex");
+        let normal = tmp.path().join("normal");
+        fs::create_dir_all(old_home.join("sessions")).unwrap();
+        fs::write(old_home.join("sessions/history"), b"keep me").unwrap();
+        fs::create_dir_all(&account).unwrap();
+        prepare(&old_home, &account).unwrap();
+        // Tamma now uses the real normal home: the old links must not block the account.
+        prepare(&normal, &account).unwrap();
+        for name in SHARED {
+            assert_eq!(
+                fs::canonicalize(account.join(name)).unwrap(),
+                fs::canonicalize(normal.join(name)).unwrap()
+            );
+        }
+        assert_eq!(
+            fs::read(old_home.join("sessions/history")).unwrap(),
+            b"keep me"
+        );
+        // A user's own link to something else is still refused.
+        let other = tmp.path().join("account2");
+        fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), other.join("skills")).unwrap();
+        assert!(prepare(&normal, &other).is_err());
     }
 }

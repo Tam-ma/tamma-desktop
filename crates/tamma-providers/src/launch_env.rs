@@ -167,7 +167,7 @@ pub fn validate_overrides(env: &BTreeMap<String, String>) -> Result<(), HubError
     Ok(())
 }
 
-pub(crate) fn allowed_ambient(driver: &crate::ids::DriverKind, key: &str) -> bool {
+pub(crate) fn allowed_ambient(key: &str) -> bool {
     let ku = upper(key);
     let account_session = matches!(
         ku.as_str(),
@@ -179,20 +179,9 @@ pub(crate) fn allowed_ambient(driver: &crate::ids::DriverKind, key: &str) -> boo
             | "WAYLAND_DISPLAY"
             | "DBUS_SESSION_BUS_ADDRESS"
     );
-    let account_path = ISOLATION_VARS.contains(&ku.as_str())
-        && (![
-            "CLAUDE_CONFIG_DIR",
-            "CODEX_HOME",
-            "GEMINI_HOME",
-            "CURSOR_CONFIG_DIR",
-            "PI_CODING_AGENT_DIR",
-            "GOOSE_PATH_ROOT",
-            "KIMI_CODE_HOME",
-            "KIMI_SHARE_DIR",
-            "QWEN_HOME",
-        ]
-        .contains(&ku.as_str())
-            || Some(ku.as_str()) == driver.profile_env_var());
+    // Tool account folders are never inherited: each account sets its own explicitly.
+    let account_path =
+        ISOLATION_VARS.contains(&ku.as_str()) && !tamma_core::tool_folders::is_tool_folder_var(&ku);
     BASE_ALLOWLIST.contains(&ku.as_str()) || account_path || account_session
 }
 
@@ -246,7 +235,7 @@ impl LaunchEnv {
         let mut vars = BTreeMap::new();
         for (k, v) in ambient {
             let ku = upper(k);
-            if allowed_ambient(&instance.driver, &ku) && !v.contains('\0') {
+            if allowed_ambient(&ku) && !v.contains('\0') {
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
                 vars.insert(ku, v.clone());
             }
@@ -456,11 +445,11 @@ mod tests {
         };
         let inst = reg.create(spec, 1).unwrap().clone();
         let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
-        // What the service sees when Tamma was opened from a shell with tool folders set.
-        let launched_with = canaries()
+        // Tamma opened from a shell with tool folders set; nothing strips them beforehand.
+        let ambient: Vec<_> = canaries()
             .into_iter()
-            .chain([("CODEX_HOME".to_owned(), "/elsewhere/codex".to_owned())]);
-        let ambient = tamma_core::tool_folders::without_tool_folder_vars(launched_with);
+            .chain([("CODEX_HOME".to_owned(), "/elsewhere/codex".to_owned())])
+            .collect();
 
         let mut normal = inst.clone();
         normal.account_home = crate::registry::AccountHome::System;

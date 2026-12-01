@@ -66,7 +66,14 @@ describe("ProvidersSettingsPanel", () => {
             profile_env: name === "Kimi Code" ? "KIMI_CODE_HOME" : null,
           }));
         case "provider_account_list":
-          return { accounts: daemonInstances };
+          return {
+            accounts: daemonInstances,
+            normal_folders: {
+              claudeAgent: { folder: "~/.claude", source: null },
+              codex: { folder: "~/.codex", source: null },
+              opencode: { folder: "~/data/opencode", source: "XDG_DATA_HOME" },
+            },
+          };
 
         case "provider_detect": {
           const driver =
@@ -374,13 +381,56 @@ describe("ProvidersSettingsPanel", () => {
     const notice = await screen.findByTestId("inherited-folder-notice");
     expect(notice).toHaveTextContent(
       "Tamma was opened with CLAUDE_CONFIG_DIR set to ~/.claude_other. Normal sign-in uses ~/.claude. To use ~/.claude_other, add an account with 'Use an existing folder'.");
-    await userEvent.click(within(notice).getByRole("button", { name: "Add ~/.claude_other as an account" }));
-    expect(markInheritedFolderSeen).toHaveBeenCalledWith(expect.objectContaining({ folder: "~/.claude_other" }));
-    expect(screen.queryByTestId("inherited-folder-notice")).toBeNull();
-    const wizard = within(await screen.findByTestId("add-provider-dialog"));
+    const add = within(notice).getByRole("button", { name: "Add ~/.claude_other as an account" });
+
+    // Cancelling the wizard keeps the notice.
+    await userEvent.click(add);
+    let wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+    expect(markInheritedFolderSeen).not.toHaveBeenCalled();
+    expect(screen.getByTestId("inherited-folder-notice")).toBeInTheDocument();
+
+    await userEvent.click(within(screen.getByTestId("inherited-folder-notice")).getByRole("button", { name: "Add ~/.claude_other as an account" }));
+    wizard = within(await screen.findByTestId("add-provider-dialog"));
     await userEvent.click(wizard.getByTestId("wizard-next-btn"));
     expect(wizard.getByRole("combobox", {name: "Account folder"})).toHaveValue("custom");
     expect(wizard.getByRole("textbox", {name: "Folder path"})).toHaveValue("~/.claude_other");
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    await wizard.findByTestId("wizard-panel-signin");
+    expect(markInheritedFolderSeen).toHaveBeenCalledWith(expect.objectContaining({ folder: "~/.claude_other" }));
+    expect(screen.queryByTestId("inherited-folder-notice")).toBeNull();
+  });
+
+  it("pre-fills an inherited folder for agents whose folder isn't known yet and for tools under Show more", async () => {
+    vi.mocked(loadInheritedFolders).mockResolvedValueOnce([
+      { variable: "QWEN_HOME", folder: "~/.qwen_other", defaultFolder: "~/.qwen" },
+      { variable: "PI_CODING_AGENT_DIR", folder: "~/pi_other", defaultFolder: "~/.pi/agent" },
+    ]);
+    render(ProvidersSettingsPanel);
+    const [qwen, pi] = await screen.findAllByTestId("inherited-folder-notice");
+    await userEvent.click(within(qwen!).getByRole("button", { name: "Add ~/.qwen_other as an account" }));
+    let wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    expect(wizard.getByRole("combobox", {name: "Account folder"})).toHaveValue("custom");
+    expect(wizard.getByRole("textbox", {name: "Folder path"})).toHaveValue("~/.qwen_other");
+    await userEvent.click(wizard.getByRole("button", { name: "Back" }));
+    await userEvent.click(wizard.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+
+    await userEvent.click(within(pi!).getByRole("button", { name: "Add ~/pi_other as an account" }));
+    wizard = within(await screen.findByTestId("add-provider-dialog"));
+    expect(wizard.getByTestId("wizard-driver-pi")).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("names the folder a session setting redirects Normal sign-in to", async () => {
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("providers-empty");
+    await userEvent.click(screen.getByTestId("empty-add-provider-btn"));
+    const wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-driver-opencode"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    expect(wizard.getByRole("option", { name: "Normal sign-in (~/data/opencode, from XDG_DATA_HOME)" })).toBeInTheDocument();
   });
 
   it("adds multiple instances of the same CLI driver via the 3-step wizard and persists locally", async () => {

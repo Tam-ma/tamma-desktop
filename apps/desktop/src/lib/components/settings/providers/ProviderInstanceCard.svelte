@@ -93,7 +93,7 @@
   const meta = $derived(getDriverMeta(instance.driver));
   const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
   const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, instance.driver, instance.instanceId));
-  const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, instance.driver, folderVariable));
+  const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, instance.driver, providerSettingsStore.normalFolders));
   const statusKey = $derived(getProviderStatusKey(instance, detection));
   const summary = $derived(getProviderSummary(instance, detection));
   const versionLabel = $derived(getProviderVersionLabel(detection?.version));

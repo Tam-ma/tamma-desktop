@@ -33,6 +33,7 @@
   import {
     probeAllDrivers,
     probeProviderCli,
+    parseNormalFolders,
     providerSettingsStore,
     type InstanceModelPrefs,
   } from "./providers/providerStore.svelte";
@@ -48,7 +49,10 @@
   let reconnecting = $state(false);
   let initialDriver = $state<ProviderDriverKind>();
   let initialHome = $state<AccountHome>();
+  let initialFolderVariable = $state<string>();
   let inherited = $state<InheritedFolder[]>([]);
+  // The notice whose folder the wizard is adding; it goes away only once the account exists.
+  let addingInherited = $state<InheritedFolder | null>(null);
 
   $effect(() => {
     void loadInheritedFolders().then((found) => (inherited = found));
@@ -60,10 +64,14 @@
   }
 
   function addInherited(folder: InheritedFolder) {
-    closeInherited(folder);
     const tool = TOOL_FOLDER_DRIVERS[folder.variable];
-    openWizard(tool?.driver as ProviderDriverKind | undefined, { custom: folder.folder });
+    openWizard(tool?.driver as ProviderDriverKind | undefined, { custom: folder.folder }, folder.variable);
+    addingInherited = folder;
   }
+
+  $effect(() => {
+    if (!addOpen) addingInherited = null;
+  });
   let addOpen = $state(false);
   let selectedId = $state<string | null>(null);
   let refreshingModelsFor = $state<string | null>(null);
@@ -136,6 +144,7 @@
           .map(normalizeProviderInstance)
           .filter((x): x is ProviderInstance => x !== null);
         providerSettingsStore.replaceInstancesFromDaemon(normalized);
+        providerSettingsStore.normalFolders = parseNormalFolders(obj(raw)["normal_folders"]);
         for (const instance of normalized) {
           const legacy = providerSettingsStore.prefsFor(instance.instanceId).customModels;
           if (instance.customModels && legacy.length) {
@@ -238,13 +247,15 @@
     }
   }
 
-  function openWizard(driver?: ProviderDriverKind, home?: AccountHome) {
+  function openWizard(driver?: ProviderDriverKind, home?: AccountHome, folderVariable?: string) {
     initialDriver = driver;
     initialHome = home;
+    initialFolderVariable = folderVariable;
     addOpen = true;
   }
 
   function handleCreated(instance: ProviderInstance, detection: ProviderDetection | null): void {
+    if (addingInherited) closeInherited(addingInherited);
     // Discovery may already have published a newer snapshot before the register reply arrived.
     if (!providerSettingsStore.instances.some(i => i.instanceId === instance.instanceId)) {
       providerSettingsStore.upsertInstance(instance);
@@ -483,6 +494,7 @@
     bind:open={addOpen}
     {initialDriver}
     {initialHome}
+    {initialFolderVariable}
     {existingIds}
     {daemonOffline}
     onCreated={handleCreated}

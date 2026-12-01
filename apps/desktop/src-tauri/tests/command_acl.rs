@@ -7,7 +7,10 @@ fn src(path: &str) -> String {
 }
 
 fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
-    let from = text.find(start).unwrap_or_else(|| panic!("missing {start}")) + start.len();
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("missing {start}"))
+        + start.len();
     let to = text[from..].find(end).unwrap() + from;
     &text[from..to]
 }

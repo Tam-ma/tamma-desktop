@@ -70,6 +70,17 @@ impl AccountFolders<'_> {
         Some(path)
     }
 
+    /// The session variable that redirects this tool's normal folder, when one does. Tool
+    /// account-folder variables are never inherited, so only XDG folders can remain.
+    pub fn normal_source(&self, driver: &DriverKind) -> Option<&'static str> {
+        let var = if *driver == DriverKind::OpenCode {
+            "XDG_DATA_HOME"
+        } else {
+            driver.profile_env_var()?
+        };
+        self.env(var).map(|_| var)
+    }
+
     pub fn check_host_folder(
         &self,
         mode: &AccountHome,

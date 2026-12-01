@@ -19,6 +19,8 @@ export const en = {
   "provider.inheritedNoticeNoDefault": "Tamma was opened with {variable} set to {folder}. Normal sign-in uses {tool}'s own default folder. To use {folder}, add an account with 'Use an existing folder'.",
   "provider.inheritedAdd": "Add {folder} as an account",
   "provider.inheritedDismiss": "Dismiss",
+  "provider.systemAtFrom": "Normal sign-in ({folder}, from {source})",
+  "provider.folderSummaryFrom": "Account folder: {folder} (from {source})",
   "provider.isolated": "Separate account (Tamma keeps its own folder)",
   "provider.custom": "Use an existing folder…",
   "provider.path": "Folder path",

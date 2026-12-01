@@ -20,6 +20,8 @@ export const ar: Record<MessageKey, string> = {
   "provider.inheritedNoticeNoDefault": "فُتح Tamma والمتغير {variable} مضبوط على {folder}. يستخدم تسجيل الدخول المعتاد المجلد الافتراضي لـ {tool}. لاستخدام {folder}، أضف حسابًا عبر «استخدام مجلد موجود».",
   "provider.inheritedAdd": "إضافة {folder} كحساب",
   "provider.inheritedDismiss": "إغلاق",
+  "provider.systemAtFrom": "تسجيل الدخول المعتاد ({folder}، من {source})",
+  "provider.folderSummaryFrom": "مجلد الحساب: {folder} (من {source})",
   "provider.isolated": "حساب منفصل (يحتفظ Tamma بمجلد خاص به)",
   "provider.custom": "استخدام مجلد موجود…",
   "provider.path": "مسار المجلد",

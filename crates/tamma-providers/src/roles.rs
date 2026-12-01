@@ -757,4 +757,58 @@ mod tests {
             "unknown is never independent"
         );
     }
+
+    fn signed_in(registry: &mut Registry, id: &str, driver: &str, login_hash: &str) {
+        let spec = crate::registry::InstanceSpec {
+            instance_id: id.into(),
+            driver: driver.into(),
+            models: vec![format!("{driver}-model")],
+            ..Default::default()
+        };
+        registry.create(spec, 1).unwrap();
+        registry.live_mut(id).unwrap().auth_identity = Some(crate::registry::AuthIdentity {
+            hash: login_hash.into(),
+            credential_generation: 1,
+        });
+    }
+
+    /// The same email signed in to Claude and to Codex: the login never blocks a review by
+    /// another company.
+    #[test]
+    fn the_same_login_at_another_company_is_still_cross_provider() {
+        let mut registry = Registry::default();
+        signed_in(&mut registry, "claude", "claudeAgent", "same-email-hash");
+        signed_in(&mut registry, "codex", "codex", "same-email-hash");
+        signed_in(&mut registry, "claude-2", "claudeAgent", "same-email-hash");
+        let authors =
+            Authors::resolve(&registry, &["claude".into()], &["claudeAgent-model".into()]);
+        let codex = registry.get("codex").unwrap();
+        assert_eq!(
+            classify(codex, "codex-model", &authors),
+            ReviewerIndependence::CrossProvider
+        );
+        let entry = |id: &str, model: &str| ChainEntry {
+            instance_id: id.into(),
+            model: model.into(),
+            tier: None,
+            allow_roles: vec![],
+            deny_roles: vec![],
+        };
+        let order = reviewer_order(
+            &registry,
+            vec![
+                entry("claude-2", "claudeAgent-model"),
+                entry("codex", "codex-model"),
+            ],
+            &authors,
+            |_, _| true,
+        );
+        assert_eq!(order[0].instance_id, "codex");
+        // Two Claude accounts with the same login are never cross-provider.
+        let claude_2 = registry.get("claude-2").unwrap();
+        assert_ne!(
+            classify(claude_2, "claudeAgent-model", &authors),
+            ReviewerIndependence::CrossProvider
+        );
+    }
 }

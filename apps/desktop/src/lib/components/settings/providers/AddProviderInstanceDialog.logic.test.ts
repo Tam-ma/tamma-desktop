@@ -94,11 +94,13 @@ describe("account folder helpers", () => {
       "This folder is already used by another account. Choose 'Separate account' to sign in fresh, or pick a different folder.");
   });
 
-  it("always names the tool's own default folder for Normal sign-in", () => {
-    expect(normalFolderFor([], "claudeAgent", "CLAUDE_CONFIG_DIR")).toBe("~/.claude");
-    expect(normalFolderFor([], "codex", "CODEX_HOME")).toBe("~/.codex");
-    expect(normalFolderFor([], "opencode", null)).toBe("~/.local/share/opencode");
-    expect(normalFolderFor([], "acpRegistry:goose", null)).toBeNull();
+  it("names the backend's Normal sign-in folder, falling back to the account using it", () => {
+    const backend = { claudeAgent: { folder: "~/.claude", source: null }, opencode: { folder: "~/data/opencode", source: "XDG_DATA_HOME" } };
+    expect(normalFolderFor([], "claudeAgent", backend)).toEqual({ folder: "~/.claude", source: null });
+    expect(normalFolderFor([], "acpRegistry:claude-acp", backend)).toEqual({ folder: "~/.claude", source: null });
+    expect(normalFolderFor([], "opencode", backend)).toEqual({ folder: "~/data/opencode", source: "XDG_DATA_HOME" });
+    expect(normalFolderFor(accounts, "claudeAgent", {})).toEqual({ folder: "~/.claude", source: null });
+    expect(normalFolderFor([], "acpRegistry:goose", {})).toBeNull();
     expect(normalFolderOwner(accounts, "claudeAgent", undefined, "api")).toBeNull();
   });
 
