@@ -455,6 +455,117 @@ mod tests {
             Some("9942".into())
         );
     }
+
+    #[test]
+    fn v0_1_11_persisted_p1_p2_does_not_block_p3_p7_evaluation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let store = Store::open(&root, Default::default()).unwrap();
+        let config = DaemonConfig::new(root);
+        let wire = Arc::new(Scripted::new());
+        let mut service = DecisionService::new(&config, store);
+        service.vault = Arc::new(MemoryVault::default());
+        service.transport = wire.clone();
+
+        // Seed v0.1.11-shaped global decisions.toml with P1–P7 + consent=true.
+        let global_dir = config.threads.global_dir.as_ref().unwrap();
+        std::fs::create_dir_all(global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("decisions.toml"),
+            r#"consent = true
+
+[P1]
+mode = "act"
+thresholds = { propose_work = 0.8 }
+deadline_ms = 1500
+retry_budget = 1
+
+[P2]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P3]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P3.role_models.implementer]
+small = "small-model"
+large = "large-model"
+
+[P4]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P5]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P6]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P7]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+"#,
+        )
+        .unwrap();
+
+        let catalog = Arc::new(
+            tamma_threads::Threads::open(config.threads.clone(), tamma_threads::null_sink())
+                .unwrap(),
+        );
+        service.attach_catalog(&catalog);
+        service
+            .update(Some(Secret::new("ts_test_fake_key_9942").unwrap()))
+            .unwrap();
+
+        assert!(service.has_consent());
+        assert_eq!(
+            service.role_model_pair("implementer"),
+            Some(("small-model".into(), "large-model".into()))
+        );
+
+        let mut point = DecisionPoint::new("P3");
+        service.configure(&mut point);
+        assert_eq!(point.mode, DecisionMode::Observe);
+        point.questions.insert(
+            "gap".into(),
+            Question::Noul {
+                instructions: "Test?".into(),
+            },
+        );
+        wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({"answers": {"gap": {"type": "noul", "noul": 0.8}}, "model": "jev-1.14.0", "usage": {"input_tokens": 100}}),
+            ),
+        );
+        let state = DecisionState::ModelSize(ModelSizeState {
+            role: RoleKind::Implementer,
+            task_size: SizeBucket::Small,
+            line_count_bucket: SizeBucket::Tiny,
+        });
+        let eval = service.evaluate(&point, &state);
+        assert_eq!(eval.engine, "jev");
+        assert_eq!(eval.fallback_reason, None);
+        assert_eq!(eval.noul("gap"), Some(0.8));
+        assert_eq!(wire.requests().len(), 1);
+    }
 }
 
 #[cfg(test)]

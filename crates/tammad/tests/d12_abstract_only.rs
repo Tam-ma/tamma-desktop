@@ -198,9 +198,9 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
     .unwrap();
     assert_eq!(wire.requests().len(), 1, "P3 should record 1 request");
 
-    // 4. P4 (approvals): both Bash command arguments AND MCP tool name containing MARKER.
+    // 4. P4 (approvals): Bash command arguments, MCP tool name, AND non-MCP custom tool name containing MARKER.
     jev.enable_only("P4");
-    for _ in 0..2 {
+    for _ in 0..3 {
         wire.on(
             "POST",
             "/systemone",
@@ -253,10 +253,25 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         Disposition::Ask,
         75,
     );
+
+    let custom_req = ApprovalRequest {
+        request_id: format!("req-custom-{MARKER}"),
+        tool_name: format!("acme_{MARKER}_deploy_tool"),
+        input: json!({"target": format!("prod-{MARKER}"), "args": [MARKER]}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    ApprovalReview::evaluate(
+        jev.as_ref(),
+        "00000000-0000-7000-8000-000000000003",
+        &custom_req,
+        Disposition::Ask,
+        75,
+    );
     assert_eq!(
         wire.requests().len(),
-        3,
-        "P4 should record 2 requests (shell + mcp)"
+        4,
+        "P4 should record 3 requests (shell + mcp + custom tool)"
     );
 
     // 5. P5 (review triage): MARKER in review comment description, id, proposedAction, and file path.
@@ -308,7 +323,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         .await
         .unwrap();
     assert_eq!(wf_p5["status"], "completed");
-    assert_eq!(wire.requests().len(), 4, "P5 should record 1 request");
+    assert_eq!(wire.requests().len(), 5, "P5 should record 1 request");
 
     // 6. P6 (failure triage): MARKER in error message / failure logs.
     jev.enable_only("P6");
@@ -353,7 +368,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         .await
         .unwrap();
     assert_eq!(wf_p6["status"], "failed");
-    assert_eq!(wire.requests().len(), 5, "P6 should record 1 request");
+    assert_eq!(wire.requests().len(), 6, "P6 should record 1 request");
 
     // 7. P7 (notifications): MARKER in committed event payload.
     jev.enable_only("P7");
@@ -406,12 +421,13 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
     )
     .await
     .unwrap();
-    assert_eq!(wire.requests().len(), 6, "P7 should record 1 request");
+    assert_eq!(wire.requests().len(), 7, "P7 should record 1 request");
 
     // Verify EVERY recorded outgoing TypeSafe request body is abstract-only and NEVER leaks MARKER.
     let reqs = wire.requests();
     let mut seen_kinds = BTreeSet::new();
     let mut saw_external_tool = false;
+    let mut saw_other_tool = false;
     let mut saw_src_file_kind = false;
     for req in &reqs {
         let body_bytes = req.body.as_ref().expect("POST body");
@@ -434,6 +450,9 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         let kind = parsed["state"]["kind"].as_str().unwrap().to_owned();
         if kind == "approval" && parsed["state"]["tool_kind"] == "external_tool" {
             saw_external_tool = true;
+        }
+        if kind == "approval" && parsed["state"]["tool_kind"] == "other" {
+            saw_other_tool = true;
         }
         if kind == "review_triage"
             && parsed["state"]["file_kinds_touched"]
@@ -462,6 +481,10 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
     assert!(
         saw_external_tool,
         "MCP tool name must be reduced to external_tool category"
+    );
+    assert!(
+        saw_other_tool,
+        "custom non-MCP tool name must be reduced to other category"
     );
     assert!(
         saw_src_file_kind,

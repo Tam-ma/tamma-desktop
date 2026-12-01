@@ -272,6 +272,47 @@ fn valid_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_active_decision_key(key: &str) -> bool {
+    key == "consent" || tamma_decide::POINT_IDS.contains(&key)
+}
+
+fn is_stale_decision_runtime_path(path: &str) -> bool {
+    let parts = config::split_path(path);
+    parts.first().copied() == Some("decisions")
+        && parts.get(1).is_some_and(|k| !is_active_decision_key(k))
+}
+
+fn validate_decisions_write(path: &str, value: &Value) -> Result<()> {
+    let parts = config::split_path(path);
+    if parts.first().copied() != Some("decisions") {
+        return Ok(());
+    }
+    match parts.get(1).copied() {
+        Some(key) if !is_active_decision_key(key) => Err(ThreadsError::invalid_coded(
+            codes::CONFIG_INVALID,
+            format!(
+                "decision key `{key}` is not active; expected consent or one of {}",
+                tamma_decide::POINT_IDS.join(", ")
+            ),
+        )),
+        None => {
+            if let Some(obj) = value.as_object() {
+                if let Some(bad) = obj.keys().find(|k| !is_active_decision_key(k)) {
+                    return Err(ThreadsError::invalid_coded(
+                        codes::CONFIG_INVALID,
+                        format!(
+                            "decision key `{bad}` is not active; expected consent or one of {}",
+                            tamma_decide::POINT_IDS.join(", ")
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Atomic write of `local.toml` (temp file + rename, `0600`).
 fn write_local(repo: &Path, doc: &Value) -> Result<()> {
     let path = config::local_path(repo);
@@ -481,6 +522,7 @@ impl Threads {
                 "value must not be null (use config.reset_section to remove)",
             ));
         }
+        validate_decisions_write(&p.path, &p.value)?;
         let repo = repo_of(p.repo_path.as_ref())?;
         let mut edits = Vec::new();
         if p.path == "config.studio" {
@@ -549,6 +591,10 @@ impl Threads {
         let before = config::resolve(&inputs);
         let mut candidate = inputs.clone();
         let mut runtime_rows: Vec<(String, Option<Value>)> = Vec::new();
+        let mut sanitized_decisions_row: Option<Value> = None;
+        let touches_decisions = edits
+            .iter()
+            .any(|e| e.path == "decisions" || e.path.starts_with("decisions."));
         if scope == "local" {
             let mut doc = repo
                 .map(|r| config::load_local(r).doc)
@@ -565,6 +611,10 @@ impl Threads {
                     }
                 }
             }
+            // Drop retired decision point keys (e.g. v0.1.11 P1/P2) on save.
+            if let Some(decisions) = doc.get_mut("decisions").and_then(Value::as_object_mut) {
+                decisions.retain(|k, _| is_active_decision_key(k));
+            }
             candidate.local_candidate = Some(doc);
         } else {
             for e in &edits {
@@ -575,6 +625,32 @@ impl Threads {
                     candidate.runtime.push((e.path.clone(), v.clone()));
                 }
                 runtime_rows.push((e.path.clone(), e.value.clone()));
+            }
+            if touches_decisions {
+                // Drop retired decision point overrides (e.g. v0.1.11 P1/P2) on the next save.
+                let stale_paths: Vec<String> = candidate
+                    .runtime
+                    .iter()
+                    .filter(|(p, _)| is_stale_decision_runtime_path(p))
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for stale in stale_paths {
+                    candidate.runtime.retain(|(p, _)| p != &stale);
+                    runtime_rows.push((stale, None));
+                }
+                if !runtime_rows.iter().any(|(p, _)| p == "decisions") {
+                    for (p, v) in &mut candidate.runtime {
+                        if p == "decisions" {
+                            if let Some(obj) = v.as_object_mut() {
+                                let before_len = obj.len();
+                                obj.retain(|k, _| is_active_decision_key(k));
+                                if obj.len() != before_len {
+                                    sanitized_decisions_row = Some(Value::Object(obj.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let after = config::resolve(&candidate);
@@ -621,6 +697,12 @@ impl Threads {
                         params![key, path, v.to_string(), now()],
                     )?;
                 }
+            }
+            if let Some(cleaned) = &sanitized_decisions_row {
+                tx.execute(
+                    "UPDATE config_runtime SET value = ?2, updated_at = ?3 WHERE project_key = ?1 AND path = 'decisions'",
+                    params![key, cleaned.to_string(), now()],
+                )?;
             }
             tx.execute(
                 "INSERT INTO config_snapshots (project_key, generation, digest, activated_at) VALUES (?1, ?2, ?3, ?4)

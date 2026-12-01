@@ -300,3 +300,245 @@ async fn decision_key_rpc_never_echoes_secret_and_respects_gates() {
     drop(c);
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn v0_1_11_upgrade_keeps_p3_p7_and_consent_and_drops_p1_p2_on_save() {
+    let home = Home::new();
+    let wire = Arc::new(Scripted::new());
+    let mut cfg = home.config();
+    cfg.connectors.transport = wire.clone();
+
+    // 1. Seed a v0.1.11-shaped global `decisions.toml` with P1–P7 and consent=true,
+    //    AND initialize threads.sqlite with persisted v0.1.11 `config_runtime` rows
+    //    including `decisions.P1` and `decisions.P2`.
+    let daemon_init = tammad::start(cfg.clone()).await.unwrap();
+    daemon_init.shutdown().await;
+
+    let threads_db = cfg.threads.root.join("threads.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&threads_db).unwrap();
+        let now = 1_700_000_000_000_i64;
+        for (path, val) in [
+            ("decisions.consent", json!(true)),
+            (
+                "decisions.P1",
+                json!({"mode": "act", "thresholds": {"propose_work": 0.8}, "deadline_ms": 1500, "retry_budget": 1}),
+            ),
+            (
+                "decisions.P2",
+                json!({"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}),
+            ),
+            (
+                "decisions.P3",
+                json!({
+                    "mode": "recommend",
+                    "thresholds": {"small": 0.85, "large": 0.85},
+                    "deadline_ms": 1200,
+                    "retry_budget": 1,
+                    "role_models": {"implementer": {"small": "claude-haiku-4-5", "large": "claude-sonnet-4-5"}}
+                }),
+            ),
+            (
+                "decisions.P4",
+                json!({"mode": "observe", "thresholds": {}, "deadline_ms": 1400, "retry_budget": 2}),
+            ),
+            (
+                "decisions.P5",
+                json!({"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}),
+            ),
+            (
+                "decisions.P6",
+                json!({"mode": "off", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}),
+            ),
+            (
+                "decisions.P7",
+                json!({"mode": "recommend", "thresholds": {}, "deadline_ms": 1300, "retry_budget": 1}),
+            ),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO config_runtime (project_key, path, value, updated_at) VALUES ('global', ?1, ?2, ?3)",
+                rusqlite::params![path, val.to_string(), now],
+            )
+            .unwrap();
+        }
+    }
+
+    // Also verify a v0.1.11-shaped global decisions.toml file with P1/P2 is accepted cleanly.
+    let global_dir = cfg.threads.global_dir.as_ref().unwrap();
+    std::fs::create_dir_all(global_dir).unwrap();
+    std::fs::write(
+        global_dir.join("decisions.toml"),
+        r#"consent = true
+
+[P1]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P2]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P3]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P4]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P5]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P6]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[P7]
+mode = "off"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+"#,
+    )
+    .unwrap();
+
+    // 2. Boot upgraded daemon: `config.resolve` must be valid with P1/P2 stripped and consent + P3–P7 intact.
+    let daemon = tammad::start(cfg.clone()).await.unwrap();
+    let mut c = client(&daemon).await;
+    let resolved = c.call("config.resolve", json!({})).await.unwrap();
+    assert_eq!(resolved["valid"], json!(true));
+    let d = &resolved["value"]["decisions"];
+    assert_eq!(d["consent"], json!(true));
+    assert!(d.get("P1").is_none());
+    assert!(d.get("P2").is_none());
+    assert_eq!(d["P3"]["mode"], json!("recommend"));
+    assert_eq!(d["P3"]["deadline_ms"], json!(1200));
+    assert_eq!(
+        d["P3"]["role_models"]["implementer"]["small"],
+        json!("claude-haiku-4-5")
+    );
+    assert_eq!(d["P4"]["mode"], json!("observe"));
+    assert_eq!(d["P4"]["deadline_ms"], json!(1400));
+    assert_eq!(d["P4"]["retry_budget"], json!(2));
+    assert_eq!(d["P5"]["mode"], json!("observe"));
+    assert_eq!(d["P6"]["mode"], json!("off"));
+    assert_eq!(d["P7"]["mode"], json!("recommend"));
+    assert_eq!(d["P7"]["deadline_ms"], json!(1300));
+
+    // 3. On the next save to any decisions setting, retired P1/P2 rows are dropped from `config_runtime`.
+    c.call(
+        "config.set_local",
+        json!({
+            "path": "decisions.P6",
+            "value": {"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Also check local.toml drops P1/P2 on next save.
+    let repo_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo_dir.path().join(".tamma")).unwrap();
+    std::fs::write(
+        repo_dir.path().join(".tamma/local.toml"),
+        r#"[decisions]
+consent = true
+
+[decisions.P1]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+
+[decisions.P2]
+mode = "observe"
+thresholds = {}
+deadline_ms = 1500
+retry_budget = 1
+"#,
+    )
+    .unwrap();
+    c.call(
+        "config.set_local",
+        json!({
+            "repo_path": repo_dir.path().display().to_string(),
+            "scope": "local",
+            "path": "decisions.P5",
+            "value": {"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}
+        }),
+    )
+    .await
+    .unwrap();
+    let local_toml = std::fs::read_to_string(repo_dir.path().join(".tamma/local.toml")).unwrap();
+    assert!(
+        !local_toml.contains("P1"),
+        "local.toml must drop P1 on save"
+    );
+    assert!(
+        !local_toml.contains("P2"),
+        "local.toml must drop P2 on save"
+    );
+    assert!(local_toml.contains("P5"), "local.toml must keep P5");
+
+    drop(c);
+    daemon.shutdown().await;
+
+    // Verify P1/P2 rows were removed from SQLite `config_runtime` while consent + P3–P7 stayed intact.
+    let conn = rusqlite::Connection::open(&threads_db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT path FROM config_runtime WHERE project_key = 'global' ORDER BY path")
+        .unwrap();
+    let paths: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(!paths
+        .iter()
+        .any(|p| p == "decisions.P1" || p.starts_with("decisions.P1.")));
+    assert!(!paths
+        .iter()
+        .any(|p| p == "decisions.P2" || p.starts_with("decisions.P2.")));
+    assert!(paths.iter().any(|p| p == "decisions.consent"));
+    assert!(paths.iter().any(|p| p == "decisions.P3"));
+    assert!(paths.iter().any(|p| p == "decisions.P6"));
+
+    // Verify `Threads::decision_settings()` returns `Some` with consent=true and all P3–P7 intact.
+    let threads =
+        tamma_threads::Threads::open(cfg.threads.clone(), tamma_threads::null_sink()).unwrap();
+    let settings = threads
+        .decision_settings()
+        .expect("upgraded v0.1.11 config must produce valid DecisionSettings");
+    assert!(settings.consent);
+    assert_eq!(
+        settings.points["P3"].mode,
+        tamma_decide::DecisionMode::Recommend
+    );
+    assert_eq!(
+        settings.points["P4"].mode,
+        tamma_decide::DecisionMode::Observe
+    );
+    assert_eq!(
+        settings.points["P6"].mode,
+        tamma_decide::DecisionMode::Observe
+    );
+    assert_eq!(
+        settings.points["P7"].mode,
+        tamma_decide::DecisionMode::Recommend
+    );
+    assert!(!settings.points.contains_key("P1"));
+    assert!(!settings.points.contains_key("P2"));
+}

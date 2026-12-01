@@ -110,7 +110,7 @@ impl ProviderHub {
         point.correlation_id = Some(operation);
         let state = DecisionState::ModelSize(ModelSizeState {
             role: RoleKind::classify(role),
-            task_size: SizeBucket::from_chars(task.len()),
+            task_size: SizeBucket::from_chars(task.chars().count()),
             line_count_bucket: SizeBucket::from_lines(task.lines().count()),
         });
         let result = self.decisions.evaluate(&point, &state);

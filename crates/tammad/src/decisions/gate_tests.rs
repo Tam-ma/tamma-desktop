@@ -23,7 +23,7 @@ impl Turns {
     fn probe(&self, ids: &[&str], request: &str) {
         let state = DecisionState::ModelSize(ModelSizeState {
             role: RoleKind::Implementer,
-            task_size: SizeBucket::from_chars(request.len()),
+            task_size: SizeBucket::from_chars(request.chars().count()),
             line_count_bucket: SizeBucket::from_lines(request.lines().count()),
         });
         for id in ids {
