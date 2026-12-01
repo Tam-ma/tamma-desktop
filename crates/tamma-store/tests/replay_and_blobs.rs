@@ -287,6 +287,51 @@ fn resumable_replay_folds_forward_and_restores_nearest_snapshots() {
 }
 
 #[test]
+fn replay_snapshots_stay_bounded_and_can_be_evicted() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    append_one(
+        &store,
+        ev(
+            "WORKFLOW.START.COMPLETED",
+            json!({"workflow_id": "w", "project_id": "p", "status": "early"}),
+            &[],
+        ),
+    );
+    fill(&store, "noise", 20_000);
+    let head = store.head().unwrap();
+
+    let mut session = ReplaySession::new().unwrap();
+    session
+        .projection_at(&store, head, "WORKFLOW", "w")
+        .unwrap();
+    let kept = session.checkpoint_count();
+    assert!((2..=4).contains(&kept), "{kept}");
+    assert!(session.checkpoint_memory_bytes().unwrap() > 0);
+
+    // Scrubbing back still agrees with a fresh fold, with or without snapshots.
+    let early = Seq::new(5_000).unwrap();
+    let (_, row) = session
+        .projection_at(&store, early, "WORKFLOW", "w")
+        .unwrap();
+    assert_eq!(row.unwrap().status, "early");
+    // Scrubbing to before the first snapshot keeps the snapshots.
+    let (_, row) = session
+        .projection_at(&store, Seq::new(1).unwrap(), "WORKFLOW", "w")
+        .unwrap();
+    assert_eq!(row.unwrap().status, "early");
+    assert_eq!(session.checkpoint_count(), kept);
+    while session.evict_checkpoint() {}
+    assert_eq!(session.checkpoint_count(), 0);
+    assert_eq!(session.checkpoint_memory_bytes().unwrap(), 0);
+    let (through, row) = session
+        .projection_at(&store, Seq::new(2).unwrap(), "WORKFLOW", "w")
+        .unwrap();
+    assert_eq!(through, Seq::new(2).unwrap());
+    assert_eq!(row.unwrap().status, "early");
+}
+
+#[test]
 fn blobs_deduplicate_and_enforce_the_size_cap() {
     let fx = Fixture::new();
     let store = fx.open_with(StoreConfig {

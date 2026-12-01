@@ -4,9 +4,10 @@
 //! tool arguments and output, failure messages, completion summaries, and unknown payload fields
 //! are deliberately never copied into an Activity item.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ops::Bound;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::{Bound, ControlFlow};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -28,6 +29,14 @@ const MAX_RUN_FACETS: usize = 256;
 const MAX_AGENT_FACETS: usize = 64;
 const MAX_RUN_REPLAYS: usize = 4;
 const MAX_REPLAY_STATES: usize = 512;
+const HISTORY_CHECKPOINT_STRIDE: u64 = 1_024;
+const MAX_HISTORY_CHECKPOINTS: usize = 32;
+const MAX_SEGMENT_PROJECTS: usize = 64;
+const MAX_KNOWN_PROJECTS: usize = 4_096;
+const MAX_SEGMENT_RUNS: usize = 256;
+const MAX_REPLAY_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+const REPLAY_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const MAX_ACTIVITY_ID_LEN: usize = 128;
 
 const CONTEXT_TYPES: &[&str] = &[
     "PROVIDER.ACCOUNT.REGISTERED",
@@ -142,10 +151,12 @@ struct ActivityItem {
     link: Option<ActivityLink>,
 }
 
+/// Insertion-ordered map with a fixed capacity. Keys and values are shared `Arc<str>`s so that a
+/// history checkpoint clones pointers, not strings.
 #[derive(Debug, Clone)]
 struct BoundedMap {
-    values: HashMap<String, String>,
-    order: VecDeque<String>,
+    values: HashMap<Arc<str>, Arc<str>>,
+    order: VecDeque<Arc<str>>,
     cap: usize,
 }
 
@@ -158,9 +169,11 @@ impl BoundedMap {
         }
     }
 
-    fn insert(&mut self, key: String, value: String) {
-        if let Some(existing) = self.values.get_mut(&key) {
-            *existing = value;
+    fn insert(&mut self, key: &str, value: &str) {
+        if let Some(existing) = self.values.get_mut(key) {
+            if &**existing != value {
+                *existing = value.into();
+            }
             return;
         }
         while self.values.len() >= self.cap {
@@ -169,12 +182,13 @@ impl BoundedMap {
             };
             self.values.remove(&oldest);
         }
+        let key: Arc<str> = key.into();
         self.order.push_back(key.clone());
-        self.values.insert(key, value);
+        self.values.insert(key, value.into());
     }
 
-    fn get(&self, key: &str) -> Option<&String> {
-        self.values.get(key)
+    fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(|value| &**value)
     }
 }
 
@@ -194,6 +208,204 @@ impl Default for ProjectionContext {
             tool_names: BoundedMap::new(1_024),
             account_labels: BoundedMap::new(256),
         }
+    }
+}
+
+/// Ids seen in one stretch of history, or `None` once there were more than `cap` (the stretch is
+/// then read for any id).
+#[derive(Debug)]
+struct SeenIds {
+    ids: Option<HashSet<String>>,
+    cap: usize,
+}
+
+impl SeenIds {
+    fn new(cap: usize) -> Self {
+        Self {
+            ids: Some(HashSet::new()),
+            cap,
+        }
+    }
+
+    fn note(&mut self, id: &str) {
+        let Some(ids) = &mut self.ids else {
+            return;
+        };
+        if ids.contains(id) {
+            return;
+        }
+        if ids.len() >= self.cap {
+            self.ids = None;
+        } else {
+            ids.insert(id.to_owned());
+        }
+    }
+
+    fn absorb(&mut self, other: SeenIds) {
+        let Some(ids) = other.ids else {
+            self.ids = None;
+            return;
+        };
+        for id in ids {
+            self.note(&id);
+        }
+    }
+
+    fn may_contain(&self, id: &str) -> bool {
+        self.ids.as_ref().is_none_or(|ids| ids.contains(id))
+    }
+}
+
+/// One stretch of history: the projection context after folding `start`, and which projects and
+/// runs had an item in `(start, next segment's start]`.
+#[derive(Debug)]
+struct HistorySegment {
+    context: Arc<ProjectionContext>,
+    projects: SeenIds,
+    runs: SeenIds,
+}
+
+impl HistorySegment {
+    fn new(context: Arc<ProjectionContext>) -> Self {
+        Self {
+            context,
+            projects: SeenIds::new(MAX_SEGMENT_PROJECTS),
+            runs: SeenIds::new(MAX_SEGMENT_RUNS),
+        }
+    }
+
+    fn absorb(&mut self, other: HistorySegment) {
+        self.projects.absorb(other.projects);
+        self.runs.absorb(other.runs);
+    }
+
+    fn may_contain(&self, project_id: &str, run_id: Option<&str>) -> bool {
+        self.projects.may_contain(project_id) && run_id.is_none_or(|run| self.runs.may_contain(run))
+    }
+}
+
+/// Sparse checkpoints of the projection context, shared by every project in a store. A deep page
+/// starts folding at the checkpoint just before the page instead of at seq 0, and skips stretches
+/// in which its project had no items. The number of checkpoints is fixed: when it overflows, every
+/// other checkpoint is merged into its predecessor and the spacing doubles.
+#[derive(Debug)]
+struct HistoryIndex {
+    segments: BTreeMap<Seq, HistorySegment>,
+    stride: u64,
+    next: u64,
+    /// Projects that ever had an item, up to `MAX_KNOWN_PROJECTS`.
+    known: HashSet<String>,
+    known_overflow: bool,
+}
+
+impl Default for HistoryIndex {
+    fn default() -> Self {
+        Self {
+            segments: [(
+                Seq::ZERO,
+                HistorySegment::new(Arc::new(ProjectionContext::default())),
+            )]
+            .into_iter()
+            .collect(),
+            stride: HISTORY_CHECKPOINT_STRIDE,
+            next: HISTORY_CHECKPOINT_STRIDE,
+            known: HashSet::new(),
+            known_overflow: false,
+        }
+    }
+}
+
+/// One stretch a deep page has to fold: events in `(start, end]`, starting from `context`.
+#[derive(Debug, Clone)]
+struct HistoryStretch {
+    start: Seq,
+    end: Seq,
+    context: Arc<ProjectionContext>,
+}
+
+impl HistoryIndex {
+    fn note_item(&mut self, project_id: &str, run_id: Option<&str>) {
+        if let Some(mut last) = self.segments.last_entry() {
+            let segment = last.get_mut();
+            segment.projects.note(project_id);
+            if let Some(run) = run_id {
+                segment.runs.note(run);
+            }
+        }
+        if !self.known.contains(project_id) {
+            if self.known.len() < MAX_KNOWN_PROJECTS {
+                self.known.insert(project_id.to_owned());
+            } else {
+                self.known_overflow = true;
+            }
+        }
+    }
+
+    /// Whether `project_id` may have items in committed history.
+    fn may_have(&self, project_id: &str) -> bool {
+        self.known.contains(project_id)
+            || self.known_overflow
+                && self
+                    .segments
+                    .values()
+                    .any(|segment| segment.may_contain(project_id, None))
+    }
+
+    fn after_event(&mut self, seq: Seq, context: &ProjectionContext) {
+        if seq.get() < self.next {
+            return;
+        }
+        self.segments
+            .insert(seq, HistorySegment::new(Arc::new(context.clone())));
+        if self.segments.len() > MAX_HISTORY_CHECKPOINTS {
+            self.thin();
+            self.stride = self.stride.saturating_mul(2);
+        }
+        self.next = seq.get().saturating_add(self.stride);
+    }
+
+    fn thin(&mut self) {
+        let keys = self.segments.keys().copied().collect::<Vec<_>>();
+        let last = keys.len().saturating_sub(1);
+        let mut keep = Seq::ZERO;
+        for (index, key) in keys.into_iter().enumerate() {
+            if index.is_multiple_of(2) || index == last {
+                keep = key;
+                continue;
+            }
+            if let Some(removed) = self.segments.remove(&key) {
+                if let Some(kept) = self.segments.get_mut(&keep) {
+                    kept.absorb(removed);
+                }
+            }
+        }
+    }
+
+    /// Stretches that may hold items of `project_id` (and `run_id`, when given) strictly before
+    /// `before`, newest first.
+    fn stretches(
+        &self,
+        project_id: &str,
+        run_id: Option<&str>,
+        before: Option<Seq>,
+        head: Seq,
+    ) -> Vec<HistoryStretch> {
+        let mut out = Vec::new();
+        let mut end = before.map_or(head, |before| {
+            Seq::new(before.get().saturating_sub(1)).unwrap_or(Seq::ZERO)
+        });
+        let upper = before.map_or(Bound::Unbounded, Bound::Excluded);
+        for (start, segment) in self.segments.range((Bound::Unbounded, upper)).rev() {
+            if segment.may_contain(project_id, run_id) && *start < end {
+                out.push(HistoryStretch {
+                    start: *start,
+                    end,
+                    context: segment.context.clone(),
+                });
+            }
+            end = *start;
+        }
+        out
     }
 }
 
@@ -217,6 +429,7 @@ struct RunReplay {
     session: ReplaySession,
     states: HashMap<Seq, Option<ReplayRunState>>,
     order: VecDeque<Seq>,
+    last_used: Instant,
 }
 
 impl RunReplay {
@@ -225,6 +438,7 @@ impl RunReplay {
             session: ReplaySession::new()?,
             states: HashMap::new(),
             order: VecDeque::new(),
+            last_used: Instant::now(),
         })
     }
 }
@@ -233,6 +447,7 @@ impl RunReplay {
 struct ProjectionState {
     last: Seq,
     context: ProjectionContext,
+    history: HistoryIndex,
     projects: HashMap<String, ProjectActivity>,
     project_order: VecDeque<String>,
     evicted_projects: VecDeque<String>,
@@ -280,6 +495,15 @@ fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
 }
 
+fn require_id(raw: &str) -> Result<(), RpcError> {
+    activity_id(raw).map(|_| ()).ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::InvalidParams,
+            "Activity identifiers must be 1-128 safe ASCII characters",
+        )
+    })
+}
+
 fn string<'a>(p: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| {
         p.get(*key)
@@ -302,9 +526,21 @@ fn tag<'a>(event: &'a StoredEvent, keys: &[&str]) -> Option<&'a str> {
     })
 }
 
+fn activity_id(raw: &str) -> Option<&str> {
+    let valid = !raw.is_empty()
+        && raw.len() <= MAX_ACTIVITY_ID_LEN
+        && raw.as_bytes()[0].is_ascii_alphanumeric()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':' | b'/' | b'@')
+        })
+        && !looks_secret_like(raw);
+    valid.then_some(raw)
+}
+
 fn run_id(event: &StoredEvent, p: &Map<String, Value>) -> Option<String> {
     string(p, &["runId", "run_id", "workflowId", "workflow_id"])
         .or_else(|| tag(event, &["runId", "workflowId"]))
+        .and_then(activity_id)
         .map(str::to_owned)
 }
 
@@ -316,8 +552,9 @@ fn project_id(
 ) -> Option<String> {
     string(p, &["projectId", "project_id"])
         .or_else(|| tag(event, &["projectId", "project_id"]))
+        .and_then(activity_id)
         .map(str::to_owned)
-        .or_else(|| run.and_then(|id| context.run_projects.get(id).cloned()))
+        .or_else(|| run.and_then(|id| context.run_projects.get(id).map(str::to_owned)))
 }
 
 fn stage_label(stage: &str) -> String {
@@ -493,26 +730,69 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
     }
 }
 
+/// Words that mark a value as a credential wherever they appear.
+const SECRET_WORDS: &[&str] = &[
+    "secret",
+    "credential",
+    "password",
+    "token",
+    "api_key",
+    "apikey",
+    "bearer ",
+];
+
+/// Vendor token prefixes. They are distinctive, so they count wherever they appear, including
+/// inside a URL or joined to other text.
+const VENDOR_TOKEN_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxs-",
+];
+
+/// Ambiguous key prefixes. They only count at the start of a word and with a key-length tail, so
+/// ids such as `task-<hex>` or issue keys such as `SK-12` are not mistaken for keys.
+const AMBIGUOUS_KEY_PREFIXES: &[&str] = &["sk_", "sk-"];
+const MIN_SECRET_TAIL: usize = 8;
+
+/// Whether `at` starts a word: the start of the text, after a non-alphanumeric byte, or after a
+/// URL-encoded byte such as `%3A`.
+fn at_word_start(bytes: &[u8], at: usize) -> bool {
+    let Some(previous) = at.checked_sub(1).map(|i| bytes[i]) else {
+        return true;
+    };
+    !previous.is_ascii_alphanumeric()
+        || at >= 3
+            && bytes[at - 3] == b'%'
+            && bytes[at - 2].is_ascii_hexdigit()
+            && bytes[at - 1].is_ascii_hexdigit()
+}
+
 fn looks_secret_like(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    [
-        "secret",
-        "credential",
-        "password",
-        "token",
-        "api_key",
-        "apikey",
-        "bearer ",
-        "sk_",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    if SECRET_WORDS
+        .iter()
+        .chain(VENDOR_TOKEN_PREFIXES)
+        .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    AMBIGUOUS_KEY_PREFIXES.iter().any(|prefix| {
+        lower.match_indices(prefix).any(|(at, _)| {
+            let tail = bytes[at + prefix.len()..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            at_word_start(bytes, at) && tail >= MIN_SECRET_TAIL
+        })
+    })
 }
 
 fn display_metadata(raw: Option<&str>) -> Option<String> {
@@ -535,8 +815,9 @@ fn safe_url(raw: Option<&str>) -> Option<String> {
 }
 
 fn account_label(context: &ProjectionContext, id: Option<&str>, fallback: &str) -> String {
-    id.and_then(|id| context.account_labels.get(id))
-        .cloned()
+    id.and_then(activity_id)
+        .and_then(|id| context.account_labels.get(id))
+        .map(str::to_owned)
         .unwrap_or_else(|| fallback.into())
 }
 
@@ -549,7 +830,8 @@ fn remember_account_label(context: &mut ProjectionContext, p: &Map<String, Value
             "provider_instance_id",
             "instance_id",
         ],
-    ) else {
+    )
+    .and_then(activity_id) else {
         return;
     };
     let provider = display_metadata(string(p, &["provider", "vendor"]));
@@ -561,7 +843,7 @@ fn remember_account_label(context: &mut ProjectionContext, p: &Map<String, Value
         (provider, account) => provider.or(account),
     };
     if let Some(label) = label {
-        context.account_labels.insert(id.into(), label);
+        context.account_labels.insert(id, &label);
     }
 }
 
@@ -607,7 +889,10 @@ fn item(
     title: impl Into<String>,
     detail: Option<String>,
 ) -> ActivityItem {
-    let agent = agent.map(|id| canonical_agent(&id));
+    let agent = agent.and_then(|id| {
+        activity_id(&id)?;
+        Some(canonical_agent(&id))
+    });
     ActivityItem {
         id: event.event_id.to_string(),
         seq: event.seq,
@@ -644,24 +929,23 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
     let run = run_id(event, p);
     if let (Some(run), Some(project)) = (
         run.as_deref(),
-        string(p, &["projectId", "project_id"]).or_else(|| tag(event, &["projectId"])),
+        string(p, &["projectId", "project_id"])
+            .or_else(|| tag(event, &["projectId"]))
+            .and_then(activity_id),
     ) {
-        context
-            .run_projects
-            .insert(run.to_owned(), project.to_owned());
+        context.run_projects.insert(run, project);
     }
     let project = project_id(event, p, context, run.as_deref())?;
     let stage = string(p, &["stage_id", "stageId"]);
     if let (Some(run), Some(stage)) = (run.as_deref(), stage) {
-        context
-            .run_agents
-            .insert(run.to_owned(), agent_id_for_stage(stage).into());
+        context.run_agents.insert(run, agent_id_for_stage(stage));
     }
     let payload_agent = string(p, &["role", "agent"])
+        .and_then(activity_id)
         .map(str::to_owned)
         .or_else(|| {
             run.as_ref()
-                .and_then(|id| context.run_agents.get(id).cloned())
+                .and_then(|id| context.run_agents.get(id).map(str::to_owned))
         });
     let stage_detail = stage.map(|id| format!("Step: {}", stage_label(id)));
     let is_tamma_ai = p.get("source").and_then(Value::as_str) == Some("tamma_ai");
@@ -900,6 +1184,7 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             decision.tamma_decided = decider != DeciderKind::User;
             decision.decision = Some(DecisionDetail {
                 id: string(p, &["auditId"])
+                    .and_then(activity_id)
                     .map(str::to_owned)
                     .unwrap_or_else(|| event.event_id.to_string()),
                 action,
@@ -958,8 +1243,11 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 p,
                 &["choice", "decision", "response", "optionId", "option_id"],
             ));
+            // A recorded id that is not a safe identifier becomes this event's own id.
             let decision_id = string(p, &["approvalId", "approval_id", "task_id", "decisionId"])
-                .map(str::to_owned);
+                .map(|raw| {
+                    activity_id(raw).map_or_else(|| event.event_id.to_string(), str::to_owned)
+                });
             let mut approval = item(
                 event,
                 project,
@@ -987,15 +1275,15 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             let nested = p.get("event")?.as_object()?;
             match nested.get("type").and_then(Value::as_str)? {
                 "tool_call_started" => {
-                    let call = string(nested, &["call_id"])?;
+                    let call = string(nested, &["call_id"]).and_then(activity_id)?;
                     let name = string(nested, &["name"])?;
                     tool_kind(name)?;
-                    context.tool_names.insert(call.into(), name.into());
+                    context.tool_names.insert(call, name);
                     return None;
                 }
                 "tool_call_completed" => {
-                    let call = string(nested, &["call_id"])?;
-                    let name = context.tool_names.get(call)?.clone();
+                    let call = string(nested, &["call_id"]).and_then(activity_id)?;
+                    let name = context.tool_names.get(call)?.to_owned();
                     let (success, failure) = tool_kind(&name)?;
                     let failed = nested.get("is_error").and_then(Value::as_bool) == Some(true);
                     item(
@@ -1025,7 +1313,9 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             }
         }
         "WORKSPACE.DIFF.CAPTURED" | "CHECKPOINT.CAPTURE.SUCCEEDED" => {
-            let checkpoint = string(p, &["checkpoint_id", "checkpointId"])?.to_owned();
+            let checkpoint = string(p, &["checkpoint_id", "checkpointId"])
+                .and_then(activity_id)?
+                .to_owned();
             let mut change = item(
                 event,
                 project,
@@ -1229,6 +1519,11 @@ fn touch_project(state: &mut ProjectionState, project_id: &str) {
     state.project_order.push_back(project_id.into());
 }
 
+/// A project that is not in the retained cache but has committed history to page through.
+fn had_items(state: &ProjectionState, project_id: &str) -> bool {
+    state.evicted_projects.iter().any(|id| id == project_id) || state.history.may_have(project_id)
+}
+
 fn insert_item(state: &mut ProjectionState, item: ActivityItem) {
     let project_id = item.project_id.clone();
     if !state.projects.contains_key(&project_id) {
@@ -1288,14 +1583,18 @@ fn insert_item(state: &mut ProjectionState, item: ActivityItem) {
             }
         }
     }
-    project.items.insert(item.seq, item);
+    let seq = item.seq;
+    let run_id = item.run_id.clone();
+    project.items.insert(seq, item);
     while project.items.len() > MAX_ITEMS_PER_PROJECT {
         project.items.pop_first();
         project.evicted = true;
     }
+    state.history.note_item(&project_id, run_id.as_deref());
 }
 
 fn refresh(store: &Store, state: &mut ProjectionState) -> Result<(), RpcError> {
+    expire_idle_replays(state);
     let head = store.head().map_err(internal)?;
     if state.last > head {
         *state = ProjectionState::default();
@@ -1321,6 +1620,7 @@ fn refresh(store: &Store, state: &mut ProjectionState) -> Result<(), RpcError> {
             if let Some(item) = project_event(&mut state.context, event) {
                 insert_item(state, item);
             }
+            state.history.after_event(event.seq, &state.context);
         }
         let next = page.next_after_seq.max(state.last);
         state.last = next;
@@ -1343,7 +1643,7 @@ enum FilterKind {
     Errors,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Filters {
     project_id: String,
     #[serde(default)]
@@ -1354,6 +1654,19 @@ struct Filters {
     kind: FilterKind,
     #[serde(default)]
     only_tamma: bool,
+}
+
+impl Filters {
+    fn validate(&self) -> Result<(), RpcError> {
+        require_id(&self.project_id)?;
+        if let Some(run) = &self.run_id {
+            require_id(run)?;
+        }
+        if let Some(agent) = &self.agent {
+            require_id(agent)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1384,11 +1697,25 @@ struct ReplayParams {
     through_seq: Option<Seq>,
 }
 
+impl ReplayParams {
+    fn validate(&self) -> Result<(), RpcError> {
+        require_id(&self.project_id)?;
+        require_id(&self.run_id)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ReplayStateParams {
     project_id: String,
     run_id: String,
     seq: Seq,
+}
+
+impl ReplayStateParams {
+    fn validate(&self) -> Result<(), RpcError> {
+        require_id(&self.project_id)?;
+        require_id(&self.run_id)
+    }
 }
 
 fn matches(item: &ActivityItem, filters: &Filters) -> bool {
@@ -1432,57 +1759,73 @@ fn facets(state: &ProjectionState, project_id: &str) -> Value {
     })
 }
 
-fn list_result(
-    state: &ProjectionState,
-    project_id: &str,
-    mut items: Vec<ActivityItem>,
+/// A deep page, prepared under the projection lock and read from the store after the lock is
+/// released.
+#[derive(Debug, Clone)]
+struct DeepList {
+    filters: Filters,
+    before: Option<Seq>,
+    take: usize,
+    stretches: Vec<HistoryStretch>,
+}
+
+#[derive(Debug)]
+struct DeepPage {
+    items: Vec<ActivityItem>,
+    scanned: u64,
+}
+
+#[derive(Debug)]
+struct ListBuild {
+    items: Vec<ActivityItem>,
     has_more: bool,
     limit: usize,
-) -> Value {
-    items.truncate(limit);
-    let next_before_seq = has_more
-        .then(|| items.last().map(|item| item.seq))
+    head: Seq,
+    facets: Value,
+    deep: Option<DeepList>,
+}
+
+fn list_result(mut build: ListBuild) -> Value {
+    build.items.truncate(build.limit);
+    let next_before_seq = build
+        .has_more
+        .then(|| build.items.last().map(|item| item.seq))
         .flatten();
     json!({
-        "items": items,
-        "has_more": has_more,
+        "items": build.items,
+        "has_more": build.has_more,
         "next_before_seq": next_before_seq,
-        "head": state.last,
-        "facets": facets(state, project_id),
+        "head": build.head,
+        "facets": build.facets,
     })
 }
 
-fn older_from_store(
+/// Folds `stretch` from its checkpoint, handing each projected item to `visit` in seq order
+/// until `visit` breaks.
+fn fold_stretch(
     store: &Store,
-    filters: &Filters,
-    before: Option<Seq>,
-    take: usize,
-) -> Result<(Vec<ActivityItem>, bool), RpcError> {
-    let types = event_types();
-    let mut context = ProjectionContext::default();
-    let mut after = Seq::ZERO;
-    let mut rows = VecDeque::with_capacity(take);
-    let mut has_more = false;
-    loop {
+    stretch: &HistoryStretch,
+    types: &[EventType],
+    scanned: &mut u64,
+    mut visit: impl FnMut(ActivityItem) -> ControlFlow<()>,
+) -> Result<(), RpcError> {
+    let mut context = ProjectionContext::clone(&stretch.context);
+    let mut after = stretch.start;
+    while after < stretch.end {
         let mut query = EventQuery::after(after);
         query.filter = EventFilter {
-            types: types.clone(),
+            types: types.to_vec(),
             tags: Vec::new(),
         };
-        query.through_seq = before;
+        query.through_seq = Some(stretch.end);
         let page = store.read_page(&query).map_err(internal)?;
+        *scanned = scanned.saturating_add(page.events.len() as u64);
         for event in &page.events {
-            let Some(item) = project_event(&mut context, event) else {
-                continue;
-            };
-            if before.is_some_and(|before| item.seq >= before) || !matches(&item, filters) {
-                continue;
+            if let Some(item) = project_event(&mut context, event) {
+                if visit(item).is_break() {
+                    return Ok(());
+                }
             }
-            if rows.len() == take {
-                rows.pop_front();
-                has_more = true;
-            }
-            rows.push_back(item);
         }
         let next = page.next_after_seq.max(after);
         if !page.has_more || next <= after {
@@ -1490,22 +1833,73 @@ fn older_from_store(
         }
         after = next;
     }
-    Ok((rows.into_iter().rev().collect(), has_more))
+    Ok(())
 }
 
-fn list(store: &Store, state: &mut ProjectionState, p: ListParams) -> Result<Value, RpcError> {
+/// Reads up to `take` items older than the retained tail, newest first. Runs without the
+/// projection lock: it only reads committed history at or below `before`.
+fn older_from_store(store: &Store, deep: &DeepList) -> Result<DeepPage, RpcError> {
+    #[cfg(test)]
+    tests::pause_deep_read();
+    let types = event_types();
+    let mut items = Vec::with_capacity(deep.take.min(MAX_PAGE + 1));
+    let mut scanned = 0u64;
+    for stretch in &deep.stretches {
+        let needed = deep.take - items.len();
+        let mut rows = VecDeque::with_capacity(needed.min(MAX_PAGE + 1));
+        fold_stretch(store, stretch, &types, &mut scanned, |item| {
+            if deep.before.is_none_or(|before| item.seq < before) && matches(&item, &deep.filters) {
+                if rows.len() == needed {
+                    rows.pop_front();
+                }
+                rows.push_back(item);
+            }
+            ControlFlow::Continue(())
+        })?;
+        items.extend(rows.into_iter().rev());
+        if items.len() >= deep.take {
+            break;
+        }
+    }
+    items.truncate(deep.take);
+    Ok(DeepPage { items, scanned })
+}
+
+fn prepare_list(state: &mut ProjectionState, p: ListParams) -> ListBuild {
     let limit = p.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let project_id = p.filters.project_id.clone();
-    if !state.projects.contains_key(&project_id) && state.evicted_projects.contains(&project_id) {
-        let (items, has_more) = older_from_store(store, &p.filters, p.before_seq, limit + 1)?;
-        return Ok(list_result(state, &project_id, items, has_more, limit));
+    let mut build = ListBuild {
+        items: Vec::new(),
+        has_more: false,
+        limit,
+        head: state.last,
+        facets: facets(state, &project_id),
+        deep: None,
+    };
+    if !state.projects.contains_key(&project_id) {
+        if !had_items(state, &project_id) {
+            return build;
+        }
+        let stretches = state.history.stretches(
+            &project_id,
+            p.filters.run_id.as_deref(),
+            p.before_seq,
+            state.last,
+        );
+        build.deep = Some(DeepList {
+            filters: p.filters,
+            before: p.before_seq,
+            take: limit + 1,
+            stretches,
+        });
+        return build;
     }
     touch_project(state, &project_id);
     let Some(project) = state.projects.get(&project_id) else {
-        return Ok(list_result(state, &project_id, Vec::new(), false, limit));
+        return build;
     };
     let upper = p.before_seq.map_or(Bound::Unbounded, Bound::Excluded);
-    let mut matching = project
+    build.items = project
         .items
         .range((Bound::Unbounded, upper))
         .rev()
@@ -1513,20 +1907,43 @@ fn list(store: &Store, state: &mut ProjectionState, p: ListParams) -> Result<Val
         .take(limit + 1)
         .map(|(_, item)| item.clone())
         .collect::<Vec<_>>();
-    let mut has_more = matching.len() > limit;
-    if project.evicted && matching.len() <= limit {
+    build.has_more = build.items.len() > limit;
+    if project.evicted && build.items.len() <= limit {
         let oldest = project.items.first_key_value().map(|(seq, _)| *seq);
         let before = match (p.before_seq, oldest) {
             (Some(before), Some(oldest)) => Some(before.min(oldest)),
             (Some(before), None) => Some(before),
             (None, oldest) => oldest,
         };
-        let needed = limit + 1 - matching.len();
-        let (older, older_has_more) = older_from_store(store, &p.filters, before, needed)?;
-        matching.extend(older);
-        has_more = matching.len() > limit || older_has_more;
+        let needed = limit + 1 - build.items.len();
+        let stretches =
+            state
+                .history
+                .stretches(&project_id, p.filters.run_id.as_deref(), before, state.last);
+        build.deep = Some(DeepList {
+            filters: p.filters,
+            before,
+            take: needed,
+            stretches,
+        });
     }
-    Ok(list_result(state, &project_id, matching, has_more, limit))
+    build
+}
+
+fn resolve_list(store: &Store, mut build: ListBuild) -> Result<Value, RpcError> {
+    if let Some(deep) = build.deep.take() {
+        let older = older_from_store(store, &deep)?;
+        tracing::debug!(
+            scanned = older.scanned,
+            stretches = deep.stretches.len(),
+            "activity deep page"
+        );
+        #[cfg(test)]
+        tests::note_deep_scan(older.scanned);
+        build.items.extend(older.items);
+        build.has_more = build.items.len() > build.limit;
+    }
+    Ok(list_result(build))
 }
 
 fn updates(state: &ProjectionState, p: UpdatesParams) -> Value {
@@ -1580,62 +1997,51 @@ fn updates(state: &ProjectionState, p: UpdatesParams) -> Value {
     })
 }
 
-fn replay_from_store(store: &Store, p: &ReplayParams) -> Result<Value, RpcError> {
-    let filters = Filters {
-        project_id: p.project_id.clone(),
-        run_id: Some(p.run_id.clone()),
-        agent: None,
-        kind: FilterKind::All,
-        only_tamma: false,
-    };
-    let types = event_types();
-    let mut context = ProjectionContext::default();
-    let mut after = Seq::ZERO;
-    let mut steps = Vec::with_capacity(MAX_REPLAY_STEPS + 1);
-    loop {
-        let mut query = EventQuery::after(after);
-        query.filter = EventFilter {
-            types: types.clone(),
-            tags: Vec::new(),
-        };
-        query.through_seq = p.through_seq;
-        let page = store.read_page(&query).map_err(internal)?;
-        for event in &page.events {
-            if let Some(item) = project_event(&mut context, event) {
-                if matches(&item, &filters) {
-                    steps.push(item);
-                    if steps.len() > MAX_REPLAY_STEPS {
-                        return Ok(json!({
-                            "steps": steps.into_iter().take(MAX_REPLAY_STEPS).collect::<Vec<_>>(),
-                            "truncated": true,
-                        }));
-                    }
-                }
-            }
-        }
-        let next = page.next_after_seq.max(after);
-        if !page.has_more || next <= after {
-            break;
-        }
-        after = next;
-    }
-    Ok(json!({"steps": steps, "truncated": false}))
+/// A run replay, prepared under the projection lock. `Store` is folded after the lock is released.
+#[derive(Debug)]
+enum ReplayPlan {
+    Ready(Value),
+    Store {
+        filters: Filters,
+        through: Option<Seq>,
+        stretches: Vec<HistoryStretch>,
+    },
 }
 
-fn replay(store: &Store, state: &ProjectionState, p: ReplayParams) -> Result<Value, RpcError> {
-    let filters = Filters {
+fn replay_filters(p: &ReplayParams) -> Filters {
+    Filters {
         project_id: p.project_id.clone(),
         run_id: Some(p.run_id.clone()),
         agent: None,
         kind: FilterKind::All,
         only_tamma: false,
-    };
+    }
+}
+
+fn replay_from_store(state: &ProjectionState, p: &ReplayParams) -> ReplayPlan {
+    let before = p
+        .through_seq
+        .and_then(|through| Seq::new(through.get().saturating_add(1)).ok());
+    let mut stretches = state
+        .history
+        .stretches(&p.project_id, Some(&p.run_id), before, state.last);
+    stretches.reverse();
+    ReplayPlan::Store {
+        filters: replay_filters(p),
+        through: p.through_seq,
+        stretches,
+    }
+}
+
+fn prepare_replay(state: &ProjectionState, p: &ReplayParams) -> ReplayPlan {
+    let empty = || ReplayPlan::Ready(json!({"steps": [], "truncated": false}));
     let Some(project) = state.projects.get(&p.project_id) else {
-        if state.evicted_projects.contains(&p.project_id) {
-            return replay_from_store(store, &p);
+        if had_items(state, &p.project_id) {
+            return replay_from_store(state, p);
         }
-        return Ok(json!({"steps": [], "truncated": false}));
+        return empty();
     };
+    let filters = replay_filters(p);
     let upper = p.through_seq.map_or(Bound::Unbounded, Bound::Included);
     let steps = project
         .items
@@ -1645,13 +2051,91 @@ fn replay(store: &Store, state: &ProjectionState, p: ReplayParams) -> Result<Val
         .map(|(_, item)| item.clone())
         .collect::<Vec<_>>();
     if project.evicted && steps.len() <= MAX_REPLAY_STEPS {
-        return replay_from_store(store, &p);
+        return replay_from_store(state, p);
     }
     let truncated = steps.len() > MAX_REPLAY_STEPS;
-    Ok(json!({
+    ReplayPlan::Ready(json!({
         "steps": steps.into_iter().take(MAX_REPLAY_STEPS).collect::<Vec<_>>(),
         "truncated": truncated,
     }))
+}
+
+/// Folds the run's history oldest first from the checkpoints, without the projection lock.
+fn resolve_replay(store: &Store, plan: ReplayPlan) -> Result<Value, RpcError> {
+    let (filters, through, stretches) = match plan {
+        ReplayPlan::Ready(value) => return Ok(value),
+        ReplayPlan::Store {
+            filters,
+            through,
+            stretches,
+        } => (filters, through, stretches),
+    };
+    #[cfg(test)]
+    tests::pause_deep_read();
+    let types = event_types();
+    let mut steps = Vec::with_capacity(MAX_REPLAY_STEPS + 1);
+    let mut scanned = 0u64;
+    for stretch in &stretches {
+        fold_stretch(store, stretch, &types, &mut scanned, |item| {
+            if through.is_some_and(|through| item.seq > through) || !matches(&item, &filters) {
+                return ControlFlow::Continue(());
+            }
+            steps.push(item);
+            if steps.len() > MAX_REPLAY_STEPS {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        if steps.len() > MAX_REPLAY_STEPS {
+            break;
+        }
+    }
+    #[cfg(test)]
+    tests::note_deep_scan(scanned);
+    let truncated = steps.len() > MAX_REPLAY_STEPS;
+    steps.truncate(MAX_REPLAY_STEPS);
+    Ok(json!({"steps": steps, "truncated": truncated}))
+}
+
+fn expire_idle_replays(state: &mut ProjectionState) {
+    let now = Instant::now();
+    state
+        .replays
+        .retain(|_, replay| now.saturating_duration_since(replay.last_used) < REPLAY_IDLE_TIMEOUT);
+    let replays = &state.replays;
+    state.replay_order.retain(|key| replays.contains_key(key));
+}
+
+fn replay_checkpoint_bytes(state: &ProjectionState) -> Result<u64, RpcError> {
+    state.replays.values().try_fold(0u64, |total, replay| {
+        Ok(total.saturating_add(replay.session.checkpoint_memory_bytes().map_err(internal)?))
+    })
+}
+
+fn enforce_replay_memory_with_limit(
+    state: &mut ProjectionState,
+    limit: u64,
+) -> Result<(), RpcError> {
+    while replay_checkpoint_bytes(state)? > limit {
+        let victim = state
+            .replays
+            .iter()
+            .filter(|(_, replay)| replay.session.checkpoint_count() > 0)
+            .min_by_key(|(_, replay)| replay.last_used)
+            .map(|(key, _)| key.clone());
+        let Some(victim) = victim else {
+            break;
+        };
+        let evicted = state
+            .replays
+            .get_mut(&victim)
+            .is_some_and(|replay| replay.session.evict_checkpoint());
+        if !evicted {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn replay_state(
@@ -1676,66 +2160,98 @@ fn replay_state(
         state.replay_order.remove(position);
     }
     state.replay_order.push_back(key.clone());
-    let Some(replay) = state.replays.get_mut(&key) else {
-        return Err(RpcError::new(
-            ErrorCode::Internal,
-            "replay cache unavailable",
-        ));
-    };
-    if let Some(cached) = replay.states.get(&p.seq) {
-        return Ok(json!({"seq": p.seq, "run": cached}));
-    }
-    let (seq, row) = replay
-        .session
-        .projection_at(store, p.seq, "WORKFLOW", &p.run_id)
-        .map_err(internal)?;
-    let run = row
-        .filter(|row| {
-            row.state
-                .as_object()
-                .and_then(|state| string(state, &["project_id", "projectId"]))
-                == Some(p.project_id.as_str())
-        })
-        .map(|row| {
-            let state = row.state.as_object();
-            let stage = state.and_then(|state| string(state, &["stage_id"]));
-            let status = match row.status.as_str() {
-                "running" => "Running",
-                "waiting" => "Waiting",
-                "escalated" => "Needs you",
-                "completed" => "Completed",
-                "dry_run_completed" => "Preview completed",
-                "failed" => "Failed",
-                "cancelled" => "Stopped",
-                "rejected" => "Rejected",
-                _ => "State recorded",
-            };
-            ReplayRunState {
-                id: row.id,
-                status,
-                stage: stage.map(stage_label),
-            }
-        });
-    while replay.states.len() >= MAX_REPLAY_STATES {
-        let Some(oldest) = replay.order.pop_front() else {
-            break;
+    let (seq, run) = {
+        let Some(replay) = state.replays.get_mut(&key) else {
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "replay cache unavailable",
+            ));
         };
-        replay.states.remove(&oldest);
-    }
-    replay.order.push_back(p.seq);
-    replay.states.insert(p.seq, run.clone());
+        replay.last_used = Instant::now();
+        if let Some(cached) = replay.states.get(&p.seq) {
+            return Ok(json!({"seq": p.seq, "run": cached}));
+        }
+        let (seq, row) = replay
+            .session
+            .projection_at(store, p.seq, "WORKFLOW", &p.run_id)
+            .map_err(internal)?;
+        let run = row
+            .filter(|row| {
+                row.state
+                    .as_object()
+                    .and_then(|state| string(state, &["project_id", "projectId"]))
+                    == Some(p.project_id.as_str())
+            })
+            .map(|row| {
+                let state = row.state.as_object();
+                let stage = state.and_then(|state| string(state, &["stage_id"]));
+                let status = match row.status.as_str() {
+                    "running" => "Running",
+                    "waiting" => "Waiting",
+                    "escalated" => "Needs you",
+                    "completed" => "Completed",
+                    "dry_run_completed" => "Preview completed",
+                    "failed" => "Failed",
+                    "cancelled" => "Stopped",
+                    "rejected" => "Rejected",
+                    _ => "State recorded",
+                };
+                ReplayRunState {
+                    id: row.id,
+                    status,
+                    stage: stage.map(stage_label),
+                }
+            });
+        while replay.states.len() >= MAX_REPLAY_STATES {
+            let Some(oldest) = replay.order.pop_front() else {
+                break;
+            };
+            replay.states.remove(&oldest);
+        }
+        replay.order.push_back(p.seq);
+        replay.states.insert(p.seq, run.clone());
+        (seq, run)
+    };
+    enforce_replay_memory_with_limit(state, MAX_REPLAY_CHECKPOINT_BYTES)?;
     Ok(json!({"seq": seq, "run": run}))
 }
 
-fn call(store: &Store, method: &str, raw: Option<Value>) -> Result<Value, RpcError> {
+/// Runs `f` on the refreshed projection while holding its lock. Callers validate their params
+/// before, and do store reads for deep history after.
+fn with_state<T>(
+    store: &Store,
+    f: impl FnOnce(&mut ProjectionState) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
     let projection = projection_for(store);
     let mut state = projection.state.lock().unwrap_or_else(|p| p.into_inner());
     refresh(store, &mut state)?;
+    f(&mut state)
+}
+
+fn call(store: &Store, method: &str, raw: Option<Value>) -> Result<Value, RpcError> {
     match method {
-        "activity.list" => list(store, &mut state, params(raw)?),
-        "activity.updates" => Ok(updates(&state, params(raw)?)),
-        "activity.replay" => replay(store, &state, params(raw)?),
-        "activity.replay_state" => replay_state(store, &mut state, params(raw)?),
+        "activity.list" => {
+            let p: ListParams = params(raw)?;
+            p.filters.validate()?;
+            let build = with_state(store, |state| Ok(prepare_list(state, p)))?;
+            resolve_list(store, build)
+        }
+        "activity.updates" => {
+            let p: UpdatesParams = params(raw)?;
+            p.filters.validate()?;
+            with_state(store, |state| Ok(updates(state, p)))
+        }
+        "activity.replay" => {
+            let p: ReplayParams = params(raw)?;
+            p.validate()?;
+            let plan = with_state(store, |state| Ok(prepare_replay(state, &p)))?;
+            resolve_replay(store, plan)
+        }
+        "activity.replay_state" => {
+            let p: ReplayStateParams = params(raw)?;
+            p.validate()?;
+            with_state(store, |state| replay_state(store, state, p))
+        }
         other => Err(RpcError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),
@@ -1760,12 +2276,44 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
     use tamma_core::{EventType, NewEvent};
     use tamma_providers::pricing::Pricing;
     use tamma_providers::turn_usage::{
         price_turn, ModelSource, TokenCount, TurnFacts, TurnTokens, UsageSource,
     };
     use tamma_store::{AppendRequest, StoreConfig};
+
+    struct DeepGate {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    thread_local! {
+        static DEEP_GATE: RefCell<Option<Arc<DeepGate>>> = const { RefCell::new(None) };
+        static DEEP_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn note_deep_scan(scanned: u64) {
+        DEEP_SCANNED.with(|cell| cell.set(scanned));
+    }
+
+    fn last_deep_scan() -> u64 {
+        DEEP_SCANNED.with(std::cell::Cell::get)
+    }
+
+    pub(super) fn pause_deep_read() {
+        let gate = DEEP_GATE.with(|slot| slot.borrow().clone());
+        if let Some(gate) = gate {
+            let _ = gate.started.send(());
+            let _ = gate
+                .release
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recv();
+        }
+    }
 
     fn stored(ty: &str, payload: Value) -> StoredEvent {
         StoredEvent {
@@ -2318,10 +2866,12 @@ mod tests {
         );
         let mut state = ProjectionState::default();
         refresh(&store, &mut state).unwrap();
-        let first = list(
+        let first = resolve_list(
             &store,
-            &mut state,
-            serde_json::from_value(json!({"project_id": "p1", "limit": 50})).unwrap(),
+            prepare_list(
+                &mut state,
+                serde_json::from_value(json!({"project_id": "p1", "limit": 50})).unwrap(),
+            ),
         )
         .unwrap();
         assert_eq!(first["items"].as_array().unwrap().len(), 50);
@@ -2352,11 +2902,13 @@ mod tests {
         );
         assert_eq!(live["items"].as_array().unwrap().len(), 2);
 
-        let older = list(
+        let older = resolve_list(
             &store,
-            &mut state,
-            serde_json::from_value(json!({"project_id": "p1", "before_seq": "6", "limit": 3}))
-                .unwrap(),
+            prepare_list(
+                &mut state,
+                serde_json::from_value(json!({"project_id": "p1", "before_seq": "6", "limit": 3}))
+                    .unwrap(),
+            ),
         )
         .unwrap();
         assert_eq!(older["items"][0]["seq"], "5");
@@ -2420,5 +2972,802 @@ mod tests {
         assert!(!reason.contains("dial"));
         let reason = decision_reason(Some("decider_overrode_looser"), 75, 85, 1);
         assert!(!reason.contains("decider"));
+    }
+
+    /// A mixed history in which later events only name their run, so the project and agent come
+    /// from the projection context, and tool calls straddle checkpoints.
+    fn mixed_history(count: usize) -> Vec<StoredEvent> {
+        let mut out = Vec::with_capacity(count);
+        let mut i = 0usize;
+        while out.len() < count {
+            let run = format!("run-{}", i / 40);
+            let project = if (i / 40).is_multiple_of(2) {
+                "pa"
+            } else {
+                "pb"
+            };
+            match i % 40 {
+                0 => out.push(stored(
+                    "WORKFLOW.RUN.STARTED",
+                    json!({"project_id": project, "workflow_id": run, "stage_id": "plan", "status": "running"}),
+                )),
+                7 => out.push(stored(
+                    "PROVIDER_RUN.TURN.STREAMED",
+                    json!({"run_id": run, "event": {"type": "tool_call_started", "call_id": format!("call-{i}"), "name": "bash"}}),
+                )),
+                13 => out.push(stored(
+                    "DECISION.AUDIT.MADE",
+                    json!({"run_id": run, "auditId": format!("audit-{i}"), "decisionKind": "plan_acceptance", "level": 80, "dial": 85, "outcome": "proceed", "choice": "accept", "decider": "rules", "reasonCode": "within_dial"}),
+                )),
+                29 => out.push(stored(
+                    "PROVIDER_RUN.TURN.STREAMED",
+                    json!({"run_id": run, "event": {"type": "tool_call_completed", "call_id": format!("call-{}", i - 22), "is_error": i % 120 == 29}}),
+                )),
+                _ => out.push(stored("ORC.MESSAGE.APPENDED", json!({"run_id": run, "text": "x"}))),
+            }
+            if i % 400 == 17 {
+                out.push(stored(
+                    "ORC.MESSAGE.SUBMITTED",
+                    json!({"project_id": "rare"}),
+                ));
+            }
+            i += 1;
+        }
+        out.truncate(count);
+        out
+    }
+
+    /// Every matching item before `before`, folded from seq 0: the pre-checkpoint algorithm.
+    fn full_fold(store: &Store, filters: Value, before: Option<Seq>) -> Vec<Value> {
+        let filters: Filters = serde_json::from_value(filters).unwrap();
+        let head = store.head().unwrap();
+        let deep = DeepList {
+            filters,
+            before,
+            take: usize::MAX,
+            stretches: vec![HistoryStretch {
+                start: Seq::ZERO,
+                end: before.map_or(head, |b| Seq::new(b.get() - 1).unwrap()),
+                context: Arc::new(ProjectionContext::default()),
+            }],
+        };
+        older_from_store(store, &deep)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| serde_json::to_value(item).unwrap())
+            .collect()
+    }
+
+    fn walk(store: &Store, filters: Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut before: Option<Value> = None;
+        loop {
+            let mut params = filters.clone();
+            params["limit"] = json!(MAX_PAGE);
+            if let Some(before) = &before {
+                params["before_seq"] = before.clone();
+            }
+            let page = call(store, "activity.list", Some(params)).unwrap();
+            out.extend(page["items"].as_array().unwrap().iter().cloned());
+            if page["has_more"] != true {
+                break;
+            }
+            before = Some(page["next_before_seq"].clone());
+        }
+        out
+    }
+
+    #[test]
+    fn deep_pages_from_checkpoints_match_a_full_fold() {
+        let (_dir, store) = fixture();
+        append(&store, mixed_history(6_000));
+        for filters in [
+            json!({"project_id": "pa"}),
+            json!({"project_id": "pb", "kind": "decisions"}),
+            json!({"project_id": "pb", "kind": "errors"}),
+            json!({"project_id": "pa", "agent": "planner"}),
+            json!({"project_id": "pa", "run_id": "run-2"}),
+            json!({"project_id": "rare"}),
+        ] {
+            let walked = walk(&store, filters.clone());
+            let expected = full_fold(&store, filters.clone(), None);
+            assert!(!expected.is_empty(), "{filters}");
+            assert_eq!(walked.len(), expected.len(), "{filters}");
+            for (got, want) in walked.iter().zip(&expected) {
+                assert_eq!(got, want, "{filters}");
+            }
+        }
+
+        // A page just below the retained tail folds one stretch, not the whole log.
+        let projection = projection_for(&store);
+        let (oldest, last, checkpoints) = {
+            let state = projection.state.lock().unwrap();
+            let oldest = *state.projects["pa"].items.first_key_value().unwrap().0;
+            (oldest, state.last, state.history.segments.len())
+        };
+        assert!(checkpoints > 2, "{checkpoints}");
+        let page = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "pa", "before_seq": oldest, "limit": 50})),
+        )
+        .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 50);
+        assert!(
+            last_deep_scan() <= 2 * HISTORY_CHECKPOINT_STRIDE,
+            "scanned {} of {}",
+            last_deep_scan(),
+            last.get()
+        );
+        // A page from the middle starts at the checkpoint below it and keeps going back.
+        let middle = Seq::new(last.get() / 2).unwrap();
+        let page = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "rare", "before_seq": middle, "limit": 3})),
+        )
+        .unwrap();
+        let expected = full_fold(&store, json!({"project_id": "rare"}), Some(middle));
+        assert_eq!(page["items"], json!(expected[..3]));
+        assert_eq!(page["has_more"], true);
+    }
+
+    #[test]
+    fn fully_evicted_projects_page_from_checkpoints() {
+        let (_dir, store) = fixture();
+        let mut events = mixed_history(3_000);
+        events.extend((0..MAX_PROJECT_CACHES + 2).map(|n| {
+            stored(
+                "ORC.MESSAGE.SUBMITTED",
+                json!({"project_id": format!("other-{n}")}),
+            )
+        }));
+        append(&store, events);
+        let walked = walk(&store, json!({"project_id": "pb"}));
+        let projection = projection_for(&store);
+        assert!(!projection.state.lock().unwrap().projects.contains_key("pb"));
+        assert_eq!(walked, full_fold(&store, json!({"project_id": "pb"}), None));
+    }
+
+    #[test]
+    fn history_checkpoints_stay_bounded_and_merge_project_sets() {
+        let mut index = HistoryIndex::default();
+        let context = ProjectionContext::default();
+        for seq in 1..=200_000u64 {
+            if seq.is_multiple_of(997) {
+                index.note_item(if seq.is_multiple_of(2) { "even" } else { "odd" }, None);
+            }
+            index.after_event(Seq::new(seq).unwrap(), &context);
+            assert!(index.segments.len() <= MAX_HISTORY_CHECKPOINTS);
+        }
+        assert!(index.segments.len() > MAX_HISTORY_CHECKPOINTS / 2);
+        let head = Seq::new(200_000).unwrap();
+        let all = index.stretches("missing", None, None, head);
+        assert!(all.is_empty());
+        let even = index.stretches("even", None, None, head);
+        let odd = index.stretches("odd", None, None, head);
+        assert!(!even.is_empty() && !odd.is_empty());
+        for stretches in [&even, &odd] {
+            assert!(stretches.windows(2).all(|w| w[1].end <= w[0].start));
+            assert!(stretches.iter().all(|s| s.start < s.end));
+        }
+    }
+
+    #[test]
+    fn deep_pages_do_not_hold_the_projection_lock() {
+        let (_dir, store) = fixture();
+        append(&store, mixed_history(2_600));
+        // Prime the projection so the next calls only read.
+        call(&store, "activity.list", Some(json!({"project_id": "pb"}))).unwrap();
+        let store = Arc::new(store);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(DeepGate {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+        });
+        let deep_store = store.clone();
+        let deep = std::thread::spawn(move || {
+            DEEP_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+            call(
+                &deep_store,
+                "activity.list",
+                Some(json!({"project_id": "pa", "before_seq": "20", "limit": 5})),
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("deep page started");
+        // The deep page is parked inside the store read. Other calls must not wait for it.
+        let (done_tx, done_rx) = mpsc::channel();
+        let live_store = store.clone();
+        let live = std::thread::spawn(move || {
+            let result = call(
+                &live_store,
+                "activity.updates",
+                Some(json!({"project_id": "pb", "after_seq": "0"})),
+            );
+            done_tx.send(result.is_ok()).unwrap();
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(10));
+        release_tx.send(()).unwrap();
+        assert_eq!(finished, Ok(true), "updates waited for a deep page");
+        live.join().unwrap();
+        let page = deep.join().unwrap().unwrap();
+        assert!(!page["items"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn raw_ids_are_bounded_validated_and_never_cross_ipc() {
+        let (_dir, store) = fixture();
+        const MARKER: &str = "sk_test_FAKE_ACTIVITY_ID_MARKER";
+        let huge = "a".repeat(200_000);
+        let long = "b".repeat(MAX_ACTIVITY_ID_LEN + 1);
+        let mut events = Vec::new();
+        for bad in [
+            MARKER,
+            huge.as_str(),
+            long.as_str(),
+            "has space",
+            "../x\u{0}",
+        ] {
+            events.extend([
+                case("WORKFLOW.RUN.WAITING", json!({"role": bad, "status": "waiting"})),
+                case("WORKFLOW.RUN.FAILED", json!({"agent": bad, "status": "failed"})),
+                case("SUBTHREAD.SPAWN.RECORDED", json!({"role": bad})),
+                case("SUBTHREAD.STATUS.CHANGED", json!({"agent": bad, "status": "running"})),
+                stored(
+                    "ORC.MESSAGE.APPENDED",
+                    json!({"project_id": "p1", "run_id": bad, "text": "run"}),
+                ),
+                stored(
+                    "WORKFLOW.RUN.STARTED",
+                    json!({"project_id": "p1", "workflow_id": "r9", "runId": bad, "status": "running"}),
+                ),
+                stored("ORC.MESSAGE.SUBMITTED", json!({"project_id": bad})),
+                case("WORKSPACE.DIFF.CAPTURED", json!({"checkpoint_id": bad})),
+                case(
+                    "DECISION.AUDIT.MADE",
+                    json!({"auditId": bad, "decisionKind": "plan_acceptance", "level": 80, "dial": 85, "outcome": "proceed", "choice": "accept", "decider": "rules", "reasonCode": "within_dial"}),
+                ),
+                case(
+                    "APPROVAL.RESPOND.COMPLETED",
+                    json!({"approvalId": bad, "approval_id": "a1", "choice": "approve"}),
+                ),
+                case(
+                    "TASK.GATE.RESOLVED",
+                    json!({"approval_id": bad, "task_id": "t1", "choice": "approve"}),
+                ),
+                case("THREAD.APPROVAL.RESOLVED", json!({"task_id": bad, "choice": "approve"})),
+                case("READING_ROOM.ANSWER.RECORDED", json!({"decisionId": bad, "choice": "approve"})),
+                case(
+                    "PROVIDER_RUN.TURN.STREAMED",
+                    json!({"event": {"type": "tool_call_started", "call_id": bad, "name": "bash"}}),
+                ),
+                case(
+                    "PROVIDER_RUN.TURN.STREAMED",
+                    json!({"event": {"type": "tool_call_completed", "call_id": bad}}),
+                ),
+                case(
+                    "PROVIDER.QUOTA.UPDATED",
+                    json!({"accountId": bad, "provider_instance_id": "one", "provider": "Claude", "account": "Work"}),
+                ),
+                case(
+                    "PROVIDER.FAILOVER.SWITCHED",
+                    json!({"provider_instance_id": "one", "from": bad, "to": "one"}),
+                ),
+            ]);
+        }
+        const TASK_ID: &str = "task-0123456789abcdef0123456789abcdef";
+        events.push(case(
+            "TASK.GATE.RESOLVED",
+            json!({"task_id": TASK_ID, "choice": "approve"}),
+        ));
+        events.push(case(
+            "WORKFLOW.RUN.WAITING",
+            json!({"role": "reviewer", "status": "waiting"}),
+        ));
+        append(&store, events);
+        let page = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "p1", "limit": MAX_PAGE})),
+        )
+        .unwrap();
+        // Real ids that merely contain a key prefix survive.
+        assert_eq!(page["items"][1]["decision"]["id"], TASK_ID);
+        assert_eq!(page["items"][0]["agent_id"], "reviewer");
+        let spawned = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["title"] == "Agent started working")
+            .count();
+        assert_eq!(spawned, 5);
+        let live = call(
+            &store,
+            "activity.updates",
+            Some(json!({"project_id": "p1", "after_seq": "0", "limit": MAX_PAGE})),
+        )
+        .unwrap();
+        for wire in [page.to_string(), live.to_string()] {
+            assert!(!wire.contains(MARKER), "{wire}");
+            assert!(!wire.contains(&"a".repeat(MAX_ACTIVITY_ID_LEN + 1)));
+            assert!(!wire.contains(&long));
+            assert!(!wire.contains("has space"));
+            assert!(!wire.contains("../x"));
+        }
+        // Items without a safe id still render, with the id dropped or replaced.
+        let items = page["items"].as_array().unwrap();
+        assert!(items
+            .iter()
+            .any(|item| item["title"] == "You answered an approval"
+                && item["decision"]["id"] == item["id"]));
+        assert!(items.iter().all(|item| item
+            .get("agent_id")
+            .is_none_or(|id| activity_id(id.as_str().unwrap()).is_some())));
+        for facet in page["facets"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(page["facets"]["agents"].as_array().unwrap())
+        {
+            assert!(
+                activity_id(facet["id"].as_str().unwrap()).is_some(),
+                "{facet}"
+            );
+        }
+        // Only safe ids are cached as projection keys.
+        let projection = projection_for(&store);
+        {
+            let state = projection.state.lock().unwrap();
+            assert!(state.projects.keys().all(|id| activity_id(id).is_some()));
+            let context = &state.context;
+            for map in [
+                &context.run_projects,
+                &context.run_agents,
+                &context.tool_names,
+                &context.account_labels,
+            ] {
+                assert!(map.values.keys().all(|id| activity_id(id).is_some()));
+            }
+        }
+
+        // Unsafe ids in requests are refused before they can key a cache.
+        for params in [
+            json!({"project_id": MARKER}),
+            json!({"project_id": huge}),
+            json!({"project_id": "p1", "run_id": long}),
+            json!({"project_id": "p1", "agent": "has space"}),
+        ] {
+            let error = call(&store, "activity.list", Some(params.clone())).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidParams.code(), "{params}");
+            let mut updates = params.clone();
+            updates["after_seq"] = json!("0");
+            assert!(call(&store, "activity.updates", Some(updates)).is_err());
+        }
+        for (project, run) in [("p1", MARKER), (huge.as_str(), "r1"), ("p1", long.as_str())] {
+            let params = json!({"project_id": project, "run_id": run});
+            assert!(call(&store, "activity.replay", Some(params.clone())).is_err());
+            let mut state_params = params;
+            state_params["seq"] = json!("1");
+            assert!(call(&store, "activity.replay_state", Some(state_params)).is_err());
+        }
+        assert!(projection.state.lock().unwrap().replays.is_empty());
+    }
+
+    #[test]
+    fn replay_checkpoints_are_capped_across_sessions_and_idle_sessions_expire() {
+        let (_dir, store) = fixture();
+        append(
+            &store,
+            (0..2_200u32)
+                .map(|n| {
+                    let run = if n.is_multiple_of(2) { "r1" } else { "r2" };
+                    stored(
+                        "WORKFLOW.RUN.WAITING",
+                        json!({"project_id": "p1", "workflow_id": run, "status": "waiting", "stage_id": "plan"}),
+                    )
+                })
+                .collect(),
+        );
+        let mut state = ProjectionState::default();
+        refresh(&store, &mut state).unwrap();
+        let head = state.last;
+        for run in ["r1", "r2"] {
+            let params =
+                serde_json::from_value(json!({"project_id": "p1", "run_id": run, "seq": head}))
+                    .unwrap();
+            replay_state(&store, &mut state, params).unwrap();
+        }
+        let key = |run: &str| ("p1".to_owned(), run.to_owned());
+        let per_session = state.replays[&key("r2")]
+            .session
+            .checkpoint_memory_bytes()
+            .unwrap();
+        assert!(per_session > 0);
+        assert_eq!(state.replays[&key("r1")].session.checkpoint_count(), 1);
+        // Over the cap, the least recently used session gives up its checkpoints first.
+        enforce_replay_memory_with_limit(&mut state, per_session).unwrap();
+        assert_eq!(state.replays[&key("r1")].session.checkpoint_count(), 0);
+        assert_eq!(state.replays[&key("r2")].session.checkpoint_count(), 1);
+        assert!(replay_checkpoint_bytes(&state).unwrap() <= per_session);
+        // The session still answers correctly without its checkpoints.
+        let params =
+            serde_json::from_value(json!({"project_id": "p1", "run_id": "r1", "seq": "5"}))
+                .unwrap();
+        let early = replay_state(&store, &mut state, params).unwrap();
+        assert_eq!(early["run"]["status"], "Waiting");
+
+        // Idle sessions are dropped on the next call.
+        let idle = Instant::now()
+            .checked_sub(REPLAY_IDLE_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
+        state.replays.get_mut(&key("r2")).unwrap().last_used = idle;
+        refresh(&store, &mut state).unwrap();
+        assert!(!state.replays.contains_key(&key("r2")));
+        assert!(state.replays.contains_key(&key("r1")));
+        assert!(!state.replay_order.contains(&key("r2")));
+    }
+
+    #[test]
+    fn vendor_tokens_match_anywhere_and_sk_keys_only_at_a_word_start() {
+        for (case, safe) in [
+            "task-0123456789abcdef0123456789abcdef",
+            "TASK-0123456789ABCDEF0123456789ABCDEF",
+            "SK-12",
+            "PROJ-SK-12",
+            "sk-1",
+            "x%3Ask-12",
+            "risk-assessment-for-release",
+            "desk_lamp_controller",
+            "0191e5a4-7b1c-7d3e-9f00-123456789abc",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!looks_secret_like(safe), "safe case {case}");
+        }
+        // Key-shaped values are assembled here so no literal key sits in the source.
+        let key = |prefix: &str, tail: &str| [prefix, tail].concat();
+        let embedded =
+            |before: &str, prefix: &str| [before, prefix, "0123456789abcdefghij"].concat();
+        for (case, secret) in [
+            embedded("https://example.test/cb?t=x%3A", "ghp_"),
+            embedded("foo", "xoxb-"),
+            embedded("plain-text-", "gho_"),
+            embedded("abc", "ghu_"),
+            embedded("abc", "ghs_"),
+            embedded("abc", "ghr_"),
+            embedded("abc", "xoxp-"),
+            embedded("abc", "xoxa-"),
+            embedded("abc", "xoxs-"),
+            embedded("abc", "github_pat_"),
+            embedded("x%3A", "sk-"),
+            embedded("q=a%2F", "sk_"),
+            key("sk-", "abcdefgh12345678"),
+            key("sk_", "test_FAKE_MARKER_XYZ"),
+            ["key=", &key("sk_", "live_abcdefghijk")].concat(),
+            key("ghp_", "0123456789abcdefghij"),
+            key("xoxb-", "1234567890-abc"),
+            key("github_pat_", "ABCDEFGH1234"),
+            "my-token".to_owned(),
+            "Bearer abc".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Only the case number is printed, never the key-shaped value.
+            assert!(looks_secret_like(&secret), "secret case {case}");
+        }
+    }
+
+    #[test]
+    fn replay_from_history_matches_a_full_fold_and_does_not_hold_the_lock() {
+        let (_dir, store) = fixture();
+        append(&store, mixed_history(2_600));
+        let params = json!({"project_id": "pa", "run_id": "run-0"});
+        let replay = call(&store, "activity.replay", Some(params.clone())).unwrap();
+        let mut expected = full_fold(&store, params.clone(), None);
+        expected.reverse();
+        assert!(!expected.is_empty());
+        assert_eq!(replay["steps"], json!(expected));
+        assert_eq!(replay["truncated"], false);
+        let through = expected[3]["seq"].clone();
+        let mut bounded = params.clone();
+        bounded["through_seq"] = through;
+        let replay = call(&store, "activity.replay", Some(bounded)).unwrap();
+        assert_eq!(replay["steps"], json!(expected[..4]));
+
+        let store = Arc::new(store);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(DeepGate {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+        });
+        let replay_store = store.clone();
+        let replay = std::thread::spawn(move || {
+            DEEP_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+            call(&replay_store, "activity.replay", Some(params))
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("replay started");
+        let (done_tx, done_rx) = mpsc::channel();
+        let live_store = store.clone();
+        let live = std::thread::spawn(move || {
+            let result = call(
+                &live_store,
+                "activity.updates",
+                Some(json!({"project_id": "pb", "after_seq": "0"})),
+            );
+            done_tx.send(result.is_ok()).unwrap();
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(10));
+        release_tx.send(()).unwrap();
+        assert_eq!(finished, Ok(true), "updates waited for a replay");
+        live.join().unwrap();
+        assert!(replay.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn unknown_projects_are_not_cached_and_long_evicted_projects_still_page() {
+        let (_dir, store) = fixture();
+        let mut events = vec![
+            stored(
+                "WORKFLOW.RUN.STARTED",
+                json!({"project_id": "first", "workflow_id": "r-first", "status": "running"}),
+            ),
+            stored("ORC.MESSAGE.SUBMITTED", json!({"project_id": "first"})),
+            stored("ORC.MESSAGE.APPENDED", json!({"workflow_id": "r-first"})),
+        ];
+        events.extend((0..2 * MAX_PROJECT_CACHES + 2).map(|n| {
+            stored(
+                "ORC.MESSAGE.SUBMITTED",
+                json!({"project_id": format!("other-{n}")}),
+            )
+        }));
+        append(&store, events);
+        call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "other-0"})),
+        )
+        .unwrap();
+        let projection = projection_for(&store);
+        {
+            let state = projection.state.lock().unwrap();
+            assert!(!state.projects.contains_key("first"));
+            assert!(!state.evicted_projects.iter().any(|id| id == "first"));
+        }
+        let page = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "first"})),
+        )
+        .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            page["items"],
+            json!(full_fold(&store, json!({"project_id": "first"}), None))
+        );
+        let replay = call(
+            &store,
+            "activity.replay",
+            Some(json!({"project_id": "first", "run_id": "r-first"})),
+        )
+        .unwrap();
+        assert_eq!(replay["steps"].as_array().unwrap().len(), 2);
+
+        let order = projection.state.lock().unwrap().project_order.len();
+        for n in 0..50 {
+            let unknown = format!("never-seen-{n}");
+            let page = call(
+                &store,
+                "activity.list",
+                Some(json!({"project_id": unknown})),
+            )
+            .unwrap();
+            assert!(page["items"].as_array().unwrap().is_empty());
+            assert_eq!(page["has_more"], false);
+        }
+        assert_eq!(projection.state.lock().unwrap().project_order.len(), order);
+    }
+
+    /// Timings for the PR: `cargo test -p tammad --lib activity_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark; run by hand"]
+    fn activity_timings_at_60k_events() {
+        use std::time::Instant;
+        let (_dir, store) = fixture();
+        let mut events = mixed_history(60_000);
+        events.truncate(60_000);
+        append(&store, events);
+        let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+
+        let start = Instant::now();
+        call(&store, "activity.list", Some(json!({"project_id": "pa"}))).unwrap();
+        println!("cold first list: {:.1} ms", ms(start));
+        let projection = projection_for(&store);
+        let (checkpoints, last) = {
+            let state = projection.state.lock().unwrap();
+            (state.history.segments.len(), state.last)
+        };
+        println!("history checkpoints: {checkpoints}, head {}", last.get());
+
+        let middle = json!(last.get() / 2);
+        for (label, params) in [
+            (
+                "deep page before=mid limit=50",
+                json!({"project_id": "pa", "before_seq": middle, "limit": 50}),
+            ),
+            (
+                "deep page before=mid limit=50 (repeat)",
+                json!({"project_id": "pa", "before_seq": middle, "limit": 50}),
+            ),
+            (
+                "deep page before=mid kind=decisions",
+                json!({"project_id": "pa", "before_seq": middle, "limit": 50, "kind": "decisions"}),
+            ),
+            (
+                "deep page before=1000 limit=50",
+                json!({"project_id": "pa", "before_seq": "1000", "limit": 50}),
+            ),
+        ] {
+            let start = Instant::now();
+            call(&store, "activity.list", Some(params)).unwrap();
+            println!(
+                "{label}: {:.1} ms (scanned {} events)",
+                ms(start),
+                last_deep_scan()
+            );
+        }
+        let before = Some(Seq::new(last.get() / 2).unwrap());
+        let start = Instant::now();
+        let _ = full_fold(&store, json!({"project_id": "pa"}), before);
+        println!(
+            "old algorithm (fold from seq 0) to mid: {:.1} ms",
+            ms(start)
+        );
+
+        for run in ["run-0", "run-700"] {
+            let start = Instant::now();
+            call(
+                &store,
+                "activity.replay",
+                Some(json!({"project_id": "pa", "run_id": run})),
+            )
+            .unwrap();
+            println!(
+                "replay {run}: {:.1} ms (scanned {} events)",
+                ms(start),
+                last_deep_scan()
+            );
+        }
+        let start = Instant::now();
+        let _ = full_fold(
+            &store,
+            json!({"project_id": "pa", "run_id": "run-700"}),
+            None,
+        );
+        println!(
+            "old replay (fold from seq 0, whole log): {:.1} ms",
+            ms(start)
+        );
+
+        // Walk 20 consecutive deep pages below the retained tail.
+        let oldest = {
+            let state = projection.state.lock().unwrap();
+            *state.projects["pa"].items.first_key_value().unwrap().0
+        };
+        let mut before = json!(oldest);
+        let start = Instant::now();
+        for _ in 0..20 {
+            let page = call(
+                &store,
+                "activity.list",
+                Some(json!({"project_id": "pa", "before_seq": before, "limit": 50})),
+            )
+            .unwrap();
+            before = page["next_before_seq"].clone();
+        }
+        println!("20 consecutive deep pages: {:.1} ms total", ms(start));
+
+        // An unrelated live tick while a deep page is in flight.
+        let store = Arc::new(store);
+        let deep_store = store.clone();
+        let deep = std::thread::spawn(move || {
+            let start = Instant::now();
+            for _ in 0..10 {
+                call(
+                    &deep_store,
+                    "activity.list",
+                    Some(json!({"project_id": "pa", "before_seq": "30000", "limit": 50})),
+                )
+                .unwrap();
+            }
+            start.elapsed()
+        });
+        let mut worst = Duration::ZERO;
+        while !deep.is_finished() {
+            let start = Instant::now();
+            call(
+                &store,
+                "activity.updates",
+                Some(json!({"project_id": "pb", "after_seq": last})),
+            )
+            .unwrap();
+            worst = worst.max(start.elapsed());
+        }
+        let deep_total = deep.join().unwrap();
+        let replay_store = store.clone();
+        let replays = std::thread::spawn(move || {
+            let start = Instant::now();
+            for _ in 0..10 {
+                call(
+                    &replay_store,
+                    "activity.replay",
+                    Some(json!({"project_id": "pa", "run_id": "run-700"})),
+                )
+                .unwrap();
+            }
+            start.elapsed()
+        });
+        let mut replay_worst = Duration::ZERO;
+        while !replays.is_finished() {
+            let start = Instant::now();
+            call(
+                &store,
+                "activity.updates",
+                Some(json!({"project_id": "pb", "after_seq": last})),
+            )
+            .unwrap();
+            replay_worst = replay_worst.max(start.elapsed());
+        }
+        let replay_total = replays.join().unwrap();
+        println!(
+            "updates during replays: worst {:.2} ms (10 replays took {:.1} ms)",
+            replay_worst.as_secs_f64() * 1000.0,
+            replay_total.as_secs_f64() * 1000.0
+        );
+        println!(
+            "updates during deep pages: worst {:.2} ms (deep pages took {:.1} ms)",
+            worst.as_secs_f64() * 1000.0,
+            deep_total.as_secs_f64() * 1000.0
+        );
+
+        // Replay checkpoint memory across sessions.
+        let mut state = ProjectionState::default();
+        refresh(&store, &mut state).unwrap();
+        for n in 0..MAX_RUN_REPLAYS {
+            let run = format!("run-{}", 2 * n);
+            let params = serde_json::from_value(
+                json!({"project_id": "pa", "run_id": run, "seq": state.last}),
+            )
+            .unwrap();
+            let start = Instant::now();
+            replay_state(&store, &mut state, params).unwrap();
+            println!(
+                "replay session {n}: {:.1} ms; total checkpoint memory {:.1} MiB",
+                ms(start),
+                replay_checkpoint_bytes(&state).unwrap() as f64 / 1_048_576.0
+            );
+        }
+        for fraction in [2u64, 4, 8] {
+            let seq = Seq::new(state.last.get() / fraction).unwrap();
+            let params = serde_json::from_value(
+                json!({"project_id": "pa", "run_id": format!("run-{}", 2 * (MAX_RUN_REPLAYS - 1)), "seq": seq}),
+            )
+            .unwrap();
+            let start = Instant::now();
+            replay_state(&store, &mut state, params).unwrap();
+            println!(
+                "replay scrub back to seq {}: {:.1} ms",
+                seq.get(),
+                ms(start)
+            );
+        }
     }
 }
