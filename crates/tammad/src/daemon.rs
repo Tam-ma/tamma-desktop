@@ -172,6 +172,8 @@ impl DaemonConfig {
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
             providers: tamma_providers::HubConfig::for_state_root(&state_root),
+            // Placeholder registry on the config template; `tammad::start` always binds
+            // `ServerState`'s fresh per-daemon `AgentPidRegistry` in `open_workflows`.
             workflows: tamma_workflows::WorkflowsConfig::for_state_root(
                 &state_root,
                 tamma_core::agent_pids::AgentPidRegistry::new(),

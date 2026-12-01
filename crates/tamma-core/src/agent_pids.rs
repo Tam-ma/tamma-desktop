@@ -27,6 +27,9 @@ pub struct AgentPidRegistry {
 
 impl AgentPidRegistry {
     /// Creates an isolated registry scoped to one daemon instance.
+    ///
+    /// A daemon should construct one registry in its `ServerState` and pass clones of that same
+    /// handle to every process-spawning subsystem (rather than calling `new()` per subsystem).
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {

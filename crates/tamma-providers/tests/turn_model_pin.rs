@@ -40,6 +40,7 @@ fn pinned_hub_with(
                 default_mcp_servers: Vec::new(),
             },
             sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );

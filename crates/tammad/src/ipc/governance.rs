@@ -440,14 +440,23 @@ pub(crate) fn is_agent_descendant(
     ancestry_intersects(pid, &tracked)
 }
 
-#[cfg(target_os = "linux")]
-fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
+/// Walks `ppid_of` upward from `pid` checking whether any ancestor is in `tracked`.
+///
+/// If the peer itself (`step == 0`) cannot be read (e.g. peer exited immediately after sending a
+/// request or `/proc` is restricted while an agent is active), this fails closed (`true`), matching
+/// the snapshot-based Windows/macOS check. Missing higher ancestors terminate the walk (`false`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn walk_ppid_chain(
+    pid: u32,
+    tracked: &HashSet<u32>,
+    mut ppid_of: impl FnMut(u32) -> Option<u32>,
+) -> bool {
     let mut cur = pid;
     let mut visited = HashSet::new();
     visited.insert(cur);
-    for _ in 0..64 {
-        let Some(ppid) = linux_ppid(cur) else {
-            return false;
+    for step in 0..64 {
+        let Some(ppid) = ppid_of(cur) else {
+            return step == 0;
         };
         if ppid <= 1 || ppid == cur || !visited.insert(ppid) {
             return false;
@@ -458,6 +467,11 @@ fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
         cur = ppid;
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
+    walk_ppid_chain(pid, tracked, linux_ppid)
 }
 
 #[cfg(target_os = "linux")]
@@ -809,6 +823,30 @@ mod tests {
         assert!(
             walk_parents_intersects(999, &table, &tracked, 0, |_| None),
             "peer missing from snapshot must fail closed while an agent is active"
+        );
+    }
+
+    #[test]
+    fn linux_missing_peer_fails_closed_while_missing_higher_ancestor_stops_walk() {
+        let tracked: HashSet<u32> = [500].into_iter().collect();
+        // Peer missing from /proc (first hop returns None) -> fail closed (`true`).
+        assert!(
+            walk_ppid_chain(999, &tracked, |_| None),
+            "missing peer PID on Linux must fail closed while an agent is active"
+        );
+        // Live non-agent peer whose higher ancestor disappeared -> stops cleanly (`false`).
+        assert!(
+            !walk_ppid_chain(200, &tracked, |p| (p == 200).then_some(150)),
+            "missing higher ancestor after reading peer should terminate cleanly"
+        );
+        // Live peer descending from a tracked agent -> blocked (`true`).
+        assert!(
+            walk_ppid_chain(600, &tracked, |p| match p {
+                600 => Some(550),
+                550 => Some(500),
+                _ => None,
+            }),
+            "real agent grandchild must remain blocked on Linux"
         );
     }
 

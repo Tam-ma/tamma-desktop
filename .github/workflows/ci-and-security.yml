@@ -159,7 +159,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -p tamma-core -p tammad --lib -- -D warnings
+      - run: cargo clippy --locked -p tamma-core -p tammad --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-core
       - run: cargo test --locked -p tammad --lib
 

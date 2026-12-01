@@ -140,7 +140,8 @@ pub struct TerminalInfo {
 pub struct SpawnSpec {
     pub login: bool,
     /// `true` only when opened by a verified Desktop capability session for an interactive user
-    /// terminal. Otherwise `TAMMA_AGENT_SESSION=1` and `agent_pids::register` are applied.
+    /// terminal. Otherwise `TAMMA_AGENT_SESSION=1` and the supervisor's
+    /// `AgentPidRegistry::register` are applied.
     pub user_opened: bool,
     pub cwd: PathBuf,
     pub argv: Vec<String>,
