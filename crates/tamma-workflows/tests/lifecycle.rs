@@ -44,7 +44,7 @@ fn repair_review_revise_and_human_accept() {
     assert_eq!(task["kind"], "acceptance");
     assert_eq!(task["action_key"], "document-type:plan");
     let r = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert_eq!(r["workflow"]["status"], "not_finished", "{r}");
 
     let calls = h.agent.calls();
     let findings: Vec<_> = calls
@@ -93,7 +93,8 @@ fn repair_review_revise_and_human_accept() {
         "TASK.GATE.RESOLVED",
         "LAWH.DECISION.LOCKED",
         "DOCUMENT.ACCEPT.RECORDED",
-        "WORKFLOW.RUN.COMPLETED",
+        "WORKFLOW.RUN.UNFINISHED",
+        "WORKFLOW.COMPLETION.CHECKED",
     ] {
         assert!(types.iter().any(|t| t == ty), "missing {ty}");
     }
@@ -128,7 +129,7 @@ fn typed_escalations_and_human_recovery() {
         "request_revision",
         json!({"feedback": "Use the contract exactly."}),
     );
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert_eq!(r["workflow"]["status"], "not_finished", "{r}");
     let triage_calls: Vec<_> = h
         .agent
         .calls()
@@ -268,7 +269,7 @@ fn competing_task_responses_first_completion_wins() {
         .count();
     assert_eq!(consumed, 1);
     let final_status = wf.drive(&id).unwrap();
-    assert!(final_status == "completed" || final_status == "rejected");
+    assert!(final_status == "not_finished" || final_status == "rejected");
 }
 
 #[test]
@@ -304,7 +305,7 @@ fn fault_injection_resumes_from_latest_committed_state() {
         let task = pending_task(&wf, &id);
         assert_eq!(task["kind"], "acceptance", "{point}");
         let r = respond(&wf, &task, "accept", json!({}));
-        assert_eq!(r["workflow"]["status"], "completed", "{point}");
+        assert_eq!(r["workflow"]["status"], "not_finished", "{point}");
         no_duplicate_turns(&h);
         let plans = h
             .agent

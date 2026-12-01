@@ -105,7 +105,51 @@ pub(crate) async fn dispatch(
             ))
         }
     };
-    r.map_err(rpc_error)
+    let mut value = r.map_err(rpc_error)?;
+    if matches!(
+        method,
+        "brain.run.start" | "brain.run.status" | "brain.run.list"
+    ) {
+        let annotate = |run: &mut Value| -> Result<(), RpcError> {
+            if run["depth"].as_u64().is_some_and(|d| d > 0) {
+                return Ok(());
+            }
+
+            if let (Some(w), Some(id)) = (&state.workflows, run["run_id"].as_str()) {
+                if let Some(check) = w
+                    .recorded_brain_completion(id)
+                    .map_err(|e| RpcError::new(e.code, e.message))?
+                {
+                    if run["status"] == "completed" && check["verdict"] == "not_finished" {
+                        run["status"] = json!("not_finished");
+                        if run.get("outcome").is_some() {
+                            run["outcome"] = json!("not_finished");
+                        }
+                    }
+                    run["completion_check"] = check;
+                } else if run["status"] == "completed" {
+                    // Legacy and in-flight protocol receipts alone cannot certify a user request.
+                    run["status"] = json!(if run["active"] == true {
+                        "running"
+                    } else {
+                        "not_finished"
+                    });
+                    if run.get("outcome").is_some() {
+                        run["outcome"] = run["status"].clone();
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Some(runs) = value["runs"].as_array_mut() {
+            for run in runs {
+                annotate(run)?;
+            }
+        } else {
+            annotate(&mut value)?;
+        }
+    }
+    Ok(value)
 }
 
 #[derive(Debug, serde::Deserialize)]

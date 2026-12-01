@@ -82,7 +82,7 @@ async fn reviews_keep_the_reviewers_vote() {
         let mut c = client(&daemon).await;
         call(&mut c, "governance.dial.set", json!({"value":100})).await;
         let wf = call(&mut c, "workflow.start", request("adl.plan")).await;
-        assert_eq!(wf["status"], "completed", "{wf}");
+        assert_eq!(wf["status"], "not_finished", "{wf}");
         assert_eq!(
             agent
                 .calls()
@@ -99,7 +99,14 @@ async fn reviews_keep_the_reviewers_vote() {
 #[tokio::test]
 async fn retries_once_only_for_a_known_transient_outcome() {
     for (code, unknown, failures, mode, attempts, status) in [
-        ("unavailable", false, 1, DecisionMode::Act, 2, "completed"),
+        (
+            "unavailable",
+            false,
+            1,
+            DecisionMode::Act,
+            2,
+            "not_finished",
+        ),
         ("rate_limited", false, 2, DecisionMode::Act, 2, "failed"),
         ("auth_expired", false, 1, DecisionMode::Act, 1, "failed"),
         ("cancelled", false, 1, DecisionMode::Act, 1, "failed"),
@@ -196,7 +203,7 @@ async fn user_can_resume_a_failed_operation_from_its_task() {
         .contains("The original reason."));
     let response = call(&mut c,"task.respond",json!({"command_id":tamma_core::CommandId::generate(),
         "task_id":task["task_id"],"expected_revision":task["revision"],"response":"request_revision","feedback":"Signed in again."})).await;
-    assert_eq!(response["workflow"]["status"], "completed");
+    assert_eq!(response["workflow"]["status"], "not_finished");
     assert_eq!(agent.calls().len(), 2);
     d.script.assert_exhausted();
     daemon.shutdown().await;
@@ -266,7 +273,7 @@ async fn mixed_run_retries_a_turn_but_only_observes_the_review() {
     let mut c = client(&daemon).await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     let wf = call(&mut c, "workflow.start", request("adl.plan")).await;
-    assert_eq!(wf["status"], "completed");
+    assert_eq!(wf["status"], "not_finished");
     assert_eq!(
         agent
             .calls()

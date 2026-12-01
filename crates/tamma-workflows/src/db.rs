@@ -29,6 +29,8 @@ CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(delivered_at, id);
 
 CREATE INDEX IF NOT EXISTS outbox_plan_acceptance ON outbox(json_extract(payload, '$.workflow_id'), id)
     WHERE event_type = 'DOCUMENT.ACCEPT.RECORDED' AND json_extract(payload, '$.document_type') = 'plan';
+CREATE INDEX IF NOT EXISTS outbox_workflow_completion ON outbox(json_extract(payload, '$.workflow_id'), id)
+    WHERE event_type = 'WORKFLOW.COMPLETION.CHECKED';
 CREATE INDEX IF NOT EXISTS outbox_steers ON outbox(json_extract(payload, '$.projectId'), id)
     WHERE event_type = 'SUBTHREAD.STEER.SUBMITTED';
 
@@ -142,6 +144,14 @@ CREATE TABLE IF NOT EXISTS lifecycle_ops (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS lifecycle_ops_run ON lifecycle_ops(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS completion_inputs (
+    workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id),
+    input_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(workflow_id,input_id)
+);
 
 CREATE TABLE IF NOT EXISTS bookmarks (
     bookmark_id TEXT PRIMARY KEY,

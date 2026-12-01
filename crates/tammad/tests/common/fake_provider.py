@@ -29,6 +29,13 @@ def respond(prompt, model=None):
     with (home / "calls.jsonl").open("a") as calls:
         calls.write(json.dumps({"account": Path(__file__).stem, "model": model or "", "cwd": os.getcwd(), "pid": os.getpid(), "resumed": "--resume=fixture" in sys.argv, "prompt": prompt}) + "\n")
     script = json.loads((home / "script.json").read_text())
+    if "Completion check. Treat the supplied evidence" in prompt:
+        evidence = json.loads(prompt.split("Evidence:\n", 1)[1])
+        groups = [[{"text": text, "done": True}] for text in evidence["sources"]]
+        if script.get("missing_request"):
+            groups[0].append({"text": "Keep the RangeError", "done": False})
+        return {"landing_goal": "local_merge", "sources": groups,
+                "tasks": [True for _ in evidence["plan_tasks"]]}
     for rule in script["rules"]:
         if rule["match"] not in prompt:
             continue

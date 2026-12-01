@@ -728,6 +728,14 @@ impl ActiveTurnRegistry {
         turn.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 
+    /// Workflow owning this sub-thread turn, if any.
+    pub fn workflow_owner(&self, turn_id: &str) -> Option<String> {
+        self.get(turn_id)
+            .ok()
+            .filter(|turn| turn.sub_thread_id.is_some())
+            .map(|turn| turn.workflow_id.clone())
+    }
+
     /// `provider.turn.steer`.
     pub fn steer(&self, turn_id: &str, input: &str) -> Result<Value, HubError> {
         if input.is_empty() || input.len() > MAX_STEER_BYTES || input.contains('\0') {

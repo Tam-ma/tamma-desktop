@@ -175,6 +175,13 @@ fn call(
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
     let turns = &state.turns;
+    let record = |turn: &str, key: &str, text: &str| -> Result<(), HubError> {
+        if let (Some(w), Some(id)) = (&state.workflows, turns.workflow_owner(turn)) {
+            w.record_turn_input(&id, key, text)
+                .map_err(|e| HubError::internal(e.message))?;
+        }
+        Ok(())
+    };
     let r = match method {
         "provider.account.setup.check" => {
             hub.setup_check(&params::<InstanceParams>(raw)?.instance_id)
@@ -195,12 +202,26 @@ fn call(
         "provider.turn.start" => turns.start(hub.clone(), params::<TurnStartSpec>(raw)?, None),
         "provider.turn.steer" => {
             let p: SteerParams = params(raw)?;
-            turns.steer(&p.turn_id, &p.input)
+            turns.steer(&p.turn_id, &p.input).and_then(|v| {
+                if let Some(key) = v["message_id"].as_str() {
+                    record(&p.turn_id, key, &p.input)?;
+                }
+                Ok(v)
+            })
         }
         "provider.turn.cancel" => turns.cancel(&params::<TurnIdParams>(raw)?.turn_id),
         "provider.turn.approval.respond" => {
             let p: ApprovalRespondParams = params(raw)?;
-            turns.respond(&p.turn_id, &p.request_id, p.decision, p.reason.as_deref())
+            turns
+                .respond(&p.turn_id, &p.request_id, p.decision, p.reason.as_deref())
+                .and_then(|v| {
+                    record(
+                        &p.turn_id,
+                        &format!("{}:{}", p.turn_id, p.request_id),
+                        &format!("Tool approval: {}", v["decision"]),
+                    )?;
+                    Ok(v)
+                })
         }
         "provider.turn.events" => {
             let p: EventsParams = params(raw)?;

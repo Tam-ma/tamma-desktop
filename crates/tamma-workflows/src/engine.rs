@@ -704,7 +704,7 @@ impl Workflows {
             let params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
                 "test_command": p.test_command, "lint_command": p.lint_command, "brief": p.brief, "title": p.title, "input": p.input,
-                "started_by": principal, "confirmed_commands": confirmed,
+                "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs":true,
             });
             tx.execute(
                 "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
@@ -782,6 +782,7 @@ impl Workflows {
             let mut stmt = c.prepare("SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending' ORDER BY created_at")?;
             let tasks: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let mut v = serde_json::to_value(&wf)?;
+            v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
             v["step_titles"] = json!(crate::review_history::workflow_step_titles(c, &wf.workflow_id)?);
             v["stages"] = json!(stages);
@@ -789,6 +790,11 @@ impl Workflows {
             v["pending_tasks"] = json!(tasks);
             Ok(v)
         })?;
+        // Terminal status and its audit event share a commit. Let a concurrent driver
+        // finish delivery before returning that verdict to a history reader.
+        if !status["completion_check"].is_null() {
+            self.flush();
+        }
         // Older journals recorded only the instance ID. Resolve its display names after
         // releasing the workflow connection, without changing historical documents.
         if let Some(hub) = self.cfg.ports.hub.as_ref() {
@@ -870,7 +876,7 @@ impl Workflows {
             let wf = load_workflow(tx, &p.workflow_id)?;
             match wf.status.as_str() {
                 "running" | "waiting" => Ok(()),
-                "failed" => {
+                "failed" | "not_finished" => {
                     if let (Some(ws), Some(error)) = (&self.cfg.ports.workspace, &wf.escalation) {
                         if let Some(cp) = error["checkpoint_id"].as_str() {
                             let row = serde_json::from_value(error["archived_worktree"].clone())?;
@@ -883,7 +889,7 @@ impl Workflows {
                         }
                     }
                     tx.execute(
-                        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1",
+                        "UPDATE workflows SET status = 'running', escalation = NULL, outputs=json_remove(outputs,'$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
                         params![wf.workflow_id, now],
                     )?;
                     wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
@@ -930,6 +936,7 @@ impl Workflows {
                 "UPDATE workflows SET status = 'cancelled', generation = generation + 1, updated_at = ?2 WHERE workflow_id = ?1",
                 params![wf.workflow_id, now],
             )?;
+            crate::completion::interrupted(tx,&wf,"cancelled")?;
             wf_event(tx, "WORKFLOW.RUN.CANCELLED", &wf, "cancelled", json!({"cancelled_by": principal, "reason": p.reason, "tasks_cancelled": cancelled}))?;
             if let Some(stage) = wf.graph.get(wf.stage_index) {
                 sub_thread(tx, &wf, stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
@@ -1222,6 +1229,7 @@ impl Workflows {
             if let Some(payload) = capture {
                 ev("CHECKPOINT.CAPTURE.SUCCEEDED", payload).tag("projectId", &wf.project_id).tag("workflowId", &wf.workflow_id).emit(tx)?;
             }
+            crate::completion::interrupted(tx,wf,"failed")?;
             wf_event(tx, "WORKFLOW.RUN.FAILED", wf, "failed", json!({"error_code": error["code"], "message": message, "failure": error}))?;
             if let Some(stage) = wf.graph.get(wf.stage_index) {
                 wf_event(tx, "WORKFLOW.STAGE.FAILED", wf, "failed", json!({"stage_id": stage.id(), "failure": error}))?;
@@ -1275,12 +1283,29 @@ impl Workflows {
     fn drive_step(&self, wf: &WorkflowRow) -> Result<Option<String>> {
         let now = self.now();
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
-            self.tx(|tx| {
-                tx.execute("UPDATE workflows SET status = 'completed', updated_at = ?2 WHERE workflow_id = ?1", params![wf.workflow_id, now])?;
-                wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "completed", json!({"accepted": wf.accepted.len()}))?;
-                self.finish_occurrence(tx, wf, "completed", &now)
-            })?;
-            return Ok(Some("completed".into()));
+            let (check, sources) = self.completion(wf)?;
+            return self.tx(|tx| {
+                if crate::completion::user_sources(tx, wf)? != sources {
+                    return Ok(None);
+                }
+                let (state, kind) = if check["verdict"] == "all_done" {
+                    ("completed", "WORKFLOW.RUN.COMPLETED")
+                } else {
+                    ("not_finished", "WORKFLOW.RUN.UNFINISHED")
+                };
+                let changed = tx.execute(
+                    "UPDATE workflows SET status=?2, updated_at=?3
+                     WHERE workflow_id=?1 AND status='running' AND generation=?4",
+                    params![wf.workflow_id, state, now, wf.generation],
+                )?;
+                if changed == 0 {
+                    return Ok(Some(load_workflow(tx, &wf.workflow_id)?.status));
+                }
+                crate::completion::record(tx, wf, &check)?;
+                wf_event(tx, kind, wf, state, json!({"accepted": wf.accepted.len()}))?;
+                self.finish_occurrence(tx, wf, state, &now)?;
+                Ok(Some(state.into()))
+            });
         };
         if wf.dry_run {
             let planned: Vec<Value> = self.read(|c| {
@@ -1461,6 +1486,7 @@ impl Workflows {
                 self.tx(|tx| {
                     tx.execute("UPDATE workflows SET status = 'rejected', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1",
                         params![wf.workflow_id, serde_json::to_string(&json!({"reason": reason, "stage_id": stage.id()}))?, now])?;
+                    crate::completion::interrupted(tx,wf,"rejected")?;
                     wf_event(tx, "WORKFLOW.RUN.REJECTED", wf, "rejected", json!({"stage_id": stage.id(), "reason": reason}))?;
                     sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
                     self.finish_occurrence(tx, wf, "rejected", &now)

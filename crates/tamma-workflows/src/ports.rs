@@ -201,6 +201,10 @@ pub struct AgentOutput {
 
 /// Produces or reviews typed documents.
 pub trait Agent: Send + Sync + Debug {
+    /// Outstanding provider turns and human approvals for this workflow.
+    fn outstanding(&self, _workflow: &str) -> (bool, bool) {
+        (false, false)
+    }
     fn begin_drive(&self, _workflow: &str) {}
     fn end_drive(&self, _workflow: &str) {}
     fn cancel(&self, _workflow: &str) {}
@@ -258,6 +262,20 @@ impl HubAgent {
 }
 
 impl Agent for HubAgent {
+    fn outstanding(&self, workflow: &str) -> (bool, bool) {
+        self.turns.list()["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["workflow_id"] == workflow)
+            .fold((false, false), |(working, waiting), turn| {
+                (
+                    working || turn["status"] == "running",
+                    waiting || turn["pending_approvals"].as_u64().unwrap_or(0) > 0,
+                )
+            })
+    }
+
     fn begin_drive(&self, workflow: &str) {
         self.turns.begin_drive(workflow);
     }

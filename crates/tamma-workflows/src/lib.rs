@@ -16,6 +16,7 @@
 //! outbox into `tamma-store`.
 
 pub mod canonical;
+mod completion;
 pub mod db;
 pub mod docs;
 pub mod documents;

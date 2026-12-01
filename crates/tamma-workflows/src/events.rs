@@ -11,7 +11,7 @@
 //!   `task_id` — the projection reducer keys — plus a short `status`;
 //! * Desktop-projected types (`ORC.MESSAGE.*`, `SUBTHREAD.*`, `POLICY.AUTONOMY.CHANGED`,
 //!   `LAWH.DECISION.*`) use the camelCase fields `apps/desktop` `PROJECTED_TYPES` reads;
-//! * payloads never contain JSON `null` (RFC 7396 merge-patch would delete projected fields).
+//! * the completion verdict preserves its explicit nullable fields. Other payloads omit nulls for RFC 7396 projections.
 
 use std::sync::Arc;
 
@@ -118,7 +118,9 @@ impl Ev {
     /// Writes the event to the outbox inside the caller's transaction.
     pub fn emit(self, conn: &Connection) -> Result<()> {
         let mut payload = self.payload;
-        strip_nulls(&mut payload);
+        if self.event_type != crate::completion::EVENT {
+            strip_nulls(&mut payload);
+        }
         conn.prepare_cached(
             "INSERT INTO outbox (event_key, event_type, payload, tags, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",

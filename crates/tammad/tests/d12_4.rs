@@ -131,7 +131,7 @@ async fn clear_request_saves_one_turn_and_replays_after_commit() {
     })
     .await
     .unwrap();
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(status["status"], "not_finished", "{status}");
     let calls = fx.agent.calls();
     let assessment = calls
         .iter()
@@ -201,7 +201,7 @@ async fn fallback_runs_the_existing_assessment_once() {
         let mut c = client(&d).await;
         call(&mut c, "governance.dial.set", json!({"value":100})).await;
         let run = call(&mut c, "workflow.start", request(brief)).await;
-        assert_eq!(run["status"], "completed", "{run}");
+        assert_eq!(run["status"], "not_finished", "{run}");
         assert_eq!(fx.analyst_turns(), 1);
         assert_eq!(fx.wire.requests().len(), batches);
         d.shutdown().await;
