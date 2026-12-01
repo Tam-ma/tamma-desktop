@@ -16,12 +16,16 @@
 //! * [`store`] — `brain.sqlite` holding opaque run metadata only.
 //! * [`driver`] — the volatile-directive run loop and the `ExactCallExecutor` port.
 //! * [`service`] — the daemon-facing facade.
+//! * [`github`] / [`github_app`] — the Tamma Desktop GitHub App: install, repo bindings and
+//!   the ids-only event long-poll.
 
 pub mod auth_flow;
 pub mod client;
 pub mod device;
 pub mod driver;
 pub mod error;
+pub mod github;
+pub mod github_app;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 #[cfg(any(test, feature = "mock"))]
@@ -41,6 +45,7 @@ pub use driver::{
     RetryPolicy, RunOutcome, StepContext,
 };
 pub use error::{BrainClientError, BrainResult, ENTITLEMENT_REQUIRED};
+pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
 pub use service::{
     BrainConfig, BrainService, ConfigureParams, LoginIdParams, LoginStartParams, RegisterParams,
     RevokeParams, RunIdParams, RunListParams, RunStartParams, SetSessionParams, BRAIN_URL_ENV,

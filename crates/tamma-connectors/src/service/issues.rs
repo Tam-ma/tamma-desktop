@@ -90,6 +90,15 @@ struct IssueSearchParams {
     team_id: Option<String>,
 }
 
+/// `tracker.github.repo_id`: a repository named `owner/name`, read with the project's
+/// GitHub account.
+#[derive(Debug, Deserialize)]
+struct RepoIdParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+}
+
 /// Which tracker a request addresses.
 enum Target {
     Github { repo: String, number: u64 },
@@ -415,6 +424,23 @@ impl Connectors {
                 Ok((response, commit))
             },
         )
+    }
+
+    /// `tracker.github.repo_id`: the repository's numeric id (stable across renames), read
+    /// with the user's own GitHub sign-in. Only the id is returned.
+    pub(super) fn github_repo_id(&self, raw: Value) -> Result<Value> {
+        let p: RepoIdParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        require_github(&account)?;
+        let repo = p.repo;
+        let v = self.with_api(&account, None, |api| {
+            api.json("GET", &format!("/repos/{repo}"), None)
+        })?;
+        let id = v["id"]
+            .as_u64()
+            .ok_or_else(|| ConnectorError::invalid("GitHub did not return a repository id"))?;
+        Ok(json!({"repo_id": id}))
     }
 
     pub(super) fn issue_search(&self, raw: Value) -> Result<Value> {

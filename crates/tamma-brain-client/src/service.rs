@@ -426,6 +426,8 @@ impl BrainService {
                 self.store.set_device_registered(false)?;
                 self.store.set_seat_tier(SeatTier::Free)?;
                 self.store.set_url(&normalized)?;
+                // GitHub updates (cursor, installation, bindings) belong to the old seat.
+                self.store.gh_forget()?;
             }
         }
         if let Some(enabled) = p.tamma_ai_enabled {
@@ -447,7 +449,7 @@ impl BrainService {
 
     /// A Brain client whose bearer is the stored session, refreshed silently near expiry and
     /// once after a `401`.
-    fn client(&self) -> BrainResult<RemoteWorkflowBrain> {
+    pub(crate) fn client(&self) -> BrainResult<RemoteWorkflowBrain> {
         let (url, _) = self.brain_url()?;
         if self.current_session()?.is_none() {
             return Err(BrainClientError::NotSignedIn);
@@ -638,6 +640,9 @@ impl BrainService {
         drop(guard);
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
+        // GitHub updates belong to the seat that connected them (its cursor would acknowledge
+        // another seat's events).
+        self.store.gh_forget()?;
         let mut v = self.status()?;
         v["signed_out"] = json!(existed);
         v["revoked"] = json!(revoked);
@@ -653,8 +658,10 @@ impl BrainService {
             .or_else(|| unverified_seat_tier(&p.seat_jwt))
             .unwrap_or_default();
         self.store.set_seat_tier(tier)?;
-        // A new session may belong to another seat: registration must be re-proven.
+        // A new session may belong to another seat: registration must be re-proven, and
+        // GitHub updates connected by the previous seat are forgotten.
         self.store.set_device_registered(false)?;
+        self.store.gh_forget()?;
         let auto = p.auto_register_device.unwrap_or(false);
         drop(p);
         let mut out = self.status()?;
@@ -676,6 +683,7 @@ impl BrainService {
         let existed = self.session.clear()?;
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
+        self.store.gh_forget()?;
         let mut v = self.status()?;
         v["cleared"] = json!(existed);
         Ok(v)

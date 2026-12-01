@@ -1397,6 +1397,33 @@ impl tamma_workflows::issues::IssueTracker for ProjectSearches {
     }
 }
 
+#[test]
+fn a_github_event_makes_the_projects_issue_watchers_look_now() {
+    let f = fx(100);
+    let woken = waker(&f);
+    f.issues.add(clear_issue("acme/app#21", &["tamma"]));
+    start_work_watcher(&f, P);
+    // The issue appears, but the watcher is not due for another five minutes.
+    let found = vec![AlertItem {
+        key: "#21".into(),
+        updated_at: "t1".into(),
+        labels: vec!["tamma".into()],
+    }];
+    f.issues.push_search(found.clone());
+    f.wf.watch_tick().unwrap();
+    run_wakes(&f, &woken);
+    assert_eq!(workflows(&f), 0);
+    // Another project's event moves nothing here.
+    assert_eq!(f.wf.github_nudge("proj-other").unwrap(), 0);
+    // GitHub says the repository changed: the watcher looks now and its own rules apply.
+    assert_eq!(f.wf.github_nudge(P).unwrap(), 1);
+    f.issues.push_search(found);
+    f.wf.watch_tick().unwrap();
+    run_wakes(&f, &woken);
+    assert_eq!(workflows(&f), 1);
+    assert_eq!(f.h.events_of("ORC.INTAKE.VERDICT").len(), 1);
+}
+
 /// A person's start-work watcher in `project`, past its quiet first look.
 fn start_work_watcher(f: &Fx, project: &str) {
     let w = f

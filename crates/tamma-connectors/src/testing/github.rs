@@ -320,6 +320,17 @@ pub(super) fn handle_rest(
         return err_resp(404, "Not Found");
     };
     let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() == 2 && method == "GET" {
+        // `GET /repos/{owner}/{name}`: a stable numeric id derived from the name.
+        let repo = format!("{}/{}", parts[0], parts[1]);
+        if !gh.repos.contains_key(&repo) {
+            return err_resp(404, "Not Found");
+        }
+        let id = repo.bytes().fold(1_000u64, |h, b| {
+            h.wrapping_mul(31).wrapping_add(u64::from(b))
+        }) % 1_000_000_000;
+        return json_resp(200, &json!({"id": id, "full_name": repo, "name": parts[1]}));
+    }
     if parts.len() < 3 {
         return err_resp(404, "Not Found");
     }

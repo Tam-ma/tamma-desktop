@@ -98,6 +98,7 @@ pub(crate) async fn dispatch(
         )
     })?;
     let changes_config = matches!(method, "config.set_local" | "config.reset_section");
+    let changes_projects = matches!(method, "project.add" | "project.remove");
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();
     let raw = raw.unwrap_or(Value::Null);
@@ -106,6 +107,12 @@ pub(crate) async fn dispatch(
             if r.is_ok() && changes_config {
                 if let Some(host) = &state.saqr {
                     host.settings_changed.notify_one();
+                }
+            }
+            // A project added or removed: bind or unbind its GitHub repository for updates.
+            if r.is_ok() && changes_projects {
+                if let Some(github) = &state.github {
+                    github.projects_changed();
                 }
             }
             r.map_err(rpc_error)

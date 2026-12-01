@@ -151,7 +151,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     label: "Tamma AI account",
     icon: "sparkles",
     group: "Advanced",
-    pages: [{ id: "main", label: "Tamma AI account", summary: "The optional online planning service and your sign-in to it.", keywords: "account sign in cloud tamma ai optional" }],
+    pages: [{ id: "main", label: "Tamma AI account", summary: "The optional online planning service and your sign-in to it.", keywords: "account sign in cloud tamma ai optional github app updates webhooks events issues installation repositories" }],
   },
   {
     id: "about",

@@ -936,6 +936,18 @@ pub enum DaemonOp {
         login_id: Option<String>,
     },
     BrainLogout {},
+    // -- Tamma Desktop GitHub App ---------------------------------------------------
+    // The install ticket comes back to tammad's own loopback port; only a typed fallback code
+    // crosses the WebView. Answers carry ids, repo names of this computer's projects and
+    // plain-English problems, never a ticket or token.
+    BrainGithubStatus {},
+    BrainGithubConnectStart {},
+    BrainGithubConnectCode {
+        code: String,
+    },
+    BrainGithubConnectCancel {},
+    BrainGithubDisconnect {},
+    BrainGithubSync {},
     // -- Epic D7 mobile companion pairing & device management (tamma-saqr) ------
     SaqrStatus {},
     SaqrHostBundle {},
@@ -2922,6 +2934,24 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "brain.login.cancel"
         }
         DaemonOp::BrainLogout {} => "brain.logout",
+        DaemonOp::BrainGithubStatus {} => "brain.github.status",
+        DaemonOp::BrainGithubConnectStart {} => "brain.github.connect.start",
+        DaemonOp::BrainGithubConnectCode { code } => {
+            let code = code.trim();
+            if code.is_empty()
+                || code.chars().count() > 32
+                || !code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ' ')
+            {
+                return Err(bad("code must look like ABCDE-12345"));
+            }
+            m.insert("code".into(), json!(code));
+            "brain.github.connect.code"
+        }
+        DaemonOp::BrainGithubConnectCancel {} => "brain.github.connect.cancel",
+        DaemonOp::BrainGithubDisconnect {} => "brain.github.disconnect",
+        DaemonOp::BrainGithubSync {} => "brain.github.sync",
         DaemonOp::BrainDeviceRevoke { device_id } => {
             put(&mut m, "device_id", opt_id("device_id", device_id)?);
             "brain.device.revoke"
@@ -3781,6 +3811,54 @@ mod tests {
         assert!(plan(&blank).is_err());
         let bad_id = op(json!({"op": "brain_login_status", "login_id": "a\u{7}"})).unwrap();
         assert!(plan(&bad_id).is_err());
+    }
+
+    #[test]
+    fn github_app_ops_are_closed_and_carry_only_a_typed_code() {
+        let cases = [
+            (json!({"op": "brain_github_status"}), "brain.github.status"),
+            (
+                json!({"op": "brain_github_connect_start"}),
+                "brain.github.connect.start",
+            ),
+            (
+                json!({"op": "brain_github_connect_code", "code": " abcde-12345 "}),
+                "brain.github.connect.code",
+            ),
+            (
+                json!({"op": "brain_github_connect_cancel"}),
+                "brain.github.connect.cancel",
+            ),
+            (
+                json!({"op": "brain_github_disconnect"}),
+                "brain.github.disconnect",
+            ),
+            (json!({"op": "brain_github_sync"}), "brain.github.sync"),
+        ];
+        for (raw, method) in cases {
+            let parsed = op(raw.clone()).unwrap();
+            assert_eq!(consent_of(&parsed), Consent::NotRequired);
+            let (m, params) = plan(&parsed).unwrap();
+            assert_eq!(m, method, "{raw}");
+            let keys: Vec<&String> = params.as_object().unwrap().keys().collect();
+            assert!(keys.iter().all(|k| *k == "code"), "{keys:?}");
+            if raw.get("code").is_some() {
+                assert_eq!(params["code"], json!("abcde-12345"));
+            }
+        }
+        for raw in [
+            json!({"op": "brain_github_connect_start", "port": 8080}),
+            json!({"op": "brain_github_connect_start", "brain_url": "https://elsewhere.example"}),
+            json!({"op": "brain_github_status", "installation_id": 1}),
+            json!({"op": "brain_github_connect_code"}),
+            json!({"op": "brain_github_disconnect", "repo_id": 5}),
+        ] {
+            assert!(op(raw.clone()).is_err(), "{raw}");
+        }
+        for code in ["", "   ", "abc<script>", "x".repeat(40).as_str()] {
+            let parsed = op(json!({"op": "brain_github_connect_code", "code": code})).unwrap();
+            assert!(plan(&parsed).is_err(), "{code}");
+        }
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! Persists **only opaque run metadata**. There is deliberately no column for a compiled
 //! brief, acceptance checks, exact calls, watermark, prompt, graph or any other directive
 //! content: the schema itself makes leaking Brain IP to disk impossible through this store.
+//! The `github_*` tables hold the Tamma Desktop GitHub App's local state: ids, the event cursor
+//! and which local project each repository belongs to (that mapping never leaves this computer).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -46,6 +48,24 @@ CREATE TABLE IF NOT EXISTS brain_runs (
 );
 CREATE INDEX IF NOT EXISTS brain_runs_parent ON brain_runs(parent_run_id);
 CREATE INDEX IF NOT EXISTS brain_runs_created ON brain_runs(created_at);
+CREATE TABLE IF NOT EXISTS github_app (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    installation_id   INTEGER,
+    connected_at_ms   INTEGER,
+    cursor            TEXT NOT NULL DEFAULT '0',
+    last_event_at_ms  INTEGER,
+    last_sync_at_ms   INTEGER,
+    problem           TEXT
+);
+CREATE TABLE IF NOT EXISTS github_bindings (
+    project_id        TEXT PRIMARY KEY,
+    project_name      TEXT NOT NULL,
+    repo              TEXT NOT NULL,
+    repo_id           INTEGER,
+    installation_id   INTEGER,
+    bound_at_ms       INTEGER,
+    problem           TEXT
+);
 ";
 
 /// Run lifecycle states.
@@ -167,7 +187,7 @@ impl BrainStore {
         })
     }
 
-    fn lock(&self) -> BrainResult<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> BrainResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| BrainClientError::Local("brain store lock poisoned".into()))

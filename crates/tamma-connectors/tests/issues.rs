@@ -166,6 +166,31 @@ fn search_lists_issue_keys_without_pull_requests_and_open_alerts() {
 }
 
 #[test]
+fn reads_a_repository_id_and_nothing_else() {
+    let fx = seeded();
+    let v = fx.call(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "acme/app"}),
+    );
+    let id = v["repo_id"].as_u64().unwrap();
+    assert!(id > 0);
+    assert_eq!(v, json!({"repo_id": id}));
+    let again = fx.call(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "acme/app"}),
+    );
+    assert_eq!(again["repo_id"], id);
+    fx.err(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "acme/missing"}),
+    );
+    fx.err(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "not-a-repo"}),
+    );
+}
+
+#[test]
 fn reads_linear_issues_from_the_offline_cache() {
     let fx = Fx::new();
     fx.bind_linear();
