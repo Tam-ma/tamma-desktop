@@ -18,6 +18,7 @@ fn main() {
             "set_project_completed",
             "task_focus",
             "daemon_call",
+            "pick_account_folder",
         ]),
     ))
     .expect("failed to run tauri-build");

@@ -73,6 +73,7 @@ function sanitizeStored(raw: unknown): PersistedProvidersSettings {
       driver: e["driver"],
       display_name: e["displayName"] ?? e["display_name"],
       account_home: e["accountHome"],
+      account_folder: e["accountFolder"],
       account: e["account"],
       plan: e["plan"],
       enabled: e["enabled"],

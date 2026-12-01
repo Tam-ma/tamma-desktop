@@ -323,7 +323,7 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
     for id in ["lax", "strict"] {
         c.call(
             "provider.account.register",
-            json!({"instance_id": id, "driver": "claude", "account": id, "models": ["claude-opus-5-5"]}),
+            json!({"instance_id": id, "driver": "claude", "account_home":"isolated", "account": id, "models": ["claude-opus-5-5"]}),
         )
         .await
         .unwrap();

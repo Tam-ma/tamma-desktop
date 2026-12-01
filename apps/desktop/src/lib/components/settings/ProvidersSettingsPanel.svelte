@@ -16,7 +16,9 @@
   import Icon from "../primitives/Icon.svelte";
   import AddProviderInstanceDialog from "./providers/AddProviderInstanceDialog.svelte";
   import ProviderInstanceCard from "./providers/ProviderInstanceCard.svelte";
-  import { FEATURED_DRIVERS } from "./providers/providerDriverMeta";
+  import { t } from "../../i18n/i18n.svelte";
+  import type { AccountHome } from "../../ipc/daemon-ops";
+  import { getDriverMeta, type ProviderDriverKind, FEATURED_DRIVERS } from "./providers/providerDriverMeta";
   import {
     resolveSelectedInstanceId,
     sortProviderInstances,
@@ -38,6 +40,7 @@
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let reconnecting = $state(false);
+  let initialDriver = $state<ProviderDriverKind>();
   let addOpen = $state(false);
   let selectedId = $state<string | null>(null);
   let refreshingModelsFor = $state<string | null>(null);
@@ -52,6 +55,7 @@
   const selectedInstance = $derived(
     sortedInstances.find((inst) => inst.instanceId === activeSelectedId) ?? null,
   );
+  const selectedTool = $derived(selectedInstance ? getDriverMeta(selectedInstance.driver) : undefined);
   const existingIds = $derived(new Set(providerSettingsStore.instances.map((i) => i.instanceId)));
   const checkedLabel = $derived(formatRelativeChecked(lastCheckedAtMs, nowTick));
   const detectedOnMachine = $derived(
@@ -146,6 +150,7 @@
   async function updateInstance(
     inst: ProviderInstance,
     patch: {
+      account_home?: AccountHome;
       display_name?: string;
       enabled?: boolean;
       accent_color?: string;
@@ -164,7 +169,7 @@
     const updated = normalizeProviderInstance(raw);
     if (updated) {
       providerSettingsStore.upsertInstance(updated);
-      if (patch.binary !== undefined) {
+      if (patch.binary !== undefined || patch.account_home !== undefined) {
         await detectForInstance(updated);
       }
     } else {
@@ -205,6 +210,11 @@
     } finally {
       refreshingModelsFor = null;
     }
+  }
+
+  function openWizard(driver?: ProviderDriverKind) {
+    initialDriver = driver;
+    addOpen = true;
   }
 
   function handleCreated(instance: ProviderInstance, detection: ProviderDetection | null): void {
@@ -272,7 +282,7 @@
         class="btn btn-sm btn-primary"
         disabled={daemonOffline}
         data-testid="add-provider-btn"
-        onclick={() => (addOpen = true)}
+        onclick={() => openWizard()}
       >
         <Icon name="plus" size={13} />Add provider
       </button>
@@ -336,7 +346,7 @@
         class="btn btn-sm btn-primary mt-1"
         disabled={daemonOffline}
         data-testid="empty-add-provider-btn"
-        onclick={() => (addOpen = true)}
+        onclick={() => openWizard()}
       >
         <Icon name="plus" size={13} />Add provider
       </button>
@@ -391,9 +401,9 @@
           class="btn btn-sm btn-ghost mt-1 justify-start border border-dashed border-line text-xs text-muted hover:border-border hover:text-fg"
           disabled={daemonOffline}
           data-testid="list-add-provider-btn"
-          onclick={() => (addOpen = true)}
+          onclick={() => openWizard(selectedTool?.driverKind)}
         >
-          <Icon name="plus" size={12} />Add another provider
+          <Icon name="plus" size={12} />{selectedTool ? t("provider.another", {tool: selectedTool.label}) : "Add another provider"}
         </button>
       </aside>
 
@@ -409,6 +419,7 @@
           onToggleEnabled={(enabled) => updateInstance(selectedInstance, { enabled })}
           onUpdateDisplayName={(display_name) => updateInstance(selectedInstance, { display_name })}
           onUpdateAccentColor={(accent_color) => updateInstance(selectedInstance, { accent_color })}
+          onUpdateFolder={(home) => updateInstance(selectedInstance, { account_home: home })}
           onUpdateBinaryPath={(binary) => updateInstance(selectedInstance, { binary })}
           onRefreshDetection={() => detectForInstance(selectedInstance)}
           onRefreshModels={() => refreshModels(selectedInstance)}
@@ -422,6 +433,7 @@
 
   <AddProviderInstanceDialog
     bind:open={addOpen}
+    {initialDriver}
     {existingIds}
     {daemonOffline}
     onCreated={handleCreated}

@@ -515,15 +515,10 @@ pub(crate) fn interpret_opencode_auth_list(out: &ProbeOutput) -> AuthStatus {
 }
 
 fn check_gemini_auth(env: &[(String, String)]) -> AuthStatus {
-    let candidates: Vec<PathBuf> = [
-        env_lookup(env, "GEMINI_HOME").map(PathBuf::from),
-        home_from_env(env, cfg!(windows)).map(|h| h.join(".gemini")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    for dir in candidates {
+    let folder = env_lookup(env, "GEMINI_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_from_env(env, cfg!(windows)).map(|h| h.join(".gemini")));
+    if let Some(dir) = folder {
         for file in ["oauth_creds.json", "google_accounts.json"] {
             let p = dir.join(file);
             if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() > 2) {

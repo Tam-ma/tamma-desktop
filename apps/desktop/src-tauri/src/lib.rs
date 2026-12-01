@@ -50,6 +50,7 @@ pub fn run() {
             daemon_link::set_project_completed,
             daemon_link::task_focus,
             daemon_ops::daemon_call,
+            daemon_ops::pick_account_folder,
             providers::detect_provider,
             providers::detect_providers,
         ])

@@ -217,7 +217,7 @@ pub enum DaemonOp {
     },
     ProviderAccountRegister {
         #[serde(default)]
-        account_home: Option<String>,
+        account_home: Option<tamma_core::protocol::AccountHome>,
         instance_id: String,
         driver: String,
         #[serde(default)]
@@ -242,6 +242,8 @@ pub enum DaemonOp {
         credential: Option<ProviderCredentialInput>,
     },
     ProviderAccountUpdate {
+        #[serde(default)]
+        account_home: Option<tamma_core::protocol::AccountHome>,
         instance_id: String,
         #[serde(default)]
         expected_generation: Option<u64>,
@@ -1407,6 +1409,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "provider.account.register"
         }
         DaemonOp::ProviderAccountUpdate {
+            account_home,
             instance_id,
             expected_generation,
             display_name,
@@ -1415,6 +1418,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             binary,
             models,
         } => {
+            if let Some(mode) = account_home {
+                m.insert("account_home".into(), json!(mode));
+            }
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             put(&mut m, "expected_generation", *expected_generation);
             if let Some(name) = display_name {
@@ -2426,6 +2432,13 @@ pub async fn execute_with_client(
         .await
         .map(|v| scrub_brain_secrets(method, v))
         .map_err(client_error)
+}
+
+#[tauri::command]
+pub async fn pick_account_folder(
+    app: tauri::AppHandle,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    pick_folder_native(&app).await
 }
 
 async fn pick_folder_native(

@@ -31,3 +31,6 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[target."cfg(windows)".dependencies]
+junction = "2.1.0"
