@@ -637,7 +637,22 @@ impl Workflows {
         }
         if let Some(wf) = workflow {
             if p.wait.unwrap_or(true) {
-                let status = self.drive(&wf)?;
+                // A cloud turn waits for each approval inside its active drive. Joining that
+                // drive here would prevent this client from answering its next approval.
+                let cloud_action = response["task"]["kind"] == "action"
+                    && self.read(|db| {
+                        let row = crate::engine::load_workflow(db, &wf)?;
+                        Ok(row.status == "running"
+                            && matches!(
+                                row.graph.get(row.stage_index),
+                                Some(crate::engine::StageDef::Cloud { .. })
+                            ))
+                    })?;
+                let status = if cloud_action {
+                    "running".into()
+                } else {
+                    self.drive(&wf)?
+                };
                 response["workflow"] = json!({"workflow_id": wf, "status": status});
             }
         }
