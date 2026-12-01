@@ -739,7 +739,7 @@ fn describe_entry(
         if summarise && DEPENDENCY_DIRS.contains(&name) {
             line(format!(
                 "{trimmed}/\tdependencies {}\n",
-                describe_dependencies(&path)
+                describe_dependencies(&path, budget)
             ));
             return;
         }
@@ -760,12 +760,8 @@ fn describe_entry(
         return;
     }
     let len = metadata.len();
-    let content = if len <= LIVE_CONTENT_MAX_FILE && len <= budget.content {
-        budget.content -= len;
-        hash_file(&path).unwrap_or_else(|_| "unreadable".into())
-    } else {
-        format!("not hashed {}", change_stamp(&metadata))
-    };
+    // Regular files only (a named pipe or device is never opened), within the content budget.
+    let content = bounded_summary(&path, &metadata, budget);
     line(format!(
         "{trimmed}\t{len}\t{}\t{:o}\t{content}\n",
         mtime_nanos(&metadata),
@@ -775,54 +771,91 @@ fn describe_entry(
 
 /// One line per entry of a dependency folder, two levels deep for scoped (`@org/pkg`) and
 /// command (`.bin`, `bin`) folders: name, kind, symlink target and a hash of the package
-/// manifest when there is one.
-fn describe_dependencies(folder: &Path) -> String {
-    fn entries(folder: &Path) -> Vec<(String, std::fs::FileType)> {
-        let mut found: Vec<_> = std::fs::read_dir(folder)
+/// manifest when there is one. Every line counts against the entry budget and every hashed file
+/// against the content budget; links are never followed.
+fn describe_dependencies(folder: &Path, budget: &mut LiveBudget) -> String {
+    fn entries(folder: &Path) -> Vec<String> {
+        let mut found: Vec<String> = std::fs::read_dir(folder)
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                Some((name, entry.file_type().ok()?))
-            })
-            .filter(|(name, _)| !DEPENDENCY_CACHES.contains(&name.as_str()))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !DEPENDENCY_CACHES.contains(&name.as_str()))
             .collect();
-        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.sort();
         found
     }
-    fn describe(path: &Path, name: &str, kind: std::fs::FileType) -> String {
+    fn describe(path: &Path, name: &str, budget: &mut LiveBudget) -> Option<String> {
+        if budget.entries == 0 {
+            budget.truncated = true;
+            return None;
+        }
+        budget.entries -= 1;
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return Some(format!("{name}:missing"));
+        };
+        let kind = metadata.file_type();
         let mut text = format!("{name}:{}", kind_letter(kind));
-        if kind.is_symlink() {
-            let target = std::fs::read_link(path).unwrap_or_default();
-            text.push_str(&format!("->{}", target.to_string_lossy()));
-        } else if kind.is_dir() {
+        if kind.is_dir() {
             for manifest in PACKAGE_MANIFESTS {
-                if let Ok(hash) = hash_file(&path.join(manifest)) {
-                    text.push_str(&format!(" {manifest}={hash}"));
+                let manifest_path = path.join(manifest);
+                if let Ok(metadata) = std::fs::symlink_metadata(&manifest_path) {
+                    let summary = bounded_summary(&manifest_path, &metadata, budget);
+                    text.push_str(&format!(" {manifest}={summary}"));
                 }
             }
-        } else if let Ok(hash) = hash_file(path) {
-            text.push_str(&format!(" {hash}"));
+        } else {
+            text.push_str(&format!(" {}", bounded_summary(path, &metadata, budget)));
         }
-        text
+        Some(text)
     }
     let mut lines = Vec::new();
-    for (name, kind) in entries(folder) {
+    for name in entries(folder) {
         let path = folder.join(&name);
-        lines.push(describe(&path, &name, kind));
+        let Some(line) = describe(&path, &name, budget) else {
+            break;
+        };
+        lines.push(line);
         let nested = name.starts_with('@') || name == ".bin" || name == "bin";
-        if kind.is_dir() && nested {
-            for (child, kind) in entries(&path) {
-                lines.push(describe(
-                    &path.join(&child),
-                    &format!("{name}/{child}"),
-                    kind,
-                ));
+        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir());
+        if nested && is_dir {
+            for child in entries(&path) {
+                let Some(line) = describe(&path.join(&child), &format!("{name}/{child}"), budget)
+                else {
+                    break;
+                };
+                lines.push(line);
             }
         }
     }
     lines.join("\t")
+}
+
+/// Summarises one entry without following links: a symlink's target, a regular file's content
+/// hash (within [`LIVE_CONTENT_MAX_FILE`] and the remaining content budget, read through a
+/// size-capped reader), or otherwise its size and change stamps.
+fn bounded_summary(path: &Path, metadata: &std::fs::Metadata, budget: &mut LiveBudget) -> String {
+    let kind = metadata.file_type();
+    if kind.is_symlink() {
+        let target = std::fs::read_link(path).unwrap_or_default();
+        return format!("->{}", target.to_string_lossy());
+    }
+    if !kind.is_file() {
+        return "special".into();
+    }
+    let len = metadata.len();
+    if len <= LIVE_CONTENT_MAX_FILE && len <= budget.content {
+        budget.content -= len;
+        let hashed = std::fs::File::open(path).and_then(|file| {
+            let mut hasher = Sha256::new();
+            std::io::copy(&mut file.take(LIVE_CONTENT_MAX_FILE), &mut hasher)?;
+            Ok(hex::encode(hasher.finalize()))
+        });
+        if let Ok(hash) = hashed {
+            return hash;
+        }
+    }
+    format!("{len} {} {}", mtime_nanos(metadata), change_stamp(metadata))
 }
 
 fn kind_letter(kind: std::fs::FileType) -> char {
@@ -1814,6 +1847,55 @@ mod tests {
         ] {
             assert!(safe_join(root, bad).is_none(), "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_live_walk_never_follows_links_or_opens_special_files() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("node_modules/pkg/package.json"))
+            .unwrap();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("node_modules/.bin/tool")).unwrap();
+        let fifo = root.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::fs::write(root.join("big.bin"), vec![0u8; 64]).unwrap();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let root_owned = root.to_owned();
+        std::thread::spawn(move || {
+            let mut budget = LiveBudget {
+                content: 16,
+                entries: LIVE_ENTRY_BUDGET,
+                truncated: false,
+            };
+            let mut out = Sha256::new();
+            for entry in ["node_modules/", "pipe", "big.bin"] {
+                describe_entry(&root_owned, entry, Shortcuts::Always, &mut budget, &mut out);
+            }
+            done.send(budget.content).unwrap();
+        });
+        let content_left = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk blocked on a link or special file");
+        // `big.bin` is past the content budget, so it was described, not read.
+        assert_eq!(content_left, 16);
+        let summary = describe_dependencies(
+            &root.join("node_modules"),
+            &mut LiveBudget {
+                content: LIVE_CONTENT_BUDGET,
+                entries: LIVE_ENTRY_BUDGET,
+                truncated: false,
+            },
+        );
+        assert!(summary.contains("package.json=->/dev/zero"), "{summary}");
+        assert!(summary.contains(".bin/tool:l ->/dev/zero"), "{summary}");
     }
 
     #[test]
