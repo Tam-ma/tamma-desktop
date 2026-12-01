@@ -20,6 +20,7 @@
   import { formatResetTime, onlyTryAgain, workResumesAt } from "../../usage/limits";
   import Icon from "../primitives/Icon.svelte";
   import LimitBar from "../usage/LimitBar.svelte";
+  import TryAgainButton from "../usage/TryAgainButton.svelte";
 
   let {
     projectId,
@@ -180,9 +181,7 @@
               ? i18n.t("limits.cantTellNamed", { account: tryOnly.map((a) => a.label).join(", ") })
               : i18n.t("limits.workResumesUnknown")}
           {#each tryOnly as a (a.id)}
-            <button type="button" class="btn btn-sm ms-1" data-testid="work-resumes-try-again" disabled={usage.trying[a.id]} onclick={() => void usage.tryAgain(a.id)}>
-              {i18n.t(usage.trying[a.id] ? "limits.trying" : "limits.tryAgain")}
-            </button>
+            <span class="ms-1"><TryAgainButton id={a.id} label={a.label} /></span>
           {/each}
         </p>
       {/if}

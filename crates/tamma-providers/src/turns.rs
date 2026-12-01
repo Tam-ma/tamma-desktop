@@ -173,6 +173,7 @@ impl TurnStartSpec {
             model: None,
             options: None,
             long_task: false,
+            strict_pin: false,
         }
     }
 

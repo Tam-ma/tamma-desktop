@@ -47,5 +47,7 @@ describe("account limits from the hub", () => {
     expect(workResumesAt([])).toBeUndefined();
     const silent = normalizeQuotaSnapshot({ accounts: [{ instance_id: "x", limits: { state: "out", can_auto_check: false } }, { instance_id: "y", limits: { state: "out", resets_at_ms: 3, can_auto_check: false } }] });
     expect(onlyTryAgain(silent).map((a) => a.id)).toEqual(["x"]);
+    const off = normalizeQuotaSnapshot({ accounts: [{ instance_id: "z", check_enabled: false, limits: { state: "out", can_auto_check: false } }] });
+    expect(onlyTryAgain(off)).toEqual([]);
   });
 });

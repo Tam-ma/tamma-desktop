@@ -220,6 +220,32 @@ fn children(conn: &Connection, parent: &str) -> Result<Vec<ThreadRow>> {
 }
 
 /// The subtree rooted at `id` (inclusive), parents before children.
+/// The accounts an idle thread is waiting on because of their limits (its last attempt was
+/// suspended only by limits). Empty for any other wait (sign-in, budget, approval, rules).
+pub(crate) fn limits_waiting_on(conn: &Connection, row: &ThreadRow) -> Result<Vec<String>> {
+    if row.work_state != "idle" {
+        return Ok(Vec::new());
+    }
+    let output: Option<Option<String>> = conn
+        .query_row(
+            "SELECT output FROM thread_attempts WHERE thread_id = ?1 AND state = 'suspended'
+               AND ordinal = (SELECT MAX(ordinal) FROM thread_attempts WHERE thread_id = ?1)",
+            [&row.thread_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let reason: Value = output
+        .flatten()
+        .and_then(|o| serde_json::from_str(&o).ok())
+        .unwrap_or(Value::Null);
+    Ok(reason["waiting_on"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(str::to_owned))
+        .collect())
+}
+
 pub(crate) fn subtree(conn: &Connection, id: &str) -> Result<Vec<ThreadRow>> {
     let mut out = vec![load_thread(conn, id)?];
     let mut i = 0;
@@ -705,7 +731,15 @@ impl Threads {
                     ThreadRow::from_row,
                 )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(json!({"threads": rows.iter().map(ThreadRow::view).collect::<Vec<_>>()}))
+            let views = rows
+                .iter()
+                .map(|r| {
+                    let mut v = r.view();
+                    v["waiting_on"] = json!(limits_waiting_on(c, r)?);
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(json!({"threads": views}))
         })
     }
 
@@ -732,6 +766,8 @@ impl Threads {
                     "branch": row.branch,
                     "panel_id": row.panel_id,
                     "depth": row.depth,
+                    "last_error": row.last_error,
+                    "waiting_on": limits_waiting_on(c, row)?,
                 });
                 let nodes = kids
                     .iter()
@@ -1330,6 +1366,47 @@ impl Threads {
             resumed.push(thread_id);
         }
         Ok(resumed)
+    }
+
+    /// The thread that has waited longest on `account`'s limits: `(finished_ms, thread_id)`.
+    pub fn oldest_waiting_on(&self, account: &str) -> Result<Option<(i64, String)>> {
+        let rows: Vec<(String, Option<String>, Option<i64>)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT t.thread_id, a.output,
+                        CAST((julianday(a.finished_at) - 2440587.5) * 86400000 AS INTEGER)
+                 FROM threads t
+                 JOIN thread_attempts a ON a.thread_id = t.thread_id
+                 WHERE t.work_state = 'idle' AND t.cancel_fenced = 0
+                   AND a.state = 'suspended'
+                   AND a.ordinal = (SELECT MAX(ordinal) FROM thread_attempts WHERE thread_id = t.thread_id)
+                   AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.thread_id = t.thread_id AND m.state = 'queued')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, output, at)| {
+                let reason: Value = serde_json::from_str(output.as_deref()?).ok()?;
+                let waits_on = reason["waiting_on"]
+                    .as_array()?
+                    .iter()
+                    .any(|a| a.as_str().is_some_and(|i| i.eq_ignore_ascii_case(account)));
+                waits_on.then(|| (at.unwrap_or(i64::MAX), id))
+            })
+            .min())
+    }
+
+    /// Try again with the person's own work: resumes this one thread if its rules still let it
+    /// run on its own (else it stays parked and says why). Returns whether it was resumed.
+    pub fn resume_one(&self, thread_id: &str) -> Result<bool> {
+        if self.resume_allowed(thread_id)?.is_err() {
+            return Ok(false);
+        }
+        self.kick(thread_id);
+        Ok(true)
     }
 
     // -------------------------------------------------------------- drive

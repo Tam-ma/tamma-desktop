@@ -18,7 +18,7 @@ const MAX_ACTIVE_PROBES = 3;
 export const AUTO_CHECK_MS = 5 * 60_000;
 
 /** What Try again found: back, still out, asked too soon (once a minute), or could not ask. */
-export type TryAgainResult = "back" | "still_out" | "too_soon" | "failed";
+export type TryAgainResult = "back" | "still_out" | "too_soon" | "failed" | "resumed_work" | "next_task";
 
 /** Projected account (event-sourced meters) → limit account, when no snapshot is available. */
 export function fromProjected(a: ProviderAccount): LimitAccount {
@@ -154,16 +154,20 @@ export class UsageStore {
   }
 
   /**
-   * Try again: asks whether an out-of-usage account is back — its quiet usage read, or one
-   * small request when the tool has none (at most once a minute). Work waiting on it resumes
-   * when it is back.
+   * Try again: asks whether an out-of-usage account is back — its quiet usage read; for an API
+   * account one tiny request; for a CLI or agent tool no request at all: the oldest work
+   * waiting on it runs as the check (`resumed_work`), or the next task will (`next_task`).
+   * At most once a minute. Work waiting on it resumes when it is back.
    */
   async tryAgain(id: string): Promise<TryAgainResult> {
     this.trying[id] = true;
     try {
       const raw = (await this.daemon.request("daemon_call", { op: { op: "limits_try_again", instance_id: id } })) as Record<string, unknown> | null;
       const status = raw?.["status"];
-      const result: TryAgainResult = status === "back" || status === "still_out" || status === "too_soon" ? status : "failed";
+      const result: TryAgainResult =
+        status === "next_task"
+          ? raw?.["resumed"] ? "resumed_work" : "next_task"
+          : status === "back" || status === "still_out" || status === "too_soon" ? status : "failed";
       this.tried[id] = result;
       await this.refresh({ force: true });
       return result;

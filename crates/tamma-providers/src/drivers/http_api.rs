@@ -380,7 +380,14 @@ impl HttpApiDriver {
                     ("/v1/responses", body, Dialect::Responses)
                 }
                 OpenAiMode::ChatCompletions => {
-                    ("/v1/chat/completions", chat_body(None), Dialect::Chat)
+                    let mut body = chat_body(None);
+                    // OpenAI reasoning models take `max_completion_tokens`, never `max_tokens`.
+                    if is_openai_reasoning_model(&req.model) {
+                        if let Some(n) = body.as_object_mut().and_then(|o| o.remove("max_tokens")) {
+                            body["max_completion_tokens"] = n;
+                        }
+                    }
+                    ("/v1/chat/completions", body, Dialect::Chat)
                 }
             },
             HttpApi::OpenRouter => {

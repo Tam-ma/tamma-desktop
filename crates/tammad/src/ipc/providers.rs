@@ -29,7 +29,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_providers::hub::{
     BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec,
@@ -349,11 +349,15 @@ fn call(
         "provider.quota.probe" => hub.probe(&params::<InstanceParams>(raw)?.instance_id),
         "provider.limits.try_again" => {
             let id = params::<InstanceParams>(raw)?.instance_id;
-            hub.limit_try_again(&id).inspect(|v| {
-                // Back: the work waiting on it resumes now, not at the next minute's check.
-                if v["status"] == "back" {
-                    resume_waiting_work(state, hub);
+            hub.limit_try_again(&id).map(|mut v| {
+                match v["status"].as_str() {
+                    // Back: the work waiting on it resumes now, not at the next minute's check.
+                    Some("back") => resume_waiting_work(state, hub),
+                    // A CLI or agent tool: the person's oldest waiting work is the check.
+                    Some("next_task") => v["resumed"] = json!(resume_oldest_on(state, &id)),
+                    _ => {}
                 }
+                v
             })
         }
         "provider.quota.redeem" => hub.redeem(params::<RedeemSpec>(raw)?),
@@ -383,6 +387,43 @@ fn call(
         }
     };
     r.map_err(hub_error)
+}
+
+/// Resumes the one piece of work (a run or a thread) that has waited longest on `account`
+/// through the normal path. `null` when nothing is waiting on it.
+fn resume_oldest_on(state: &ServerState, account: &str) -> Option<Value> {
+    let run = state
+        .workflows
+        .as_ref()
+        .and_then(|wf| wf.oldest_limits_wait_on(account).ok().flatten());
+    let thread = state
+        .threads
+        .as_ref()
+        .and_then(|t| t.oldest_waiting_on(account).ok().flatten());
+    let mut order: Vec<(i64, &str, String)> = Vec::new();
+    if let Some((at, id)) = run {
+        order.push((at, "run", id));
+    }
+    if let Some((at, id)) = thread {
+        order.push((at, "thread", id));
+    }
+    order.sort();
+    for (_, kind, id) in order {
+        let resumed = match kind {
+            "run" => state
+                .workflows
+                .as_ref()
+                .is_some_and(|wf| wf.resume_limits_wait(&id).unwrap_or(false)),
+            _ => state
+                .threads
+                .as_ref()
+                .is_some_and(|t| t.resume_one(&id).unwrap_or(false)),
+        };
+        if resumed {
+            return Some(json!({"kind": kind, "id": id}));
+        }
+    }
+    None
 }
 
 /// Resumes workflow runs and threads waiting on an account that can run again (the hub

@@ -267,6 +267,10 @@ pub struct HardBlock {
     /// [`crate::limits::RECHECK_MIN_GAP_MS`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_trial_ms: Option<i64>,
+    /// The person pressed Try again: routing may send the next piece of work to this account
+    /// once (through the normal path), even before its reset time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_pass: bool,
 }
 
 /// Which limit notices are standing for an account, so each fires once per account and
@@ -641,6 +645,7 @@ impl UsageState {
                         crate::limits::ResetSource::Unknown
                     }),
                     last_trial_ms: None,
+                    manual_pass: false,
                 });
                 effects.reset = None;
                 effects.reset_window = None;
@@ -728,6 +733,7 @@ impl UsageState {
                 crate::limits::ResetSource::Unknown
             }),
             last_trial_ms: None,
+            manual_pass: false,
         });
     }
 

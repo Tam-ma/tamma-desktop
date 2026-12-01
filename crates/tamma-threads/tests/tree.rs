@@ -928,3 +928,61 @@ fn a_rule_tightened_while_waiting_keeps_the_work_parked_and_says_why_once() {
         "waiting: the rules no longer allow this work"
     );
 }
+
+#[test]
+fn try_again_picks_the_oldest_thread_waiting_on_the_account_and_shows_only_limit_waits() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let first = planner(&fx, &t);
+    out_until(&fx, &t, &first, now_ms() + 3_600_000);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = planner(&fx, &t);
+    out_until(&fx, &t, &second, now_ms() + 3_600_000);
+
+    // Each thread names the accounts it waits on (its own, not every account).
+    let list = ok(&t, "thread.list", json!({}));
+    let waiting = |id: &str| {
+        list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["thread_id"] == id)
+            .unwrap()["waiting_on"]
+            .clone()
+    };
+    assert_eq!(waiting(&first), json!(["claude-work"]));
+    let tree = ok(&t, "thread.tree", json!({"thread_id": first}));
+    assert!(tree
+        .to_string()
+        .contains("\"waiting_on\":[\"claude-work\"]"));
+
+    // Oldest first, and only that one resumes.
+    let (_, oldest) = t.oldest_waiting_on("claude-work").unwrap().unwrap();
+    assert_eq!(oldest, first);
+    assert!(t.resume_one(&oldest).unwrap());
+    assert_eq!(t.oldest_waiting_on("other-account").unwrap(), None);
+
+    // A wait that needs a person (signed out) names no account.
+    let fx = Fx::new();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::new(ErrorKind::AuthExpired, "sign in again"));
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "More"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let list = ok(&t, "thread.list", json!({}));
+    let row = list["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["thread_id"] == child)
+        .unwrap()
+        .clone();
+    assert_eq!(row["waiting_on"], json!([]), "{row}");
+    assert_eq!(t.oldest_waiting_on("claude-work").unwrap(), None);
+}

@@ -861,6 +861,8 @@ export const en = {
   "limits.triedStillOut": "Still out of usage",
   "limits.triedTooSoon": "Try again in a minute",
   "limits.triedFailed": "Couldn't reach the account. Try again later.",
+  "limits.triedResumedWork": "Trying again with your waiting work.",
+  "limits.triedNextTask": "We'll use {account} again for the next task.",
   "usage.checkedJustNow": "Checked just now",
   "usage.checkedAgo": "Checked {time} ago",
   "usage.justNow": "just now",

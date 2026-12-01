@@ -468,6 +468,10 @@ pub struct TurnSpec {
     /// account can run.
     #[serde(default)]
     pub long_task: bool,
+    /// Try again's check of one account: run only on the pinned account (never another one,
+    /// no ranking needed), and report its failure instead of following the order.
+    #[serde(skip)]
+    pub strict_pin: bool,
 }
 
 /// The account and model one turn is pinned to (`TurnSpec::model`). An empty `model` is the
@@ -2770,126 +2774,120 @@ impl ProviderHub {
     }
 
     /// `provider.limits.try_again`: the person asks whether an out-of-usage account is back.
-    /// With a quiet usage read, that read answers. Without one, ONE small real request goes
-    /// to this account only (no tools, a few output tokens, never routed elsewhere). At most
-    /// once a minute per account. Back → the block clears ("back" is said once) and waiting
-    /// work can resume; still out → it stays out, with any newer reset time it reported.
+    ///
+    /// * A quiet usage read answers when the account has one (no lock-out: it costs nothing).
+    /// * An API account (HTTP) gets ONE tiny request through the normal governed turn path —
+    ///   budget reservation, usage and cost recording, streamed — on that account only.
+    /// * A CLI or agent tool gets no synthetic turn at all: its block lets the next piece of
+    ///   work through once (`manual_pass`), and the caller resumes the oldest work waiting on
+    ///   it through the normal path (`status: "next_task"`). That work, the person's own, is
+    ///   the check; if it hits the limit again the account waits again.
+    ///
+    /// The request and next-task paths run at most once a minute per account.
     pub fn limit_try_again(&self, id: &str) -> Result<Value, HubError> {
         let gap = crate::limits::MANUAL_TRY_GAP_MS;
         let (inst, quiet) = {
-            let mut guard = self.lock();
-            let inner = &mut *guard;
-            let now = self.now();
+            let inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
             if !inst.enabled || inst.state != InstanceState::Active {
                 return Err(HubError::conflict(
                     "this account is signed out or turned off; sign in or turn it on first",
                 ));
             }
-            let u = inner.state.usage_mut(&inst);
-            if let Some(last) = u.last_manual_try_ms.filter(|t| now - t < gap) {
-                return Ok(json!({"status": "too_soon", "retryAfterMs": last + gap - now}));
-            }
-            u.last_manual_try_ms = Some(now);
-            let quiet = u.probe_supported != Some(false);
-            self.save(inner)?;
+            let quiet = inner
+                .state
+                .usage
+                .get(&inst.instance_id.fold_key())
+                .is_none_or(|u| u.probe_supported != Some(false));
             (inst, quiet)
         };
         let account = inst.instance_id.to_string();
         if quiet {
             let v = self.probe(&account)?;
-            let out = v["usage"]["limits"]["state"] == "out";
-            return Ok(json!({
-                "status": if out { "still_out" } else { "back" },
-                "method": "usage_read",
-                "limits": v["usage"]["limits"],
-            }));
+            // The read turned out to be unsupported: fall through to the next way to check.
+            if v["usage"]["probe_supported"] != false {
+                let out = v["usage"]["limits"]["state"] == "out";
+                return Ok(json!({
+                    "status": if out { "still_out" } else { "back" },
+                    "method": "usage_read",
+                    "limits": v["usage"]["limits"],
+                }));
+            }
         }
-        // No quiet read: one tiny real request to this account, outside routing.
-        let ctx = self.context(&inst)?;
-        let driver = self.factory.driver(&inst);
-        let caps = driver.capabilities(&ctx);
+        let http = matches!(
+            inst.driver.family(),
+            crate::ids::DriverFamily::ApiKey | crate::ids::DriverFamily::LocalInference
+        );
         let model = inst
             .default_model
             .clone()
             .or_else(|| inst.models.first().cloned())
             .unwrap_or_default();
-        let mut req = TurnRequest::new(
-            format!("limits-try-{}", inst.instance_id.fold_key()),
-            uuid::Uuid::now_v7().to_string(),
-            model,
-            "This is a quick availability check. Reply with the single word: ok",
-        );
-        req.max_output_tokens = Some(16);
-        if caps.enforces_tool_allowlist || caps.tool_allowlist_empty_only {
-            req.allowed_tools = Some(Vec::new());
+        if http && model.is_empty() {
+            return Ok(json!({"status": "failed", "reason": "no_model",
+                "message": "Choose a default model for this account first."}));
         }
-        if caps.enforces_max_turns {
-            req.max_turns = Some(1);
-        }
-        let result = driver.run_turn(&ctx, &req);
-        let now = self.now();
-        let mut guard = self.lock();
-        let inner = &mut *guard;
-        let current = inner.state.registry.live(&account)?.clone();
-        let mut events = Vec::new();
-        let status = match result {
-            Ok(outcome) => {
-                let u = inner.state.usage_mut(&current);
-                u.ingest_headers(&outcome.headers, now);
-                u.record_sample(UsageSample {
-                    at_ms: now,
-                    tokens: outcome.usage.total(),
-                    requests: 1,
-                    cost_micros: 0,
-                });
-                u.record_success();
-                let cleared = u.hard_block.take().map(|b| {
-                    (
-                        crate::limits::ResetDetection::at(b.resets_at_ms, now),
-                        b.window_id,
-                        b.resets_at_ms,
-                    )
-                });
-                let back = cleared.is_some();
-                events.extend(inner.state.limit_notices(&current, cleared, back, now));
-                "back"
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let now = self.now();
+            let current = inner.state.registry.live(&account)?.clone();
+            let u = inner.state.usage_mut(&current);
+            if let Some(last) = u.last_manual_try_ms.filter(|t| now - t < gap) {
+                return Ok(json!({"status": "too_soon", "retryAfterMs": last + gap - now}));
             }
-            Err(e) if e.kind == ErrorKind::QuotaExhausted => {
-                let u = inner.state.usage_mut(&current);
-                let resets = e.resets_at_ms.filter(|r| *r > now);
-                if let Some(b) = u.hard_block.as_mut() {
-                    if let Some(r) = resets {
-                        b.resets_at_ms = Some(r);
-                        b.reset_source = e.reset_source.or(Some(crate::limits::ResetSource::Exact));
-                    }
-                    b.observed_at_ms = now;
-                } else {
-                    u.record_quota_error(
-                        e.window_id.clone(),
-                        e.window_kind,
-                        e.model.clone(),
-                        resets,
-                        now,
-                    );
-                    events.extend(inner.state.limit_notices(&current, None, false, now));
-                }
+            u.last_manual_try_ms = Some(now);
+            let Some(block) = u.hard_block.as_mut() else {
+                self.save(inner)?;
+                return Ok(json!({"status": "back", "method": "not_blocked"}));
+            };
+            // The next piece of work may try this account once (routing's recovery trial).
+            block.manual_pass = true;
+            self.save(inner)?;
+        }
+        if !http {
+            return Ok(json!({"status": "next_task", "method": "waiting_work"}));
+        }
+        // An API account: one tiny request, governed and recorded like any turn.
+        let mut spec: TurnSpec = serde_json::from_value(json!({
+            "workflow_id": format!("limits-try-{}", inst.instance_id.fold_key()),
+            "input": "This is a quick availability check. Reply with the single word: ok",
+            "task": "Availability check",
+            "max_output_tokens": 16,
+            "model": {"instance_id": account, "model": model},
+        }))
+        .map_err(|e| HubError::internal(format!("try again spec: {e}")))?;
+        spec.ephemeral = true;
+        spec.strict_pin = true;
+        let exec = TurnExecutionContext::default();
+        let v = self.run_turn_streaming(spec, &exec);
+        // Whatever happened, the pass is spent.
+        let now = self.now();
+        let limits = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let current = inner.state.registry.live(&account)?.clone();
+            let u = inner.state.usage_mut(&current);
+            if let Some(b) = u.hard_block.as_mut() {
+                b.manual_pass = false;
+            }
+            let limits = crate::limits::status(u, &current.plan_limits, now);
+            self.save(inner)?;
+            limits
+        };
+        let status = match &v {
+            Ok(r) if r["status"] == "completed" => "back",
+            Ok(r) if r["error"]["kind"] == "quota_exhausted" || r["status"] == "suspended" => {
                 "still_out"
             }
-            Err(e) => {
-                tracing::debug!(account = %account, kind = ?e.kind, "try again failed");
-                "failed"
-            }
+            _ => "failed",
         };
-        events.extend(inner.state.account_update(&account, now));
-        let limits = inner
-            .state
-            .usage
-            .get(&current.instance_id.fold_key())
-            .map(|u| crate::limits::status(u, &current.plan_limits, now));
-        self.save(inner)?;
-        self.emit(events);
-        Ok(json!({"status": status, "method": "small_request", "limits": limits}))
+        let reason = match &v {
+            Err(e) => Some(tamma_core::redact::sanitize(&e.message, 300)),
+            Ok(r) if status == "failed" => r["error"]["kind"].as_str().map(str::to_owned),
+            Ok(_) => None,
+        };
+        Ok(json!({"status": status, "method": "small_request", "limits": limits, "reason": reason}))
     }
 
     /// Whether work waiting on these accounts (a suspension's `waiting_on`) may try again now:
@@ -3891,10 +3889,24 @@ impl ProviderHub {
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
         // No ranking is saved for this kind of work: never pick an account on the person's
         // behalf. The caller asks (Settings → Providers → Roles).
-        if let Some(e) = self.ranking_error(&req) {
-            return Err(e);
+        if !spec.strict_pin {
+            if let Some(e) = self.ranking_error(&req) {
+                return Err(e);
+            }
         }
-        let fallback = self.default_chain(&req);
+        // Try again's check runs on the pinned account alone, whatever the rankings say.
+        let fallback = match (&spec.model, spec.strict_pin) {
+            (Some(pin), true) => Some(ProviderChain {
+                id: "try-again".into(),
+                scope: Default::default(),
+                entries: vec![serde_json::from_value(
+                    json!({"instance_id": pin.instance_id, "model": pin.model}),
+                )
+                .map_err(|e| HubError::internal(format!("try again chain: {e}")))?],
+                policy: Default::default(),
+            }),
+            _ => self.default_chain(&req),
+        };
         // A pinned turn names a live account and a model that account discovered; an empty
         // model is the account's own default. The pin holds for the first admission only: once
         // that account cannot run, the turn follows the configured order and says so.
@@ -3985,7 +3997,7 @@ impl ProviderHub {
                     Ok(e) => e,
                     // The pinned account cannot run now (out of quota, signed out, over
                     // budget): this turn follows the configured order instead of failing.
-                    Err(err) if pin.is_some() => {
+                    Err(err) if pin.is_some() && !spec.strict_pin => {
                         pin_fallback = Some(json!({
                             "instance_id": pin.as_ref().map(|(i, _)| i),
                             "model": pin.as_ref().map(|(_, m)| m),
@@ -4128,6 +4140,7 @@ impl ProviderHub {
                     if let Some(b) = inner.state.usage_mut(&inst).hard_block.as_mut() {
                         b.recovery_trial_used = true;
                         b.last_trial_ms = Some(now);
+                        b.manual_pass = false;
                     }
                 }
                 // A review starts a fresh session: it never resumes or is handed the author's
@@ -4297,6 +4310,15 @@ impl ProviderHub {
                             "selected": dispatch.selection,
                             "attempts": attempts,
                             "reconcile_required": err.outcome_uncertain,
+                        }));
+                    }
+                    if spec.strict_pin {
+                        return Ok(json!({
+                            "workflow_id": spec.workflow_id,
+                            "status": "failed",
+                            "error": err,
+                            "selected": dispatch.selection,
+                            "attempts": attempts,
                         }));
                     }
                     // The pinned account failed mid-turn: the retry follows the configured
@@ -4801,6 +4823,17 @@ impl ProviderHub {
                         .resets_at_ms
                         .filter(|r| *r > now)
                         .map(|r| (r, err.reset_source.unwrap_or(ResetSource::Exact)));
+                    // The block this error replaces may already hold the provider's exact time.
+                    let held = u.hard_block.as_ref().and_then(|b| {
+                        b.resets_at_ms
+                            .filter(|r| *r > now && b.reset_source == Some(ResetSource::Exact))
+                            .map(|r| (r, ResetSource::Exact))
+                    });
+                    let stored = match (stored, held) {
+                        (Some((r, ResetSource::Exact)), _) => Some((r, ResetSource::Exact)),
+                        (_, Some(h)) => Some(h),
+                        (other, None) => other,
+                    };
                     let (resets, source) = match (parsed, stored) {
                         (Some((r, ResetSource::Exact)), _) => (Some(r), ResetSource::Exact),
                         (Some(_), Some((r, ResetSource::Exact))) => (Some(r), ResetSource::Exact),

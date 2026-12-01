@@ -645,7 +645,10 @@ pub fn evaluate(
                                 b.last_trial_ms.zip(b.resets_at_ms).is_none_or(|(t, r)| {
                                     t < r && now - t >= crate::limits::RECHECK_MIN_GAP_MS
                                 });
-                            let can_trial = due && u.probe_supported == Some(false) && fresh_reset;
+                            // Or the person pressed Try again: the next piece of work tries it.
+                            let can_trial =
+                                (due && u.probe_supported == Some(false) && fresh_reset)
+                                    || b.manual_pass;
                             if can_trial {
                                 trial = true;
                             } else {

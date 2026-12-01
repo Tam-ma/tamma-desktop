@@ -244,6 +244,7 @@ Return a JSON object with:
             model: None,
             options: None,
             long_task: false,
+            strict_pin: false,
         };
         drop(input);
         let scope = spec.cwd.clone();

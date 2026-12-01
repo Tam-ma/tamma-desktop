@@ -64,6 +64,8 @@ export const ar: Record<MessageKey, string> = {
   "limits.triedStillOut": "ما زال الاستخدام منتهيًا",
   "limits.triedTooSoon": "أعد المحاولة بعد دقيقة",
   "limits.triedFailed": "تعذر الوصول إلى الحساب. أعد المحاولة لاحقًا.",
+  "limits.triedResumedWork": "نعيد المحاولة بعملك المنتظر.",
+  "limits.triedNextTask": "سنستخدم {account} مجددًا في المهمة التالية.",
   "limits.pending": "لم يتم التحقق بعد",
   "limits.unsupported": "هذه الأداة لا تعرض حدود الاستخدام",
   "limits.auth": "سجّل الدخول للتحقق من الحدود",

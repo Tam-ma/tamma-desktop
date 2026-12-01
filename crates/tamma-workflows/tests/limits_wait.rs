@@ -293,24 +293,38 @@ fn with_no_read_and_no_reset_time_the_run_says_so_and_try_again_releases_it() {
     let still = wf.workflow_resume(json!({"workflow_id": id}), "local:test");
     assert!(still.is_err() || status(&wf, &id)["status"] == "waiting");
 
-    // Try again (still out) keeps it waiting.
-    factory
-        .account("glm-work")
-        .fail_next_turn(tamma_providers::driver::ProviderError::quota(
-            "session",
-            tamma_providers::usage::WindowKind::Session,
-            None,
-        ));
+    // Try again on a CLI tool: no synthetic turn; the oldest work waiting on it (this run) is
+    // released through the normal path. Its step hits the limit again: it waits again.
+    let requests = factory.account("glm-work").requests().len();
     assert_eq!(
         hub.limit_try_again("glm-work").unwrap()["status"],
-        "still_out"
+        "next_task"
     );
+    assert_eq!(factory.account("glm-work").requests().len(), requests);
+    assert_eq!(
+        wf.oldest_limits_wait_on("glm-work")
+            .unwrap()
+            .map(|(_, id)| id),
+        Some(id.clone())
+    );
+    assert!(wf.resume_limits_wait(&id).unwrap());
+    h.agent.push(K::TriageDecision, out_of_usage(None));
     assert_eq!(wf.drive(&id).unwrap(), "waiting");
+    assert_eq!(waits(&h).len(), 2, "waiting is said again");
+    assert_eq!(
+        hub.limit_try_again("glm-work").unwrap()["status"],
+        "too_soon"
+    );
 
-    // Try again (back): resuming the run now releases the wait and the step runs.
+    // A minute later, Try again again: the step runs and the run completes.
     h.clock.advance(MIN);
-    assert_eq!(hub.limit_try_again("glm-work").unwrap()["status"], "back");
+    assert_eq!(
+        hub.limit_try_again("glm-work").unwrap()["status"],
+        "next_task"
+    );
+    assert!(wf.resume_limits_wait(&id).unwrap());
     assert_eq!(wf.drive(&id).unwrap(), "completed", "{}", status(&wf, &id));
+    assert_eq!(wf.oldest_limits_wait_on("glm-work").unwrap(), None);
     assert_eq!(
         h.events_of("WORKFLOW.RUN.RESUMED").last().unwrap()["resumed_by"],
         "limits"

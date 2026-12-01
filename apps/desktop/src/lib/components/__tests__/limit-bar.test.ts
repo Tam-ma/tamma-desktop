@@ -52,12 +52,39 @@ describe("Try again on an account that can't tell when it's back", () => {
     usage.snapshot = normalizeQuotaSnapshot({ accounts: [{ instance_id: "pi", probe_supported: false, check_enabled: true, limits: { state: "out", can_auto_check: false } }] });
     const tryAgain = vi.spyOn(usage, "tryAgain").mockResolvedValue("back");
     render(AccountLimits, { id: "pi" });
-    const button = screen.getByTestId("limits-try-again");
+    const button = screen.getByTestId("try-again");
     expect(button).toHaveTextContent("Try again");
     await fireEvent.click(button);
     expect(tryAgain).toHaveBeenCalledWith("pi");
     expect(tryAgain).toHaveBeenCalledTimes(1);
     usage.snapshot = null;
     tryAgain.mockRestore();
+  });
+});
+
+describe("the Try again button says what it found", () => {
+  it("shows every outcome next to the button", async () => {
+    const { usage } = await import("../../stores/usage.svelte");
+    const TryAgainButton = (await import("../usage/TryAgainButton.svelte")).default;
+    const cases: [string, string][] = [
+      ["back", "Available again"],
+      ["still_out", "Still out of usage"],
+      ["too_soon", "Try again in a minute"],
+      ["failed", "Couldn't reach the account. Try again later."],
+      ["resumed_work", "Trying again with your waiting work."],
+      ["next_task", "We'll use Pi Work again for the next task."],
+    ];
+    for (const [status, text] of cases) {
+      const spy = vi.spyOn(usage, "tryAgain").mockImplementation(async (id: string) => {
+        usage.tried[id] = status as never;
+        return status as never;
+      });
+      const view = render(TryAgainButton, { id: "pi", label: "Pi Work" });
+      await fireEvent.click(screen.getByTestId("try-again"));
+      expect(await screen.findByTestId("try-again-result")).toHaveTextContent(text);
+      view.unmount();
+      spy.mockRestore();
+      delete usage.tried["pi"];
+    }
   });
 });

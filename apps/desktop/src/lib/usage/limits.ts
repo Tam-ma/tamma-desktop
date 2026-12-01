@@ -126,7 +126,9 @@ export function formatResetTime(ms: number, now: number = Date.now(), locale: st
  */
 /** Out-of-usage accounts that only Try again can check (no quiet read, no reset time). */
 export function onlyTryAgain(accounts: LimitAccount[]): LimitAccount[] {
-  return accounts.filter((a) => a.limit?.state === "out" && a.limit.canAutoCheck === false && a.limit.resetsAt === null);
+  return accounts.filter(
+    (a) => a.checkEnabled !== false && a.status !== "removed" && a.limit?.state === "out" && a.limit.canAutoCheck === false && a.limit.resetsAt === null,
+  );
 }
 
 export function workResumesAt(accounts: LimitAccount[]): number | null | undefined {

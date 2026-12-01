@@ -1730,6 +1730,44 @@ impl Workflows {
         })
     }
 
+    /// The run that has waited longest on `account`'s limits: `(since_ms, workflow_id)`.
+    pub fn oldest_limits_wait_on(&self, account: &str) -> Result<Option<(i64, String)>> {
+        let rows: Vec<(String, String)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id, escalation FROM workflows
+                 WHERE status = 'waiting' AND json_extract(escalation, '$.limits') IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, esc)| {
+                let limits = serde_json::from_str::<Value>(&esc).ok()?["limits"].clone();
+                let waits_on = limits["accounts"].as_array()?.iter().any(|a| {
+                    a["id"]
+                        .as_str()
+                        .is_some_and(|i| i.eq_ignore_ascii_case(account))
+                });
+                waits_on.then(|| (limits["since_ms"].as_i64().unwrap_or(i64::MAX), id))
+            })
+            .min())
+    }
+
+    /// Try again with the person's own work: releases this one run's limits wait (the hub has
+    /// let the account through once) and drives it in the background. `false` when it is no
+    /// longer waiting on limits.
+    pub fn resume_limits_wait(&self, workflow_id: &str) -> Result<bool> {
+        let generation = self.read(|c| load_workflow(c, workflow_id))?.generation;
+        let released = self.release_limits_wait(workflow_id, generation)?;
+        if released {
+            self.kick(workflow_id);
+        }
+        Ok(released)
+    }
+
     /// Resumes runs that waited for an account's usage to reset, once `ready` says one of the
     /// accounts it waits on can run again (the hub's answer after its re-check, so an early
     /// reset counts and a passed reset time alone does not). The resume is generation-checked;

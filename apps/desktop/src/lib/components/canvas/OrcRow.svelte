@@ -7,6 +7,8 @@
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { usage } from "../../stores/usage.svelte";
+  import type { WorkflowRunState } from "../../ipc/types";
+  import TryAgainButton from "../usage/TryAgainButton.svelte";
   import { limitsWaitText, plainDecisionTitle } from "../../stores/projection";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -22,6 +24,24 @@
   const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const liveRun = $derived(item.kind === "activity" && item.runId ? (daemon.state.workflowRuns[item.runId] ?? null) : null);
   const liveStages = $derived(liveRun ? Object.values(liveRun.stages) : []);
+  type LimitsWait = NonNullable<WorkflowRunState["waitingForLimits"]>;
+  /** The accounts a run waits on that still exist and can run (removed or off accounts drop). */
+  const waitAccounts = (w: LimitsWait) =>
+    (w.accountIds ?? []).flatMap((id) => {
+      const a = usage.accounts.find((x) => x.id === id && x.checkEnabled !== false && x.status !== "removed");
+      return a ? [{ id, label: a.label }] : [];
+    });
+  /** The wait as it stands now: a Try again or re-check may have learned a reset time. */
+  const liveWait = (w: LimitsWait): LimitsWait => {
+    const limits = (w.accountIds ?? []).map((id) => usage.accounts.find((x) => x.id === id)?.limit).filter((l) => l != null);
+    if (!limits.length) return w;
+    const times = limits.map((l) => l!.resetsAt).filter((t): t is number => t !== null);
+    return {
+      ...w,
+      resumesAt: w.resumesAt ?? (times.length ? Math.min(...times) : null),
+      canAutoCheck: limits.some((l) => l!.canAutoCheck !== false || l!.resetsAt !== null),
+    };
+  };
   let actionText = $state("");
   let busy = $state(false);
   async function openAction() {
@@ -66,12 +86,9 @@
       </div>
       {#if liveRun.status === "waiting" && liveRun.waitingForLimits}
         <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="run-waiting-limits">
-          {limitsWaitText(liveRun.waitingForLimits)}
-          {#each liveRun.waitingForLimits.accountIds ?? [] as accountId (accountId)}
-            <!-- Asks the account itself; the run resumes when it is back. -->
-            <button type="button" class="btn btn-sm ms-1" data-testid="run-try-again" disabled={usage.trying[accountId]} onclick={() => void usage.tryAgain(accountId)}>
-              {i18n.t(usage.trying[accountId] ? "limits.trying" : "limits.tryAgain")}
-            </button>
+          {limitsWaitText(liveWait(liveRun.waitingForLimits))}
+          {#each waitAccounts(liveRun.waitingForLimits) as a (a.id)}
+            <span class="ms-1"><TryAgainButton id={a.id} label={a.label} /></span>
           {/each}
         </p>
       {/if}
