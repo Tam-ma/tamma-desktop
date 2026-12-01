@@ -257,7 +257,7 @@ fn the_account_list_advertises_options_per_model() {
             .unwrap()
             .iter()
             .find(|o| o["id"] == "reasoning_effort")
-            .map(|o| o.clone())
+            .cloned()
     };
     let sonnet = effort("sonnet").unwrap();
     assert_eq!(sonnet["choices"][1]["id"], "medium");
