@@ -301,7 +301,9 @@ impl LiveRepo {
 }
 
 /// True for refs Tamma itself writes while other workflows run: managed workflow branches
-/// (local and remote-tracking) and checkpoint refs.
+/// (local and remote-tracking) and checkpoint refs. Leaving them out lets workflows on the same
+/// project run side by side. Moving one cannot change what ships: pushes and merges use the
+/// exact commit each workflow recorded and reviewed, not the branch tip.
 fn tamma_managed_ref(name: &str) -> bool {
     let branch = tamma_git::worktrees::MANAGED_BRANCH_PREFIX;
     name.starts_with("refs/tamma/")
@@ -696,6 +698,27 @@ fn safe_join(root: &Path, relative: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// True when every existing folder between `root` and `path` is a real folder, not a symlink
+/// (or a file). Folders that do not exist yet are fine: they are created as real folders.
+fn ancestors_are_folders(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    let mut parts: Vec<_> = relative.components().collect();
+    parts.pop();
+    for part in parts {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Splits `git cat-file --batch` output into `(oid, contents)` pairs.
 fn parse_batch(mut bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
@@ -753,6 +776,7 @@ fn write_tree(
     let mut files = BTreeMap::new();
     let mut notes = CopyNotes::default();
     let mut blobs: Vec<TreeEntry> = Vec::new();
+    let mut symlinks: Vec<(TreeEntry, Vec<u8>)> = Vec::new();
     for entry in parse_ls_tree(&listing) {
         match entry.kind.as_str() {
             "commit" => notes.submodules.push(entry.path),
@@ -785,6 +809,13 @@ fn write_tree(
             if oid != entry.oid {
                 return None;
             }
+            if entry.mode == "120000" {
+                // Symlinks are created after every file and folder, so no write can pass
+                // through one (for example `A -> /elsewhere` and `a/x` on a case-insensitive
+                // file system).
+                symlinks.push((entry.clone(), contents));
+                continue;
+            }
             match write_entry(root, entry, &contents)? {
                 Some(expected) => {
                     if is_lfs_pointer(&contents) {
@@ -797,6 +828,14 @@ fn write_tree(
         }
         start = end;
     }
+    for (entry, contents) in symlinks {
+        match write_entry(root, &entry, &contents)? {
+            Some(expected) => {
+                files.insert(entry.path.clone(), expected);
+            }
+            None => notes.skipped.push(entry.path.clone()),
+        }
+    }
     Some((files, notes))
 }
 
@@ -806,6 +845,9 @@ fn write_entry(root: &Path, entry: &TreeEntry, contents: &[u8]) -> Option<Option
     let Some(path) = safe_join(root, &entry.path) else {
         return Some(None);
     };
+    if !ancestors_are_folders(root, &path) {
+        return Some(None);
+    }
     std::fs::create_dir_all(path.parent()?).ok()?;
     if entry.mode == "120000" {
         let target = String::from_utf8_lossy(contents).into_owned();
@@ -1353,6 +1395,44 @@ mod tests {
         );
         assert!(parse_batch(b"aaaa missing\n").is_none());
         assert!(parse_batch(b"aaaa blob 5\nab\n").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_never_pass_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("copy");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("A")).unwrap();
+        let entry = |path: &str, mode: &str| TreeEntry {
+            mode: mode.into(),
+            kind: "blob".into(),
+            oid: "x".into(),
+            size: 1,
+            path: path.into(),
+        };
+        // A file (or symlink) whose folder is a symlink is skipped, not written through it.
+        assert_eq!(
+            write_entry(&root, &entry("A/x.css", "100644"), b"x"),
+            Some(None)
+        );
+        assert_eq!(
+            write_entry(&root, &entry("A/b/l", "120000"), b"/etc"),
+            Some(None)
+        );
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        // An ordinary nested file is written.
+        assert!(matches!(
+            write_entry(&root, &entry("src/a.css", "100644"), b"x"),
+            Some(Some(Expected::File { .. }))
+        ));
+        // A symlink can never replace something already written.
+        assert_eq!(
+            write_entry(&root, &entry("src/a.css", "120000"), b"/etc"),
+            Some(None)
+        );
     }
 
     #[test]
