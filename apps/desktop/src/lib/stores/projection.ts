@@ -1393,6 +1393,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             return [{ text, done }];
           })
         : [];
+      const missingItems: string[] = Array.isArray(p["missing_items"])
+        ? (p["missing_items"] as unknown[])
+            .filter((raw): raw is string => typeof raw === "string" && raw.trim().length > 0)
+            .map((s) => s.trim())
+        : askedItems.filter((item) => !item.done).map((item) => item.text);
       const summary = typeof p["summary"] === "string" ? p["summary"].trim() : "";
       let nextStep: CompletionNextStep | null = null;
       if (p["next_step"] && typeof p["next_step"] === "object" && !Array.isArray(p["next_step"])) {
@@ -1430,6 +1435,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         verdict,
         checks,
         askedItems,
+        missingItems,
         summary,
         nextStep,
         at: at(ev),

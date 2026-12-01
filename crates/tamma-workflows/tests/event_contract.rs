@@ -63,6 +63,12 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
 
+    wf.workflow_start(
+        json!({"definition_id": "adl.triage", "dry_run": true}),
+        "local:test",
+    )
+    .unwrap();
+
     // D4-3 full ADL with a red/green/fix loop, a crash after the push and a human merge.
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn f() {}\n")]);

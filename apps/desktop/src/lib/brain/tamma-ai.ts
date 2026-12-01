@@ -81,12 +81,22 @@ export const MAX_RUN_SUMMARY_CHARS = 4000;
 export const MAX_RUN_LABELS = 16;
 export const MAX_RUN_LABEL_CHARS = 64;
 
-const TERMINAL_RUN_STATUSES = new Set(["completed", "done", "escalated", "halted", "retired", "failed", "cancelled"]);
+const TERMINAL_RUN_STATUSES = new Set([
+  "completed",
+  "done",
+  "not_finished",
+  "escalated",
+  "halted",
+  "retired",
+  "failed",
+  "cancelled",
+]);
 const KNOWN_RUN_STATUSES = new Set([
   "running",
   "awaiting_children",
   "completed",
   "done",
+  "not_finished",
   "escalated",
   "halted",
   "retired",

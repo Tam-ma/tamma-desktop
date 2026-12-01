@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -436,7 +436,29 @@ fn migrate_3(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
-const MIGRATIONS: &[(i64, Migration)] = &[(1, migrate_1), (2, migrate_2), (3, migrate_3)];
+/// Schema 4: record mid-task operator inputs per workflow and index completion-check events.
+fn migrate_4(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS completion_inputs (
+            workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id),
+            input_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (workflow_id, input_id)
+        );
+        CREATE INDEX IF NOT EXISTS outbox_workflow_completion
+            ON outbox(json_extract(payload, '$.workflow_id'), id)
+            WHERE event_type = 'WORKFLOW.COMPLETION.CHECKED';",
+    )?;
+    Ok(())
+}
+
+const MIGRATIONS: &[(i64, Migration)] = &[
+    (1, migrate_1),
+    (2, migrate_2),
+    (3, migrate_3),
+    (4, migrate_4),
+];
 
 /// Opens (creating if needed) and migrates the database.
 ///

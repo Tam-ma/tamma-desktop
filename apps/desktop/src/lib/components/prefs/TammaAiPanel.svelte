@@ -139,8 +139,20 @@
 
     {#if st.signedIn && tammaAi.lastRun}
       {@const run = tammaAi.lastRun}
-      {@const completion = daemon.state.completions[run.runId] ?? daemon.state.completions[run.workflowId] ?? null}
-      {@const runBlocked = run.status === "failed" || run.status === "cancelled" || run.status === "halted" || run.status === "retired" || run.status === "escalated" || run.status === "running" || run.status === "awaiting_children"}
+      {@const completion =
+        daemon.state.completions[run.runId] ??
+        daemon.state.completions[`brain-${run.runId}`] ??
+        daemon.state.completions[run.workflowId] ??
+        null}
+      {@const runBlocked =
+        run.status === "not_finished" ||
+        run.status === "failed" ||
+        run.status === "cancelled" ||
+        run.status === "halted" ||
+        run.status === "retired" ||
+        run.status === "escalated" ||
+        run.status === "running" ||
+        run.status === "awaiting_children"}
       {@const allDone = !runBlocked && isCompletionAllDone(completion)}
       <div class="flex flex-col gap-2 rounded-md border border-border bg-surface-2 p-2.5 text-xs" aria-live="polite" data-testid="tamma-ai-run-status">
         <div class="flex flex-wrap items-center gap-2">

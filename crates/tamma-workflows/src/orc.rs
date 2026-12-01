@@ -933,6 +933,7 @@ impl Workflows {
                             args["repo_path"] = json!(path);
                         }
                     }
+                    args["input"]["original_request"] = json!(chat.text);
                     if decision == Decision::Automated && can_start {
                         self.start_with_approved_lint(args, &principal)
                     } else {
@@ -1074,6 +1075,14 @@ impl Workflows {
                 },
                 &now,
             )?;
+            // Project chat belongs to the currently active runs. Pin its membership now
+            // so resuming a run later cannot incorporate subsequent unrelated chat.
+            tx.execute(
+                "INSERT INTO completion_inputs (workflow_id, input_id, text, created_at)
+                 SELECT workflow_id, ?2, ?3, ?4 FROM workflows
+                 WHERE project_id = ?1 AND status IN ('running', 'waiting')",
+                params![project, id, text, now],
+            )?;
             ev(
                 "ORC.MESSAGE.SUBMITTED",
                 json!({"projectId": project, "text": text, "author": "user", "messageId": id, "commandId": p.command_id}),
@@ -1115,6 +1124,7 @@ impl Workflows {
             text: text.clone(),
             allowed_tools: None,
             workflow_id: None,
+            run_id: None,
         };
         let mut tool_results = Vec::new();
         let mut provider = None;

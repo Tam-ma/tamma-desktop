@@ -101,9 +101,10 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
         "expected per-project orc principal from #117: {accepted:?}"
     );
 
-    // Human resolution completes the workflow and records a `user` audit event.
+    // Human resolution advances past the final plan stage; completion check records not_finished
+    // because adl.plan has no landed code/review/base-test receipt.
     let done = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(done["workflow"]["status"], "completed", "{done}");
+    assert_eq!(done["workflow"]["status"], "not_finished", "{done}");
 
     let all_audits = h.events_of(DECISION_MADE_EVENT);
     let human_audit = all_audits

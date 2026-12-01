@@ -666,6 +666,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.run.status.awaiting_children": "بانتظار مسارات العمل الفرعية",
   "tammaAi.run.status.completed": "مكتمل",
   "tammaAi.run.status.done": "تمّ",
+  "tammaAi.run.status.not_finished": "غير مكتمل",
   "tammaAi.run.status.escalated": "يحتاج إلى قرارك",
   "tammaAi.run.escalatedNotice": "يحتاج هذا التشغيل إلى قرارك. استئناف تشغيلات Tamma AI من هنا غير متاح بعد — يمكنك التحديث للتحقق من حالته أو إلغائه.",
   "tammaAi.run.status.halted": "متوقف",

@@ -173,6 +173,9 @@ impl DaemonExecutor {
             delivery.change = None;
             delivery.approved = false;
             delivery.verified = false;
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                let _ = w.record_cloud_review(wf, false);
+            }
         }
         if role == Role::Repairer {
             input.push_str("\nLocal verification output:\n");
@@ -292,6 +295,29 @@ Return a JSON object with verdict equal to "approve", "request_changes", or "rej
                     }
                     let verdict = (role == Role::Reviewer).then(|| reviewer_verdict(&output));
                     delivery.approved = verdict == Some(Some(true));
+                    if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
+                    {
+                        if role == Role::Reviewer {
+                            let _ = w.record_cloud_review(wf, delivery.approved);
+                        } else if role == Role::Planner && d.stage_id != "clarify" {
+                            let tasks = serde_json::from_slice::<Value>(&output)
+                                .ok()
+                                .and_then(|v| v["tasks"].as_array().cloned())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|t| {
+                                            t.as_str()
+                                                .or_else(|| t["title"].as_str())
+                                                .or_else(|| t["summary"].as_str())
+                                                .map(str::to_owned)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or_else(|| vec![format!("Complete {}", d.stage_id)]);
+                            let _ = w.record_cloud_plan(wf, tasks);
+                        }
+                    }
                     CallOutcome {
                         review_approved: verdict.map(|v| v.unwrap_or(false)),
                         status: match verdict {

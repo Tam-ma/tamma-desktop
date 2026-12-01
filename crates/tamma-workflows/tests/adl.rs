@@ -128,7 +128,7 @@ fn full_adl_cycle_in_an_isolated_worktree() {
     assert_eq!(task["kind"], "action");
     assert_eq!(task["action_key"], "effect:forge.pr.merge");
     let r = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert_eq!(r["workflow"]["status"], "not_finished", "{r}");
 
     let st = status(&wf, &id);
     // Worktree boundary: code lives in the managed worktree, never the source checkout.
@@ -277,7 +277,7 @@ fn worktree_boundary_and_fix_budget_are_enforced() {
         "request_revision",
         json!({"feedback": "Try the boundary case."}),
     );
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert_eq!(r["workflow"]["status"], "not_finished", "{r}");
     assert_eq!(
         h.agent
             .calls()
@@ -437,4 +437,23 @@ fn reviewer_receives_only_post_approval_user_requirements_in_order() {
         .unwrap();
     assert_eq!(payload.chars().count(), 8000);
     assert!(payload.ends_with('界'));
+}
+
+#[test]
+fn simulated_merge_without_a_landed_commit_cannot_finish() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("greeting", "hello")]);
+    h.runner.outcomes(&[false, true]);
+    let s = adl(&wf, &repo, false);
+    assert_eq!(s["completion_check"]["verdict"], "not_finished", "{s}");
+    assert_eq!(s["status"], "not_finished");
+    assert!(s["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "landed" && c["ok"] == false));
 }

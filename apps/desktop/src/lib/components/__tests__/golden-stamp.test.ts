@@ -364,6 +364,122 @@ describe("Tam golden completion stamp", () => {
     expect(within(card).getByRole("button", { name: "Re-run tests" })).toBeInTheDocument();
   });
 
+  it("blocks the stamp for each failing precondition and shows its reason and next-step button", () => {
+    const cases = [
+      {
+        id: "end_state",
+        reason: "A stage was skipped or still has active work.",
+        nextStep: { label: "Continue", action: "continue" },
+      },
+      {
+        id: "tasks",
+        reason: "One or more plan tasks are unfinished.",
+        nextStep: { label: "Continue", action: "continue" },
+      },
+      {
+        id: "review",
+        reason: "1 review comment still needs a response.",
+        nextStep: { label: "Address 1 review comment", action: "address_review" },
+      },
+      {
+        id: "tests_on_base",
+        reason: "A verification command failed on main.",
+        nextStep: { label: "Re-run tests", action: "rerun_tests" },
+      },
+      {
+        id: "landed",
+        reason: "The requested change has no verified landing receipt.",
+        nextStep: { label: "Continue", action: "continue" },
+      },
+      {
+        id: "nothing_waiting",
+        reason: "A user decision is still pending.",
+        nextStep: { label: "Answer decision", action: "answer_decision" },
+      },
+    ] as const;
+
+    const allIds = ["end_state", "tasks", "review", "tests_on_base", "landed", "nothing_waiting", "ask_completed"];
+    for (const [idx, c] of cases.entries()) {
+      const pid = `precond-${idx}`;
+      daemon.state.projects = [makeProject(pid, pid)];
+      daemon.state.activeProjectId = pid;
+      applyStoredEvents(
+        daemon.state,
+        [
+          storedEv(
+            "WORKFLOW.COMPLETION.CHECKED",
+            {
+              workflow_id: `wf-${c.id}`,
+              verdict: "not_finished",
+              checks: allIds.map((id) => ({
+                id,
+                ok: id !== c.id,
+                ...(id === c.id ? { reason: c.reason } : {}),
+              })),
+              asked_items: [{ text: "fix pageCount", done: true }],
+              missing_items: [],
+              summary: c.reason,
+              next_step: c.nextStep,
+            },
+            [{ key: "projectId", value: pid }],
+          ),
+        ],
+        false,
+        [],
+      );
+
+      const view = render(OrcThread);
+      const card = screen.getByTestId("run-completion-card");
+      expect(within(card).queryByTestId("tam-stamp"), c.id).toBeNull();
+      expect(card, c.id).toHaveTextContent(`Not finished: ${c.reason}`);
+      expect(within(card).getByRole("button", { name: c.nextStep.label }), c.id).toBeInTheDocument();
+      view.unmount();
+    }
+  });
+
+  it("gives no stamp and lists missing items when every precondition passes but the ask is partially delivered", () => {
+    daemon.state.projects = [makeProject("shop", "shop-utils")];
+    daemon.state.activeProjectId = "shop";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-partial-ask",
+            verdict: "not_finished",
+            checks: [
+              { id: "end_state", ok: true },
+              { id: "tasks", ok: true },
+              { id: "review", ok: true },
+              { id: "tests_on_base", ok: true },
+              { id: "landed", ok: true },
+              { id: "nothing_waiting", ok: true },
+              { id: "ask_completed", ok: false, reason: "Still requested: Keep the RangeError" },
+            ],
+            asked_items: [
+              { text: "Fix pageCount(25,10) to return three pages", done: true },
+              { text: "Keep the RangeError", done: false },
+            ],
+            missing_items: ["Keep the RangeError"],
+            summary: "Still requested: Keep the RangeError",
+            next_step: { label: "Continue", action: "continue" },
+          },
+          [{ key: "projectId", value: "shop" }],
+        ),
+      ],
+      false,
+      [],
+    );
+
+    render(OrcThread);
+    const card = screen.getByTestId("run-completion-card");
+    expect(within(card).queryByTestId("tam-stamp")).toBeNull();
+    expect(card).toHaveTextContent("Not finished: Still requested: Keep the RangeError");
+    expect(card).toHaveTextContent("You asked for: Fix pageCount(25,10) to return three pages ✓ · Keep the RangeError ○");
+    expect(within(card).getByRole("button", { name: "Continue" })).toBeInTheDocument();
+  });
+
   it("gives the dock lead agent a small stamp on all_done while sub-agents keep a simple checkmark", () => {
     daemon.state.projects = [makeProject("shop", "shop-utils")];
     daemon.state.activeProjectId = "shop";
@@ -488,6 +604,34 @@ describe("Tam golden completion stamp", () => {
     const failedView = render(TammaAiPanel);
     expect(screen.queryByTestId("tam-stamp")).toBeNull();
     failedView.unmount();
+
+    // Standalone Tamma AI run recorded under `brain-{runId}` with `not_finished` gets the
+    // completion card and "Not finished" chip, never the stamp.
+    expect(runStatusKey("not_finished")).toBe("tammaAi.run.status.not_finished");
+    expect(isTerminalRunStatus("not_finished")).toBe(true);
+    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-3", status: "not_finished" };
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv("WORKFLOW.COMPLETION.CHECKED", {
+          workflow_id: "brain-run-ai-3",
+          verdict: "not_finished",
+          checks: [{ id: "landed", ok: false, reason: "No project-bound merge or pull request receipt." }],
+          asked_items: [],
+          missing_items: [],
+          summary: "No project-bound merge or pull request receipt.",
+          next_step: { label: "Continue", action: "continue" },
+        }),
+      ],
+      false,
+      [],
+    );
+    const unfinishedAi = render(TammaAiPanel);
+    const unfinishedCard = screen.getByTestId("tamma-ai-run-status");
+    expect(within(unfinishedCard).getByTestId("tamma-ai-run-state")).toHaveTextContent("Not finished");
+    expect(within(unfinishedCard).queryByTestId("tam-stamp")).toBeNull();
+    expect(unfinishedCard).toHaveTextContent("Not finished: No project-bound merge or pull request receipt.");
+    unfinishedAi.unmount();
   });
 });
 

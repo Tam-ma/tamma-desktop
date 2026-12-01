@@ -14,6 +14,7 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
   if (completion.verdict !== "all_done") return false;
   if (completion.checks.some((c) => !c.ok)) return false;
   if (completion.askedItems.some((item) => !item.done)) return false;
+  if ((completion.missingItems?.length ?? 0) > 0) return false;
   return true;
 }
 
@@ -21,6 +22,11 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
 export function notFinishedReason(completion: RunCompletionItem): string {
   const failed = completion.checks.find((c) => !c.ok && c.reason.trim().length > 0);
   if (failed) return failed.reason.trim();
+  const missing =
+    completion.missingItems && completion.missingItems.length > 0
+      ? completion.missingItems
+      : completion.askedItems.filter((item) => !item.done).map((item) => item.text.trim()).filter(Boolean);
+  if (missing.length > 0) return missing.join(", ");
   const summary = completion.summary.trim();
   if (summary.length > 0) return summary;
   const anyReason = completion.checks.find((c) => c.reason.trim().length > 0);

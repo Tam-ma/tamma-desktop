@@ -744,6 +744,14 @@ impl ActiveTurnRegistry {
         let _ = self.agent.set(agent);
     }
 
+    /// Workflow owning this sub-thread turn, if any.
+    pub fn workflow_owner(&self, turn_id: &str) -> Option<String> {
+        self.get(turn_id)
+            .ok()
+            .filter(|turn| turn.sub_thread_id.is_some())
+            .map(|turn| turn.workflow_id.clone())
+    }
+
     /// Who a **running** turn belongs to, as the daemon registered it (never as a caller
     /// claims). Agent-channel requests are bound to this identity.
     pub fn running_identity(&self, turn_id: &str) -> Option<TurnIdentity> {

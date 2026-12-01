@@ -58,7 +58,7 @@ async fn clarity_check_stays_local_and_never_calls_decision_engine() {
         )
         .await
         .unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["status"], "not_finished", "{run}");
     let analyst_turns = agent
         .calls()
         .iter()

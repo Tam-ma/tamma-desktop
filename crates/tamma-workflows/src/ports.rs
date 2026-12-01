@@ -201,6 +201,10 @@ pub struct AgentOutput {
 
 /// Produces or reviews typed documents.
 pub trait Agent: Send + Sync + Debug {
+    /// Outstanding provider turns and human approvals for this workflow.
+    fn outstanding(&self, _workflow: &str) -> (bool, bool) {
+        (false, false)
+    }
     fn begin_drive(&self, _workflow: &str) {}
     fn end_drive(&self, _workflow: &str) {}
     fn cancel(&self, _workflow: &str) {}
@@ -264,6 +268,19 @@ impl HubAgent {
 }
 
 impl Agent for HubAgent {
+    fn outstanding(&self, workflow: &str) -> (bool, bool) {
+        self.turns.list()["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["workflow_id"] == workflow)
+            .fold((false, false), |(working, waiting), turn| {
+                (
+                    working || turn["status"] == "running",
+                    waiting || turn["pending_approvals"].as_u64().unwrap_or(0) > 0,
+                )
+            })
+    }
     fn reviewer_available(&self, project_id: &str, author_role: Option<&str>) -> Option<bool> {
         // Sign-in status checks may be slow; never hold the run on them. Past the bound the
         // answer is "cannot tell" and the review itself reports a missing reviewer.
@@ -959,6 +976,9 @@ pub struct ChatRequest {
     /// Turn key for this reply; `None` uses the project's chat key (`orc-{project_id}`).
     #[serde(default)]
     pub workflow_id: Option<String>,
+    /// Optional run id for usage attribution (e.g. attributing Tamma's completion check to the run).
+    #[serde(default)]
+    pub run_id: Option<String>,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -1018,6 +1038,9 @@ impl ChatModel for HubChat {
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
+        if req.run_id.is_some() {
+            spec.run_id = req.run_id.clone();
+        }
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }

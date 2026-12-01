@@ -141,7 +141,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         )
         .await
         .unwrap();
-    assert_eq!(wf_p2["status"], "completed");
+    assert_eq!(wf_p2["status"], "not_finished");
     assert_eq!(wire.requests().len(), 0, "P2 must never call TypeSafe");
 
     // 3. P3 (model size): MARKER in task prompt -> sends only abstract ModelSizeState.
@@ -322,7 +322,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         )
         .await
         .unwrap();
-    assert_eq!(wf_p5["status"], "completed");
+    assert_eq!(wf_p5["status"], "not_finished");
     assert_eq!(wire.requests().len(), 5, "P5 should record 1 request");
 
     // 6. P6 (failure triage): MARKER in error message / failure logs.

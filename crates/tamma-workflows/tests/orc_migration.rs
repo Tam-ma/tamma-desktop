@@ -180,7 +180,7 @@ fn schema_1_singleton_splits_into_one_agent_per_known_project() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "3");
+    assert_eq!(version, tamma_workflows::db::SCHEMA_VERSION.to_string());
 }
 
 #[test]
@@ -285,7 +285,7 @@ fn reopening_after_an_older_daemon_restamped_schema_1_keeps_everything() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "3");
+    assert_eq!(version, tamma_workflows::db::SCHEMA_VERSION.to_string());
     assert_eq!(
         backups(&h),
         ["workflows.sqlite.bak-1"],

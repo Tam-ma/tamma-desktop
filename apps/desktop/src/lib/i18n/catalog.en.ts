@@ -655,6 +655,7 @@ export const en = {
   "tammaAi.run.status.awaiting_children": "Waiting on sub-workflows",
   "tammaAi.run.status.completed": "Completed",
   "tammaAi.run.status.done": "Done",
+  "tammaAi.run.status.not_finished": "Not finished",
   "tammaAi.run.status.escalated": "Needs you",
   "tammaAi.run.escalatedNotice": "This run needs your input. Resuming Tamma AI runs from here is not available yet — you can refresh to check its status or cancel it.",
   "tammaAi.run.status.halted": "Stopped",
