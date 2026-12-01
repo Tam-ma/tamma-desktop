@@ -1,35 +1,81 @@
 //! A disposable, disconnected copy of the project for the design turn.
 //!
 //! The design turn only reads the project, but no provider can be trusted to honour that on its
-//! own. So the turn runs in a standalone copy made with `git archive` and given its own fresh
-//! `.git`: there is no `gitdir:` file, no shared common directory, no alternates and no remote
-//! that points back at the live repository.
+//! own. So the turn runs in a standalone copy of the base commit:
 //!
-//! Before the turn, and again as soon as it returns (before its reply is validated or stored),
-//! both the copy and the live repository are fingerprinted: `HEAD`, every ref, linked worktrees,
-//! `git status` (untracked and ignored entries included), and hashes of the hooks, `config` and
-//! `info/` directories. Any difference fails the step. Because the check runs before the reply is
-//! committed, resuming the workflow runs the design turn again instead of accepting the reply.
-//!
-//! Each copy gets a unique folder, so a copy that could not be removed (a crash, a locked file)
-//! never blocks the next attempt. Copies are removed when the stage finishes (`Drop`), when the
-//! workflow is cancelled, and on startup.
+//! * **How the copy is made.** Files are streamed straight out of the object database
+//!   (`git ls-tree` + `git cat-file --batch`, in bounded batches) and written as stored. No
+//!   archive, checkout filter, `export-ignore` or `export-subst` rule applies, so every tracked
+//!   file arrives. Git LFS files arrive as their small pointer files and submodules are left out;
+//!   [`DesignSnapshot::evidence_note`] tells the designer both. The copy then gets an empty
+//!   `git init` of its own (global and system Git config ignored, hooks pointed at an empty
+//!   folder) so Git commands run inside it stop there instead of finding an outer repository.
+//!   Nothing is committed into it. There is no `gitdir:` link, shared common directory,
+//!   alternates or remote back to the live repository.
+//! * **What is checked.** Before the turn, and again as soon as it returns (before its reply is
+//!   validated or stored), see [`LiveFingerprint`] and [`CopyFingerprint`]. Any difference fails
+//!   the step. Because the check runs before the reply is committed, resuming the workflow runs
+//!   the design turn again instead of accepting the reply.
+//! * **Cleanup.** Each copy gets a unique folder, so a copy that could not be removed (a crash,
+//!   a locked file) never blocks the next attempt. Copies are removed when the stage finishes
+//!   (`Drop`), when the workflow is cancelled, and on startup.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
+use tamma_git::runner::GitCmd;
 use tamma_git::{Git, RepoIdentity, Workspace};
 
 use crate::engine::WorkflowRow;
 use crate::error::{Result, WorkflowError};
 use crate::lifecycle::TurnIntegrity;
 
-/// Files hashed per directory before the fingerprint gives up (and the check fails closed).
+/// Files hashed per control-plane directory before the fingerprint gives up (and fails closed).
 const MAX_HASHED_FILES: usize = 512;
-/// Bytes read per hashed file.
+/// Bytes read per hashed control-plane file.
 const MAX_HASHED_BYTES: u64 = 16 * 1024 * 1024;
+/// Blob bytes fetched per `git cat-file --batch` call while building the copy.
+const BATCH_BYTES: u64 = 32 * 1024 * 1024;
+/// Untracked and ignored live files whose contents are hashed (beyond this only their size and
+/// modification time are compared).
+const LIVE_CONTENT_BUDGET: u64 = 64 * 1024 * 1024;
+/// Largest single untracked or ignored live file whose contents are hashed.
+const LIVE_CONTENT_MAX_FILE: u64 = 4 * 1024 * 1024;
+/// Untracked and ignored live entries recorded before the listing is marked truncated.
+const LIVE_ENTRY_BUDGET: usize = 50_000;
+/// Paths named in the designer's note about LFS pointers and submodules.
+const NOTE_PATHS: usize = 20;
+
+/// Ignored folders that tools rewrite constantly (dependency installs, build output, caches).
+/// Their presence is compared but not their contents, so a background build or dev server does
+/// not stop the design step.
+const BUILD_CACHE_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".vite",
+    "coverage",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".gradle",
+    ".dart_tool",
+    "Pods",
+    "DerivedData",
+    ".venv",
+    "venv",
+];
 
 pub(crate) const UNAVAILABLE: &str = "UX_DESIGN.SNAPSHOT_UNAVAILABLE";
 pub(crate) const SNAPSHOT_MODIFIED: &str = "UX_DESIGN.SNAPSHOT_MODIFIED";
@@ -43,122 +89,107 @@ pub(crate) fn unavailable() -> WorkflowError {
     )
 }
 
-/// The Git locations whose contents are part of a fingerprint.
-#[derive(Debug, Clone)]
-struct RepoPaths {
-    toplevel: PathBuf,
-    common_dir: PathBuf,
-    hooks: PathBuf,
+// ---------------------------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------------------------
+
+/// A path in one comparable spelling on every platform: no Windows verbatim prefix (`\\?\`,
+/// `\\?\UNC\`), forward slashes, no trailing slash. Both sides of every comparison go through
+/// this, so `dunce`-simplified and `std::fs::canonicalize` spellings of one folder compare equal.
+fn comparable(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let raw = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let mut out = raw.replace('\\', "/");
+    while out.len() > 1 && out.ends_with('/') && !out.ends_with(":/") {
+        out.pop();
+    }
+    out
 }
 
-impl RepoPaths {
-    fn discover(git: &Git, dir: &Path) -> Option<Self> {
-        let identity = RepoIdentity::discover(git, dir).ok()?;
-        let hooks = git
-            .cmd(&identity.toplevel)
-            .args(["rev-parse", "--path-format=absolute", "--git-path", "hooks"])
-            .run()
-            .ok()?
-            .text();
-        Some(RepoPaths {
-            toplevel: identity.toplevel,
-            common_dir: identity.common_dir,
-            hooks: PathBuf::from(hooks),
-        })
+/// True when `path` is `base` or inside it (whole components only).
+fn is_within(path: &str, base: &str) -> bool {
+    path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/') || base.ends_with('/'))
+}
+
+/// A canonical absolute path in the spelling Git and the rest of Tamma use (no `\\?\`).
+fn canonical(path: &Path) -> Option<PathBuf> {
+    tamma_core::paths::canonicalize(path).ok()
+}
+
+/// The null device, used as the global Git config of commands run for the copy.
+fn null_device() -> &'static str {
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RepoFingerprint {
-    head: Vec<u8>,
-    head_ref: Vec<u8>,
-    refs: Vec<u8>,
-    worktrees: Vec<u8>,
-    status: Vec<u8>,
-    config: String,
-    hooks: String,
-    info: String,
+// ---------------------------------------------------------------------------------------------
+// Hashing helpers
+// ---------------------------------------------------------------------------------------------
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
 }
 
-impl RepoFingerprint {
-    /// `None` when Git or the file system could not answer, which callers treat as a change.
-    fn capture(git: &Git, repo: &RepoPaths) -> Option<Self> {
-        let root = &repo.toplevel;
-        let stdout = |args: &[&str]| git.cmd(root).args(args).run().ok().map(|out| out.stdout);
-        let head = git
-            .cmd(root)
-            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-            .run_allow_fail()
-            .ok()?
-            .stdout;
-        let head_ref = git
-            .cmd(root)
-            .args(["symbolic-ref", "--quiet", "HEAD"])
-            .run_allow_fail()
-            .ok()?
-            .stdout;
-        Some(RepoFingerprint {
-            head,
-            head_ref,
-            refs: stdout(&["for-each-ref", "--format=%(objectname) %(refname)"])?,
-            worktrees: stdout(&["worktree", "list", "--porcelain"])?,
-            status: stdout(&[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--ignored=matching",
-            ])?,
-            config: hash_path(&repo.common_dir.join("config"))?,
-            hooks: hash_path(&repo.hooks)?,
-            info: hash_path(&repo.common_dir.join("info"))?,
-        })
-    }
-}
-
-fn hash_path(path: &Path) -> Option<String> {
-    let mut digest = Sha256::new();
+/// Hashes a file or folder tree (contents, kinds, symlink targets, Unix modes). `skip` gets the
+/// `/`-joined path relative to `path` and leaves matching entries out. `None` when something
+/// could not be read or there were too many files, which callers treat as a change.
+fn hash_path(path: &Path, skip: &dyn Fn(&str) -> bool) -> Option<String> {
+    let mut hasher = Sha256::new();
     let mut files = 0;
-    hash_into(path, "", &mut digest, &mut files)?;
-    Some(hex::encode(digest.finalize()))
+    hash_into(path, "", &mut hasher, &mut files, skip)?;
+    Some(hex::encode(hasher.finalize()))
 }
 
-fn hash_into(path: &Path, relative: &str, digest: &mut Sha256, files: &mut usize) -> Option<()> {
-    digest.update(relative.as_bytes());
-    digest.update([0]);
+fn hash_into(
+    path: &Path,
+    relative: &str,
+    hasher: &mut Sha256,
+    files: &mut usize,
+    skip: &dyn Fn(&str) -> bool,
+) -> Option<()> {
+    hasher.update(relative.as_bytes());
+    hasher.update([0]);
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            digest.update(b"missing");
+            hasher.update(b"missing");
             return Some(());
         }
         Err(_) => return None,
     };
     let kind = metadata.file_type();
     if kind.is_symlink() {
-        digest.update(b"symlink");
-        digest.update(std::fs::read_link(path).ok()?.to_string_lossy().as_bytes());
+        hasher.update(b"symlink");
+        hasher.update(std::fs::read_link(path).ok()?.to_string_lossy().as_bytes());
     } else if kind.is_file() {
         *files += 1;
         if *files > MAX_HASHED_FILES {
             return None;
         }
-        digest.update(b"file");
-        digest.update(metadata.len().to_le_bytes());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            digest.update(metadata.permissions().mode().to_le_bytes());
-        }
+        hasher.update(b"file");
+        hasher.update(metadata.len().to_le_bytes());
+        hasher.update(unix_mode(&metadata).to_le_bytes());
         let mut bytes = Vec::new();
         std::fs::File::open(path)
             .ok()?
             .take(MAX_HASHED_BYTES)
             .read_to_end(&mut bytes)
             .ok()?;
-        digest.update(bytes);
+        hasher.update(bytes);
     } else if kind.is_dir() {
-        digest.update(b"directory");
+        hasher.update(b"directory");
         let mut entries = std::fs::read_dir(path)
             .ok()?
             .collect::<std::io::Result<Vec<_>>>()
@@ -171,10 +202,755 @@ fn hash_into(path: &Path, relative: &str, digest: &mut Sha256, files: &mut usize
             } else {
                 format!("{relative}/{name}")
             };
-            hash_into(&entry.path(), &child, digest, files)?;
+            if !skip(&child) {
+                hash_into(&entry.path(), &child, hasher, files, skip)?;
+            }
         }
     }
     Some(())
+}
+
+fn no_skip(_: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn unix_mode(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn unix_mode(metadata: &std::fs::Metadata) -> u32 {
+    u32::from(metadata.permissions().readonly())
+}
+
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn mtime_nanos(metadata: &std::fs::Metadata) -> u128 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
+}
+
+/// Splits NUL-separated Git output into lossy UTF-8 strings.
+fn nul_separated(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The live repository
+// ---------------------------------------------------------------------------------------------
+
+/// Where the live repository keeps what the fingerprint covers.
+#[derive(Debug, Clone)]
+struct LiveRepo {
+    toplevel: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    /// The hooks folder Git actually runs (follows `core.hooksPath`).
+    hooks: PathBuf,
+    /// Tamma's own worktrees for this and other workflows (left out of the fingerprint).
+    managed_worktrees: Option<String>,
+}
+
+impl LiveRepo {
+    fn discover(git: &Git, dir: &Path, managed_worktrees: Option<&Path>) -> Option<Self> {
+        let identity = RepoIdentity::discover(git, dir).ok()?;
+        let out = git
+            .cmd(&identity.toplevel)
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+                "--git-path",
+                "hooks",
+            ])
+            .run()
+            .ok()?
+            .text();
+        let mut lines = out.lines().map(|line| PathBuf::from(line.trim()));
+        let (git_dir, common_dir, hooks) = (lines.next()?, lines.next()?, lines.next()?);
+        Some(LiveRepo {
+            toplevel: canonical(&identity.toplevel)?,
+            git_dir: canonical(&git_dir).unwrap_or(git_dir),
+            common_dir: canonical(&common_dir).unwrap_or(common_dir),
+            hooks,
+            managed_worktrees: managed_worktrees.map(comparable),
+        })
+    }
+}
+
+/// True for refs Tamma itself writes while other workflows run: managed workflow branches
+/// (local and remote-tracking) and checkpoint refs.
+fn tamma_managed_ref(name: &str) -> bool {
+    let branch = tamma_git::worktrees::MANAGED_BRANCH_PREFIX;
+    name.starts_with("refs/tamma/")
+        || name
+            .strip_prefix("refs/heads/")
+            .is_some_and(|rest| rest.starts_with(branch))
+        || name
+            .strip_prefix("refs/remotes/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, rest)| rest.starts_with(branch))
+}
+
+/// Keeps the `git worktree list --porcelain` blocks that are not Tamma-managed worktrees.
+fn foreign_worktrees(listing: &str, managed: Option<&str>) -> String {
+    listing
+        .split("\n\n")
+        .filter(|block| {
+            let path = block
+                .lines()
+                .find_map(|line| line.strip_prefix("worktree "))
+                .map(|path| comparable(Path::new(path)));
+            match (path, managed) {
+                (Some(path), Some(managed)) => !is_within(&path, managed),
+                _ => true,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// A snapshot of everything in the live repository a design turn must not change.
+///
+/// Git control plane (any change counts):
+/// * `HEAD` (commit and symbolic ref);
+/// * every ref except Tamma's own workflow branches and checkpoints (`refs/heads/tamma/wf/…`,
+///   the same under `refs/remotes/<remote>/`, and `refs/tamma/…`), so other workflows on the
+///   same project can keep working;
+/// * linked worktrees, except Tamma's own;
+/// * `config`, `config.worktree`, the hooks folder (and the configured `core.hooksPath` when it
+///   is elsewhere), `info/` and `objects/info/alternates` / `http-alternates`.
+///
+/// Working tree:
+/// * the full `git diff HEAD` and `git diff --cached` (binary-safe, no external diff or
+///   textconv), plus the short status of tracked files, so edits to files that were already
+///   modified are caught;
+/// * every untracked file and every ignored file: size and modification time, plus a content
+///   hash (up to 4 MiB per file and 64 MiB in all);
+/// * ignored folders are walked the same way, except known build caches ([`BUILD_CACHE_DIRS`])
+///   whose presence alone is compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveFingerprint(BTreeMap<&'static str, String>);
+
+impl LiveFingerprint {
+    /// `None` when Git or the file system could not answer, which callers treat as a change.
+    fn capture(git: &Git, repo: &LiveRepo) -> Option<Self> {
+        let root = &repo.toplevel;
+        let run = |args: &[&str]| git.cmd(root).args(args).run_allow_fail().ok();
+        let run_ok = |args: &[&str]| git.cmd(root).args(args).run().ok().map(|out| out.stdout);
+        let mut parts = BTreeMap::new();
+
+        let head = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?.stdout;
+        let symbolic = run(&["symbolic-ref", "--quiet", "HEAD"])?.stdout;
+        parts.insert("head", digest(&[head, symbolic].concat()));
+
+        let refs = run_ok(&["for-each-ref", "--format=%(objectname) %(refname)"])?;
+        let refs: Vec<String> = String::from_utf8_lossy(&refs)
+            .lines()
+            .filter(|line| {
+                line.split_once(' ')
+                    .is_none_or(|(_, name)| !tamma_managed_ref(name))
+            })
+            .map(str::to_owned)
+            .collect();
+        parts.insert("refs", digest(refs.join("\n").as_bytes()));
+
+        let worktrees = run_ok(&["worktree", "list", "--porcelain"])?;
+        let worktrees = foreign_worktrees(
+            &String::from_utf8_lossy(&worktrees),
+            repo.managed_worktrees.as_deref(),
+        );
+        parts.insert("worktrees", digest(worktrees.as_bytes()));
+
+        let config = [
+            hash_path(&repo.common_dir.join("config"), &no_skip)?,
+            hash_path(&repo.common_dir.join("config.worktree"), &no_skip)?,
+            hash_path(&repo.git_dir.join("config.worktree"), &no_skip)?,
+        ];
+        parts.insert("config", config.join(","));
+        let mut hooks = vec![hash_path(&repo.common_dir.join("hooks"), &no_skip)?];
+        if comparable(&repo.hooks) != comparable(&repo.common_dir.join("hooks")) {
+            hooks.push(hash_path(&repo.hooks, &no_skip)?);
+        }
+        parts.insert("hooks", hooks.join(","));
+        parts.insert("info", hash_path(&repo.common_dir.join("info"), &no_skip)?);
+        let objects_info = repo.common_dir.join("objects").join("info");
+        parts.insert(
+            "alternates",
+            [
+                hash_path(&objects_info.join("alternates"), &no_skip)?,
+                hash_path(&objects_info.join("http-alternates"), &no_skip)?,
+            ]
+            .join(","),
+        );
+
+        let diff_args = ["--no-ext-diff", "--no-textconv", "--no-color", "--binary"];
+        let diff = run(&[&["diff"][..], &diff_args[..], &["HEAD", "--"][..]].concat())?;
+        let staged = run(&[&["diff", "--cached"][..], &diff_args[..], &["--"][..]].concat())?;
+        let tracked = run_ok(&["status", "--porcelain=v1", "-z", "--untracked-files=no"])?;
+        parts.insert(
+            "changes",
+            digest(
+                &[
+                    diff.stdout,
+                    diff.code.unwrap_or(-1).to_le_bytes().to_vec(),
+                    staged.stdout,
+                    tracked,
+                ]
+                .concat(),
+            ),
+        );
+
+        let mut budget = LiveBudget {
+            content: LIVE_CONTENT_BUDGET,
+            entries: LIVE_ENTRY_BUDGET,
+        };
+        let untracked = run_ok(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+        let mut listing = String::new();
+        for path in nul_separated(&untracked) {
+            describe_entry(root, &path, &mut budget, &mut listing);
+        }
+        parts.insert("untracked", digest(listing.as_bytes()));
+        let ignored = run_ok(&[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ])?;
+        let mut listing = String::new();
+        for path in nul_separated(&ignored) {
+            describe_entry(root, &path, &mut budget, &mut listing);
+        }
+        parts.insert("ignored", digest(listing.as_bytes()));
+        Some(LiveFingerprint(parts))
+    }
+
+    /// Names of the parts that differ (for the run history, not shown as the message).
+    fn changed(&self, other: Option<&Self>) -> Vec<&'static str> {
+        match other {
+            None => vec!["unreadable"],
+            Some(other) => self
+                .0
+                .iter()
+                .filter(|(key, value)| other.0.get(*key) != Some(value))
+                .map(|(key, _)| *key)
+                .collect(),
+        }
+    }
+}
+
+struct LiveBudget {
+    content: u64,
+    entries: usize,
+}
+
+/// Appends one line per file under `relative` (a file or, for ignored listings, a folder).
+fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mut String) {
+    if budget.entries == 0 {
+        out.push_str("…truncated\n");
+        return;
+    }
+    budget.entries -= 1;
+    let trimmed = relative.trim_end_matches('/');
+    let path = root.join(trimmed);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        out.push_str(&format!("{trimmed}\tmissing\n"));
+        return;
+    };
+    let kind = metadata.file_type();
+    if kind.is_dir() {
+        let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        if BUILD_CACHE_DIRS.contains(&name) {
+            out.push_str(&format!("{trimmed}/\tbuild cache\n"));
+            return;
+        }
+        out.push_str(&format!("{trimmed}/\n"));
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            out.push_str(&format!("{trimmed}/\tunreadable\n"));
+            return;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            describe_entry(root, &format!("{trimmed}/{name}"), budget, out);
+        }
+        return;
+    }
+    if kind.is_symlink() {
+        let target = std::fs::read_link(&path).unwrap_or_default();
+        out.push_str(&format!(
+            "{trimmed}\tsymlink {}\n",
+            target.to_string_lossy()
+        ));
+        return;
+    }
+    let len = metadata.len();
+    let content = if len <= LIVE_CONTENT_MAX_FILE && len <= budget.content {
+        budget.content -= len;
+        hash_file(&path).unwrap_or_else(|_| "unreadable".into())
+    } else {
+        "not hashed".into()
+    };
+    out.push_str(&format!(
+        "{trimmed}\t{len}\t{}\t{:o}\t{content}\n",
+        mtime_nanos(&metadata),
+        unix_mode(&metadata)
+    ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The copy
+// ---------------------------------------------------------------------------------------------
+
+/// What one copied path must still be after the turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Expected {
+    File {
+        len: u64,
+        sha256: String,
+        exec: bool,
+    },
+    Symlink(String),
+}
+
+/// The copy's working tree as written, plus a hash of its `.git` control files (everything but
+/// the index, object store and reflogs, which read-only Git commands may touch).
+#[derive(Debug, Clone)]
+struct CopyFingerprint {
+    files: BTreeMap<String, Expected>,
+    git: String,
+}
+
+fn copy_git_skip(relative: &str) -> bool {
+    matches!(relative, "index" | "index.lock" | "logs")
+        || relative.starts_with("logs/")
+        || (relative.starts_with("objects")
+            && !matches!(
+                relative,
+                "objects"
+                    | "objects/info"
+                    | "objects/info/alternates"
+                    | "objects/info/http-alternates"
+            ))
+}
+
+fn hash_copy_git(root: &Path) -> Option<String> {
+    hash_path(&root.join(".git"), &copy_git_skip)
+}
+
+impl CopyFingerprint {
+    /// Returns true when the copy still matches.
+    fn matches(&self, root: &Path) -> bool {
+        if !root.join(".git").is_dir() || hash_copy_git(root).as_deref() != Some(&self.git) {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        walk_copy(root, root, &self.files, &mut seen) && seen.len() == self.files.len()
+    }
+}
+
+/// Visits every path in the copy except its top-level `.git`. False on the first extra,
+/// missing or changed entry.
+fn walk_copy(
+    root: &Path,
+    dir: &Path,
+    expected: &BTreeMap<String, Expected>,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        if dir == root && entry.file_name() == ".git" {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        let kind = metadata.file_type();
+        if kind.is_dir() {
+            if !walk_copy(root, &path, expected, seen) {
+                return false;
+            }
+            continue;
+        }
+        let Some(key) = relative_key(root, &path) else {
+            return false;
+        };
+        let actual_matches = match expected.get(&key) {
+            None => false,
+            Some(Expected::Symlink(target)) => {
+                kind.is_symlink()
+                    && std::fs::read_link(&path)
+                        .is_ok_and(|actual| actual.to_string_lossy() == target.as_str())
+            }
+            Some(Expected::File { len, sha256, exec }) => {
+                kind.is_file()
+                    && metadata.len() == *len
+                    && is_executable(&metadata) == *exec
+                    && hash_file(&path).is_ok_and(|actual| actual == *sha256)
+            }
+        };
+        if !actual_matches {
+            return false;
+        }
+        seen.insert(key);
+    }
+    true
+}
+
+fn relative_key(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    Some(
+        relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    unix_mode(metadata) & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// One entry of `git ls-tree -r -l -z`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeEntry {
+    mode: String,
+    kind: String,
+    oid: String,
+    size: u64,
+    path: String,
+}
+
+fn parse_ls_tree(bytes: &[u8]) -> Vec<TreeEntry> {
+    nul_separated(bytes)
+        .filter_map(|record| {
+            let (meta, path) = record.split_once('\t')?;
+            let mut fields = meta.split_whitespace();
+            Some(TreeEntry {
+                mode: fields.next()?.to_owned(),
+                kind: fields.next()?.to_owned(),
+                oid: fields.next()?.to_owned(),
+                size: fields.next()?.parse().unwrap_or(0),
+                path: path.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Joins a tree path under `root`, refusing anything that could land outside it or inside the
+/// copy's own `.git` (Git itself refuses such trees, so these never come from a sound repo).
+fn safe_join(root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut path = root.to_path_buf();
+    for part in relative.split('/') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.eq_ignore_ascii_case(".git")
+            || part.contains('\\')
+            || (cfg!(windows) && part.contains(':'))
+        {
+            return None;
+        }
+        path.push(part);
+    }
+    Some(path)
+}
+
+/// Splits `git cat-file --batch` output into `(oid, contents)` pairs.
+fn parse_batch(mut bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    while !bytes.is_empty() {
+        let newline = bytes.iter().position(|b| *b == b'\n')?;
+        let header = std::str::from_utf8(&bytes[..newline]).ok()?;
+        let mut fields = header.split(' ');
+        let oid = fields.next()?.to_owned();
+        let _kind = fields.next()?;
+        let size: usize = fields.next()?.parse().ok()?;
+        let start = newline + 1;
+        let end = start.checked_add(size)?;
+        if bytes.len() < end + 1 || bytes[end] != b'\n' {
+            return None;
+        }
+        out.push((oid, bytes[start..end].to_vec()));
+        bytes = &bytes[end + 1..];
+    }
+    Some(out)
+}
+
+fn is_lfs_pointer(contents: &[u8]) -> bool {
+    contents.starts_with(b"version https://git-lfs.github.com/spec/v1")
+}
+
+/// Paths in the copy the designer should know about.
+#[derive(Debug, Default)]
+struct CopyNotes {
+    lfs_pointers: Vec<String>,
+    submodules: Vec<String>,
+    skipped: Vec<String>,
+}
+
+/// Writes the base commit's files into `root`, straight from the object database.
+fn write_tree(
+    git: &Git,
+    live: &Path,
+    oid: &str,
+    root: &Path,
+) -> Option<(BTreeMap<String, Expected>, CopyNotes)> {
+    let listing = git
+        .cmd(live)
+        .args([
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            "--full-tree",
+            "--end-of-options",
+            oid,
+        ])
+        .run()
+        .ok()?
+        .stdout;
+    let mut files = BTreeMap::new();
+    let mut notes = CopyNotes::default();
+    let mut blobs: Vec<TreeEntry> = Vec::new();
+    for entry in parse_ls_tree(&listing) {
+        match entry.kind.as_str() {
+            "commit" => notes.submodules.push(entry.path),
+            "blob" => blobs.push(entry),
+            _ => notes.skipped.push(entry.path),
+        }
+    }
+    let mut start = 0;
+    while start < blobs.len() {
+        let mut end = start;
+        let mut bytes = 0u64;
+        while end < blobs.len() && (end == start || bytes + blobs[end].size <= BATCH_BYTES) {
+            bytes += blobs[end].size;
+            end += 1;
+        }
+        let batch = &blobs[start..end];
+        let input: String = batch.iter().map(|e| format!("{}\n", e.oid)).collect();
+        let output = git
+            .cmd(live)
+            .args(["cat-file", "--batch"])
+            .stdin(input.into_bytes())
+            .run()
+            .ok()?
+            .stdout;
+        let contents = parse_batch(&output)?;
+        if contents.len() != batch.len() {
+            return None;
+        }
+        for (entry, (oid, contents)) in batch.iter().zip(contents) {
+            if oid != entry.oid {
+                return None;
+            }
+            match write_entry(root, entry, &contents)? {
+                Some(expected) => {
+                    if is_lfs_pointer(&contents) {
+                        notes.lfs_pointers.push(entry.path.clone());
+                    }
+                    files.insert(entry.path.clone(), expected);
+                }
+                None => notes.skipped.push(entry.path.clone()),
+            }
+        }
+        start = end;
+    }
+    Some((files, notes))
+}
+
+/// `Some(None)` when the entry was skipped on purpose (an unsafe path, or a symlink this
+/// platform cannot create); `None` when writing failed.
+fn write_entry(root: &Path, entry: &TreeEntry, contents: &[u8]) -> Option<Option<Expected>> {
+    let Some(path) = safe_join(root, &entry.path) else {
+        return Some(None);
+    };
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    if entry.mode == "120000" {
+        let target = String::from_utf8_lossy(contents).into_owned();
+        return Some(create_symlink(&target, &path).then_some(Expected::Symlink(target)));
+    }
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        // Two tree paths that differ only in case on a case-insensitive file system.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Some(None),
+        Err(_) => return None,
+    };
+    std::io::Write::write_all(&mut file, contents).ok()?;
+    let exec = entry.mode == "100755" && set_executable(&path);
+    Some(Some(Expected::File {
+        len: contents.len() as u64,
+        sha256: digest(contents),
+        exec,
+    }))
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &str, path: &Path) -> bool {
+    std::os::unix::fs::symlink(target, path).is_ok()
+}
+
+#[cfg(not(unix))]
+fn create_symlink(_target: &str, _path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).is_ok()
+}
+
+#[cfg(not(unix))]
+fn set_executable(_: &Path) -> bool {
+    false
+}
+
+/// Runs Git for the copy without the user's global or system config.
+fn isolated<'a>(git: &'a Git, dir: &Path) -> GitCmd<'a> {
+    git.cmd(dir)
+        .env("GIT_CONFIG_GLOBAL", null_device())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+/// True when nothing about the copy links it to the live repository: its own `.git` folder,
+/// no `commondir`, no alternates, and [`paths_disconnected`].
+fn is_disconnected(
+    copy: &Path,
+    discovered_common_dir: &Path,
+    discovered_toplevel: &Path,
+    config: &str,
+    live: &[&Path],
+) -> bool {
+    let git_folder = copy.join(".git");
+    git_folder.is_dir()
+        && !git_folder.join("commondir").exists()
+        && !git_folder
+            .join("objects")
+            .join("info")
+            .join("alternates")
+            .exists()
+        && paths_disconnected(
+            copy,
+            discovered_common_dir,
+            discovered_toplevel,
+            config,
+            live,
+        )
+}
+
+/// The path half of [`is_disconnected`], comparing every spelling through [`comparable`]:
+/// Git inside the copy must report the copy's own `.git` and top level, its config must have no
+/// remote and name no live path, and the copy and the live repository must not contain each
+/// other. `discovered_*` is what `git rev-parse` reports inside the copy.
+fn paths_disconnected(
+    copy: &Path,
+    discovered_common_dir: &Path,
+    discovered_toplevel: &Path,
+    config: &str,
+    live: &[&Path],
+) -> bool {
+    let copy_root = comparable(copy);
+    let git_dir = format!("{copy_root}/.git");
+    let config = config.replace("\\\\", "/").replace('\\', "/");
+    comparable(discovered_common_dir) == git_dir
+        && comparable(discovered_toplevel) == copy_root
+        && !config.contains("[remote")
+        && live.iter().all(|live| {
+            let live = comparable(live);
+            !config.contains(&live)
+                && !is_within(&copy_root, &live)
+                && !is_within(&live, &copy_root)
+        })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Folders and cleanup
+// ---------------------------------------------------------------------------------------------
+
+/// Makes a tree removable: clears read-only flags (Windows) and restores owner write and
+/// search permission on folders (Unix).
+fn make_removable(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        let wanted = if metadata.is_dir() { 0o700 } else { 0o600 };
+        if mode & wanted != wanted {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | wanted));
+        }
+    }
+    #[cfg(windows)]
+    clear_readonly(path, &metadata);
+    if metadata.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_removable(&entry.path());
+            }
+        }
+    }
+}
+
+/// Clears the Windows read-only attribute, which stops `remove_dir_all` from deleting a file.
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(path: &Path, metadata: &std::fs::Metadata) {
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
 }
 
 fn remove_path(path: &Path) -> std::io::Result<()> {
@@ -183,11 +959,17 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
+    let remove = || {
+        if metadata.file_type().is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    };
+    remove().or_else(|_| {
+        make_removable(path);
+        remove()
+    })
 }
 
 fn snapshot_root(workflows_dir: &Path) -> PathBuf {
@@ -217,7 +999,7 @@ fn unique_name(workflow_id: &str) -> String {
     )
 }
 
-/// Removes every snapshot (and leftover export) of one workflow. Best effort.
+/// Removes every snapshot of one workflow. Best effort.
 pub(crate) fn remove_for_workflow(workflows_dir: &Path, workflow_id: &str) {
     let prefix = workflow_prefix(workflow_id);
     if let Ok(entries) = std::fs::read_dir(snapshot_root(workflows_dir)) {
@@ -239,48 +1021,18 @@ pub(crate) fn sweep(workflows_dir: &Path) {
     }
 }
 
-/// Unpacks a `git archive` tarball. Symlinks the platform cannot create (Windows without the
-/// privilege) are skipped rather than failing the copy.
-fn unpack(archive: &Path, into: &Path) -> std::io::Result<()> {
-    let mut archive = tar::Archive::new(std::fs::File::open(archive)?);
-    archive.set_overwrite(false);
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let symlink = entry.header().entry_type().is_symlink();
-        match entry.unpack_in(into) {
-            Ok(_) => {}
-            Err(_) if symlink => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-/// Git options for commands run inside the snapshot: no hooks, signing or line-ending rewrites.
-fn snapshot_git_options(no_hooks: &Path) -> Vec<std::ffi::OsString> {
-    let mut hooks = std::ffi::OsString::from("core.hooksPath=");
-    hooks.push(no_hooks);
-    [
-        "-c".into(),
-        hooks,
-        "-c".into(),
-        "commit.gpgsign=false".into(),
-        "-c".into(),
-        "core.autocrlf=false".into(),
-        "-c".into(),
-        "core.safecrlf=false".into(),
-    ]
-    .into()
-}
+// ---------------------------------------------------------------------------------------------
+// The snapshot
+// ---------------------------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub(crate) struct DesignSnapshot {
     git: Git,
     path: PathBuf,
-    live: RepoPaths,
-    copy: RepoPaths,
-    before_live: RepoFingerprint,
-    before_copy: RepoFingerprint,
+    live: LiveRepo,
+    before_live: LiveFingerprint,
+    before_copy: CopyFingerprint,
+    note: Option<String>,
 }
 
 impl DesignSnapshot {
@@ -294,118 +1046,131 @@ impl DesignSnapshot {
             .map(PathBuf::from)
             .ok_or_else(unavailable)?;
         let git = workspace.git().clone();
-        let live = RepoPaths::discover(&git, &repo).ok_or_else(unavailable)?;
+        let live =
+            LiveRepo::discover(&git, &repo, Some(workspace.root())).ok_or_else(unavailable)?;
         let base_ref = wf.params["base_ref"].as_str().unwrap_or("HEAD");
         let base = git
             .resolve_commit(&live.toplevel, base_ref)
             .map_err(|_| unavailable())?;
-        let before_live = RepoFingerprint::capture(&git, &live).ok_or_else(unavailable)?;
+        let before_live = LiveFingerprint::capture(&git, &live).ok_or_else(unavailable)?;
 
         let root = snapshot_root(workflows_dir);
         std::fs::create_dir_all(&root).map_err(|_| unavailable())?;
-        let name = unique_name(&wf.workflow_id);
-        let path = root.join(&name);
-        let tarball = root.join(format!("{name}.tar"));
-        // From here on, `Partial` removes whatever was created if a step fails.
-        let partial = Partial(vec![path.clone(), tarball.clone()]);
+        let root = canonical(&root).ok_or_else(unavailable)?;
+        let path = root.join(unique_name(&wf.workflow_id));
+        // From here on, `Partial` removes the folder if a step fails.
+        let partial = Partial(Some(path.clone()));
         std::fs::create_dir(&path).map_err(|_| unavailable())?;
-        git.cmd(&live.toplevel)
-            .args(["archive", "--format=tar", "-o"])
-            .arg(&tarball)
-            .args(["--end-of-options", &base.oid])
-            .run()
-            .map_err(|_| unavailable())?;
-        unpack(&tarball, &path).map_err(|_| unavailable())?;
-        let _ = std::fs::remove_file(&tarball);
+        let (files, notes) =
+            write_tree(&git, &live.toplevel, &base.oid, &path).ok_or_else(unavailable)?;
 
-        let options = snapshot_git_options(&path.join(".git").join("no-hooks"));
-        git.cmd(&path)
+        isolated(&git, &path)
             .args(["init", "--quiet", "--template="])
             .run()
             .map_err(|_| unavailable())?;
-        git.cmd(&path)
-            .args(&options)
-            .args(["add", "--all", "--force"])
+        let no_hooks = path.join(".git").join("hooks-disabled");
+        isolated(&git, &path)
+            .args(["config", "core.hooksPath"])
+            .arg(&no_hooks)
             .run()
             .map_err(|_| unavailable())?;
-        git.cmd(&path)
-            .args(&options)
+        let discovered = isolated(&git, &path)
             .args([
-                "commit",
-                "--quiet",
-                "--no-verify",
-                "--allow-empty",
-                "-m",
-                "Design snapshot",
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--show-toplevel",
             ])
-            .checkpoint_identity()
             .run()
-            .map_err(|_| unavailable())?;
-
-        let copy = RepoPaths::discover(&git, &path).ok_or_else(unavailable)?;
-        let canonical = std::fs::canonicalize(&path).map_err(|_| unavailable())?;
-        if !is_disconnected(&canonical, &copy, &live) {
+            .map_err(|_| unavailable())?
+            .text();
+        let mut discovered = discovered.lines().map(|line| PathBuf::from(line.trim()));
+        let (common, top) = (
+            discovered.next().ok_or_else(unavailable)?,
+            discovered.next().ok_or_else(unavailable)?,
+        );
+        let config = std::fs::read_to_string(path.join(".git").join("config")).unwrap_or_default();
+        let live_paths = [
+            live.toplevel.as_path(),
+            live.common_dir.as_path(),
+            live.git_dir.as_path(),
+        ];
+        if !is_disconnected(&path, &common, &top, &config, &live_paths) {
             return Err(unavailable());
         }
-        let before_copy = RepoFingerprint::capture(&git, &copy).ok_or_else(unavailable)?;
+        let before_copy = CopyFingerprint {
+            files,
+            git: hash_copy_git(&path).ok_or_else(unavailable)?,
+        };
         partial.keep();
-        let snapshot = Arc::new(DesignSnapshot {
+        Ok(Arc::new(DesignSnapshot {
             git,
             path,
             live,
-            copy,
             before_live,
             before_copy,
-        });
-        snapshot.check()?;
-        Ok(snapshot)
+            note: evidence_note(&notes),
+        }))
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn modified(code: &'static str) -> WorkflowError {
+    /// Plain-English facts about the copy the designer needs (LFS pointers, missing
+    /// submodules), if any.
+    pub(crate) fn evidence_note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    fn modified(code: &'static str, changed: &[&str]) -> WorkflowError {
         let message = if code == LIVE_REPO_MODIFIED {
             "The project folder changed while the design step was running, so its design brief was not used. Check for changes you did not make (files, branches, tags or Git settings), then resume to run the design step again."
         } else {
             "The design step changed its temporary project snapshot, so its design brief was not used. The snapshot was discarded; resume to run the design step again."
         };
         WorkflowError::coded(tamma_core::ErrorCode::Conflict, code, message)
-            .with_data(serde_json::json!({ "code": code }))
+            .with_data(serde_json::json!({ "code": code, "changed": changed }))
     }
 
     /// Fails when the live repository or the copy differs from how it was before the turn.
     fn check(&self) -> Result<()> {
-        let live = RepoFingerprint::capture(&self.git, &self.live);
+        let live = LiveFingerprint::capture(&self.git, &self.live);
         if live.as_ref() != Some(&self.before_live) {
-            return Err(Self::modified(LIVE_REPO_MODIFIED));
+            let changed = self.before_live.changed(live.as_ref());
+            return Err(Self::modified(LIVE_REPO_MODIFIED, &changed));
         }
-        let copy = RepoFingerprint::capture(&self.git, &self.copy);
-        if copy.as_ref() != Some(&self.before_copy) {
-            return Err(Self::modified(SNAPSHOT_MODIFIED));
+        if !self.before_copy.matches(&self.path) {
+            return Err(Self::modified(SNAPSHOT_MODIFIED, &["copy"]));
         }
         Ok(())
     }
 }
 
-/// True when the copy's Git data lives entirely inside the copy and nothing in it names the
-/// live repository: no `gitdir:` file, no `commondir`, no alternates, no remote.
-fn is_disconnected(canonical: &Path, copy: &RepoPaths, live: &RepoPaths) -> bool {
-    let git_dir = canonical.join(".git");
-    let config = std::fs::read_to_string(git_dir.join("config")).unwrap_or_default();
-    let live_top = live.toplevel.to_string_lossy();
-    let live_common = live.common_dir.to_string_lossy();
-    git_dir.is_dir()
-        && copy.common_dir == git_dir
-        && copy.toplevel == canonical
-        && !git_dir.join("commondir").exists()
-        && !git_dir.join("objects/info/alternates").exists()
-        && !config.contains("[remote")
-        && !config.contains(live_top.as_ref())
-        && !config.contains(live_common.as_ref())
-        && !canonical.starts_with(&live.toplevel)
-        && !live.toplevel.starts_with(canonical)
+fn evidence_note(notes: &CopyNotes) -> Option<String> {
+    let list = |paths: &[String]| {
+        let mut shown: Vec<&str> = paths.iter().take(NOTE_PATHS).map(String::as_str).collect();
+        let more = paths.len().saturating_sub(NOTE_PATHS);
+        if more > 0 {
+            shown.push("…");
+        }
+        let names = serde_json::to_string(&shown).unwrap_or_default();
+        crate::ux_design::escape_delimited(&names)
+    };
+    let mut lines = Vec::new();
+    if !notes.lfs_pointers.is_empty() {
+        lines.push(format!(
+            "These project files are stored with Git LFS. The project copy has only their small pointer files, not their contents: {}.",
+            list(&notes.lfs_pointers)
+        ));
+    }
+    if !notes.submodules.is_empty() {
+        lines.push(format!(
+            "These Git submodules are not included in the project copy: {}.",
+            list(&notes.submodules)
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 impl TurnIntegrity for DesignSnapshot {
@@ -420,18 +1185,18 @@ impl Drop for DesignSnapshot {
     }
 }
 
-/// Paths to remove unless the snapshot was completed.
-struct Partial(Vec<PathBuf>);
+/// A folder to remove unless the snapshot was completed.
+struct Partial(Option<PathBuf>);
 
 impl Partial {
     fn keep(mut self) {
-        self.0.clear();
+        self.0 = None;
     }
 }
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        for path in &self.0 {
+        if let Some(path) = &self.0 {
             let _ = remove_path(path);
         }
     }
@@ -453,7 +1218,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = snapshot_root(dir.path());
         std::fs::create_dir_all(root.join(unique_name("wf-1"))).unwrap();
-        std::fs::write(root.join(format!("{}.tar", unique_name("wf-1"))), b"x").unwrap();
         let other = root.join(unique_name("wf-10"));
         std::fs::create_dir_all(&other).unwrap();
         remove_for_workflow(dir.path(), "wf-1");
@@ -462,5 +1226,208 @@ mod tests {
         assert!(other.exists());
         sweep(dir.path());
         assert!(!other.exists());
+    }
+
+    #[test]
+    fn windows_path_spellings_compare_equal() {
+        // `std::fs::canonicalize` on Windows returns the verbatim form; `dunce` and Git do not.
+        assert_eq!(
+            comparable(Path::new(r"\\?\C:\Users\me\tamma\design-snapshots\wf.1")),
+            comparable(Path::new(r"C:\Users\me\tamma\design-snapshots\wf.1"))
+        );
+        assert_eq!(
+            comparable(Path::new(r"C:/Users/me/tamma/design-snapshots/wf.1/")),
+            "C:/Users/me/tamma/design-snapshots/wf.1"
+        );
+        assert_eq!(
+            comparable(Path::new(r"\\?\UNC\server\share\repo")),
+            comparable(Path::new(r"\\server\share\repo"))
+        );
+        assert_eq!(comparable(Path::new("C:/")), "C:/");
+        assert!(is_within("C:/Users/me/repo/src", "C:/Users/me/repo"));
+        assert!(is_within("C:/Users/me/repo", "C:/Users/me/repo"));
+        assert!(!is_within("C:/Users/me/repo-2", "C:/Users/me/repo"));
+        assert!(is_within("C:/anything", "C:/"));
+    }
+
+    #[test]
+    fn disconnection_check_accepts_mixed_windows_spellings() {
+        // The copy is named through `std::fs::canonicalize` (`\\?\C:\…`) while Git reports
+        // `C:/…` and `dunce` gives `C:\…`: all three are the same folder.
+        let copy = Path::new(r"\\?\C:\Users\me\tamma\design-snapshots\wf.1");
+        let live = [Path::new(r"C:\Users\me\code\shop")];
+        assert!(paths_disconnected(
+            copy,
+            Path::new("C:/Users/me/tamma/design-snapshots/wf.1/.git"),
+            Path::new(r"C:\Users\me\tamma\design-snapshots\wf.1"),
+            "[core]\n\thooksPath = C:\\\\Users\\\\me\\\\tamma\\\\design-snapshots\\\\wf.1\\\\.git\\\\hooks-disabled\n",
+            &live,
+        ));
+        // Git reporting the live repository's own folders is never accepted.
+        assert!(!paths_disconnected(
+            copy,
+            Path::new("C:/Users/me/code/shop/.git"),
+            Path::new("C:/Users/me/tamma/design-snapshots/wf.1"),
+            "",
+            &live,
+        ));
+        // A live path in the config, even with Windows escaping, is refused.
+        assert!(!paths_disconnected(
+            copy,
+            Path::new("C:/Users/me/tamma/design-snapshots/wf.1/.git"),
+            Path::new("C:/Users/me/tamma/design-snapshots/wf.1"),
+            "[core]\n\thooksPath = C:\\\\Users\\\\me\\\\code\\\\shop\\\\.git\\\\hooks\n",
+            &live,
+        ));
+        // A copy inside the live repository (or the reverse) is refused.
+        assert!(!paths_disconnected(
+            Path::new(r"\\?\C:\Users\me\code\shop\tmp\copy"),
+            Path::new("C:/Users/me/code/shop/tmp/copy/.git"),
+            Path::new("C:/Users/me/code/shop/tmp/copy"),
+            "",
+            &live,
+        ));
+    }
+
+    #[test]
+    fn disconnection_check_refuses_links_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = canonical(dir.path()).unwrap().join("copy");
+        std::fs::create_dir_all(copy.join(".git/objects/info")).unwrap();
+        let live = Path::new("/elsewhere/live");
+        let ok = |config: &str, live: &[&Path]| {
+            is_disconnected(&copy, &copy.join(".git"), &copy, config, live)
+        };
+        assert!(ok("[core]\n", &[live]));
+        assert!(!ok("[remote \"origin\"]\n", &[live]));
+        assert!(!ok(
+            "[core]\n\thooksPath = /elsewhere/live/.git/hooks\n",
+            &[live]
+        ));
+        assert!(!is_disconnected(
+            &copy,
+            Path::new("/elsewhere/live/.git"),
+            &copy,
+            "",
+            &[live]
+        ));
+        assert!(!ok("", &[&copy.join("..")]));
+        std::fs::write(copy.join(".git/commondir"), "../live/.git").unwrap();
+        assert!(!ok("", &[live]));
+        std::fs::remove_file(copy.join(".git/commondir")).unwrap();
+        std::fs::write(copy.join(".git/objects/info/alternates"), "/elsewhere").unwrap();
+        assert!(!ok("", &[live]));
+    }
+
+    #[test]
+    fn tamma_refs_and_worktrees_are_left_out_of_the_live_fingerprint() {
+        assert!(tamma_managed_ref("refs/heads/tamma/wf/wf-1"));
+        assert!(tamma_managed_ref("refs/remotes/origin/tamma/wf/wf-1"));
+        assert!(tamma_managed_ref("refs/tamma/cp/1/before"));
+        assert!(!tamma_managed_ref("refs/heads/main"));
+        assert!(!tamma_managed_ref("refs/heads/tamma-escape"));
+        assert!(!tamma_managed_ref("refs/tags/tamma/wf/x"));
+        let listing = "worktree /repo\nHEAD abc\nbranch refs/heads/main\n\nworktree /home/t/worktrees/wt-1\nHEAD def\nbranch refs/heads/tamma/wf/1\n\nworktree /tmp/escape\nHEAD abc\ndetached\n";
+        let kept = foreign_worktrees(listing, Some("/home/t/worktrees"));
+        assert!(kept.contains("/repo"));
+        assert!(kept.contains("/tmp/escape"));
+        assert!(!kept.contains("wt-1"));
+    }
+
+    #[test]
+    fn tree_listing_and_batches_parse() {
+        let listing = b"100644 blob aaaa    12\tsrc/a b.css\x00160000 commit bbbb       -\tvendor/ui\x00120000 blob cccc       6\tlink\0";
+        let entries = parse_ls_tree(listing);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, "src/a b.css");
+        assert_eq!(entries[0].size, 12);
+        assert_eq!(entries[1].kind, "commit");
+        let batch = b"aaaa blob 3\nabc\ncccc blob 0\n\n";
+        let parsed = parse_batch(batch).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("aaaa".into(), b"abc".to_vec()),
+                ("cccc".into(), Vec::new())
+            ]
+        );
+        assert!(parse_batch(b"aaaa missing\n").is_none());
+        assert!(parse_batch(b"aaaa blob 5\nab\n").is_none());
+    }
+
+    #[test]
+    fn tree_paths_cannot_leave_the_copy() {
+        let root = Path::new("/copy");
+        assert!(safe_join(root, "src/a.css").is_some());
+        for bad in [
+            "../x",
+            "a/../../x",
+            ".git/hooks/pre-commit",
+            "a/.GIT/config",
+            "",
+            "a//b",
+            r"a\..\b",
+        ] {
+            assert!(safe_join(root, bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn copy_git_fingerprint_ignores_only_the_index_objects_and_logs() {
+        for skipped in [
+            "index",
+            "logs",
+            "logs/HEAD",
+            "objects/ab/cdef",
+            "objects/pack",
+        ] {
+            assert!(copy_git_skip(skipped), "{skipped}");
+        }
+        for kept in [
+            "HEAD",
+            "config",
+            "refs/heads/x",
+            "hooks/pre-commit",
+            "objects",
+            "objects/info/alternates",
+        ] {
+            assert!(!copy_git_skip(kept), "{kept}");
+        }
+    }
+
+    #[test]
+    fn removal_handles_read_only_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        let file = tree.join("sub/locked.txt");
+        std::fs::write(&file, "x").unwrap();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tree.join("sub"), std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+        }
+        remove_path(&tree).unwrap();
+        assert!(!tree.exists());
+    }
+
+    #[test]
+    fn evidence_note_names_lfs_pointers_and_submodules_plainly() {
+        assert_eq!(evidence_note(&CopyNotes::default()), None);
+        let note = evidence_note(&CopyNotes {
+            lfs_pointers: vec!["art/<hero>.png".into()],
+            submodules: vec!["packages/ui".into()],
+            skipped: Vec::new(),
+        })
+        .unwrap();
+        assert!(note.contains("Git LFS"));
+        assert!(note.contains("pointer files"));
+        assert!(note.contains("packages/ui"));
+        assert!(note.contains("submodules are not included"));
+        assert!(!note.contains("<hero>"));
     }
 }

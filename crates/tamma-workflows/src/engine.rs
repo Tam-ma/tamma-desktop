@@ -2103,6 +2103,7 @@ impl Workflows {
                     if round > 0 {
                         spec.stage_id = format!("{}-r{round}", spec.stage_id);
                     }
+                    let mut snapshot_note = None;
                     if spec.role == crate::ux_design::ROLE
                         && wf.params["repo_path"].as_str().is_some()
                     {
@@ -2118,6 +2119,7 @@ impl Workflows {
                             &self.cfg.dir,
                         )?;
                         ctx.cwd = Some(snapshot.path().to_path_buf());
+                        snapshot_note = snapshot.evidence_note().map(str::to_owned);
                         ctx.turn_integrity = Some(snapshot);
                     }
                     if spec.role == crate::ux_design::ROLE {
@@ -2125,6 +2127,9 @@ impl Workflows {
                         ctx.approval_policy.worktree_edits = false;
                         let evidence = crate::ux_design::project_context(ctx.cwd.as_deref());
                         ctx.brief_extra.push(evidence);
+                        if let Some(note) = snapshot_note.take() {
+                            ctx.brief_extra.push(note);
+                        }
                     }
                     let outcome = self.run_stage(&ctx, &spec)?;
                     match (review_of, outcome) {

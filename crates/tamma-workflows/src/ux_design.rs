@@ -545,14 +545,20 @@ fn insert_nested_token(out: &mut TokenMap, path: &[String], value: &str) {
 fn script_tokens(content: &str, out: &mut TokenMap) {
     static PAIR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?P<close>\})|(?:"(?P<kd>[^"\n]+)"|'(?P<ks>[^'\n]+)'|(?P<kb>[A-Za-z0-9_$][A-Za-z0-9_$.-]*))\s*:\s*(?:(?P<open>\{)|"(?P<vd>[^"\n]*)"|'(?P<vs>[^'\n]*)'|(?P<vn>-?[0-9]+(?:\.[0-9]+)?(?:[A-Za-z%]+)?))"#,
+            r#"(?P<close>\})|(?:"(?P<kd>[^"\n]+)"|'(?P<ks>[^'\n]+)'|(?P<kb>[A-Za-z0-9_$][A-Za-z0-9_$.-]*))\s*:\s*(?:(?P<open>\{)|"(?P<vd>[^"\n]*)"|'(?P<vs>[^'\n]*)'|(?P<vn>-?[0-9]+(?:\.[0-9]+)?(?:[A-Za-z%]+)?))|(?P<bare>\{)"#,
         )
         .expect("design token property regex compiles")
     });
-    let mut stack: Vec<String> = Vec::new();
+    // One entry per open `{`: the key it belongs to, or `None` for an object with no key of
+    // its own (inside an array, a function call, …). Every `}` closes exactly one of them.
+    let mut stack: Vec<Option<String>> = Vec::new();
     for captures in PAIR.captures_iter(content) {
         if captures.name("close").is_some() {
             stack.pop();
+            continue;
+        }
+        if captures.name("bare").is_some() {
+            stack.push(None);
             continue;
         }
         let Some(key) = ["kd", "ks", "kb"]
@@ -563,7 +569,7 @@ fn script_tokens(content: &str, out: &mut TokenMap) {
             continue;
         };
         if captures.name("open").is_some() {
-            stack.push(key);
+            stack.push(Some(key));
             continue;
         }
         let Some(value) = ["vd", "vs", "vn"]
@@ -572,7 +578,7 @@ fn script_tokens(content: &str, out: &mut TokenMap) {
         else {
             continue;
         };
-        let mut path = stack.clone();
+        let mut path: Vec<String> = stack.iter().flatten().cloned().collect();
         path.push(key);
         insert_nested_token(out, &path, value.as_str());
     }
@@ -1453,6 +1459,7 @@ mod recheck_tests {
         'accent-1': "#123456",
         "accent-2": '#654321',
       },
+      fontSize: { sm: ['0.875rem', { lineHeight: '1.25rem' }], lg: '1.125rem' },
       spacing: { 18: '4.5rem' },
       zIndex: { 60: 60 },
     },
@@ -1489,11 +1496,17 @@ mod recheck_tests {
                 ("18", "4.5rem"),
                 ("spacing-18", "4.5rem"),
                 ("60", "60"),
+                ("fontSize.lg", "1.125rem"),
+                ("lineHeight", "1.25rem"),
             ] {
                 assert!(has(token, value), "{token}: {out:?}");
             }
             // Closing a nested object returns to its parent, so siblings keep their own path.
             assert!(!has("blue.accent-1", "#123456"));
+            // A `{ … }` inside an array closes itself, so later siblings keep their parent and
+            // the theme keeps its place.
+            assert!(has("extend.spacing.18", "4.5rem"), "{out:?}");
+            assert!(has("extend.zIndex.60", "60"), "{out:?}");
         }
     }
 

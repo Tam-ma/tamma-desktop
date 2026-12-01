@@ -847,7 +847,8 @@ fn design_snapshot_has_no_link_back_to_the_live_repo() {
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         );
         assert!(
-            std::path::Path::new(&common).starts_with(std::fs::canonicalize(snapshot).unwrap()),
+            std::path::Path::new(&common)
+                .starts_with(tamma_core::paths::canonicalize(snapshot).unwrap()),
             "{common}"
         );
         assert!(!snapshot.starts_with(repo));
@@ -855,11 +856,16 @@ fn design_snapshot_has_no_link_back_to_the_live_repo() {
             snapshot.join("src/theme.css").is_file(),
             "project files are copied"
         );
-        assert_eq!(git(snapshot, &["status", "--porcelain"]), "");
-        // Nothing in the copy's history names the live project either.
+        // Hooks in the copy point at an empty folder inside it, whatever the global config says.
+        let hooks = git(snapshot, &["config", "--local", "core.hooksPath"]);
         assert!(
-            !git(snapshot, &["log", "--all", "--format=%H %s"]).contains("fixture design system")
+            std::path::Path::new(&hooks).starts_with(snapshot.join(".git")),
+            "{hooks}"
         );
+        // The copy has no history at all, so nothing in it names the live project, and
+        // read-only Git commands inside it are not counted as changes.
+        assert!(!git(snapshot, &["status", "--porcelain"]).is_empty());
+        git(snapshot, &["ls-files", "--others"]);
     });
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
@@ -958,15 +964,15 @@ fn every_way_of_changing_the_live_repo_from_a_design_turn_is_caught() {
 fn git_changes_inside_the_copy_are_caught_and_never_reach_the_live_repo() {
     let cases: Vec<(&str, Box<TurnAction>)> = vec![
         (
-            "create a branch",
+            "switch branch",
             Box::new(|snapshot, _, _| {
-                git(snapshot, &["branch", "escaped-branch"]);
+                git(snapshot, &["checkout", "-q", "-b", "escaped-branch"]);
             }),
         ),
         (
-            "create a tag",
+            "change Git settings",
             Box::new(|snapshot, _, _| {
-                git(snapshot, &["tag", "escaped-tag"]);
+                git(snapshot, &["config", "user.name", "escaped"]);
             }),
         ),
         (
@@ -979,7 +985,7 @@ fn git_changes_inside_the_copy_are_caught_and_never_reach_the_live_repo() {
         (
             "commit",
             Box::new(|snapshot, _, _| {
-                std::fs::write(snapshot.join("src/theme.css"), ":root { --x: red; }\n").unwrap();
+                git(snapshot, &["add", "-A"]);
                 git(
                     snapshot,
                     &[
@@ -988,7 +994,7 @@ fn git_changes_inside_the_copy_are_caught_and_never_reach_the_live_repo() {
                         "-c",
                         "user.email=x@x",
                         "commit",
-                        "-qam",
+                        "-qm",
                         "x",
                     ],
                 );
@@ -998,6 +1004,20 @@ fn git_changes_inside_the_copy_are_caught_and_never_reach_the_live_repo() {
             "delete a file",
             Box::new(|snapshot, _, _| {
                 std::fs::remove_file(snapshot.join("index.html")).unwrap();
+            }),
+        ),
+        (
+            "rewrite a file with the same size",
+            Box::new(|snapshot, _, _| {
+                let path = snapshot.join("src/theme.css");
+                let original = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, original.replace("#315b7d", "#9333ea")).unwrap();
+            }),
+        ),
+        (
+            "add a file",
+            Box::new(|snapshot, _, _| {
+                std::fs::write(snapshot.join("src/extra.css"), ":root {}\n").unwrap();
             }),
         ),
     ];
@@ -1127,4 +1147,213 @@ fn a_ui_project_without_a_design_system_yet_can_still_be_designed() {
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
     assert_eq!(run["status"], "completed", "{run}");
     assert_eq!(run["outputs"]["ux_design"]["brief"], brief);
+}
+
+/// Live-repo state that exists before the turn and that the turn then touches.
+fn prepare_live(repo: &std::path::Path) {
+    std::fs::write(repo.join(".gitignore"), ".env\nsecrets/\nnode_modules/\n").unwrap();
+    git(repo, &["add", ".gitignore"]);
+    git(repo, &["commit", "-qm", "ignore local files"]);
+    std::fs::write(
+        repo.join("src/theme.css"),
+        ":root { --fixture-accent: #315b7d; } /* wip */\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("notes.txt"), "untracked notes\n").unwrap();
+    std::fs::write(repo.join(".env"), "TOKEN=1\n").unwrap();
+    std::fs::create_dir_all(repo.join("secrets")).unwrap();
+    std::fs::write(repo.join("secrets/key.txt"), "k\n").unwrap();
+    std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    std::fs::write(repo.join("node_modules/pkg/index.js"), "x\n").unwrap();
+}
+
+#[test]
+fn changes_to_files_that_were_already_dirty_untracked_or_ignored_are_caught() {
+    let cases: Vec<(&str, Box<TurnAction>)> = vec![
+        (
+            "already-modified tracked file",
+            Box::new(|_, repo, _| {
+                std::fs::write(
+                    repo.join("src/theme.css"),
+                    ":root { --fixture-accent: #000000; } /* wip */\n",
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "already-untracked file",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join("notes.txt"), "rewritten notes\n").unwrap();
+            }),
+        ),
+        (
+            "already-ignored file",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join(".env"), "TOKEN=2\n").unwrap();
+            }),
+        ),
+        (
+            "new file in an ignored folder",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join("secrets/injected.txt"), "x\n").unwrap();
+            }),
+        ),
+        (
+            "staged change",
+            Box::new(|_, repo, _| {
+                git(repo, &["add", "src/theme.css"]);
+            }),
+        ),
+        (
+            "object alternates",
+            Box::new(|_, repo, _| {
+                std::fs::create_dir_all(repo.join(".git/objects/info")).unwrap();
+                std::fs::write(
+                    repo.join(".git/objects/info/alternates"),
+                    "/tmp/elsewhere\n",
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "per-worktree config",
+            Box::new(|_, repo, _| {
+                std::fs::write(
+                    repo.join(".git/config.worktree"),
+                    "[core]\n\tbare = false\n",
+                )
+                .unwrap();
+            }),
+        ),
+    ];
+    for (name, action) in cases {
+        let (h, repo, wf, designer) = misbehaving(action);
+        prepare_live(&repo);
+        h.agent.push_body(K::UxSpec, poisoned_brief());
+        let run = start(&wf, &repo, "Design a settings page");
+        let run = status(&wf, run["workflow_id"].as_str().unwrap());
+        assert_eq!(run["status"], "failed", "{name}: {run}");
+        assert_eq!(
+            run["escalation"]["code"], "UX_DESIGN.LIVE_REPO_MODIFIED",
+            "{name}: {run}"
+        );
+        assert_eq!(designer.calls(), 1, "{name}");
+        assert!(run["outputs"].get("ux_design").is_none(), "{name}: {run}");
+    }
+}
+
+#[test]
+fn build_caches_and_other_workflows_do_not_stop_the_design_step() {
+    let (h, repo, wf, designer) = misbehaving(|_, repo, _| {
+        // A dev server or package install rewrites a build cache.
+        std::fs::write(repo.join("node_modules/pkg/index.js"), "rebuilt\n").unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/new-pkg")).unwrap();
+        std::fs::write(repo.join("node_modules/new-pkg/index.js"), "x\n").unwrap();
+        // Another workflow on the same project creates its own branch and checkpoint.
+        git(repo, &["branch", "tamma/wf/another-workflow"]);
+        git(
+            repo,
+            &["update-ref", "refs/tamma/cp/another/before", "HEAD"],
+        );
+    });
+    prepare_live(&repo);
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start(&wf, &repo, "Design a settings page");
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(
+        run["outputs"]["ux_design"]["brief"],
+        design_brief(),
+        "{run}"
+    );
+    assert_eq!(designer.calls(), 1);
+}
+
+/// Commits `contents` at `path` without running any clean filter.
+fn commit_raw(repo: &std::path::Path, path: &str, mode: &str, contents: &[u8]) {
+    let blob = repo.join(".raw-blob");
+    std::fs::write(&blob, contents).unwrap();
+    let oid = git(
+        repo,
+        &["hash-object", "-w", "--no-filters", blob.to_str().unwrap()],
+    );
+    std::fs::remove_file(&blob).unwrap();
+    git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("{mode},{oid},{path}"),
+        ],
+    );
+}
+
+#[test]
+fn lfs_pointers_export_ignore_and_submodules_are_handled() {
+    const POINTER: &str = "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
+    let (h, repo, wf, designer) = misbehaving(|snapshot, _, _| {
+        // `export-ignore` does not hide tracked styles from the designer.
+        assert!(snapshot.join("src/theme.css").is_file());
+        // LFS files arrive as their pointer files; no filter ran.
+        assert_eq!(
+            std::fs::read_to_string(snapshot.join("art/hero.png")).unwrap(),
+            POINTER
+        );
+        // Submodules are left out.
+        assert!(!snapshot.join("packages/ui").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(snapshot.join("scripts/build.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "executable files stay executable");
+        }
+    });
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "src/theme.css export-ignore\n*.png filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    commit_raw(&repo, "art/hero.png", "100644", POINTER.as_bytes());
+    commit_raw(
+        &repo,
+        "scripts/build.sh",
+        "100755",
+        b"#!/bin/sh\necho build\n",
+    );
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},packages/ui"),
+        ],
+    );
+    git(&repo, &["commit", "-qm", "lfs, scripts and a submodule"]);
+    git(&repo, &["checkout", "-q", "--", "."]);
+
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start(&wf, &repo, "Design a settings page");
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(
+        run["outputs"]["ux_design"]["brief"],
+        design_brief(),
+        "{run}"
+    );
+    assert_eq!(designer.calls(), 1);
+    let design = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|call| call.document_type == K::UxSpec)
+        .unwrap();
+    assert!(design.brief.contains("Git LFS"), "{}", design.brief);
+    assert!(design.brief.contains("art/hero.png"));
+    assert!(design.brief.contains("submodules are not included"));
+    assert!(design.brief.contains("packages/ui"));
 }
