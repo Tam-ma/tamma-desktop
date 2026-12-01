@@ -190,15 +190,18 @@ fn configure(conn: &Connection, config: &StoreConfig, writer: bool) -> Result<()
 
 const REPLAY_BATCH: usize = 512;
 const REPLAY_CHECKPOINT_INTERVAL: u64 = 2_048;
-const MAX_REPLAY_CHECKPOINTS: usize = 16;
+const MAX_REPLAY_CHECKPOINTS: usize = 4;
 
 /// Resumable historical projection. Periodic in-memory snapshots make backward scrubbing start
-/// near the requested sequence instead of folding the entire log again.
+/// near the requested sequence instead of folding the entire log again. Each snapshot is a full
+/// copy of the projection, so at most `MAX_REPLAY_CHECKPOINTS` are kept, spread across the folded
+/// history: when one more is taken, every other one is dropped and the spacing doubles.
 pub struct ReplaySession {
     mem: Connection,
     cursor: Seq,
     checkpoints: BTreeMap<Seq, Connection>,
     next_checkpoint: u64,
+    interval: u64,
 }
 
 impl fmt::Debug for ReplaySession {
@@ -219,6 +222,7 @@ impl ReplaySession {
             cursor: Seq::ZERO,
             checkpoints: BTreeMap::new(),
             next_checkpoint: REPLAY_CHECKPOINT_INTERVAL,
+            interval: REPLAY_CHECKPOINT_INTERVAL,
         })
     }
 
@@ -242,7 +246,11 @@ impl ReplaySession {
             self.mem = Self::copy_projection(&self.checkpoints[&seq])?;
             self.cursor = seq;
         } else {
-            *self = Self::new()?;
+            // Start over from an empty projection but keep the later snapshots.
+            let mem = Connection::open_in_memory()?;
+            mem.execute_batch(migrations::PROJECTION_SCHEMA)?;
+            self.mem = mem;
+            self.cursor = Seq::ZERO;
         }
         Ok(())
     }
@@ -253,12 +261,17 @@ impl ReplaySession {
         }
         let snapshot = Self::copy_projection(&self.mem)?;
         self.checkpoints.insert(self.cursor, snapshot);
-        while self.checkpoints.len() > MAX_REPLAY_CHECKPOINTS {
-            if let Some(oldest) = self.checkpoints.keys().next().copied() {
-                self.checkpoints.remove(&oldest);
+        if self.checkpoints.len() > MAX_REPLAY_CHECKPOINTS {
+            let keys = self.checkpoints.keys().copied().collect::<Vec<_>>();
+            let last = keys.len() - 1;
+            for (index, key) in keys.into_iter().enumerate() {
+                if !index.is_multiple_of(2) && index != last {
+                    self.checkpoints.remove(&key);
+                }
             }
+            self.interval = self.interval.saturating_mul(2);
         }
-        self.next_checkpoint = self.cursor.get().saturating_add(REPLAY_CHECKPOINT_INTERVAL);
+        self.next_checkpoint = self.cursor.get().saturating_add(self.interval);
         Ok(())
     }
 
@@ -282,6 +295,32 @@ impl ReplaySession {
             self.checkpoint()?;
         }
         Ok(through)
+    }
+
+    /// Bytes held by this session's snapshots (not counting the live projection).
+    pub fn checkpoint_memory_bytes(&self) -> Result<u64> {
+        self.checkpoints.values().try_fold(0u64, |total, conn| {
+            let pages = conn.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))?;
+            let page_size = conn.query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))?;
+            Ok(total.saturating_add(
+                u64::try_from(pages.max(0))
+                    .unwrap_or(0)
+                    .saturating_mul(u64::try_from(page_size.max(0)).unwrap_or(0)),
+            ))
+        })
+    }
+
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    /// Drops the oldest snapshot to free memory. Returns false when none is left.
+    pub fn evict_checkpoint(&mut self) -> bool {
+        let Some(oldest) = self.checkpoints.keys().next().copied() else {
+            return false;
+        };
+        self.checkpoints.remove(&oldest);
+        true
     }
 
     pub fn state_at(&mut self, store: &Store, target: Seq) -> Result<(Snapshot, String)> {
