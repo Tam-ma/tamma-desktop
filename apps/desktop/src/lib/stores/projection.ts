@@ -12,12 +12,18 @@ import { i18n } from "../i18n/i18n.svelte";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
+  type CompletionAskedItem,
+  type CompletionCheck,
+  type CompletionNextAction,
+  type CompletionNextStep,
+  type CompletionVerdict,
   type DecisionOption,
   type FailoverReason,
   type LawhDecision,
   type OrcItem,
   type Project,
   type ProviderAccount,
+  type RunCompletionItem,
   type SenderKind,
   type StoredEvent,
   type SubThreadStatus,
@@ -28,6 +34,7 @@ import {
 } from "../ipc/types";
 import { obj } from "../ipc/daemon-ops";
 import { checkpointFromEvent } from "../inspect/pr";
+import { isDifferentCompanySwitch } from "../usage/handoff";
 import {
   DEFAULT_REMOTE_TRANSPORT_SETTINGS,
   type DeviceStatus,
@@ -99,6 +106,7 @@ export const PROJECTED_TYPES = [
   "SIMULATOR.DEVICE.BOOTED",
   "PROVIDER_RUN.FINISH.SUCCEEDED",
   "WORKFLOW.EFFECT.COMPLETED",
+  "WORKFLOW.COMPLETION.CHECKED",
   "PROVIDER_RUN.TURN.STREAMED",
   "THREAD.MESSAGE.DELIVERED",
   "CHECKPOINT.CAPTURE.SUCCEEDED",
@@ -585,10 +593,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const failure = message ? { message, code: str(fields, "code") ?? "", details: fields["details"] } : undefined;
       const existing = state.subThreads.find((s) => s.id === id);
       const stageTitle = plainStageTitle(str(p, "title"));
+      const parentThreadId = str(p, "parentThreadId") ?? str(p, "parent_thread_id");
+      const isLead = bool(p, "isLead") ?? bool(p, "is_lead");
       if (existing) {
         if (status) existing.status = status;
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
+        if (parentThreadId) existing.parentThreadId = parentThreadId;
+        if (isLead !== null) existing.isLead = isLead;
         if (failure) existing.failure = failure;
         else if (status && status !== "error") delete existing.failure;
         existing.title = stageTitle ?? existing.title;
@@ -603,7 +615,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         agent: str(p, "agent") ?? "agent",
         ...(failure ? { failure } : {}),
         ...(str(p,"workflowId") ? {workflowId: String(p["workflowId"])} : {}),
-        workflowStage: !!str(p, "workflowId") && !str(p, "parentThreadId"),
+        ...(parentThreadId ? { parentThreadId } : {}),
+        ...(isLead !== null ? { isLead } : {}),
+        workflowStage: !!str(p, "workflowId") && !parentThreadId,
         title: stageTitle ?? "",
         status: status ?? "running",
         lines: [],
@@ -770,7 +784,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         setStatus(state, from, "standby");
         acct.status = "active";
         failover(state, ev, from, id, "recovered", str(p, "task") ?? "");
-        effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${acct.provider} ${acct.account}` });
+        if (isDifferentCompanySwitch(from, id, state.accounts)) {
+          effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${acct.provider} ${acct.account}` });
+        }
       } else if (acct && acct.status === "exhausted") {
         acct.status = "standby";
       }
@@ -1016,6 +1032,75 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (project && base) state.localMergeBases[project] = base;
       return;
     }
+    case "WORKFLOW.COMPLETION.CHECKED": {
+      const workflowId = str(p, "workflow_id");
+      const verdict = oneOf<CompletionVerdict>(p["verdict"], ["all_done", "not_finished"] as const);
+      if (!workflowId || !verdict) return;
+      const checks: CompletionCheck[] = Array.isArray(p["checks"])
+        ? (p["checks"] as unknown[]).flatMap((raw): CompletionCheck[] => {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+            const c = raw as Payload;
+            const id = str(c, "id");
+            const ok = bool(c, "ok");
+            if (!id || ok === null) return [];
+            return [{ id, ok, reason: typeof c["reason"] === "string" ? c["reason"] : "" }];
+          })
+        : [];
+      const askedItems: CompletionAskedItem[] = Array.isArray(p["asked_items"])
+        ? (p["asked_items"] as unknown[]).flatMap((raw): CompletionAskedItem[] => {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+            const a = raw as Payload;
+            const text = str(a, "text");
+            const done = bool(a, "done");
+            if (!text || done === null) return [];
+            return [{ text, done }];
+          })
+        : [];
+      const summary = typeof p["summary"] === "string" ? p["summary"].trim() : "";
+      let nextStep: CompletionNextStep | null = null;
+      if (p["next_step"] && typeof p["next_step"] === "object" && !Array.isArray(p["next_step"])) {
+        const ns = p["next_step"] as Payload;
+        const label = str(ns, "label");
+        const action = oneOf<CompletionNextAction>(ns["action"], [
+          "rerun_tests",
+          "address_review",
+          "continue",
+          "answer_decision",
+        ] as const);
+        if (label && action) nextStep = { label, action };
+      }
+      const projectId =
+        str(p, "projectId") ??
+        str(p, "project_id") ??
+        tag(ev, "projectId") ??
+        tag(ev, "project_id") ??
+        state.subThreads.find((s) => s.workflowId === workflowId)?.projectId ??
+        Object.entries(state.threads).find(([, rows]) =>
+          rows.some(
+            (row) =>
+              (row.kind === "activity" && row.runId === workflowId) ||
+              (row.kind === "review" && row.workflowId === workflowId),
+          ),
+        )?.[0] ??
+        state.decisions.find((d) => d.workflowId === workflowId)?.projectId ??
+        state.activeProjectId ??
+        null;
+      const item: RunCompletionItem = {
+        kind: "completion",
+        id: `completion-${workflowId}`,
+        workflowId,
+        projectId,
+        verdict,
+        checks,
+        askedItems,
+        summary,
+        nextStep,
+        at: at(ev),
+      };
+      state.completions[workflowId] = item;
+      if (projectId) pushThread(state, projectId, item);
+      return;
+    }
     case "THREAD.MESSAGE.DELIVERED": {
       const id = str(p, "messageId");
       if (id) state.steerReceipts[id] ??= {};
@@ -1237,6 +1322,7 @@ export function resetLiveProjection(state: DaemonState): void {
   state.checkpoints = [];
   state.context = null;
   state.policyHistory = [];
+  state.completions = {};
   state.actionCatalog = [];
   state.unreadAgentMessages = {};
   state.threadTitles = {};

@@ -12,7 +12,7 @@
     project.status === "running" ? "running" : project.status === "waiting_decision" ? "waiting" : "idle",
   );
   const statusLabel = $derived(
-    project.status === "running" ? "running" : project.status === "waiting_decision" ? "waiting on decision" : "idle",
+    project.status === "running" ? "Running" : project.status === "waiting_decision" ? "Waiting on decision" : "Idle",
   );
   let error = $state<string | null>(null);
   let busy = $state(false);

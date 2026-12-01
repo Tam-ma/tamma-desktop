@@ -27,6 +27,7 @@ import {
   type Project,
   type ProviderAccount,
   type QuotaState,
+  type RunCompletionItem,
   type SenderKind,
   type SimulatorState,
   type StoredEvent,
@@ -52,6 +53,7 @@ import {
   type DecisionEvaluationRecord,
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
+import { isDifferentCompanySwitch } from "../usage/handoff";
 import { applyStoredEvents, syncQuotaPill } from "./projection";
 
 /** Renderer-side caps; older history pages in from the daemon on demand. */
@@ -111,6 +113,8 @@ export interface DaemonState {
   actionCatalog: ActionClassThreshold[];
   /** Audited dial changes (`POLICY.AUTONOMY.CHANGED`), newest last. */
   policyHistory: PolicyChange[];
+  /** Latest completion-check verdict per workflow id (`WORKFLOW.COMPLETION.CHECKED`). */
+  completions: Record<string, RunCompletionItem>;
   /** Unread agent-sent message IDs keyed by target thread/project ID. */
   unreadAgentMessages: Record<string, string[]>;
   /** Known thread titles learned from events or RPC lookups, keyed by thread ID. */
@@ -169,6 +173,7 @@ export function initialDaemonState(): DaemonState {
     context: null,
     actionCatalog: [],
     policyHistory: [],
+    completions: {},
     unreadAgentMessages: {},
     threadTitles: {},
     agentMessaging: { ...DEFAULT_AGENT_MESSAGING_SETTINGS },
@@ -549,6 +554,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       state.context = s.context ?? null;
       state.actionCatalog = s.actionCatalog ?? [];
       state.policyHistory = s.policyHistory ?? [];
+      state.completions = s.completions ?? {};
       // Keep the user's current selection if it still exists.
       const keep = state.activeProjectId !== null && s.projects.some((p) => p.id === state.activeProjectId);
       if (!keep) state.activeProjectId = s.activeProjectId;
@@ -632,7 +638,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       return;
     case "failover":
       upsertById(state.failover, event.entry);
-      if (event.entry.reason === "recovered") {
+      if (event.entry.reason === "recovered" && isDifferentCompanySwitch(event.entry.from, event.entry.to, state.accounts)) {
         effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${event.entry.to}` });
       }
       effects.push({ type: "announce", family: event.entry.reason === "manual" || event.entry.reason === "recovered" ? "provider_switch" : "failover", params: { from: event.entry.from, to: event.entry.to, reason: event.entry.reason } });

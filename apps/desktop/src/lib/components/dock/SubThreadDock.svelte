@@ -1,10 +1,13 @@
 <script lang="ts">
   import Icon from "../primitives/Icon.svelte";
+  import TamStamp from "../primitives/TamStamp.svelte";
   import { DropdownMenu } from "bits-ui";
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
+  import { i18n } from "../../i18n/i18n.svelte";
   import type { SubThreadStatus } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { dockStatusLabel, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import StatusDot from "../primitives/StatusDot.svelte";
   import Approvals from "../canvas/Approvals.svelte";
   import SubThreadView from "./SubThreadView.svelte";
@@ -23,21 +26,21 @@
   const done = $derived(daemon.doneSubThreads);
   const all = $derived(daemon.projectSubThreads);
 
-  // Fall back to the first active tab when the selection disappears.
-  const primary = $derived(all.find((s) => s.id === ui.dockTab) ?? tabs[0] ?? null);
+  // Fall back to the first active tab (or an all_done lead run) when the selection disappears.
+  const primary = $derived(
+    all.find((s) => s.id === ui.dockTab) ??
+      tabs[0] ??
+      done.find((s) => isLeadAllDone(s, all, daemon.state.completions)) ??
+      null,
+  );
   const secondary = $derived(
     all.find((s) => s.id === ui.dockSplitTab && s.id !== primary?.id) ?? tabs.find((s) => s.id !== primary?.id) ?? null,
   );
+  const hasLeadAllDone = $derived(done.some((s) => isLeadAllDone(s, all, daemon.state.completions)));
 
   const tone: Record<SubThreadStatus, "running" | "waiting" | "error" | "done"> = {
     running: "running",
     waiting: "waiting",
-    error: "error",
-    done: "done",
-  };
-  const statusLabel: Record<SubThreadStatus, string> = {
-    running: "working",
-    waiting: "waiting on you",
     error: "error",
     done: "done",
   };
@@ -66,8 +69,8 @@
         class="flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2.5 text-xs font-medium transition-colors {primary?.id === sub.id ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'}"
         onclick={(e) => select(sub.id, e)}
       >
-        <StatusDot tone={tone[sub.status]} label={statusLabel[sub.status]} />{sub.workflowStage ? sub.title : `@${sub.agent}`}
-        {#if sub.failure}<span class="text-danger">{sub.failure.message} ({sub.failure.code})</span>{/if}
+        <StatusDot tone={tone[sub.status]} label={dockStatusLabel(sub.status)} />{sub.workflowStage ? sub.title : `@${sub.agent}`}
+        {#if sub.status === "error"}<span class="max-w-48 truncate text-danger" data-testid="dock-error-reason">{plainDockErrorReason(sub)}</span>{/if}
         {#if daemon.hasUnreadAgentMessages(sub.id)}
           <span
             class="inline-block size-2 shrink-0 rounded-full bg-agent-msg"
@@ -88,13 +91,18 @@
     <div class="ml-auto flex items-center gap-1">
       <DropdownMenu.Root>
         <DropdownMenu.Trigger class="flex h-7 items-center gap-1 rounded-control px-2 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40" disabled={done.length === 0 || ui.dockPanel !== "threads"} aria-label="Done sub-threads ({done.length})">
-          <Icon name="checkCircle" size={13} />Done {done.length}<Icon name="chevronDown" size={12} />
+          {#if hasLeadAllDone}<TamStamp size={14} animate={false} interactive={false} />{:else}<Icon name="checkCircle" size={13} />{/if}Done {done.length}<Icon name="chevronDown" size={12} />
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
           <DropdownMenu.Content class="pop-surface z-50 min-w-56 p-1 text-xs" sideOffset={4}>
             {#each done as sub (sub.id)}
-              <DropdownMenu.Item class="cursor-default rounded-control px-2 py-1.5 data-highlighted:bg-active" onSelect={() => (ui.dockTab = sub.id)}>
-                @{sub.agent} — {sub.title}
+              <DropdownMenu.Item class="flex cursor-default items-center gap-1.5 rounded-control px-2 py-1.5 data-highlighted:bg-active" onSelect={() => (ui.dockTab = sub.id)}>
+                {#if isLeadAllDone(sub, all, daemon.state.completions)}
+                  <TamStamp size={16} animate={false} interactive={false} />
+                {:else}
+                  <span class="text-ok" aria-label={i18n.t("dock.status.done")} data-testid="dock-subagent-done">✓</span>
+                {/if}
+                <span class="truncate">{sub.workflowStage ? sub.title : `@${sub.agent}`}{!sub.workflowStage && sub.title ? ` — ${sub.title}` : ""}</span>
               </DropdownMenu.Item>
             {/each}
           </DropdownMenu.Content>

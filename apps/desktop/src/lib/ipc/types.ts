@@ -297,8 +297,42 @@ export interface ReviewItem {
   kind: "review"; id: string; workflowId: string; reviewKind: ReviewKind; version: string; at: number;
 }
 
+export type CompletionVerdict = "all_done" | "not_finished";
+
+export type CompletionNextAction = "rerun_tests" | "address_review" | "continue" | "answer_decision";
+
+export interface CompletionCheck {
+  id: string;
+  ok: boolean;
+  reason: string;
+}
+
+export interface CompletionAskedItem {
+  text: string;
+  done: boolean;
+}
+
+export interface CompletionNextStep {
+  label: string;
+  action: CompletionNextAction;
+}
+
+export interface RunCompletionItem {
+  kind: "completion";
+  id: string;
+  workflowId: string;
+  projectId: string | null;
+  verdict: CompletionVerdict;
+  checks: CompletionCheck[];
+  askedItems: CompletionAskedItem[];
+  summary: string;
+  nextStep: CompletionNextStep | null;
+  at: number;
+}
+
 export type OrcItem =
   | ReviewItem
+  | RunCompletionItem
   | { kind: "activity"; id: string; at: number; label: string; projectId: string; proposalId: string | null; details: string[]; runId: string | null }
   | MessageItem
   | DividerItem
@@ -323,6 +357,8 @@ export interface SubThreadLine {
 
 export interface SubThreadMeta {
   workflowId?: string;
+  parentThreadId?: string;
+  isLead?: boolean;
   failure?: { code: string; message: string; details: unknown };
   workflowStage?: boolean;
   id: string;
@@ -581,6 +617,8 @@ export interface DaemonSnapshot {
   actionCatalog?: ActionClassThreshold[];
   /** Audited dial changes, newest last. */
   policyHistory?: PolicyChange[];
+  /** Latest completion-check verdict per workflow id (`WORKFLOW.COMPLETION.CHECKED`). */
+  completions?: Record<string, RunCompletionItem>;
 }
 
 /** Command receipts are honest: the UI only reflects committed state from events. */

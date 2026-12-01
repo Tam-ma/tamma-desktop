@@ -13,13 +13,18 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
+  import { isCrossCompanyRecovery } from "../../usage/handoff";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
 
   const pending = $derived(daemon.pendingDecisions.length);
   const failovers = $derived(daemon.state.failover.length);
   const lastFailover = $derived(daemon.state.failover.at(-1) ?? null);
-  const recovered = $derived(lastFailover?.reason === "recovered");
+  const recovered = $derived(isCrossCompanyRecovery(lastFailover, daemon.state.accounts));
+  const accountName = (id: string) => {
+    const a = daemon.state.accounts.find((x) => x.id === id);
+    return a ? `${a.provider} ${a.account}`.trim() : id;
+  };
 
   type Health = "ok" | "connecting" | "offline";
   const health = $derived.by((): Health => {
@@ -138,8 +143,8 @@
     type="button"
     class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg"
     data-testid="failover-indicator"
-    aria-label={recovered && lastFailover ? i18n.t("status.recovered", { to: lastFailover.to }) : i18n.t("status.failovers", { count: failovers })}
-    title={recovered && lastFailover ? i18n.t("status.recovered", { to: lastFailover.to }) : i18n.t("status.failovers", { count: failovers })}
+    aria-label={recovered && lastFailover ? i18n.t("status.recovered", { to: accountName(lastFailover.to) }) : i18n.t("status.failovers", { count: failovers })}
+    title={recovered && lastFailover ? i18n.t("status.recovered", { to: accountName(lastFailover.to) }) : i18n.t("status.failovers", { count: failovers })}
     onclick={() => ui.openUsage("limits")}
   >
     <Icon name="swap" size={13} /><span class="font-mono tabular-nums">{failovers}</span>

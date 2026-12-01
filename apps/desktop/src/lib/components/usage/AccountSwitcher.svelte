@@ -15,7 +15,7 @@
   import type { AccountStatus, ProviderAccount } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
-  import { normalizeHandoff, switchKind, timeline, type HandoffSummary } from "../../usage/handoff";
+  import { isDifferentCompanySwitch, normalizeHandoff, switchKind, timeline, type HandoffSummary } from "../../usage/handoff";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
 
   let pinned = $state<string | null>(null);
@@ -93,7 +93,8 @@
   <h4 class="eyebrow mt-3 mb-1">{i18n.t("switcher.timeline")}</h4>
   <ol class="flex flex-col gap-1" data-testid="failover-timeline">
     {#each trail as f (f.id)}
-      {@const kind = switchKind(f.reason)}
+      {@const rawKind = switchKind(f.reason)}
+      {@const kind = rawKind === "recovered" && !isDifferentCompanySwitch(f.from, f.to, accounts) ? "automatic" : rawKind}
       <li class="flex items-center gap-2 text-xs" data-kind={kind}>
         <span class="w-11 font-mono text-2xs text-faint">{i18n.time(f.at)}</span>
         <span class="chip !h-5 text-2xs {kind === 'recovered' ? 'text-ok' : kind === 'manual' ? 'text-accent-2' : 'text-warn'}">{i18n.t(`switcher.kind.${kind}`)}</span>

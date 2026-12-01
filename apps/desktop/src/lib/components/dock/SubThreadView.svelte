@@ -5,8 +5,10 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import ReviewThread from "../review/ReviewThread.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import TamStamp from "../primitives/TamStamp.svelte";
   import type { SubThread } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { dockStatusLabel, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
   let { sub }: { sub: SubThread } = $props();
@@ -65,6 +67,7 @@
   });
 
   const review = $derived(daemon.state.threads[sub.projectId]?.find(item => item.kind === "review" && item.workflowId === sub.workflowId && item.reviewKind === reviewKind));
+  const leadAllDone = $derived(isLeadAllDone(sub, daemon.projectSubThreads, daemon.state.completions));
   const whoTone = { agent: "text-fg", user: "text-steer", tool: "text-muted font-mono" } as const;
 </script>
 
@@ -72,7 +75,19 @@
   <div class="flex h-8 shrink-0 items-center gap-2 px-4 text-xs text-muted">
     <span class="font-semibold text-fg">@{sub.agent}</span>
     <span class="min-w-0 truncate">{sub.title}</span>
-    <span class="ml-auto shrink-0">{sub.status === "waiting" ? "waiting on you" : sub.status === "running" ? "working" : sub.status}</span>
+    <span class="ml-auto flex shrink-0 items-center gap-1" data-testid="subthread-status">
+      {#if sub.status === "done"}
+        {#if leadAllDone}
+          <TamStamp size={18} />
+        {:else}
+          <span class="font-medium text-ok" aria-label={i18n.t("dock.status.done")} data-testid="dock-subagent-done">✓</span>
+        {/if}
+      {:else if sub.status === "error"}
+        <span class="max-w-64 truncate text-danger" data-testid="dock-error-reason">{plainDockErrorReason(sub)}</span>
+      {:else}
+        {dockStatusLabel(sub.status)}
+      {/if}
+    </span>
   </div>
   {#if sub.failure}
     <div class="px-4 py-2 text-xs" role="alert">

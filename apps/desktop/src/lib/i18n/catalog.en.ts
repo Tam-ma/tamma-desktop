@@ -354,9 +354,10 @@ export const en = {
   "switcher.state.standby": "standby",
   "switcher.state.exhausted": "exhausted",
   "switcher.state.cooldown": "cooling down",
-  "switcher.kind.manual": "manual",
-  "switcher.kind.automatic": "automatic",
-  "switcher.kind.recovered": "switched back",
+  "switcher.kind.manual": "Manual",
+  "switcher.kind.automatic": "Automatic",
+  "switcher.kind.recovered": "Switched back",
+  "switcher.sameCompanySwitch": "Switched account",
 
   "handoff.title": "Context handoff",
   "handoff.description": "What Tamma will hand to {target}. The original session IDs are kept private.",
@@ -629,6 +630,7 @@ export const en = {
   "tammaAi.run.status.running": "Running",
   "tammaAi.run.status.awaiting_children": "Waiting on sub-workflows",
   "tammaAi.run.status.completed": "Completed",
+  "tammaAi.run.status.done": "Done",
   "tammaAi.run.status.escalated": "Needs your input",
   "tammaAi.run.status.halted": "Stopped",
   "tammaAi.run.status.retired": "Workflow retired",
@@ -754,6 +756,23 @@ export const en = {
   "decision.confirmDestructive": "Confirm {label}?",
   "decision.confirmAction": "Confirm",
   "review.reviewerFallback": "Reviewer",
+
+  "stamp.done": "Done",
+  "completion.askedFor": "You asked for:",
+  "completion.notFinished": "Not finished: {reason}",
+  "completion.defaultReason": "Some items still need work.",
+  "completion.nextStepError": "Could not run the next step. Try again.",
+
+  "dock.status.working": "Working",
+  "dock.status.waiting": "Waiting on you",
+  "dock.status.error": "Error",
+  "dock.status.done": "Done",
+  "dock.error.fallback": "Step stopped with an error",
+
+  "message.status.queued": "Queued",
+  "message.status.delivered": "Delivered right away",
+  "message.status.timedOut": "Timed out",
+  "message.status.done": "Done",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -8,9 +8,11 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { plainDecisionTitle } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
+  import { formatStatusLabel } from "../../workflows/completion";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
   import AgentMessageRow from "./AgentMessageRow.svelte";
   import InterventionCard from "./InterventionCard.svelte";
+  import RunCompletionCard from "./RunCompletionCard.svelte";
 
   let { item }: { item: OrcItem } = $props();
 
@@ -24,7 +26,7 @@
       if (item.proposalId) await daemon.call({op:"orc_approve_start",project_id:item.projectId,proposal_id:item.proposalId});
       else if (item.runId) {
         const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]};
-        actionText = [run.status, ...run.stages.map(s => s.stage_id + " · " + s.state)].join("\n");
+        actionText = [formatStatusLabel(run.status), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
       }
     } catch (cause) { actionText = startFailureMessage(cause, "Could not confirm the result. Try again."); }
     finally { busy = false; }
@@ -33,6 +35,8 @@
 
 {#if item.kind === "review"}
   <div class="thread-col py-1"><ReviewThread workflowId={item.workflowId} kind={item.reviewKind} version={item.version} /></div>
+{:else if item.kind === "completion"}
+  <div class="thread-col py-1.5"><RunCompletionCard completion={item} /></div>
 {:else if item.kind === "activity"}
   <div class="thread-col py-1 text-xs text-muted">
     {item.label}

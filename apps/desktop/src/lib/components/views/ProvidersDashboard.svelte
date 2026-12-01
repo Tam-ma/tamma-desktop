@@ -6,17 +6,23 @@
 -->
 <script lang="ts">
   import { FAILOVER_REASON_LABEL, modelLabel } from "../../config/studio";
-  import type { AccountStatus, ProviderAccount } from "../../ipc/types";
+  import { i18n } from "../../i18n/i18n.svelte";
+  import type { AccountStatus, FailoverEntry, ProviderAccount } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { isCrossCompanyRecovery, isDifferentCompanySwitch } from "../../usage/handoff";
   import Icon from "../primitives/Icon.svelte";
   import Meter from "../primitives/Meter.svelte";
 
   const accounts = $derived(daemon.state.accounts);
   const trail = $derived(daemon.state.failover.slice().reverse());
-  const lastRecovery = $derived(trail.find((f) => f.reason === "recovered") ?? null);
+  const lastRecovery = $derived(trail.find((f) => isCrossCompanyRecovery(f, accounts)) ?? null);
   const autoReturn = $derived(daemon.state.config.switching.autoReturnOnRecovery);
   const threshold = $derived(daemon.state.config.switching.failoverAtPct);
+  const switchReasonLabel = (f: FailoverEntry) =>
+    f.reason === "recovered" && !isDifferentCompanySwitch(f.from, f.to, accounts)
+      ? i18n.t("switcher.sameCompanySwitch")
+      : FAILOVER_REASON_LABEL[f.reason];
 
   const STATUS: Record<AccountStatus, { label: string; cls: string }> = {
     active: { label: "Active", cls: "border-ok/40 bg-ok/10 text-ok" },
@@ -53,7 +59,7 @@
     <div class="card p-3" data-testid="recovery-indicator">
       <p class="eyebrow">Switch-back</p>
       {#if lastRecovery}
-        <p class="mt-1 flex items-center gap-1.5 text-sm text-ok"><Icon name="swap" size={14} />Back on {name(lastRecovery.to)} · {time(lastRecovery.at)}</p>
+        <p class="mt-1 flex items-center gap-1.5 text-sm text-ok"><Icon name="swap" size={14} />{i18n.t("status.recovered", { to: name(lastRecovery.to) })} · {time(lastRecovery.at)}</p>
         <p class="text-2xs text-muted">PROVIDER.QUOTA.RECOVERED</p>
       {:else}
         <p class="mt-1 text-sm text-muted">No recovery yet</p>
@@ -133,9 +139,9 @@
         <ol class="relative ml-1.5 space-y-3 border-l border-line pl-4">
           {#each trail as f (f.id)}
             <li class="relative text-xs">
-              <span class="absolute top-1 -left-[21px] size-2.5 rounded-full ring-2 ring-surface {f.reason === 'recovered' ? 'bg-ok' : f.reason === 'exhausted' ? 'bg-danger' : 'bg-warn'}"></span>
+              <span class="absolute top-1 -left-[21px] size-2.5 rounded-full ring-2 ring-surface {isCrossCompanyRecovery(f, accounts) ? 'bg-ok' : f.reason === 'exhausted' ? 'bg-danger' : 'bg-warn'}"></span>
               <p class="font-medium">{name(f.from)} <Icon name="arrowRight" size={11} class="inline text-muted" /> {name(f.to)}</p>
-              <p class="text-muted">{FAILOVER_REASON_LABEL[f.reason]}{f.task ? ` · ${f.task}` : ""} · {time(f.at)}</p>
+              <p class="text-muted">{switchReasonLabel(f)}{f.task ? ` · ${f.task}` : ""} · {time(f.at)}</p>
             </li>
           {/each}
         </ol>
