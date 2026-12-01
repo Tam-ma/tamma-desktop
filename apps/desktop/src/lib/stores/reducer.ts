@@ -69,6 +69,7 @@ export type Effect =
   | { type: "attention"; tab: RightTab }
   | { type: "quit_prompt"; count: number }
   | { type: "thread"; id: string }
+  | { type: "project-drop"; tokens: string[] }
   | { type: "menu"; action: MenuAction }
   | { type: "route"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { type: "notice"; level: "info" | "error"; message: string }
@@ -733,6 +734,9 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     case "shell.thread":
       effects.push({type: "thread", id: event.id});
       break;
+    case "shell.project_drop":
+      effects.push({ type: "project-drop", tokens: event.tokens });
+      return;
     case "shell.menu":
       effects.push({ type: "menu", action: event.action });
       return;

@@ -63,7 +63,7 @@ describe("Global views & interactive panes", () => {
     await renderShell();
     ui.openSettings();
     ui.setSettingsSection("git", "projects");
-    const add = await screen.findByRole("button", {name: "Add project…"});
+    const add = within(await screen.findByTestId("projects-settings")).getByRole("button", {name: "Add project…"});
     const warning = "Set your name and email for git first.";
     daemon.state.live = {state: "connected", daemon: null, reason: null};
     const call = daemon.call.bind(daemon);

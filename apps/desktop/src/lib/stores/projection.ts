@@ -288,7 +288,7 @@ function at(ev: StoredEvent): number {
   return Number.isNaN(t) ? Date.now() : t;
 }
 
-function ensureProject(state: DaemonState, id: string, name?: string | null): Project {
+export function ensureProject(state: DaemonState, id: string, name?: string | null): Project {
   let p = state.projects.find((x) => x.id === id);
   if (!p) {
     state.projects.push({

@@ -11,8 +11,10 @@ use crate::deep_link::{self, DeepLinkRoute};
 use crate::external::{self, ExternalTarget};
 use crate::lifecycle::{self, CloseBehavior, LifecycleEvent, LifecycleState};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 /// The single multiplexed host→UI event channel.
@@ -23,15 +25,17 @@ pub const EVENT_CHANNEL: &str = "tammad:events";
 pub enum MenuAction {
     Open,
     NewWorkflow,
+    AddProject,
     Settings,
     CheckUpdates,
     QuitUi,
 }
 
 impl MenuAction {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Open,
         Self::NewWorkflow,
+        Self::AddProject,
         Self::Settings,
         Self::CheckUpdates,
         Self::QuitUi,
@@ -40,6 +44,7 @@ impl MenuAction {
         match self {
             Self::Open => "open",
             Self::NewWorkflow => "new_workflow",
+            Self::AddProject => "add_project",
             Self::Settings => "settings",
             Self::CheckUpdates => "check_updates",
             Self::QuitUi => "quit_ui",
@@ -49,6 +54,7 @@ impl MenuAction {
         match self {
             Self::Open => "Open Tamma",
             Self::NewWorkflow => "New workflow",
+            Self::AddProject => "Add project…",
             Self::Settings => "Settings",
             Self::CheckUpdates => "Check for updates",
             Self::QuitUi => "Quit Tamma",
@@ -77,6 +83,8 @@ pub enum ShellEvent {
     QuitPrompt { count: i64 },
     #[serde(rename = "shell.thread")]
     Thread { id: String },
+    #[serde(rename = "shell.project_drop")]
+    ProjectDrop { tokens: Vec<String> },
     #[serde(rename = "shell.menu")]
     Menu { action: MenuAction },
 }
@@ -101,6 +109,7 @@ pub use tamma_core::experimental::parse_experimental_flags;
 #[derive(Debug, Default)]
 pub struct BridgeState {
     pub(crate) check_requested: std::sync::atomic::AtomicBool,
+    dropped_folders: Mutex<HashMap<String, (Instant, PathBuf)>>,
     lifecycle: Mutex<Option<LifecycleState>>,
     close_behavior: Mutex<CloseBehavior>,
     experimental: Vec<String>,
@@ -114,6 +123,31 @@ impl BridgeState {
             experimental,
             ..Self::default()
         }
+    }
+
+    // Only the native drop event can grant a folder. The webview receives one-use
+    // tokens, so it cannot substitute an arbitrary path for the native picker.
+    pub fn remember_drop(&self, paths: &[PathBuf]) -> Vec<String> {
+        let mut folders = self.dropped_folders.lock().unwrap();
+        let now = Instant::now();
+        folders.retain(|_, (added, _)| now.duration_since(*added) < Duration::from_secs(300));
+        paths
+            .iter()
+            .filter(|path| path.is_dir())
+            .map(|path| {
+                let token = uuid::Uuid::now_v7().to_string();
+                folders.insert(token.clone(), (now, path.clone()));
+                token
+            })
+            .collect()
+    }
+
+    pub fn take_dropped_folder(&self, token: &str) -> Option<PathBuf> {
+        self.dropped_folders
+            .lock()
+            .unwrap()
+            .remove(token)
+            .map(|(_, path)| path)
     }
 
     pub fn experimental(&self) -> &[String] {
@@ -445,12 +479,29 @@ mod tests {
     }
 
     #[test]
+    fn native_drop_only_grants_directories_once() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("readme");
+        std::fs::write(&file, "").unwrap();
+        let state = BridgeState::default();
+        assert!(state.remember_drop(std::slice::from_ref(&file)).is_empty());
+        let tokens = state.remember_drop(&[file, root.path().to_owned()]);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(
+            state.take_dropped_folder(&tokens[0]).as_deref(),
+            Some(root.path())
+        );
+        assert_eq!(state.take_dropped_folder(&tokens[0]), None);
+    }
+
+    #[test]
     fn quit_and_stop_labels_are_unambiguous() {
         assert_eq!(
             MenuAction::ALL.map(MenuAction::label),
             [
                 "Open Tamma",
                 "New workflow",
+                "Add project…",
                 "Settings",
                 "Check for updates",
                 "Quit Tamma"

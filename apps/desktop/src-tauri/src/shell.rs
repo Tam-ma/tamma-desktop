@@ -106,6 +106,18 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             &MenuItem::with_id(app, "quit_ui", "Quit Tamma", true, Some("Cmd+Q"))?,
         ],
     )?;
+    let file = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[&MenuItem::with_id(
+            app,
+            MenuAction::AddProject.id(),
+            MenuAction::AddProject.label(),
+            true,
+            Some("Cmd+O"),
+        )?],
+    )?;
     let edit = Submenu::with_items(
         app,
         "Edit",
@@ -120,7 +132,7 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             &PredefinedMenuItem::select_all(app, None)?,
         ],
     )?;
-    app.set_menu(Menu::with_items(app, &[&application, &edit])?)?;
+    app.set_menu(Menu::with_items(app, &[&application, &file, &edit])?)?;
     Ok(())
 }
 
@@ -187,6 +199,13 @@ pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, _c
 
 /// Intercept the native close button before the webview disappears.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+        let app = window.app_handle();
+        let tokens = app.state::<BridgeState>().remember_drop(paths);
+        if !tokens.is_empty() {
+            ipc::emit(app, &ShellEvent::ProjectDrop { tokens });
+        }
+    }
     if let WindowEvent::CloseRequested { api, .. } = event {
         let app = window.app_handle();
         let Some(state) = app.try_state::<BridgeState>() else {
