@@ -197,7 +197,7 @@ describe("Tamma AI workflow start UI", () => {
 
     // Disclosure names the Brain service URL and clarifies code stays local.
     expect(within(form).getByTestId("tamma-ai-send-confirm")).toHaveTextContent("https://brain.tamma.dev");
-    expect(within(form).getByTestId("tamma-ai-send-confirm")).toHaveTextContent(/source code/i);
+    expect(within(form).getByTestId("tamma-ai-send-confirm")).toHaveTextContent("Tamma AI does not receive your project files.");
 
     await userEvent.type(within(form).getByTestId("tamma-ai-title-input"), "Wire decision voting and AI runs");
     await userEvent.type(within(form).getByTestId("tamma-ai-summary-input"), "Connect Lawh RPCs and workflow start UI.");

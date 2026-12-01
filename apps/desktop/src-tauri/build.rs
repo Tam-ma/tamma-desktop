@@ -11,12 +11,14 @@ fn main() {
             "daemon_status",
             "validate_deep_link",
             "quit_ui",
+            "open_external",
             "open_externally",
             "set_close_behavior",
             "daemon_attach",
             "set_project_completed",
             "task_focus",
             "daemon_call",
+            "pick_account_folder",
         ]),
     ))
     .expect("failed to run tauri-build");

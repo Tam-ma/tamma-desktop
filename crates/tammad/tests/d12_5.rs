@@ -113,7 +113,7 @@ async fn every_size_hint_sequence_preserves_company_admission() {
     ] {
         c.call(
             "provider.account.register",
-            json!({"instance_id":id,"driver":driver,"models":["mini","max"]}),
+            json!({"instance_id":id,"driver":driver,"account_home":"isolated","models":["mini","max"]}),
         )
         .await
         .unwrap();

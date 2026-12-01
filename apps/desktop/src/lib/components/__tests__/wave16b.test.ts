@@ -1,7 +1,7 @@
 /**
  * Wave 16B against the demo daemon: one-click browser sign-in in the Tamma AI panel. "Sign in"
- * starts the device flow inside tammad, the panel shows the verification link (https only,
- * opened in a new tab with `noopener noreferrer`) and the user code, polls until approved,
+ * starts the device flow inside tammad, the panel opens the verification link in the system
+ * browser, shows a manual link and user code, polls until approved,
  * then shows the plan, Upgrade / Manage plan and Sign out. The op spy proves only a label or
  * login id ever leaves the WebView, and no device code / seat value / refresh value comes back.
  */
@@ -13,6 +13,7 @@ import { accountUrl, guidanceFor, normalizeBrainLogin, normalizeBrainStatus, saf
 import { i18n } from "../../i18n/i18n.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
+import App from "../../../App.svelte";
 import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
 
 function opsSent(spy: ReturnType<typeof vi.spyOn>): Record<string, unknown>[] {
@@ -76,6 +77,78 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
     vi.restoreAllMocks();
   });
 
+  it("opens Manage plan and a new-window link through the native browser command", async () => {
+    render(App, { props: { transport: new DemoTransport({ replyDelayMs: 0 }) } });
+    render(TammaAiPanel);
+    const manage = await screen.findByTestId("tamma-ai-manage-plan");
+    const spy = vi.spyOn(daemon, "request");
+    await userEvent.click(manage);
+    expect(spy).toHaveBeenCalledWith("open_external", { url: "https://desktop.tamma.dev/account" });
+    for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 }]) {
+      spy.mockClear();
+      const event = new MouseEvent("button" in init ? "auxclick" : "click", { ...init, bubbles: true, cancelable: true });
+      manage.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(spy).toHaveBeenCalledExactlyOnceWith("open_external", { url: "https://desktop.tamma.dev/account" });
+    }
+    spy.mockClear();
+    const rightClick = new MouseEvent("auxclick", { button: 2, bubbles: true, cancelable: true });
+    manage.dispatchEvent(rightClick);
+    expect(rightClick.defaultPrevented).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+
+    const anchor = document.createElement("a");
+    anchor.href = "https://github.com/login/device";
+    anchor.target = "_blank";
+    document.body.append(anchor);
+    try {
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+      anchor.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(spy).toHaveBeenCalledWith("open_external", { url: anchor.href });
+    } finally {
+      anchor.remove();
+    }
+  });
+
+  it("starts the device flow and opens the complete verification URL on one click", async () => {
+    render(TammaAiPanel);
+    await screen.findByTestId("tamma-ai-signed-in");
+    await tammaAi.signOut();
+    tammaAi.pollMs = 60_000;
+    const spy = vi.spyOn(daemon, "request");
+    await userEvent.click(screen.getByTestId("tamma-ai-sign-in"));
+    expect(opsSent(spy).map(op => op["op"])).toContain("brain_login_start");
+    expect(spy).toHaveBeenCalledWith("open_external", { url: "https://desktop.tamma.dev/device?user_code=TAMA-D3MO" });
+    expect(screen.getByTestId("tamma-ai-account")).toHaveTextContent("https://desktop.tamma.dev/device and enter this code");
+  });
+
+  it("displays and copies the full manual verification address without the prefilled code", async () => {
+    const user = userEvent.setup();
+    render(TammaAiPanel);
+    await screen.findByTestId("tamma-ai-signed-in");
+    await tammaAi.signOut();
+    const page = "https://portal.example:8443/device?tenant=acme";
+    const complete = page + "&user_code=AB-CD";
+    const pending = { login_id: "self-hosted", status: "pending", user_code: "AB-CD", verification_uri_complete: complete };
+    tammaAi.login = normalizeBrainLogin({ ...pending, verification_uri: page });
+    const account = screen.getByTestId("tamma-ai-account");
+    await waitFor(() => expect(account).toHaveTextContent(`Go to ${page} and enter this code`));
+    expect(account).not.toHaveTextContent(complete);
+    await user.click(screen.getByRole("button", { name: "Copy address" }));
+    expect(await navigator.clipboard.readText()).toBe(page);
+
+    tammaAi.login = normalizeBrainLogin(pending);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Copy address" })).toBeNull());
+    expect(account).not.toHaveTextContent(page);
+    expect(screen.getByTestId("tamma-ai-verify-link")).toHaveAttribute("href", complete);
+  });
+
+  it("uses the native broker for browser launches throughout the frontend", () => {
+    const sources = import.meta.glob<string>(["/src/**/*.{ts,svelte}", "!/src/**/*.test.ts"], { eager: true, query: "?raw", import: "default" });
+    expect(Object.entries(sources).filter(([, source]) => /\bwindow\s*\.\s*open\s*\(/.test(source)).map(([path]) => path)).toEqual([]);
+  });
+
   it("signs out, signs in through the browser flow and shows the plan", async () => {
     const spy = vi.spyOn(daemon, "request");
     render(TammaAiPanel);
@@ -90,13 +163,13 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "paid_tamma_ai"));
 
     await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in to Tamma Desktop" })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument());
     expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not signed in");
     expect(screen.getByTestId("tamma-ai-account")).toHaveTextContent("tamma ai login");
 
     // Slow the poller down so the pending state can be inspected deterministically.
     tammaAi.pollMs = 60_000;
-    await userEvent.click(screen.getByRole("button", { name: "Sign in to Tamma Desktop" }));
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-user-code")).toHaveTextContent("TAMA-D3MO"));
     const link = screen.getByTestId("tamma-ai-verify-link");
     expect(link).toHaveAttribute("href", "https://desktop.tamma.dev/device?user_code=TAMA-D3MO");
@@ -137,12 +210,12 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
     await waitFor(() => expect(screen.getByTestId("tamma-ai-signed-in")).toBeInTheDocument());
     await tammaAi.signOut();
     tammaAi.pollMs = 60_000;
-    await userEvent.click(screen.getByRole("button", { name: "Sign in to Tamma Desktop" }));
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-user-code")).toBeInTheDocument());
     await userEvent.click(screen.getByRole("button", { name: "Cancel sign-in" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-sign-in-result")).toHaveAttribute("data-status", "cancelled"));
     expect(screen.getByTestId("tamma-ai-sign-in-result")).toHaveTextContent("Sign-in cancelled.");
-    expect(screen.getByRole("button", { name: "Sign in to Tamma Desktop" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
   });
 
   it("renders the sign-in flow in Arabic (RTL)", async () => {

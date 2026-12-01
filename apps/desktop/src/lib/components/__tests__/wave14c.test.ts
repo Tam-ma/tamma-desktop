@@ -65,20 +65,20 @@ describe("Wave 14C Tamma AI panel", () => {
     render(TammaAiPanel);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "free_basic_local"));
     expect(screen.getByRole("radio", { name: "On this computer" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("Tamma plans and runs everything here with your own provider subscriptions");
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not connected (running on this computer)");
+    expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("Your coding tools plan the steps themselves. Free.");
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not in use. Planning on this computer.");
     expect(screen.getByTestId("tamma-ai-device")).toHaveTextContent("dev-demo0c0ffee");
     expect(screen.queryByTestId("tamma-ai-register")).toBeNull();
 
     await userEvent.click(screen.getByRole("radio", { name: "Tamma AI" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "paid_tamma_ai"));
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in · device not registered");
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in. Connect this computer to use Tamma AI.");
 
-    await userEvent.click(screen.getByRole("button", { name: "Register this device" }));
+    await userEvent.click(screen.getByRole("button", { name: "Connect this computer" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Yes"));
     expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to Tamma AI");
 
-    await userEvent.click(screen.getByRole("button", { name: "Revoke device" }));
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect this computer" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("No"));
 
     const allowed = new Set(["op", "tamma_ai_enabled", "label", "device_id"]);

@@ -691,6 +691,7 @@ export interface CommandMap {
   daemon_status: { args: NoArgs; result: DaemonStatus };
   validate_deep_link: { args: { url: string }; result: DaemonEvent };
   quit_ui: { args: { choice?: "quit" | "background" }; result: null };
+  open_external: { args: { url: string }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
   set_close_behavior: { args: { behavior: CloseBehavior }; result: CloseBehavior };
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
@@ -711,6 +712,7 @@ export const SHELL_COMMANDS = [
   "daemon_status",
   "validate_deep_link",
   "quit_ui",
+  "open_external",
   "open_externally",
   "set_close_behavior",
   "daemon_attach",

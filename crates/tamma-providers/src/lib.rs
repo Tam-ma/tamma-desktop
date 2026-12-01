@@ -26,9 +26,11 @@
 //!   cursor-paged events, steering, cancellation and interactive approvals (Wave 13D).
 //! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
 
+mod account_folder;
 pub mod approvals;
 pub mod chains;
 pub mod clock;
+mod codex_overlay;
 pub mod cost;
 pub mod credits;
 pub mod detect;

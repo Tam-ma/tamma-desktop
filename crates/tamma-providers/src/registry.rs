@@ -48,14 +48,7 @@ pub enum InstanceState {
     Removed,
 }
 
-/// Selects the credential directories used by the official CLI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountHome {
-    #[default]
-    System,
-    Isolated,
-}
+pub use tamma_core::protocol::AccountHome;
 
 /// One configured account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +134,7 @@ pub struct InstanceSpec {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceUpdateSpec {
+    pub account_home: Option<AccountHome>,
     pub instance_id: String,
     #[serde(default)]
     pub expected_generation: Option<u64>,
@@ -370,6 +364,13 @@ impl Registry {
         }
         let inst = self.live_mut(&spec.instance_id)?;
         let mut changed = false;
+        if let Some(home) = spec.account_home {
+            if home != inst.account_home {
+                inst.account_home = home;
+                inst.credential_generation += 1;
+                changed = true;
+            }
+        }
         if let Some(name) = spec.display_name {
             let trimmed = name.trim().to_owned();
             if inst.display_name != trimmed {
@@ -552,6 +553,7 @@ mod tests {
         let updated = r
             .update(InstanceUpdateSpec {
                 instance_id: "claude-work".into(),
+                account_home: None,
                 expected_generation: Some(1),
                 display_name: Some("Claude Work".into()),
                 enabled: Some(false),

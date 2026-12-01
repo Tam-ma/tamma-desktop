@@ -54,11 +54,18 @@ const ISOLATION_VARS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GEMINI_HOME",
+    "CURSOR_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "GOOSE_PATH_ROOT",
+    "KIMI_CODE_HOME",
+    "KIMI_SHARE_DIR",
+    "QWEN_HOME",
     "PATH",
 ];
 
 /// Exact names that inject code, leak sockets or carry ambient credentials.
 const FORBIDDEN_EXACT: &[&str] = &[
+    "AGY_ACP_FORCE_FILE_STORAGE",
     "NODE_OPTIONS",
     "NODE_PATH",
     "PYTHONPATH",
@@ -204,7 +211,6 @@ impl LaunchEnv {
         secret: Option<&str>,
     ) -> LaunchEnv {
         let mut vars = BTreeMap::new();
-        let system = instance.account_home == crate::registry::AccountHome::System;
         for (k, v) in ambient {
             let ku = upper(k);
             let account_session = matches!(
@@ -218,30 +224,34 @@ impl LaunchEnv {
                     | "DBUS_SESSION_BUS_ADDRESS"
             );
             let account_path = ISOLATION_VARS.contains(&ku.as_str())
-                && (!["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME"].contains(&ku.as_str())
+                && (![
+                    "CLAUDE_CONFIG_DIR",
+                    "CODEX_HOME",
+                    "GEMINI_HOME",
+                    "CURSOR_CONFIG_DIR",
+                    "PI_CODING_AGENT_DIR",
+                    "GOOSE_PATH_ROOT",
+                    "KIMI_CODE_HOME",
+                    "KIMI_SHARE_DIR",
+                    "QWEN_HOME",
+                ]
+                .contains(&ku.as_str())
                     || Some(ku.as_str()) == instance.driver.profile_env_var());
-            if (BASE_ALLOWLIST.contains(&ku.as_str())
-                || system && (account_path || account_session))
+            if (BASE_ALLOWLIST.contains(&ku.as_str()) || account_path || account_session)
                 && !v.contains('\0')
             {
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
                 vars.insert(ku, v.clone());
             }
         }
-        if !system {
+        if instance.account_home == crate::registry::AccountHome::Isolated {
             let p = |path: &std::path::Path| path.to_string_lossy().into_owned();
-            vars.insert("HOME".into(), p(&profile.home));
-            vars.insert("XDG_CONFIG_HOME".into(), p(&profile.config));
-            vars.insert("XDG_DATA_HOME".into(), p(&profile.data));
-            vars.insert("XDG_CACHE_HOME".into(), p(&profile.cache));
-            vars.insert("XDG_STATE_HOME".into(), p(&profile.state));
-            vars.insert("TMPDIR".into(), p(&profile.tmp));
-            if cfg!(windows) {
-                vars.insert("USERPROFILE".into(), p(&profile.home));
-                vars.insert("APPDATA".into(), p(&profile.config));
-                vars.insert("LOCALAPPDATA".into(), p(&profile.data));
-                vars.insert("TEMP".into(), p(&profile.tmp));
-                vars.insert("TMP".into(), p(&profile.tmp));
+            // OpenCode stores its authentication under XDG_DATA_HOME.
+            if instance.driver == crate::ids::DriverKind::OpenCode {
+                vars.insert("XDG_CONFIG_HOME".into(), p(&profile.config));
+                vars.insert("XDG_DATA_HOME".into(), p(&profile.data));
+                vars.insert("XDG_CACHE_HOME".into(), p(&profile.cache));
+                vars.insert("XDG_STATE_HOME".into(), p(&profile.state));
             }
             if let (Some(var), Some(dir)) =
                 (instance.driver.profile_env_var(), &profile.driver_home)
@@ -249,11 +259,26 @@ impl LaunchEnv {
                 vars.insert(var.into(), p(dir));
             }
         }
+        if let (crate::registry::AccountHome::Custom(path), Some(var)) =
+            (&instance.account_home, instance.driver.profile_env_var())
+        {
+            vars.insert(var.into(), path.to_string_lossy().into_owned());
+        }
+        if instance.driver == crate::ids::DriverKind::Antigravity
+            && instance.account_home != crate::registry::AccountHome::System
+        {
+            vars.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
+        }
         for (k, v) in &instance.env {
             // Defense in depth: overrides were validated at registration.
             if !is_forbidden_override(k) {
                 vars.insert(k.clone(), v.clone());
             }
+        }
+        if instance.account_home != crate::registry::AccountHome::System
+            && matches!(&instance.driver, crate::ids::DriverKind::AcpRegistry(id) if id == "goose")
+        {
+            vars.insert("GOOSE_DISABLE_KEYRING".into(), "1".into());
         }
         let mut secret_keys = Vec::new();
         if let (Some(secret), Some(var)) = (secret, instance.driver.api_key_env_var()) {
@@ -331,7 +356,7 @@ mod tests {
             .values()
             .all(|v| !v.contains("canary") && !v.contains("evil")));
         let env = LaunchEnv::build(&inst, &profile, &canaries(), None);
-        assert_eq!(env.get("USER"), None);
+        assert_eq!(env.get("USER"), Some("local-user"));
         let vars = env.vars();
         for (k, v) in vars {
             assert!(!v.contains("canary"), "{k} leaked a canary");
@@ -348,7 +373,7 @@ mod tests {
         ] {
             assert!(!vars.contains_key(k), "{k} must be stripped");
         }
-        assert_eq!(env.get("HOME").unwrap(), profile.home.to_string_lossy());
+        assert_eq!(env.get("HOME"), Some("/real/home"));
         assert_eq!(
             env.get("CLAUDE_CONFIG_DIR").unwrap(),
             profile.driver_home.as_ref().unwrap().to_string_lossy()

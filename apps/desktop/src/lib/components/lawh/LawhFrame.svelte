@@ -9,12 +9,12 @@
   lightbox, open externally — always render OUTSIDE the frame.
 -->
 <script lang="ts">
+  import { openExternal } from "../../shell/open-external";
   import { untrack } from "svelte";
   import { AlertDialog, Dialog } from "bits-ui";
   import { CLOSED, ContentBridge, applyFrameAttributes, assertSandbox, onKey, openAt, renderMode, zoomBy, type BridgeRequest, type LightboxState, type MediaItem, type OutlineEntry } from "@tamma/lawh-viewer";
   import { i18n } from "../../i18n/i18n.svelte";
   import { contentOrigin, lawhLang, lawhMode, mediaUrl, planFrame } from "../../lawh/frame";
-  import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
@@ -103,7 +103,7 @@
     const href = pendingLink;
     if (!href) return;
     try {
-      await daemon.request("open_externally", { target: { kind: "url", url: href } });
+      await openExternal(href);
       pendingLink = null;
     } catch (e) {
       linkError = e instanceof Error ? e.message : String(e);

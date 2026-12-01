@@ -6,6 +6,8 @@
   device codes, and triggers status re-verification on exit.
 -->
 <script lang="ts">
+  import { openExternal } from "../../../shell/open-external";
+  import { i18n } from "../../../i18n/i18n.svelte";
   import { onDestroy, onMount } from "svelte";
   import { arr, decodeB64, obj } from "../../../ipc/daemon-ops";
   import { daemon } from "../../../stores/daemon.svelte";
@@ -230,10 +232,9 @@
   async function openSignInLink(): Promise<void> {
     if (!verificationUrl) return;
     try {
-      await daemon.request("open_externally", { target: { kind: "url", url: verificationUrl } });
+      await openExternal(verificationUrl);
     } catch {
-      // Fallback for plain browser environments.
-      window.open(verificationUrl, "_blank", "noopener,noreferrer");
+      error = i18n.t("external.failed");
     }
   }
 

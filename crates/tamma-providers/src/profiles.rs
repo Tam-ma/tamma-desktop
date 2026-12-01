@@ -38,6 +38,13 @@ pub struct InstanceProfile {
     pub driver_home: Option<PathBuf>,
 }
 
+pub(crate) fn validate_secret(secret: &str) -> Result<(), HubError> {
+    if secret.is_empty() || secret.len() > 16 * 1024 {
+        return Err(HubError::invalid("credential must be 1-16384 bytes"));
+    }
+    Ok(())
+}
+
 fn secure_dir(path: &Path) -> Result<(), HubError> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -76,7 +83,12 @@ impl ProfileLayout {
             state: root.join("xdg").join("state"),
             tmp: root.join("tmp"),
             secrets: root.join("secrets"),
-            driver_home: driver.profile_env_var().map(|_| root.join("driver-home")),
+            driver_home: match driver {
+                // Keep the locations these tools previously used under the private HOME.
+                DriverKind::Cursor => Some(root.join("home/.cursor")),
+                DriverKind::Pi => Some(root.join("home/.pi/agent")),
+                _ => driver.profile_env_var().map(|_| root.join("driver-home")),
+            },
             root,
         }
     }
@@ -121,9 +133,7 @@ impl ProfileLayout {
         generation: u64,
         secret: &str,
     ) -> Result<CredentialRef, HubError> {
-        if secret.is_empty() || secret.len() > 16 * 1024 {
-            return Err(HubError::invalid("credential must be 1-16384 bytes"));
-        }
+        validate_secret(secret)?;
         let dir = self.instance_dir(id).join("secrets");
         secure_dir(&dir)?;
         let path = self.secret_path(id, generation);
