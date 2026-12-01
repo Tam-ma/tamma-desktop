@@ -5,6 +5,9 @@
   CLI's own login flow in an interactive terminal. Never asks for API keys.
 -->
 <script lang="ts">
+  import AccountFolder from "./AccountFolder.svelte";
+  import type { AccountHome } from "../../../ipc/daemon-ops";
+  import { untrack } from "svelte";
   import { Dialog } from "bits-ui";
   import { daemon } from "../../../stores/daemon.svelte";
   import Icon from "../../primitives/Icon.svelte";
@@ -42,11 +45,13 @@
 
   let {
     open = $bindable(false),
+    initialDriver,
     existingIds,
     daemonOffline = false,
     onCreated,
   }: {
     open?: boolean;
+    initialDriver?: ProviderDriverKind | undefined;
     existingIds: ReadonlySet<string>;
     daemonOffline?: boolean;
     onCreated: (instance: ProviderInstance, detection: ProviderDetection | null) => void;
@@ -59,7 +64,7 @@
   let probingAll = $state(false);
   let probingBinary = $state(false);
   let probeResult = $state<ProviderDetection | null>(null);
-  let separateAccount = $state(false);
+  let accountHome = $state<AccountHome>("system");
   let creating = $state(false);
   let error = $state<string | null>(null);
   let createdInstance = $state<ProviderInstance | null>(null);
@@ -75,7 +80,9 @@
     createdInstance ? null : validateInstanceId(resolvedInstanceId, existingIds),
   );
   const activeDetection = $derived(
-    probeResult && probeResult.driver === selectedDriver
+    createdInstance
+      ? providerSettingsStore.detectionsByInstance[createdInstance.instanceId]
+      : probeResult && probeResult.driver === selectedDriver
       ? probeResult
       : providerSettingsStore.detectionsByDriver[selectedDriver],
   );
@@ -89,10 +96,14 @@
       : null,
   ]);
 
+  function resetFolder(driver: ProviderDriverKind) {
+    accountHome = providerSettingsStore.instances.some(i => getDriverMeta(i.driver)?.driverKind === driver) ? "isolated" : "system";
+  }
+
   function resetWizard(): void {
     step = 0;
-    separateAccount = false;
-    selectedDriver = "claudeAgent";
+    selectedDriver = initialDriver ?? "claudeAgent";
+    resetFolder(selectedDriver);
     showMore = false;
     drafts = {};
     probeResult = null;
@@ -142,7 +153,7 @@
 
   $effect(() => {
     if (open) {
-      resetWizard();
+      untrack(resetWizard);
       void probeAll();
     }
   });
@@ -193,7 +204,7 @@
         op: {
           op: "provider_account_register",
           instance_id: cleanId,
-          account_home: separateAccount ? "isolated" : "system",
+          account_home: accountHome,
           driver: selectedDriver,
           display_name: displayName,
           billing: "subscription",
@@ -294,6 +305,7 @@
                     : 'border-line bg-bg/40 hover:border-border hover:bg-hover'}"
                   onclick={() => {
                     selectedDriver = item.driverKind;
+                    resetFolder(item.driverKind);
                     error = null;
                   }}
                 >
@@ -349,6 +361,7 @@
                           : 'border-line bg-bg/40 hover:border-border hover:bg-hover'}"
                         onclick={() => {
                           selectedDriver = item.driverKind;
+                    resetFolder(item.driverKind);
                           error = null;
                         }}
                       >
@@ -377,9 +390,7 @@
               </div>
             {/if}
 
-            <p class="text-xs text-faint">
-              <label><input type="checkbox" bind:checked={separateAccount} /> Add another account with a separate sign-in</label>
-            </p>
+
           </div>
         {:else if step === 1}
           <div class="flex flex-col gap-4" data-testid="wizard-panel-setup">
@@ -433,6 +444,8 @@
                 />
               </label>
             </div>
+
+            <AccountFolder bind:home={accountHome} custom={!!selectedMeta.profileEnvVar} />
 
             <!-- Identity -->
             <div class="flex flex-wrap items-end gap-3">
@@ -510,7 +523,7 @@
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            disabled={creating || daemonOffline || instanceIdError !== null}
+            disabled={creating || daemonOffline || instanceIdError !== null || (typeof accountHome === "object" && !accountHome.custom.trim())}
             data-testid="wizard-create-btn"
             onclick={() => void createInstance()}
           >

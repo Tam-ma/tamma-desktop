@@ -1,3 +1,4 @@
+export type AccountHome = "system" | "isolated" | { custom: string };
 /**
  * `daemon_call`: the closed set of typed tammad read/act operations (mirrors
  * `src-tauri/src/daemon_ops.rs`). Each op is pinned host-side to exactly one
@@ -56,7 +57,7 @@ export type DaemonOp =
   | { op: "provider_account_list"; include_removed?: boolean }
   | {
       op: "provider_account_register";
-      account_home?: "system" | "isolated";
+      account_home?: AccountHome;
       instance_id: string;
       driver: string;
       display_name?: string;
@@ -72,6 +73,7 @@ export type DaemonOp =
     }
   | {
       op: "provider_account_update";
+      account_home?: AccountHome;
       instance_id: string;
       expected_generation?: number;
       display_name?: string;

@@ -170,7 +170,7 @@ fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
 pub fn antigravity_launch_env(
     ctx: &DriverContext,
 ) -> Result<BTreeMap<String, String>, ProviderError> {
-    if ctx.instance.account_home == crate::registry::AccountHome::System {
+    if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
         return Ok(ctx.env.vars().clone());
     }
     let gemini_home = ctx

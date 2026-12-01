@@ -676,12 +676,12 @@ async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     .await;
     register(
         &mut c,
-        json!({"instance_id": "claude-personal", "driver": "claude"}),
+        json!({"instance_id": "claude-personal", "driver": "claude", "account_home": {"custom": home.dir.path().canonicalize().unwrap().join(".claude-work")}}),
     )
     .await;
     register(
         &mut c,
-        json!({"instance_id":"claude-third", "driver":"claude"}),
+        json!({"instance_id":"claude-third", "driver":"claude", "account_home":"isolated"}),
     )
     .await;
     c.call(

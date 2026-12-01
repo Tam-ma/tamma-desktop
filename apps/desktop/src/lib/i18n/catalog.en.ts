@@ -6,6 +6,15 @@
  * decision / escalation / error, which always speak.
  */
 export const en = {
+  "provider.folder": "Account folder",
+  "provider.folderSummary": "Account folder: {folder}",
+  "provider.system": "Normal sign-in",
+  "provider.isolated": "Separate account (Tamma keeps its own folder)",
+  "provider.custom": "Use an existing folder…",
+  "provider.path": "Folder path",
+  "provider.browse": "Browse…",
+  "provider.saveFolder": "Save folder",
+  "provider.another": "Add another {tool} account",
   "routing.applied": "Settings saved.",
   "routing.reverted": "Previous settings restored.",
   "routing.preferences": "Configuration",

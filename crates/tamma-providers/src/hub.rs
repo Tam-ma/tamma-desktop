@@ -1293,43 +1293,6 @@ impl HubState {
     }
 }
 
-/// Redacted instance view returned over RPC.
-fn instance_view(inst: &ProviderInstance) -> Value {
-    let credential = match &inst.credential {
-        None => json!({"source": "harness_login"}),
-        Some(CredentialBinding::Vault { reference }) => {
-            json!({"source": "vault", "backend": reference.backend, "generation": reference.generation})
-        }
-        Some(CredentialBinding::AmbientEnv { var }) => json!({"source": "env", "var": var}),
-    };
-    json!({
-        "instance_id": inst.instance_id,
-        "driver": inst.driver.wire(),
-        "provider": inst.driver.display_provider(),
-        "vendor": inst.driver.vendor(),
-        "family": inst.driver.family(),
-        "display_name": inst.display_name,
-        "account": inst.account_label,
-        "plan": inst.plan,
-        "billing": inst.billing,
-        "accent_color": inst.accent_color,
-        "enabled": inst.enabled,
-        "state": inst.state,
-        "models": inst.models,
-        "custom_models": inst.custom_models,
-        "config": inst.config,
-        "env_keys": inst.env.keys().collect::<Vec<_>>(),
-        "credential": credential,
-        "account_home": inst.account_home,
-        "plan_limits": inst.plan_limits,
-        "config_generation": inst.config_generation,
-        "credential_generation": inst.credential_generation,
-        "created_at_ms": inst.created_at_ms,
-        "removed_at_ms": inst.removed_at_ms,
-        "pending_cleanup": inst.pending_cleanup,
-    })
-}
-
 /// The provider coordinator.
 pub struct ProviderHub {
     pub decisions: Arc<dyn tamma_decide::DecisionEngine>,
@@ -1455,6 +1418,44 @@ impl ProviderHub {
         self.clock.now_ms()
     }
 
+    /// Redacted instance view returned over RPC.
+    fn instance_view(&self, inst: &ProviderInstance) -> Value {
+        let credential = match &inst.credential {
+            None => json!({"source": "harness_login"}),
+            Some(CredentialBinding::Vault { reference }) => {
+                json!({"source": "vault", "backend": reference.backend, "generation": reference.generation})
+            }
+            Some(CredentialBinding::AmbientEnv { var }) => json!({"source": "env", "var": var}),
+        };
+        json!({
+            "instance_id": inst.instance_id,
+            "driver": inst.driver.wire(),
+            "provider": inst.driver.display_provider(),
+            "vendor": inst.driver.vendor(),
+            "family": inst.driver.family(),
+            "display_name": inst.display_name,
+            "account": inst.account_label,
+            "plan": inst.plan,
+            "billing": inst.billing,
+            "accent_color": inst.accent_color,
+            "enabled": inst.enabled,
+            "state": inst.state,
+            "models": inst.models,
+            "custom_models": inst.custom_models,
+            "config": inst.config,
+            "env_keys": inst.env.keys().collect::<Vec<_>>(),
+            "credential": credential,
+            "account_home": inst.account_home,
+            "account_folder": crate::account_folder::AccountFolders { layout: &self.layout, ambient: &self.ambient_vars() }.display(&inst.account_home, &inst.driver, &inst.instance_id),
+            "plan_limits": inst.plan_limits,
+            "config_generation": inst.config_generation,
+            "credential_generation": inst.credential_generation,
+            "created_at_ms": inst.created_at_ms,
+            "removed_at_ms": inst.removed_at_ms,
+            "pending_cleanup": inst.pending_cleanup,
+        })
+    }
+
     fn ambient_vars(&self) -> Vec<(String, String)> {
         match &self.ambient {
             AmbientEnv::Process => std::env::vars_os()
@@ -1466,6 +1467,14 @@ impl ProviderHub {
 
     /// Builds the verified driver context (isolated profile, restricted env, resolved secret).
     fn context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        if let crate::registry::AccountHome::Custom(path) = &inst.account_home {
+            crate::account_folder::check_custom_path(path)?;
+            if !path.is_dir() {
+                return Err(HubError::invalid(
+                    "The selected account folder is unavailable",
+                ));
+            }
+        }
         let profile = self.layout.ensure(&inst.instance_id, &inst.driver)?;
         let ambient = self.ambient_vars();
         let secret = match &inst.credential {
@@ -1548,8 +1557,19 @@ impl ProviderHub {
     pub fn register(&self, spec: RegisterSpec) -> Result<Value, HubError> {
         let now = self.now();
         let mut inner = self.lock();
-        let (instance_spec, credential) = spec.split();
+        let (mut instance_spec, credential) = spec.split();
         let mut registry = inner.state.registry.clone();
+        let ambient = self.ambient_vars();
+        let folders = crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &ambient,
+        };
+        folders.validate(
+            &mut instance_spec.account_home,
+            &crate::ids::DriverKind::parse(&instance_spec.driver)?,
+            &ProviderInstanceId::parse(&instance_spec.instance_id)?,
+            &registry,
+        )?;
         let mut inst = registry.create(instance_spec, now)?.clone();
         self.layout.ensure(&inst.instance_id, &inst.driver)?;
         if let Some(c) = &credential {
@@ -1565,7 +1585,7 @@ impl ProviderHub {
             UsageState::new(inst.credential_generation),
         );
         self.save(&inner)?;
-        let view = instance_view(&inst);
+        let view = self.instance_view(&inst);
         let events = vec![
             ProviderEvent::new(
                 ev::ACCOUNT_REGISTERED,
@@ -1610,7 +1630,7 @@ impl ProviderHub {
             .list(include_removed)
             .into_iter()
             .map(|i| {
-                let mut v = instance_view(i);
+                let mut v = self.instance_view(i);
                 if let Some(o) = v.as_object_mut() {
                     o.insert("status".into(), json!(inner.state.account_status(i, now)));
                 }
@@ -1643,7 +1663,7 @@ impl ProviderHub {
             json!({"provider_instance_id": inst.instance_id, "status": "removed", "accountId": inst.instance_id, "configGeneration": inst.config_generation, "tombstone": true, "pendingCleanup": inst.pending_cleanup}),
         )
         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
-        Ok(instance_view(&inst))
+        Ok(self.instance_view(&inst))
     }
 
     fn fence_instance(inner: &mut Inner, id: &str) -> Vec<String> {
@@ -1708,7 +1728,7 @@ impl ProviderHub {
             .tag(ev::TAG_INSTANCE, updated.instance_id.as_str()),
             inner.state.account_event(ev::QUOTA_UPDATED, &updated, now, json!({})),
         ]);
-        Ok(instance_view(&updated))
+        Ok(self.instance_view(&updated))
     }
 
     /// Signs one account out: close admission, fence its attempts, clear credentials and the
@@ -1753,7 +1773,7 @@ impl ProviderHub {
             inner.state.account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
         ]);
         cleaned?;
-        Ok(instance_view(&inst))
+        Ok(self.instance_view(&inst))
     }
 
     /// `provider.account.status`: registry view, usage, quiet health and capabilities.
@@ -1773,7 +1793,7 @@ impl ProviderHub {
         let now = self.now();
         let usage = self.usage_view(&inner.state, &inst, now);
         Ok(json!({
-            "account": instance_view(&inst),
+            "account": self.instance_view(&inst),
             "status": inner.state.account_status(&inst, now),
             "usage": usage,
             "health": health,
@@ -3344,10 +3364,30 @@ impl ProviderHub {
 
     /// `provider.account.update`: edits mutable instance settings (`display_name`, `enabled`,
     /// `accent_color`, `binary`, `models`) with CAS on `expected_generation`.
-    pub fn update(&self, spec: InstanceUpdateSpec) -> Result<Value, HubError> {
+    pub fn update(&self, mut spec: InstanceUpdateSpec) -> Result<Value, HubError> {
         let now = self.now();
         let mut inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(&spec.instance_id, spec.expected_generation)?;
+        let old = inner.state.registry.live(&spec.instance_id)?;
+        let old_generation = old.credential_generation;
+        if let Some(home) = &mut spec.account_home {
+            crate::account_folder::AccountFolders {
+                layout: &self.layout,
+                ambient: &self.ambient_vars(),
+            }
+            .validate(home, &old.driver, &old.instance_id, &inner.state.registry)?;
+        }
         let inst = inner.state.registry.update(spec)?.clone();
+        if old_generation != inst.credential_generation {
+            Self::fence_instance(&mut inner, inst.instance_id.as_str());
+            inner.state.usage.insert(
+                inst.instance_id.fold_key(),
+                UsageState::new(inst.credential_generation),
+            );
+        }
         self.save(&inner)?;
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
@@ -3368,7 +3408,7 @@ impl ProviderHub {
                 .state
                 .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
         ]);
-        let mut view = instance_view(&inst);
+        let mut view = self.instance_view(&inst);
         if let Some(o) = view.as_object_mut() {
             o.insert("status".into(), json!(status));
         }

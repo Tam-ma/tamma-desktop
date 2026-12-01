@@ -204,7 +204,7 @@ impl LaunchEnv {
         secret: Option<&str>,
     ) -> LaunchEnv {
         let mut vars = BTreeMap::new();
-        let system = instance.account_home == crate::registry::AccountHome::System;
+        let system = instance.account_home != crate::registry::AccountHome::Isolated;
         for (k, v) in ambient {
             let ku = upper(k);
             let account_session = matches!(
@@ -248,6 +248,11 @@ impl LaunchEnv {
             {
                 vars.insert(var.into(), p(dir));
             }
+        }
+        if let (crate::registry::AccountHome::Custom(path), Some(var)) =
+            (&instance.account_home, instance.driver.profile_env_var())
+        {
+            vars.insert(var.into(), path.to_string_lossy().into_owned());
         }
         for (k, v) in &instance.env {
             // Defense in depth: overrides were validated at registration.

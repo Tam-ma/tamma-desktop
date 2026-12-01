@@ -4,6 +4,9 @@
   CLI subscriptions only — no API-key fields or credential-vault controls.
 -->
 <script lang="ts">
+  import AccountFolder from "./AccountFolder.svelte";
+  import type { AccountHome } from "../../../ipc/daemon-ops";
+  import { t } from "../../../i18n/i18n.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
@@ -32,6 +35,7 @@
     onUpdateDisplayName,
     onUpdateAccentColor,
     onUpdateBinaryPath,
+    onUpdateFolder,
     onRefreshDetection,
     onRefreshModels,
     onModelPrefsChange,
@@ -50,6 +54,7 @@
     onUpdateDisplayName: (displayName: string) => Promise<void>;
     onUpdateAccentColor: (accentColor: string) => Promise<void>;
     onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
+    onUpdateFolder?: (home: AccountHome) => Promise<void>;
     onRefreshDetection: () => Promise<void>;
     onRefreshModels: () => Promise<void>;
     onModelPrefsChange: (patch: Partial<InstanceModelPrefs>) => void;
@@ -59,6 +64,7 @@
 
   let displayNameDraft = $state("");
   let binaryPathDraft = $state("");
+  let folderDraft = $state<AccountHome>("system");
   let confirmRemove = $state(false);
   let busy = $state<string | null>(null);
   let sectionError = $state<string | null>(null);
@@ -75,11 +81,24 @@
   );
 
   $effect(() => {
+    folderDraft = instance.accountHome ?? "system";
     displayNameDraft = instance.displayName;
     binaryPathDraft = instance.binaryPath ?? "";
     confirmRemove = false;
     sectionError = null;
   });
+
+  async function saveFolder() {
+    busy = "folder";
+    sectionError = null;
+    try {
+      await onUpdateFolder?.(folderDraft);
+    } catch (e) {
+      sectionError = String(e);
+    } finally {
+      busy = null;
+    }
+  }
 
   async function commitDisplayName(): Promise<void> {
     const trimmed = displayNameDraft.trim();
@@ -350,6 +369,15 @@
 
     <!-- Sign in section -->
     <div class="p-4">
+      {#if onUpdateFolder && meta}
+        <div class="mb-3">
+          <AccountFolder bind:home={folderDraft} custom={!!meta.profileEnvVar} />
+          {#if JSON.stringify(folderDraft) !== JSON.stringify(instance.accountHome ?? "system")}
+            <button type="button" class="btn btn-sm mt-2" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{t("provider.saveFolder")}</button>
+          {/if}
+        </div>
+      {/if}
+      {#key instance.accountFolder ?? JSON.stringify(instance.accountHome)}
       <ProviderAuthenticationSection
         {instance}
         {detection}
@@ -357,6 +385,7 @@
         {onRefreshDetection}
         {onSignedOut}
       />
+      {/key}
     </div>
 
     <!-- Runtime / Binary path -->

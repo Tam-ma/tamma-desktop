@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pick-account-folder"
+description = "Enables the pick_account_folder command without any pre-configured scope."
+commands.allow = ["pick_account_folder"]
+
+[[permission]]
+identifier = "deny-pick-account-folder"
+description = "Denies the pick_account_folder command without any pre-configured scope."
+commands.deny = ["pick_account_folder"]

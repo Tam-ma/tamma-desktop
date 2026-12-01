@@ -7,7 +7,7 @@ import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.sv
 
 interface FakeDaemonInstance {
   instance_id: string;
-  account_home?: string;
+  account_home?: unknown;
   driver: string;
   display_name: string;
   enabled: boolean;
@@ -74,7 +74,7 @@ describe("ProvidersSettingsPanel", () => {
         case "provider_account_register": {
           const created: FakeDaemonInstance = {
             instance_id: String(op["instance_id"]),
-            account_home: String(op["account_home"]),
+            account_home: op["account_home"],
             driver: String(op["driver"]),
             display_name: String(op["display_name"] ?? op["instance_id"]),
             enabled: op["enabled"] !== false,
@@ -95,6 +95,7 @@ describe("ProvidersSettingsPanel", () => {
           const cur = daemonInstances[idx]!;
           const next: FakeDaemonInstance = {
             ...cur,
+            account_home: op["account_home"] ?? cur.account_home,
             models: Array.isArray(op["models"]) ? op["models"] as string[] : cur.models,
             display_name: typeof op["display_name"] === "string" ? op["display_name"] : cur.display_name,
             enabled: typeof op["enabled"] === "boolean" ? op["enabled"] : cur.enabled,
@@ -233,10 +234,14 @@ describe("ProvidersSettingsPanel", () => {
     expect(screen.getByText("Uses your normal Claude Code sign-in")).toBeInTheDocument();
 
     // Add a second Claude instance (multiple instances of the same driver).
-    await userEvent.click(screen.getByTestId("list-add-provider-btn"));
+    await userEvent.click(screen.getByRole("button", {name: "Add another Claude Code account"}));
     const dialog2 = await screen.findByTestId("add-provider-dialog");
-    await userEvent.click(within(dialog2).getByRole("checkbox", { name: /separate sign-in/i }));
     await userEvent.click(within(dialog2).getByTestId("wizard-next-btn"));
+    const folder = within(dialog2).getByRole("combobox", {name: "Account folder"});
+    expect(folder).toHaveValue("isolated");
+    expect(within(folder).getAllByRole("option")).toHaveLength(3);
+    await userEvent.selectOptions(folder, "custom");
+    await userEvent.type(within(dialog2).getByRole("textbox", {name: "Folder path"}), "~/.claude-work");
     const nameInput2 = within(dialog2).getByTestId("wizard-display-name");
     await userEvent.clear(nameInput2);
     await userEvent.type(nameInput2, "Claude Personal");
@@ -248,7 +253,18 @@ describe("ProvidersSettingsPanel", () => {
     expect(await screen.findByTestId("provider-list-item-claude-personal")).toBeInTheDocument();
     expect(screen.getByTestId("provider-list-item-claude-work")).toBeInTheDocument();
 
-    expect(within(screen.getByTestId("provider-editor-claude-personal")).getByText("Separate account")).toBeInTheDocument();
+    expect(within(screen.getByTestId("provider-editor-claude-personal")).getByText("Account folder: ~/.claude-work")).toBeInTheDocument();
+
+    const editor = within(screen.getByTestId("provider-editor-claude-personal"));
+    const path = editor.getByRole("textbox", {name: "Folder path"});
+    await userEvent.clear(path);
+    await userEvent.type(path, "~/.claude-second");
+    await userEvent.click(editor.getByRole("button", {name: "Save folder"}));
+    expect(await editor.findByText("Account folder: ~/.claude-second")).toBeInTheDocument();
+    expect(daemonCalls).toContainEqual(expect.objectContaining({
+      op: "provider_account_update", instance_id: "claude-personal",
+      account_home: {custom: "~/.claude-second"},
+    }));
 
     // Persisted under localStorage without secrets.
     const saved = JSON.parse(localStorage.getItem(PROVIDERS_STORAGE_KEY) ?? "{}");
