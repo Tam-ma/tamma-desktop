@@ -6258,17 +6258,57 @@ mod account_reuse_tests {
         dir: &std::path::Path,
         factory: Arc<crate::drivers::ScriptedFactory>,
     ) -> Arc<ProviderHub> {
+        open_hub(dir, factory, Arc::new(|_| {}))
+    }
+
+    /// Like [`hub_with`], with each account model refresh reported to the returned receiver by
+    /// instance id, so a test can [`wait_for_refresh`].
+    fn hub_reporting_refreshes(
+        dir: &std::path::Path,
+        factory: Arc<crate::drivers::ScriptedFactory>,
+    ) -> (Arc<ProviderHub>, std::sync::mpsc::Receiver<String>) {
+        let (refreshed, done) = std::sync::mpsc::channel();
+        let hub = open_hub(
+            dir,
+            factory,
+            Arc::new(move |e| {
+                if e.event_type == ev::ACCOUNT_MODELS_REFRESHED {
+                    if let Some(id) = e.payload["provider_instance_id"].as_str() {
+                        let _ = refreshed.send(id.to_owned());
+                    }
+                }
+            }),
+        );
+        (hub, done)
+    }
+
+    fn open_hub(
+        dir: &std::path::Path,
+        factory: Arc<crate::drivers::ScriptedFactory>,
+        sink: EventSink,
+    ) -> Arc<ProviderHub> {
         let mut config = HubConfig::new(dir.join("providers"));
         config.factory = factory;
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), dir.display().to_string())]);
         Arc::new(
             ProviderHub::open(
                 config,
-                Arc::new(|_| {}),
+                sink,
                 tamma_core::agent_pids::AgentPidRegistry::new(),
             )
             .unwrap(),
         )
+    }
+
+    /// Waits for the model refresh that adding `id` starts in the background. That refresh's
+    /// driver call would otherwise take "the next call" a test scripts, and its result would
+    /// land on the account while the test asserts on it.
+    fn wait_for_refresh(done: &std::sync::mpsc::Receiver<String>, id: &str) {
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap(),
+            id
+        );
     }
 
     fn add(hub: &Arc<ProviderHub>, id: &str) {
@@ -6390,11 +6430,16 @@ mod account_reuse_tests {
     #[test]
     fn a_failed_refresh_never_marks_a_new_account() {
         let dir = tempfile::tempdir().unwrap();
-        let hub = hub(dir.path());
+        let factory = crate::drivers::ScriptedFactory::new();
+        // Each new account's own refresh succeeds; only the stale failure must not mark it.
+        factory.account("claude").set_models(Ok(vec!["m".into()]));
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory);
         add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
         let old = snapshot(&hub, "claude");
         hub.remove("claude", None).unwrap();
         add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
         hub.note_discovery_failure("claude", old.credential_generation, &old.instance_nonce);
         assert_eq!(snapshot(&hub, "claude").discovery_error, None);
         let new = snapshot(&hub, "claude");
@@ -6436,8 +6481,9 @@ mod account_reuse_tests {
     fn a_credit_used_by_a_removed_account_never_lands_on_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
         let factory = crate::drivers::ScriptedFactory::new();
-        let hub = hub_with(dir.path(), factory.clone());
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
         add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
         factory.account("claude").set_credits(&["c1"]);
         {
             let inst = snapshot(&hub, "claude");
@@ -6471,8 +6517,9 @@ mod account_reuse_tests {
     fn try_again_of_a_removed_account_never_touches_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
         let factory = crate::drivers::ScriptedFactory::new();
-        let hub = hub_with(dir.path(), factory.clone());
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
         add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
         // The quiet usage read turns out unsupported, so the check falls through to the step
         // that stamps the account.
         factory
