@@ -676,10 +676,7 @@ pub fn is_governance_command(command: &str) -> bool {
                 | "brain"
         )
     });
-    if (has_tamma_word || has_interpreter) && has_gov_keyword {
-        return true;
-    }
-    false
+    (has_tamma_word || has_interpreter) && has_gov_keyword
 }
 
 #[derive(Clone, Copy)]

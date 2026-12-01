@@ -46,7 +46,7 @@ pub(crate) fn client_pid(pipe: &NamedPipeServer) -> Option<u32> {
     let mut pid: u32 = 0;
     // SAFETY: `pipe` owns a valid, connected Named Pipe handle for the duration of this call,
     // and `&mut pid` is a valid writable pointer to a `u32`.
-    let ok = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) };
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) };
     (ok != 0 && pid != 0).then_some(pid)
 }
 
