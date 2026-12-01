@@ -8,6 +8,7 @@
   import AccountFolder from "./AccountFolder.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { t } from "../../../i18n/i18n.svelte";
+  import AccountLimits from "../../usage/AccountLimits.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
@@ -458,6 +459,7 @@
     <!-- Models -->
     <div class="flex flex-col gap-2 p-4">
       <p class="text-xs font-medium text-fg">Models</p>
+      <AccountLimits id={instance.instanceId} disabled={daemonOffline || detection?.authState === "required"} />
       <ProviderModelsSection
         instanceId={instance.instanceId}
         driver={instance.driver}

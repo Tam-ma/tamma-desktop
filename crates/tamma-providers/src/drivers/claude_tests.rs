@@ -941,3 +941,28 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
         "only the allowlisted tool reaches the operator"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn usage_probe_sends_only_a_usage_control_request() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("claude");
+    std::fs::write(&binary, r#"#!/bin/sh
+if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit; fi
+read -r frame
+case "$frame" in
+  *'"type":"user"'*) exit 2 ;;
+  *'"subtype":"get_usage"'*'"type":"control_request"'*) ;;
+  *) exit 3 ;;
+esac
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"usage","response":{"session":{},"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":12,"resets_at":"2026-07-18T14:39:00Z"},"seven_day":{"utilization":45,"resets_at":"2026-07-22T09:00:00Z"}}}}}'
+"#).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_dir, ctx) = context(json!({"binary":binary}));
+    let result = ClaudeDriver::new().probe_usage(&ctx).unwrap();
+    assert_eq!(result.windows.len(), 2);
+    assert_eq!(result.windows[0].used_percent, 12.0);
+    assert_eq!(result.windows[1].id, "weekly");
+    assert_eq!(result.windows[1].resets_at_ms, Some(1784710800000));
+}

@@ -9,7 +9,8 @@
   (DESKTOP-VISUAL-SYSTEM §6).
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { usage } from "./lib/stores/usage.svelte";
+  import { onMount, untrack } from "svelte";
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
   import { openExternal } from "./lib/shell/open-external";
   import { wireEffects } from "./lib/app-effects";
@@ -54,6 +55,10 @@
 
   $effect(() => {
     if (daemon.isLive) return daemon.watchApprovals();
+  });
+
+  $effect(() => {
+    if (daemon.isLive) return untrack(() => usage.startChecks());
   });
 
   onMount(() => {

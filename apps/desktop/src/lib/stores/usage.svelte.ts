@@ -63,6 +63,10 @@ export class UsageStore {
   accounts: LimitAccount[] = $derived.by(() => this.snapshot ?? this.daemon.state.accounts.map(fromProjected));
   pools: ProviderPool[] = $derived.by(() => poolLimits(this.accounts));
 
+  private reading: Promise<void> | null = null;
+  private inFlight = new Map<string, Promise<void>>();
+  checking = $state<Record<string, boolean>>({});
+  failures = $state<Record<string, string>>({});
   private lastAttempt = 0;
   private readonly daemon: DaemonStore;
   private readonly storage: Storage | null;
@@ -77,10 +81,15 @@ export class UsageStore {
 
   /** Check limits; automatic checks are throttled, explicit ones are not. */
   async refresh(opts: { force?: boolean } = {}): Promise<void> {
+    if (this.reading) return this.reading;
     const now = this.now();
     if (!opts.force && now - this.lastAttempt < AUTO_CHECK_MS) return;
-    if (this.loading) return;
     this.lastAttempt = now;
+    this.reading = this.readSnapshot().finally(() => { this.reading = null; });
+    return this.reading;
+  }
+
+  private async readSnapshot(): Promise<void> {
     this.loading = true;
     this.error = null;
     try {
@@ -98,6 +107,46 @@ export class UsageStore {
     } finally {
       this.loading = false;
     }
+  }
+
+  async checkAccount(id: string): Promise<void> {
+    const pending = this.inFlight.get(id);
+    if (pending) return pending;
+    this.checking[id] = true;
+    delete this.failures[id];
+    const work = this.daemon.request("daemon_call", { op: { op: "quota_probe", instance_id: id } })
+      .then((result) => {
+        const response = result as {usage?: unknown; account?: unknown};
+        const [updated] = normalizeQuotaSnapshot({accounts: [response.usage ?? response.account]});
+        if (updated) {
+          const accounts = this.snapshot ?? this.accounts;
+          this.snapshot = accounts.some((a) => a.id === id)
+            ? accounts.map((a) => a.id === id ? updated : a)
+            : [...accounts, updated];
+        }
+      })
+      .catch((error: unknown) => { this.failures[id] = error instanceof Error ? error.message : String(error); })
+      .finally(() => { this.inFlight.delete(id); delete this.checking[id]; });
+    this.inFlight.set(id, work);
+    return work;
+  }
+
+  async checkAll(): Promise<void> {
+    await this.refresh({force: true});
+    await Promise.all(this.accounts.filter((a) => a.checkEnabled !== false).map((a) => this.checkAccount(a.id)));
+  }
+
+  /** Read immediately on connection and then every five to ten minutes while connected. */
+  startChecks(): () => void {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      if (stopped) return;
+      void this.checkAll();
+      timer = setTimeout(tick, AUTO_CHECK_MS * (1 + Math.random()));
+    };
+    tick();
+    return () => { stopped = true; clearTimeout(timer); };
   }
 
   /** Banked reset credit → `provider.quota.redeem` (idempotent command id host-side). */

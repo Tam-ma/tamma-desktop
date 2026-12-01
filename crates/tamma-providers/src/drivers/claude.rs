@@ -1039,6 +1039,43 @@ impl ClaudeDriver {
     }
 }
 
+fn read_usage(peer: &mut Peer) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+    let failure = || {
+        ProviderError::new(
+            ErrorKind::Unavailable,
+            "Claude Code could not read account limits",
+        )
+    };
+    if !peer.send(
+        &json!({"type":"control_request","request_id":"usage","request":{"subtype":"get_usage","skip_behaviors":true}}),
+    ) {
+        return Err(failure());
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        let line = peer
+            .lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| failure())?;
+        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if frame["type"] != "control_response"
+            || frame.pointer("/response/request_id") != Some(&json!("usage"))
+        {
+            continue;
+        }
+        if frame.pointer("/response/subtype") != Some(&json!("success")) {
+            return Err(failure());
+        }
+        return crate::probers::claude_usage_snapshot(
+            &frame["response"]["response"],
+            crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+        );
+    }
+    Err(failure())
+}
+
 impl ProviderDriver for ClaudeDriver {
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         // Stable CLI aliases resolve through the signed-in account on each turn.
@@ -1047,6 +1084,7 @@ impl ProviderDriver for ClaudeDriver {
 
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::CliStructured);
+        c.usage_probe = true;
         c.structured_turns = true;
         c.streaming = true;
         c.native_resume = true;
@@ -1094,27 +1132,35 @@ impl ProviderDriver for ClaudeDriver {
         report
     }
 
-    /// Quiet probe: Claude Code exposes no quota query outside a session, so this only runs
-    /// the official `claude auth status` check (no session, no turn, no spend). A signed-out
-    /// profile reports `AuthExpired`; otherwise — including binaries without the status
-    /// command — it reports `Unsupported`, so Tier 2 (streamed rate-limit events) and Tier 3
-    /// (plan limits) keep the account visible instead of blanking it.
+    /// Ask the CLI for the same subscription windows as its usage view. No user frame.
     fn probe_usage(
         &self,
         ctx: &DriverContext,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
         if let Some((program, args)) = crate::setup::official_status_command(ctx) {
-            let status = crate::setup::run_status_command(ctx, &program, &args);
-            if status.state == crate::setup::AuthState::Required {
+            if crate::setup::run_status_command(ctx, &program, &args).state
+                == crate::setup::AuthState::Required
+            {
                 return Err(ProviderError::new(
                     ErrorKind::AuthExpired,
-                    "Claude Code reports this profile is signed out",
+                    "Sign in to Claude Code to check limits",
                 ));
             }
         }
-        Err(ProviderError::unsupported(
-            "Claude Code has no quiet quota query; streamed rate-limit events and plan limits stay active",
-        ))
+        let args = [
+            "-p",
+            "--input-format=stream-json",
+            "--output-format=stream-json",
+            "--verbose",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+        ]
+        .map(String::from);
+        let mut peer = spawn_peer(&Self::claude_program(&ctx.instance), &args, ctx)?;
+        let result = read_usage(&mut peer);
+        peer.close_stdin();
+        peer.process.kill();
+        result
     }
 
     fn run_turn(

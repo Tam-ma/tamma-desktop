@@ -174,6 +174,7 @@ struct HubState {
 
 #[derive(Debug)]
 struct Inner {
+    probing: std::collections::BTreeSet<String>,
     state: HubState,
     attempts: AttemptCoordinator,
     pending_model_hints: BTreeMap<String, model_size::Hint>,
@@ -1382,6 +1383,7 @@ impl ProviderHub {
         let hub = ProviderHub {
             decisions: Arc::new(tamma_decide::RulesEngine),
             inner: Mutex::new(Inner {
+                probing: Default::default(),
                 state,
                 attempts: AttemptCoordinator::default(),
                 pending_model_hints: BTreeMap::new(),
@@ -1849,7 +1851,8 @@ impl ProviderHub {
             "instance_id": inst.instance_id,
             "status": st.account_status(inst, now),
             "credential_generation": u.credential_generation,
-            "checked_at_ms": u.last_checked_ms,
+            "check_enabled": inst.enabled && inst.state == InstanceState::Active,
+            "checked_at_ms": u.last_checked_ms.max(u.passive_observed_ms),
             "last_success_ms": u.last_success_ms,
             "stale": u.stale,
             "unavailable": u.unavailable,
@@ -1888,21 +1891,26 @@ impl ProviderHub {
     /// recovery switches idle fallback workflows back at this safe boundary.
     pub fn probe(&self, id: &str) -> Result<Value, HubError> {
         let (inst, ctx) = {
-            let inner = self.lock();
+            let mut inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
             let ctx = self.context(&inst)?;
+            if inst.state != InstanceState::Active
+                || !inner.probing.insert(inst.instance_id.fold_key())
+            {
+                return Ok(json!({"usage":self.usage_view(&inner.state, &inst, self.now())}));
+            }
             (inst, ctx)
         };
         let result = self.factory.driver(&inst).probe_usage(&ctx);
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;
-        let Ok(current) = inner.state.registry.live(id).cloned() else {
-            return Err(HubError::not_found(format!(
-                "unknown provider instance `{id}`"
-            )));
-        };
+        inner.probing.remove(&inst.instance_id.fold_key());
+        let current = inner.state.registry.live(id)?.clone();
         let gen = inst.credential_generation;
+        if gen != current.credential_generation || current.state != InstanceState::Active {
+            return Ok(json!({"usage":self.usage_view(&inner.state, &current, now)}));
+        }
         let mut events = Vec::new();
         let mut apply = None;
         let mut recovered = false;
@@ -1929,8 +1937,13 @@ impl ProviderHub {
                 recovered = effects.recovered;
             }
             Err(e) => match e.kind {
-                ErrorKind::Unsupported => inner.state.usage_mut(&current).probe_unsupported(),
+                ErrorKind::Unsupported => {
+                    let usage = inner.state.usage_mut(&current);
+                    usage.last_checked_ms = Some(now);
+                    usage.probe_unsupported();
+                }
                 ErrorKind::AuthExpired => {
+                    inner.state.usage_mut(&current).last_checked_ms = Some(now);
                     inner.state.usage_mut(&current).auth_required();
                     if let Ok(i) = inner.state.registry.live_mut(id) {
                         i.state = InstanceState::AuthRequired;
