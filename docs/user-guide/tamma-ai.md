@@ -10,7 +10,7 @@ Open **Settings → Tamma AI account**:
 
 1. Choose **Tamma AI**.
 2. Sign in with an account that includes the feature.
-3. Register this computer.
+3. Connect this computer.
 4. Enter the workflow, title, and any optional summary or labels, then confirm what will be sent.
 
 You can refresh or cancel a run from the same page.
