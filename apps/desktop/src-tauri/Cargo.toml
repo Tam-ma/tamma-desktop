@@ -54,6 +54,13 @@ tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros",
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tauri = { version = "~2.12", features = ["test"] }
 
+# Leaner dev/test builds: line tables only for our crates, no debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true

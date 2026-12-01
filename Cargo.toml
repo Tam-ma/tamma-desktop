@@ -96,6 +96,13 @@ todo = "warn"
 unwrap_used = "warn"
 
 # Argon2id (recovery backups) is unusably slow unoptimized; keep test builds fast.
+# Leaner dev/test builds: line tables only for our crates, no debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.dev.package.argon2]
 opt-level = 3
 
