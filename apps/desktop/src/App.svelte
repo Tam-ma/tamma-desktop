@@ -58,7 +58,7 @@
   });
 
   $effect(() => {
-    if (daemon.isLive) return untrack(() => usage.startChecks());
+    if (daemon.isLive && daemon.state.lifecycle === "ready") return untrack(() => usage.startChecks());
   });
 
   onMount(() => {

@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync } from "svelte";
+import { usage } from "../../stores/usage.svelte";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { isMacPlatform } from "../../keybindings";
@@ -25,6 +27,30 @@ describe("Locked 4-zone shell", () => {
     ui.zen = false;
   });
   afterEach(() => cleanup());
+
+  it("pauses limit checks when the native window hides and resumes them when reopened", async () => {
+    vi.useFakeTimers();
+    const stop = vi.fn();
+    const start = vi.spyOn(usage, "startChecks").mockReturnValue(stop);
+    try {
+      render(App, { props: { transport: new DemoTransport({ replyDelayMs: 0 }) } });
+      await vi.advanceTimersByTimeAsync(0);
+      daemon.connection.phase = "connected";
+      daemon.state.live = {state: "connected", daemon: null, reason: null};
+      daemon.state.lifecycle = "ready";
+      flushSync();
+      expect(start).toHaveBeenCalledTimes(1);
+      daemon.state.lifecycle = "background";
+      flushSync();
+      expect(stop).toHaveBeenCalledTimes(1);
+      daemon.state.lifecycle = "ready";
+      flushSync();
+      expect(start).toHaveBeenCalledTimes(2);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
 
   it("renders left nav, center orc canvas with dock, and keeps the right pane collapsed", async () => {
     await renderShell();

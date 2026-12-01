@@ -137,3 +137,24 @@ it.each([true, false])("uses explicit unsupported status with passive windows or
   expect(Boolean(screen.queryByText("This tool doesn't report its limits"))).toBe(unsupported);
   if (unsupported) expect(screen.getByText(/Weekly · 60% left/)).toBeInTheDocument();
 });
+
+it("skips an interval when the previous automatic batch is still running", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const slow = pending<object>();
+  let reads = 0;
+  const store = usageStore((op) => {
+    if (op.op === "quota_snapshot") {
+      reads++;
+      return {accounts: [account("slow", 1)]};
+    }
+    return op.op === "quota_probe" ? slow.promise : {};
+  });
+  const stop = store.startChecks();
+  await vi.advanceTimersByTimeAsync(AUTO_CHECK_MS * 2);
+  expect(reads).toBe(1);
+  slow.resolve({usage: account("slow", 2)});
+  await vi.advanceTimersByTimeAsync(AUTO_CHECK_MS);
+  expect(reads).toBe(2);
+  stop();
+});

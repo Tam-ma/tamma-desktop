@@ -197,10 +197,14 @@ export class UsageStore {
   /** Read immediately on connection and then every five to ten minutes while connected. */
   startChecks(): () => void {
     let stopped = false;
+    let running = false;
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
       if (stopped) return;
-      void this.checkAll();
+      if (!running) {
+        running = true;
+        void this.checkAll().finally(() => { running = false; });
+      }
       timer = setTimeout(tick, AUTO_CHECK_MS * (1 + Math.random()));
     };
     tick();
