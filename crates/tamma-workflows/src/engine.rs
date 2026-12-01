@@ -70,6 +70,9 @@ pub enum StageDef {
         plan_stage: String,
         test_spec_stage: String,
     },
+    Cloud {
+        playbook: String,
+    },
     /// A governed external effect.
     Effect {
         stage_id: String,
@@ -80,6 +83,7 @@ pub enum StageDef {
 impl StageDef {
     pub fn id(&self) -> &str {
         match self {
+            StageDef::Cloud { playbook } => playbook,
             StageDef::Lifecycle { spec, .. } => &spec.stage_id,
             StageDef::Implement { stage_id, .. } | StageDef::Effect { stage_id, .. } => stage_id,
         }
@@ -93,6 +97,7 @@ impl StageDef {
     /// The governing action key.
     pub fn action_key(&self) -> String {
         match self {
+            StageDef::Cloud { .. } => "platform-task:workflow.control".into(),
             StageDef::Lifecycle { spec, .. } => spec.document_type.action_key(),
             StageDef::Implement { .. } => "agent-action:implement-task".into(),
             StageDef::Effect { action_key, .. } => action_key.clone(),
@@ -101,6 +106,7 @@ impl StageDef {
 
     fn agent(&self) -> &str {
         match self {
+            StageDef::Cloud { .. } => "Tamma AI",
             StageDef::Lifecycle { spec, .. } => &spec.role,
             StageDef::Implement { .. } => "implementer",
             StageDef::Effect { .. } => "forge",
@@ -230,6 +236,19 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
 }
 
 pub fn definition(id: &str) -> Option<WorkflowDefinition> {
+    if let Some(playbook @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) =
+        id.strip_prefix("tamma-ai.")
+    {
+        return Some(WorkflowDefinition {
+            id: id.into(),
+            version: 1,
+            title: playbook.into(),
+            description: String::new(),
+            stages: vec![StageDef::Cloud {
+                playbook: playbook.into(),
+            }],
+        });
+    }
     catalog().into_iter().find(|d| d.id == id)
 }
 
@@ -720,7 +739,7 @@ impl Workflows {
                     };
                     json!({
                         "stage_id": s.id(),
-                        "kind": match s { StageDef::Lifecycle { .. } => "lifecycle", StageDef::Implement { .. } => "implement", StageDef::Effect { .. } => "effect" },
+                        "kind": match s { StageDef::Cloud { .. } => "cloud", StageDef::Lifecycle { .. } => "lifecycle", StageDef::Implement { .. } => "implement", StageDef::Effect { .. } => "effect" },
                         "action_key": s.action_key(),
                         "state": state,
                         "failure": if state == "error" { wf.escalation.as_ref() } else { None },
@@ -1281,6 +1300,7 @@ impl Workflows {
             })?;
         }
         let step = match &stage {
+            StageDef::Cloud { playbook } => self.drive_cloud(wf, playbook)?,
             StageDef::Lifecycle { spec, review_of } => {
                 let mut spec = (**spec).clone();
                 if let Some(src) = review_of {
@@ -1534,6 +1554,46 @@ impl Workflows {
             inputs,
             brief_extra: extra,
         })
+    }
+
+    fn drive_cloud(&self, wf: &WorkflowRow, playbook: &str) -> Result<Step> {
+        let cloud = self
+            .cloud
+            .get()
+            .ok_or_else(|| WorkflowError::invalid("Tamma AI unavailable"))?;
+        let id = match wf.outputs.get(playbook).and_then(|v| v["run_id"].as_str()) {
+            Some(id) => id.to_owned(),
+            None => {
+                let id = cloud.start(wf, playbook)?;
+                self.save_stage_state(&wf.workflow_id, playbook, &json!({"run_id":id}))?;
+                id
+            }
+        };
+        loop {
+            let active =
+                self.read(|c| Ok(load_workflow(c, &wf.workflow_id)?.status == "running"))?;
+            if !active {
+                cloud.cancel(&id)?;
+                return Ok(Step::Done {
+                    capture: None,
+                    document_id: None,
+                    output: None,
+                });
+            }
+            match cloud.status(&id)?.as_str() {
+                "completed" => {
+                    return Ok(Step::Done {
+                        capture: None,
+                        document_id: None,
+                        output: None,
+                    })
+                }
+                "running" | "awaiting_children" => {
+                    std::thread::sleep(std::time::Duration::from_millis(250))
+                }
+                status => return Err(WorkflowError::conflict(format!("Tamma AI: {status}"))),
+            }
+        }
     }
 
     fn save_stage_state(&self, workflow_id: &str, stage_id: &str, state: &Value) -> Result<()> {

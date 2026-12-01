@@ -98,6 +98,7 @@ struct State {
     fan_in_verified: bool,
     orc_calls: u32,
     receipts: Vec<Value>,
+    request_bodies: Vec<Value>,
 }
 
 /// Running mock server.
@@ -192,6 +193,14 @@ impl MockBrain {
 
     pub fn orc_calls(&self) -> u32 {
         self.state.lock().map(|s| s.orc_calls).unwrap_or(0)
+    }
+
+    /// Workflow API JSON bodies, excluding authentication headers.
+    pub fn request_bodies(&self) -> Vec<Value> {
+        self.state
+            .lock()
+            .map(|s| s.request_bodies.clone())
+            .unwrap_or_default()
     }
 
     /// Every step receipt received (as JSON), for shape assertions.
@@ -332,6 +341,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         Ok(v) => v,
         Err(_) => return err(400, ErrorCode::BadRequest, "malformed json"),
     };
+    st.request_bodies.push(body.clone());
     let proof = req.headers.get(DPOP_HEADER).cloned().unwrap_or_default();
     let register_key = if req.path == "/v1/devices/register" {
         let raw = body["public_key"]

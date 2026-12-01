@@ -378,6 +378,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.brain = open_brain(&config, &server_state).await;
+    if let (Some(wf), Some(service)) = (&server_state.workflows, &server_state.brain) {
+        wf.set_cloud_planner(Arc::new(crate::brain_exec::ChatPlanner {
+            service: service.clone(),
+            hub: server_state.providers.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        }));
+    }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     server_state.workspace_roots = config
         .workspace_roots

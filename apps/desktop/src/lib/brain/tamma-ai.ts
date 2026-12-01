@@ -30,6 +30,7 @@ export type SeatTier = "free" | "pro" | "team" | "enterprise";
 export interface BrainStatus {
   mode: BrainMode;
   enabled: boolean;
+  workflowConsent: boolean;
   brainUrl: string;
   deviceId: string;
   thumbprint: string;
@@ -174,6 +175,7 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
   return {
     mode: enabled ? "paid_tamma_ai" : "free_basic_local",
     enabled,
+    workflowConsent: b(o["workflow_consent"]),
     brainUrl: s(o["brain_url"]),
     deviceId: s(o["device_id"]),
     thumbprint: s(o["key_thumbprint"]),

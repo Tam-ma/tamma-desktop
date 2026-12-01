@@ -54,13 +54,14 @@ impl ExactCallExecutor for Recorder {
                     artifacts: vec![Artifact {
                         kind: DocumentKind::Plan,
                         bytes: Zeroizing::new(ctx.directive.compiled_brief.as_bytes().to_vec()),
-                        summary: "plan drafted".into(),
+                        summary: format!("provider output: {MARKER}"),
                     }],
-                    provider: ctx.selection.map(|s| s.provider.clone()),
+                    provider: Some(format!("provider diagnostic: {MARKER}")),
                     ..Default::default()
                 }
             }
             ExactCall::VerifyGate { .. } => CallOutcome {
+                note: Some(format!("command stderr: {MARKER}")),
                 tests_passed: Some(true),
                 lint_passed: Some(true),
                 ..Default::default()
@@ -222,8 +223,10 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     assert_eq!(mock.count("/v1/workflows/next-step"), 4);
 
     // Receipts are compact: digests and flags, never the brief or artifact bytes.
-    for r in mock.receipts() {
-        assert!(!r.to_string().contains(MARKER), "{r}");
+    for body in mock.request_bodies() {
+        assert!(!body.to_string().contains(MARKER), "executor text escaped");
+        assert!(body.get("budget").is_none());
+        assert!(body["issue"].get("language").is_none());
     }
     let first = &mock.receipts()[0];
     assert_eq!(first["status"], "succeeded");
@@ -530,4 +533,29 @@ fn a_session_bound_to_one_origin_is_invisible_to_another() {
     store.save("https://brain.example.test", "a.b.c").unwrap();
     assert!(store.load("https://brain.example.test").unwrap().is_some());
     assert!(store.load("http://127.0.0.1:9").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(Recorder::default());
+    let service = paid(dir.path(), &mock, fixture, exec.clone()).await;
+    let before = mock.request_count();
+    assert_eq!(service.status().unwrap()["workflow_consent"], false);
+    service
+        .run_from_chat(start_params("bugfix-fast", true), exec.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(mock.request_count(), before);
+    service.accept_workflow_consent().unwrap();
+    drop(service);
+    let service = BrainService::open(config(dir.path()), exec.clone()).unwrap();
+    assert_eq!(service.status().unwrap()["workflow_consent"], true);
+    service
+        .run_from_chat(start_params("bugfix-fast", true), exec)
+        .await
+        .unwrap();
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
 }

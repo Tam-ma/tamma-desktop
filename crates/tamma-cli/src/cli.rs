@@ -606,7 +606,7 @@ pub enum AiRunAction {
         /// Issue label (repeatable).
         #[arg(long = "label", value_name = "LABEL")]
         labels: Vec<String>,
-        /// Primary repository language (e.g. `rust`).
+        /// Accepted for compatibility. Repository language stays local.
         #[arg(long)]
         language: Option<String>,
         /// Wait for the run (and its sub-workflows) to finish.

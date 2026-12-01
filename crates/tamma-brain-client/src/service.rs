@@ -23,7 +23,7 @@ use crate::client::{build_http, validate_brain_url, HttpSettings, RemoteWorkflow
 use crate::device::{unverified_seat_tier, DeviceIdentity, SeatSession, SessionStore};
 use crate::driver::{ExactCallExecutor, RemoteRunDriver, RetryPolicy, RunOutcome};
 use crate::error::{BrainClientError, BrainResult};
-use crate::protocol::{BudgetHint, IssueContext, SeatTier, StartRunRequest};
+use crate::protocol::{IssueContext, SeatTier, StartRunRequest};
 use crate::store::{status, BrainStore, RunRecord, RunUpdate, DEFAULT_BRAIN_URL};
 
 /// Environment variable overriding the Brain origin (operator / dev override).
@@ -47,7 +47,6 @@ pub struct BrainConfig {
     pub login_poll_unit: std::time::Duration,
     pub http: HttpSettings,
     pub retry: RetryPolicy,
-    pub budget: Option<BudgetHint>,
 }
 
 impl BrainConfig {
@@ -59,7 +58,6 @@ impl BrainConfig {
             login_poll_unit: std::time::Duration::from_secs(1),
             http: HttpSettings::default(),
             retry: RetryPolicy::default(),
-            budget: None,
         }
     }
 
@@ -339,6 +337,15 @@ impl BrainService {
 
     /// `brain.status` — never includes the seat value, refresh value, device code or private
     /// key material.
+    pub fn accept_workflow_consent(&self) -> BrainResult<Value> {
+        self.store.accept_workflow_consent()?;
+        Ok(json!({"accepted": true}))
+    }
+
+    pub fn planning_enabled(&self) -> BrainResult<bool> {
+        Ok(self.store.settings()?.tamma_ai_enabled)
+    }
+
     pub fn status(&self) -> BrainResult<Value> {
         let s = self.store.settings()?;
         let (url, source) = match self.brain_url() {
@@ -362,6 +369,7 @@ impl BrainService {
         Ok(json!({
             "mode": if s.tamma_ai_enabled { MODE_PAID } else { MODE_FREE },
             "tamma_ai_enabled": s.tamma_ai_enabled,
+            "workflow_consent": self.store.workflow_consent()?,
             "brain_url": url,
             "brain_url_source": source,
             "device_id": self.device.device_id(),
@@ -660,6 +668,27 @@ impl BrainService {
     /// `brain.run.start`. Free mode fails here with `ENTITLEMENT.TAMMA_AI_REQUIRED` before any
     /// request is built (zero network I/O).
     pub async fn run_start(&self, p: RunStartParams) -> BrainResult<Value> {
+        self.run_with_executor(p, self.executor()).await
+    }
+
+    pub async fn run_from_chat(
+        &self,
+        p: RunStartParams,
+        exec: Arc<dyn ExactCallExecutor>,
+    ) -> BrainResult<Value> {
+        if !self.store.workflow_consent()? {
+            return Err(BrainClientError::Invalid(
+                "Workflow consent required".into(),
+            ));
+        }
+        self.run_with_executor(p, exec).await
+    }
+
+    async fn run_with_executor(
+        &self,
+        p: RunStartParams,
+        exec: Arc<dyn ExactCallExecutor>,
+    ) -> BrainResult<Value> {
         self.require_enabled()?;
         if !self.signed_in() {
             return Err(BrainClientError::NotSignedIn);
@@ -673,21 +702,22 @@ impl BrainService {
                 title: p.issue.title.trim().to_owned(),
                 summary: p.issue.summary.unwrap_or_default(),
                 labels: p.issue.labels.unwrap_or_default(),
-                language: p.issue.language.filter(|l| !l.is_empty()),
+                language: None,
             },
             client_request_id: p.client_request_id,
         };
         crate::client::validate_start(&req)?;
         let cancel = self.shutdown.child_token();
-        let driver = RemoteRunDriver::new(
-            self.client()?,
-            self.store.clone(),
-            self.executor(),
-            cancel.clone(),
-        )
-        .with_budget(self.cfg.budget)
-        .with_retry(self.cfg.retry);
-        let started = driver.start(&req).await?;
+        let driver = RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel.clone())
+            .with_retry(self.cfg.retry);
+        let (started, inserted) = driver.start(&req).await?;
+        if !inserted {
+            // Server replay of client_request_id. Never reset the local receipt or
+            // execute the first directive again after a restart or a concurrent retry.
+            return self.run_status(RunIdParams {
+                run_id: started.run_id,
+            });
+        }
         let run_id = started.run_id.clone();
         let (pack_version, workflow_version) = (
             started.pack_version.clone(),

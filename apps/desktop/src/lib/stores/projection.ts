@@ -7,6 +7,7 @@
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
+import { guidanceFor } from "../brain/tamma-ai";
 import { i18n } from "../i18n/i18n.svelte";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
@@ -157,13 +158,16 @@ export function formatCommandArgv(v: unknown): string | null {
 
 /** Normalizes legacy persisted titles/summaries so replayed events also read plainly. */
 export function plainFlowTitle(title: string | null): string | null {
+  const playbook = title === "issue-to-pr" ? "tammaAi.issueToPr"
+    : title === "bugfix-fast" ? "tammaAi.bugfix" : title === "parallel-feature" ? "tammaAi.parallel" : null;
+  if (playbook) return i18n.t("tammaAi.planLabel", { playbook: i18n.t(playbook) });
   if (!title) return null;
   return title === "Issue to merged PR" ? "Fix and merge" : title;
 }
 
 export function plainStageTitle(title: string | null): string | null {
   if (!title) return null;
-  return title === "Assess ambiguity" ? "Clarity check" : title;
+  return title === "Assess ambiguity" ? "Clarity check" : plainFlowTitle(title);
 }
 
 export function plainDecisionSummary(summary: string): string {
@@ -573,7 +577,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const status = oneOf(p["status"], SUB_STATUSES);
       const reason = p["failure"];
       const fields = reason && typeof reason === "object" ? reason as Payload : {};
-      const message = str(fields, "message");
+      let message = str(fields, "message");
+      if (message && str(p, "agent") === "Tamma AI") {
+        const guidance = guidanceFor(str(fields, "code")?.replace(/^TAMMA_AI\./, "BRAIN."));
+        message = i18n.t(guidance ? `tammaAi.guide.${guidance}` : "tammaAi.run.status.failed");
+      }
       const failure = message ? { message, code: str(fields, "code") ?? "", details: fields["details"] } : undefined;
       const existing = state.subThreads.find((s) => s.id === id);
       const stageTitle = plainStageTitle(str(p, "title"));

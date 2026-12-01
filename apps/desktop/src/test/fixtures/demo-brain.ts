@@ -70,6 +70,7 @@ export class DemoBrain {
     return {
       mode: this.enabled ? "paid_tamma_ai" : "free_basic_local",
       tamma_ai_enabled: this.enabled,
+      workflow_consent: this.workflowConsent,
       brain_url: this.url,
       brain_url_source: "config",
       device_id: "dev-demo0c0ffee",
@@ -86,6 +87,8 @@ export class DemoBrain {
       updated_at: this.iso(),
     };
   }
+
+  private workflowConsent = false;
 
   private loginFor(id: string | undefined): DemoLogin {
     if (!this.login || (id !== undefined && id !== this.login.login_id)) throw new TransportError("BRAIN.NOT_FOUND", "not found: no sign-in has been started");
@@ -136,6 +139,9 @@ export class DemoBrain {
     switch (op.op) {
       case "brain_status":
         return this.status();
+      case "brain_workflow_consent":
+        this.workflowConsent = true;
+        return { accepted: true };
       case "brain_configure":
         if (op.tamma_ai_enabled !== undefined) this.enabled = op.tamma_ai_enabled;
         return this.status();

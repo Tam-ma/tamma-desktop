@@ -2,10 +2,9 @@
  * Regression suite for:
  * 1. Decision voting/locking wired through typed Lawh host ops (`lawh_decisions` +
  *    `lawh_decision_answer`) with zero optimistic state updates and honest CAS conflicts.
- * 2. Tamma AI workflow start UI (visible only when signed in, explicit confirmation of
- *    outbound payload, confirmed run status, plain-English validation & service errors, EN + AR).
+ * 2. Tamma AI connection settings and one-time consent in the main composer.
  */
-import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
@@ -16,6 +15,7 @@ import type { LawhDecision } from "../../ipc/types";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../../lawh/decisions";
 import { daemon } from "../../stores/daemon.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
+import Composer from "../canvas/Composer.svelte";
 import DecisionCard from "../lawh/DecisionCard.svelte";
 import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
 
@@ -170,100 +170,28 @@ describe("Tamma AI workflow start UI", () => {
     expect(runStatusKey("weird")).toBe("tammaAi.run.status.unknown");
   });
 
-  it("hides the workflow start form completely when signed out", async () => {
-    render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-run-section")).toBeInTheDocument());
+  it("preserves the request and waits for consent once before sending from the composer", async () => {
+    await tammaAi.setEnabled(true);
+    const send = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
+    render(Composer);
+    const box = screen.getByRole("textbox");
+    await userEvent.type(box, "Fix the counter");
+    await userEvent.click(screen.getByRole("button", {name: "Send"}));
+    expect(await screen.findByText(i18n.t("tammaAi.workflowNotice"))).toBeVisible();
+    expect(send).not.toHaveBeenCalled();
+    expect(box).toHaveValue("Fix the counter");
+    await userEvent.click(screen.getByRole("button", {name: "Accept and send"}));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    tammaAi.reset();
+    await userEvent.type(box, "Try another fix");
+    await userEvent.click(screen.getByRole("button", {name: "Send"}));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  });
 
-    await userEvent.click(screen.getByTestId("tamma-ai-sign-out"));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-sign-in")).toBeInTheDocument());
+  it("keeps signed-in Settings focused on connection and planning", async () => {
+    render(TammaAiPanel);
+    await screen.findByTestId("tamma-ai-sign-out");
     expect(screen.queryByTestId("tamma-ai-run-section")).toBeNull();
     expect(screen.queryByTestId("tamma-ai-run-form")).toBeNull();
-  });
-
-  it("requires confirmation of outbound data, validates inputs, starts a run with title/summary/labels and shows real status", async () => {
-    const spy = vi.spyOn(daemon, "request");
-    render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-run-form")).toBeInTheDocument());
-
-    // Turn on Tamma AI and register this device so the Brain accepts the run.
-    await userEvent.click(screen.getByRole("radio", { name: "Tamma AI" }));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-register")).toBeInTheDocument());
-    await userEvent.click(screen.getByTestId("tamma-ai-register"));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Yes"));
-
-    const form = screen.getByTestId("tamma-ai-run-form");
-    const submit = within(form).getByTestId("tamma-ai-run-submit");
-    expect(submit).toBeDisabled();
-
-    // Disclosure names the Brain service URL and clarifies code stays local.
-    expect(within(form).getByTestId("tamma-ai-send-confirm")).toHaveTextContent("https://brain.tamma.dev");
-    expect(within(form).getByTestId("tamma-ai-send-confirm")).toHaveTextContent("Tamma AI does not receive your project files.");
-
-    await userEvent.type(within(form).getByTestId("tamma-ai-title-input"), "Wire decision voting and AI runs");
-    await userEvent.type(within(form).getByTestId("tamma-ai-summary-input"), "Connect Lawh RPCs and workflow start UI.");
-    await userEvent.type(within(form).getByTestId("tamma-ai-labels-input"), "bug, launch");
-    // Still disabled until explicit confirmation is ticked.
-    expect(submit).toBeDisabled();
-
-    await userEvent.click(within(form).getByTestId("tamma-ai-confirm-checkbox"));
-    expect(submit).toBeEnabled();
-
-    await userEvent.click(submit);
-
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-run-status")).toBeInTheDocument());
-    expect(screen.getByTestId("tamma-ai-run-state")).toHaveTextContent("Completed");
-    expect(screen.getByTestId("tamma-ai-run-id")).toHaveTextContent(/^run-demo-/);
-    expect(screen.getByTestId("tamma-ai-run-status")).toHaveTextContent("feature.v1");
-
-    const startOp = opsSent(spy).find((o) => o["op"] === "brain_run_start");
-    expect(startOp).toEqual({
-      op: "brain_run_start",
-      workflow_id: "feature.v1",
-      title: "Wire decision voting and AI runs",
-      summary: "Connect Lawh RPCs and workflow start UI.",
-      labels: ["bug", "launch"],
-    });
-    expect(opsSent(spy).some((o) => o["op"] === "brain_run_status")).toBe(true);
-    // Confirmation resets after a successful launch.
-    expect(within(form).getByTestId("tamma-ai-confirm-checkbox")).not.toBeChecked();
-  });
-
-  it("shows plain-English validation errors without calling the daemon, and plain-English service errors when Tamma AI is off", async () => {
-    const spy = vi.spyOn(daemon, "request");
-    render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-run-form")).toBeInTheDocument());
-
-    const form = screen.getByTestId("tamma-ai-run-form");
-    const wf = within(form).getByTestId("tamma-ai-workflow-input");
-    await userEvent.clear(wf);
-    await userEvent.type(wf, "bad workflow id");
-    await userEvent.type(within(form).getByTestId("tamma-ai-title-input"), "Valid title");
-    await userEvent.click(within(form).getByTestId("tamma-ai-confirm-checkbox"));
-    await userEvent.click(within(form).getByTestId("tamma-ai-run-submit"));
-
-    expect(within(form).getByTestId("tamma-ai-run-validation")).toHaveAttribute("role", "alert");
-    expect(opsSent(spy).some((o) => o["op"] === "brain_run_start")).toBe(false);
-
-    // Fix workflow ID while Tamma AI is still OFF -> daemon returns ENTITLEMENT.TAMMA_AI_REQUIRED.
-    await userEvent.clear(wf);
-    await userEvent.type(wf, "feature.v1");
-    await userEvent.click(within(form).getByTestId("tamma-ai-run-submit"));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-guidance")).toHaveAttribute("data-code", "ENTITLEMENT.TAMMA_AI_REQUIRED"));
-    expect(screen.getByTestId("tamma-ai-guidance")).toHaveTextContent("This needs Tamma AI");
-  });
-
-  it("renders the workflow start form in Arabic (RTL)", async () => {
-    i18n.setExperimental(["arabic"]);
-    i18n.setLocale("ar");
-    try {
-      render(TammaAiPanel);
-      await waitFor(() => expect(screen.getByTestId("tamma-ai-run-section")).toBeInTheDocument());
-      expect(screen.getByRole("heading", { name: "بدء مسار عمل Tamma AI" })).toBeInTheDocument();
-      expect(screen.getByTestId("tamma-ai-workflow-input")).toHaveAttribute("dir", "ltr");
-      expect(document.documentElement.dir).toBe("rtl");
-    } finally {
-      i18n.setExperimental([]);
-      i18n.setLocale("en");
-    }
   });
 });

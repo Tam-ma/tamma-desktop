@@ -1,3 +1,4 @@
+import { en } from "./catalog.en";
 /**
  * Arabic (RTL) catalog (D6-6). Typed against the English keys so a missing
  * key is a compile error; placeholder parity is checked by `i18n.test.ts`.
@@ -512,6 +513,13 @@ export const ar: Record<MessageKey, string> = {
   "approval.sending": "جارٍ الإرسال…",
   "tammaAi.title": "Tamma AI",
   "tammaAi.body": "اختر أين يخطط Tamma للأعمال متعددة الخطوات.",
+  "tammaAi.workflowNotice": en["tammaAi.workflowNotice"],
+  "tammaAi.pastedRequest": en["tammaAi.pastedRequest"],
+  "tammaAi.acceptSend": en["tammaAi.acceptSend"],
+  "tammaAi.planLabel": en["tammaAi.planLabel"],
+  "tammaAi.issueToPr": en["tammaAi.issueToPr"],
+  "tammaAi.bugfix": en["tammaAi.bugfix"],
+  "tammaAi.parallel": en["tammaAi.parallel"],
   "tammaAi.mode": "أين يخطط Tamma",
   "tammaAi.free": "على هذا الحاسوب",
   "tammaAi.paid": "Tamma AI",

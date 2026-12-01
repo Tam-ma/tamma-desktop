@@ -376,6 +376,77 @@ fn turn_restriction_gap(allowed_tools: &[String], max_turns: u16) -> Option<&'st
     None
 }
 
+pub(crate) struct ChatPlanner {
+    pub service: Arc<tamma_brain_client::BrainService>,
+    pub hub: Option<Arc<ProviderHub>>,
+    pub runtime: tokio::runtime::Handle,
+}
+
+fn workflow_error(e: tamma_brain_client::BrainClientError) -> tamma_workflows::WorkflowError {
+    let code = e.stable_code().replacen("BRAIN.", "TAMMA_AI.", 1);
+    tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, "Tamma AI")
+}
+
+impl tamma_workflows::service::CloudPlanner for ChatPlanner {
+    fn enabled(&self) -> tamma_workflows::Result<bool> {
+        self.service.planning_enabled().map_err(workflow_error)
+    }
+
+    fn start(
+        &self,
+        workflow: &tamma_workflows::engine::WorkflowRow,
+        playbook: &str,
+    ) -> tamma_workflows::Result<String> {
+        let request = workflow.params["brief"].as_str().unwrap_or_default();
+        let mut chars = request.chars();
+        let title: String = chars
+            .by_ref()
+            .take(tamma_brain_client::protocol::limits::MAX_TITLE_CHARS)
+            .collect();
+        let summary: String = chars.collect();
+        let params = tamma_brain_client::RunStartParams {
+            workflow_id: playbook.to_owned(),
+            issue: tamma_brain_client::service::IssueParams {
+                title,
+                summary: Some(summary),
+                labels: None,
+                language: None,
+            },
+            client_request_id: Some(workflow.workflow_id.clone()),
+            wait: false,
+        };
+        let root = workflow.params["repo_path"].as_str().map(PathBuf::from);
+        let exec = Arc::new(DaemonExecutor::new(self.hub.clone(), root));
+        let run = self
+            .runtime
+            .block_on(self.service.run_from_chat(params, exec))
+            .map_err(workflow_error)?;
+        run["run_id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| tamma_workflows::WorkflowError::invalid("Missing run ID"))
+    }
+
+    fn status(&self, run_id: &str) -> tamma_workflows::Result<String> {
+        let run = self
+            .service
+            .run_status(tamma_brain_client::RunIdParams {
+                run_id: run_id.into(),
+            })
+            .map_err(workflow_error)?;
+        Ok(run["status"].as_str().unwrap_or("failed").to_owned())
+    }
+
+    fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {
+        self.service
+            .run_cancel(tamma_brain_client::RunIdParams {
+                run_id: run_id.into(),
+            })
+            .map_err(workflow_error)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

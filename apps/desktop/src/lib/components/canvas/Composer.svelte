@@ -8,6 +8,7 @@
   the next send.
 -->
 <script lang="ts">
+  import { tammaAi } from "../../brain/brain.svelte";
   import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -85,7 +86,9 @@
     return true;
   }
 
-  async function send(): Promise<void> {
+  let consentFor = $state<string | null>(null);
+
+  async function send(acceptConsent = false): Promise<void> {
     const pid = projectId;
     const text = draft.trim();
     if (!pid || !text || sending || session) return;
@@ -94,6 +97,17 @@
     sending = true;
     error = null;
     try {
+      if (!tammaAi.status) await tammaAi.refresh();
+      if (tammaAi.status?.enabled && !tammaAi.status.workflowConsent) {
+        if (!acceptConsent || consentFor !== pid) {
+          consentFor = pid;
+          return;
+        }
+        await daemon.call({ op: "brain_workflow_consent" });
+        await tammaAi.refresh();
+      }
+      consentFor = null;
+      if (projectId !== pid || draft.trim() !== text) return;
       ui.setDraft(pid, "");
       await daemon.sendOrc(text, crypto.randomUUID());
     } catch (cause) {
@@ -156,6 +170,13 @@
   aria-label={i18n.t("chat.message")}
 >
   <div class="thread-col relative">
+    {#if consentFor && consentFor === projectId}
+      <section class="card mb-2 p-3 text-sm" aria-live="polite">
+        <p>{i18n.t("tammaAi.workflowNotice")}</p>
+        <p class="mt-1 text-muted">{i18n.t("tammaAi.pastedRequest")}</p>
+        <button class="btn btn-sm mt-2" type="button" disabled={sending || !draft.trim()} onclick={() => void send(true)}>{i18n.t("tammaAi.acceptSend")}</button>
+      </section>
+    {/if}
     {#if ui.usageCard}
       <section class="card mb-2 p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
         <div class="mb-2 flex items-center gap-2">

@@ -587,3 +587,71 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
+    use tamma_workflows::ports::{ChatReply, ScriptedChat, ToolCall};
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let home = Home::new();
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let model = ScriptedChat::new();
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.chat = model.clone();
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+    c.call("brain.configure", json!({"tamma_ai_enabled":true}))
+        .await
+        .unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt":fixture,"auto_register_device":true}),
+    )
+    .await
+    .unwrap();
+
+    model.push(ChatReply {
+        text: String::new(), provider_instance_id: None, output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id":"adl.triage","brief":MARKER,"test_command":["cargo","test"]}),
+        }],
+    });
+    let request = "Fix the retry bug";
+    let chat = c
+        .call("orc.chat", json!({"project_id":"shop","text":request}))
+        .await
+        .unwrap();
+    let proposal = &chat["tool_results"][0];
+    assert_eq!(proposal["flow_title"], "bugfix-fast", "{proposal}");
+    assert_eq!(proposal["proposal"]["brief"], request);
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+    let consent = c.call("brain.workflow_consent", json!({})).await.unwrap();
+    assert_eq!(consent["accepted"], true);
+    let approval = json!({"project_id":"shop","proposal_id":proposal["proposal_id"]});
+    let run = c.call("orc.approve_start", approval.clone()).await.unwrap();
+    let query = json!({"workflow_id":run["workflow_id"]});
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let s = c.call("workflow.status", query.clone()).await.unwrap();
+            if s["status"] != "running" {
+                assert_eq!(s["status"], "completed", "{s}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        c.call("orc.approve_start", approval).await.unwrap()["workflow_id"],
+        run["workflow_id"]
+    );
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    let events = all_events(&mut c).await;
+    assert!(events.contains("SUBTHREAD.SPAWN.RECORDED"));
+    assert!(events.contains("SUBTHREAD.STATUS.CHANGED"));
+    assert!(events.contains("ORC.TOOL.COMPLETED"));
+    d.shutdown().await;
+}

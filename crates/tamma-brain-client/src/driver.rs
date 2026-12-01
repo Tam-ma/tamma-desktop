@@ -20,10 +20,9 @@ use crate::client::RemoteWorkflowBrain;
 use crate::device::sha256_hex;
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    limits, BudgetHint, ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary,
-    ErrorCode, ExactCall, NextStepRequest, OrcDecideRequest, ProviderOffer, ProviderSelection,
-    ReceiptStatus, SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective,
-    StepReceipt,
+    limits, ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode,
+    ExactCall, NextStepRequest, OrcDecideRequest, ProviderOffer, ProviderSelection, ReceiptStatus,
+    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 
@@ -161,7 +160,8 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         lint = and_flag(lint, o.lint_passed);
         review = and_flag(review, o.review_approved);
         if let Some(n) = o.note {
-            notes.push(clip(&n, 120));
+            let reason = crate::protocol::receipt_reason(&n).unwrap_or("step.failed");
+            notes.push(reason.to_owned());
         }
         for a in o.artifacts {
             if documents.len() >= limits::MAX_DOCUMENTS {
@@ -171,7 +171,14 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
                 kind: a.kind,
                 sha256: sha256_hex(&a.bytes),
                 byte_len: a.bytes.len() as u64,
-                summary: clip(&a.summary, limits::MAX_DOCUMENT_SUMMARY_CHARS),
+                summary: match a.kind {
+                    DocumentKind::Plan => "planning result",
+                    DocumentKind::Patch => "implementation result",
+                    DocumentKind::Review => "review result",
+                    DocumentKind::TestReport => "verification result",
+                    DocumentKind::Summary | DocumentKind::Other => "step result",
+                }
+                .into(),
             });
         }
     }
@@ -257,7 +264,6 @@ pub struct RemoteRunDriver {
     store: Arc<BrainStore>,
     exec: Arc<dyn ExactCallExecutor>,
     cancel: CancellationToken,
-    budget: Option<BudgetHint>,
     retry: RetryPolicy,
 }
 
@@ -281,14 +287,8 @@ impl RemoteRunDriver {
             store,
             exec,
             cancel,
-            budget: None,
             retry: RetryPolicy::default(),
         }
-    }
-
-    pub fn with_budget(mut self, budget: Option<BudgetHint>) -> Self {
-        self.budget = budget;
-        self
     }
 
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
@@ -298,9 +298,9 @@ impl RemoteRunDriver {
 
     /// `POST /v1/workflows/start` and the root metadata row. The returned directive is the
     /// caller's to hand straight to [`RemoteRunDriver::drive`].
-    pub async fn start(&self, req: &StartRunRequest) -> BrainResult<StartRunResponse> {
+    pub async fn start(&self, req: &StartRunRequest) -> BrainResult<(StartRunResponse, bool)> {
         let resp = self.with_retries(|| self.brain.start_run(req)).await?;
-        self.store.insert_run(&NewRun {
+        let inserted = self.store.insert_run(&NewRun {
             run_id: &resp.run_id,
             parent_run_id: None,
             depth: 0,
@@ -311,7 +311,7 @@ impl RemoteRunDriver {
             step_seq: resp.directive.step_seq,
             run_token: &resp.run_token,
         })?;
-        Ok(resp)
+        Ok((resp, inserted))
     }
 
     /// Drives a run (root or child) to a terminal outcome and records it.
@@ -636,10 +636,14 @@ impl RemoteRunDriver {
         for o in &mut offers {
             o.models.truncate(limits::MAX_MODELS_PER_PROVIDER);
         }
+        // The executor reports which offer it used. A free-form value must never be
+        // forwarded as provider history.
+        let previous_provider =
+            previous_provider.filter(|id| offers.iter().any(|o| &o.provider == id));
         let req = OrcDecideRequest {
             run_token: run_token.to_owned(),
             providers: offers,
-            budget: self.budget,
+            budget: None,
             previous_provider,
         };
         match self.cancellable(self.brain.orc_decide(&req)).await {

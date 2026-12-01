@@ -96,14 +96,12 @@ class TammaAiStore {
   async startRun(workflowId: string, title: string, opts: StartRunOptions = {}): Promise<BrainRun | null> {
     const summary = opts.summary?.trim();
     const labels = opts.labels?.map((l) => l.trim()).filter((l) => l.length > 0);
-    const language = opts.language?.trim();
     const op: DaemonOp = {
       op: "brain_run_start",
       workflow_id: workflowId.trim(),
       title: title.trim(),
       ...(summary ? { summary } : {}),
       ...(labels && labels.length > 0 ? { labels } : {}),
-      ...(language ? { language } : {}),
     };
     const started = (await this.act(op)) as { run_id?: unknown } | null;
     const runId = typeof started?.run_id === "string" ? started.run_id : null;
