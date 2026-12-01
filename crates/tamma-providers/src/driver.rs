@@ -461,7 +461,12 @@ pub trait ProviderDriver: Send + Sync + Debug {
         ))
     }
 
-    /// Explicit, user-requested model catalog discovery. Quiet: never creates a model session,
+    /// True for a driver that lists static CLI aliases instead of querying the account.
+    fn catalog_is_builtin(&self) -> bool {
+        false
+    }
+
+    /// Account model catalog discovery. Quiet: never creates a model session,
     /// runs hooks, opens a browser or spends. Never called by background health checks.
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         Err(ProviderError::unsupported(

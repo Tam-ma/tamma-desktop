@@ -14,6 +14,7 @@ interface FakeDaemonInstance {
   accent_color: string | null;
   config: { binary?: string };
   models: string[];
+  default_model?: string;
   state: string;
   config_generation: number;
 }
@@ -96,7 +97,8 @@ describe("ProvidersSettingsPanel", () => {
           const next: FakeDaemonInstance = {
             ...cur,
             account_home: op["account_home"] ?? cur.account_home,
-            models: Array.isArray(op["models"]) ? op["models"] as string[] : cur.models,
+            ...(typeof op["default_model"] === "string" && {default_model: op["default_model"]}),
+            models: Array.isArray(op["models"]) ? op["models"] as string[] : [...new Set([...cur.models, ...(op["default_model"] ? [String(op["default_model"])] : [])])],
             display_name: typeof op["display_name"] === "string" ? op["display_name"] : cur.display_name,
             enabled: typeof op["enabled"] === "boolean" ? op["enabled"] : cur.enabled,
             accent_color:
@@ -326,6 +328,16 @@ describe("ProvidersSettingsPanel", () => {
     })));
 
     await userEvent.click(screen.getByTestId("provider-tab-account"));
+    const picker = screen.getByRole("combobox", {name: "Model"});
+    await userEvent.selectOptions(picker, "gpt-5.4");
+    await waitFor(() => expect(picker).toHaveValue("gpt-5.4"));
+    await userEvent.selectOptions(picker, "#add");
+    await userEvent.type(screen.getByRole("textbox", {name: "Model ID"}), "my-model");
+    await userEvent.click(screen.getByTestId("providers-refresh-btn"));
+    await waitFor(() => expect(screen.getByRole("textbox", {name: "Model ID"})).toHaveValue("my-model"));
+    await userEvent.click(screen.getByRole("button", {name: /^Save$/}));
+    await waitFor(() => expect(picker).toHaveValue("my-model"));
+    expect(daemonInstances[0]?.models).toContain("my-model");
     // Disable instance.
     await userEvent.click(screen.getByTestId("provider-editor-enable-toggle"));
     await waitFor(() =>

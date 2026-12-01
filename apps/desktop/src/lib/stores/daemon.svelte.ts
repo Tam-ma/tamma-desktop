@@ -1019,6 +1019,12 @@ export class DaemonStore {
     const config = asStudioConfig(obj(resolved)["studio"]);
     if (!config) throw new Error("Could not read saved settings.");
     const choices = modelChoices(accounts);
+    for (const kind of TASK_KINDS) {
+      config.tasks[kind] = [...new Set(config.tasks[kind].flatMap(key => {
+        const matches = choices.filter(choice => choice.legacyKey === key);
+        return matches.length ? matches.map(choice => choice.key) : [key];
+      }))];
+    }
     if (obj(provenance)["winning_layer"] === "builtin") {
       const effective = obj(await this.call({op:"routing_order_get", role:"implementer"}));
       if (effective["automatic"] === true) {
@@ -1042,7 +1048,7 @@ export class DaemonStore {
   }
 
   async applyConfig(config: StudioConfig, revision: number, editorText: string): Promise<void> {
-    const issues = validateConfig(config);
+    const issues = validateConfig(config, this.choices);
     if (issues.length) throw new Error(issues.map(i => i.message).join("\n"));
     const validation = normalizeValidation(await this.call({op: "config_validate", json: true,
       content: JSON.stringify({config: {autonomy: config.autonomy, studio: config}}, null, 2)}));

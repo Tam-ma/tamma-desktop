@@ -20,20 +20,22 @@ fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
 }
 
 /// A hub with `lax` (first in the chain) and `strict` scripted accounts.
-fn hub(dir: &std::path::Path, ids: &[&str]) -> (Arc<ScriptedFactory>, ProviderHub) {
+fn hub(dir: &std::path::Path, ids: &[&str]) -> (Arc<ScriptedFactory>, Arc<ProviderHub>) {
     let factory = ScriptedFactory::new();
     let sink: EventSink = Arc::new(|_| {});
-    let hub = ProviderHub::open(
-        HubConfig {
-            providers_dir: dir.join("providers"),
-            factory: factory.clone(),
-            clock: Arc::new(SystemClock),
-            ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
-            default_mcp_servers: Vec::new(),
-        },
-        sink,
-    )
-    .unwrap();
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.join("providers"),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                default_mcp_servers: Vec::new(),
+            },
+            sink,
+        )
+        .unwrap(),
+    );
     for id in ids {
         hub.register(spec(json!({
             "instance_id": id, "driver": "claude", "account": id, "account_home":"isolated", "models": ["m"]

@@ -31,7 +31,7 @@ fi
     let open = || {
         let mut config = HubConfig::new(home.join(".tamma/providers"));
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
-        ProviderHub::open(config, Arc::new(|_| {})).unwrap()
+        Arc::new(ProviderHub::open(config, Arc::new(|_| {})).unwrap())
     };
     let hub = open();
     let register = |id: &str, mode: Value| {
@@ -130,7 +130,7 @@ cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/limits.json"
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let mut config = HubConfig::new(home.join(".tamma/providers"));
     config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
-    let hub = ProviderHub::open(config, Arc::new(|_| {})).unwrap();
+    let hub = Arc::new(ProviderHub::open(config, Arc::new(|_| {})).unwrap());
     hub.register(
         serde_json::from_value(json!({
             "instance_id":"work", "driver":"claude", "account_home":"system", "config":{"binary":binary}
@@ -172,7 +172,7 @@ fn relative_ambient_account_folder_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = HubConfig::new(temp.path().join("providers"));
     config.ambient = AmbientEnv::Fixed(vec![("CLAUDE_CONFIG_DIR".into(), "account".into())]);
-    let hub = ProviderHub::open(config, Arc::new(|_| {})).unwrap();
+    let hub = Arc::new(ProviderHub::open(config, Arc::new(|_| {})).unwrap());
     let error = hub
         .register(
             serde_json::from_value(json!({

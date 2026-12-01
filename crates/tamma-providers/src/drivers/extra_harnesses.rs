@@ -1502,6 +1502,49 @@ impl ExtraHarnessDriver {
 }
 
 impl ProviderDriver for ExtraHarnessDriver {
+    fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        let command = match self.harness {
+            ExtraHarness::Pi => "--list-models",
+            ExtraHarness::OpenCode => "models",
+            _ => return Err(ProviderError::unsupported("no model catalog command")),
+        };
+        let result = super::harness::run_bounded(
+            &self.program(ctx),
+            &[command.into()],
+            ctx,
+            std::time::Duration::from_secs(10),
+        )
+        .map_err(|_| {
+            ProviderError::new(
+                ErrorKind::Unavailable,
+                "could not run the model list command",
+            )
+        })?;
+        if !result.success {
+            return Err(ProviderError::new(
+                ErrorKind::Unavailable,
+                "model list command failed",
+            ));
+        }
+        if self.harness == ExtraHarness::Pi {
+            return match crate::detect::pi_models(&result.stdout) {
+                Some(ids) if ids.is_empty() => Err(ProviderError::new(
+                    ErrorKind::AuthExpired,
+                    "no models configured",
+                )),
+                Some(ids) => Ok(ids),
+                None => Err(ProviderError::unsupported("unrecognized Pi model list")),
+            };
+        }
+        Ok(result
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|m| m.contains('/') && super::harness::safe_token("model", m).is_ok())
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let protocol = match self.harness {
             ExtraHarness::OpenCode | ExtraHarness::Pi => Protocol::AppServerRpc,

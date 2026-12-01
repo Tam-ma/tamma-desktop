@@ -1437,7 +1437,12 @@ fn is_model_ref(m: &str) -> bool {
                     || extra.contains(&b)
             })
     };
-    ok(p, &[]) && ok(model, b".")
+    let (model, account) = model
+        .split_once('#')
+        .map_or((model, None), |(m, id)| (m, Some(id)));
+    let valid_account =
+        account.is_none_or(|id| ok(&id.trim_end_matches("#default").to_ascii_lowercase(), &[]));
+    valid_account && ok(&p.to_ascii_lowercase(), &[]) && ok(&model.to_ascii_lowercase(), b".:/@")
 }
 
 /// Lightweight conventions / skills / MCP discovery view (AC4). Repository-defined MCP server

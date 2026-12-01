@@ -139,7 +139,9 @@
     }
   }
 
+  const catalogEvent = $derived(daemon.state.dcb.slice().reverse().find(e => e.type === "PROVIDER.ACCOUNT.MODELS_REFRESHED")?.event_id);
   $effect(() => {
+    void catalogEvent;
     void daemon.connection.phase;
     void daemon.state.live?.state;
     if (daemon.connection.phase === "connected" || daemonOffline) {
@@ -156,6 +158,7 @@
       accent_color?: string;
       binary?: string;
       models?: string[];
+      default_model?: string;
     },
   ): Promise<void> {
     const raw = await daemon.request("daemon_call", {
@@ -218,7 +221,10 @@
   }
 
   function handleCreated(instance: ProviderInstance, detection: ProviderDetection | null): void {
-    providerSettingsStore.upsertInstance(instance);
+    // Discovery may already have published a newer snapshot before the register reply arrived.
+    if (!providerSettingsStore.instances.some(i => i.instanceId === instance.instanceId)) {
+      providerSettingsStore.upsertInstance(instance);
+    }
     if (detection) {
       providerSettingsStore.setInstanceDetection(instance.instanceId, detection);
       lastCheckedAtMs = Math.max(lastCheckedAtMs ?? 0, detection.checkedAtMs);
@@ -409,6 +415,7 @@
 
       <!-- Detail editor -->
       {#if selectedInstance}
+        {#key selectedInstance.instanceId}
         <ProviderInstanceCard
           mode="editor"
           instance={selectedInstance}
@@ -417,6 +424,7 @@
           modelPrefs={providerSettingsStore.prefsFor(selectedInstance.instanceId)}
           refreshingModels={refreshingModelsFor === selectedInstance.instanceId}
           onToggleEnabled={(enabled) => updateInstance(selectedInstance, { enabled })}
+          onUpdateModel={(default_model) => updateInstance(selectedInstance, {default_model})}
           onUpdateDisplayName={(display_name) => updateInstance(selectedInstance, { display_name })}
           onUpdateAccentColor={(accent_color) => updateInstance(selectedInstance, { accent_color })}
           onUpdateFolder={(home) => updateInstance(selectedInstance, { account_home: home })}
@@ -427,6 +435,7 @@
           onRemove={() => removeInstance(selectedInstance)}
           onSignedOut={() => refreshAll()}
         />
+        {/key}
       {/if}
     </div>
   {/if}

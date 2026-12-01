@@ -98,17 +98,19 @@ fn every_emitted_event_is_accepted_by_the_store() {
 
     let factory = ScriptedFactory::new();
     let providers_dir = dir.path().join("providers");
-    let hub = ProviderHub::open(
-        HubConfig {
-            providers_dir: providers_dir.clone(),
-            factory: factory.clone(),
-            clock: Arc::new(SystemClock),
-            ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
-            default_mcp_servers: Vec::new(),
-        },
-        sink,
-    )
-    .unwrap();
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: providers_dir.clone(),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                default_mcp_servers: Vec::new(),
+            },
+            sink,
+        )
+        .unwrap(),
+    );
 
     // Registry, chains and a cross-vendor failover with handoff.
     for p in [
@@ -237,14 +239,16 @@ fn every_emitted_event_is_accepted_by_the_store() {
 fn changing_the_binary_retries_an_unsupported_quota_method() {
     let dir = tempfile::tempdir().unwrap();
     let factory = ScriptedFactory::new();
-    let hub = ProviderHub::open(
-        HubConfig {
-            factory: factory.clone(),
-            ..HubConfig::new(dir.path().join("providers"))
-        },
-        Arc::new(|_| {}),
-    )
-    .unwrap();
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                factory: factory.clone(),
+                ..HubConfig::new(dir.path().join("providers"))
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap(),
+    );
     hub.register(spec(json!({"instance_id":"work","driver":"codex"})))
         .unwrap();
     factory

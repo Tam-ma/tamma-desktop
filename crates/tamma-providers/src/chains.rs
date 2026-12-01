@@ -49,11 +49,56 @@ fn d_cooldown() -> u64 {
     300
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleModels {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl RoleModels {
+    fn permits(&self, instance: &ProviderInstance, model: &str) -> bool {
+        let vendor = instance.driver.vendor();
+        let provider = instance.driver.display_provider();
+        let matches = |rule: &String| {
+            let (base, account) = rule
+                .split_once('#')
+                .map_or((rule.as_str(), None), |(b, a)| (b, Some(a)));
+            if let Some(id) = account.and_then(|id| id.strip_suffix("#default")) {
+                return id.eq_ignore_ascii_case(instance.instance_id.as_str())
+                    && instance.default_model.as_deref() == Some(model)
+                    && [vendor.as_str(), provider.as_str()]
+                        .iter()
+                        .any(|p| base.strip_suffix("/default") == Some(*p));
+            }
+            if account.is_some_and(|id| !id.eq_ignore_ascii_case(instance.instance_id.as_str())) {
+                return false;
+            }
+            for prefix in [&vendor, &provider] {
+                if base == prefix
+                    || base.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) == Some(model)
+                {
+                    return true;
+                }
+            }
+            model.contains('/')
+                && (base == model || model.split_once('/').is_some_and(|(p, _)| base == p))
+        };
+        // An opaque CLI default cannot establish eligibility for a model-specific policy.
+        if model.is_empty() && self.allow.iter().chain(&self.deny).any(|r| r.contains('/')) {
+            return false;
+        }
+        !self.deny.iter().any(matches) && (self.allow.is_empty() || self.allow.iter().any(matches))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwitchPolicy {
     #[serde(default)]
     pub mode: SwitchMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_models: Option<RoleModels>,
     /// Preemptively leave an account at or above this used share.
     #[serde(default = "d_threshold")]
     pub preemptive_threshold_pct: f64,
@@ -72,6 +117,7 @@ impl Default for SwitchPolicy {
     fn default() -> Self {
         SwitchPolicy {
             mode: SwitchMode::default(),
+            role_models: None,
             preemptive_threshold_pct: d_threshold(),
             auto_return_on_recovery: true,
             transient_failures_to_trip: d_trip(),
@@ -234,8 +280,8 @@ impl ChainConfig {
             let harness_default = e.model.is_empty()
                 && registry
                     .get(&e.instance_id)
-                    .is_some_and(|i| i.models.is_empty() && i.billing == Billing::Subscription);
-            if !harness_default && !valid_ref(&e.model) {
+                    .is_some_and(|i| i.billing == Billing::Subscription);
+            if !harness_default && !crate::probers::valid_model_id(&e.model) {
                 errors.push(format!("entries[{i}]: model must be 1-128 bytes"));
             }
             if !seen.insert((e.instance_id.to_ascii_lowercase(), e.model.clone())) {
@@ -404,6 +450,12 @@ pub fn evaluate(
 ) -> Vec<CandidateDecision> {
     let now = oracle.now_ms();
     let policy = &chain.policy;
+    // A more specific project chain must still respect the role policy saved in Settings.
+    let studio_policy = req
+        .role
+        .as_ref()
+        .and_then(|role| config.chains.get(&format!("desktop-{role}")))
+        .and_then(|c| c.policy.role_models.as_ref());
     chain
         .entries
         .iter()
@@ -431,8 +483,23 @@ pub fn evaluate(
                     if !oracle.enforces_restrictions(inst) {
                         ex.push(Exclusion::RestrictionsUnenforced);
                     }
-                    if !inst.models.is_empty() && !inst.models.contains(&e.model) {
+                    // A built-in catalog is a suggestion, not an account entitlement list.
+                    if !inst.catalog_builtin
+                        && !e.model.is_empty()
+                        && !inst.models.is_empty()
+                        && !inst.models.contains(&e.model)
+                    {
                         ex.push(Exclusion::ModelNotServed);
+                    }
+                    if policy
+                        .role_models
+                        .iter()
+                        .chain(studio_policy)
+                        .any(|policy| !policy.permits(inst, &e.model))
+                    {
+                        ex.push(Exclusion::RoleDenied {
+                            role: req.role.clone().unwrap_or_default(),
+                        });
                     }
                     for role in [&req.role, &req.task_type].into_iter().flatten() {
                         let denied = e.deny_roles.contains(role)

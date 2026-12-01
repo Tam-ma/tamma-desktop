@@ -484,7 +484,10 @@ async fn open_providers(
     {
         Ok(Ok(mut hub)) => {
             hub.decisions = decisions;
-            Some(Arc::new(hub))
+            let hub = Arc::new(hub);
+            let refresh = hub.clone();
+            tokio::task::spawn_blocking(move || refresh.refresh_stale_catalogs());
+            Some(hub)
         }
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "provider accounts disabled");

@@ -12,7 +12,7 @@ export interface DiffCursorWire {
 }
 
 export interface SettingsEntry { instance_id: string; model: string }
-export interface SettingsOrder { role: string; entries: SettingsEntry[] }
+export interface SettingsOrder { role: string; entries: SettingsEntry[]; role_models?: {allow: string[]; deny: string[]} }
 export interface DecisionRoleModelPairWire { small: string; large: string }
 export interface DecisionPointPolicyWire {
   mode: "off" | "observe" | "recommend" | "act";
@@ -81,6 +81,7 @@ export type DaemonOp =
       accent_color?: string;
       binary?: string;
       models?: string[];
+      default_model?: string;
     }
   | { op: "provider_detect"; instance_id?: string; driver?: string; binary?: string }
   | { op: "provider_login_terminal_start"; instance_id: string; rows?: number; cols?: number }

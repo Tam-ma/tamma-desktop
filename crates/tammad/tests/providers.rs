@@ -230,9 +230,16 @@ async fn multi_account_isolation_registry_and_restart() {
         .await
         .unwrap_err();
     assert_eq!(code(&err), Some(ErrorCode::Conflict));
+    let personal = c
+        .call(
+            "provider.account.status",
+            json!({"instance_id":"claude-personal"}),
+        )
+        .await
+        .unwrap();
     c.call(
         "provider.account.remove",
-        json!({"instance_id": "claude-personal", "expected_generation": 1}),
+        json!({"instance_id": "claude-personal", "expected_generation": personal["account"]["config_generation"]}),
     )
     .await
     .unwrap();

@@ -71,6 +71,14 @@ pub struct ProviderInstance {
     /// User-added models preserved across discovery.
     #[serde(default)]
     pub custom_models: Vec<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub discovered_at_ms: Option<i64>,
+    #[serde(default)]
+    pub catalog_builtin: bool,
+    #[serde(default)]
+    pub discovery_error: Option<String>,
     /// Non-secret adapter configuration, round-tripped verbatim.
     #[serde(default)]
     pub config: Value,
@@ -150,6 +158,8 @@ pub struct InstanceUpdateSpec {
     pub binary: Option<String>,
     #[serde(default)]
     pub models: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_model: Option<String>,
 }
 
 /// The persisted registry.
@@ -249,7 +259,11 @@ impl Registry {
             plan,
             accent_color: spec.accent_color,
             enabled,
-            custom_models: Vec::new(),
+            custom_models: spec.models.clone(),
+            default_model: None,
+            discovered_at_ms: None,
+            catalog_builtin: false,
+            discovery_error: None,
             models: spec.models,
             config: spec.config.unwrap_or(Value::Null),
             env: spec.env,
@@ -363,6 +377,20 @@ impl Registry {
             }
         }
         let inst = self.live_mut(&spec.instance_id)?;
+        if let Some(model) = spec.default_model.as_deref().filter(|m| !m.is_empty()) {
+            if !crate::probers::valid_model_id(model) {
+                return Err(HubError::invalid(
+                    "model IDs must be 1-128 bytes without control characters",
+                ));
+            }
+            if inst.billing == Billing::Subscription {
+                crate::drivers::harness::safe_token("model", model)
+                    .map_err(|_| HubError::invalid("invalid CLI model ID"))?;
+            }
+            if !inst.models.iter().any(|m| m == model) && inst.custom_models.len() >= 256 {
+                return Err(HubError::invalid("at most 256 custom models per account"));
+            }
+        }
         let mut changed = false;
         if let Some(home) = spec.account_home {
             if home != inst.account_home {
@@ -430,6 +458,23 @@ impl Registry {
                 inst.models = clean;
                 changed = true;
             }
+        }
+        if let Some(model) = spec.default_model {
+            if !model.is_empty() && !inst.models.contains(&model) {
+                inst.custom_models.push(model.clone());
+                inst.models.push(model.clone());
+                changed = true;
+            }
+            let next = (!model.is_empty()).then_some(model);
+            changed |= inst.default_model != next;
+            inst.default_model = next;
+        } else if inst
+            .default_model
+            .as_ref()
+            .is_some_and(|m| !inst.models.contains(m))
+        {
+            inst.default_model = None;
+            changed = true;
         }
         if changed {
             inst.config_generation += 1;
@@ -555,6 +600,7 @@ mod tests {
                 instance_id: "claude-work".into(),
                 account_home: None,
                 expected_generation: Some(1),
+                default_model: None,
                 display_name: Some("Claude Work".into()),
                 enabled: Some(false),
                 accent_color: Some("#2563EB".into()),

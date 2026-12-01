@@ -245,6 +245,7 @@ fn fixture(driver: &str, config: Value) -> Fixture {
         .clone();
     let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
     let ambient: Vec<(String, String)> = [
+        ("HOME", root.to_str().unwrap()),
         ("PATH", "/usr/bin:/bin"),
         ("GOOGLE_API_KEY", "canary-google"),
         ("GEMINI_API_KEY", "canary-gemini"),
@@ -1251,7 +1252,10 @@ fn acp_session_load_resume_discards_replayed_history_and_reuses_live_sessions() 
         assert_eq!(p["params"]["sessionId"], "s-old");
         a.notify("session/update", update("s-old", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "new"}})));
         a.reply(&p, json!({"stopReason": "end_turn"}));
-        // Same live process, same session: prompt directly, no load.
+        // Same live process: a newly selected model applies before the next prompt.
+        let model = a.expect("session/set_model");
+        assert_eq!(model["params"]["modelId"], "gemini-4-neon-high");
+        a.reply(&model, json!({}));
         let p = a.expect("session/prompt");
         assert_eq!(p["params"]["sessionId"], "s-old");
         a.reply(&p, json!({"stopReason": "end_turn"}));
@@ -1264,6 +1268,7 @@ fn acp_session_load_resume_discards_replayed_history_and_reuses_live_sessions() 
     let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
     assert_eq!(out.output, "new");
     assert_eq!(sink.text(), "new");
+    req.model = "gemini-4-neon-high".into();
     driver.run_turn(&f.ctx, &req).unwrap();
     assert_eq!(launcher.launches().len(), 1);
     drop(driver);
@@ -1746,4 +1751,25 @@ fn null_codex_limits_require_sign_in_and_release_the_server() {
     );
     assert_eq!(launcher.kills(), 1);
     launcher.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_discovers_with_an_unconfigured_agy_installation() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture("antigravity", json!({}));
+    let bin = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agy = bin.join("agy");
+    std::fs::write(
+        &agy,
+        "#!/bin/sh\n[ \"$1\" = models ] || exit 1\nprintf 'catalog-test\\tTest model\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    assert_eq!(
+        driver.discover_models(&f.ctx).unwrap(),
+        vec!["catalog-test"]
+    );
 }

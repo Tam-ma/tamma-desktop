@@ -407,7 +407,7 @@ pub fn model_ids(result: &Value) -> Vec<String> {
 
 /// A catalog model id that is safe to persist (bounded, printable).
 pub fn valid_model_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
 }
 
 // ---------------------------------------------------------------------------------------------

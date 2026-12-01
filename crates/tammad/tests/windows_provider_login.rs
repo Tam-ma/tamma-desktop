@@ -12,7 +12,8 @@ use tamma_pty::{PtySupervisor, SpawnRequest};
 #[ignore = "requires the Windows CI provider installation"]
 fn official_login_streams_visible_output() {
     let root = tempfile::tempdir().unwrap();
-    let hub = ProviderHub::open(HubConfig::new(root.path().into()), Arc::new(|_| {})).unwrap();
+    let hub =
+        Arc::new(ProviderHub::open(HubConfig::new(root.path().into()), Arc::new(|_| {})).unwrap());
     let driver = std::env::var("SMOKE_DRIVER").unwrap();
     hub.register(serde_json::from_value(json!({"instance_id":"smoke","driver":driver})).unwrap())
         .unwrap();

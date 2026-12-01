@@ -1,3 +1,4 @@
+import type { ModelChoice } from "./settings-routing";
 /**
  * Config Studio model (Story D9-4 AC3/AC5): batteries-included presets, a
  * two-way TOML projection for Power Mode, schema validation with line numbers,
@@ -198,21 +199,29 @@ export interface ConfigIssue {
   line?: number;
 }
 
-const MODEL_ID = /^[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9._-]*$/;
+const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*\/[a-zA-Z0-9][a-zA-Z0-9._:/@-]*(?:#[a-zA-Z0-9_-]+(?:#default)?)?$/;
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]*$/;
 
 function matchesEntry(model: string, entry: string): boolean {
-  return entry === model || entry === providerOf(model);
+  return entry === model || entry === model.split("#")[0] || entry === providerOf(model);
 }
 
-export function eligibleForRole(config: StudioConfig, role: Role, model: string): string | null {
+export function eligibleForRole(config: StudioConfig, role: Role, model: string, choice?: ModelChoice): string | null {
   const r = config.roles[role];
-  if (r.deny.some((e) => matchesEntry(model, e))) return `denied for ${role}`;
-  if (r.allow.length > 0 && !r.allow.some((e) => matchesEntry(model, e))) return `not in ${role} allow-list`;
+  const resolved = choice?.model || choice?.defaultModel;
+  if (choice && !resolved && [...r.allow, ...r.deny].some(rule => rule.includes("/"))) return `unknown model for ${role}`;
+  const keys = choice ? [choice.vendor, choice.provider ?? choice.vendor].map(prefix =>
+    `${prefix}/${resolved ?? ""}#${choice.instance_id}`) : [model];
+  if (choice && resolved?.includes("/")) keys.push(`${resolved}#${choice.instance_id}`);
+  const matches = (rule: string) => keys.some(key => matchesEntry(key, rule))
+    || Boolean(choice && resolved && resolved === choice.defaultModel
+      && [choice.vendor, choice.provider].some(prefix => rule === `${prefix}/default#${choice.instance_id}#default`));
+  if (r.deny.some(matches)) return `denied for ${role}`;
+  if (r.allow.length > 0 && !r.allow.some(matches)) return `not in ${role} allow-list`;
   return null;
 }
 
-export function validateConfig(c: StudioConfig): ConfigIssue[] {
+export function validateConfig(c: StudioConfig, choices?: ModelChoice[]): ConfigIssue[] {
   const issues: ConfigIssue[] = [];
   if (!Number.isInteger(c.autonomy) || c.autonomy < 70 || c.autonomy > 100) {
     issues.push({ path: "autonomy", message: "autonomy must be an integer from 70 to 100" });
@@ -233,7 +242,11 @@ export function validateConfig(c: StudioConfig): ConfigIssue[] {
     }
     if (new Set(list).size !== list.length) issues.push({ path: `tasks.${kind}`, message: `${kind} lists a model twice` });
     const role = TASK_ROLE[kind];
-    if (list.length > 0 && list.every((m) => eligibleForRole(c, role, m) !== null)) {
+    if (list.length > 0 && list.every((m) => {
+      // Structural validation (including TOML import) can run before accounts load.
+      if (!choices && m.endsWith("#default")) return false;
+      return eligibleForRole(c, role, m, choices?.find(choice => choice.key === m)) !== null;
+    })) {
       issues.push({ path: `tasks.${kind}`, message: `no ${kind} model is eligible for the ${role} role` });
     }
   }

@@ -111,6 +111,7 @@ pub fn driver_status_args(driver: &DriverKind) -> Option<&'static [&'static str]
         DriverKind::Cursor => Some(&["status"]),
         DriverKind::OpenCode => Some(&["auth", "list"]),
         DriverKind::Antigravity => Some(&["models"]),
+        DriverKind::Pi => Some(&["--list-models"]),
         _ => None,
     }
 }
@@ -514,6 +515,40 @@ pub(crate) fn interpret_opencode_auth_list(out: &ProbeOutput) -> AuthStatus {
     interpret_status(out.success, out.timed_out, &out.stdout, &out.stderr)
 }
 
+/// Pi lists only models with configured access. A successful exit with its
+/// "No models available" message is an empty catalog, not an authenticated account.
+pub(crate) fn pi_models(output: &str) -> Option<Vec<String>> {
+    let mut lines = output.trim().lines();
+    let first = lines.next()?.trim();
+    if first.starts_with("No models available") {
+        return Some(Vec::new());
+    }
+    if !first.split_whitespace().take(2).eq(["provider", "model"]) {
+        return None;
+    }
+    Some(
+        lines
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let id = format!("{}/{}", fields.next()?, fields.next()?);
+                (crate::drivers::harness::safe_token("model", &id).is_ok()
+                    && crate::probers::valid_model_id(&id))
+                .then_some(id)
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn pi_auth(success: bool, output: &str) -> AuthStatus {
+    match success.then(|| pi_models(output)).flatten() {
+        Some(ids) if !ids.is_empty() => {
+            AuthStatus::new(AuthState::Authenticated, "Pi has configured models")
+        }
+        Some(_) => AuthStatus::new(AuthState::Required, "Pi has no configured models"),
+        None => AuthStatus::new(AuthState::Unknown, "could not read the Pi model list"),
+    }
+}
+
 fn check_gemini_auth(env: &[(String, String)]) -> AuthStatus {
     let folder = env_lookup(env, "GEMINI_HOME")
         .map(PathBuf::from)
@@ -659,6 +694,8 @@ pub fn detect_driver(
             Ok(out) => {
                 if matches!(driver, DriverKind::OpenCode) {
                     interpret_opencode_auth_list(&out)
+                } else if *driver == DriverKind::Pi {
+                    pi_auth(out.success, &out.stdout)
                 } else {
                     let (email, plan) = extract_json_auth_fields(&out.stdout);
                     auth_email = email;
@@ -700,6 +737,23 @@ pub fn detect_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_authentication_uses_configured_model_rows() {
+        let table = "provider  model        context  max-out  thinking  images
+example   small-model  16K      4K       no        no";
+        assert_eq!(pi_models(table), Some(vec!["example/small-model".into()]));
+        assert_eq!(pi_auth(true, table).state, AuthState::Authenticated);
+        assert_eq!(
+            pi_auth(true, "No models available. Use /login.").state,
+            AuthState::Required
+        );
+        assert_eq!(pi_auth(false, table).state, AuthState::Unknown);
+        assert_eq!(
+            pi_auth(true, "unsupported option").state,
+            AuthState::Unknown
+        );
+    }
 
     #[test]
     fn parses_semver_versions_and_rejects_failures() {

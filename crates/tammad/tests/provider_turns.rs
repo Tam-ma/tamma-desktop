@@ -346,6 +346,18 @@ async fn setup_check_login_and_models_refresh() {
     register_claude(&mut c, "work").await;
     let shim = factory.account("work");
 
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let list = c.call("provider.account.list", json!({})).await.unwrap();
+            if list["accounts"][0]["discovered_at_ms"].is_number() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(shim.counters().discoveries, 1);
     // Signed out: the setup check reports a sign-in step and never starts a login itself.
     shim.set_auth(AuthStatus::new(AuthState::Required, "not signed in"));
     let report = c
@@ -386,6 +398,7 @@ async fn setup_check_login_and_models_refresh() {
             models: Vec::new(),
         }),
     );
+    shim.set_models(Ok(vec!["after-login".into()]));
     let started = c
         .call(
             "provider.account.login.start",
@@ -445,6 +458,9 @@ async fn setup_check_login_and_models_refresh() {
     assert_eq!(status["login"]["verified"], true);
     assert_eq!(status["instance_state"], "active");
     assert_eq!(shim.counters().logins, 1);
+    assert_eq!(shim.counters().discoveries, 2);
+    let list = c.call("provider.account.list", json!({})).await.unwrap();
+    assert_eq!(list["accounts"][0]["models"][0], "after-login");
 
     // Explicit model refresh persists the catalog and bumps the config generation.
     shim.set_models(Ok(vec![
@@ -478,14 +494,17 @@ async fn setup_check_login_and_models_refresh() {
         .unwrap();
     assert_eq!(refreshed["models"][2], "custom-model");
     shim.set_models(Err(ProviderError::unsupported("no catalog")));
-    let err = c
+    let fallback = c
         .call(
             "provider.account.models.refresh",
             json!({"instance_id": "work"}),
         )
         .await
-        .unwrap_err();
-    assert_eq!(code(&err), Some(ErrorCode::InvalidParams));
+        .unwrap();
+    assert!(fallback["models"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("haiku")));
 
     let replay = c
         .call("events.replay", json!({"after_seq": "0", "limit": 512}))

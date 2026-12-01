@@ -72,8 +72,17 @@ const MAX_STEER: usize = 16 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct SettingsOrder {
     role: String,
+    #[serde(default)]
+    role_models: Option<SettingsRoleModels>,
     entries: Vec<SettingsEntry>,
 }
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsRoleModels {
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsEntry {
@@ -257,6 +266,8 @@ pub enum DaemonOp {
         binary: Option<String>,
         #[serde(default)]
         models: Option<Vec<String>>,
+        #[serde(default)]
+        default_model: Option<String>,
     },
     ProviderDetect {
         #[serde(default)]
@@ -1466,12 +1477,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             accent_color,
             binary,
             models,
+            default_model,
         } => {
             if let Some(mode) = account_home {
                 m.insert("account_home".into(), json!(mode));
             }
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             put(&mut m, "expected_generation", *expected_generation);
+            if let Some(model) = default_model {
+                m.insert("default_model".into(), json!(model));
+            }
             if let Some(name) = display_name {
                 m.insert(
                     "display_name".into(),
@@ -1725,8 +1740,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 if order.entries.is_empty() || order.entries.len() > 64 {
                     return Err(bad("choose 1–64 models per role"));
                 }
-                chains.push(json!({"id": format!("desktop-{role}"), "scope": {"role":role}, "entries":order.entries,
-                    "policy":{"mode":if *within_tier {"auto_within_tier"} else {"auto_any_in_chain"}, "auto_return_on_recovery":switch_back, "preemptive_threshold_pct":threshold}}));
+                let mut chain = json!({"id": format!("desktop-{role}"), "scope": {"role":role}, "entries":order.entries,
+                    "policy":{"mode":if *within_tier {"auto_within_tier"} else {"auto_any_in_chain"}, "auto_return_on_recovery":switch_back, "preemptive_threshold_pct":threshold}});
+                if let Some(policy) = &order.role_models {
+                    chain["policy"]["role_models"] = json!(policy);
+                }
+                chains.push(chain);
             }
             m.insert("chain".into(), chains.remove(0));
             m.insert("additional_chains".into(), json!(chains));
@@ -3746,7 +3765,7 @@ mod tests {
         ];
         let orders: Vec<Value> = roles
             .iter()
-            .map(|r| json!({"role": r, "entries": [{"instance_id": "claude-1", "model": "haiku"}]}))
+            .map(|r| json!({"role": r, "role_models":{"allow":["claude/haiku"],"deny":[]}, "entries": [{"instance_id": "claude-1", "model": "haiku"}]}))
             .collect();
         let parsed = op(json!({
             "op": "routing_order_set",
@@ -3760,6 +3779,10 @@ mod tests {
         let (method, params) = plan(&parsed).expect("all workflow role orders must validate");
         assert_eq!(method, "provider.routing.chain.set");
         assert_eq!(params["chain"]["scope"]["role"], "researcher");
+        assert_eq!(
+            params["chain"]["policy"]["role_models"]["allow"],
+            json!(["claude/haiku"])
+        );
         assert_eq!(params["additional_chains"].as_array().unwrap().len(), 10);
     }
 
