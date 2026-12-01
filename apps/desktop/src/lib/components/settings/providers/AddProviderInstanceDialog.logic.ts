@@ -154,7 +154,7 @@ export const ACCOUNT_FOLDER_FALLBACK = "Something went wrong adding this account
 const RAW_RPC = /^Tamma reported an error -?\d+:\s*/;
 const IN_USE = /Account folder already used by\s+(\S+)/;
 // The backend's own folder guidance that is already written for people.
-const PLAIN_ADVICE = /^(Choose |This tool |This agent |Account folder must not traverse a symbolic link|[A-Z_]+ must contain an absolute folder path)/;
+const PLAIN_ADVICE = /^(Choose |This tool |This agent |Account folder must not traverse a symbolic link|[A-Z_]+ must contain an absolute folder path|The files of a removed account with this name couldn't be cleared yet)/;
 
 /**
  * Turn an add/change-folder failure into plain English. Internal codes and text never reach

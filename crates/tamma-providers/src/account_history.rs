@@ -98,10 +98,12 @@ impl AccountHistory {
             .filter(|p| p.instance_id.eq_ignore_ascii_case(instance_id))
             .find(|p| p.created_at_ms <= at_ms && at_ms < p.removed_at_ms)
         {
-            let key = self
-                .key_at(past.instance_nonce.as_deref(), at_ms)
-                // Accounts removed before key changes were logged keep their last key.
-                .unwrap_or_else(|| past.account_key.clone());
+            let key = match past.instance_nonce.as_deref() {
+                // Before its first logged key, an account's key was not known yet.
+                Some(nonce) => self.key_at(Some(nonce), at_ms).unwrap_or(None),
+                // Removed before key changes were logged: only its last key is known.
+                None => past.account_key.clone(),
+            };
             return Some(AccountAt {
                 instance_nonce: past.instance_nonce.clone(),
                 account_key: key,
@@ -119,5 +121,59 @@ impl AccountHistory {
                 .unwrap_or(None),
             removed: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn past(nonce: Option<&str>, key: Option<&str>) -> PastAccount {
+        PastAccount {
+            instance_id: "claude".into(),
+            instance_nonce: nonce.map(Into::into),
+            account_key: key.map(Into::into),
+            created_at_ms: 100,
+            removed_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn before_its_login_was_known_an_account_has_no_key() {
+        let history = AccountHistory {
+            past: vec![past(Some("n1"), Some("k1"))],
+            key_changes: vec![KeyChange {
+                instance_id: "claude".into(),
+                instance_nonce: "n1".into(),
+                account_key: Some("k1".into()),
+                at_ms: 500,
+            }],
+        };
+        let registry = Registry::default();
+        assert_eq!(
+            history
+                .account_at(&registry, "claude", 200)
+                .unwrap()
+                .account_key,
+            None
+        );
+        assert_eq!(
+            history
+                .account_at(&registry, "claude", 600)
+                .unwrap()
+                .account_key,
+            Some("k1".into())
+        );
+        // Removed before this history existed (no nonce): its last key is all there is.
+        let old = AccountHistory {
+            past: vec![past(None, Some("k0"))],
+            key_changes: Vec::new(),
+        };
+        assert_eq!(
+            old.account_at(&registry, "claude", 200)
+                .unwrap()
+                .account_key,
+            Some("k0".into())
+        );
     }
 }

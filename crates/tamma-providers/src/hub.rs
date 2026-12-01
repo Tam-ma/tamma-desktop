@@ -1112,6 +1112,15 @@ fn sel_of(d: &CandidateDecision) -> Selection {
 }
 
 impl HubState {
+    /// Whether `id` is still the very account some work was started for: the same add (nonce)
+    /// and the same credentials. Late work of a removed account, or of credentials since
+    /// replaced, must not touch what is there now.
+    fn same_account(&self, id: &str, credential_generation: u64, nonce: &str) -> bool {
+        self.registry.live(id).is_ok_and(|i| {
+            i.credential_generation == credential_generation && i.instance_nonce == nonce
+        })
+    }
+
     /// Drops everything kept for a removed account, so a new account that reuses its id starts
     /// clean: usage and limits, a remembered ACP sign-in, its places in rankings and project
     /// orders (and rules naming it), routing that points at it, and native sessions it could
@@ -2741,6 +2750,21 @@ impl ProviderHub {
         Ok(self.instance_view(&inst))
     }
 
+    /// Whether `remove(id, expected_generation)` would be accepted right now (so a caller can
+    /// stop what runs in the account's folder before it is deleted).
+    pub fn check_removable(
+        &self,
+        id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(), HubError> {
+        let inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(id, expected_generation)?;
+        inner.state.registry.live(id).map(|_| ())
+    }
+
     /// The private folder Tamma keeps for an account (login terminals run inside it).
     pub fn account_dir(&self, id: &str) -> Option<std::path::PathBuf> {
         ProviderInstanceId::parse(id)
@@ -2800,19 +2824,9 @@ impl ProviderHub {
             .account_at(&inner.state.registry, instance_id, at_ms)
     }
 
+    /// Fences every live attempt on `id`, including pinned turns that never had a route.
     fn fence_instance(inner: &mut Inner, id: &str) -> Vec<String> {
-        let workflows: Vec<String> = inner
-            .state
-            .routes
-            .keys()
-            .filter(|wf| {
-                inner
-                    .attempts
-                    .active(wf)
-                    .is_some_and(|a| a.instance_id.eq_ignore_ascii_case(id))
-            })
-            .cloned()
-            .collect();
+        let workflows = inner.attempts.workflows_on(id);
         for wf in &workflows {
             inner.attempts.fence(wf);
         }
@@ -3146,6 +3160,14 @@ impl ProviderHub {
             let mut guard = self.lock();
             let inner = &mut *guard;
             let now = self.now();
+            // Still the same account the check started for (not removed and added again, and
+            // not signed in again meanwhile).
+            if !inner
+                .state
+                .same_account(&account, inst.credential_generation, &inst.instance_nonce)
+            {
+                return Err(account_changed());
+            }
             let current = inner.state.registry.live(&account)?.clone();
             let u = inner.state.usage_mut(&current);
             if let Some(last) = u.last_manual_try_ms.filter(|t| now - t < gap) {
@@ -3185,6 +3207,12 @@ impl ProviderHub {
         let limits = {
             let mut guard = self.lock();
             let inner = &mut *guard;
+            if !inner
+                .state
+                .same_account(&account, inst.credential_generation, &inst.instance_nonce)
+            {
+                return Err(account_changed());
+            }
             let current = inner.state.registry.live(&account)?.clone();
             let u = inner.state.usage_mut(&current);
             if let Some(b) = u.hard_block.as_mut() {
@@ -3572,8 +3600,19 @@ impl ProviderHub {
         let now = self.now();
         let record = {
             let mut inner = self.lock();
-            let Some(r) = inner.state.credits.by_command.get_mut(&spec.command_id) else {
-                // The account was removed meanwhile, and its records with it.
+            let same = inner.state.same_account(
+                &spec.instance_id,
+                inst.credential_generation,
+                &inst.instance_nonce,
+            );
+            let Some(r) = inner
+                .state
+                .credits
+                .by_command
+                .get_mut(&spec.command_id)
+                .filter(|r| same && r.credential_generation == inst.credential_generation)
+            else {
+                // The account was removed (its records with it) or signed in again meanwhile.
                 return Err(HubError::conflict(
                     "the account was removed while its credit was being used",
                 ));
@@ -4604,6 +4643,7 @@ impl ProviderHub {
                     .ok()
                     .filter(|i| {
                         i.credential_generation == dispatch.ctx.instance.credential_generation
+                            && i.instance_nonce == dispatch.ctx.instance.instance_nonce
                     })
                     .cloned()
                 {
@@ -4613,7 +4653,14 @@ impl ProviderHub {
                         .observe_rate_limits(&observed, now);
                 }
             }
-            if inner.attempts.finish(&dispatch.fence).is_err() {
+            let finished = inner.attempts.finish(&dispatch.fence).is_ok();
+            if !finished
+                || !inner.state.same_account(
+                    &dispatch.selection.instance_id,
+                    dispatch.credential_generation,
+                    &dispatch.ctx.instance.instance_nonce,
+                )
+            {
                 inner.state.cost.mark_uncertain(&dispatch.fence.attempt_id);
                 self.save(inner)?;
                 return Err(HubError::conflict(
@@ -5451,6 +5498,7 @@ impl ProviderHub {
             let driver = self.factory.driver(&inst);
             let login_id = view.login_id.clone();
             let generation = inst.credential_generation;
+            let nonce = inst.instance_nonce.clone();
             let identity = AcpLoginIdentity::from_context(&ctx);
             let spawned = std::thread::Builder::new()
                 .name("tamma-provider-login".into())
@@ -5464,10 +5512,10 @@ impl ProviderHub {
                     };
                     let result = driver.login(&ctx, &control, &progress);
                     if let Some(hub) = weak.upgrade() {
-                        let verified = result.as_ref().is_ok_and(|o| o.verified);
                         let instance_id = ctx.instance.instance_id.to_string();
-                        hub.finish_login(&login_id, generation, identity, result);
-                        if verified {
+                        // Only a sign-in that was applied to this very account: a stale one
+                        // (removed account, replaced credentials) never triggers a check.
+                        if hub.finish_login(&login_id, generation, &nonce, identity, result) {
                             hub.refresh_identity(&instance_id);
                         }
                     }
@@ -5481,25 +5529,31 @@ impl ProviderHub {
         Ok(json!({"login": current, "started": fresh}))
     }
 
+    /// Records how a sign-in ended. Returns whether a verified sign-in was applied.
     fn finish_login(
         &self,
         login_id: &str,
         generation: u64,
+        nonce: &str,
         identity: Option<AcpLoginIdentity>,
         result: Result<LoginOutcome, ProviderError>,
-    ) {
+    ) -> bool {
+        // A removed account's sign-ins are dropped from the registry: nothing to apply.
         let Some(view) = self.logins.get(login_id) else {
-            return;
+            return false;
         };
         let now = self.now();
+        let mut applied = false;
         let result = result.and_then(|outcome| {
             if outcome.verified {
-                self.apply_login(&view, generation, identity, &outcome, now)
+                self.apply_login(&view, generation, nonce, identity, &outcome, now)
                     .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.message))?;
+                applied = true;
             }
             Ok(outcome)
         });
         self.logins.finish(login_id, &result, self.now());
+        applied
     }
 
     /// Applies a verified sign-in: `AuthRequired` → `Active`, clears the auth-required usage
@@ -5508,6 +5562,7 @@ impl ProviderHub {
         &self,
         view: &LoginView,
         generation: u64,
+        nonce: &str,
         identity: Option<AcpLoginIdentity>,
         outcome: &LoginOutcome,
         now: i64,
@@ -5518,6 +5573,7 @@ impl ProviderHub {
         let inst = {
             let i = inner.state.registry.live_mut(id)?;
             if i.credential_generation != generation
+                || i.instance_nonce != nonce
                 || (matches!(i.driver, crate::ids::DriverKind::AcpRegistry(_))
                     && (identity.is_none()
                         || AcpLoginIdentity::from_context(&self.context(i)?) != identity))
@@ -5610,21 +5666,40 @@ impl ProviderHub {
     // Account creation and verified sign-in have already committed. Report catalog
     // failures independently so a refresh cannot change their outcome.
     fn refresh_after_change(&self, id: &str) {
+        let started_for = self
+            .lock()
+            .state
+            .registry
+            .live(id)
+            .ok()
+            .map(|i| (i.credential_generation, i.instance_nonce.clone()));
+        let Some((generation, nonce)) = started_for else {
+            return;
+        };
         if let Err(error) = self.models_refresh(id) {
             tracing::warn!(code = ?error.code, "could not complete account model discovery");
-            let mut inner = self.lock();
-            if let Ok(i) = inner.state.registry.live_mut(id) {
-                i.discovery_error =
-                    Some("the catalog could not be saved; refresh models to try again".into());
-                let inst = i.clone();
-                let _ = self.save(&inner);
-                self.emit(vec![inner.state.account_event(
-                    ev::ACCOUNT_MODELS_REFRESHED,
-                    &inst,
-                    self.now(),
-                    json!({}),
-                )]);
-            }
+            self.note_discovery_failure(id, generation, &nonce);
+        }
+    }
+
+    /// Marks a failed catalog refresh on the account it ran for, and never on a new account
+    /// that has since taken its name (or on credentials replaced meanwhile).
+    fn note_discovery_failure(&self, id: &str, generation: u64, nonce: &str) {
+        let mut inner = self.lock();
+        if !inner.state.same_account(id, generation, nonce) {
+            return;
+        }
+        if let Ok(i) = inner.state.registry.live_mut(id) {
+            i.discovery_error =
+                Some("the catalog could not be saved; refresh models to try again".into());
+            let inst = i.clone();
+            let _ = self.save(&inner);
+            self.emit(vec![inner.state.account_event(
+                ev::ACCOUNT_MODELS_REFRESHED,
+                &inst,
+                self.now(),
+                json!({}),
+            )]);
         }
     }
 
@@ -6060,6 +6135,12 @@ impl ProviderHub {
 }
 
 /// This install's identity salt: read from `path`, or created (32 random bytes, owner-only).
+/// Work for an account outlived it: the account was removed (perhaps added again under the same
+/// name) or signed in again meanwhile. Nothing is written.
+fn account_changed() -> HubError {
+    HubError::conflict("This account changed while the check ran. Try again.")
+}
+
 /// Saved state from a newer Tamma: say so plainly, and never touch it.
 fn newer_state_error() -> HubError {
     HubError::invalid("This data was saved by a newer version of Tamma. Update Tamma to open it.")
@@ -6170,8 +6251,15 @@ mod account_reuse_tests {
     use crate::setup::{AuthState, AuthStatus};
 
     fn hub(dir: &std::path::Path) -> Arc<ProviderHub> {
+        hub_with(dir, crate::drivers::ScriptedFactory::new())
+    }
+
+    fn hub_with(
+        dir: &std::path::Path,
+        factory: Arc<crate::drivers::ScriptedFactory>,
+    ) -> Arc<ProviderHub> {
         let mut config = HubConfig::new(dir.join("providers"));
-        config.factory = crate::drivers::ScriptedFactory::new();
+        config.factory = factory;
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), dir.display().to_string())]);
         Arc::new(
             ProviderHub::open(
@@ -6231,7 +6319,11 @@ mod account_reuse_tests {
     /// Codex is another provider: the same email is another account.
     #[test]
     fn the_history_key_follows_the_provider_not_the_adapter() {
-        let salt = [7u8; 32];
+        // A fresh random salt each run (no fixed value ever flows into a salt).
+        let salt: Vec<u8> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]
+            .iter()
+            .flat_map(|u| *u.as_bytes())
+            .collect();
         let login = crate::setup::identity_key(Some("me@example.invalid"), None).unwrap();
         let key = |driver: &str| {
             login.account_key(
@@ -6247,5 +6339,158 @@ mod account_reuse_tests {
             crate::setup::account_key(&salt, "ab", "c"),
             crate::setup::account_key(&salt, "a", "bc")
         );
+    }
+
+    fn snapshot(hub: &ProviderHub, id: &str) -> ProviderInstance {
+        hub.lock().state.registry.live(id).unwrap().clone()
+    }
+
+    /// Remove `claude` and add it again from inside a driver call that is still out.
+    fn replace_during_next_call(factory: &crate::drivers::ScriptedFactory, hub: &Arc<ProviderHub>) {
+        let weak = Arc::downgrade(hub);
+        factory.account("claude").during_next_call(move || {
+            let hub = weak.upgrade().unwrap();
+            hub.remove("claude", None).unwrap();
+            add(&hub, "claude");
+        });
+    }
+
+    /// A pinned turn (no route) is fenced too, and nothing of it can settle on a new account.
+    #[test]
+    fn pinned_turns_of_a_removed_account_are_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "claude");
+        let old = snapshot(&hub, "claude");
+        let fence = {
+            let now = hub.now();
+            let mut inner = hub.lock();
+            assert!(!inner.state.routes.contains_key("pinned-wf"));
+            inner
+                .attempts
+                .begin("pinned-wf", "claude", "m", now)
+                .unwrap()
+        };
+        hub.remove("claude", None).unwrap();
+        assert!(!hub.lock().attempts.validate(&fence));
+        add(&hub, "claude");
+        assert!(!hub.lock().state.same_account(
+            "claude",
+            old.credential_generation,
+            &old.instance_nonce
+        ));
+        let new = snapshot(&hub, "claude");
+        assert!(hub.lock().state.same_account(
+            "claude",
+            new.credential_generation,
+            &new.instance_nonce
+        ));
+    }
+
+    #[test]
+    fn a_failed_refresh_never_marks_a_new_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "claude");
+        let old = snapshot(&hub, "claude");
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        hub.note_discovery_failure("claude", old.credential_generation, &old.instance_nonce);
+        assert_eq!(snapshot(&hub, "claude").discovery_error, None);
+        let new = snapshot(&hub, "claude");
+        hub.note_discovery_failure("claude", new.credential_generation, &new.instance_nonce);
+        assert!(snapshot(&hub, "claude").discovery_error.is_some());
+    }
+
+    /// A removed account's sign-ins are forgotten: never shown for a new account under its
+    /// name, and a late one is never applied (or followed by a sign-in check).
+    #[test]
+    fn sign_ins_of_a_removed_account_are_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "claude");
+        let old = snapshot(&hub, "claude");
+        let (view, _, fresh) =
+            hub.logins
+                .begin("claude", crate::setup::LoginMethod::OfficialCli, hub.now());
+        assert!(fresh);
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        assert!(hub.logins.get(&view.login_id).is_none());
+        assert!(hub.logins.latest_for("claude").is_none());
+        let outcome = crate::setup::LoginOutcome {
+            verified: true,
+            detail: "signed in".into(),
+            models: Vec::new(),
+        };
+        assert!(!hub.finish_login(
+            &view.login_id,
+            old.credential_generation,
+            &old.instance_nonce,
+            None,
+            Ok(outcome),
+        ));
+    }
+
+    #[test]
+    fn a_credit_used_by_a_removed_account_never_lands_on_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let hub = hub_with(dir.path(), factory.clone());
+        add(&hub, "claude");
+        factory.account("claude").set_credits(&["c1"]);
+        {
+            let inst = snapshot(&hub, "claude");
+            let mut inner = hub.lock();
+            inner.state.usage_mut(&inst).reset_credits = vec![crate::usage::ResetCredit {
+                id: "c1".into(),
+                label: "reset".into(),
+                window_id: None,
+                expires_at_ms: None,
+            }];
+        }
+        replace_during_next_call(&factory, &hub);
+        let result = hub.redeem(
+            serde_json::from_value(json!({
+                "command_id": "7d3f6f0e-4a8b-4d2c-9e1f-0a1b2c3d4e5f",
+                "instance_id": "claude", "credit_id": "c1"
+            }))
+            .unwrap(),
+        );
+        assert!(result.is_err(), "{result:?}");
+        let inner = hub.lock();
+        assert!(inner.state.credits.by_command.is_empty());
+        assert!(inner
+            .state
+            .usage
+            .get("claude")
+            .is_none_or(|u| u.reset_credits.is_empty()));
+    }
+
+    #[test]
+    fn try_again_of_a_removed_account_never_touches_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let hub = hub_with(dir.path(), factory.clone());
+        add(&hub, "claude");
+        // The quiet usage read turns out unsupported, so the check falls through to the step
+        // that stamps the account.
+        factory
+            .account("claude")
+            .set_probe(Err(ProviderError::unsupported("no usage read")));
+        replace_during_next_call(&factory, &hub);
+        // Either the read's own check or the re-check before stamping stops it; the new
+        // account is never stamped and never reported as back.
+        let tried = hub.limit_try_again("claude");
+        assert!(
+            tried.as_ref().map_or(true, |v| v["status"] != "back"),
+            "{tried:?}"
+        );
+        let inner = hub.lock();
+        assert!(inner
+            .state
+            .usage
+            .get("claude")
+            .is_none_or(|u| u.last_manual_try_ms.is_none() && u.hard_block.is_none()));
     }
 }

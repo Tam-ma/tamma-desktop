@@ -88,11 +88,32 @@ struct Script {
     mcp_seen: Vec<Vec<String>>,
 }
 
+/// Something to run in the middle of the next driver call (e.g. remove the account), so tests
+/// can change the world while a call is out.
+#[derive(Default)]
+struct DuringCall(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for DuringCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DuringCall")
+    }
+}
+
+impl DuringCall {
+    fn run(&self) {
+        let next = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(f) = next {
+            f();
+        }
+    }
+}
+
 /// One scripted account.
 #[derive(Debug)]
 pub struct ScriptedAccount {
     instance_id: String,
     script: Mutex<Script>,
+    during_call: DuringCall,
 }
 
 fn default_caps() -> Capabilities {
@@ -120,6 +141,7 @@ impl ScriptedAccount {
     fn new(instance_id: &str) -> Self {
         ScriptedAccount {
             instance_id: instance_id.to_owned(),
+            during_call: DuringCall::default(),
             script: Mutex::new(Script {
                 capabilities: default_caps(),
                 turn_queue: VecDeque::new(),
@@ -146,6 +168,12 @@ impl ScriptedAccount {
 
     fn lock(&self) -> MutexGuard<'_, Script> {
         self.script.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Runs `f` while the next usage probe, model discovery or credit redemption is out
+    /// (before it answers).
+    pub fn during_next_call(&self, f: impl FnOnce() + Send + 'static) {
+        *self.during_call.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
     }
 
     /// Queues an error for the next turn.
@@ -322,6 +350,7 @@ impl ProviderDriver for ScriptedDriver {
     }
 
     fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        self.account.during_call.run();
         let mut s = self.account.lock();
         s.counters.discoveries += 1;
         s.env_seen.push(ctx.env.vars().clone());
@@ -413,6 +442,7 @@ impl ProviderDriver for ScriptedDriver {
     }
 
     fn probe_usage(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
+        self.account.during_call.run();
         let mut s = self.account.lock();
         s.counters.probes += 1;
         s.env_seen.push(ctx.env.vars().clone());
@@ -494,6 +524,7 @@ impl ProviderDriver for ScriptedDriver {
         credit_id: &str,
         _window_id: Option<&str>,
     ) -> Result<RedeemOutcome, ProviderError> {
+        self.account.during_call.run();
         let mut s = self.account.lock();
         s.counters.redeem_dispatches += 1;
         if s.spent.contains(credit_id) {

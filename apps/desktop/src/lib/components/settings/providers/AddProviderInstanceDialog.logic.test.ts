@@ -110,6 +110,9 @@ describe("account folder helpers", () => {
       .toBe("Choose an account folder outside a Git repository");
     expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32602: Account folder must not traverse a symbolic link" }, "Claude", []))
       .toBe("Account folder must not traverse a symbolic link");
+    const stillClearing = "The files of a removed account with this name couldn't be cleared yet. Try again, or use a different name.";
+    expect(accountFolderErrorMessage({ code: "DAEMON.CONFLICT", message: `Tamma reported an error -32010: ${stillClearing}` }, "Claude", []))
+      .toBe(stillClearing);
     expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32602: XDG_DATA_HOME must contain an absolute folder path" }, "OpenCode", []))
       .toBe("XDG_DATA_HOME must contain an absolute folder path");
     expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32603: boom" }, "Claude", []))

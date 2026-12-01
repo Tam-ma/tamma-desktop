@@ -335,17 +335,21 @@ fn call(
         }
         "provider.account.remove" => {
             let p: InstanceParams = params(raw)?;
-            let removed = hub.remove(&p.instance_id, p.expected_generation);
-            // A sign-in terminal still open for it must not keep writing into a folder a new
-            // account with the same name would use.
-            if let Some(dir) = hub.account_dir(&p.instance_id).filter(|_| removed.is_ok()) {
+            // Validate first, then close any sign-in terminal still running in the account's
+            // folder, and only then delete the folder: a terminal's working folder can't be
+            // deleted on Windows, and elsewhere its CLI could keep writing into it.
+            if let Err(e) = hub.check_removable(&p.instance_id, p.expected_generation) {
+                return Err(hub_error(e));
+            }
+            if let Some(dir) = hub.account_dir(&p.instance_id) {
                 for term in state.pty.list() {
                     if term.cwd.starts_with(&dir) {
                         let _ = state.pty.kill(&term.terminal_id);
+                        let _ = state.pty.remove(&term.terminal_id);
                     }
                 }
             }
-            removed
+            hub.remove(&p.instance_id, p.expected_generation)
         }
         "provider.account.status" => hub.status(&params::<InstanceParams>(raw)?.instance_id),
         "provider.account.credential.set" => {

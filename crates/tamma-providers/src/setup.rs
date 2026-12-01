@@ -1122,15 +1122,16 @@ impl LoginRegistry {
             .map(|e| e.view.clone())
     }
 
-    /// Cancels every pending session of an account (it was removed).
+    /// Forgets every session of a removed account: pending ones are cancelled, and none is
+    /// returned for a new account that reuses the name.
     pub fn cancel_for(&self, instance_id: &str) {
-        for e in self.lock().values() {
-            if e.view.status == LoginStatus::Pending
-                && e.view.instance_id.eq_ignore_ascii_case(instance_id)
-            {
+        self.lock().retain(|_, e| {
+            let theirs = e.view.instance_id.eq_ignore_ascii_case(instance_id);
+            if theirs && e.view.status == LoginStatus::Pending {
                 e.control.cancel();
             }
-        }
+            !theirs
+        });
     }
 
     /// Requests cancellation of a pending session.

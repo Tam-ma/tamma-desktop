@@ -111,6 +111,19 @@ impl AttemptCoordinator {
         self.slots.get(workflow_id).and_then(|s| s.active.as_ref())
     }
 
+    /// Workflows whose live attempt runs on `instance_id` (routed and pinned turns alike).
+    pub fn workflows_on(&self, instance_id: &str) -> Vec<String> {
+        self.slots
+            .iter()
+            .filter(|(_, s)| {
+                s.active
+                    .as_ref()
+                    .is_some_and(|a| a.instance_id.eq_ignore_ascii_case(instance_id))
+            })
+            .map(|(wf, _)| wf.clone())
+            .collect()
+    }
+
     pub fn in_flight(&self, workflow_id: &str) -> bool {
         self.active(workflow_id).is_some()
     }
