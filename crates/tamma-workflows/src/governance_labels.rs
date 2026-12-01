@@ -3,7 +3,7 @@
 //! descriptions are internal; these are the words shown.
 
 use crate::documents::DocumentTypeKey;
-use crate::governance::MCP_TOOL_INVOKE_KEY;
+use crate::governance::{MCP_TOOL_INVOKE_KEY, PEER_MESSAGE_ACTION_KEY};
 
 /// The label for one catalog action, or `None` for a key that has none (a test pins that
 /// every shipped key has one).
@@ -27,6 +27,19 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "tool:browser.click" => "Click on a page in a hidden browser",
         "tool:browser.type" => "Type on a page in a hidden browser",
         "tool:browser.screenshot" => "Take a picture of a page in a hidden browser",
+        PEER_MESSAGE_ACTION_KEY => "Message another project's Tamma",
+        "agent-action:design-ux" => "Prepare a design brief from the project's styles",
+        "tool:visual_verify.preview_command" => "Start a preview of the app for screen checks",
+        "platform-task:roles.ranking.update" => "Change which accounts do each kind of work",
+        "platform-task:roles.switching.update" => "Change how Tamma switches accounts",
+        "tool:issue.read" => "Read an issue",
+        "tool:issue.update" => "Comment on or update an issue",
+        "tool:issue.work" => "Take on an issue and start work on it",
+        "tool:watch.file" => "Watch project files for changes",
+        "tool:watch.alert" => "Watch issues or alerts for changes",
+        "tool:wake.schedule" => "Schedule a wake-up for Tamma",
+        "tool:watch.list" => "List watchers and wake-ups",
+        "tool:watch.cancel" => "Cancel a watcher or wake-up",
         "tool:file_read" => "Read project files",
         "tool:git_status" => "Check a working copy's status",
         "tool:file_write" => "Edit project files in a working copy",
