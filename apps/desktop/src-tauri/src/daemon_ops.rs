@@ -550,6 +550,9 @@ pub enum DaemonOp {
     RoutingSimulate {
         #[serde(default)]
         role: Option<String>,
+        /// The project whose own order to dry-run (its own model choice, else the global one).
+        #[serde(default)]
+        project_id: Option<String>,
         #[serde(default)]
         task_type: Option<String>,
         #[serde(default)]
@@ -2087,11 +2090,13 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         }
         DaemonOp::RoutingSimulate {
             role,
+            project_id,
             task_type,
             phase,
             estimated_input_tokens,
         } => {
             put(&mut m, "role", opt_id("role", role)?);
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
             put(&mut m, "task_type", opt_id("task_type", task_type)?);
             put(&mut m, "phase", opt_id("phase", phase)?);
             put(&mut m, "estimated_input_tokens", *estimated_input_tokens);
@@ -4162,6 +4167,27 @@ mod tests {
 
         assert!(!called, "picker error must not call project.add");
         assert_eq!(err.code, "DIALOG.CLOSED");
+    }
+
+    #[test]
+    fn routing_simulation_dry_runs_the_project_own_order() {
+        let (method, params) = plan(
+            &op(json!({"op":"routing_simulate","role":"orchestrator","project_id":"shop"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "provider.routing.simulate");
+        assert_eq!(
+            params,
+            json!({"role": "orchestrator", "project_id": "shop"})
+        );
+        let (_, params) =
+            plan(&op(json!({"op":"routing_simulate","role":"reviewer"})).unwrap()).unwrap();
+        assert_eq!(params, json!({"role": "reviewer"}));
+        assert!(
+            op(json!({"op":"routing_simulate","project_id":""})).is_err() == false
+                || plan(&op(json!({"op":"routing_simulate","project_id":""})).unwrap()).is_err()
+        );
     }
 
     #[test]

@@ -15,7 +15,21 @@ const effort = (levels: string[], isDefault: string) => ({
   choices: levels.map((id) => ({ id, label: id[0]!.toUpperCase() + id.slice(1), is_default: id === isDefault })),
 });
 const FAST = { id: "fast_mode", label: "Fast mode", type: "boolean", choices: [] };
-const ACCOUNTS = {
+/** `status` is what `provider.account.list` reports on an account (standby, exhausted, …). */
+interface AccountRow {
+  instance_id: string;
+  driver: string;
+  provider: string;
+  display_name: string;
+  account: string;
+  billing: string;
+  enabled: boolean;
+  state: string;
+  models: string[];
+  status?: string;
+  model_options?: Record<string, unknown>;
+}
+const ACCOUNTS: { accounts: AccountRow[] } = {
   accounts: [
     {
       instance_id: "claude-1", driver: "claudeAgent", provider: "claude", display_name: "Claude Code", account: "work",
@@ -28,7 +42,7 @@ const ACCOUNTS = {
       },
     },
     { instance_id: "codex-1", driver: "codex", provider: "codex", display_name: "Codex", account: "personal", billing: "api", enabled: true, state: "active", models: ["gpt-5", "gpt-4.1"] },
-    { instance_id: "old-1", driver: "codex", provider: "codex", enabled: false, state: "active", models: ["gpt-4"] },
+    { instance_id: "old-1", driver: "codex", provider: "codex", display_name: "Codex", account: "", billing: "api", enabled: false, state: "active", models: ["gpt-4"] },
   ],
 };
 const GLOBAL = [{ instance_id: "claude-1", model: "sonnet" }, { instance_id: "codex-1", model: "gpt-5" }];
@@ -49,13 +63,17 @@ function resetStore(): void {
 }
 
 let sent: DaemonOp[];
+/** Per-test answers for an op, tried before the shared ones. */
+let answers: Partial<Record<DaemonOp["op"], (op: DaemonOp) => unknown>> = {};
 
 function mockDaemon(): void {
   sent = [];
+  answers = {};
   vi.spyOn(daemon, "request").mockImplementation(async (cmd, args) => {
     if (cmd !== "daemon_call") return [] as never;
     const op = (args as { op: DaemonOp }).op;
     sent.push(op);
+    if (answers[op.op]) return answers[op.op]!(op) as never;
     switch (op.op) {
       case "provider_account_list": return ACCOUNTS as never;
       case "routing_order_get": return { chain: { id: "desktop-orchestrator", scope: { role: op.role }, entries: GLOBAL } } as never;
@@ -95,6 +113,8 @@ beforeEach(() => {
   localStorage.clear();
   resetStore();
   mockDaemon();
+  ACCOUNTS.accounts[0]!.state = "active";
+  delete ACCOUNTS.accounts[1]!.status;
 });
 
 afterEach(() => {
@@ -346,6 +366,39 @@ describe("the message box model picker", () => {
     await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
     expect(ui.chatPickFor("shop")).toBeNull();
     expect(trigger).toHaveTextContent("Claude Code (work) · sonnet");
+  });
+
+  it("names the first account the routing can actually use, not one that is signed out", async () => {
+    daemon.state.projects = [project("shop", "Shop")];
+    daemon.state.activeProjectId = "shop";
+    // The order lists Claude first, but that account needs a sign-in; the daemon's dry run says
+    // Codex answers instead.
+    ACCOUNTS.accounts[0]!.state = "auth_required";
+    answers.routing_simulate = (op) => {
+      expect(op).toMatchObject({ role: "orchestrator", project_id: "shop" });
+      return { status: "selected", selected: { instance_id: "codex-1", model: "gpt-5" } };
+    };
+    await daemon.loadChatProvider();
+    expect(daemon.chatModel).toEqual({ instance_id: "codex-1", model: "gpt-5" });
+    render(Composer);
+    expect(screen.getByTestId("composer-provider")).toHaveTextContent("Codex (personal) · gpt-5");
+    expect(screen.getByTestId("composer-provider")).not.toHaveTextContent("Claude");
+  });
+
+  it("skips a signed-out account on its own when the daemon has no dry run", async () => {
+    daemon.state.activeProjectId = "shop";
+    ACCOUNTS.accounts[0]!.state = "auth_required";
+    answers.routing_simulate = () => {
+      throw new Error("unknown method");
+    };
+    // An older daemon: the first entry with an account that can answer stands in.
+    await daemon.loadChatProvider();
+    expect(daemon.chatModel).toEqual({ instance_id: "codex-1", model: "gpt-5" });
+    // Out of quota counts too; with nobody able to answer, the first account is still named.
+    ACCOUNTS.accounts[1]!.status = "exhausted";
+    await daemon.loadChatProvider();
+    expect(daemon.chatModel).toEqual({ instance_id: "claude-1", model: "" });
+    expect(daemon.chatProvider).toBe("Claude Code (work)");
   });
 
   it("agrees with the routing order, not the quota label, on the default account and model", async () => {

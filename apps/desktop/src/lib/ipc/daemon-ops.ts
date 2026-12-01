@@ -125,7 +125,7 @@ export type DaemonOp =
   | { op: "quota_redeem"; instance_id: string; credit_id: string; window_id?: string }
   | { op: "budget_status"; scope?: string }
   | { op: "handoff_plan"; workflow_id: string; target_instance_id: string }
-  | { op: "routing_simulate"; role?: string; task_type?: string; phase?: string; estimated_input_tokens?: number }
+  | { op: "routing_simulate"; role?: string; project_id?: string; task_type?: string; phase?: string; estimated_input_tokens?: number }
   // D9-4
   | { op: "thread_list"; project_id?: string; limit?: number }
   | { op: "thread_tree"; thread_id: string }

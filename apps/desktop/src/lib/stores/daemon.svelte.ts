@@ -909,11 +909,18 @@ export class DaemonStore {
     return current?.source === "task" || decisionId.startsWith("task-");
   }
 
-  /** Resolves the provider that will handle chat turns from routing + registered accounts. */
+  /**
+   * Resolves the account and model that will handle the project's next chat turn, the way the
+   * daemon's own routing would: a dry-run of the order (`routing_simulate`) skips accounts that
+   * are signed out, out of quota or cooling down; until an older daemon lacks it, the first
+   * entry with such an account stands in.
+   */
   async loadChatProvider(): Promise<string | null> {
-    const [accountsRaw, orderRaw] = await Promise.all([
+    const project_id = this.chatProjectId;
+    const [accountsRaw, orderRaw, simulated] = await Promise.all([
       this.call({ op: "provider_account_list" }).catch(() => null),
-      this.call({ op: "routing_order_get", role: "orchestrator", ...(this.chatProjectId ? { project_id: this.chatProjectId } : {}) }).catch(() => null),
+      this.call({ op: "routing_order_get", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
+      this.call({ op: "routing_simulate", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
     ]);
     const accounts = arr(obj(accountsRaw)["accounts"]).map(obj);
     const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
@@ -924,22 +931,31 @@ export class DaemonStore {
       const base = accountLabel(a);
       return !sOrNull(a["account"]) && model ? `${base} ${model}` : base;
     };
+    const show = (account: Record<string, unknown>, model: string | null): string | null => {
+      const label = formatAccount(account, model);
+      this.chatProvider = label || null;
+      this.chatModel = { instance_id: s(account["instance_id"]), model: model ?? "" };
+      return this.chatProvider;
+    };
+    const dryRun = obj(simulated);
+    const picked = dryRun["status"] === "selected" ? obj(dryRun["selected"]) : {};
+    const simulatedAccount = sOrNull(picked["instance_id"]);
+    const routed = enabled.find((a) => a["instance_id"] === simulatedAccount);
+    if (routed) return show(routed, sOrNull(picked["model"]));
     const entries = arr(obj(obj(orderRaw)["chain"])["entries"]).map(obj);
     for (const entry of entries) {
       const id = sOrNull(entry["instance_id"]);
       if (!id) continue;
-      const acct = enabled.find((a) => a["instance_id"] === id);
-      if (acct) {
-        const label = formatAccount(acct, sOrNull(entry["model"]));
-        this.chatProvider = label || null;
-        this.chatModel = { instance_id: id, model: sOrNull(entry["model"]) ?? "" };
-        return this.chatProvider;
-      }
+      const acct = enabled.find((a) => a["instance_id"] === id && canRunNow(a));
+      if (acct) return show(acct, sOrNull(entry["model"]));
     }
-    const first = enabled[0];
-    this.chatProvider = first ? formatAccount(first) || null : null;
-    this.chatModel = first ? { instance_id: s(first["instance_id"]), model: sOrNull(first["default_model"]) ?? "" } : null;
-    return this.chatProvider;
+    const first = enabled.find(canRunNow) ?? enabled[0];
+    if (!first) {
+      this.chatProvider = null;
+      this.chatModel = null;
+      return null;
+    }
+    return show(first, sOrNull(first["default_model"]));
   }
 
   private normalizeTaskItem(raw: unknown, existing?: LawhDecision): LawhDecision | null {
@@ -1290,6 +1306,13 @@ export class DaemonStore {
   subThread(id: string | null): SubThread | null {
     return id ? (this.state.subThreads.find((s) => s.id === id) ?? null) : null;
   }
+}
+
+/** False for an account that is signed out, being removed, out of quota or cooling down. */
+function canRunNow(account: Record<string, unknown>): boolean {
+  const state = s(account["state"]);
+  const status = s(account["status"]);
+  return state !== "auth_required" && state !== "sign_out_pending" && state !== "removed" && status !== "exhausted" && status !== "cooldown";
 }
 
 /** The turn's options as the daemon takes them; undefined (not `{}`) when none is set. */
