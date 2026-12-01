@@ -57,7 +57,7 @@ pub struct RoleModels {
 }
 
 impl RoleModels {
-    fn permits(&self, instance: &ProviderInstance, model: &str) -> bool {
+    pub(crate) fn permits(&self, instance: &ProviderInstance, model: &str) -> bool {
         let vendor = instance.driver.vendor();
         let provider = instance.driver.display_provider();
         let matches = |rule: &String| {

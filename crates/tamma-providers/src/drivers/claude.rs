@@ -958,11 +958,19 @@ impl ClaudeDriver {
                     args.push("--tools".into());
                     args.push(list.clone());
                     // Mutating tools always go through the local argument approval handler.
-                    let read_only = tools
-                        .iter()
-                        .filter(|name| matches!(name.as_str(), "Read" | "read" | "Grep" | "Glob"))
-                        .cloned()
-                        .collect::<Vec<_>>();
+                    // Never pre-approve even read-only tools when there is no explicit project
+                    // working directory, because `spawn_peer` falls back to `ctx.profile_root`.
+                    let read_only = if ctx.cwd.is_some() {
+                        tools
+                            .iter()
+                            .filter(|name| {
+                                matches!(name.as_str(), "Read" | "read" | "Grep" | "Glob")
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
                     if !read_only.is_empty() {
                         args.push("--allowedTools".into());
                         args.push(read_only.join(","));
@@ -970,7 +978,8 @@ impl ClaudeDriver {
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
                     args.push("--strict-mcp-config".into());
                     // Keep host permission rules out of restricted turns while retaining CLI login.
-                    let sources = if read_only.len() == tools.len()
+                    let sources = if ctx.cwd.is_some()
+                        && read_only.len() == tools.len()
                         && ctx.instance.account_home == crate::registry::AccountHome::Isolated
                     {
                         "--setting-sources=user"
@@ -1029,9 +1038,10 @@ impl ClaudeDriver {
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
                     start["allowedTools"] = json!(tools);
-                    if tools
-                        .iter()
-                        .any(|t| !matches!(t.as_str(), "Read" | "read" | "Grep" | "Glob"))
+                    if (ctx.cwd.is_none() && !tools.is_empty())
+                        || tools
+                            .iter()
+                            .any(|t| !matches!(t.as_str(), "Read" | "read" | "Grep" | "Glob"))
                     {
                         // Older bridges reject unknown start fields, before launching a turn.
                         start["requireToolApproval"] = json!(true);

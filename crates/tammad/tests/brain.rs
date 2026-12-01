@@ -21,6 +21,9 @@ const MARKER: &str = "SENTINEL-daemon-5b2e-BRIEF";
 
 async fn daemon(home: &Home) -> RunningDaemon {
     let mut cfg = home.config();
+    let ws = home.dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    cfg.workspace_roots = vec![ws];
     cfg.brain.url_override = None;
     cfg.brain.retry = RetryPolicy {
         attempts: 2,
@@ -319,6 +322,8 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
     factory.account("lax").set_enforces_restrictions(false);
     let d = daemon_with_providers(&home, &factory).await;
     let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("project"));
+    c.call("project.add", json!({"path": repo})).await.unwrap();
 
     for id in ["lax", "strict"] {
         c.call(
@@ -462,7 +467,10 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     .await
     .unwrap();
     let home = Home::new();
+    let ws = home.dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let mut cfg = home.config();
+    cfg.workspace_roots = vec![ws];
     cfg.brain.url_override = None;
     cfg.brain.auth_url_override = Some(auth.url());
     cfg.brain.login_poll_unit = Duration::from_millis(10);
@@ -684,6 +692,13 @@ async fn chat_fixture(
     cfg.providers.factory = factory.clone();
     let d = tammad::start(cfg).await.unwrap();
     let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("shop"));
+    c.call(
+        "thread.create",
+        json!({"project_id": "shop", "repo_path": repo, "title": "shop", "command_id": "bind-shop"}),
+    )
+    .await
+    .unwrap();
     c.call("brain.configure", json!({"tamma_ai_enabled":true}))
         .await
         .unwrap();
@@ -923,5 +938,206 @@ async fn cloud_cancel_stops_active_child_provider_turn() {
         1,
         "only the parent may have sent a receipt"
     );
+    d.shutdown().await;
+}
+
+fn init_git_repo(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "init"]);
+    dir.to_path_buf()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_turn_without_project_folder_refuses_before_running_provider() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"team"}"#);
+    let fixture = ["h.", claims.as_str(), ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = daemon_with_providers(&home, &factory).await;
+    let mut c = client(&d).await;
+
+    c.call(
+        "provider.account.register",
+        json!({"instance_id": "claude-ok", "driver": "claude", "account_home": "isolated", "account": "claude-ok", "models": ["claude-opus-5-5"]}),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "brain.configure",
+        json!({"brain_url": mock.url(), "tamma_ai_enabled": true}),
+    )
+    .await
+    .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt": fixture, "auto_register_device": true}),
+    )
+    .await
+    .unwrap();
+
+    // Case 1: 0 registered projects — standalone `brain.run.start` must fail closed before
+    // dispatching any turn to the provider.
+    let run = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "provider_turn.v1",
+                "issue": {"title": "Plan without folder", "summary": "Should refuse"},
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["last_error_code"], "BRAIN.NO_WORKSPACE", "{run}");
+    assert_eq!(factory.account("claude-ok").counters().turns, 0);
+    assert_eq!(
+        mock.receipts().last().unwrap()["notes"],
+        "provider_turn.no_workspace"
+    );
+
+    // Case 2: 2 registered projects (`sole_project_path()` is None) — still must fail closed.
+    let repo_a = init_git_repo(&home.dir.path().join("repo-a"));
+    let repo_b = init_git_repo(&home.dir.path().join("repo-b"));
+    c.call("project.add", json!({"path": repo_a}))
+        .await
+        .unwrap();
+    c.call("project.add", json!({"path": repo_b}))
+        .await
+        .unwrap();
+    let run = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "provider_turn.v1",
+                "issue": {"title": "Plan with ambiguous folders", "summary": "Should refuse"},
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["last_error_code"], "BRAIN.NO_WORKSPACE", "{run}");
+    assert_eq!(factory.account("claude-ok").counters().turns, 0);
+
+    // Case 3: `tamma-ai.*` workflow on a project with no registered folder (`repo_path` absent).
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    let started = c
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "tamma-ai.issue-to-pr",
+                "project_id": "unregistered-project",
+                "brief": "Plan without repo_path",
+                "wait": false,
+            }),
+        )
+        .await
+        .unwrap();
+    let s = terminal(&mut c, json!({"workflow_id": started["workflow_id"]})).await;
+    assert_eq!(s["escalation"]["code"], "TAMMA_AI.NO_WORKSPACE", "{s}");
+    assert_eq!(factory.account("claude-ok").counters().turns, 0);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_enforcing_default_chain_surfaces_restrictions_unenforced() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"team"}"#);
+    let fixture = ["h.", claims.as_str(), ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    factory
+        .account("codex-only")
+        .set_enforces_restrictions(false);
+    let repo = init_git_repo(&home.dir.path().join("only-repo"));
+    let mut cfg = home.config();
+    cfg.brain.url_override = None;
+    cfg.brain.retry = RetryPolicy {
+        attempts: 2,
+        base: Duration::from_millis(5),
+        max: Duration::from_millis(20),
+    };
+    cfg.inject_tamma_mcp = false;
+    cfg.workspace_roots = vec![repo.clone()];
+    cfg.providers = HubConfig {
+        providers_dir: home.root.path().join("providers"),
+        factory: factory.clone(),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: AmbientEnv::Fixed(vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            (
+                "CODEX_HOME".into(),
+                home.root.path().join("codex-home").display().to_string(),
+            ),
+        ]),
+        default_mcp_servers: Vec::new(),
+    };
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+
+    // Register only a non-enforcing Codex account with NO custom routing chain (default chain).
+    c.call(
+        "provider.account.register",
+        json!({"instance_id": "codex-only", "driver": "codex", "account_home": "isolated", "account": "codex-only", "models": ["gpt-5"]}),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "brain.configure",
+        json!({"brain_url": mock.url(), "tamma_ai_enabled": true}),
+    )
+    .await
+    .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt": fixture, "auto_register_device": true}),
+    )
+    .await
+    .unwrap();
+
+    let run = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "provider_turn.v1",
+                "issue": {"title": "Plan on Codex only", "summary": "Should surface restrictions error"},
+                "wait": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(
+        run["last_error_code"], "BRAIN.RESTRICTIONS_UNENFORCED",
+        "{run}"
+    );
+    assert_eq!(
+        mock.receipts().last().unwrap()["notes"],
+        "provider_turn.restrictions_unenforced"
+    );
+    assert_eq!(factory.account("codex-only").counters().turns, 0);
     d.shutdown().await;
 }

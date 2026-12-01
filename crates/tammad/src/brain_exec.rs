@@ -107,14 +107,16 @@ impl DaemonExecutor {
     }
 
     fn root(&self) -> Option<PathBuf> {
-        self.worktree
+        let path = self
+            .worktree
             .get()
             .or(self.workspace_root.as_ref())
             .cloned()
             .or_else(|| {
                 let projects = self.projects.as_ref()?.upgrade()?;
-                std::fs::canonicalize(projects.sole_project_path().ok()??).ok()
-            })
+                projects.sole_project_path().ok()?.map(PathBuf::from)
+            })?;
+        std::fs::canonicalize(path).ok().filter(|p| p.is_dir())
     }
 
     fn commands(&self) -> Vec<Vec<String>> {
@@ -149,6 +151,10 @@ impl DaemonExecutor {
         {
             return CallOutcome::blocked("governance.denied");
         }
+        // Fail closed: never run a Tamma AI step outside a project folder or worktree.
+        let Some(cwd) = self.root() else {
+            return CallOutcome::blocked("provider_turn.no_workspace");
+        };
         let Some(hub) = &self.hub else {
             return CallOutcome::blocked("provider_turn.no_provider_hub");
         };
@@ -191,7 +197,7 @@ Return a JSON object with verdict equal to "approve", "request_changes", or "rej
         let spec = TurnSpec {
             required_session: None,
             approval_policy: Default::default(),
-            cwd: self.root(),
+            cwd: Some(cwd),
             workflow_id,
             input: input.to_string(),
             project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
@@ -744,7 +750,8 @@ fn check_command(root: &Path, check: &str) -> Option<(&'static str, Vec<String>)
 }
 
 fn reviewer_verdict(bytes: &[u8]) -> Option<bool> {
-    let doc: Value = serde_json::from_slice(bytes).ok()?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let doc = tamma_workflows::ports::extract_json_object(text)?;
     if doc["issues"]
         .as_array()
         .is_some_and(|issues| issues.iter().any(|i| i["severity"] == "blocking"))
@@ -791,12 +798,23 @@ pub(crate) struct ChatPlanner {
 }
 
 fn workflow_error(e: tamma_brain_client::BrainClientError) -> tamma_workflows::WorkflowError {
-    workflow_error_code(&e.stable_code())
+    workflow_error_with_message(&e.stable_code(), &e.to_string())
 }
 
 fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
+    let message = match code {
+        "BRAIN.RESTRICTIONS_UNENFORCED" => {
+            tamma_brain_client::BrainClientError::RestrictionsUnenforced.to_string()
+        }
+        "BRAIN.NO_WORKSPACE" => tamma_brain_client::BrainClientError::NoWorkspace.to_string(),
+        _ => "Tamma AI".to_owned(),
+    };
+    workflow_error_with_message(code, &message)
+}
+
+fn workflow_error_with_message(code: &str, message: &str) -> tamma_workflows::WorkflowError {
     let code = code.replacen("BRAIN.", "TAMMA_AI.", 1);
-    tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, "Tamma AI")
+    tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
 }
 
 impl tamma_workflows::service::CloudPlanner for ChatPlanner {
@@ -947,6 +965,33 @@ mod tests {
         );
         assert_eq!(reviewer_verdict(b"probably approved"), None);
         assert_eq!(reviewer_verdict(br#"{"summary":"approve"}"#), None);
+    }
+
+    #[test]
+    fn reviewer_verdict_accepts_fenced_and_framed_json_and_fails_closed_on_prose() {
+        assert_eq!(
+            reviewer_verdict(b"```json\n{\"verdict\":\"approve\"}\n```"),
+            Some(true)
+        );
+        assert_eq!(
+            reviewer_verdict(
+                b"Here is my review:\n```json\n{\"verdict\": \"request_changes\", \"issues\": []}\n```\nPlease update."
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            reviewer_verdict(
+                b"Looks good overall.\n{\"verdict\": \"approve\", \"issues\": [{\"severity\": \"blocking\"}]}\n"
+            ),
+            Some(false)
+        );
+        // Non-JSON prose, multiple objects, and invalid UTF-8 remain fail-closed.
+        assert_eq!(reviewer_verdict(b"LGTM, approved!"), None);
+        assert_eq!(
+            reviewer_verdict(br#"{"verdict":"reject"} {"verdict":"approve"}"#),
+            None
+        );
+        assert_eq!(reviewer_verdict(&[0xff, 0xfe]), None);
     }
 
     #[test]

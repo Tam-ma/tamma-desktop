@@ -328,6 +328,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "review.missing_verdict"
         | "governance.denied"
         | "provider_turn.no_provider_hub"
+        | "provider_turn.no_workspace"
         | "provider_turn.failed"
         | "provider_turn.no_route"
         | "provider_turn.restrictions_unenforced"

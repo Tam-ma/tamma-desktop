@@ -41,6 +41,8 @@ pub enum BrainClientError {
         "Choose a provider account that can enforce this step’s allowed tools and turn limit."
     )]
     RestrictionsUnenforced,
+    #[error("Choose a project folder before running this Tamma AI step.")]
+    NoWorkspace,
     #[error("cancelled")]
     Cancelled,
 }
@@ -68,6 +70,7 @@ impl BrainClientError {
             BrainClientError::Protocol(_) => "BRAIN.PROTOCOL".to_owned(),
             BrainClientError::Local(_) => "BRAIN.LOCAL_STATE".to_owned(),
             BrainClientError::RestrictionsUnenforced => "BRAIN.RESTRICTIONS_UNENFORCED".to_owned(),
+            BrainClientError::NoWorkspace => "BRAIN.NO_WORKSPACE".to_owned(),
             BrainClientError::Cancelled => "BRAIN.CANCELLED".to_owned(),
         }
     }
