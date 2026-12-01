@@ -84,6 +84,19 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
     const spy = vi.spyOn(daemon, "request");
     await userEvent.click(manage);
     expect(spy).toHaveBeenCalledWith("open_external", { url: "https://desktop.tamma.dev/account" });
+    for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 }]) {
+      spy.mockClear();
+      const event = new MouseEvent("button" in init ? "auxclick" : "click", { ...init, bubbles: true, cancelable: true });
+      manage.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(spy).toHaveBeenCalledExactlyOnceWith("open_external", { url: "https://desktop.tamma.dev/account" });
+    }
+    spy.mockClear();
+    const rightClick = new MouseEvent("auxclick", { button: 2, bubbles: true, cancelable: true });
+    manage.dispatchEvent(rightClick);
+    expect(rightClick.defaultPrevented).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+
     const anchor = document.createElement("a");
     anchor.href = "https://github.com/login/device";
     anchor.target = "_blank";
@@ -107,7 +120,28 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
     await userEvent.click(screen.getByTestId("tamma-ai-sign-in"));
     expect(opsSent(spy).map(op => op["op"])).toContain("brain_login_start");
     expect(spy).toHaveBeenCalledWith("open_external", { url: "https://desktop.tamma.dev/device?user_code=TAMA-D3MO" });
-    expect(screen.getByTestId("tamma-ai-account")).toHaveTextContent("desktop.tamma.dev/device and enter this code");
+    expect(screen.getByTestId("tamma-ai-account")).toHaveTextContent("https://desktop.tamma.dev/device and enter this code");
+  });
+
+  it("displays and copies the full manual verification address without the prefilled code", async () => {
+    const user = userEvent.setup();
+    render(TammaAiPanel);
+    await screen.findByTestId("tamma-ai-signed-in");
+    await tammaAi.signOut();
+    const page = "https://portal.example:8443/device?tenant=acme";
+    const complete = page + "&user_code=AB-CD";
+    const pending = { login_id: "self-hosted", status: "pending", user_code: "AB-CD", verification_uri_complete: complete };
+    tammaAi.login = normalizeBrainLogin({ ...pending, verification_uri: page });
+    const account = screen.getByTestId("tamma-ai-account");
+    await waitFor(() => expect(account).toHaveTextContent(`Go to ${page} and enter this code`));
+    expect(account).not.toHaveTextContent(complete);
+    await user.click(screen.getByRole("button", { name: "Copy address" }));
+    expect(await navigator.clipboard.readText()).toBe(page);
+
+    tammaAi.login = normalizeBrainLogin(pending);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Copy address" })).toBeNull());
+    expect(account).not.toHaveTextContent(page);
+    expect(screen.getByTestId("tamma-ai-verify-link")).toHaveAttribute("href", complete);
   });
 
   it("uses the native broker for browser launches throughout the frontend", () => {

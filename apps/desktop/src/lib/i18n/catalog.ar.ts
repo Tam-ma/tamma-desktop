@@ -536,6 +536,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.signIn.open": "افتح صفحة تسجيل الدخول",
   "external.failed": "تعذّر فتح هذا الرابط في المتصفح.",
   "tammaAi.signIn.fallback": "لم تفتح الصفحة؟ انتقل إلى {page} وأدخل هذا الرمز.",
+  "tammaAi.signIn.copyAddress": "نسخ العنوان",
   "tammaAi.signIn.code": "أكّد هذا الرمز في صفحة تسجيل الدخول:",
   "tammaAi.signIn.waiting": "بانتظار الموافقة…",
   "tammaAi.signIn.cancel": "إلغاء تسجيل الدخول",

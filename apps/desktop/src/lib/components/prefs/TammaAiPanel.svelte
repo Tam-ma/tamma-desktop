@@ -9,6 +9,8 @@
   entered or received here — the seat and refresh values stay inside tammad.
 -->
 <script lang="ts">
+  import { copyText } from "../../shell/handoff";
+  import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
   import {
     accountUrl,
@@ -32,12 +34,7 @@
   const paid = $derived(st?.enabled ?? false);
   const login = $derived(tammaAi.login);
   const verifyLink = $derived(login?.verificationUriComplete ?? login?.verificationUri ?? null);
-  const verificationPage = $derived.by(() => {
-    const link = login?.verificationUri ?? verifyLink;
-    if (!link) return null;
-    const url = new URL(link);
-    return url.host + url.pathname;
-  });
+  const verificationPage = $derived(login?.verificationUri);
   const manageLink = $derived(st ? accountUrl(st.authUrl) : null);
 
   let workflowId = $state("feature.v1");
@@ -50,6 +47,14 @@
   const canSubmitRun = $derived(
     !tammaAi.busy && confirmed && title.trim().length > 0 && workflowId.trim().length > 0,
   );
+
+  async function copyVerificationPage(): Promise<void> {
+    if (!verificationPage) return;
+    const copied = await copyText(verificationPage);
+    ui.notice = copied
+      ? { level: "info", message: i18n.t("approval.copied") }
+      : { level: "error", message: i18n.t("lineage.exportFailed") };
+  }
 
   async function submitRun(e: SubmitEvent): Promise<void> {
     e.preventDefault();
@@ -144,7 +149,14 @@
           <a class="btn btn-sm btn-primary self-start" href={verifyLink} target="_blank" rel="noopener noreferrer" data-testid="tamma-ai-verify-link"><Icon name="external" size={13} />{i18n.t("tammaAi.signIn.open")}</a>
         {/if}
         {#if login.userCode}
-          <p class="text-xs text-muted">{verificationPage ? i18n.t("tammaAi.signIn.fallback", { page: verificationPage }) : i18n.t("tammaAi.signIn.code")}</p>
+          {#if verificationPage}
+            <div class="flex flex-wrap items-center gap-2">
+              <p class="min-w-0 select-text break-words text-xs text-muted">{i18n.t("tammaAi.signIn.fallback", { page: verificationPage })}</p>
+              <button type="button" class="btn btn-sm" onclick={copyVerificationPage}>{i18n.t("tammaAi.signIn.copyAddress")}</button>
+            </div>
+          {:else}
+            <p class="text-xs text-muted">{i18n.t("tammaAi.signIn.code")}</p>
+          {/if}
           <output class="self-start rounded-md bg-surface-2 px-3 py-1.5 font-mono text-2xl font-semibold tracking-widest" dir="ltr" data-testid="tamma-ai-user-code">{login.userCode}</output>
         {/if}
         <p class="text-xs text-muted" aria-live="polite">{i18n.t("tammaAi.signIn.waiting")}</p>

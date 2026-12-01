@@ -28,6 +28,7 @@
   let linkError = $state<string | null>(null);
 
   function handleClick(e: MouseEvent): void {
+    if (e.type === "auxclick" && e.button !== 1) return;
     const target = e.target instanceof Element ? e.target.closest("a") : null;
     if (!target) return;
     e.preventDefault();
@@ -56,7 +57,7 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="md-prose text-prose break-words {className}" onclick={handleClick} data-testid="markdown-content">
+<div class="md-prose text-prose break-words {className}" onclick={handleClick} onauxclick={handleClick} data-testid="markdown-content">
   {@html html}{#if streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}
 </div>
 

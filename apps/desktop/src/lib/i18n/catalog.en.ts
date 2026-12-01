@@ -536,6 +536,7 @@ export const en = {
   "tammaAi.signIn.open": "Open the sign-in page",
   "external.failed": "Couldn’t open this link in your browser.",
   "tammaAi.signIn.fallback": "Didn't open? Go to {page} and enter this code.",
+  "tammaAi.signIn.copyAddress": "Copy address",
   "tammaAi.signIn.code": "Confirm this code on the sign-in page:",
   "tammaAi.signIn.waiting": "Waiting for approval…",
   "tammaAi.signIn.cancel": "Cancel sign-in",

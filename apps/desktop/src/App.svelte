@@ -80,6 +80,7 @@
   import { requestQuit } from "./lib/shell/quit";
 
   function onLinkClick(event: MouseEvent): void {
+    if (event.type === "auxclick" && event.button !== 1) return;
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
     const anchor = event.target.closest("a[href]");
     if (!(anchor instanceof HTMLAnchorElement)) return;
@@ -104,7 +105,7 @@
   }
 </script>
 
-<svelte:window onclick={onLinkClick} bind:innerWidth bind:innerHeight onkeydown={onKeydown} />
+<svelte:window onclick={onLinkClick} onauxclick={onLinkClick} bind:innerWidth bind:innerHeight onkeydown={onKeydown} />
 
 <div class="flex h-full flex-col" data-testid="app-shell" data-zen={ui.zen} data-platform={windowChrome.platform}>
   <div class="min-h-0 flex-1">
