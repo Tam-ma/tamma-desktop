@@ -24,9 +24,8 @@ use crate::device::{now_ms, AuthorizeClaim, DeviceIdentity};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     limits, paths, ApiErrorBody, EvaluateRequest, EvaluateResponse, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RegisterDeviceRequest,
-    RegisterDeviceResponse, RevokeDeviceRequest, RevokeDeviceResponse, StartRunRequest,
-    StartRunResponse, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    NextStepResponse, RegisterDeviceRequest, RegisterDeviceResponse, RevokeDeviceRequest,
+    RevokeDeviceResponse, StartRunRequest, StartRunResponse, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
 };
 
 /// Largest response body accepted from the Brain.
@@ -273,11 +272,6 @@ impl RemoteWorkflowBrain {
     /// `POST /v1/workflows/evaluate`.
     pub async fn evaluate(&self, req: &EvaluateRequest) -> BrainResult<EvaluateResponse> {
         self.post(paths::EVALUATE, req, None).await
-    }
-
-    /// `POST /v1/orc/decide`.
-    pub async fn orc_decide(&self, req: &OrcDecideRequest) -> BrainResult<OrcDecideResponse> {
-        self.post(paths::ORC_DECIDE, req, None).await
     }
 
     async fn bearer(&self) -> BrainResult<Arc<Zeroizing<String>>> {

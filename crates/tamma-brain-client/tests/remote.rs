@@ -1,5 +1,5 @@
 //! Loopback integration suite for the Tamma AI Brain client: Free-mode zero network I/O, the
-//! full paid flow (device registration → start → orc/decide → all four ExactCall kinds →
+//! full paid flow (device registration → start → all four ExactCall kinds →
 //! recursive sub-workflows with completion-proof fan-in → complete), disk forensics for the
 //! compiled brief, and structured error handling.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -9,9 +9,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tamma_brain_client::mock::MockBrain;
-use tamma_brain_client::protocol::{
-    DocumentKind, ErrorCode, ExactCall, ModelOffer, ModelTier, ProviderOffer,
-};
+use tamma_brain_client::protocol::{DocumentKind, ErrorCode, ExactCall};
 use tamma_brain_client::{
     Artifact, BrainClientError, BrainConfig, BrainService, CallOutcome, CallStatus,
     ConfigureParams, ExactCallExecutor, RegisterParams, RetryPolicy, RevokeParams, RunIdParams,
@@ -26,44 +24,20 @@ const MARKER: &str = "SENTINEL-7f3c9a1e-BRIEF-IP";
 #[derive(Default)]
 struct Recorder {
     calls: Mutex<Vec<String>>,
-    selections: Mutex<Vec<Option<String>>>,
 }
 
 impl ExactCallExecutor for Recorder {
-    fn provider_offers(&self) -> Vec<ProviderOffer> {
-        vec![ProviderOffer {
-            provider: "claude-work".into(),
-            healthy: true,
-            models: vec![ModelOffer {
-                model_id: "sonnet".into(),
-                tier: ModelTier::Balanced,
-                cost_weight: Some(0.5),
-            }],
-        }]
-    }
-
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         self.calls.lock().unwrap().push(call.kind().to_owned());
         match call {
-            ExactCall::ProviderTurn { .. } => {
-                self.selections
-                    .lock()
-                    .unwrap()
-                    .push(ctx.selection.map(|s| s.provider.clone()));
-                CallOutcome {
-                    artifacts: vec![Artifact {
-                        kind: DocumentKind::Plan,
-                        bytes: Zeroizing::new(ctx.directive.compiled_brief.as_bytes().to_vec()),
-                        summary: format!("provider output: {MARKER}"),
-                    }],
-                    provider: Some(if ctx.directive.step_seq == 2 {
-                        "claude-work".into()
-                    } else {
-                        format!("provider diagnostic: {MARKER}")
-                    }),
-                    ..Default::default()
-                }
-            }
+            ExactCall::ProviderTurn { .. } => CallOutcome {
+                artifacts: vec![Artifact {
+                    kind: DocumentKind::Plan,
+                    bytes: Zeroizing::new(ctx.directive.compiled_brief.as_bytes().to_vec()),
+                    summary: format!("provider output: {MARKER}"),
+                }],
+                ..Default::default()
+            },
             ExactCall::VerifyGate { .. } => CallOutcome {
                 note: Some(format!("command stderr: {MARKER}")),
                 tests_passed: Some(true),
@@ -215,13 +189,8 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
         3,
         "parent + 2 children"
     );
-    assert!(mock.orc_calls() >= 1);
-    assert!(exec
-        .selections
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|s| s.as_deref() == Some("claude-work")));
+    assert_eq!(mock.orc_calls(), 0);
+    assert!(mock.seen().iter().all(|s| !s.path.contains("orc/decide")));
     assert_eq!(mock.count("/v1/devices/register"), 1);
     assert_eq!(mock.count("/v1/workflows/start"), 1);
     // 1 parent step + 2 child steps + 1 fan-in.
@@ -230,7 +199,8 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     // Receipts are compact: digests and flags, never the brief or artifact bytes.
     for body in mock.request_bodies() {
         assert!(!body.to_string().contains(MARKER), "executor text escaped");
-        assert!(body.pointer("/providers/0/models/0/cost_weight").is_none());
+        assert!(body.get("providers").is_none());
+        assert!(body.get("previous_provider").is_none());
         assert!(body.get("budget").is_none());
         assert!(body["issue"].get("language").is_none());
     }
@@ -593,24 +563,62 @@ async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
     assert_eq!(mock.count("/v1/workflows/start"), 1);
 }
 
+/// Regression: provider turns are routed locally and never contact `/v1/orc/decide`.
 #[tokio::test]
-async fn repeated_provider_turns_only_send_known_provider_ids() {
+async fn provider_turns_never_call_orc_decide() {
     let dir = tempfile::tempdir().unwrap();
     let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
-    let svc = paid(dir.path(), &mock, "h.e30.s", Arc::new(Recorder::default())).await;
-    let run = svc
+    let exec = Arc::new(Recorder::default());
+    let svc = paid(dir.path(), &mock, "h.e30.s", exec.clone()).await;
+
+    let single = svc
+        .run_start(start_params("provider_turn.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(single["status"], "completed");
+
+    let repeated = svc
         .run_start(start_params("repeat-provider.v1", true))
         .await
         .unwrap();
-    assert_eq!(run["status"], "completed");
+    assert_eq!(repeated["status"], "completed");
+
+    assert_eq!(
+        exec.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| *k == "provider_turn")
+            .count(),
+        4,
+        "1 restricted turn + 3 repeated default turns"
+    );
+    assert_eq!(mock.orc_calls(), 0);
+    assert_eq!(mock.count("/v1/orc/decide"), 0);
+    for req in mock.seen() {
+        assert!(
+            !req.path.contains("orc/decide"),
+            "unexpected orc/decide request: {req:?}"
+        );
+        assert!(
+            matches!(
+                req.path.as_str(),
+                "/v1/devices/register" | "/v1/workflows/start" | "/v1/workflows/next-step"
+            ),
+            "unexpected Brain route during provider turns: {req:?}"
+        );
+    }
     let bodies = mock.request_bodies();
-    let decisions = bodies
-        .iter()
-        .filter(|r| r.get("providers").is_some())
-        .collect::<Vec<_>>();
-    assert_eq!(decisions.len(), 3);
-    assert!(decisions[1].get("previous_provider").is_none());
-    assert_eq!(decisions[2]["previous_provider"], "claude-work");
+    for body in &bodies {
+        assert!(
+            body.get("providers").is_none(),
+            "unexpected providers: {body}"
+        );
+        assert!(
+            body.get("previous_provider").is_none(),
+            "unexpected previous_provider: {body}"
+        );
+    }
     assert!(!serde_json::to_string(&bodies).unwrap().contains(MARKER));
 }
 
@@ -640,17 +648,10 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
         stage_id: "test".into(),
         receipt: req.receipt.clone().unwrap(),
     };
-    let decide = OrcDecideRequest {
-        run_token: "test".into(),
-        providers: vec![],
-        budget: None,
-        previous_provider: None,
-    };
     assert!(client.healthz().await.is_err());
     assert!(client.register_device(None, None).await.is_err());
     assert!(client.revoke_device("device").await.is_err());
     assert!(client.next_step(&next).await.is_err());
-    assert!(client.orc_decide(&decide).await.is_err());
     assert!(client.evaluate(&req).await.is_err());
     assert_eq!(mock.request_count(), 0);
     store.accept_workflow_consent().unwrap();

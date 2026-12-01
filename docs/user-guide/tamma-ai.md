@@ -17,7 +17,7 @@ You can refresh or cancel a run from the same page.
 
 ## Privacy
 
-Tamma AI never receives your code, diffs, or what your AI tools write. Your computer sends only: the request you type (its title, summary and labels), test, lint and review pass/fail results, fingerprints and sizes of what was produced, short step labels and failure reasons, which AI tools and models you have set up and whether they're available, the run's autonomy setting, and a name for your computer.
+Tamma AI never receives your code, diffs, or what your AI tools write. Your computer sends only: the request you type (its title, summary and labels), test, lint and review pass/fail results, fingerprints and sizes of what was produced, short step labels and failure reasons, the run's autonomy setting, and a name for your computer.
 
 ## Coming in v0.1.10
 

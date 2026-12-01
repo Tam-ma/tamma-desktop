@@ -364,7 +364,6 @@ Return a JSON object with:
                             bytes: output,
                             summary: format!("{} turn output", role.as_str()),
                         }],
-                        provider,
                         ..Default::default()
                     }
                 }
@@ -595,9 +594,8 @@ Return a JSON object with:
 }
 
 impl ExactCallExecutor for DaemonExecutor {
-    // No `provider_offers`: a Tamma AI step names a role, never an account. Each role turn
-    // routes through that role's ranking on this computer (Settings → Providers → Roles), so the decision
-    // service is never offered or asked to pick a provider account.
+    // Every Tamma AI step names a role, never an account. Each role turn routes locally
+    // through that role's ranking on this computer (Settings → Providers → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
