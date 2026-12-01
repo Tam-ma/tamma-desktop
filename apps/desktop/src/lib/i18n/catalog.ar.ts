@@ -602,7 +602,7 @@ export const ar: Record<MessageKey, string> = {
   "chat.model.followsSettings": "يتبع إعدادات النموذج لهذا المشروع",
   "chat.model.search": "ابحث عن نموذج",
   "chat.model.groups": "النماذج حسب الحساب",
-  "chat.model.defaultModel": "الافتراضي",
+  "chat.model.accountDefault": "افتراضي الحساب",
   "chat.model.reasoning_effort": "جهد الاستدلال",
   "chat.model.fast_mode": "الوضع السريع",
   "chat.model.defaultChoice": "الافتراضي",

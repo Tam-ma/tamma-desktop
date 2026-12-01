@@ -40,7 +40,7 @@
     return fallback ? findModel(catalog, fallback.instance_id, fallback.model) : null;
   });
   const options = $derived<ModelOption[]>(current?.model.options ?? []);
-  const triggerLabel = $derived(pick ? `${current?.account.label ?? ""} · ${current?.model.label || i18n.t("chat.model.defaultModel")}` : defaultLabel);
+  const triggerLabel = $derived(pick ? `${current?.account.label ?? ""} · ${current?.model.label || i18n.t("chat.model.accountDefault")}` : defaultLabel);
   const summary = $derived.by(() => {
     if (!pick?.options) return "";
     const parts: string[] = [];
@@ -93,14 +93,16 @@
   }
 
   function setOption(id: ModelOption["id"], value: string | boolean | undefined): void {
-    if (!projectId || !pick) return;
-    const next = { ...(pick.options ?? {}) };
+    // An option chosen while the project default is shown applies to that model for this conversation.
+    const base = pick ?? (current ? { instance_id: current.account.instance_id, model: current.model.id } : null);
+    if (!projectId || !base) return;
+    const next = { ...(pick?.options ?? {}) };
     if (id === "reasoning_effort") {
       if (value === undefined) delete next.reasoning_effort;
       else next.reasoning_effort = String(value);
     } else if (value === undefined || value === false) delete next.fast_mode;
     else next.fast_mode = true;
-    ui.setChatPick(projectId, { instance_id: pick.instance_id, model: pick.model, ...(Object.keys(next).length ? { options: next } : {}) });
+    ui.setChatPick(projectId, { instance_id: base.instance_id, model: base.model, ...(Object.keys(next).length ? { options: next } : {}) });
   }
 </script>
 
@@ -176,7 +178,7 @@
                 onclick={() => choose(row)}
               >
                 <span class="flex min-w-0 flex-1 flex-col">
-                  <span class="truncate">{row.model.label || i18n.t("chat.model.defaultModel")}</span>
+                  <span class="truncate">{row.model.label || i18n.t("chat.model.accountDefault")}</span>
                   <span class="truncate text-2xs text-faint">{row.account.label}</span>
                 </span>
                 {#if row.disabled}<span class="text-2xs text-faint">{i18n.t("chat.model.unavailable")}</span>{/if}
@@ -199,7 +201,7 @@
       type="button"
       class="flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-60"
       aria-label="{i18n.t('chat.model.options')}: {summary || i18n.t('chat.model.defaultChoice')}"
-      title={i18n.t("chat.model.optionsFor", { model: current?.model.label || i18n.t("chat.model.defaultModel") })}
+      title={i18n.t("chat.model.optionsFor", { model: current?.model.label || i18n.t("chat.model.accountDefault") })}
       data-testid="model-options"
       disabled={disabled}
     >

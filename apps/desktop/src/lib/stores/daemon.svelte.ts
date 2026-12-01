@@ -43,7 +43,7 @@ import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
 import { arr, b, n, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
-import { catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
+import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -919,19 +919,10 @@ export class DaemonStore {
     const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
     // The message box picks from the same discovered accounts: one group per account and model.
     this.modelCatalog = catalogFromAccounts(accountsRaw);
+    // Same label as the picker's groups; an account without an account label names its model instead.
     const formatAccount = (a: Record<string, unknown>, model?: string | null): string => {
-      const display = sOrNull(a["display_name"]);
-      const driver = sOrNull(a["driver"]) ?? sOrNull(a["vendor"]) ?? "";
-      const acct = sOrNull(a["account"]);
-      const base = display ?? (driver ? providerLabel(driver) : s(a["instance_id"]));
-      const parts = [base];
-      const baseLower = base.toLowerCase();
-      if (acct && acct.toLowerCase() !== baseLower && !baseLower.includes(acct.toLowerCase()) && !acct.toLowerCase().includes(baseLower)) {
-        parts.push(acct);
-      } else if (!acct && model) {
-        parts.push(model);
-      }
-      return parts.join(" ").trim();
+      const base = accountLabel(a);
+      return !sOrNull(a["account"]) && model ? `${base} ${model}` : base;
     };
     const entries = arr(obj(obj(orderRaw)["chain"])["entries"]).map(obj);
     for (const entry of entries) {

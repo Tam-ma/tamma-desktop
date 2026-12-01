@@ -591,7 +591,7 @@ export const en = {
   "chat.model.followsSettings": "Follows this project's model settings",
   "chat.model.search": "Search models",
   "chat.model.groups": "Models by account",
-  "chat.model.defaultModel": "Default",
+  "chat.model.accountDefault": "Account default",
   "chat.model.reasoning_effort": "Reasoning effort",
   "chat.model.fast_mode": "Fast mode",
   "chat.model.defaultChoice": "Default",

@@ -116,13 +116,22 @@ export function pickerRows(catalog: CatalogAccount[]): PickerRow[] {
   return [{ key: DEFAULT_PICK_KEY, label: "", detail: "", account: null, model: null, disabled: false }, ...rows];
 }
 
-/** Case-insensitive match on the model, the account or the provider; best matches first. */
+/**
+ * Every word of `query` must appear in the model, the account or the provider (case-insensitive);
+ * a word at the start of a name ranks higher, and the "Default for this project" row stays first.
+ */
 export function searchRows(rows: PickerRow[], query: string): PickerRow[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return rows;
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return rows;
   const score = (r: PickerRow): number => {
     const haystacks = [r.label.toLowerCase(), r.detail.toLowerCase(), r.account?.provider.toLowerCase() ?? ""];
-    return Math.max(...haystacks.map((h) => (h.startsWith(q) ? 2 : h.includes(q) ? 1 : -1)));
+    let total = 0;
+    for (const term of terms) {
+      const best = Math.max(...haystacks.map((h) => (h.startsWith(term) ? 2 : h.includes(term) ? 1 : -1)));
+      if (best < 0) return -1;
+      total += best;
+    }
+    return total;
   };
   const head = rows.filter((r) => r.account === null);
   return [...head, ...rows.filter((r) => r.account !== null).map((r) => ({ r, s: score(r) })).filter((x) => x.s >= 0).sort((a, b) => b.s - a.s).map((x) => x.r)];
