@@ -1133,8 +1133,12 @@ impl Workflows {
             let doc = require_document(tx, &bm.subject_id)?;
             let key = doc.envelope.document_type;
             let resolved = crate::policy::decide(tx, &key.action_key())?;
-            let project_id = bm.request["project_id"].as_str().unwrap_or("default").to_owned();
-            let orc = crate::orc::ensure_orc(tx, &now)?;
+            // Routed by the requesting project's own agent (created on first use).
+            let project_id = bm.request["project_id"]
+                .as_str()
+                .unwrap_or(crate::orc::DEFAULT_PROJECT)
+                .to_owned();
+            let orc = crate::orc::ensure_orc(tx, &project_id, &now)?;
             let decision = match resolved.decision {
                 Decision::Automated => "self_accept",
                 Decision::Human => "route_human",
@@ -1165,7 +1169,7 @@ impl Workflows {
             .tag("projectId", &project_id)
             .emit(tx)?;
             if resolved.decision == Decision::Automated {
-                let principal = format!("orc:{orc}");
+                let principal = crate::orc::principal(&project_id, &orc);
                 consume_bookmark(tx, bookmark_id, &principal, &json!({
                     "decision": "accept",
                     "by": principal,

@@ -283,8 +283,15 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
         ops.values().all(|n| *n == 1),
         "no provider turn was repeated: {ops:?}"
     );
-    let orc = call(&mut c, "orc.status", json!({})).await;
-    assert_eq!(orc["boots"], 2);
+    // The crash came before routing, so the project's Tamma agent first exists in this boot,
+    // when recovery routes the redelivered gate.
+    let orc = call(&mut c, "orc.status", json!({"project_id": "proj"})).await;
+    assert!(orc["orc_id"].is_string(), "{orc}");
+    assert_eq!(orc["boots"], 1, "{orc}");
+    assert!(
+        orc["channels"]["acceptance"].as_i64().unwrap_or(0) >= 2,
+        "{orc}"
+    );
     daemon.shutdown().await;
 }
 
@@ -362,14 +369,6 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
     let fx = Fx::new();
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let first = loop {
-        let s = call(&mut c, "orc.status", json!({})).await;
-        if s["boots"] == 1 || Instant::now() > deadline {
-            break s;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
     let settings: Value =
         serde_json::from_str(include_str!("fixtures/desktop-settings.json")).unwrap();
     let dial = &settings["dial"];
@@ -387,13 +386,16 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
     .await;
     assert!(fx.chat.calls()[0].prompt.contains("autonomy dial 87"));
     assert_eq!(reply["reply"], "Acknowledged: hello orc");
+    let first = call(&mut c, "orc.status", json!({"project_id": "proj"})).await;
+    assert_eq!(first["boots"], 1, "{first}");
+    assert_eq!(first["orc_id"], reply["orc"]["orc_id"]);
     daemon.shutdown().await;
 
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     let second = loop {
-        let s = call(&mut c, "orc.status", json!({})).await;
+        let s = call(&mut c, "orc.status", json!({"project_id": "proj"})).await;
         if s["boots"] == 2 || Instant::now() > deadline {
             break s;
         }
@@ -410,7 +412,7 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
     .await;
     assert_eq!(m["orc_turns"], 0);
     assert_eq!(m["orc_tokens"], 0);
-    let after = call(&mut c, "orc.status", json!({})).await;
+    let after = call(&mut c, "orc.status", json!({"project_id": "proj"})).await;
     assert_eq!(after["turns"], second["turns"]);
     assert_eq!(after["tokens"], second["tokens"]);
     assert_eq!(fx.chat.calls().len(), 1, "no model call for a steer");
@@ -422,7 +424,7 @@ async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
         .any(|t| t["name"] == "workflow.start"));
     let types = store_types(&mut c).await;
     for ty in [
-        "ORC.AGENT.RESTORED",
+        "ORC.PROJECT.RESTORED",
         "ORC.MESSAGE.SUBMITTED",
         "ORC.MESSAGE.APPENDED",
         "SUBTHREAD.STEER.SUBMITTED",
@@ -1222,5 +1224,97 @@ async fn plan_review_history_preserves_comments_and_replies_in_order() {
     assert_eq!(history[0]["responses"], responses);
     assert_eq!(history[1]["verdict"], "approve");
     assert_eq!(history[0]["reviewers"][0]["account"], "fixture-reviewer");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn each_project_chats_with_its_own_tamma_model() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    fake_provider::register_with_models(
+        &mut c,
+        home.dir.path(),
+        json!({"rules": [{"match": "You are Tamma.", "reply": "Ready to help."}]}),
+        "codex",
+        &["model-global", "model-alpha"],
+        &["model-review"],
+    )
+    .await;
+    let chain = |id: &str, scope: Value, model: &str| json!({"id": id, "scope": scope, "entries": [{"instance_id": "fixture", "model": model}]});
+    // The global Tamma model, then one project's own choice (the same chain scopes the
+    // desktop writes).
+    call(
+        &mut c,
+        "provider.routing.chain.set",
+        json!({
+            "chain": chain("desktop-orchestrator", json!({"role": "orchestrator"}), "model-global"),
+            "additional_chains": [chain(
+                "desktop-orchestrator@alpha",
+                json!({"role": "orchestrator", "project": "alpha"}),
+                "model-alpha",
+            )],
+        }),
+    )
+    .await;
+    let effective = call(
+        &mut c,
+        "provider.routing.chain.get",
+        json!({"role": "orchestrator", "project_id": "alpha"}),
+    )
+    .await;
+    assert_eq!(effective["chain"]["id"], "desktop-orchestrator@alpha");
+
+    for (project, text) in [("alpha", "alpha one"), ("beta", "beta one")] {
+        call(
+            &mut c,
+            "orc.chat",
+            json!({"text": text, "project_id": project}),
+        )
+        .await;
+    }
+    // Resetting alpha makes it follow the global choice again.
+    let removed = call(
+        &mut c,
+        "provider.routing.chain.remove",
+        json!({"chain_id": "desktop-orchestrator@alpha"}),
+    )
+    .await;
+    assert_eq!(removed["removed"], true);
+    call(
+        &mut c,
+        "orc.chat",
+        json!({"text": "alpha two", "project_id": "alpha"}),
+    )
+    .await;
+
+    let calls = fake_provider::calls(home.dir.path());
+    let model_for = |needle: &str| -> Vec<String> {
+        calls
+            .iter()
+            .filter(|t| {
+                t["prompt"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&format!("User: {needle}"))
+            })
+            .map(|t| t["model"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert_eq!(model_for("alpha one"), ["model-alpha"]);
+    assert_eq!(model_for("beta one"), ["model-global"]);
+    assert_eq!(model_for("alpha two"), ["model-global"]);
+
+    let status = call(&mut c, "orc.status", json!({})).await;
+    let projects: Vec<_> = status["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["project_id"].clone(), p["turns"].clone()))
+        .collect();
+    assert_eq!(
+        projects,
+        [(json!("alpha"), json!(2)), (json!("beta"), json!(1))]
+    );
     daemon.shutdown().await;
 }

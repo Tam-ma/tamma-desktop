@@ -292,7 +292,15 @@ fn fault_injection_resumes_from_latest_committed_state() {
         } // "crash": the runtime is dropped mid-workflow.
         let wf = h.open();
         let report = wf.recover().unwrap();
-        assert_eq!(report["orc"]["boots"], 2, "{point}: orc restored");
+        // Any agent created before the crash (boots = 1) is restored with the next boot.
+        assert!(
+            report["orc"]["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["boots"] == 2),
+            "{point}: agents restored: {report}"
+        );
         let id = report["resumed"][0]["workflow_id"]
             .as_str()
             .unwrap_or_else(|| panic!("{point}: nothing resumed: {report}"))
@@ -497,4 +505,62 @@ fn acceptance_card_titles_use_plain_review_numbering() {
             "Review 3 of the change",
         ]
     );
+}
+
+#[test]
+fn acceptance_is_routed_by_the_requesting_projects_agent() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.recover().unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    for project in ["shop", "farm"] {
+        let s = wf
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "issue_id": format!("ISSUE-{project}"), "project_id": project, "brief": "Add rate limiting."}),
+                "local:test",
+            )
+            .unwrap();
+        assert_eq!(s["status"], "completed", "{s}");
+    }
+    let agent = |project: &str| -> String {
+        let st = wf.orc_status(json!({"project_id": project})).unwrap();
+        st["orc_id"].as_str().unwrap().to_owned()
+    };
+    let (shop, farm) = (agent("shop"), agent("farm"));
+    assert_ne!(shop, farm);
+
+    let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
+    assert!(!routed.is_empty());
+    for r in &routed {
+        let expected = if r["projectId"] == "shop" {
+            &shop
+        } else {
+            &farm
+        };
+        assert_eq!(r["orcId"].as_str(), Some(expected.as_str()), "{r}");
+    }
+    let consumed: Vec<_> = h
+        .events_of("WORKFLOW.BOOKMARK.CONSUMED")
+        .into_iter()
+        .filter(|e| e["gate"] == "accept")
+        .map(|e| e["consumed_by"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        consumed.contains(&tamma_workflows::orc::principal("shop", &shop)),
+        "{consumed:?}"
+    );
+    assert!(
+        consumed.contains(&tamma_workflows::orc::principal("farm", &farm)),
+        "{consumed:?}"
+    );
+    assert!(
+        consumed
+            .iter()
+            .all(|p| p.starts_with("orc:shop:") || p.starts_with("orc:farm:")),
+        "{consumed:?}"
+    );
+    let shop_status = wf.orc_status(json!({"project_id": "shop"})).unwrap();
+    assert_eq!(shop_status["turns"], 0, "routing is never a model turn");
+    assert!(shop_status["channels"]["acceptance"].as_i64().unwrap() >= 2);
 }

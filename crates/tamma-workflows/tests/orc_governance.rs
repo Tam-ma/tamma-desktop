@@ -12,17 +12,29 @@ fn orc_is_resident_across_restarts_and_mirrors_steering_silently() {
     let h = Harness::new();
     let first = {
         let wf = h.open();
-        wf.recover().unwrap()["orc"].clone()
+        assert_eq!(
+            wf.recover().unwrap()["orc"]["agents"],
+            json!([]),
+            "no project has used Tamma yet, so boot creates nothing"
+        );
+        wf.orc_steer_mirror(
+            json!({"sub_thread_id": "wf-0:implement", "project_id": "proj", "text": "Warm up."}),
+        )
+        .unwrap();
+        wf.orc_status(json!({"project_id": "proj"})).unwrap()
     };
+    assert_eq!(first["boots"], 1, "a new agent counts the boot it lives in");
     let wf = h.open();
-    let second = wf.recover().unwrap()["orc"].clone();
+    let restored = wf.recover().unwrap()["orc"]["agents"].clone();
+    assert_eq!(restored.as_array().unwrap().len(), 1);
+    assert_eq!(restored[0]["project_id"], "proj");
     assert_eq!(
-        first["orc_id"], second["orc_id"],
-        "same resident orc after restart"
+        restored[0]["orc_id"], first["orc_id"],
+        "same resident agent after restart"
     );
-    assert_eq!(second["boots"], 2);
+    assert_eq!(restored[0]["boots"], 2);
 
-    let before = wf.orc_status().unwrap();
+    let before = wf.orc_status(json!({"project_id": "proj"})).unwrap();
     let m = wf
         .orc_steer_mirror(json!({"sub_thread_id": "wf-1:implement", "project_id": "proj", "text": "Prefer the existing helper.", "command_id": "steer-1"}))
         .unwrap();
@@ -32,19 +44,22 @@ fn orc_is_resident_across_restarts_and_mirrors_steering_silently() {
         .orc_steer_mirror(json!({"sub_thread_id": "wf-1:implement", "project_id": "proj", "text": "Prefer the existing helper.", "command_id": "steer-1"}))
         .unwrap();
     assert_eq!(again["message_id"], m["message_id"], "retry replays");
-    let after = wf.orc_status().unwrap();
+    let after = wf.orc_status(json!({"project_id": "proj"})).unwrap();
     assert_eq!(
         before["turns"], after["turns"],
         "a steer mirror runs no orc turn"
     );
     assert_eq!(before["tokens"], after["tokens"]);
-    assert_eq!(after["channels"]["steer"], 1);
+    assert_eq!(after["channels"]["steer"], 2);
     assert!(h.chat.calls().is_empty(), "the model was never invoked");
     let steer = h.events_of("SUBTHREAD.STEER.SUBMITTED");
-    assert_eq!(steer.len(), 1);
-    assert_eq!(steer[0]["orcTokens"], 0);
-    assert_eq!(steer[0]["mentionsOrc"], false);
-    assert_eq!(steer[0]["subThreadId"], "wf-1:implement");
+    assert_eq!(steer.len(), 2);
+    assert_eq!(steer[1]["orcTokens"], 0);
+    assert_eq!(steer[1]["mentionsOrc"], false);
+    assert_eq!(steer[1]["subThreadId"], "wf-1:implement");
+    let restored_events = h.events_of("ORC.PROJECT.RESTORED");
+    assert_eq!(restored_events.len(), 1);
+    assert_eq!(restored_events[0]["projectId"], "proj");
 
     // The next chat turn is grounded in the mirrored steer.
     wf.orc_chat(
@@ -55,6 +70,115 @@ fn orc_is_resident_across_restarts_and_mirrors_steering_silently() {
     assert!(h.chat.calls()[0]
         .prompt
         .contains("Prefer the existing helper."));
+}
+
+#[test]
+fn each_project_has_its_own_agent_history_and_counters() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.recover().unwrap();
+    h.chat.push(ChatReply {
+        text: "Alpha reply".into(),
+        tool_calls: vec![],
+        provider_instance_id: Some("acct-alpha".into()),
+        output_tokens: 30,
+    });
+    let alpha = wf
+        .orc_chat(
+            json!({"text": "alpha question", "project_id": "alpha"}),
+            "local:test",
+        )
+        .unwrap();
+    h.chat.push(ChatReply {
+        text: "Beta reply".into(),
+        tool_calls: vec![],
+        provider_instance_id: Some("acct-beta".into()),
+        output_tokens: 7,
+    });
+    let beta = wf
+        .orc_chat(
+            json!({"text": "beta question", "project_id": "beta"}),
+            "local:test",
+        )
+        .unwrap();
+    wf.orc_chat(
+        json!({"text": "alpha again", "project_id": "alpha"}),
+        "local:test",
+    )
+    .unwrap();
+
+    assert_ne!(
+        alpha["orc"]["orc_id"], beta["orc"]["orc_id"],
+        "two projects get two agents"
+    );
+    let a = wf.orc_status(json!({"project_id": "alpha"})).unwrap();
+    let b = wf.orc_status(json!({"project_id": "beta"})).unwrap();
+    assert_eq!(a["orc_id"], alpha["orc"]["orc_id"]);
+    assert_eq!(
+        (a["turns"].clone(), a["tokens"].clone()),
+        (json!(2), json!(38))
+    );
+    assert_eq!(
+        (b["turns"].clone(), b["tokens"].clone()),
+        (json!(1), json!(7))
+    );
+    assert_eq!(a["last_provider"], "scripted");
+    assert_eq!(b["last_provider"], "acct-beta");
+    assert_eq!(a["channels"]["chat"], 4);
+    assert_eq!(b["channels"]["chat"], 2);
+
+    // Each turn's context holds only its own project's history.
+    let calls = h.chat.calls();
+    let third = &calls[2].prompt;
+    assert!(third.contains("alpha question"), "{third}");
+    assert!(!third.contains("beta question"), "{third}");
+    assert!(!calls[1].prompt.contains("alpha question"));
+
+    let all = wf.orc_status(json!({})).unwrap();
+    let ids: Vec<_> = all["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["project_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["alpha", "beta"]);
+
+    // Asking about an unused project creates nothing.
+    let idle = wf.orc_status(json!({"project_id": "idle"})).unwrap();
+    assert_eq!(idle["orc_id"], json!(null));
+    assert_eq!(idle["turns"], 0);
+    assert_eq!(
+        wf.orc_status(json!({})).unwrap()["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn agent_principals_name_the_project_and_old_ones_still_parse() {
+    use tamma_workflows::orc::{parse_principal, principal, OrcPrincipal};
+    let p = principal("shop", "orc-abc");
+    assert_eq!(p, "orc:shop:orc-abc");
+    assert_eq!(
+        parse_principal(&p),
+        Some(OrcPrincipal {
+            project_id: Some("shop".into()),
+            orc_id: "orc-abc".into()
+        })
+    );
+    assert_eq!(
+        parse_principal("orc:orc-legacy"),
+        Some(OrcPrincipal {
+            project_id: None,
+            orc_id: "orc-legacy".into()
+        }),
+        "schema-1 history keeps parsing"
+    );
+    assert_eq!(parse_principal("local:test"), None);
+    assert_eq!(parse_principal("orc:"), None);
+    assert_eq!(parse_principal("orc::orc-x"), None);
 }
 
 #[test]
@@ -113,6 +237,7 @@ fn orc_chat_uses_only_the_governed_toolset() {
     // The orc routed the start; the engine owns execution (no kicker here → still running).
     let started = &r["tool_results"][0]["result"];
     assert_eq!(started["status"], "running");
+    assert_eq!(r["orc"]["project_id"], "proj");
     assert_eq!(r["orc"]["turns"], 1);
     assert_eq!(r["orc"]["tokens"], 50);
     let replay = wf
@@ -290,4 +415,25 @@ fn dial_bounds_floor_at_100_and_document_overrides() {
     assert_eq!(task["action_key"], "document-type:findings");
     let dial_events = h.events_of("POLICY.AUTONOMY.CHANGED");
     assert_eq!(dial_events.last().unwrap()["value"], 100);
+}
+
+#[test]
+fn an_agent_first_used_before_recovery_counts_its_boot_once() {
+    let h = Harness::new();
+    let wf = h.open();
+    // The daemon serves requests while recovery runs in the background.
+    wf.orc_chat(json!({"text": "early", "project_id": "proj"}), "local:test")
+        .unwrap();
+    wf.recover().unwrap();
+    wf.recover().unwrap();
+    let st = wf.orc_status(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(st["boots"], 1);
+    assert!(h.events_of("ORC.PROJECT.RESTORED").is_empty());
+    drop(wf);
+    let wf = h.open();
+    wf.recover().unwrap();
+    assert_eq!(
+        wf.orc_status(json!({"project_id": "proj"})).unwrap()["boots"],
+        2
+    );
 }

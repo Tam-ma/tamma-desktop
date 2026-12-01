@@ -70,7 +70,7 @@ pub(super) fn call(
         "orc.steer_mirror" => wf.orc_steer_mirror(raw),
         "orc.approve_start" => wf.orc_approve_start(raw, principal),
         "orc.tools" => wf.orc_tools(),
-        "orc.status" => wf.orc_status(),
+        "orc.status" => wf.orc_status(raw),
         "governance.dial.get" => wf.governance_dial_get(),
         "governance.dial.set" => wf.governance_dial_set(raw, principal),
         "governance.policy.check" => wf.governance_policy_check(raw),
