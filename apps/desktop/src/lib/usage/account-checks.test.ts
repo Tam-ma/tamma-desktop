@@ -184,7 +184,7 @@ it("shows a plain transport failure and clears it after a successful snapshot", 
     return {accounts: [account("work", 12)]};
   });
   await store.checkAccount("work");
-  expect(store.failures.work).toBeGreaterThan(0);
+  expect(store.failures["work"]).toBeGreaterThan(0);
   await store.refresh({force: true});
   expect(store.failures).toEqual({});
 });
