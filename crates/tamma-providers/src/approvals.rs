@@ -497,6 +497,10 @@ fn argv_is_governance(words: &[String]) -> bool {
     let next = words.get(sub + 1).map(|s| s.to_ascii_lowercase());
     match cmd.as_str() {
         "dial" | "decide" | "policy" | "approve" | "consent" | "remote" | "keys" | "brain" => true,
+        "decision" => matches!(
+            next.as_deref(),
+            Some("key" | "keys" | "set" | "clear" | "verify")
+        ),
         "ai" => matches!(next.as_deref(), Some("enable" | "disable" | "configure")),
         "config" => matches!(next.as_deref(), Some("set" | "reset")),
         "inbox" => matches!(next.as_deref(), Some("approve" | "reject" | "respond")),
@@ -606,9 +610,10 @@ pub fn is_governance_command(command: &str) -> bool {
                         | "keys"
                         | "brain"
                 )
-            }) || lower_tokens
-                .windows(2)
-                .any(|w| w[0] == "config" && matches!(w[1].as_str(), "set" | "reset"));
+            }) || lower_tokens.windows(2).any(|w| {
+                (w[0] == "config" && matches!(w[1].as_str(), "set" | "reset"))
+                    || (w[0] == "decision" && matches!(w[1].as_str(), "key" | "keys"))
+            });
             if has_gov_verb {
                 return true;
             }
@@ -626,6 +631,16 @@ pub fn is_governance_command(command: &str) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
         .filter(|w| !w.is_empty())
         .collect();
+    // Cross-command dynamic evaluation (`eval "$T"`, `eval $cmd`, `Invoke-Expression $x`, `iex $x`):
+    // a variable defined in an earlier turn can hide a governance command, so dynamic eval is
+    // always-ask regardless of whether `tamma` appears in the current command string.
+    let has_dynamic_eval = words
+        .iter()
+        .any(|w| matches!(*w, "eval" | "iex" | "invoke-expression"))
+        && (lower_all.contains('$') || lower_all.contains('`'));
+    if has_dynamic_eval {
+        return true;
+    }
     // Obfuscated PowerShell (`-EncodedCommand` / `-enc`) is always-ask.
     let has_pwsh = words
         .iter()
@@ -664,6 +679,7 @@ pub fn is_governance_command(command: &str) -> bool {
             *w,
             "dial"
                 | "decide"
+                | "decision"
                 | "policy"
                 | "approve"
                 | "respond"
@@ -1529,6 +1545,13 @@ mod tests {
             "tamma brain consent",
             "tamma remote enable",
             "tamma keys set foo bar",
+            "tamma decision key set sk-secret",
+            "tamma decision key clear",
+            "tamma decision key verify",
+            "eval \"$T\"",
+            "eval $CMD",
+            "iex $cmd",
+            "Invoke-Expression $script",
             "tamma ai enable",
             "tammad stop",
             "python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('/tmp/daemon.sock')\"",

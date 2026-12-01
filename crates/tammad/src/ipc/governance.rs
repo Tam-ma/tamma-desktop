@@ -117,14 +117,21 @@ pub(crate) async fn authenticate_hello(
     if !peer.principal.as_str().starts_with("local-uid:") {
         return UserSessionKind::None;
     }
+    let Some(pid) = peer.pid else {
+        // Fail closed when the OS could not identify the peer process (e.g. Windows
+        // `GetNamedPipeClientProcessId` failure): never grant a Desktop capability session.
+        tracing::warn!(
+            principal = %peer.principal.as_str(),
+            "refusing user_session authentication for peer with unknown PID"
+        );
+        return UserSessionKind::None;
+    };
     let extra = state.extra_agent_pids_snapshot();
-    if let Some(pid) = peer.pid {
-        let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
-            .await
-            .unwrap_or(true);
-        if is_agent {
-            return UserSessionKind::None;
-        }
+    let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
+        .await
+        .unwrap_or(true);
+    if is_agent {
+        return UserSessionKind::None;
     }
     match auth {
         UserSessionAuth::Capability { secret } => {
@@ -210,24 +217,37 @@ pub(crate) async fn enforce_if_required(
     if action.is_none() && !is_request_only {
         return Ok(());
     }
-    if let Some(pid) = peer.pid {
-        let extra = state.extra_agent_pids_snapshot();
-        let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
-            .await
-            .unwrap_or(true);
-        if is_agent {
-            let desc = action.unwrap_or("request automation level changes");
-            tracing::warn!(
-                peer_pid = pid,
-                method,
-                "refusing governance or terminal RPC from a provider/agent descendant process"
-            );
-            return Err(RpcError::new(
-                ErrorCode::InvalidRequest,
-                format!("agent sessions cannot {desc}"),
-            )
-            .with_data(json!({"code": CODE_AGENT_FORBIDDEN})));
-        }
+    let Some(pid) = peer.pid else {
+        // Fail closed when peer PID cannot be determined (never silently skip ancestry checks,
+        // especially on Windows Named Pipes if `GetNamedPipeClientProcessId` fails).
+        let desc = action.unwrap_or("request automation level changes");
+        tracing::warn!(
+            principal = %peer.principal.as_str(),
+            method,
+            "refusing governance or terminal RPC from peer with unknown PID"
+        );
+        return Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            format!("cannot verify caller identity to {desc}"),
+        )
+        .with_data(json!({"code": CODE_AGENT_FORBIDDEN})));
+    };
+    let extra = state.extra_agent_pids_snapshot();
+    let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
+        .await
+        .unwrap_or(true);
+    if is_agent {
+        let desc = action.unwrap_or("request automation level changes");
+        tracing::warn!(
+            peer_pid = pid,
+            method,
+            "refusing governance or terminal RPC from a provider/agent descendant process"
+        );
+        return Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            format!("agent sessions cannot {desc}"),
+        )
+        .with_data(json!({"code": CODE_AGENT_FORBIDDEN})));
     }
     let Some(action) = action else {
         return Ok(());
@@ -462,5 +482,46 @@ mod tests {
         assert!(is_agent_descendant(child_pid, &extra));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn missing_peer_pid_fails_closed_for_auth_and_enforcement() {
+        let dir = tempfile::Builder::new().prefix("gp").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let peer_without_pid = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: None,
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let valid_auth = UserSessionAuth::Capability {
+            secret: state.user_session_secret.as_str().to_owned(),
+        };
+        assert_eq!(
+            authenticate_hello(&state, &peer_without_pid, Some(&valid_auth)).await,
+            UserSessionKind::None,
+            "missing peer PID must never receive DesktopCapability"
+        );
+        for method in [
+            "governance.dial.set",
+            "governance.dial.request",
+            "pty.spawn",
+        ] {
+            let err = enforce_if_required(&state, &peer_without_pid, method, None)
+                .await
+                .expect_err("missing peer PID must fail closed");
+            assert_eq!(
+                err.data.as_ref().and_then(|d| d["code"].as_str()),
+                Some(CODE_AGENT_FORBIDDEN),
+                "method {method} must fail closed with CODE_AGENT_FORBIDDEN"
+            );
+        }
     }
 }

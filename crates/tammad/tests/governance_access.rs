@@ -8,7 +8,11 @@ use std::sync::Arc;
 
 use common::{client, Home};
 use serde_json::{json, Value};
-use tamma_connectors::{testing::Scripted, vault::MemoryVault};
+use tamma_connectors::{
+    http::HttpResponse,
+    testing::Scripted,
+    vault::{MemoryVault, Secret, SecretVault},
+};
 use tamma_core::{CommandId, UserSessionAuth};
 use tammad::{Client, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
 
@@ -26,14 +30,29 @@ fn error_code(err: &tammad::ClientError) -> Option<&str> {
 async fn ipc_governance_mutations_without_user_session_are_refused() {
     let home = Home::new();
     let mut cfg = home.config();
-    // Use an in-memory vault and scripted transport so `decision.key.check` / `verify` are
-    // deterministic on headless Linux CI (no OS secret service) and never touch the network.
-    cfg.connectors.vault = Some(Arc::new(MemoryVault::default()));
-    cfg.connectors.transport = Arc::new(Scripted::new());
+    // Use an in-memory vault with a unique sentinel key and scripted transport so
+    // `decision.key.check` / `verify` are proven to bypass the OS keychain (works on
+    // headless Linux CI) and never touch the network.
+    let vault = Arc::new(MemoryVault::default());
+    vault
+        .stage("jev", 1, &Secret::new("ts_mem_vault_only_7391").unwrap())
+        .unwrap();
+    let wire = Arc::new(Scripted::new());
+    wire.on(
+        "GET",
+        "/v1/models",
+        HttpResponse::json(200, &json!({"data": []})),
+    );
+    cfg.connectors.vault = Some(vault);
+    cfg.connectors.transport = wire.clone();
     let daemon = tammad::start(cfg).await.unwrap();
     let mut raw = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
         .await
         .unwrap();
+    assert!(
+        !raw.ack.as_ref().unwrap().user_session_verified,
+        "unauthenticated peer must see user_session_verified == false"
+    );
 
     // Read-only commands must continue working without a user session.
     let before = raw.call("governance.dial.get", json!({})).await.unwrap();
@@ -42,7 +61,7 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
     assert!(raw.call("task.inbox", json!({})).await.is_ok());
     assert!(raw.call("config.resolve", json!({})).await.is_ok());
     let key_status = raw.call("decision.key.check", json!({})).await.unwrap();
-    assert_eq!(key_status, json!({"present": false, "last4": null}));
+    assert_eq!(key_status, json!({"present": true, "last4": "7391"}));
 
     // Every governance/policy/approval/consent mutation must be refused with GOVERNANCE.USER_SESSION_REQUIRED.
     let blocked: Vec<(&str, Value)> = vec![
@@ -181,13 +200,23 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         .expect_err("self-asserted cli_tty must be refused");
     assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
 
+    assert!(
+        wire.requests().is_empty(),
+        "refused decision.key.verify must make zero outbound HTTP requests"
+    );
+
     // A verified Desktop capability session IS allowed to call `decision.key.verify`.
     let mut desktop = client(&daemon).await;
+    assert!(
+        desktop.ack.as_ref().unwrap().user_session_verified,
+        "Desktop capability peer must see user_session_verified == true"
+    );
     let verified = desktop
         .call("decision.key.verify", json!({}))
         .await
         .unwrap();
-    assert_eq!(verified, json!({"valid": false, "status": "missing"}));
+    assert_eq!(verified, json!({"valid": true, "status": "valid"}));
+    assert_eq!(wire.requests().len(), 1);
 
     // Dial remains unchanged at 75.
     let after = raw.call("governance.dial.get", json!({})).await.unwrap();
@@ -251,10 +280,34 @@ async fn cli_dial_request_creates_pending_card_approved_only_by_desktop() {
     let home = Home::new();
     let daemon = home.start().await;
 
-    // 1) When Desktop is not connected, `desktop_connected` is false and dial stays unchanged.
+    // 1) Arbitrary requester-controlled `surface` strings are rejected (fixed enum only).
     let mut cli = Client::connect_and_hello(daemon.endpoint(), "tamma-cli")
         .await
         .unwrap();
+    let bad_surface = cli
+        .call(
+            "governance.dial.request",
+            json!({"value": 85, "surface": "evil\ninjected"}),
+        )
+        .await
+        .expect_err("arbitrary surface string must be rejected");
+    assert_eq!(
+        bad_surface.rpc().and_then(|r| r.kind()),
+        Some(tamma_core::ErrorCode::InvalidParams)
+    );
+
+    // 2) Pending `governance_change` cards are deduped / capped at 1: a newer request replaces
+    // an older pending card instead of piling up inbox items.
+    let superseded_req = cli
+        .call(
+            "governance.dial.request",
+            json!({"value": 80, "surface": "cli"}),
+        )
+        .await
+        .unwrap();
+    let superseded_id = superseded_req["task_id"].as_str().unwrap().to_owned();
+
+    // When Desktop is not connected, `desktop_connected` is false and dial stays unchanged.
     let req1 = cli
         .call(
             "governance.dial.request",
@@ -269,7 +322,22 @@ async fn cli_dial_request_creates_pending_card_approved_only_by_desktop() {
         "The command line asks to change the automation level to 90"
     );
     let task_id = req1["task_id"].as_str().unwrap().to_owned();
+    assert_ne!(task_id, superseded_id);
     let rev = req1["revision"].as_i64().unwrap();
+
+    // Only ONE pending `governance_change` card exists (the newer 90 request); the 80 card was cancelled.
+    let pending_inbox = cli
+        .call("task.inbox", json!({"state": "pending"}))
+        .await
+        .unwrap();
+    let pending_gov: Vec<&Value> = pending_inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["kind"] == "governance_change")
+        .collect();
+    assert_eq!(pending_gov.len(), 1);
+    assert_eq!(pending_gov[0]["task_id"], task_id);
 
     // Dial is STILL 75; the CLI itself CANNOT approve its own card!
     assert_eq!(

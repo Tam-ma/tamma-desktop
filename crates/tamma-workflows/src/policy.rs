@@ -74,11 +74,43 @@ pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThre
     ))
 }
 
+/// Fixed enum of surfaces recorded in `POLICY.AUTONOMY.CHANGED` audit events.
+/// Never accepts arbitrary requester-controlled strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum PolicySurface {
+    #[default]
+    #[serde(rename = "desktop")]
+    Desktop,
+    #[serde(rename = "status-bar")]
+    StatusBar,
+    #[serde(rename = "welcome")]
+    Welcome,
+    #[serde(rename = "settings")]
+    Settings,
+    #[serde(rename = "cli")]
+    Cli,
+    #[serde(rename = "tui")]
+    Tui,
+}
+
+impl PolicySurface {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PolicySurface::Desktop => "desktop",
+            PolicySurface::StatusBar => "status-bar",
+            PolicySurface::Welcome => "welcome",
+            PolicySurface::Settings => "settings",
+            PolicySurface::Cli => "cli",
+            PolicySurface::Tui => "tui",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DialRequestParams {
     #[serde(default)]
-    pub surface: Option<String>,
+    pub surface: Option<PolicySurface>,
     #[serde(default)]
     pub value: Option<i64>,
     #[serde(default)]
@@ -156,7 +188,7 @@ pub(crate) fn apply_requested_dial_tx(
         json!({
             "value": next.global_dial,
             "previous": current.global_dial,
-            "surface": req.surface.as_deref().unwrap_or("desktop"),
+            "surface": req.surface.unwrap_or(PolicySurface::Cli).as_str(),
             "policyGeneration": next.policy_generation,
             "documentOverrides": next.document_overrides.len(),
             "changedBy": principal,
@@ -175,7 +207,7 @@ pub(crate) fn apply_requested_dial_tx(
 #[serde(deny_unknown_fields)]
 struct DialSetParams {
     #[serde(default)]
-    surface: Option<String>,
+    surface: Option<PolicySurface>,
     #[serde(default)]
     value: Option<i64>,
     /// Replaces the per-document override set when present.
@@ -307,7 +339,7 @@ impl Workflows {
             ev("POLICY.AUTONOMY.CHANGED", json!({
                 "value": next.global_dial,
                 "previous": current.global_dial,
-                "surface": p.surface.as_deref().unwrap_or("desktop"),
+                "surface": p.surface.unwrap_or(PolicySurface::Desktop).as_str(),
                 "policyGeneration": next.policy_generation,
                 "documentOverrides": next.document_overrides.len(),
                 "changedBy": principal,
@@ -376,6 +408,42 @@ impl Workflows {
                 return Ok(previous.clone());
             }
             let current = load_policy(tx)?;
+            // Dedupe & cap pending `governance_change` cards to at most 1: a new CLI dial
+            // request supersedes any existing pending `governance_change` card instead of
+            // flooding the Desktop approval inbox.
+            let superseded: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT task_id, bookmark_id FROM tasks
+                     WHERE kind = 'governance_change' AND state = 'pending'",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (old_task_id, old_bm_id) in &superseded {
+                tx.execute(
+                    "UPDATE tasks SET state = 'cancelled', revision = revision + 1, updated_at = ?2
+                     WHERE task_id = ?1 AND state = 'pending'",
+                    rusqlite::params![old_task_id, now],
+                )?;
+                let _ = crate::tasks::consume_bookmark(
+                    tx,
+                    old_bm_id,
+                    "superseded",
+                    &json!({"decision": "superseded"}),
+                    &now,
+                )?;
+                ev(
+                    "TASK.GATE.CANCELLED",
+                    json!({
+                        "task_id": old_task_id,
+                        "status": "cancelled",
+                        "workflow_id": "",
+                        "reason": "superseded by newer automation level request",
+                    }),
+                )
+                .tag("projectId", "default")
+                .emit(tx)?;
+            }
             let (title, summary) = match (dial, p.document_type.as_deref()) {
                 (Some(v), Some(doc)) => (
                     format!(

@@ -150,6 +150,9 @@ pub struct HelloAck {
     pub store_id: String,
     /// Committed head at negotiation time.
     pub head: Seq,
+    /// `true` when this connection presented and verified the Desktop capability secret.
+    #[serde(default)]
+    pub user_session_verified: bool,
 }
 
 /// Outcome of a successful negotiation.

@@ -633,6 +633,17 @@ impl Conn {
                 return Flow::Close;
             }
         };
+        self.peer.user_session = super::governance::authenticate_hello(
+            &self.state,
+            &self.peer,
+            hello.user_session.as_ref(),
+        )
+        .await;
+        let user_session_verified =
+            self.peer.user_session == super::UserSessionKind::DesktopCapability;
+        if user_session_verified {
+            self.state.desktop_sessions.fetch_add(1, Ordering::SeqCst);
+        }
         let ack = HelloAck {
             protocol: negotiated.version,
             server: PeerInfo {
@@ -648,16 +659,8 @@ impl Conn {
             },
             store_id: self.state.store.store_id().to_owned(),
             head,
+            user_session_verified,
         };
-        self.peer.user_session = super::governance::authenticate_hello(
-            &self.state,
-            &self.peer,
-            hello.user_session.as_ref(),
-        )
-        .await;
-        if self.peer.user_session == super::UserSessionKind::DesktopCapability {
-            self.state.desktop_sessions.fetch_add(1, Ordering::SeqCst);
-        }
         self.negotiated = true;
         tracing::debug!(
             client = %hello.client.name,

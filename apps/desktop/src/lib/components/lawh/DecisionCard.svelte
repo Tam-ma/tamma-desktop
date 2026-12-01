@@ -58,11 +58,13 @@
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
   const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
   const ackSatisfied = $derived(decision.severity !== "always_escalate" || ack);
+  const blockedByCliDaemon = $derived(decision.taskKind === "governance_change" && daemon.needsDesktopRestart);
   const willSettle = $derived(
     isTask ? true : quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
   );
   const canSubmit = $derived(
     !locked &&
+      !blockedByCliDaemon &&
       selected !== null &&
       ackSatisfied &&
       (!needsFeedback || feedback.trim().length > 0) &&
@@ -71,6 +73,7 @@
   );
   const canConfirmPending = $derived(
     !locked &&
+      !blockedByCliDaemon &&
       pendingChoice !== null &&
       ackSatisfied &&
       (!needsFeedback || feedback.trim().length > 0) &&
@@ -98,14 +101,14 @@
   });
 
   function choose(optionId: string): void {
-    if (locked || busy) return;
+    if (locked || busy || blockedByCliDaemon) return;
     draft = optionId;
     error = null;
     conflict = null;
   }
 
   function clickSingleOption(option: DecisionOption): void {
-    if (locked || busy || !ackSatisfied) return;
+    if (locked || busy || !ackSatisfied || blockedByCliDaemon) return;
     error = null;
     conflict = null;
     if (needsTwoStep(option)) {
@@ -333,9 +336,29 @@
       {/if}
     {:else}
       <footer class="sticky bottom-0 z-10 -mx-4 mt-3 border-t border-line bg-surface px-4 py-2">
+        {#if blockedByCliDaemon}
+          <div
+            class="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-2 text-xs text-fg"
+            role="alert"
+            data-testid="governance-restart-notice"
+          >
+            <span class="min-w-0 flex-1">
+              Tamma was started from the command line, so settings can't be changed here. Restart Tamma to manage settings.
+            </span>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              disabled={daemon.restartingDaemon}
+              data-testid="decision-restart-tamma"
+              onclick={() => void daemon.restartOwnedDaemon(false)}
+            >
+              {daemon.restartingDaemon ? "Restarting…" : "Restart Tamma"}
+            </button>
+          </div>
+        {/if}
         {#if decision.severity === "always_escalate"}
           <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
-            <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
+            <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} disabled={blockedByCliDaemon} />
             {i18n.t("decision.ack")}
           </label>
         {/if}
@@ -346,8 +369,8 @@
             <button
               type="button"
               class="btn btn-sm {primary ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
-              disabled={busy || !ackSatisfied}
-              title={o.detail}
+              disabled={busy || !ackSatisfied || blockedByCliDaemon}
+              title={blockedByCliDaemon ? "Restart Tamma to manage settings." : o.detail}
               data-testid="decision-option-{o.id}"
               onclick={() => clickSingleOption(o)}
             >

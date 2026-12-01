@@ -270,6 +270,8 @@ pub struct HelloAck {
     pub store_id: String,
     #[serde(deserialize_with = "de_seq", serialize_with = "ser_seq")]
     pub head: u64,
+    #[serde(default)]
+    pub user_session_verified: bool,
 }
 
 /// A server-pushed JSON-RPC notification.

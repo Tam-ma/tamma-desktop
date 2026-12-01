@@ -98,6 +98,7 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.RECOVERED",
   "LAWH.DECISION.PUBLISHED",
   "LAWH.DECISION.LOCKED",
+  "TASK.GATE.CANCELLED",
   "READING_ROOM.DECISION.REVISED",
   "READING_ROOM.ANSWER.RECORDED",
   "READING_ROOM.DECISION.SETTLED",
@@ -999,6 +1000,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const optionId = str(p, "optionId");
       if (!d || !optionId || !d.options.some((o) => o.id === optionId)) return;
       d.lockedOption = optionId;
+      d.status = "decided";
+      const proj = state.projects.find((x) => x.id === d.projectId);
+      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      return;
+    }
+    case "TASK.GATE.CANCELLED": {
+      const d = decision(state, str(p, "task_id") ?? "");
+      if (!d) return;
+      d.lawhStatus = "withdrawn";
       d.status = "decided";
       const proj = state.projects.find((x) => x.id === d.projectId);
       if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
