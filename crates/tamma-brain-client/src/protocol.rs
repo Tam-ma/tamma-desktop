@@ -325,8 +325,10 @@ fn unknown_document_label(label: &str) -> bool {
 pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
     match value {
         "cancelled"
+        | "review.missing_verdict"
         | "governance.denied"
         | "provider_turn.no_provider_hub"
+        | "provider_turn.no_workspace"
         | "provider_turn.failed"
         | "provider_turn.no_route"
         | "provider_turn.restrictions_unenforced"
@@ -335,6 +337,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "verify_gate.no_workspace"
         | "verify_gate.unknown_check"
         | "verify_gate.cancelled"
+        | "verify_gate.changed_checkout"
         | "git_action.requires_approval"
         | "git_action.no_workspace"
         | "git_action.failed"

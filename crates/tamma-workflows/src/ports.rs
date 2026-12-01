@@ -661,6 +661,18 @@ fn tail(bytes: &[u8]) -> String {
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
+        self.run_cancellable(cwd, argv, timeout, || false)
+    }
+}
+
+impl ProcessRunner {
+    pub fn run_cancellable(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> CommandOutcome {
         let Some((program, args)) = argv.split_first() else {
             return CommandOutcome {
                 exit_code: None,
@@ -736,7 +748,7 @@ impl CommandRunner for ProcessRunner {
         let (exit_code, mut timed_out) = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break (status.code(), false),
-                Ok(None) if Instant::now() >= deadline => {
+                Ok(None) if cancelled() || Instant::now() >= deadline => {
                     if let Some(terminate) = self.terminate_tree {
                         terminate(child.id(), Duration::from_millis(100));
                     }
@@ -750,7 +762,7 @@ impl CommandRunner for ProcessRunner {
         };
         let mut combined = Vec::new();
         for r in readers {
-            while !r.is_finished() && Instant::now() < deadline {
+            while !r.is_finished() && !cancelled() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
             if r.is_finished() {

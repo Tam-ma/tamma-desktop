@@ -8,6 +8,17 @@ use uuid::Uuid;
 use crate::{events::ev, Result, Threads, ThreadsError};
 
 impl Threads {
+    /// Standalone runs have no project selector. Only an unambiguous registration is usable.
+    pub fn sole_project_path(&self) -> Result<Option<String>> {
+        self.read(|db| {
+            Ok(db.query_row(
+                "SELECT CASE WHEN count(*)=1 THEN min(path) END FROM projects",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     pub fn project_path(&self, id: &str) -> Result<Option<String>> {
         self.read(|db| {
             Ok(db

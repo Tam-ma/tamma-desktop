@@ -206,6 +206,62 @@ async fn tamma_ai_free_and_paid_flows() {
     let v = ok(&tamma_async(p, &["ai", "device", "register", "--label", "ci", "--json"]).await);
     assert_eq!(v["device_registered"], true);
 
+    // Without a registered project folder, `tamma ai run start` fails closed with a plain
+    // message and non-zero exit code (exit 8 / `BRAIN.NO_WORKSPACE`).
+    let no_project = tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "Fix without project",
+            "--wait",
+        ],
+    )
+    .await;
+    assert_eq!(
+        code(&no_project),
+        8,
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&no_project.stdout),
+        String::from_utf8_lossy(&no_project.stderr)
+    );
+    let no_project_out = String::from_utf8_lossy(&no_project.stdout);
+    assert!(
+        no_project_out.contains("Choose a project folder"),
+        "expected plain project-folder message, got: {no_project_out}"
+    );
+    let list = ok(&tamma_async(p, &["ai", "run", "list", "--json"]).await);
+    assert_eq!(list["runs"][0]["last_error_code"], "BRAIN.NO_WORKSPACE");
+
+    // Register a project folder so the paid run executes inside a project root.
+    let repo = home.dir.path().join("project");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+    }
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "init"][..]] {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+    }
+    c.call("project.add", json!({"path": repo})).await.unwrap();
+
     let v = ok(&tamma_async(
         p,
         &[
@@ -235,7 +291,7 @@ async fn tamma_ai_free_and_paid_flows() {
     let v = ok(&tamma_async(p, &["ai", "run", "status", &run_id, "--json"]).await);
     assert_eq!(v["children_completed"], 2);
     let v = ok(&tamma_async(p, &["ai", "run", "list", "--json"]).await);
-    assert_eq!(v["count"], 3);
+    assert_eq!(v["count"], 4);
     let v = ok(&tamma_async(p, &["ai", "run", "cancel", &run_id, "--json"]).await);
     assert_eq!(v["cancelled"], false);
 

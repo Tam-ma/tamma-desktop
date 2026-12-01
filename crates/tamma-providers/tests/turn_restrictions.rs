@@ -229,3 +229,108 @@ fn legacy_subscription_policy_loads_and_is_removed_on_save() {
         assert!(!rewritten.contains("allow_same_vendor_rotation"));
     }
 }
+
+#[test]
+fn default_chain_and_review_authors_fail_closed_with_restrictions_unenforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let sink: EventSink = Arc::new(|_| {});
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.path().join("providers"),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    (
+                        "CODEX_HOME".into(),
+                        dir.path().join("codex-home").display().to_string(),
+                    ),
+                ]),
+                default_mcp_servers: Vec::new(),
+            },
+            sink,
+        )
+        .unwrap(),
+    );
+
+    // Only a non-enforcing account signed in, with no custom chain (uses default automatic chain).
+    hub.register(spec(json!({
+        "instance_id": "codex-only", "driver": "codex", "account": "codex-only",
+        "account_home": "isolated", "models": ["m"]
+    })))
+    .unwrap();
+    factory
+        .account("codex-only")
+        .set_enforces_restrictions(false);
+
+    let err = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-default-chain",
+            "role": "planner",
+            "task": "t",
+            "input": "plan",
+            "allowed_tools": ["Read"],
+            "max_turns": 3
+        })))
+        .unwrap_err();
+    assert_eq!(reason(&err), Some(RESTRICTIONS_UNENFORCED), "{err:?}");
+    assert_eq!(factory.account("codex-only").counters().turns, 0);
+
+    // Add an enforcing Claude account: implementer runs on Claude, but on review
+    // (`review_authors = ["claude-1"]`) only non-enforcing Codex remains, so the gate must
+    // still fail closed with `RESTRICTIONS_UNENFORCED`.
+    hub.register(spec(json!({
+        "instance_id": "claude-1", "driver": "claude", "account": "claude-1",
+        "account_home": "isolated", "models": ["m"]
+    })))
+    .unwrap();
+
+    let ok = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-review-gate",
+            "role": "implementer",
+            "task": "t",
+            "input": "implement",
+            "allowed_tools": ["Read"],
+            "max_turns": 3
+        })))
+        .unwrap();
+    assert_eq!(ok["status"], "completed", "{ok}");
+    assert_eq!(ok["selected"]["instance_id"], "claude-1", "{ok}");
+
+    let err = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-review-gate",
+            "role": "reviewer",
+            "task": "t",
+            "input": "review",
+            "review_authors": ["claude-1"],
+            "allowed_tools": ["Read"],
+            "max_turns": 2
+        })))
+        .unwrap_err();
+    assert_eq!(reason(&err), Some(RESTRICTIONS_UNENFORCED), "{err:?}");
+    assert_eq!(factory.account("codex-only").counters().turns, 0);
+
+    // When no second reviewer exists at all, report `workflow.review.no_second_account`, not
+    // `restrictions_unenforced`.
+    hub.remove("codex-only", None).unwrap();
+    let err = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-single-reviewer",
+            "role": "reviewer",
+            "task": "t",
+            "input": "review",
+            "review_authors": ["claude-1"],
+            "allowed_tools": ["Read"],
+            "max_turns": 2
+        })))
+        .unwrap_err();
+    assert_eq!(
+        reason(&err),
+        Some("workflow.review.no_second_account"),
+        "{err:?}"
+    );
+}

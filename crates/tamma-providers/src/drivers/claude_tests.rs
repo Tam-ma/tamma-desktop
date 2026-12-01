@@ -819,6 +819,7 @@ fn restricted(tools: Option<&[&str]>, max_turns: Option<u16>) -> TurnRequest {
 #[test]
 fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
     let (_tmp, mut ctx) = context(json!({}));
+    ctx.cwd = Some(_tmp.path().to_path_buf());
     ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
     let caps = ClaudeDriver::new().capabilities(&ctx);
     assert!(caps.enforces_tool_allowlist && caps.enforces_max_turns);
@@ -879,6 +880,53 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
             ErrorKind::Unsupported
         );
     }
+}
+
+#[test]
+fn restricted_turn_without_cwd_never_preapproves_tools() {
+    let (_tmp, mut ctx) = context(json!({}));
+    assert!(ctx.cwd.is_none());
+    let launch = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&["Read", "Grep", "Glob"]), Some(3)))
+        .unwrap();
+    assert!(
+        !launch.args.iter().any(|a| a == "--allowedTools"),
+        "must never pre-approve tools when cwd is None (profile_root fallback): {:?}",
+        launch.args
+    );
+    assert!(
+        launch.args.iter().any(|a| a == "--setting-sources="),
+        "must not load user permission rules when cwd is None: {:?}",
+        launch.args
+    );
+
+    let bridge = std::env::temp_dir().join("bridge.mjs");
+    let (_tmp2, sdk_ctx) = context(json!({
+        "transport": "agent_sdk",
+        "bridge_command": bridge.to_string_lossy(),
+    }));
+    assert!(sdk_ctx.cwd.is_none());
+    let sdk_launch = ClaudeDriver::new()
+        .prepare(&sdk_ctx, &restricted(Some(&["Read", "Grep"]), Some(3)))
+        .unwrap();
+    assert_eq!(
+        sdk_launch.opening[0]["requireToolApproval"],
+        json!(true),
+        "agent_sdk must require tool approval when cwd is None: {}",
+        sdk_launch.opening[0]
+    );
+
+    // With an explicit project cwd, read-only tools can be pre-approved as before.
+    ctx.cwd = Some(_tmp.path().to_path_buf());
+    let in_project = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&["Read", "Grep"]), Some(3)))
+        .unwrap();
+    let allowed = in_project
+        .args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .expect("--allowedTools with explicit project cwd");
+    assert_eq!(in_project.args[allowed + 1], "Read,Grep");
 }
 
 #[test]

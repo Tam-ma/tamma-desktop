@@ -385,3 +385,96 @@ async fn pipeline(command: &'static str, card: bool) {
     assert_eq!(settled(&mut c, &id).await["status"], "cancelled");
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "PRIVATE-BRIEF-CODE-OUTPUT";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    // Successful path through the reference issue-to-pr directives, including the v1.0
+    // diff and PR requests which follow the reviewer in the same step.
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    mock.set_playbook("issue-to-pr", stages, MARKER);
+    let home = Home::new();
+    let verify = "const value = require('fs').readFileSync('change.txt','utf8');
+                  require('node:assert/strict').equal(value,'PRIVATE-BRIEF-CODE-OUTPUT');
+                  console.log(value);";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER}},
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    let started = call(&mut c, "workflow.start", json!({
+        "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
+        "wait":false, "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
+    })).await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let mut approved_merge = false;
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
+            if let Some(task) = inbox["tasks"].as_array().unwrap().first() {
+                assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+                approved_merge |= task["action_key"] == "effect:forge.pr.merge";
+                accept(
+                    &mut c,
+                    task,
+                    &format!("accept-{}", task["task_id"].as_str().unwrap()),
+                )
+                .await;
+            }
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        approved_merge,
+        "merge gate never opened: {run} {:?}",
+        mock.receipts()
+    );
+    assert_eq!(run["status"], "completed", "{run}");
+    let receipts = mock.receipts();
+    assert_eq!(receipts.len(), 5);
+    assert!(
+        receipts.iter().all(|r| r["status"] == "succeeded"),
+        "{receipts:?}"
+    );
+    assert_eq!(receipts[0]["documents"][0]["kind"], "summary");
+    assert_eq!(receipts[1]["documents"][0]["kind"], "plan");
+    assert_eq!(receipts[3]["tests_passed"], true);
+    assert_eq!(receipts[3]["lint_passed"], true);
+    assert_eq!(receipts[4]["review_approved"], true);
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), MARKER);
+    assert!(!json!(mock.request_bodies()).to_string().contains(MARKER));
+    daemon.shutdown().await;
+}

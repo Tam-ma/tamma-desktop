@@ -85,6 +85,7 @@ struct RunState {
     phase: u8,
     scenario_full: bool,
     repeat_turn: bool,
+    steps: VecDeque<StepDirective>,
 }
 
 #[derive(Debug, Default)]
@@ -100,6 +101,7 @@ struct State {
     orc_calls: u32,
     receipts: Vec<Value>,
     request_bodies: Vec<Value>,
+    playbooks: HashMap<String, VecDeque<StepDirective>>,
 }
 
 /// Running mock server.
@@ -174,6 +176,20 @@ impl MockBrain {
             .lock()
             .map(|s| s.seen.clone())
             .unwrap_or_default()
+    }
+
+    /// Install a playbook's wire-level directives for a daemon integration test.
+    pub fn set_playbook(&self, id: &str, stages: Vec<(&str, Role, Vec<ExactCall>)>, marker: &str) {
+        let steps = stages
+            .into_iter()
+            .enumerate()
+            .map(|(i, (stage, role, calls))| directive(marker, i as u32 + 1, stage, role, calls))
+            .collect();
+        self.state
+            .lock()
+            .expect("mock state")
+            .playbooks
+            .insert(id.into(), steps);
     }
 
     pub fn request_count(&self) -> usize {
@@ -514,6 +530,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
     let full = matches!(workflow, "feature.v1" | "parallel-feature");
+    let mut steps = st.playbooks.get(workflow).cloned().unwrap_or_default();
+    let first = steps.pop_front();
     st.runs.insert(
         run_id.clone(),
         RunState {
@@ -523,6 +541,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             children: Vec::new(),
             phase: 0,
             scenario_full: full,
+            steps,
             repeat_turn: workflow == "repeat-provider.v1",
         },
     );
@@ -565,7 +584,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     } else {
         Vec::new()
     };
-    let d = directive(&ctx.marker, 1, "plan", Role::Planner, calls);
+    let d = first.unwrap_or_else(|| directive(&ctx.marker, 1, "plan", Role::Planner, calls));
     (
         200,
         json!({
@@ -607,6 +626,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
         )
     };
+    if let Some(step) = st.runs.get_mut(&run_id).and_then(|r| r.steps.pop_front()) {
+        let token = mint(st, &run_id);
+        return (
+            200,
+            json!({"protocol_version":PROTOCOL_VERSION,"run_token":token,"decision":Decision::Execute(step)}),
+        );
+    }
     if st
         .runs
         .get(&run_id)
@@ -650,6 +676,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         children: Vec::new(),
                         phase: 0,
                         scenario_full: false,
+                        steps: VecDeque::new(),
                         repeat_turn: false,
                     },
                 );

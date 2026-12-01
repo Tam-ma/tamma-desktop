@@ -384,6 +384,16 @@ impl RemoteRunDriver {
                             previous_provider.take(),
                         )
                         .await?;
+                    let has_note = |code: &str| {
+                        receipt
+                            .notes
+                            .as_deref()
+                            .is_some_and(|n| n.split("; ").any(|r| r == code))
+                    };
+                    let unsupported = has_note("provider_turn.restrictions_unenforced");
+                    let no_workspace = has_note("provider_turn.no_workspace")
+                        || has_note("verify_gate.no_workspace")
+                        || has_note("git_action.no_workspace");
                     previous_provider = provider;
                     let resp = self
                         .next(NextStepRequest {
@@ -393,6 +403,12 @@ impl RemoteRunDriver {
                             receipt,
                         })
                         .await?;
+                    if unsupported {
+                        return Err(BrainClientError::RestrictionsUnenforced);
+                    }
+                    if no_workspace {
+                        return Err(BrainClientError::NoWorkspace);
+                    }
                     run_token = resp.run_token;
                     resp.decision
                 }
@@ -520,9 +536,15 @@ impl RemoteRunDriver {
                 RunOutcome::Halted { run_token, .. } => (ChildOutcome::Halted, run_token),
                 RunOutcome::Cancelled => return Err(BrainClientError::Cancelled),
                 RunOutcome::Failed { code } => {
+                    if code == BrainClientError::RestrictionsUnenforced.stable_code() {
+                        return Err(BrainClientError::RestrictionsUnenforced);
+                    }
+                    if code == BrainClientError::NoWorkspace.stable_code() {
+                        return Err(BrainClientError::NoWorkspace);
+                    }
                     return Err(BrainClientError::Protocol(format!(
                         "child run failed ({code})"
-                    )))
+                    )));
                 }
             };
             summaries.push(ChildRunSummary {
@@ -602,7 +624,11 @@ impl RemoteRunDriver {
                 if o.provider.is_some() {
                     provider.clone_from(&o.provider);
                 }
+                let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
                 outcomes.push(o);
+                if stop {
+                    break;
+                }
             }
             drop(calls);
             drop(directive);

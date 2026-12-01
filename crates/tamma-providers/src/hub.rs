@@ -860,12 +860,18 @@ impl HubState {
         None
     }
 
-    /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
-    fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
+    /// Resolves the effective chain and applies reviewer-independence filtering identically for
+    /// both routing episodes and the restriction gate.
+    fn resolve_turn_chain(
+        &self,
+        request: &RoutingRequest,
+        fallback: Option<&ProviderChain>,
+        review_authors: &[String],
+    ) -> Result<ProviderChain, HubError> {
         let mut chain = self
             .chains
-            .resolve(inp.request)
-            .or(inp.fallback)
+            .resolve(request)
+            .or(fallback)
             .cloned()
             .ok_or_else(|| {
                 HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
@@ -881,9 +887,8 @@ impl HubState {
                 }
             }
         }
-        if !inp.review_authors.is_empty() {
-            let authors: Vec<_> = inp
-                .review_authors
+        if !review_authors.is_empty() {
+            let authors: Vec<_> = review_authors
                 .iter()
                 .filter_map(|id| self.registry.get(id))
                 .collect();
@@ -914,6 +919,12 @@ impl HubState {
                     .is_some_and(|account| vendors.contains(&account.driver.vendor()))
             });
         }
+        Ok(chain)
+    }
+
+    /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
+    fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
+        let chain = self.resolve_turn_chain(inp.request, inp.fallback, inp.review_authors)?;
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
         let was_suspended = prev.as_ref().is_some_and(|r| r.suspended.is_some());
@@ -2548,7 +2559,7 @@ impl ProviderHub {
             .estimated_input_tokens
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
         let fallback = self.default_chain(&req);
-        let unenforcing = self.restriction_gate(&spec, &req)?;
+        let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
         let hint = self.model_hint(&spec.workflow_id, &req, &task, false);
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
@@ -2816,12 +2827,14 @@ impl ProviderHub {
 
     /// Validates a restricted turn and returns the accounts (fold keys) whose driver cannot
     /// enforce it — `None` for an unrestricted turn. Fails closed with
-    /// [`RESTRICTIONS_UNENFORCED`] when no usable account in the resolved chain can enforce
-    /// the restrictions. Capabilities are read without the hub lock (they may build contexts).
+    /// [`RESTRICTIONS_UNENFORCED`] when no usable account in the effective candidate chain can
+    /// enforce the restrictions. Capabilities are read without the hub lock (they may build
+    /// contexts).
     fn restriction_gate(
         &self,
         spec: &TurnSpec,
         req: &RoutingRequest,
+        fallback: Option<&ProviderChain>,
     ) -> Result<Option<BTreeSet<String>>, HubError> {
         if spec.allowed_tools.is_none() && spec.max_turns.is_none() {
             return Ok(None);
@@ -2835,13 +2848,51 @@ impl ProviderHub {
                 };
                 HubError::invalid(e.message).with_data(json!({ "reason": reason }))
             })?;
-        let (instances, chain_ids) = {
+        let (instances, candidate_ids) = {
             let inner = self.lock();
-            let chain_ids: Vec<String> = inner
+            let candidate_ids: Vec<String> = inner
                 .state
-                .chains
-                .resolve(req)
-                .map(|c| c.entries.iter().map(|e| e.instance_id.clone()).collect())
+                .resolve_turn_chain(req, fallback, &spec.review_authors)
+                .map(|c| {
+                    let studio_policy = req
+                        .role
+                        .as_ref()
+                        .and_then(|role| inner.state.chains.chains.get(&format!("desktop-{role}")))
+                        .and_then(|ch| ch.policy.role_models.as_ref());
+                    c.entries
+                        .into_iter()
+                        .filter(|e| {
+                            let role_ok =
+                                [&req.role, &req.task_type]
+                                    .into_iter()
+                                    .flatten()
+                                    .all(|role| {
+                                        !e.deny_roles.contains(role)
+                                            && (e.allow_roles.is_empty()
+                                                || e.allow_roles.contains(role))
+                                    });
+                            role_ok
+                                && inner
+                                    .state
+                                    .registry
+                                    .get(&e.instance_id)
+                                    .is_some_and(|inst| {
+                                        let model_ok = inst.catalog_builtin
+                                            || e.model.is_empty()
+                                            || inst.models.is_empty()
+                                            || inst.models.contains(&e.model);
+                                        let role_model_ok = c
+                                            .policy
+                                            .role_models
+                                            .iter()
+                                            .chain(studio_policy)
+                                            .all(|policy| policy.permits(inst, &e.model));
+                                        inst.admissible() && model_ok && role_model_ok
+                                    })
+                        })
+                        .map(|e| e.instance_id)
+                        .collect()
+                })
                 .unwrap_or_default();
             let instances: Vec<ProviderInstance> = inner
                 .state
@@ -2850,7 +2901,7 @@ impl ProviderHub {
                 .into_iter()
                 .cloned()
                 .collect();
-            (instances, chain_ids)
+            (instances, candidate_ids)
         };
         let mut unenforcing = BTreeSet::new();
         let mut usable = false;
@@ -2862,15 +2913,14 @@ impl ProviderHub {
             });
             if !enforces {
                 unenforcing.insert(inst.instance_id.fold_key());
-            } else if inst.enabled
-                && chain_ids
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(inst.instance_id.as_str()))
+            } else if candidate_ids
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(inst.instance_id.as_str()))
             {
                 usable = true;
             }
         }
-        if !usable && !chain_ids.is_empty() {
+        if !usable && !candidate_ids.is_empty() {
             return Err(restrictions_unenforced(&[]));
         }
         Ok(Some(unenforcing))
