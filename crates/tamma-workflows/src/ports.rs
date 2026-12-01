@@ -1091,8 +1091,14 @@ impl ChatModel for HubChat {
                 _ => text.push(line),
             }
         }
+        // The account the person chose could not answer and another one did: the reply
+        // opens with that sentence, so it is read and kept with the message.
+        let mut text = text.join("\n").trim().to_owned();
+        if let Some(note) = v["pin_fallback"]["note"].as_str().filter(|n| !n.is_empty()) {
+            text = format!("{note}\n\n{text}");
+        }
         Ok(ChatReply {
-            text: text.join("\n").trim().to_owned(),
+            text,
             tool_calls,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
