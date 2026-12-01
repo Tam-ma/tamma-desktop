@@ -1,6 +1,7 @@
 //! Provider instance registry (D3-1 AC1).
 //!
-//! Instances are keyed by a case-folded immutable slug. Removal leaves a tombstone so historical
+//! Instances are keyed by a case-folded slug. Removal frees the slug; generations never repeat
+//! for a slug and each account has its own nonce, so historical
 //! usage, lineage and ledger rows can never re-attach to a different account that later reuses
 //! the name. Every mutation is compare-and-set on `config_generation`.
 
@@ -103,6 +104,15 @@ pub struct ProviderInstance {
     /// status check. Never the raw email or user id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_identity: Option<AuthIdentity>,
+    /// Random id of this one account, made when it is added. A removed account's id can be
+    /// reused; this tells the two apart in history. Never shown in the UI.
+    #[serde(default)]
+    pub instance_nonce: String,
+    /// Hidden history key: a salted hash of the provider and the signed-in login (or of the
+    /// API key's fingerprint), or a random id for a tool that reports neither. `None` until it
+    /// is known. Never shown in the UI, never sent off this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
 }
 
 /// The signed-in identity of an account folder, valid for one credential generation.
@@ -187,6 +197,11 @@ pub struct Registry {
     /// Keyed by [`ProviderInstanceId::fold_key`].
     #[serde(deserialize_with = "load_accounts")]
     instances: BTreeMap<String, ProviderInstance>,
+    /// Per id, the first generation a new account under that id may use: generations never
+    /// repeat for an id, so work started for a removed account can never pass the checks of a
+    /// new account that reuses its id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    generation_floor: BTreeMap<String, u64>,
 }
 
 fn load_accounts<'de, D: serde::Deserializer<'de>>(
@@ -227,7 +242,7 @@ fn bounded(field: &str, value: &str, max: usize) -> Result<(), HubError> {
 
 impl Registry {
     /// Validates and inserts a new instance. Ids colliding case-insensitively with any live or
-    /// tombstoned instance are rejected.
+    /// instance are rejected.
     pub fn create(
         &mut self,
         spec: InstanceSpec,
@@ -236,17 +251,18 @@ impl Registry {
         let id = ProviderInstanceId::parse(&spec.instance_id)?;
         let driver = DriverKind::parse(&spec.driver)?;
         if let Some(existing) = self.instances.get(&id.fold_key()) {
-            let why = if existing.state == InstanceState::Removed {
-                "was removed and its id is retired (tombstone)"
-            } else {
-                "already exists"
-            };
             return Err(HubError::conflict(format!(
-                "provider instance `{}` {why}; ids are compared case-insensitively",
+                "provider instance `{}` already exists; ids are compared case-insensitively",
                 existing.instance_id
             ))
             .with_data(serde_json::json!({"existing": existing.instance_id})));
         }
+        let first_generation = self
+            .generation_floor
+            .get(&id.fold_key())
+            .copied()
+            .unwrap_or(1)
+            .max(1);
         let display_name = spec.display_name.unwrap_or_else(|| id.to_string());
         let account_label = spec.account.unwrap_or_default();
         let plan = spec.plan.unwrap_or_default();
@@ -288,13 +304,15 @@ impl Registry {
             env: spec.env,
             credential: None,
             plan_limits: spec.plan_limits,
-            config_generation: 1,
-            credential_generation: 1,
+            config_generation: first_generation,
+            credential_generation: first_generation,
             state: InstanceState::Active,
             created_at_ms: now_ms,
             removed_at_ms: None,
             pending_cleanup: false,
             auth_identity: None,
+            instance_nonce: uuid::Uuid::new_v4().to_string(),
+            account_key: None,
         };
         let key = id.fold_key();
         self.instances.insert(key.clone(), instance);
@@ -502,24 +520,51 @@ impl Registry {
         Ok(inst)
     }
 
-    /// Retires an instance: closes admission, drops credential bindings and leaves a tombstone.
-    /// Profile cleanup is the caller's job and is tracked by `pending_cleanup`.
-    pub fn tombstone(
+    /// Removes an account and frees its id. Its generations are remembered so a new account
+    /// under the same id starts above them. Profile cleanup is the caller's job.
+    pub fn remove(
         &mut self,
         id: &str,
         expected: Option<u64>,
-        now_ms: i64,
-    ) -> Result<&ProviderInstance, HubError> {
+    ) -> Result<ProviderInstance, HubError> {
         self.check_generation(id, expected)?;
-        let inst = self.live_mut(id)?;
-        inst.state = InstanceState::Removed;
-        inst.enabled = false;
-        inst.credential = None;
-        inst.removed_at_ms = Some(now_ms);
-        inst.pending_cleanup = true;
-        inst.config_generation += 1;
-        inst.credential_generation += 1;
+        let key = self.live(id)?.instance_id.fold_key();
+        let inst = self
+            .instances
+            .remove(&key)
+            .ok_or_else(|| HubError::internal("registry remove lost"))?;
+        self.retire_generations(&key, &inst);
         Ok(inst)
+    }
+
+    fn retire_generations(&mut self, key: &str, inst: &ProviderInstance) {
+        let next = inst.config_generation.max(inst.credential_generation) + 1;
+        let floor = self.generation_floor.entry(key.to_owned()).or_insert(1);
+        *floor = (*floor).max(next);
+    }
+
+    /// Upgrade from saved state where removal left a tombstone: takes the tombstones out (their
+    /// ids become free) and returns them for the history. Live accounts get their nonce.
+    pub(crate) fn take_tombstones(&mut self) -> Vec<ProviderInstance> {
+        let keys: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|(_, i)| i.state == InstanceState::Removed)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::new();
+        for key in keys {
+            if let Some(inst) = self.instances.remove(&key) {
+                self.retire_generations(&key, &inst);
+                out.push(inst);
+            }
+        }
+        for inst in self.instances.values_mut() {
+            if inst.instance_nonce.is_empty() {
+                inst.instance_nonce = uuid::Uuid::new_v4().to_string();
+            }
+        }
+        out
     }
 }
 
@@ -574,17 +619,18 @@ mod tests {
         let err = r.create(spec("Claude-Work", "claude"), 2).unwrap_err();
         assert_eq!(err.code, tamma_core::ErrorCode::Conflict);
         // Stale generation is rejected.
-        let err = r.tombstone("claude-work", Some(7), 3).unwrap_err();
+        let err = r.remove("claude-work", Some(7)).unwrap_err();
         assert_eq!(err.code, tamma_core::ErrorCode::Conflict);
-        let removed = r.tombstone("claude-work", Some(1), 3).unwrap();
-        assert_eq!(removed.state, InstanceState::Removed);
-        assert!(removed.pending_cleanup);
-        // Tombstone keeps history and blocks reuse.
-        assert_eq!(r.list(false).len(), 1);
-        assert_eq!(r.list(true).len(), 2);
-        let err = r.create(spec("CLAUDE-work", "codex"), 4).unwrap_err();
-        assert!(err.message.contains("retired"));
+        let removed = r.remove("claude-work", Some(1)).unwrap();
+        assert_eq!(removed.instance_id.as_str(), "claude-work");
+        // Removal frees the id; a new account under it starts above the old generations.
+        assert_eq!(r.list(true).len(), 1);
         assert!(r.live("claude-work").is_err());
+        let again = r.create(spec("CLAUDE-work", "codex"), 4).unwrap();
+        assert_eq!(again.config_generation, 2);
+        assert_eq!(again.credential_generation, 2);
+        assert_ne!(again.instance_nonce, removed.instance_nonce);
+        assert!(!again.instance_nonce.is_empty());
     }
 
     #[test]

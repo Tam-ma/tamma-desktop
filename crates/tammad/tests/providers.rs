@@ -222,7 +222,7 @@ async fn multi_account_isolation_registry_and_restart() {
         "health starts no session"
     );
 
-    // Removal: stale generation rejected, tombstone blocks reuse, profile purged.
+    // Removal: stale generation rejected, profile purged, and the id is free again.
     let err = c
         .call(
             "provider.account.remove",
@@ -245,14 +245,18 @@ async fn multi_account_isolation_registry_and_restart() {
     .await
     .unwrap();
     assert!(!providers_dir.join("claude-personal").exists());
-    let err = c
+    let again = c
         .call(
             "provider.account.register",
             json!({"instance_id": "claude-personal", "driver": "codex"}),
         )
         .await
-        .unwrap_err();
-    assert_eq!(code(&err), Some(ErrorCode::Conflict));
+        .unwrap();
+    // A new account under the old name: its generations start above the removed one's.
+    assert!(
+        again["config_generation"].as_u64().unwrap()
+            > personal["account"]["config_generation"].as_u64().unwrap()
+    );
 
     // Events: projected account shapes, no secrets or machine paths.
     let events = all_events(&mut c).await;
@@ -265,16 +269,22 @@ async fn multi_account_isolation_registry_and_restart() {
     assert_eq!(u["payload"]["account"], "work");
     assert!(u["payload"]["live"].is_object() && u["payload"]["passive"].is_object());
     assert!(u["tags"].to_string().contains("providerInstanceId"));
-    assert_eq!(of_type(&events, "PROVIDER.ACCOUNT.REGISTERED").len(), 3);
+    assert_eq!(of_type(&events, "PROVIDER.ACCOUNT.REGISTERED").len(), 4);
     assert_eq!(of_type(&events, "PROVIDER.ACCOUNT.REMOVED").len(), 1);
     let all = serde_json::to_string(&events).unwrap();
     assert!(!all.contains(SECRET));
+    assert!(!all.contains("account_key") && !all.contains("accountKey"));
+    let saved = std::fs::read_to_string(providers_dir.join("state.json")).unwrap();
+    assert!(
+        !saved.contains(SECRET),
+        "the API key is never stored in the state"
+    );
     assert!(
         !all.contains(home.root.path().to_str().unwrap()),
         "no machine paths in events"
     );
 
-    // Restart preserves bindings and tombstones.
+    // Restart preserves bindings; the removed account is history only.
     drop(c);
     daemon.shutdown().await;
     let daemon = start(&home, &factory).await;
@@ -287,7 +297,9 @@ async fn multi_account_isolation_registry_and_restart() {
     assert_eq!(accounts.len(), 3);
     assert!(accounts
         .iter()
-        .any(|a| a["instance_id"] == "claude-personal" && a["state"] == "removed"));
+        .any(|a| a["instance_id"] == "claude-personal" && a["driver"] == "codex"));
+    assert!(accounts.iter().all(|a| a["state"] != "removed"));
+    assert!(!list.to_string().contains("account_key"));
     let r = c
         .call("provider.turn.run", json!({"workflow_id": "wf-api", "project_id": "api", "input": "again", "max_output_tokens": 64}))
         .await

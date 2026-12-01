@@ -94,17 +94,31 @@ pub fn apply(conn: &Connection, event: &StoredEvent) -> Result<()> {
     };
     let state = serde_json::to_string(&event.payload)?;
     let seq = event.seq.as_sql();
+    // A provider account registered under a name a removed account used is a new account:
+    // its row starts over instead of merging onto the old one's state.
+    let starts_over = spec.aggregate == "PROVIDER"
+        && event.event_type.action() == "ACCOUNT"
+        && event.event_type.status() == "REGISTERED";
+    let (state_update, created_update) = if starts_over {
+        ("excluded.state", "excluded.created_seq")
+    } else {
+        (
+            "json_patch({table}.state, excluded.state)",
+            "{table}.created_seq",
+        )
+    };
     let sql = format!(
-        "INSERT INTO {table} ({id}, status, state, created_seq, last_seq, updated_at)
+        "INSERT INTO {{table}} ({{id}}, status, state, created_seq, last_seq, updated_at)
          VALUES (?1, ?2, json(?3), ?4, ?4, ?5)
-         ON CONFLICT ({id}) DO UPDATE SET
+         ON CONFLICT ({{id}}) DO UPDATE SET
              status = excluded.status,
-             state = json_patch({table}.state, excluded.state),
+             state = {state_update},
+             created_seq = {created_update},
              last_seq = excluded.last_seq,
-             updated_at = excluded.updated_at",
-        table = spec.table,
-        id = spec.id_column,
-    );
+             updated_at = excluded.updated_at"
+    )
+    .replace("{table}", spec.table)
+    .replace("{id}", spec.id_column);
     conn.prepare_cached(&sql)?
         .execute(params![id, status, state, seq, event.recorded_at])?;
     conn.prepare_cached(

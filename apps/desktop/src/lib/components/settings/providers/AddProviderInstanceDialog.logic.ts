@@ -152,7 +152,6 @@ export const TOOL_FOLDER_DRIVERS: Readonly<Record<string, { driver: string; name
 export const ACCOUNT_FOLDER_FALLBACK = "Something went wrong adding this account. Try again, or choose a different folder.";
 
 const RAW_RPC = /^Tamma reported an error -?\d+:\s*/;
-const RETIRED_ID = /provider instance `([^`]+)` was removed and its id is retired/;
 const IN_USE = /Account folder already used by\s+(\S+)/;
 // The backend's own folder guidance that is already written for people.
 const PLAIN_ADVICE = /^(Choose |This tool |This agent |Account folder must not traverse a symbolic link|[A-Z_]+ must contain an absolute folder path)/;
@@ -167,11 +166,6 @@ export function accountFolderErrorMessage(
   accounts: readonly FolderAccount[],
   fallback: string = ACCOUNT_FOLDER_FALLBACK,
 ): string {
-  const retired = RETIRED_ID.exec(error.message);
-  if (retired) {
-    // Removed accounts keep their id for now; reusing it is coming with account history.
-    return `An account you removed used this name. For now, give the new account a different name, for example ${retired[1]!.toLowerCase()}-2. Reusing removed names is coming in the next update.`;
-  }
   const inUse = IN_USE.exec(error.message);
   if (inUse) {
     const id = inUse[1]!.toLowerCase();

@@ -335,7 +335,17 @@ fn call(
         }
         "provider.account.remove" => {
             let p: InstanceParams = params(raw)?;
-            hub.remove(&p.instance_id, p.expected_generation)
+            let removed = hub.remove(&p.instance_id, p.expected_generation);
+            // A sign-in terminal still open for it must not keep writing into a folder a new
+            // account with the same name would use.
+            if let Some(dir) = hub.account_dir(&p.instance_id).filter(|_| removed.is_ok()) {
+                for term in state.pty.list() {
+                    if term.cwd.starts_with(&dir) {
+                        let _ = state.pty.kill(&term.terminal_id);
+                    }
+                }
+            }
+            removed
         }
         "provider.account.status" => hub.status(&params::<InstanceParams>(raw)?.instance_id),
         "provider.account.credential.set" => {

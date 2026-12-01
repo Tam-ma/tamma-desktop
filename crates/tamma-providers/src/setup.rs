@@ -105,6 +105,36 @@ impl IdentityKey {
         h.update(self.0.as_bytes());
         hex::encode(&h.finalize()[..16])
     }
+
+    /// The hidden history key for this login at `vendor` ([`account_key`]).
+    pub fn account_key(&self, salt: &[u8], vendor: &str) -> String {
+        account_key(salt, vendor, &format!("login:{}", self.0))
+    }
+}
+
+/// Hidden history key: a one-way hash of the provider and what identifies the account there,
+/// salted with the same per-install salt as [`IdentityKey::salted_hash`]. Each field is length-
+/// prefixed, so no vendor/material pair can collide with another. `vendor` is the canonical
+/// tool (`DriverKind::system_tool`), so `claude` and `claude-acp` share keys while the same
+/// email at Codex does not.
+pub fn account_key(salt: &[u8], vendor: &str, material: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(salt);
+    h.update(b"\0tamma-account\0");
+    for part in [vendor, material] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    hex::encode(&h.finalize()[..16])
+}
+
+/// The history key of an API-key account: from the key's SHA-256 fingerprint. The key itself
+/// is never hashed into anything stored, never kept and never logged.
+pub fn api_key_account_key(salt: &[u8], vendor: &str, secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let fingerprint = hex::encode(Sha256::digest(secret.as_bytes()));
+    account_key(salt, vendor, &format!("api-key:{fingerprint}"))
 }
 
 /// The identity key for a user id and/or email (`None` when neither is usable).
@@ -1090,6 +1120,17 @@ impl LoginRegistry {
                     .then_with(|| a.view.login_id.cmp(&b.view.login_id))
             })
             .map(|e| e.view.clone())
+    }
+
+    /// Cancels every pending session of an account (it was removed).
+    pub fn cancel_for(&self, instance_id: &str) {
+        for e in self.lock().values() {
+            if e.view.status == LoginStatus::Pending
+                && e.view.instance_id.eq_ignore_ascii_case(instance_id)
+            {
+                e.control.cancel();
+            }
+        }
     }
 
     /// Requests cancellation of a pending session.

@@ -42,7 +42,8 @@ use crate::registry::{
 use crate::setup::{LoginOutcome, LoginRegistry, LoginView};
 use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageState, UsageWindow};
 
-const STATE_VERSION: u32 = 1;
+/// 2: removing an account frees its id (version 1 kept a tombstone that blocked it forever).
+const STATE_VERSION: u32 = 2;
 
 /// Where provider processes inherit their base environment from.
 #[derive(Debug, Clone)]
@@ -225,6 +226,12 @@ struct HubState {
     lineages: BTreeMap<String, Lineage>,
     credits: CreditLedger,
     cost: CostLedger,
+    /// Removed accounts and key changes (history only; never shown, never blocks an id).
+    #[serde(default)]
+    history: crate::account_history::AccountHistory,
+    /// Ids of removed accounts whose profile folder still has to be deleted.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pending_purges: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -1105,6 +1112,91 @@ fn sel_of(d: &CandidateDecision) -> Selection {
 }
 
 impl HubState {
+    /// Drops everything kept for a removed account, so a new account that reuses its id starts
+    /// clean: usage and limits, a remembered ACP sign-in, its places in rankings and project
+    /// orders (and rules naming it), routing that points at it, and native sessions it could
+    /// resume. Work it authored is no longer attributed to the id (a reviewer can't claim to be
+    /// independent of an author it can't find). Returns the chain events to emit.
+    fn forget_account(&mut self, inst: &ProviderInstance) -> Vec<ProviderEvent> {
+        let id = inst.instance_id.as_str();
+        let fold = inst.instance_id.fold_key();
+        let is = |other: &str| other.eq_ignore_ascii_case(id);
+        self.usage.remove(&fold);
+        self.verified_acp_logins.remove(&fold);
+        self.credits.by_command.retain(|_, r| !is(&r.instance_id));
+
+        let names_it = |rule: &String| {
+            rule.split_once('#')
+                .map(|(_, account)| account.strip_suffix("#default").unwrap_or(account))
+                .is_some_and(is)
+        };
+        let mut changed: Vec<(String, Option<ProviderChain>)> = Vec::new();
+        for (chain_id, chain) in &mut self.chains.chains {
+            let before = chain.clone();
+            chain.entries.retain(|e| !is(&e.instance_id));
+            if let Some(rules) = chain.policy.role_models.as_mut() {
+                rules.allow.retain(|r| !names_it(r));
+                rules.deny.retain(|r| !names_it(r));
+            }
+            if *chain != before {
+                changed.push((chain_id.clone(), Some(chain.clone())));
+            }
+        }
+        if let Some(rules) = self.chains.default_policy.role_models.as_mut() {
+            rules.allow.retain(|r| !names_it(r));
+            rules.deny.retain(|r| !names_it(r));
+        }
+        for (chain_id, chain) in &mut changed {
+            if chain.as_ref().is_some_and(|c| c.entries.is_empty()) {
+                self.chains.chains.remove(chain_id.as_str());
+                *chain = None;
+            }
+        }
+        if !changed.is_empty() {
+            self.chains.revision += 1;
+        }
+
+        // Routing: never continue on, wait for, or count as an author an account that is gone.
+        let gone = format!("removed:{}", inst.instance_nonce);
+        for route in self.routes.values_mut() {
+            if route.current.as_ref().is_some_and(|c| is(&c.instance_id)) {
+                route.current = None;
+                route.via_failover = false;
+                route.manual_model = false;
+            }
+            for author in &mut route.review_authors {
+                if is(author) {
+                    author.clone_from(&gone);
+                }
+            }
+            if let Some(suspended) = route.suspended.as_mut() {
+                suspended.waiting_on.retain(|w| !is(w));
+                if suspended
+                    .proposed
+                    .as_ref()
+                    .is_some_and(|p| is(&p.instance_id))
+                {
+                    suspended.proposed = None;
+                }
+            }
+        }
+        // Native sessions belong to the removed account; never resume them on a new one.
+        for lineage in self.lineages.values_mut() {
+            lineage.threads.retain(|t| !is(&t.instance_id));
+        }
+
+        let revision = self.chains.revision;
+        changed
+            .into_iter()
+            .map(|(chain_id, chain)| {
+                ProviderEvent::new(
+                    ev::CHAIN_UPDATED,
+                    json!({"chainId": chain_id, "revision": revision, "chain": chain, "tiers": self.chains.tiers}),
+                )
+            })
+            .collect()
+    }
+
     fn usage_mut(&mut self, inst: &ProviderInstance) -> &mut UsageState {
         self.usage
             .entry(inst.instance_id.fold_key())
@@ -2005,12 +2097,33 @@ impl ProviderHub {
             },
             Err(e) => return Err(e.into()),
         };
-        if state.version != STATE_VERSION {
-            return Err(HubError::internal(format!(
-                "unsupported provider state version {}",
-                state.version
-            )));
-        }
+        let migrated = match state.version {
+            1 => {
+                // Tombstones become hidden past-account records and their ids are freed.
+                let removed = state.registry.take_tombstones();
+                let mut events = Vec::new();
+                for inst in &removed {
+                    state
+                        .history
+                        .record_removed(inst, inst.removed_at_ms.unwrap_or(inst.created_at_ms));
+                    if inst.pending_cleanup {
+                        state.pending_purges.insert(inst.instance_id.to_string());
+                    }
+                    events.extend(state.forget_account(inst));
+                }
+                state.version = STATE_VERSION;
+                events
+            }
+            STATE_VERSION => {
+                state.registry.take_tombstones();
+                Vec::new()
+            }
+            other => {
+                return Err(HubError::internal(format!(
+                    "unsupported provider state version {other}"
+                )))
+            }
+        };
         // Holds from before a restart belong to effects whose outcome is unknown.
         state.cost.holds_uncertain_after_restart();
         let identity_salt = load_identity_salt(&config.providers_dir.join("identity-salt"))?;
@@ -2042,7 +2155,7 @@ impl ProviderHub {
         };
         {
             let mut inner = hub.lock();
-            // Retry cleanup owed by earlier removals / sign-outs.
+            // Retry cleanup owed by earlier sign-outs.
             let pending: Vec<ProviderInstanceId> = inner
                 .state
                 .registry
@@ -2058,7 +2171,10 @@ impl ProviderHub {
                     }
                 }
             }
-            let setup = Self::set_up_roles(&mut inner.state.chains);
+            // ...and by earlier removals.
+            hub.retry_purges(&mut inner);
+            let mut setup = migrated;
+            setup.extend(Self::set_up_roles(&mut inner.state.chains));
             hub.save(&inner)?;
             drop(inner);
             hub.emit(setup);
@@ -2332,6 +2448,24 @@ impl ProviderHub {
         }
         let mut inner = self.lock();
         let (mut instance_spec, credential) = spec.split();
+        // A removed account's folder must be gone before its id is used again.
+        let parsed_id = ProviderInstanceId::parse(&instance_spec.instance_id)?;
+        if inner.state.registry.live(parsed_id.as_str()).is_err() {
+            let pending = inner
+                .state
+                .pending_purges
+                .iter()
+                .find(|p| p.eq_ignore_ascii_case(parsed_id.as_str()))
+                .cloned();
+            if let Some(pending) = pending {
+                self.layout.purge(&parsed_id).map_err(|_| {
+                    HubError::conflict(
+                        "The files of a removed account with this name couldn't be cleared yet. Try again, or use a different name.",
+                    )
+                })?;
+                inner.state.pending_purges.remove(&pending);
+            }
+        }
         let mut registry = inner.state.registry.clone();
         let ambient = self.ambient_vars();
         let folders = crate::account_folder::AccountFolders {
@@ -2357,6 +2491,21 @@ impl ProviderHub {
             if let Some(i) = registry.get_mut(inst.instance_id.as_str()) {
                 i.credential = Some(binding);
             }
+        }
+        // The hidden history key: an API key's fingerprint now; a login once a status check
+        // reports one; a random id for a tool that can report neither.
+        inst.account_key = match &credential {
+            Some(c) => self.credential_account_key(&inst, c),
+            None if inst.driver.family() == crate::ids::DriverFamily::LocalInference => {
+                Some(format!("random:{}", uuid::Uuid::new_v4()))
+            }
+            None => None,
+        };
+        if let Some(i) = registry.get_mut(inst.instance_id.as_str()) {
+            i.account_key.clone_from(&inst.account_key);
+        }
+        if inst.account_key.is_some() {
+            inner.state.history.record_key(&inst, now);
         }
         inner.state.registry = registry;
         inner.state.usage.insert(
@@ -2417,17 +2566,37 @@ impl ProviderHub {
             // Unknown / not reported: keep the last known identity.
             _ => return,
         };
+        // The same login at the same provider is the same account in history, even if it is
+        // removed and added again; another login (or the same email at another provider) isn't.
+        let key = match (auth.state, &auth.identity) {
+            (AuthState::Authenticated, Some(key)) => {
+                Some(key.account_key(&self.identity_salt, &inst.driver.system_tool()))
+            }
+            _ => None,
+        };
+        let now = self.now();
         let mut inner = self.lock();
+        let inner = &mut *inner;
         let Ok(current) = inner.state.registry.live_mut(inst.instance_id.as_str()) else {
             return;
         };
+        // Generations never repeat for an id, so this also rejects work of a removed account.
         if current.credential_generation != inst.credential_generation
-            || current.auth_identity == next
+            || current.instance_nonce != inst.instance_nonce
         {
             return;
         }
+        let key_changed = key.is_some() && current.account_key != key;
+        if current.auth_identity == next && !key_changed {
+            return;
+        }
         current.auth_identity = next;
-        if self.save(&inner).is_err() {
+        if key_changed {
+            current.account_key = key;
+            let snapshot = current.clone();
+            inner.state.history.record_key(&snapshot, now);
+        }
+        if self.save(inner).is_err() {
             tracing::warn!("could not save the account sign-in identity");
         }
     }
@@ -2526,29 +2695,103 @@ impl ProviderHub {
     }
 
     /// `provider.account.remove`: tombstone, fence in-flight attempts, purge the profile.
+    /// Removes an account. Its id is free straight away: anything kept for it is dropped
+    /// ([`HubState::forget_account`]), its work in flight is fenced, and a hidden past-account
+    /// record keeps history attributable.
     pub fn remove(&self, id: &str, expected_generation: Option<u64>) -> Result<Value, HubError> {
         let now = self.now();
         let mut inner = self.lock();
-        let inst = inner
-            .state
-            .registry
-            .tombstone(id, expected_generation, now)?
-            .clone();
+        let mut inst = inner.state.registry.remove(id, expected_generation)?;
+        let fold = inst.instance_id.fold_key();
         Self::fence_instance(&mut inner, inst.instance_id.as_str());
-        if self.layout.purge(&inst.instance_id).is_ok() {
-            if let Some(i) = inner.state.registry.get_mut(id) {
-                i.pending_cleanup = false;
+        let mut events = inner.state.forget_account(&inst);
+        inner.observed_cli_auth.remove(&fold);
+        inner.probing.remove(&fold);
+        inner.catalog_locks.remove(&fold);
+        inner.state.history.record_removed(&inst, now);
+        let purged = self.layout.purge(&inst.instance_id).is_ok();
+        if !purged {
+            inner
+                .state
+                .pending_purges
+                .insert(inst.instance_id.to_string());
+        }
+        self.save(&inner)?;
+        drop(inner);
+        self.logins.cancel_for(inst.instance_id.as_str());
+        inst.state = crate::registry::InstanceState::Removed;
+        inst.enabled = false;
+        inst.removed_at_ms = Some(now);
+        inst.pending_cleanup = !purged;
+        events.insert(
+            0,
+            ProviderEvent::new(
+                ev::ACCOUNT_REMOVED,
+                json!({"provider_instance_id": inst.instance_id, "status": "removed", "accountId": inst.instance_id, "configGeneration": inst.config_generation, "pendingCleanup": !purged}),
+            )
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+        );
+        self.emit(events);
+        Ok(self.instance_view(&inst))
+    }
+
+    /// The private folder Tamma keeps for an account (login terminals run inside it).
+    pub fn account_dir(&self, id: &str) -> Option<std::path::PathBuf> {
+        ProviderInstanceId::parse(id)
+            .ok()
+            .map(|id| self.layout.instance_dir(&id))
+    }
+
+    /// Deletes profile folders that earlier removals could not.
+    fn retry_purges(&self, inner: &mut Inner) {
+        let pending: Vec<String> = inner.state.pending_purges.iter().cloned().collect();
+        for id in pending {
+            let done = match ProviderInstanceId::parse(&id) {
+                Ok(parsed) => {
+                    inner.state.registry.live(&id).is_ok() || self.layout.purge(&parsed).is_ok()
+                }
+                Err(_) => true,
+            };
+            if done {
+                inner.state.pending_purges.remove(&id);
             }
         }
-        inner.state.usage.remove(&inst.instance_id.fold_key());
-        self.save(&inner)?;
-        let inst = inner.state.registry.get(id).cloned().unwrap_or(inst);
-        self.emit(vec![ProviderEvent::new(
-            ev::ACCOUNT_REMOVED,
-            json!({"provider_instance_id": inst.instance_id, "status": "removed", "accountId": inst.instance_id, "configGeneration": inst.config_generation, "tombstone": true, "pendingCleanup": inst.pending_cleanup}),
-        )
-        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
-        Ok(self.instance_view(&inst))
+    }
+
+    /// The history key a credential gives an API-key account (never the key itself).
+    fn credential_account_key(
+        &self,
+        inst: &ProviderInstance,
+        spec: &CredentialSpec,
+    ) -> Option<String> {
+        let vendor = inst.driver.system_tool();
+        let secret = match spec {
+            CredentialSpec::Inline { value } => value.clone(),
+            CredentialSpec::Env { var } => self
+                .ambient_vars()
+                .into_iter()
+                .find(|(k, _)| k == var)
+                .map(|(_, v)| v)?,
+        };
+        Some(crate::setup::api_key_account_key(
+            &self.identity_salt,
+            &vendor,
+            &secret,
+        ))
+    }
+
+    /// The account `instance_id` meant at `at_ms` (history attribution for events that carry
+    /// only the id). Internal: the key is never returned over RPC.
+    pub fn account_at(
+        &self,
+        instance_id: &str,
+        at_ms: i64,
+    ) -> Option<crate::account_history::AccountAt> {
+        let inner = self.lock();
+        inner
+            .state
+            .history
+            .account_at(&inner.state.registry, instance_id, at_ms)
     }
 
     fn fence_instance(inner: &mut Inner, id: &str) -> Vec<String> {
@@ -2588,8 +2831,9 @@ impl ProviderHub {
         let next_gen = inst.credential_generation + 1;
         spec.validate()?;
         let binding = self.bind_credential(&inst, &spec, next_gen)?;
+        let key = self.credential_account_key(&inst, &spec);
         let fenced = Self::fence_instance(&mut inner, id);
-        let updated = {
+        let (updated, key_changed) = {
             let i = inner.state.registry.live_mut(id)?;
             i.credential = Some(binding.clone());
             i.credential_generation = next_gen;
@@ -2597,8 +2841,15 @@ impl ProviderHub {
             if i.state == InstanceState::AuthRequired {
                 i.state = InstanceState::Active;
             }
-            i.clone()
+            let key_changed = key.is_some() && i.account_key != key;
+            if key_changed {
+                i.account_key = key;
+            }
+            (i.clone(), key_changed)
         };
+        if key_changed {
+            inner.state.history.record_key(&updated, now);
+        }
         inner.state.usage_mut(&updated).reauth(next_gen);
         let keep = match binding {
             CredentialBinding::Vault { reference } => Some(reference.generation),
@@ -3316,7 +3567,10 @@ impl ProviderHub {
         let record = {
             let mut inner = self.lock();
             let Some(r) = inner.state.credits.by_command.get_mut(&spec.command_id) else {
-                return Err(HubError::internal("redemption intent lost"));
+                // The account was removed meanwhile, and its records with it.
+                return Err(HubError::conflict(
+                    "the account was removed while its credit was being used",
+                ));
             };
             match &result {
                 Ok(o) => {
@@ -3356,7 +3610,13 @@ impl ProviderHub {
             r
         };
         // Refresh after a confirmed reset (never implicit redemption, just observation).
-        let refresh = if record.status == RedemptionStatus::Reset {
+        let same_account = self
+            .lock()
+            .state
+            .registry
+            .live(&spec.instance_id)
+            .is_ok_and(|i| i.credential_generation == inst.credential_generation);
+        let refresh = if record.status == RedemptionStatus::Reset && same_account {
             self.probe(&spec.instance_id).ok()
         } else {
             None
@@ -4329,10 +4589,16 @@ impl ProviderHub {
             let mut guard = self.lock();
             let inner = &mut *guard;
             if !observed.is_empty() {
+                // Only the account this turn ran on (generations never repeat for an id, so a
+                // removed account's late limits never land on a new one under the same name).
                 if let Some(i) = inner
                     .state
                     .registry
-                    .get(&dispatch.selection.instance_id)
+                    .live(&dispatch.selection.instance_id)
+                    .ok()
+                    .filter(|i| {
+                        i.credential_generation == dispatch.ctx.instance.credential_generation
+                    })
                     .cloned()
                 {
                     inner
@@ -5884,5 +6150,91 @@ mod turn_directory_tests {
             std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
             assert!(validated_turn_root(&alias).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod account_reuse_tests {
+    use super::*;
+    use crate::setup::{AuthState, AuthStatus};
+
+    fn hub(dir: &std::path::Path) -> Arc<ProviderHub> {
+        let mut config = HubConfig::new(dir.join("providers"));
+        config.factory = crate::drivers::ScriptedFactory::new();
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), dir.display().to_string())]);
+        Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn add(hub: &Arc<ProviderHub>, id: &str) {
+        hub.register(
+            serde_json::from_value(
+                json!({"instance_id": id, "driver": "claude", "account_home": "isolated"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn signed_in(email: &str) -> AuthStatus {
+        let mut status = AuthStatus::new(AuthState::Authenticated, "signed in");
+        status.identity = crate::setup::identity_key(Some(email), None);
+        status
+    }
+
+    /// Work started for a removed account (here: a sign-in check that finishes late) never
+    /// lands on a new account that reuses its name.
+    #[test]
+    fn late_work_of_a_removed_account_cannot_touch_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "claude");
+        let stale = hub.lock().state.registry.live("claude").unwrap().clone();
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        hub.record_identity(&stale, &signed_in("old@example.invalid"));
+        let fresh = hub.lock().state.registry.live("claude").unwrap().clone();
+        assert_ne!(fresh.instance_nonce, stale.instance_nonce);
+        assert!(fresh.credential_generation > stale.credential_generation);
+        assert_eq!(fresh.auth_identity, None);
+        assert_eq!(fresh.account_key, None);
+        // The new account's own check is accepted.
+        hub.record_identity(&fresh, &signed_in("new@example.invalid"));
+        assert!(hub
+            .lock()
+            .state
+            .registry
+            .live("claude")
+            .unwrap()
+            .account_key
+            .is_some());
+    }
+
+    /// `claude` and `claude-acp` are the same provider's sign-in: one history key per login.
+    /// Codex is another provider: the same email is another account.
+    #[test]
+    fn the_history_key_follows_the_provider_not_the_adapter() {
+        let salt = [7u8; 32];
+        let login = crate::setup::identity_key(Some("me@example.invalid"), None).unwrap();
+        let key = |driver: &str| {
+            login.account_key(
+                &salt,
+                &crate::ids::DriverKind::parse(driver).unwrap().system_tool(),
+            )
+        };
+        assert_eq!(key("claude"), key("acpRegistry:claude-acp"));
+        assert_ne!(key("claude"), key("codex"));
+        assert_eq!(key("codex"), key("acpRegistry:codex-acp"));
+        // Unambiguous fields: moving bytes between the provider and the login changes the key.
+        assert_ne!(
+            crate::setup::account_key(&salt, "ab", "c"),
+            crate::setup::account_key(&salt, "a", "bc")
+        );
     }
 }
