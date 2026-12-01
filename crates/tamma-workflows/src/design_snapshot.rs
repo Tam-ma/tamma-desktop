@@ -35,6 +35,8 @@ use crate::lifecycle::TurnIntegrity;
 
 /// Files hashed per control-plane directory before the fingerprint gives up (and fails closed).
 const MAX_HASHED_FILES: usize = 512;
+/// Bytes of a submodule `.gitignore` read when deciding whether a folder is ignored.
+const GITIGNORE_BYTES: u64 = 64 * 1024;
 /// Files hashed under `.git/modules` (the Git folders of every submodule) before giving up.
 const MAX_MODULE_FILES: usize = 20_000;
 /// Bytes read per hashed control-plane file.
@@ -211,8 +213,7 @@ fn hash_into(
         hasher.update(metadata.len().to_le_bytes());
         hasher.update(unix_mode(&metadata).to_le_bytes());
         let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .ok()?
+        open_regular(path)?
             .take(MAX_HASHED_BYTES)
             .read_to_end(&mut bytes)
             .ok()?;
@@ -254,8 +255,39 @@ fn unix_mode(metadata: &std::fs::Metadata) -> u32 {
     u32::from(metadata.permissions().readonly())
 }
 
+/// Opens `path` for reading only when it is a regular file: a final symlink is not followed and
+/// a named pipe or device is never waited on, even if the path is swapped after it was checked.
+fn open_regular(path: &Path) -> Option<std::fs::File> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself rather than its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+/// Reads at most `cap` bytes of a regular file as text (see [`open_regular`]).
+fn read_small_text(path: &Path, cap: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    open_regular(path)?.take(cap).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn hash_file(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_regular(path).ok_or_else(|| std::io::Error::other("not a regular file"))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -566,20 +598,34 @@ impl LiveFingerprint {
             entries: LIVE_ENTRY_BUDGET,
             truncated: false,
         };
+        // Every index entry with its flags. `diff` and `status` trust files marked
+        // assume-unchanged (lowercase tag) or skip-worktree (`S`), so those are hashed directly,
+        // and setting or clearing a flag changes this listing. A skip-worktree file that is not
+        // there (a sparse checkout) costs nothing, but creating it adds a line.
+        let index = run_ok(&["ls-files", "-z", "-v", "--stage"])?;
+        parts.insert("index", digest(&index));
+        let mut flagged = Sha256::new();
         // Submodule checkouts: their files are hashed directly, like untracked files, because
         // Git is never run inside them (see `diff_args`).
-        let index = run_ok(&["ls-files", "-z", "--stage"])?;
-        let mut listing = Sha256::new();
+        let mut submodules = Sha256::new();
         for entry in nul_separated(&index) {
-            if let Some(path) = entry
-                .strip_prefix("160000 ")
-                .and_then(|rest| rest.split_once('\t'))
+            let Some((head, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let mut fields = head.split(' ');
+            let tag = fields.next().unwrap_or_default();
+            let mode = fields.next().unwrap_or_default();
+            if mode == "160000" {
+                let submodule = Shortcuts::IfIgnoredIn(path);
+                describe_entry(root, path, submodule, &mut budget, &mut submodules);
+            } else if (tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()))
+                && std::fs::symlink_metadata(root.join(path)).is_ok()
             {
-                let submodule = Shortcuts::IfIgnoredIn(path.1);
-                describe_entry(root, path.1, submodule, &mut budget, &mut listing);
+                describe_entry(root, path, Shortcuts::Always, &mut budget, &mut flagged);
             }
         }
-        parts.insert("submodules", hex::encode(listing.finalize()));
+        parts.insert("submodules", hex::encode(submodules.finalize()));
+        parts.insert("flagged", hex::encode(flagged.finalize()));
         let untracked = run_ok(&["ls-files", "-z", "--others", "--exclude-standard"])?;
         let mut listing = Sha256::new();
         for path in nul_separated(&untracked) {
@@ -681,7 +727,10 @@ fn ignored_by_name(root: &Path, submodule: &str, folder: &str) -> bool {
             .join("/");
         // `folder` relative to this `.gitignore`.
         let wanted = parts[depth..].join("/");
-        let Ok(rules) = std::fs::read_to_string(root.join(&base).join(".gitignore")) else {
+        // Only a regular file, read up to 64 KiB: a linked or special `.gitignore` gives no
+        // rules, so the folder is hashed in full.
+        let Some(rules) = read_small_text(&root.join(&base).join(".gitignore"), GITIGNORE_BYTES)
+        else {
             return false;
         };
         rules.lines().any(|rule| {
@@ -739,7 +788,7 @@ fn describe_entry(
         if summarise && DEPENDENCY_DIRS.contains(&name) {
             line(format!(
                 "{trimmed}/\tdependencies {}\n",
-                describe_dependencies(&path, budget)
+                describe_dependencies(root, &path, budget)
             ));
             return;
         }
@@ -773,7 +822,7 @@ fn describe_entry(
 /// command (`.bin`, `bin`) folders: name, kind, symlink target and a hash of the package
 /// manifest when there is one. Every line counts against the entry budget and every hashed file
 /// against the content budget; links are never followed.
-fn describe_dependencies(folder: &Path, budget: &mut LiveBudget) -> String {
+fn describe_dependencies(root: &Path, folder: &Path, budget: &mut LiveBudget) -> String {
     fn entries(folder: &Path) -> Vec<String> {
         let mut found: Vec<String> = std::fs::read_dir(folder)
             .into_iter()
@@ -785,7 +834,12 @@ fn describe_dependencies(folder: &Path, budget: &mut LiveBudget) -> String {
         found.sort();
         found
     }
-    fn describe(path: &Path, name: &str, budget: &mut LiveBudget) -> Option<String> {
+    fn describe(
+        repo: Option<&str>,
+        path: &Path,
+        name: &str,
+        budget: &mut LiveBudget,
+    ) -> Option<String> {
         if budget.entries == 0 {
             budget.truncated = true;
             return None;
@@ -796,23 +850,38 @@ fn describe_dependencies(folder: &Path, budget: &mut LiveBudget) -> String {
         };
         let kind = metadata.file_type();
         let mut text = format!("{name}:{}", kind_letter(kind));
-        if kind.is_dir() {
+        // A linked package (pnpm links every top-level package into `.pnpm`) is followed only
+        // when it resolves inside the project, so its manifest is still checked.
+        let package = if kind.is_dir() {
+            Some(path.to_owned())
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(path).unwrap_or_default();
+            text.push_str(&format!(" ->{}", target.to_string_lossy()));
+            canonical(path).filter(|resolved| {
+                repo.is_some_and(|repo| is_within(&comparable(resolved), repo)) && resolved.is_dir()
+            })
+        } else {
+            None
+        };
+        if let Some(package) = package {
             for manifest in PACKAGE_MANIFESTS {
-                let manifest_path = path.join(manifest);
+                let manifest_path = package.join(manifest);
                 if let Ok(metadata) = std::fs::symlink_metadata(&manifest_path) {
                     let summary = bounded_summary(&manifest_path, &metadata, budget);
                     text.push_str(&format!(" {manifest}={summary}"));
                 }
             }
-        } else {
+        } else if !kind.is_symlink() {
             text.push_str(&format!(" {}", bounded_summary(path, &metadata, budget)));
         }
         Some(text)
     }
+    let repo = canonical(root).map(|root| comparable(&root));
+    let repo = repo.as_deref();
     let mut lines = Vec::new();
     for name in entries(folder) {
         let path = folder.join(&name);
-        let Some(line) = describe(&path, &name, budget) else {
+        let Some(line) = describe(repo, &path, &name, budget) else {
             break;
         };
         lines.push(line);
@@ -820,8 +889,8 @@ fn describe_dependencies(folder: &Path, budget: &mut LiveBudget) -> String {
         let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir());
         if nested && is_dir {
             for child in entries(&path) {
-                let Some(line) = describe(&path.join(&child), &format!("{name}/{child}"), budget)
-                else {
+                let child_name = format!("{name}/{child}");
+                let Some(line) = describe(repo, &path.join(&child), &child_name, budget) else {
                     break;
                 };
                 lines.push(line);
@@ -846,12 +915,12 @@ fn bounded_summary(path: &Path, metadata: &std::fs::Metadata, budget: &mut LiveB
     let len = metadata.len();
     if len <= LIVE_CONTENT_MAX_FILE && len <= budget.content {
         budget.content -= len;
-        let hashed = std::fs::File::open(path).and_then(|file| {
+        let hashed = open_regular(path).and_then(|file| {
             let mut hasher = Sha256::new();
-            std::io::copy(&mut file.take(LIVE_CONTENT_MAX_FILE), &mut hasher)?;
-            Ok(hex::encode(hasher.finalize()))
+            std::io::copy(&mut file.take(LIVE_CONTENT_MAX_FILE), &mut hasher).ok()?;
+            Some(hex::encode(hasher.finalize()))
         });
-        if let Ok(hash) = hashed {
+        if let Some(hash) = hashed {
             return hash;
         }
     }
@@ -1887,6 +1956,7 @@ mod tests {
         // `big.bin` is past the content budget, so it was described, not read.
         assert_eq!(content_left, 16);
         let summary = describe_dependencies(
+            root,
             &root.join("node_modules"),
             &mut LiveBudget {
                 content: LIVE_CONTENT_BUDGET,
@@ -1896,6 +1966,91 @@ mod tests {
         );
         assert!(summary.contains("package.json=->/dev/zero"), "{summary}");
         assert!(summary.contains(".bin/tool:l ->/dev/zero"), "{summary}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_or_special_gitignore_files_are_never_read() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("rules"), "node_modules\n").unwrap();
+        std::fs::create_dir_all(root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("rules"), root.join("linked/.gitignore"))
+            .unwrap();
+        std::fs::create_dir_all(root.join("piped")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("piped/.gitignore"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let root_owned = root.to_owned();
+        std::thread::spawn(move || {
+            let linked = ignored_by_name(&root_owned, "linked", "linked/node_modules");
+            let piped = ignored_by_name(&root_owned, "piped", "piped/node_modules");
+            done.send((linked, piped)).unwrap();
+        });
+        let (linked, piped) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading a .gitignore blocked");
+        // Neither gives rules, so both folders would be hashed in full.
+        assert!(!linked);
+        assert!(!piped);
+        assert!(read_small_text(&root.join("linked/.gitignore"), 64).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_packages_are_followed_only_inside_the_project() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = root.join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("package.json"), r#"{"name":"pkg"}"#).unwrap();
+        std::os::unix::fs::symlink(
+            ".pnpm/pkg@1.0.0/node_modules/pkg",
+            root.join("node_modules/pkg"),
+        )
+        .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("package.json"), r#"{"name":"ext"}"#).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("node_modules/ext")).unwrap();
+
+        let summarise = || {
+            describe_dependencies(
+                root,
+                &root.join("node_modules"),
+                &mut LiveBudget {
+                    content: LIVE_CONTENT_BUDGET,
+                    entries: LIVE_ENTRY_BUDGET,
+                    truncated: false,
+                },
+            )
+        };
+        let before = summarise();
+        let pkg = before
+            .split('\t')
+            .find(|line| line.starts_with("pkg:"))
+            .unwrap();
+        assert!(pkg.contains("package.json="), "{pkg}");
+        let ext = before
+            .split('\t')
+            .find(|line| line.starts_with("ext:"))
+            .unwrap();
+        assert!(!ext.contains("package.json="), "{ext}");
+
+        std::fs::write(
+            store.join("package.json"),
+            r#"{"name":"pkg","scripts":{"postinstall":"x"}}"#,
+        )
+        .unwrap();
+        assert_ne!(
+            summarise(),
+            before,
+            "a linked package's manifest edit is caught"
+        );
     }
 
     #[test]

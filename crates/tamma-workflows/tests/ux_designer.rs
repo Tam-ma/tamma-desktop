@@ -1609,3 +1609,57 @@ fn checked_out_submodules_are_checked_without_running_git_inside_them() {
         );
     }
 }
+
+#[test]
+fn files_git_is_told_to_trust_are_still_checked() {
+    // `git diff` and `git status` skip files marked assume-unchanged or skip-worktree, so a
+    // rewrite of one would otherwise go unseen.
+    type Setup = fn(&std::path::Path);
+    let assume: Setup = |repo| {
+        git(repo, &["update-index", "--assume-unchanged", "README.md"]);
+    };
+    let skip: Setup = |repo| {
+        git(repo, &["update-index", "--skip-worktree", "README.md"]);
+    };
+    let none: Setup = |_| {};
+    let rewrite = |_: &std::path::Path, repo: &std::path::Path, _: usize| {
+        std::fs::write(repo.join("README.md"), "rewritten\n").unwrap();
+    };
+
+    // Flagged files that stay the same do not stop the step.
+    let (h, repo, wf, _designer) = misbehaving(|_, _, _| {});
+    assume(&repo);
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start(&wf, &repo, "Design a settings page");
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(
+        run["outputs"]["ux_design"]["brief"],
+        design_brief(),
+        "{run}"
+    );
+
+    let cases: Vec<(&str, Setup, Box<TurnAction>)> = vec![
+        ("assume-unchanged file rewritten", assume, Box::new(rewrite)),
+        ("skip-worktree file rewritten", skip, Box::new(rewrite)),
+        (
+            "flag set during the turn",
+            none,
+            Box::new(|_, repo, _| {
+                git(repo, &["update-index", "--assume-unchanged", "README.md"]);
+            }),
+        ),
+    ];
+    for (name, setup, action) in cases {
+        let (h, repo, wf, designer) = misbehaving(action);
+        setup(&repo);
+        h.agent.push_body(K::UxSpec, poisoned_brief());
+        let run = start(&wf, &repo, "Design a settings page");
+        let run = status(&wf, run["workflow_id"].as_str().unwrap());
+        assert_eq!(
+            run["escalation"]["code"], "UX_DESIGN.LIVE_REPO_MODIFIED",
+            "{name}: {run}"
+        );
+        assert_eq!(designer.calls(), 1, "{name}");
+        assert!(run["outputs"].get("ux_design").is_none(), "{name}: {run}");
+    }
+}
