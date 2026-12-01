@@ -81,28 +81,45 @@ impl WatchSpec {
     }
 }
 
+/// Wildcard matching by dynamic programming: `O(|p| × |s|)` comparisons, so no pattern can
+/// cause exponential backtracking. `is_star` items match any run (including empty).
+fn wildcard<P, S>(
+    p: &[P],
+    s: &[S],
+    is_star: impl Fn(&P) -> bool,
+    eq: impl Fn(&P, &S) -> bool,
+) -> bool {
+    let m = s.len();
+    // `next[j]`: the pattern suffix after the current item matches `s[j..]`.
+    let mut next = vec![false; m + 1];
+    next[m] = true;
+    for item in p.iter().rev() {
+        let mut cur = vec![false; m + 1];
+        for j in (0..=m).rev() {
+            cur[j] = if is_star(item) {
+                next[j] || (j < m && cur[j + 1])
+            } else {
+                j < m && eq(item, &s[j]) && next[j + 1]
+            };
+        }
+        next = cur;
+    }
+    next[0]
+}
+
 /// Matches `path` (relative, `/`-separated) against a glob with `*`, `?` and `**`.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
-    fn seg(p: &[u8], s: &[u8]) -> bool {
-        match (p.first(), s.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => seg(&p[1..], s) || (!s.is_empty() && seg(p, &s[1..])),
-            (Some(b'?'), Some(_)) => seg(&p[1..], &s[1..]),
-            (Some(a), Some(b)) if a == b => seg(&p[1..], &s[1..]),
-            _ => false,
-        }
-    }
-    fn parts(p: &[&str], s: &[&str]) -> bool {
-        match (p.first(), s.first()) {
-            (None, None) => true,
-            (Some(&"**"), _) => parts(&p[1..], s) || (!s.is_empty() && parts(p, &s[1..])),
-            (Some(a), Some(b)) => seg(a.as_bytes(), b.as_bytes()) && parts(&p[1..], &s[1..]),
-            _ => false,
-        }
-    }
+    let seg = |p: &str, s: &str| {
+        wildcard(
+            p.as_bytes(),
+            s.as_bytes(),
+            |c| *c == b'*',
+            |a, b| *a == b'?' || a == b,
+        )
+    };
     let p: Vec<&str> = pattern.split('/').filter(|x| !x.is_empty()).collect();
     let s: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
-    parts(&p, &s)
+    wildcard(&p, &s, |x| *x == "**", |a, b| seg(a, b))
 }
 
 /// Validates a project-relative glob: no absolute paths, no `..`, bounded.
@@ -755,6 +772,13 @@ mod tests {
         assert!(glob_match("docs/?.md", "docs/a.md"));
         assert!(!glob_match("docs/?.md", "docs/ab.md"));
         assert!(glob_match("Cargo.toml", "Cargo.toml"));
+        // Pathological patterns finish quickly (no exponential backtracking).
+        let started = std::time::Instant::now();
+        let stars = "*a".repeat(60);
+        assert!(!glob_match(&format!("{stars}b"), &"a".repeat(200)));
+        let deep = "**/".repeat(40);
+        assert!(!glob_match(&format!("{deep}x"), &"a/".repeat(100)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
