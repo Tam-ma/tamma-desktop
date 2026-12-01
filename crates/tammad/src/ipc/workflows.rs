@@ -12,6 +12,7 @@
 //! | `document.register` / `validate` / `get` / `list` / `lineage` | D4-1 registry, validators, lineage |
 //! | `workflow.start` / `status` / `list` / `resume` / `cancel` / `bookmarks` | D4-2/D4-3 lifecycle engine and ADL catalog |
 //! | `orc.chat` / `steer_mirror` / `tools` / `status` | D4-4 resident orchestrator |
+//! | `orc.agent.request` / `orc.agent.reply` | Agent channel: sub-agent help requests to their project's Tamma, bound to the caller's live turn |
 //! | `governance.dial.get` / `dial.set` / `policy.check` | D4-5 autonomy dial and Action Catalog |
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
@@ -91,6 +92,35 @@ pub(super) fn call(
     }
 }
 
+/// `orc.agent.*`: only a **running** provider turn may ask, and only for itself. The workflow,
+/// project and role come from the daemon's own record of that turn; caller-supplied ids are
+/// cross-checked, never trusted. Answers to a Needs-you question still go only through
+/// `task.respond` (Desktop session gate).
+fn agent_call(
+    wf: &Workflows,
+    turns: &tamma_providers::turns::ActiveTurnRegistry,
+    principal: &str,
+    method: &str,
+    raw: Value,
+) -> Result<Value, WorkflowError> {
+    let turn_id = raw["turn_id"].as_str().unwrap_or_default();
+    let Some(identity) = turns.running_identity(turn_id) else {
+        return Err(WorkflowError::new(
+            ErrorCode::InvalidRequest,
+            "only a running agent can ask its project's Tamma, and only for its own turn",
+        ));
+    };
+    let session = tamma_workflows::orc::agent::AgentSession::from(identity);
+    match method {
+        "orc.agent.request" => wf.orc_agent_request(raw, principal, &session),
+        "orc.agent.reply" => wf.orc_agent_reply(raw, &session),
+        other => Err(WorkflowError::new(
+            ErrorCode::MethodNotFound,
+            format!("unknown method `{other}`"),
+        )),
+    }
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -111,7 +141,11 @@ pub(crate) async fn dispatch(
         > 0;
     let raw = raw.unwrap_or(Value::Null);
     let threads = state.threads.clone();
+    let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {
+        if method.starts_with("orc.agent.") {
+            return agent_call(&wf, &turns, &principal, &method, raw).map_err(rpc_error);
+        }
         if method == "governance.dial.request" {
             return wf
                 .governance_dial_request(raw, &principal, desktop_connected)

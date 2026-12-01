@@ -1543,6 +1543,12 @@ impl ProviderHub {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The provider account and model of `workflow_id`'s live attempt, if one is running
+    /// (run history records which provider/model the requesting agent used).
+    pub fn active_attempt(&self, workflow_id: &str) -> Option<crate::lease::ActiveAttempt> {
+        self.lock().attempts.active(workflow_id).cloned()
+    }
+
     fn save(&self, inner: &Inner) -> Result<(), HubError> {
         crate::persist::write_atomic(&self.state_path, &inner.state)
     }

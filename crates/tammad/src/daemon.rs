@@ -334,6 +334,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         decisions,
     )
     .await;
+    if let Some(wf) = &server_state.workflows {
+        // Sub-agents' tool approvals are recorded by their project's Tamma (agent channel).
+        server_state
+            .turns
+            .set_agent_channel(tamma_workflows::orc::agent::AgentChannelBridge::start(wf));
+    }
     server_state.connectors = open_connectors(
         &store,
         &config,

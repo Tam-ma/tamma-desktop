@@ -361,9 +361,23 @@ fn options_for(kind: &str, escalated: bool) -> Value {
     )
 }
 
+/// An agent's question: its own options, plus replying in your own words or telling it to stop.
+fn help_options(subject: &Value) -> Value {
+    let mut out: Vec<Value> = subject["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| json!({"id": o["id"], "label": o["label"], "votes": 0, "recommended": o["recommended"] == true}))
+        .collect();
+    out.push(json!({"id": "request_revision", "label": "Reply in your own words", "votes": 0, "recommended": false}));
+    out.push(json!({"id": "reject", "label": "Tell it to stop", "votes": 0, "recommended": false}));
+    Value::Array(out)
+}
+
 fn static_task_kind(kind: &str) -> &'static str {
     match kind {
         "acceptance" => "acceptance",
+        "help" => "help",
         "clarification" => "clarification",
         "action" => "action",
         "governance_change" => "governance_change",
@@ -454,7 +468,7 @@ pub(crate) fn create_task(
         "summary": t.summary,
         "url": "",
         "severity": severity,
-        "options": options_for(t.kind, is_escalated),
+        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated) },
         "source": "task",
         "taskKind": t.kind,
         "revision": 1,
@@ -533,6 +547,9 @@ pub(crate) struct RespondParams {
     /// Drive the resumed workflow before replying (default `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<bool>,
+    /// A help request's chosen option (`option_{n}`), with `response: accept`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
 }
 
 impl Workflows {
@@ -636,6 +653,30 @@ impl Workflows {
                     "GOVERNANCE.USER_SESSION_REQUIRED",
                     "only Tamma Desktop can approve or deny governance change requests",
                 ));
+            }
+            if task.kind == crate::orc::agent::HELP_GATE {
+                match (p.response, p.choice.as_deref()) {
+                    (TaskResponse::Escalate | TaskResponse::Retry, _) => {
+                        return Err(WorkflowError::invalid("this question is already waiting for your answer"));
+                    }
+                    (TaskResponse::Accept, Some(choice)) => {
+                        let offered = task.subject["options"]
+                            .as_array()
+                            .is_some_and(|o| o.iter().any(|o| o["id"] == choice));
+                        if !offered {
+                            return Err(WorkflowError::invalid("choose one of the options the agent offered"));
+                        }
+                    }
+                    (TaskResponse::Accept, None) => {
+                        return Err(WorkflowError::invalid("choose one of the options, or reply in your own words"));
+                    }
+                    (_, Some(_)) => {
+                        return Err(WorkflowError::invalid("an option can only be chosen with accept"));
+                    }
+                    _ => {}
+                }
+            } else if p.choice.is_some() {
+                return Err(WorkflowError::invalid("choice applies only to an agent's question"));
             }
             if p.response == TaskResponse::Retry {
                 // "Try again" keeps the same card open: the run checks again and closes it
@@ -864,6 +905,23 @@ impl Workflows {
                     &task.action_key,
                     p.response.as_str(),
                 )?;
+            }
+            if task.kind == crate::orc::agent::HELP_GATE {
+                // The answer goes back to the asking agent through its project's agent channel;
+                // the workflow itself is not waiting on this gate, so nothing is driven.
+                Workflows::record_help_human_answer(
+                    tx,
+                    &task,
+                    p.response,
+                    p.choice.as_deref(),
+                    p.feedback.as_deref(),
+                    principal,
+                    &now,
+                )?;
+                let updated = get_task(tx, &task.task_id)?;
+                let response = json!({"task": updated, "resumed": false});
+                receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
+                return Ok((response, None, false));
             }
             let updated = get_task(tx, &task.task_id)?;
             let response = json!({"task": updated, "resumed": true});

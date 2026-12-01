@@ -122,7 +122,9 @@ fn schema_1_singleton_splits_into_one_agent_per_known_project() {
     }
     let shop = wf.orc_status(json!({"project_id": "shop"})).unwrap();
     assert_eq!(shop["channels"]["chat"], 2);
-    assert_eq!(shop["channels"]["acceptance"], 1);
+    // Schema 3 folds the old acceptance channel into the agent channel.
+    assert_eq!(shop["channels"]["agent"], 1);
+    assert!(shop["channels"].get("acceptance").is_none(), "{shop}");
     assert_eq!(
         messages(&h),
         before,
@@ -178,7 +180,7 @@ fn schema_1_singleton_splits_into_one_agent_per_known_project() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "2");
+    assert_eq!(version, "3");
 }
 
 #[test]
@@ -283,7 +285,7 @@ fn reopening_after_an_older_daemon_restamped_schema_1_keeps_everything() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "2");
+    assert_eq!(version, "3");
     assert_eq!(
         backups(&h),
         ["workflows.sqlite.bak-1"],

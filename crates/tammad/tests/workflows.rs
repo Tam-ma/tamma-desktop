@@ -288,10 +288,7 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
     let orc = call(&mut c, "orc.status", json!({"project_id": "proj"})).await;
     assert!(orc["orc_id"].is_string(), "{orc}");
     assert_eq!(orc["boots"], 1, "{orc}");
-    assert!(
-        orc["channels"]["acceptance"].as_i64().unwrap_or(0) >= 2,
-        "{orc}"
-    );
+    assert!(orc["channels"]["agent"].as_i64().unwrap_or(0) >= 2, "{orc}");
     daemon.shutdown().await;
 }
 
@@ -1316,5 +1313,101 @@ async fn each_project_chats_with_its_own_tamma_model() {
         projects,
         [(json!("alpha"), json!(2)), (json!("beta"), json!(1))]
     );
+    daemon.shutdown().await;
+}
+
+/// Agent channel (#120 review B1): an agent's above-dial question becomes a Needs-you item that
+/// only the Desktop session can answer through `task.respond` (#116 gate, `choice` included);
+/// `orc.agent.*` is refused to anything that is not a running agent turn asking for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_desktop_session_answers_an_agents_question() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut desktop = client(&daemon).await;
+    let started = call(
+        &mut desktop,
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "project_id": "proj-help", "issue_id": "ISSUE-HELP"}),
+    )
+    .await;
+    assert_eq!(started["status"], "waiting", "{started}");
+    let run = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // No live turn: the daemon refuses to file or read a request for a caller-named run.
+    let mut peer = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+    for method in ["orc.agent.request", "orc.agent.reply"] {
+        let err = call_err(
+            &mut peer,
+            method,
+            json!({"kind": "help", "request_id": "h-1", "turn_id": "turn-forged", "workflow_id": run, "question": "q"}),
+        )
+        .await;
+        assert_eq!(
+            err.kind(),
+            Some(tamma_core::ErrorCode::InvalidRequest),
+            "{method}: {err:?}"
+        );
+    }
+
+    // Tamma files the question for the run's live agent (in-process, as the daemon would).
+    let mut cfg = fx.home.config().workflows;
+    cfg.ports = Ports {
+        chat: fx.chat.clone(),
+        ..Ports::default()
+    };
+    cfg.clock = fx.clock.clone();
+    let tamma = tamma_workflows::Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    let session = tamma_workflows::orc::agent::AgentSession {
+        turn_id: "turn-live".into(),
+        workflow_id: run.clone(),
+        project_id: Some("proj-help".into()),
+        role: Some("developer".into()),
+        thread_id: None,
+    };
+    let asked = tamma
+        .orc_agent_request(
+            json!({"kind": "help", "request_id": "h-1", "turn_id": "turn-live",
+                   "question": "Reset the database?",
+                   "options": [{"text": "Proceed with the reset"}, {"text": "Skip it"}]}),
+            "agent:local",
+            &session,
+        )
+        .unwrap();
+    assert_eq!(asked["state"], "needs_you", "{asked}");
+    let task_id = asked["task_id"].as_str().unwrap().to_owned();
+    let answer = |command: &str| {
+        json!({"task_id": task_id, "expected_revision": 1, "command_id": command,
+               "response": "accept", "choice": "option_2"})
+    };
+
+    // An agent / unauthenticated peer cannot answer its own question.
+    let refused = call_err(&mut peer, "task.respond", answer("cmd-agent")).await;
+    assert_eq!(
+        stable(&refused),
+        Some(tammad::CODE_USER_SESSION_REQUIRED),
+        "{refused:?}"
+    );
+    let still = tamma
+        .orc_agent_reply(
+            json!({"request_id": "h-1", "turn_id": "turn-live"}),
+            &session,
+        )
+        .unwrap();
+    assert_eq!(still["state"], "needs_you");
+
+    // The Desktop session can.
+    let resolved = call(&mut desktop, "task.respond", answer("cmd-desktop")).await;
+    assert_eq!(resolved["task"]["state"], "resolved", "{resolved}");
+    let answered = tamma
+        .orc_agent_reply(
+            json!({"request_id": "h-1", "turn_id": "turn-live"}),
+            &session,
+        )
+        .unwrap();
+    assert_eq!(answered["state"], "answered", "{answered}");
+    assert_eq!(answered["answer"]["choice"], "option_2");
+    assert_eq!(answered["answer"]["writer"], "user");
     daemon.shutdown().await;
 }

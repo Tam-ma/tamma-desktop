@@ -953,6 +953,12 @@ pub struct ChatRequest {
     /// Bounded, grounded prompt (status context + toolset + the user's text).
     pub prompt: String,
     pub text: String,
+    /// Tool allowlist for this turn (`Some([])` = no tools); `None` keeps the default.
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    /// Turn key for this reply; `None` uses the project's chat key (`orc-{project_id}`).
+    #[serde(default)]
+    pub workflow_id: Option<String>,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -1000,7 +1006,7 @@ impl HubChat {
 impl ChatModel for HubChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
-            "workflow_id": format!("orc-{}", req.project_id),
+            "workflow_id": req.workflow_id.clone().unwrap_or_else(|| format!("orc-{}", req.project_id)),
             "input": req.prompt,
             "project_id": req.project_id,
             "role": "orchestrator",
@@ -1012,6 +1018,9 @@ impl ChatModel for HubChat {
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
+        if req.allowed_tools.is_some() {
+            spec.allowed_tools = req.allowed_tools.clone();
+        }
         let v = self
             .turns
             .run_owned(&self.hub, spec, None, None)

@@ -351,6 +351,7 @@ impl Workflows {
         let orc = self.orc_boot()?;
         let unknown = self.schedule_recover()?;
         let rerouted = self.redeliver_acceptance()?;
+        let help_answered = self.recover_help_answers()?;
         let mut resumed = Vec::new();
         if self.cfg.resume_on_recover {
             for wf in self.running_workflows()? {
@@ -369,6 +370,7 @@ impl Workflows {
             "orc": orc,
             "schedule_unknown": unknown,
             "acceptance_redelivered": rerouted,
+            "help_answered": help_answered,
             "resumed": resumed,
         }))
     }

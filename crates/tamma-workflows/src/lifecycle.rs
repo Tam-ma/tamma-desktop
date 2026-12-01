@@ -1154,14 +1154,16 @@ impl Workflows {
             }
             let (bm, fresh) = open_bookmark(tx, &gate, &request, "acceptance-decision/v1", &now)?;
             if fresh {
+                let mut body = request.clone();
+                body["decision"] = json!(decision_subject(doc.envelope.document_type));
                 crate::orc::record_message(
                     tx,
                     &crate::orc::OrcMessage {
-                        channel: "acceptance",
+                        channel: crate::orc::agent::CHANNEL,
                         direction: "inbound",
                         project_id: &ctx.project_id,
-                        kind: "acceptance.request",
-                        body: request.clone(),
+                        kind: "decision.request",
+                        body,
                         correlation_id: Some(&ctx.correlation_id),
                         causation_id: Some(&bm.bookmark_id),
                     },
@@ -1257,11 +1259,11 @@ impl Workflows {
                 "route_human"
             };
             crate::orc::record_message(tx, &crate::orc::OrcMessage {
-                channel: "acceptance",
+                channel: crate::orc::agent::CHANNEL,
                 direction: "outbound",
                 project_id: &project_id,
-                kind: "acceptance.route",
-                body: json!({"bookmark_id": bookmark_id, "decision": decision, "threshold": resolved.min_autonomy, "dial": resolved.dial}),
+                kind: "decision.route",
+                body: json!({"bookmark_id": bookmark_id, "decision": decision, "subject": decision_subject(key), "documentType": key.wire(), "decisionKind": req.kind, "auditId": audit.audit_id, "threshold": resolved.min_autonomy, "dial": resolved.dial}),
                 correlation_id: Some(&bm.workflow_id),
                 causation_id: Some(bookmark_id),
             }, &now)?;
@@ -1699,6 +1701,16 @@ fn acceptance_title(tx: &Connection, bm: &crate::tasks::Bookmark, doc: &StoredDo
     }
     let version = round.saturating_add(doc.envelope.revision).max(1);
     format_document_acceptance_title(plain_document_subject(key), version)
+}
+
+/// The agent-channel decision a document acceptance becomes: a plan decision for a Plan, a
+/// review decision for every other document (its `documentType` is kept alongside).
+fn decision_subject(key: DocumentTypeKey) -> &'static str {
+    if key == DocumentTypeKey::Plan {
+        "plan"
+    } else {
+        "review"
+    }
 }
 
 fn acceptance_summary(key: DocumentTypeKey) -> String {
