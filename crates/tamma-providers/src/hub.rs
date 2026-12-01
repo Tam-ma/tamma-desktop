@@ -2078,6 +2078,13 @@ impl ProviderHub {
         let mut state: HubState = match std::fs::read(&state_path) {
             Ok(b) => {
                 let mut saved: Value = serde_json::from_slice(&b)?;
+                // Checked before reading the rest: a newer version may have changed its shape.
+                if saved["version"]
+                    .as_u64()
+                    .is_some_and(|v| v > u64::from(STATE_VERSION))
+                {
+                    return Err(newer_state_error());
+                }
                 if let Some(chains) = saved
                     .pointer_mut("/chains/chains")
                     .and_then(Value::as_object_mut)
@@ -2119,9 +2126,8 @@ impl ProviderHub {
                 Vec::new()
             }
             other => {
-                return Err(HubError::internal(format!(
-                    "unsupported provider state version {other}"
-                )))
+                tracing::warn!(version = other, "unsupported provider state version");
+                return Err(newer_state_error());
             }
         };
         // Holds from before a restart belong to effects whose outcome is unknown.
@@ -6054,6 +6060,11 @@ impl ProviderHub {
 }
 
 /// This install's identity salt: read from `path`, or created (32 random bytes, owner-only).
+/// Saved state from a newer Tamma: say so plainly, and never touch it.
+fn newer_state_error() -> HubError {
+    HubError::invalid("This data was saved by a newer version of Tamma. Update Tamma to open it.")
+}
+
 fn load_identity_salt(path: &std::path::Path) -> Result<[u8; 32], HubError> {
     if let Ok(text) = std::fs::read_to_string(path) {
         if let Ok(bytes) = hex::decode(text.trim()) {

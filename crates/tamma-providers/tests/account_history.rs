@@ -276,3 +276,26 @@ fn upgrading_turns_tombstones_into_history_and_frees_their_names() {
     let again = f.add("claude", "claude");
     assert!(again["config_generation"].as_u64().unwrap() > 7);
 }
+
+#[test]
+fn data_saved_by_a_newer_version_is_refused_in_plain_english() {
+    let dir = tempfile::tempdir().unwrap();
+    let providers = dir.path().join("providers");
+    std::fs::create_dir_all(&providers).unwrap();
+    std::fs::write(
+        providers.join("state.json"),
+        serde_json::to_vec(&json!({"version": 3, "registry": {"instances": {}}})).unwrap(),
+    )
+    .unwrap();
+    let Err(error) = ProviderHub::open(
+        HubConfig::new(providers),
+        Arc::new(|_| {}),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    ) else {
+        panic!("a newer version's data is refused");
+    };
+    assert_eq!(
+        error.message,
+        "This data was saved by a newer version of Tamma. Update Tamma to open it."
+    );
+}
