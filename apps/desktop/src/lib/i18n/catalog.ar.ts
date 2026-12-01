@@ -929,6 +929,16 @@ export const ar: Record<MessageKey, string> = {
   "message.status.timedOut": "انتهت المهلة",
   "message.status.done": "مكتمل",
 
+  "peer.fromProjectOnComputer": "From {project} on {computer}",
+  "peer.toProjectOnComputer": "To {project} on {computer}",
+  "peer.waitingForComputer": "Waiting for {computer} to come online",
+  "peer.status.pendingApproval": "Waiting for your approval",
+  "peer.status.sent": "Sent",
+  "peer.status.delivered": "Delivered",
+  "peer.status.replied": "Replied",
+  "peer.status.timedOut": "Timed out",
+  "peer.status.rejected": "Declined",
+
   "fastDecisions.title": "Fast decisions (TypeSafe Jev)",
   "fastDecisions.badge": "Experimental",
   "fastDecisions.summary": "Optional quick choices with your own TypeSafe key, off until you opt in.",

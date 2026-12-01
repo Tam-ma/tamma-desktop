@@ -35,6 +35,9 @@ pub const REMOTE_METHODS: &[(&str, Delivery)] = &[
     ("quota.read", Delivery::LiveOnly),
     ("events.resume", Delivery::LiveOnly),
     ("command.status", Delivery::LiveOnly),
+    ("peer.message.deliver", Delivery::Holdable),
+    ("peer.message.reply", Delivery::Holdable),
+    ("peer.message.ack", Delivery::Holdable),
 ];
 
 /// Method prefixes that would expose a terminal — never reachable remotely.

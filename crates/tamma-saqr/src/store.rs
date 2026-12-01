@@ -101,7 +101,36 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(SCHEMA)?;
+    ensure_column(
+        &conn,
+        "devices",
+        "device_kind",
+        "TEXT NOT NULL DEFAULT 'phone'",
+    )?;
+    ensure_column(&conn, "devices", "remote_host_id", "TEXT")?;
+    ensure_column(&conn, "devices", "account_subject", "TEXT")?;
+    ensure_column(
+        &conn,
+        "pairing_requests",
+        "device_kind",
+        "TEXT NOT NULL DEFAULT 'phone'",
+    )?;
+    ensure_column(&conn, "pairing_requests", "remote_host_id", "TEXT")?;
+    ensure_column(&conn, "pairing_requests", "account_subject", "TEXT")?;
     Ok(conn)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, spec: &str) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let exists = stmt
+        .query_map([table], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|n| n == column);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {spec}"))?;
+    }
+    Ok(())
 }
 
 /// The local root key (never leaves this file).

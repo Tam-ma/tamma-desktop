@@ -417,6 +417,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             runtime: tokio::runtime::Handle::current(),
         }));
     }
+    if let (Some(wf), Some(saqr_host)) = (&server_state.workflows, &server_state.saqr) {
+        wf.set_peer_transport(Arc::new(crate::ipc::SaqrPeerTransport::new(
+            saqr_host.clone(),
+            server_state.brain.clone(),
+        )));
+    }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     server_state.workspace_roots = config
         .workspace_roots
@@ -808,6 +814,9 @@ fn start_workflow_background(
                         }
                         if let Err(e) = wf.watch_tick() {
                             tracing::warn!(error = %e, "watcher tick failed");
+                        }
+                        if let Err(e) = wf.orc_peer_retry_offline(serde_json::Value::Null) {
+                            tracing::warn!(error = %e, "offline peer retry tick failed");
                         }
                     })
                     .await;

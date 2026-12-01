@@ -613,6 +613,27 @@ pub fn unverified_seat_email(bearer: &str) -> Option<String> {
         .and_then(sanitize_email)
 }
 
+/// Extracts a stable, non-secret account identifier (`sub`, `user_id`, or `email`) from the
+/// stored seat session payload for same-user peer verification. Never returns raw credentials.
+pub fn unverified_seat_subject(bearer: &str) -> Option<String> {
+    let payload = bearer.split('.').nth(1)?;
+    if payload.len() > MAX_BEARER_CHARS {
+        return None;
+    }
+    let bytes = Zeroizing::new(b64d(payload)?);
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    for key in ["sub", "user_id"] {
+        if let Some(s) = v.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control)
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    unverified_seat_email(bearer)
+}
+
 pub(crate) fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)

@@ -45,6 +45,8 @@ pub enum Purpose {
     PhoneToHost,
     HostToPhone,
     LocalStorage,
+    /// Desktop-to-desktop project peer messages (same signed-in user only).
+    DesktopPeer,
 }
 
 impl Purpose {
@@ -53,6 +55,7 @@ impl Purpose {
             Purpose::PhoneToHost => "phone-to-host",
             Purpose::HostToPhone => "host-to-phone",
             Purpose::LocalStorage => "local-storage",
+            Purpose::DesktopPeer => "desktop-peer",
         }
     }
 
@@ -61,6 +64,7 @@ impl Purpose {
             Purpose::PhoneToHost => 1,
             Purpose::HostToPhone => 2,
             Purpose::LocalStorage => 3,
+            Purpose::DesktopPeer => 4,
         }
     }
 
@@ -69,6 +73,7 @@ impl Purpose {
             1 => Some(Purpose::PhoneToHost),
             2 => Some(Purpose::HostToPhone),
             3 => Some(Purpose::LocalStorage),
+            4 => Some(Purpose::DesktopPeer),
             _ => None,
         }
     }

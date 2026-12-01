@@ -323,6 +323,13 @@ impl BrainService {
         matches!(self.current_session(), Ok(Some(_)))
     }
 
+    /// Stable account identity (user id or email) for the currently signed-in session, if any.
+    /// Used locally to verify same-user ownership across paired devices; never returns tokens.
+    pub fn signed_in_identity(&self) -> Option<String> {
+        let session = self.current_session().ok().flatten()?;
+        crate::device::unverified_seat_subject(&session.seat_jwt).or(session.email)
+    }
+
     fn login_view(&self) -> Option<LoginView> {
         self.login
             .lock()

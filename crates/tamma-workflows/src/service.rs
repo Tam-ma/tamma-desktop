@@ -205,6 +205,7 @@ pub struct Workflows {
     pub(crate) waker: Mutex<Option<crate::watch::Waker>>,
     /// The issue tracker behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<dyn crate::issues::IssueTracker>>>,
+    pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -236,7 +237,18 @@ impl Workflows {
             cloud: Default::default(),
             waker: Mutex::new(None),
             issues: Mutex::new(None),
+            peer_transport: Mutex::new(Arc::new(
+                crate::orc::peer::LocalOnlyPeerTransport::default(),
+            )),
         })
+    }
+
+    pub fn set_peer_transport(&self, transport: Arc<dyn crate::orc::peer::PeerTransport>) {
+        *lock(&self.peer_transport) = transport;
+    }
+
+    pub(crate) fn peer_transport(&self) -> Arc<dyn crate::orc::peer::PeerTransport> {
+        lock(&self.peer_transport).clone()
     }
 
     pub fn set_cloud_planner(&self, planner: Arc<dyn CloudPlanner>) {

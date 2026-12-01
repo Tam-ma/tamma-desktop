@@ -312,9 +312,11 @@ export class DaemonStore {
     }
     let hydratePending = false;
     let refreshLawh = false;
+    const hydratePeerProjects = new Set<string>();
     for (const effect of effects) {
       if (effect.type === "device_pairing_requested") hydratePending = true;
       if (effect.type === "lawh.refresh") refreshLawh = true;
+      if (effect.type === "peer.hydrate") hydratePeerProjects.add(effect.projectId);
       for (const l of this.listeners) l(effect);
     }
     if (hydratePending && this.transport) {
@@ -324,6 +326,11 @@ export class DaemonStore {
       });
     }
     if (refreshLawh && this.transport) void this.refreshDecisions().catch(() => {});
+    if (hydratePeerProjects.size > 0 && this.transport) {
+      for (const projectId of hydratePeerProjects) {
+        void this.hydratePeerMessages(projectId).catch(() => {});
+      }
+    }
   }
 
   // ---------------------------------------------------------------- commands
@@ -340,6 +347,27 @@ export class DaemonStore {
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
       if (changed && this.isLive) void this.loadChatProvider().catch(() => {});
+    }
+  }
+
+  /** Hydrates non-secret peer message text and replies omitted from metadata-only DCB events. */
+  async hydratePeerMessages(projectId: string): Promise<void> {
+    if (!this.isLive) return;
+    const raw = obj(await this.call({ op: "orc_peer_messages", project_id: projectId, limit: 100 }));
+    const thread = this.state.threads[projectId];
+    if (!thread) return;
+    for (const entry of arr(raw["messages"])) {
+      const m = obj(entry);
+      const messageId = sOrNull(m["message_id"]);
+      const direction = sOrNull(m["direction"]);
+      if (!messageId || (direction !== "inbound" && direction !== "outbound")) continue;
+      const item = thread.find(
+        (x) => x.kind === "peer_message" && x.id === `peer-${direction}-${messageId}`,
+      );
+      if (item && item.kind === "peer_message") {
+        item.text = sOrNull(m["text"]);
+        item.reply = sOrNull(m["reply"]);
+      }
     }
   }
 

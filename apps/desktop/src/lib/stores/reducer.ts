@@ -85,7 +85,9 @@ export type Effect =
   /** A phone submitted a pairing request (`DEVICE.PAIRING.REQUESTED`); hydrate SAS via `device.pair.pending`. */
   | { type: "device_pairing_requested"; requestId: string; deviceId: string }
   /** A Lawh Reading Room decision changed in the daemon; refresh from `lawh.decisions`. */
-  | { type: "lawh.refresh" };
+  | { type: "lawh.refresh" }
+  /** A metadata-only peer event arrived; hydrate message text via `orc_peer_messages`. */
+  | { type: "peer.hydrate"; projectId: string };
 
 export interface DaemonState {
   lifecycle: LifecycleState;

@@ -12,6 +12,7 @@
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
   import AgentMessageRow from "./AgentMessageRow.svelte";
   import InterventionCard from "./InterventionCard.svelte";
+  import PeerMessageRow from "./PeerMessageRow.svelte";
   import RunCompletionCard from "./RunCompletionCard.svelte";
 
   let { item }: { item: OrcItem } = $props();
@@ -91,6 +92,8 @@
   </article>
 {:else if item.kind === "agent_sent" || item.kind === "agent_wait"}
   <div class="thread-col py-1"><AgentMessageRow {item} /></div>
+{:else if item.kind === "peer_message"}
+  <div class="thread-col py-1.5"><PeerMessageRow {item} /></div>
 {:else if item.kind === "intervention"}
   <div class="thread-col"><InterventionCard card={item} /></div>
 {:else if item.kind === "decision"}

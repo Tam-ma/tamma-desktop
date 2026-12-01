@@ -25,6 +25,9 @@ pub const MCP_TOOL_INVOKE_KEY: &str = "effect:mcp.tool.invoke";
 /// Provisional browser-automation level (above `DIAL_DEFAULT` so it asks the user by default
 /// while the shipped action-levels matrix is still being approved).
 pub const PROVISIONAL_BROWSER_AUTOMATION_LEVEL: u8 = 85;
+/// Project-to-project peer message governance action (provisional ask-the-user level;
+/// remote-computer sends always require human approval).
+pub const PEER_MESSAGE_ACTION_KEY: &str = "agent-action:peer.message";
 
 /// Level for new actions whose product level is not approved yet: they ask the person at
 /// every dial below the maximum. Unlike [`ALWAYS_HUMAN`] this is not a floor, so the approved
@@ -171,6 +174,16 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 true,
                 90,
                 "Send a peer message across project boundaries.",
+            ),
+            // Provisional level (shipped matrix pending approval): asks the user at the default
+            // dial (75); sending to another computer always requires human approval (ALWAYS_HUMAN).
+            d(
+                PEER_MESSAGE_ACTION_KEY,
+                "external-comms",
+                "mutating",
+                true,
+                90,
+                "Send a message to another project's Tamma.",
             ),
             d(
                 "agent-action:triage-issue",
