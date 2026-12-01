@@ -8,7 +8,7 @@
 //! Reducers run inside the writer's append transaction: a reducer error rolls back the events,
 //! projections and receipt together.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tamma_core::StoredEvent;
 
@@ -125,6 +125,41 @@ pub struct ProjectionRow {
     pub created_seq: tamma_core::Seq,
     pub last_seq: tamma_core::Seq,
     pub updated_at: String,
+}
+
+pub(crate) fn read_row(
+    conn: &Connection,
+    spec: &ProjectionSpec,
+    id: &str,
+) -> Result<Option<ProjectionRow>> {
+    let sql = format!(
+        "SELECT {id}, status, state, created_seq, last_seq, updated_at FROM {table} WHERE {id} = ?1",
+        id = spec.id_column,
+        table = spec.table
+    );
+    let row = conn
+        .query_row(&sql, [id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .optional()?;
+    row.map(|(id, status, state, created_seq, last_seq, updated_at)| {
+        Ok(ProjectionRow {
+            id,
+            status,
+            state: serde_json::from_str(&state)?,
+            created_seq: tamma_core::Seq::from_sql(created_seq)?,
+            last_seq: tamma_core::Seq::from_sql(last_seq)?,
+            updated_at,
+        })
+    })
+    .transpose()
 }
 
 /// Reads up to `limit` rows of one projection ordered by id. Returns `(rows, truncated)`.

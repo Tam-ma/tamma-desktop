@@ -152,6 +152,7 @@ pub enum DaemonOp {
         through_seq: Option<String>,
     },
     ActivityReplayState {
+        project_id: String,
         run_id: String,
         seq: String,
     },
@@ -1343,7 +1344,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "through_seq", opt_seq("through_seq", through_seq)?);
             "activity.replay"
         }
-        DaemonOp::ActivityReplayState { run_id, seq: at } => {
+        DaemonOp::ActivityReplayState {
+            project_id,
+            run_id,
+            seq: at,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("seq".into(), json!(seq("seq", at)?));
             "activity.replay_state"
@@ -3035,7 +3041,7 @@ mod tests {
                 "activity.replay",
             ),
             (
-                json!({"op":"activity_replay_state","run_id":"r","seq":"1"}),
+                json!({"op":"activity_replay_state","project_id":"p","run_id":"r","seq":"1"}),
                 "activity.replay_state",
             ),
             (json!({"op": "pty_list"}), "pty.list"),

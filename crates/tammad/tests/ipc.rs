@@ -341,7 +341,7 @@ async fn activity_projection_pages_updates_and_replays_over_socket() {
                     "type": "DECISION.AUDIT.MADE",
                     "payload": {
                         "auditId": "a1", "projectId": "p1", "runId": "r1",
-                        "decisionKind": "plan_acceptance", "actionLabel": "Accept plan",
+                        "decisionKind": "plan_acceptance", "actionId": "document-type:plan", "actionLabel": "Accept plan",
                         "level": 80, "dial": 85, "outcome": "proceed", "choice": "accept",
                         "decider": "rules", "reasonCode": "within_dial", "count": 1
                     },
@@ -372,7 +372,10 @@ async fn activity_projection_pages_updates_and_replays_over_socket() {
         .unwrap();
     assert_eq!(replay["steps"].as_array().unwrap().len(), 2);
     let state = c
-        .call("activity.replay_state", json!({"run_id": "r1", "seq": "1"}))
+        .call(
+            "activity.replay_state",
+            json!({"project_id": "p1", "run_id": "r1", "seq": "1"}),
+        )
         .await
         .unwrap();
     assert_eq!(state["run"]["status"], "Running");

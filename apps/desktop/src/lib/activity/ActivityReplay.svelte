@@ -23,7 +23,7 @@
     const generation = ++stateGeneration;
     stateLoading = true;
     try {
-      const raw = await daemon.call({ op: "activity_replay_state", run_id: runId, seq });
+      const raw = await daemon.call({ op: "activity_replay_state", project_id: projectId, run_id: runId, seq });
       if (generation !== stateGeneration) return;
       historical = normalizeReplayState(raw);
     } catch {

@@ -69,6 +69,7 @@
     const projectId = project?.id;
     if (!projectId) return;
     const request = ++generation;
+    olderLoading = false;
     loading = true;
     failed = false;
     try {
@@ -98,18 +99,19 @@
     if (!projectId || !olderCursor || olderLoading) return;
     olderLoading = true;
     const key = filterKey;
+    const request = generation;
     try {
       const raw = await daemon.call({ op: "activity_list", ...filters(projectId), before_seq: olderCursor, limit: 50 });
-      if (key !== filterKey) return;
+      if (request !== generation || key !== filterKey) return;
       const page = normalizeActivityPage(raw);
       items = mergeActivityItems(items, page.items);
       olderCursor = page.nextBeforeSeq;
       hasMore = page.hasMore;
       facets = page.facets;
     } catch {
-      failed = true;
+      if (request === generation && key === filterKey) failed = true;
     } finally {
-      olderLoading = false;
+      if (request === generation) olderLoading = false;
     }
   }
 
@@ -117,12 +119,17 @@
     const projectId = project?.id;
     if (!projectId || liveBusy) return;
     liveBusy = true;
+    const request = generation;
     let after = cursor;
     try {
       for (let count = 0; count < 10; count += 1) {
         const raw = await daemon.call({ op: "activity_updates", ...filters(projectId), after_seq: after, limit: 100 });
-        if (key !== filterKey || loadedKey !== key) return;
+        if (request !== generation || key !== filterKey || loadedKey !== key) return;
         const page = normalizeActivityUpdates(raw, after);
+        if (page.reset) {
+          await load(key);
+          return;
+        }
         items = mergeActivityItems(items, page.items);
         facets = page.facets;
         after = page.nextAfterSeq;
@@ -157,14 +164,11 @@
 
   async function openPr(item: ActivityItem): Promise<void> {
     const url = item.link?.url;
-    if (url && /^https:\/\//i.test(url)) {
-      try {
-        await openExternal(url);
-      } catch {
-        failed = true;
-      }
-    } else {
-      ui.openRight("diff");
+    if (!url || !/^https:\/\//i.test(url)) return;
+    try {
+      await openExternal(url);
+    } catch {
+      failed = true;
     }
   }
 
@@ -291,7 +295,7 @@
                         {#if item.link?.kind === "diff" && item.link.checkpointId}
                           <button type="button" class="btn btn-sm" onclick={() => openDiff(item.link!.checkpointId!)}><Icon name="fileDiff" size={12} />{i18n.t("activity.openDiff")}</button>
                         {/if}
-                        {#if item.link?.kind === "pr"}
+                        {#if item.link?.kind === "pr" && item.link.url && /^https:\/\//i.test(item.link.url)}
                           <button type="button" class="btn btn-sm" onclick={() => void openPr(item)}><Icon name="pr" size={12} />{i18n.t("activity.openPr")}</button>
                         {/if}
                         {#if item.decision && daemon.state.decisions.some((decision) => decision.id === item.decision!.id)}

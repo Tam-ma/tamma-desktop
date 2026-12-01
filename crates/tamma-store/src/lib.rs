@@ -25,7 +25,7 @@ pub use blob::{BlobLookup, BlobRef, Retention};
 pub use error::{Result, StoreError};
 pub use query::{EventPage, EventQuery, Snapshot, SnapshotReason, SyncResponse};
 pub use store::{
-    BackupManifest, PragmaReport, ReconcileReport, Store, StoreConfig, StoreDiagnostics,
-    Synchronous,
+    BackupManifest, PragmaReport, ReconcileReport, ReplaySession, Store, StoreConfig,
+    StoreDiagnostics, Synchronous,
 };
 pub use telemetry::{AppendStats, CheckpointMode, CheckpointReport, StoreTelemetry};

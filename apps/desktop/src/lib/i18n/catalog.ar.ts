@@ -141,7 +141,7 @@ export const ar: Record<MessageKey, string> = {
   "activity.alwaysAsk": "يحتاج دائمًا إلى موافقتك",
   "activity.choice": "الاختيار",
   "activity.reason": "السبب",
-  "activity.answeredBy": "تمت الإجابة بواسطة",
+  "activity.answeredBy": "تم القرار بواسطة",
   "activity.outcome": "النتيجة",
   "activity.replayTitle": "إعادة عرض التشغيل",
   "activity.replayReadOnly": "إعادة عرض للقراءة فقط. لا يمكنها تغيير الملفات أو تنفيذ إجراءات.",

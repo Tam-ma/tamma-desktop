@@ -26,12 +26,10 @@ export interface ActivityDecision {
 }
 
 export interface ActivityLink {
-  kind: "run" | "diff" | "decision" | "pr";
+  kind: "run" | "diff" | "pr";
   runId: string | null;
   checkpointId: string | null;
-  decisionId: string | null;
   url: string | null;
-  repo: string | null;
   number: number | null;
 }
 
@@ -75,16 +73,16 @@ export interface ActivityUpdates {
   hasMore: boolean;
   nextAfterSeq: string;
   facets: ActivityFacets;
+  reset: boolean;
 }
 
 export interface ReplayState {
   seq: string;
-  stateDigest: string;
   run: { id: string; status: string; stage: string | null } | null;
 }
 
 const CATEGORIES: readonly ActivityCategory[] = ["message", "run", "agent", "decision", "approval", "change", "error", "account", "usage", "completion"];
-const LINKS = ["run", "diff", "decision", "pr"] as const;
+const LINKS = ["run", "diff", "pr"] as const;
 const decimal = (value: unknown): string | null => {
   const text = typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? String(value) : sOrNull(value);
   return text && /^\d+$/.test(text) ? text : null;
@@ -123,9 +121,7 @@ function link(raw: unknown): ActivityLink | null {
     kind,
     runId: bounded(value["run_id"], 256),
     checkpointId: bounded(value["checkpoint_id"], 256),
-    decisionId: bounded(value["decision_id"], 256),
     url: bounded(value["url"], 2048),
-    repo: bounded(value["repo"], 512),
     number: rawNumber > 0 ? Math.trunc(rawNumber) : null,
   };
 }
@@ -186,6 +182,7 @@ export function normalizeActivityUpdates(raw: unknown, afterSeq: string): Activi
     hasMore: b(value["has_more"]),
     nextAfterSeq: decimal(value["next_after_seq"]) ?? afterSeq,
     facets: facets(value["facets"]),
+    reset: b(value["reset"]),
   };
 }
 
@@ -217,7 +214,6 @@ export function normalizeReplayState(raw: unknown): ReplayState {
   const status = bounded(run["status"], 64);
   return {
     seq: decimal(value["seq"]) ?? "0",
-    stateDigest: bounded(value["state_digest"], 128) ?? "",
     run: id && status ? { id, status, stage: bounded(run["stage"], 100) } : null,
   };
 }

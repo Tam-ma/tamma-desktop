@@ -130,7 +130,7 @@ export const en = {
   "activity.alwaysAsk": "Always needs your approval",
   "activity.choice": "Choice",
   "activity.reason": "Reason",
-  "activity.answeredBy": "Answered by",
+  "activity.answeredBy": "Decided by",
   "activity.outcome": "Outcome",
   "activity.replayTitle": "Run replay",
   "activity.replayReadOnly": "Read-only replay. Nothing here can change files or run actions.",

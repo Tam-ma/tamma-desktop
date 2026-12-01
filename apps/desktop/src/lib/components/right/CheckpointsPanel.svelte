@@ -55,7 +55,10 @@
 
   $effect(() => {
     focusRequest;
-    if (focusId && checkpoints.some((checkpoint) => checkpoint.id === focusId)) selectedId = focusId;
+    if (focusId && focusId === ui.focusCheckpoint && checkpoints.some((checkpoint) => checkpoint.id === focusId)) {
+      selectedId = focusId;
+      ui.focusCheckpoint = null;
+    }
   });
 
   $effect(() => {
