@@ -1187,6 +1187,8 @@ impl Workflows {
             speaker: "User",
             command_id: p.command_id.as_deref(),
             normalized: Some(&normalized),
+            model: p.model.clone(),
+            options: p.options.clone(),
             root: root.as_ref(),
             allow_cloud: true,
         })
@@ -1230,8 +1232,8 @@ impl Workflows {
             allowed_tools: None,
             workflow_id: None,
             run_id: None,
-            model: p.model.clone(),
-            options: p.options.clone(),
+            model: t.model.clone(),
+            options: t.options.clone(),
         };
         let mut tool_results = Vec::new();
         let mut provider = None;
@@ -1416,6 +1418,8 @@ impl Workflows {
             speaker: "Wake-up (metadata only; read details with your tools if needed)",
             command_id: None,
             normalized: None,
+            model: None,
+            options: None,
             root: root.as_ref(),
             allow_cloud: false,
         });
@@ -1442,6 +1446,10 @@ struct OrcTurn<'a> {
     command_id: Option<&'a str>,
     /// Normalized chat params for the `orc.chat` receipt (chat only).
     normalized: Option<&'a Value>,
+    /// The account and model the person chose in the message box (chat only); `None` for a
+    /// wake-up follows the routing order.
+    model: Option<tamma_providers::hub::ModelPin>,
+    options: Option<tamma_providers::driver::TurnOptions>,
     root: Option<&'a (String, String)>,
     /// Tamma AI planning may receive `text` as the request (only for a person's message).
     allow_cloud: bool,
