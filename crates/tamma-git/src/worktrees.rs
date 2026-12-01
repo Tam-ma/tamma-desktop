@@ -218,7 +218,7 @@ impl Workspace {
     /// Removes a managed worktree. Dirty checkouts are refused unless `force`; unregistered
     /// paths (foreign content) are never deleted.
     pub fn remove(&self, worktree_id: &str, opts: &RemoveOptions) -> Result<RemoveOutcome> {
-        self.remove_inner(worktree_id, opts, None, None)
+        self.remove_inner(worktree_id, opts, None, None, false)
     }
 
     /// Older runs left their checkpoint commit checked out after local integration.
@@ -276,13 +276,20 @@ impl Workspace {
             &RemoveOptions::default(),
             Some((Some(base), head)),
             None,
+            false,
         )
     }
 
     /// Remove a clean checkout whose exact reviewed tip was merged remotely on the forge
     /// (without fast-forwarding the local base branch).
     pub fn remove_remotely_merged(&self, id: &str, head: &str) -> Result<RemoveOutcome> {
-        self.remove_inner(id, &RemoveOptions::default(), Some((None, head)), None)
+        self.remove_inner(
+            id,
+            &RemoveOptions::default(),
+            Some((None, head)),
+            None,
+            false,
+        )
     }
 
     /// Capture the current checkout, retaining its pins after removal. Refuse
@@ -302,13 +309,39 @@ impl Workspace {
         self.checkpoint_end(&cp.checkpoint_id)
     }
 
-    /// Remove only the checkout represented by the durable recovery record.
-    pub fn remove_failed(&self, cp: &crate::TurnCheckpoint) -> Result<RemoveOutcome> {
+    /// Remove only the checkout represented by the durable recovery record. `keep_branch`
+    /// leaves the run branch in place (it was pushed or has a pull request).
+    pub fn remove_failed(
+        &self,
+        cp: &crate::TurnCheckpoint,
+        keep_branch: bool,
+    ) -> Result<RemoveOutcome> {
         let opts = RemoveOptions {
             force: true,
             expected_generation: Some(cp.generation),
         };
-        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp))
+        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp), keep_branch)
+    }
+
+    /// Whether the run branch has a remote-tracking ref, i.e. it was pushed.
+    pub fn branch_pushed(&self, rec: &WorktreeRecord) -> Result<bool> {
+        let Some(short) = rec
+            .branch
+            .as_deref()
+            .map(|b| b.trim_start_matches("refs/heads/"))
+        else {
+            return Ok(false);
+        };
+        let out = self
+            .git
+            .cmd(&rec.repo_common_dir)
+            .args(["for-each-ref", "--format=%(refname)", "refs/remotes/"])
+            .run()?;
+        Ok(out.text().lines().any(|r| {
+            r.strip_prefix("refs/remotes/")
+                .and_then(|r| r.split_once('/'))
+                .is_some_and(|(_, name)| name == short)
+        }))
     }
 
     /// Recreate the same checkout and index when a failed workflow is resumed.
@@ -380,6 +413,7 @@ impl Workspace {
         opts: &RemoveOptions,
         merged: Option<(Option<&str>, &str)>,
         failure: Option<&crate::TurnCheckpoint>,
+        keep_branch: bool,
     ) -> Result<RemoveOutcome> {
         let rec = self.get(worktree_id)?;
         let _guard = self.lock_record(&rec);
@@ -497,7 +531,9 @@ impl Workspace {
                 .run_allow_fail()?;
             if tip.success() {
                 let short = branch.trim_start_matches("refs/heads/");
-                if let Some(expected) = merged
+                if keep_branch {
+                    branch_retained = Some(short.to_owned());
+                } else if let Some(expected) = merged
                     .map(|(_, head)| head)
                     .or_else(|| failure.and_then(|cp| cp.after.as_ref()?.head.as_deref()))
                 {
