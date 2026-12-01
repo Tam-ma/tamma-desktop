@@ -335,7 +335,7 @@ fn existing_binary_error(dest: &Path, home: Option<&Path>, fallback_hint: &str) 
 
 /// Builds the guarded POSIX shell command used for macOS administrator installation.
 /// Refuses (exit 42) to overwrite any regular file or foreign symlink; never runs blind `ln -sf`.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn build_macos_admin_shell_script(source: &Path, dest: &Path) -> Result<String, CommandError> {
     let src_str = source
         .to_str()
