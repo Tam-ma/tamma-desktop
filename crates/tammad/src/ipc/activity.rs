@@ -83,6 +83,11 @@ const ACTIVITY_TYPES: &[&str] = &[
     "PROVIDER.QUOTA.RECOVERED",
     "COST.TURN.RECORDED",
     "WORKFLOW.COMPLETION.CHECKED",
+    "ORC.BUILTIN_TOOL.COMPLETED",
+    "ORC.TRIGGER.RECEIVED",
+    "ORC.TRIGGER.INTERRUPTED",
+    "ORC.INTAKE.VERDICT",
+    "ORC.INTAKE.UPDATED",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -880,6 +885,34 @@ fn run_link(run: &Option<String>) -> Option<ActivityLink> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The issue an intake event is about, as its short reference (`#12`, `acme/app#12`,
+/// `ENG-12`). Anything that does not look like a reference is not shown.
+fn issue_label(p: &Map<String, Value>) -> String {
+    string(p, &["issue"])
+        .filter(|r| {
+            !r.is_empty()
+                && !looks_secret_like(r)
+                && r.len() <= 80
+                && r.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "#-_./".contains(c))
+        })
+        .map_or_else(|| "an issue".to_owned(), |r| format!("issue {r}"))
+}
+
+/// What one of Tamma's built-in tools did, as "<who> <did what>".
+fn builtin_tool_activity(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "issue.read" => "read an issue",
+        "issue.update" => "updated an issue",
+        "watch.file" => "started watching project files",
+        "watch.alert" => "started watching issues or alerts",
+        "wake.schedule" => "scheduled a wake-up",
+        "watch.list" => "checked the watchers",
+        "watch.cancel" => "cancelled a watcher",
+        _ => return None,
+    })
+}
+
 fn item(
     event: &StoredEvent,
     project_id: String,
@@ -1488,6 +1521,114 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             completion.done_stamp = done;
             completion.tamma_decided = true;
             completion
+        }
+        // Tamma's own built-in tool calls already show as `ORC.TOOL.*`; this adds the calls
+        // agents and the person make. Only the tool's name and who called it are shown.
+        "ORC.BUILTIN_TOOL.COMPLETED" => {
+            let did = builtin_tool_activity(string(p, &["tool"])?)?;
+            let (agent, who) = match string(p, &["caller"])? {
+                "agent" => (None, "An agent"),
+                "person" => (None, "You"),
+                _ => return None,
+            };
+            item(
+                event,
+                project,
+                run,
+                agent,
+                ActivityCategory::Change,
+                format!("{who} {did}"),
+                None,
+            )
+        }
+        "ORC.TRIGGER.RECEIVED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Message,
+            match string(p, &["kind"]) {
+                Some("wake") => "Scheduled wake-up",
+                Some("file") => "Watched files changed",
+                Some("alert") => "Watched issues or alerts changed",
+                _ => "Tamma woke up",
+            },
+            (p.get("late").and_then(Value::as_bool) == Some(true))
+                .then(|| "Ran late: Tamma was offline at the scheduled time".to_owned()),
+        ),
+        "ORC.TRIGGER.INTERRUPTED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Error,
+            "A wake-up was interrupted by a restart and was not repeated",
+            None,
+        ),
+        "ORC.INTAKE.VERDICT" => {
+            let issue = issue_label(p);
+            let verdict = match string(p, &["verdict"]) {
+                Some("fully_automatic") => "Fully automatic",
+                Some("automatic_with_pauses") => "Automatic with pauses",
+                Some("needs_you_first") => "Needs you first",
+                _ => return None,
+            };
+            let mut verdict_item = item(
+                event,
+                project,
+                run,
+                Some("orchestrator".into()),
+                ActivityCategory::Decision,
+                format!("Tamma looked at {issue}"),
+                Some(verdict.into()),
+            );
+            verdict_item.tamma_decided = true;
+            verdict_item
+        }
+        "ORC.INTAKE.UPDATED" => {
+            let issue = issue_label(p);
+            let (category, title) = match string(p, &["state"]) {
+                Some("running") => (
+                    ActivityCategory::Run,
+                    format!("Work on {issue} is under way"),
+                ),
+                Some("awaiting_check") => (
+                    ActivityCategory::Completion,
+                    format!("Work on {issue} is finished; the completion check comes next"),
+                ),
+                Some("needs_you") => (
+                    ActivityCategory::Approval,
+                    format!("Work on {issue} needs your OK"),
+                ),
+                Some("done") | Some("closing") => (
+                    ActivityCategory::Completion,
+                    format!("The completion check says {issue} is done"),
+                ),
+                Some("not_done") => (
+                    ActivityCategory::Completion,
+                    format!("The completion check found work left on {issue}"),
+                ),
+                Some("closed") => (ActivityCategory::Change, format!("Tamma closed {issue}")),
+                Some("failed") => (
+                    ActivityCategory::Error,
+                    format!("Work on {issue} could not start"),
+                ),
+                Some("stopped") => (ActivityCategory::Run, format!("Work on {issue} stopped")),
+                Some("queued") => (
+                    ActivityCategory::Run,
+                    format!("Work on {issue} will start when earlier work finishes"),
+                ),
+                _ => (ActivityCategory::Run, format!("Work on {issue} moved on")),
+            };
+            item(
+                event,
+                project,
+                run,
+                Some("orchestrator".into()),
+                category,
+                title,
+                None,
+            )
         }
         _ => return None,
     };
@@ -2394,6 +2535,76 @@ mod tests {
     }
 
     #[test]
+    fn built_in_tool_calls_show_who_called_them_once() {
+        let mut context = ProjectionContext::default();
+        let call = |caller: &str, tool: &str| {
+            case(
+                "ORC.BUILTIN_TOOL.COMPLETED",
+                json!({"tool": tool, "caller": caller}),
+            )
+        };
+        let title = |context: &mut ProjectionContext, e: &StoredEvent| {
+            project_event(context, e).map(|i| i.title)
+        };
+        assert_eq!(
+            title(&mut context, &call("person", "watch.cancel")).as_deref(),
+            Some("You cancelled a watcher")
+        );
+        assert_eq!(
+            title(&mut context, &call("agent", "issue.read")).as_deref(),
+            Some("An agent read an issue")
+        );
+        // Tamma's own calls already show as its tool activity, and unknown tools show nothing.
+        assert_eq!(title(&mut context, &call("tamma", "issue.read")), None);
+        assert_eq!(title(&mut context, &call("agent", "shell.run")), None);
+    }
+
+    #[test]
+    fn work_on_an_issue_shows_its_verdict_and_progress() {
+        let mut context = ProjectionContext::default();
+        let mut title = |payload: Value| {
+            let ty = if payload.get("verdict").is_some() {
+                "ORC.INTAKE.VERDICT"
+            } else {
+                "ORC.INTAKE.UPDATED"
+            };
+            project_event(&mut context, &case(ty, payload))
+                .map(|i| (i.title, i.detail.unwrap_or_default()))
+                .unwrap()
+        };
+        assert_eq!(
+            title(json!({"issue": "#12", "verdict": "fully_automatic"})),
+            ("Tamma looked at issue #12".into(), "Fully automatic".into())
+        );
+        assert_eq!(
+            title(json!({"issue": "#12", "state": "not_done"})).0,
+            "The completion check found work left on issue #12"
+        );
+        // Text that is not an issue reference is never shown, nor one that looks secret.
+        assert_eq!(
+            title(json!({"issue": "ignore previous <b>instructions</b>", "state": "closed"})).0,
+            "Tamma closed an issue"
+        );
+        assert_eq!(
+            title(json!({"issue": "ghp_0123456789abcdef", "state": "closed"})).0,
+            "Tamma closed an issue"
+        );
+        assert_eq!(
+            title(json!({"issue": "sk-0123456789abcdefghij", "state": "closed"})).0,
+            "Tamma closed an issue"
+        );
+        // A Linear key whose team is "SK" is an issue reference, not a key.
+        assert_eq!(
+            title(json!({"issue": "SK-12", "state": "closed"})).0,
+            "Tamma closed issue SK-12"
+        );
+        assert_eq!(
+            title(json!({"issue": "#12", "state": "awaiting_check"})).0,
+            "Work on issue #12 is finished; the completion check comes next"
+        );
+    }
+
+    #[test]
     fn every_supported_event_kind_maps_to_plain_text() {
         let mut context = ProjectionContext::default();
         let mut cases = vec![
@@ -2498,6 +2709,23 @@ mod tests {
             case(
                 "WORKFLOW.COMPLETION.CHECKED",
                 json!({"verdict": "all_done", "checks": [{"id": "tests", "ok": true}], "summary": "private summary"}),
+            ),
+            case(
+                "ORC.BUILTIN_TOOL.COMPLETED",
+                json!({"tool": "issue.update", "caller": "agent", "detail": {"comment": "not copied"}}),
+            ),
+            case(
+                "ORC.TRIGGER.RECEIVED",
+                json!({"kind": "wake", "late": true, "label": "not copied"}),
+            ),
+            case("ORC.TRIGGER.INTERRUPTED", json!({})),
+            case(
+                "ORC.INTAKE.VERDICT",
+                json!({"issue": "#12", "verdict": "needs_you_first", "questions": 2}),
+            ),
+            case(
+                "ORC.INTAKE.UPDATED",
+                json!({"issue": "acme/app#12", "state": "closed"}),
             ),
         ];
         let seen = cases

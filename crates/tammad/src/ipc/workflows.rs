@@ -236,7 +236,7 @@ pub(crate) async fn dispatch(
                     .ensure_project_root(project, &principal)
                     .map_err(|e| RpcError::new(e.code, e.message))?;
                 return wf
-                    .orc_project_chat(raw, &principal, root)
+                    .orc_project_chat_from(raw, &principal, root, desktop)
                     .map_err(rpc_error);
             } else if method == "workflow.start" && raw["repo_path"].is_null() {
                 if let Some(path) = threads

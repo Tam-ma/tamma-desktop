@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -487,12 +487,43 @@ fn migrate_5(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 6: issue intake, one row per (project, issue) with its up-front verdict and the run
+/// it started.
+fn migrate_6(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS intakes (
+            intake_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            issue TEXT NOT NULL,
+            tracker TEXT NOT NULL,
+            attempt INTEGER NOT NULL DEFAULT 1,
+            verdict TEXT NOT NULL,
+            state TEXT NOT NULL,
+            workflow_id TEXT,
+            last_status TEXT,
+            done INTEGER NOT NULL DEFAULT 0,
+            claimed_at_ms INTEGER,
+            progress_seq INTEGER NOT NULL DEFAULT 0,
+            queue_seq INTEGER,
+            queue_noted INTEGER NOT NULL DEFAULT 0,
+            origin TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (project_id, issue)
+        );
+        CREATE INDEX IF NOT EXISTS intakes_state ON intakes(state);
+        CREATE INDEX IF NOT EXISTS intakes_workflow ON intakes(workflow_id);",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
     (3, migrate_3),
     (4, migrate_4),
     (5, migrate_5),
+    (6, migrate_6),
 ];
 
 /// Opens (creating if needed) and migrates the database.

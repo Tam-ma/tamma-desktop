@@ -87,6 +87,7 @@ fn args_for(tool: &str) -> Value {
         "wake.schedule" => json!({"in_minutes": 30}),
         "watch.list" => json!({}),
         "watch.cancel" => json!({"watch_id": "watch-missing"}),
+        "issue.work" => json!({"issue": "acme/app#12"}),
         other => panic!("{other}"),
     }
 }
@@ -110,8 +111,14 @@ fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
     for t in BUILTIN_TOOLS {
+        // Agents may not take on issues at all (see below); Tamma may, with the person's OK.
+        let caller = if t.name == "issue.work" {
+            tamma("proj-a")
+        } else {
+            agent("proj-a")
+        };
         let out = wf
-            .builtin_tool_call(&agent("proj-a"), t.name, args_for(t.name))
+            .builtin_tool_call(&caller, t.name, args_for(t.name))
             .unwrap();
         assert_eq!(out["status"], "needs_you", "{}: {out}", t.name);
         assert_eq!(out["action_id"], t.action_id);
@@ -189,9 +196,12 @@ fn at_the_maximum_dial_tools_run_and_a_person_can_confirm_below_it() {
             .map_err(|e| e.message);
         match t.name {
             "watch.cancel" => assert!(out.unwrap_err().contains("not found")),
+            // Even at the maximum level an agent cannot take on an issue.
+            "issue.work" => assert_eq!(out.unwrap()["status"], "denied"),
             _ => assert_eq!(out.unwrap()["status"], "completed", "{}", t.name),
         }
     }
+    // issue.read twice and one issue.update; the refused issue.work touched nothing.
     assert_eq!(issues.reads().len(), 2);
     assert_eq!(issues.updates().len(), 1);
 }

@@ -460,6 +460,14 @@ impl RecordingIssues {
         lock(&self.updates).clone()
     }
 
+    /// The current state of one issue (by its full reference).
+    pub fn issue(&self, reference: &str) -> Option<Issue> {
+        lock(&self.issues)
+            .iter()
+            .find(|i| i.reference == reference)
+            .cloned()
+    }
+
     /// `(project_id, reference)` of every read.
     pub fn reads(&self) -> Vec<(String, String)> {
         lock(&self.reads).clone()

@@ -26,6 +26,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod governance;
+pub mod intake;
 pub mod issues;
 pub mod lifecycle;
 pub mod orc;

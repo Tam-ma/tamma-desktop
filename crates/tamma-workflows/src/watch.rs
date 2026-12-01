@@ -45,8 +45,6 @@ const MAX_WALK: usize = 20_000;
 const FILE_POLL_MS: i64 = 2 * 60_000;
 /// Shortest gap between two runs of a repeating wake-up.
 const WAKE_MIN_GAP_MS: i64 = 5 * 60_000;
-/// Upcoming runs checked for that gap.
-const WAKE_GAP_SAMPLES: usize = 64;
 /// Issue keys one alert firing names; the rest wait for the next poll.
 const MAX_FIRE_KEYS: usize = 10;
 /// Alert poll interval bounds (minutes).
@@ -68,6 +66,9 @@ pub enum WatchSpec {
     Alert {
         query: AlertQuery,
         interval_minutes: u64,
+        /// Take on new or changed matching issues (intake) instead of only waking Tamma.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_work: bool,
     },
     Wake {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,22 +232,19 @@ struct Advance {
     finish: bool,
 }
 
-/// Refuses a repeating schedule that would run more often than every 5 minutes.
+/// Refuses a repeating schedule that would ever run more often than every 5 minutes (the
+/// exact shortest gap, not a sample of upcoming runs).
 fn check_wake_gap(cron: &Cron, off: time::UtcOffset, now_ms: i64) -> Result<i64> {
     let first = cron
         .next_after(now_ms, off)
         .ok_or_else(|| WorkflowError::invalid("that schedule never runs"))?;
-    let mut prev = first;
-    for _ in 0..WAKE_GAP_SAMPLES {
-        let Some(next) = cron.next_after(prev, off) else {
-            break;
-        };
-        if next - prev < WAKE_MIN_GAP_MS {
-            return Err(WorkflowError::invalid(
-                "a repeating wake-up may run at most once every 5 minutes",
-            ));
-        }
-        prev = next;
+    if cron
+        .min_gap_minutes(now_ms, off)
+        .is_some_and(|gap| gap * 60_000 < WAKE_MIN_GAP_MS)
+    {
+        return Err(WorkflowError::invalid(
+            "a repeating wake-up may run at most once every 5 minutes",
+        ));
     }
     Ok(first)
 }
@@ -492,6 +490,7 @@ impl Workflows {
                 WatchSpec::Alert {
                     query,
                     interval_minutes,
+                    ..
                 } => self.tick_alert(&w, query, *interval_minutes, now_ms),
             };
             match outcome {
@@ -687,14 +686,22 @@ impl Workflows {
     }
 
     /// Whether `key` (last changed at `updated_at`) is news for alert watcher `w`.
+    ///
+    /// A start-work watcher reacts only to issues that newly match: Tamma's own comments
+    /// change an issue's last-updated time, and must never set off another round of work.
     fn alert_counts(
         &self,
-        _w: &Watch,
+        w: &Watch,
         seen: &BTreeMap<String, String>,
         key: &str,
         updated_at: &str,
     ) -> bool {
-        seen.get(key).map(String::as_str) != Some(updated_at)
+        match &w.spec {
+            WatchSpec::Alert {
+                start_work: true, ..
+            } => !seen.contains_key(key),
+            _ => seen.get(key).map(String::as_str) != Some(updated_at),
+        }
     }
 
     /// Moves `w` on (`advance`) and, when `fire` is given, records one wake for `w`'s project
@@ -708,6 +715,12 @@ impl Workflows {
         advance: &Advance,
     ) -> Result<Option<String>> {
         let now = self.now();
+        let (start_work, repo) = match &w.spec {
+            WatchSpec::Alert {
+                start_work, query, ..
+            } => (*start_work, query.repo.clone()),
+            _ => (false, None),
+        };
         let fired = self.tx(|tx| {
             let cursor = advance
                 .cursor
@@ -738,6 +751,11 @@ impl Workflows {
             if inserted == 0 {
                 return Ok(None);
             }
+            // Issues a start-work watcher found are queued with the cursor that records them:
+            // a restart cannot lose part of the batch.
+            if start_work {
+                crate::intake::enqueue_in(tx, &w.project_id, repo.as_deref(), &e.keys, &now)?;
+            }
             let orc_id = ensure_orc(tx, &w.project_id, &now)?;
             let message_id = record_message(
                 tx,
@@ -754,6 +772,8 @@ impl Workflows {
                         "count": e.count,
                         "keys": e.keys,
                         "late": e.late,
+                        "start_work": start_work,
+                        "repo": repo,
                     }),
                     correlation_id: Some(&w.watch_id),
                     causation_id: None,
@@ -793,6 +813,8 @@ impl Workflows {
         Ok(fired)
     }
 
+    /// Hands the trigger to the host, which runs it in the background ([`Self::orc_wake`]):
+    /// the ticker never waits for a model turn or for intake's tracker calls.
     fn dispatch_wake(&self, project_id: &str, message_id: &str) {
         let waker = crate::service::lock(&self.waker).clone();
         if let Some(waker) = waker {

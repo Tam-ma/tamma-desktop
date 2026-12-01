@@ -170,7 +170,7 @@ impl StageDef {
         }
     }
 
-    fn agent(&self) -> &str {
+    pub(crate) fn agent(&self) -> &str {
         match self {
             StageDef::Cloud { .. } => "Tamma AI",
             StageDef::Lifecycle { spec, .. } => &spec.role,
@@ -487,7 +487,7 @@ impl Drop for DriveClaim<'_> {
 /// Upper bound a synchronous caller waits for another thread's drive of the same workflow.
 const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-fn stage_title(stage_id: &str) -> &str {
+pub(crate) fn stage_title(stage_id: &str) -> &str {
     match stage_id {
         "research" => "Research",
         "ambiguity" => "Clarity check",
@@ -1074,6 +1074,7 @@ impl Workflows {
                         "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
                         params![wf.workflow_id, now],
                     )?;
+                    crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
                     wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
                 }
                 "completed"
@@ -1089,6 +1090,7 @@ impl Workflows {
                         "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1"
                     };
                     tx.execute(sql, params![wf.workflow_id, now])?;
+                    crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
                     wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
                 }
                 other => Err(WorkflowError::conflict(format!("workflow {} is {other} and cannot resume", wf.workflow_id))
@@ -1893,7 +1895,7 @@ impl Workflows {
         let now = self.now();
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
             let assessment = self.completion(wf)?;
-            return self.tx(|tx| {
+            let status = self.tx(|tx| {
                 let cur = load_workflow(tx, &wf.workflow_id)?;
                 if cur.status != "running" || cur.generation != wf.generation {
                     return Ok(Some(cur.status));
@@ -1924,7 +1926,19 @@ impl Workflows {
                 )?;
                 self.finish_occurrence(tx, wf, "completed", &now)?;
                 Ok(Some("completed".into()))
-            });
+            })?;
+            if status.as_deref() == Some("completed") {
+                // An issue Tamma took on acts on the verdict just committed. The intake tick
+                // applies it later if this is cut off.
+                match self.intake_completion_checked(&wf.workflow_id) {
+                    Ok(_) => {}
+                    Err(e) if e.code == tamma_core::ErrorCode::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "issue completion check was not applied yet")
+                    }
+                }
+            }
+            return Ok(status);
         };
         if wf.dry_run {
             let planned: Vec<Value> = self.read(|c| {

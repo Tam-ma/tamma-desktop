@@ -99,6 +99,13 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         step: "Cancel a watcher",
         description: "Cancel one of this project's watchers or wake-ups. Args: watch_id.",
     },
+    BuiltinTool {
+        name: "issue.work",
+        action_id: "tool:issue.work",
+        read_only: false,
+        step: "Start work on the issue",
+        description: "Take on an issue: read it, check it is clear, give an up-front verdict in chat and on the issue, and start work unless the person is needed first. Args: issue.",
+    },
 ];
 
 /// The built-in tool called `name`.
@@ -199,6 +206,12 @@ struct IssueReadArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WorkArgs {
+    issue: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IssueUpdateArgs {
     issue: String,
     #[serde(default)]
@@ -240,6 +253,10 @@ struct WatchAlertArgs {
     interval_minutes: Option<u64>,
     #[serde(default)]
     label: Option<String>,
+    /// Take on each new or changed matching issue (intake with its up-front verdict) instead
+    /// of only waking Tamma.
+    #[serde(default)]
+    start_work: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,6 +289,7 @@ struct CancelArgs {
 enum Planned {
     IssueRead(IssueRef),
     IssueUpdate(IssueRef, IssueChange, Option<String>),
+    Work(IssueRef),
     Watch(WatchSpec, String),
     List,
     Cancel(String),
@@ -281,11 +299,27 @@ impl Planned {
     /// The concrete subject (stays local; never in audit events).
     fn subject(&self) -> Option<String> {
         match self {
-            Planned::IssueRead(r) | Planned::IssueUpdate(r, ..) => Some(r.display()),
+            Planned::IssueRead(r) | Planned::IssueUpdate(r, ..) | Planned::Work(r) => {
+                Some(r.display())
+            }
             Planned::Cancel(id) => Some(id.clone()),
             Planned::Watch(_, label) => Some(label.clone()),
             Planned::List => None,
         }
+    }
+
+    /// A watcher that starts work on the issues it finds.
+    fn starts_work(&self) -> bool {
+        matches!(
+            self,
+            Planned::Watch(
+                WatchSpec::Alert {
+                    start_work: true,
+                    ..
+                },
+                _
+            )
+        )
     }
 }
 
@@ -303,6 +337,10 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
         "issue.read" => {
             let a: IssueReadArgs = parse(args)?;
             Planned::IssueRead(IssueRef::parse(&a.issue)?)
+        }
+        "issue.work" => {
+            let a: WorkArgs = parse(args)?;
+            Planned::Work(IssueRef::parse(&a.issue)?)
         }
         "issue.update" => {
             let a: IssueUpdateArgs = parse(args)?;
@@ -391,6 +429,17 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
                 }
             }
             let labels = a.labels.list()?;
+            let start_work = a.start_work.unwrap_or(false);
+            if start_work && source != AlertSource::Issues {
+                return Err(WorkflowError::invalid(
+                    "`start_work` applies to issue watchers only",
+                ));
+            }
+            if start_work && labels.is_empty() {
+                return Err(WorkflowError::invalid(
+                    "`start_work` needs at least one label, so Tamma only takes on issues marked for it",
+                ));
+            }
             let label = a.label.unwrap_or_else(|| match source {
                 AlertSource::SecurityAlerts => "Security alerts".into(),
                 AlertSource::Issues if labels.is_empty() => "Issues".into(),
@@ -406,6 +455,7 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
                         tracker,
                     },
                     interval_minutes: alert_interval(a.interval_minutes),
+                    start_work,
                 },
                 label,
             )
@@ -511,11 +561,43 @@ impl Workflows {
         tool_name: &str,
         args: Value,
     ) -> Result<Value> {
+        self.builtin_tool_call_claimed(caller, tool_name, args, None)
+    }
+
+    /// [`Self::builtin_tool_call`] for `issue.work` on a queued issue the start-work queue has
+    /// already claimed (`claim` is its intake id). The claim never comes from tool arguments.
+    pub(crate) fn builtin_tool_call_claimed(
+        &self,
+        caller: &ToolCaller,
+        tool_name: &str,
+        args: Value,
+        claim: Option<&str>,
+    ) -> Result<Value> {
         let project_id = caller.project_id().to_owned();
         crate::service::stable_id("project_id", &project_id)?;
         let tool = builtin_tool(tool_name)
             .ok_or_else(|| WorkflowError::invalid(format!("unknown tool `{tool_name}`")))?;
         let planned = plan(tool, args, self.now_ms())?;
+        // Issues anyone can file must not start work on their own unless the person set
+        // that up themselves: only a person at Tamma Desktop creates a start-work watcher.
+        if planned.starts_work() && !matches!(caller, ToolCaller::Person { .. }) {
+            return Ok(json!({
+                "tool": tool.name,
+                "action_id": tool.action_id,
+                "status": "denied",
+                "reason": "Only you can set up a watcher that starts work on issues. Create it from Tamma Desktop.",
+            }));
+        }
+        // Taking on an issue starts a flow: the project's Tamma and the person decide that,
+        // never one of the agents working inside it.
+        if matches!(planned, Planned::Work(_)) && matches!(caller, ToolCaller::Agent { .. }) {
+            return Ok(json!({
+                "tool": tool.name,
+                "action_id": tool.action_id,
+                "status": "denied",
+                "reason": "Agents cannot take on issues. Ask Tamma in the project chat instead.",
+            }));
+        }
         let (req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
         let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
         let confirmed = matches!(
@@ -574,7 +656,7 @@ impl Workflows {
             }
             _ => {}
         }
-        let result = self.run_builtin(caller, tool, planned)?;
+        let result = self.run_builtin(caller, tool, planned, claim)?;
         Ok(with(base, json!({"status": "completed", "result": result})))
     }
 
@@ -584,6 +666,7 @@ impl Workflows {
         caller: &ToolCaller,
         tool: &BuiltinTool,
         planned: Planned,
+        claim: Option<&str>,
     ) -> Result<Value> {
         let project_id = caller.project_id();
         let ctx = || -> Result<IssueContext> {
@@ -614,13 +697,59 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"issue": found.reference, "comments": found.comments.len(), "linkedPrs": found.linked_prs.len()}))?;
                 Ok(found.to_tool_json())
             }
+            Planned::Work(issue) => self.intake_run(caller, &issue, claim),
             Planned::IssueUpdate(issue, change, command_id) => {
-                self.guard_issue_update(project_id, &issue, &change)?;
+                // Tamma and agents close an issue only with the one close a "done" completion
+                // check permits (see `crate::intake`), taken before the tracker is called. A
+                // person at Tamma Desktop may close it themselves.
+                let closing = change.state == Some(IssueState::Closed);
+                let person = matches!(caller, ToolCaller::Person { .. });
+                let permit = closing && self.intake_claim_close(project_id, &issue)?;
+                if closing && !permit && !person {
+                    return Err(WorkflowError::invalid(
+                        "Tamma closes an issue only after the completion check says the work is done.",
+                    ));
+                }
                 let command_id = command_id.unwrap_or_else(|| format!("issue-update-{}", new_id()));
-                let out = self
-                    .issue_tracker()
-                    .update(&ctx()?, &issue, &change, &command_id, confirmed)
-                    .map_err(port)?;
+                let settle = |outcome| -> Result<()> {
+                    if permit {
+                        self.intake_close_settled(project_id, &issue, outcome)?;
+                    }
+                    Ok(())
+                };
+                let ctx = match ctx() {
+                    Ok(ctx) => ctx,
+                    Err(e) => {
+                        settle(crate::intake::CloseOutcome::Refused)?;
+                        return Err(e);
+                    }
+                };
+                let out =
+                    match self
+                        .issue_tracker()
+                        .update(&ctx, &issue, &change, &command_id, confirmed)
+                    {
+                        Ok(out) => out,
+                        Err(e) => {
+                            // An unknown outcome keeps the claim for the tick to check; a refusal
+                            // gives the permit back.
+                            settle(if e.outcome_unknown {
+                                crate::intake::CloseOutcome::Unknown
+                            } else {
+                                crate::intake::CloseOutcome::Refused
+                            })?;
+                            return Err(port(e));
+                        }
+                    };
+                if permit {
+                    self.intake_close_settled(
+                        project_id,
+                        &issue,
+                        crate::intake::CloseOutcome::Closed,
+                    )?;
+                } else if closing {
+                    self.intake_mark_closed(project_id, &issue)?;
+                }
                 self.tool_event(
                     caller,
                     tool,
@@ -650,17 +779,6 @@ impl Workflows {
                 Ok(out)
             }
         }
-    }
-
-    /// Hook for rules that protect an issue from a direct update (see `intake`).
-    fn guard_issue_update(
-        &self,
-        project_id: &str,
-        issue: &IssueRef,
-        change: &IssueChange,
-    ) -> Result<()> {
-        let _ = (project_id, issue, change);
-        Ok(())
     }
 
     /// Metadata-only record of a completed tool call.

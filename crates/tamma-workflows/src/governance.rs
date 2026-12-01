@@ -45,6 +45,7 @@ pub const PROVISIONAL_ACTION_KEYS: &[&str] = &[
     "tool:wake.schedule",
     "tool:watch.list",
     "tool:watch.cancel",
+    "tool:issue.work",
 ];
 
 /// True when `key`'s shipped level is still provisional.
@@ -579,6 +580,14 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 true,
                 PROVISIONAL_ASK,
                 "Cancel one of this project's watchers or wake-ups.",
+            ),
+            d(
+                "tool:issue.work",
+                "issue-tracking",
+                "mutating",
+                true,
+                PROVISIONAL_ASK,
+                "Take on an issue: read it, give an up-front verdict and start work on it.",
             ),
         ];
         for k in DocumentTypeKey::ALL {
