@@ -15,7 +15,9 @@
   import Icon from "../../primitives/Icon.svelte";
   import AddProviderInstanceWizardSteps from "./AddProviderInstanceWizardSteps.svelte";
   import {
+    accountFolderErrorMessage,
     getProviderIdentityDraft,
+    normalFolderOwner,
     resolveWizardNavigation,
     updateProviderIdentityDraft,
     type ProviderIdentityDraft,
@@ -87,6 +89,9 @@
   const selectedMeta = $derived(agents.find((agent) => agent.driverKind === selectedDriver) ?? getDriverMeta(selectedDriver) ?? FEATURED_DRIVERS[0]!);
   const folderVariable = $derived(selectedMeta.profileEnvVar ?? providerSettingsStore.instances.find(i => i.driver === selectedDriver)?.profileEnvVar);
   const isolationUnavailable = $derived(selectedDriver.startsWith("acpRegistry:") && !folderVariable);
+  // Only one account per tool can use the tool's normal folder; the backend enforces this too.
+  const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, selectedDriver));
+  const onlyAccountTaken = $derived(isolationUnavailable && !!normalOwner);
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
     draft.instanceIdOverride !== null
@@ -121,6 +126,11 @@
     });
     accountHome = alreadyUsed && (!driver.startsWith("acpRegistry:") || !!folderVariable) ? "isolated" : "system";
   }
+
+  // Accounts can finish loading after the wizard opens; never leave a taken normal folder selected.
+  $effect(() => {
+    if (normalOwner && !isolationUnavailable && untrack(() => accountHome) === "system") accountHome = "isolated";
+  });
 
   function resetWizard(): void {
     step = 0;
@@ -265,7 +275,7 @@
       }
 
     } catch (e) {
-      error = toTransportError(e).message;
+      error = accountFolderErrorMessage(toTransportError(e), selectedMeta.shortLabel, providerSettingsStore.instances);
     } finally {
       creating = false;
     }
@@ -483,10 +493,14 @@
               </label>
             </div>
 
-            {#if isolationUnavailable}
+            {#if onlyAccountTaken && normalOwner}
+              <p class="text-xs text-muted" data-testid="normal-folder-in-use">
+                {i18n.t("provider.systemOnlyInUse", { tool: selectedMeta.shortLabel, name: normalOwner.displayName })}
+              </p>
+            {:else if isolationUnavailable}
               <p class="text-xs text-muted">{i18n.t("providers.unknownAccountFolder")}</p>
             {:else}
-              <AccountFolder bind:home={accountHome} custom={!!folderVariable} />
+              <AccountFolder bind:home={accountHome} custom={!!folderVariable} toolName={selectedMeta.shortLabel} normalInUse={normalOwner} />
             {/if}
 
             <!-- Identity -->
@@ -565,7 +579,7 @@
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            disabled={creating || daemonOffline || instanceIdError !== null || (typeof accountHome === "object" && !accountHome.custom.trim())}
+            disabled={creating || daemonOffline || instanceIdError !== null || onlyAccountTaken || (typeof accountHome === "object" && !accountHome.custom.trim())}
             data-testid="wizard-create-btn"
             onclick={() => void createInstance()}
           >

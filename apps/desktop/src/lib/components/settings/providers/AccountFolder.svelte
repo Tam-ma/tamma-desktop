@@ -4,7 +4,16 @@
   import { t } from "../../../i18n/i18n.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
 
-  let { home = $bindable<AccountHome>("system"), custom }: { home?: AccountHome; custom: boolean } = $props();
+  import type { FolderAccount } from "./AddProviderInstanceDialog.logic";
+
+  let { home = $bindable<AccountHome>("system"), custom, toolName = "", normalInUse = null }: {
+    home?: AccountHome;
+    custom: boolean;
+    /** Short tool name for messages, e.g. "Claude". */
+    toolName?: string;
+    /** Another account that already signs in through this tool's normal folder. */
+    normalInUse?: FolderAccount | null;
+  } = $props();
   let error = $state("");
   function selectMode(value: string) {
     error = "";
@@ -28,11 +37,22 @@
     {t("provider.folder")}
     <select class="field" value={typeof home === "string" ? home : "custom"}
       onchange={(e) => selectMode(e.currentTarget.value)}>
-      <option value="system">{t("provider.system")}</option>
+      {#if normalInUse}
+        <option value="system" disabled>{t("provider.systemInUse", { name: normalInUse.displayName })}</option>
+      {:else}
+        <option value="system">{t("provider.system")}</option>
+      {/if}
       <option value="isolated">{t("provider.isolated")}</option>
       {#if custom}<option value="custom">{t("provider.custom")}</option>{/if}
     </select>
   </label>
+  {#if normalInUse}
+    <p class="text-muted" data-testid="normal-folder-in-use">
+      {normalInUse.accountFolder
+        ? t("provider.systemInUseHint", { tool: toolName, name: normalInUse.displayName, folder: normalInUse.accountFolder })
+        : t("provider.systemInUseHintNoFolder", { tool: toolName, name: normalInUse.displayName })}
+    </p>
+  {/if}
   {#if typeof home === "object"}
     <div class="flex gap-2">
       <input class="field flex-1 font-mono" aria-label={t("provider.path")} value={home.custom}

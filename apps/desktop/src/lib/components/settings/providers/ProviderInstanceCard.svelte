@@ -22,7 +22,8 @@
     type ProviderDetection,
     type ProviderInstance,
   } from "./providerStatus";
-  import type { InstanceModelPrefs } from "./providerStore.svelte";
+  import { providerSettingsStore, type InstanceModelPrefs } from "./providerStore.svelte";
+  import { accountFolderErrorMessage, normalFolderOwner } from "./AddProviderInstanceDialog.logic";
 
   let {
     mode,
@@ -91,6 +92,7 @@
   const customModels = $derived(instance.customModels ?? modelPrefs.customModels);
   const meta = $derived(getDriverMeta(instance.driver));
   const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
+  const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, instance.driver, instance.instanceId));
   const statusKey = $derived(getProviderStatusKey(instance, detection));
   const summary = $derived(getProviderSummary(instance, detection));
   const versionLabel = $derived(getProviderVersionLabel(detection?.version));
@@ -114,7 +116,8 @@
     try {
       await onUpdateFolder?.(typeof folderDraft === "object" ? {custom: folderDraft.custom.trim()} : folderDraft);
     } catch (e) {
-      sectionError = toTransportError(e).message;
+      sectionError = accountFolderErrorMessage(toTransportError(e), meta?.shortLabel ?? instance.displayName,
+        providerSettingsStore.instances, "Something went wrong changing this account’s folder. Try again, or choose a different folder.");
     } finally {
       busy = null;
     }
@@ -426,7 +429,7 @@
         <p class="mb-3 text-xs text-muted">{t("providers.unknownAccountFolder")}</p>
       {:else if onUpdateFolder && meta}
         <div class="mb-3">
-          <AccountFolder bind:home={folderDraft} custom={!!folderVariable} />
+          <AccountFolder bind:home={folderDraft} custom={!!folderVariable} toolName={meta.shortLabel} normalInUse={normalOwner} />
           {#if JSON.stringify(folderDraft) !== JSON.stringify(instance.accountHome ?? "system")}
             <button type="button" class="btn btn-sm mt-2" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{t("provider.saveFolder")}</button>
           {/if}

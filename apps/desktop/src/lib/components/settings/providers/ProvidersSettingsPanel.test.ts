@@ -11,6 +11,7 @@ import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.sv
 interface FakeDaemonInstance {
   instance_id: string;
   account_home?: unknown;
+  account_folder?: string;
   driver: string;
   display_name: string;
   enabled: boolean;
@@ -25,6 +26,7 @@ interface FakeDaemonInstance {
 describe("ProvidersSettingsPanel", () => {
   let daemonInstances: FakeDaemonInstance[];
   let daemonCalls: Array<Record<string, unknown>>;
+  let registerFailure: unknown;
 
   beforeEach(() => {
     localStorage.clear();
@@ -34,6 +36,7 @@ describe("ProvidersSettingsPanel", () => {
 
     daemonInstances = [];
     daemonCalls = [];
+    registerFailure = null;
 
     daemon.connection = { ...daemon.connection, source: "tammad", phase: "connected" };
     daemon.state = {
@@ -81,6 +84,7 @@ describe("ProvidersSettingsPanel", () => {
         }
 
         case "provider_account_register": {
+          if (registerFailure) throw registerFailure;
           const created: FakeDaemonInstance = {
             instance_id: String(op["instance_id"]),
             account_home: op["account_home"],
@@ -267,6 +271,44 @@ describe("ProvidersSettingsPanel", () => {
     expect(daemonCalls).toContainEqual(expect.objectContaining({
       op: "provider_account_register", driver: "acpRegistry:kimi-code", account_home: {custom: "~/.kimi-work"},
     }));
+  });
+
+  it("steers a second Claude account away from the normal folder and explains folder conflicts plainly", async () => {
+    daemonInstances = [{
+      instance_id: "claude", driver: "claudeAgent", display_name: "Claude Code", account_home: "system",
+      account_folder: "~/.claude", enabled: true, accent_color: null, config: {}, models: [],
+      state: "active", config_generation: 1,
+    }];
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("provider-list-item-claude");
+    await userEvent.click(screen.getByTestId("add-provider-btn"));
+    const wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+
+    const folder = wizard.getByRole("combobox", {name: "Account folder"});
+    expect(folder).toHaveValue("isolated");
+    expect(within(folder).getByRole("option", {name: "Normal sign-in (used by Claude Code)"})).toBeDisabled();
+    expect(within(folder).getByRole("option", {name: "Use an existing folder…"})).toBeEnabled();
+    expect(wizard.getByTestId("normal-folder-in-use")).toHaveTextContent(
+      "Your other Claude account (Claude Code) already uses the normal Claude folder (~/.claude).");
+
+    // Picking a folder another account already uses: the backend refuses, the wizard explains.
+    registerFailure = {code: "DAEMON.CONFLICT", message: "Tamma reported an error -32010: Account folder already used by claude"};
+    await userEvent.selectOptions(folder, "custom");
+    await userEvent.type(wizard.getByRole("textbox", {name: "Folder path"}), "~/.claude");
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    const alert = await wizard.findByText(/already uses the normal Claude folder/, {selector: "[role=alert] span"});
+    expect(alert).toHaveTextContent(
+      "Your other Claude account (Claude Code) already uses the normal Claude folder (~/.claude). Choose 'Separate account' to sign in fresh, or pick another existing Claude folder.");
+    expect(wizard.queryByText(/-32010|Tamma reported/)).toBeNull();
+
+    // Any other raw failure falls back to plain English.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    registerFailure = {code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32603: internal: registry poisoned"};
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    expect(await wizard.findByText("Something went wrong adding this account. Try again, or choose a different folder.")).toBeInTheDocument();
+    expect(wizard.queryByText(/-32603|registry poisoned/)).toBeNull();
+    expect(warn).toHaveBeenCalled();
   });
 
   it("adds multiple instances of the same CLI driver via the 3-step wizard and persists locally", async () => {
