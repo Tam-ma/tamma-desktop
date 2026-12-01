@@ -104,6 +104,20 @@ async fn all_events(c: &mut Client) -> String {
     out
 }
 
+/// Waits until the journal contains `needle`. Workflow events reach the store from the
+/// outbox only after their transaction commits, so a terminal `workflow.status` can be
+/// read a moment before the event that explains it lands: sampling the journal once races
+/// that flush.
+async fn wait_for_events(c: &mut Client, needle: &str) {
+    tokio::time::timeout(WAIT, async {
+        while !all_events(c).await.contains(needle) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("`{needle}` never reached the event store"));
+}
+
 fn start_params(wait: bool) -> Value {
     json!({
         "workflow_id": "feature.v1",
@@ -821,15 +835,7 @@ async fn cloud_terminal_auth_error_reaches_dock() {
     let q = approved(&mut c, &p).await;
     let s = terminal(&mut c, q).await;
     assert_eq!(s["escalation"]["code"], "TAMMA_AI.UNAUTHORIZED", "{s}");
-    // The workflow row commits before the event outbox reaches the desktop replay stream.
-    tokio::time::timeout(WAIT, async {
-        while !all_events(&mut c).await.contains("TAMMA_AI.UNAUTHORIZED") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the authorization failure should reach the dock");
-
+    wait_for_events(&mut c, "TAMMA_AI.UNAUTHORIZED").await;
     d.shutdown().await;
 }
 
