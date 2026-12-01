@@ -14,9 +14,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::auth_flow::SeatAuth;
@@ -136,6 +137,8 @@ pub struct RemoteWorkflowBrain {
     device: Arc<DeviceIdentity>,
     bearer: Option<Bearer>,
     store: Arc<crate::store::BrainStore>,
+    /// Seat requests made with this view go out only as this seat (a GitHub App seat key).
+    pinned_seat: Option<String>,
 }
 
 impl std::fmt::Debug for RemoteWorkflowBrain {
@@ -163,6 +166,7 @@ impl RemoteWorkflowBrain {
             device,
             store,
             bearer: bearer.map(|b| Bearer::Static(Arc::new(b))),
+            pinned_seat: None,
         }
     }
 
@@ -181,7 +185,22 @@ impl RemoteWorkflowBrain {
             device,
             store,
             bearer: Some(Bearer::Managed(auth)),
+            pinned_seat: None,
         }
+    }
+
+    /// This view, sending seat requests only as the seat with key `seat` (see
+    /// [`crate::github_app::seat_key`]): any other bearer fails the request with `Cancelled`
+    /// before it is sent.
+    pub(crate) fn pinned_to(mut self, seat: String) -> Self {
+        self.pinned_seat = Some(seat);
+        self
+    }
+
+    fn seat_is_pinned_one(&self, bearer: &str) -> bool {
+        self.pinned_seat.as_deref().is_none_or(|p| {
+            crate::github_app::seat_key(&self.base_url, bearer).as_deref() == Some(p)
+        })
     }
 
     fn require_consent(&self) -> BrainResult<()> {
@@ -365,6 +384,117 @@ impl RemoteWorkflowBrain {
         if status.is_success() {
             return serde_json::from_slice(&bytes)
                 .map_err(|e| BrainClientError::Protocol(format!("{path}: {e}")));
+        }
+        Err(api_error(status.as_u16(), &bytes))
+    }
+}
+
+/// A seat request other than the v1 `POST`s: any method, an optional query string and an
+/// optional JSON body. The DPoP proof covers the method and the path without the query, as
+/// the gateway expects. `timeout` overrides the client's per-request limit (long-polls).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeatRequest<'a> {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub query: &'a str,
+    pub timeout: Option<Duration>,
+}
+
+impl RemoteWorkflowBrain {
+    /// Sends one seat request and decodes the JSON answer. A `401` is retried once after a
+    /// silent seat refresh, exactly like [`Self::post`]. Neither the bearer nor the proof is
+    /// ever logged.
+    pub(crate) async fn seat_json<Resp: DeserializeOwned>(
+        &self,
+        req: SeatRequest<'_>,
+        body: Option<&Value>,
+    ) -> BrainResult<Resp> {
+        self.require_consent()?;
+        let bearer = self.bearer().await?;
+        if !self.seat_is_pinned_one(&bearer) {
+            return Err(BrainClientError::Cancelled);
+        }
+        let payload = match body {
+            Some(b) => {
+                Some(serde_json::to_vec(b).map_err(|e| BrainClientError::Invalid(e.to_string()))?)
+            }
+            None => None,
+        };
+        match self.seat_once(req, payload.as_deref(), &bearer).await {
+            Err(e) if e.is_unauthorized() => {
+                let Some(Bearer::Managed(auth)) = &self.bearer else {
+                    return Err(e);
+                };
+                match auth.after_unauthorized(bearer.as_str()).await {
+                    // The request was made for one seat (an events request carries that
+                    // seat's cursor): it is never sent again as another seat.
+                    Ok(Some(fresh))
+                        if !self.seat_is_pinned_one(&fresh)
+                            || crate::github_app::seat_key(&self.base_url, &bearer)
+                                != crate::github_app::seat_key(&self.base_url, &fresh) =>
+                    {
+                        Err(BrainClientError::Cancelled)
+                    }
+                    Ok(Some(fresh)) => self.seat_once(req, payload.as_deref(), &fresh).await,
+                    Ok(None) => Err(e),
+                    Err(BrainClientError::Cancelled) => Err(BrainClientError::Cancelled),
+                    Err(re) => {
+                        tracing::debug!(code = %re.stable_code(), "seat refresh after 401 failed");
+                        Err(e)
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn seat_once<Resp: DeserializeOwned>(
+        &self,
+        req: SeatRequest<'_>,
+        payload: Option<&[u8]>,
+        bearer: &Zeroizing<String>,
+    ) -> BrainResult<Resp> {
+        let proof = self
+            .device
+            .sign_dpop(req.method, req.path, bearer.as_str(), now_ms(), None)?;
+        let auth_line = zeroize::Zeroizing::new(["Bearer ", bearer.as_str()].concat());
+        let mut auth = HeaderValue::from_str(auth_line.as_str()).map_err(|_| {
+            BrainClientError::Invalid("seat sign-in value is not a valid header".into())
+        })?;
+        auth.set_sensitive(true);
+        let mut dpop = HeaderValue::from_str(&proof)
+            .map_err(|_| BrainClientError::Protocol("proof is not a valid header".into()))?;
+        dpop.set_sensitive(true);
+        let method = reqwest::Method::from_bytes(req.method.as_bytes())
+            .map_err(|_| BrainClientError::Invalid("unsupported method".into()))?;
+        let mut url = format!("{}{}", self.base_url, req.path);
+        if !req.query.is_empty() {
+            url.push('?');
+            url.push_str(req.query);
+        }
+        let mut builder = self
+            .http
+            .request(method, url)
+            .header(AUTHORIZATION, auth)
+            .header(DPOP_HEADER, dpop)
+            .header(ACCEPT, HeaderValue::from_static("application/json"));
+        if let Some(t) = req.timeout {
+            builder = builder.timeout(t);
+        }
+        if let Some(p) = payload {
+            builder = builder
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(p.to_vec());
+        }
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        let status = resp.status();
+        let bytes = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
+        if status.is_success() {
+            return serde_json::from_slice(&bytes)
+                .map_err(|e| BrainClientError::Protocol(format!("{}: {e}", req.path)));
         }
         Err(api_error(status.as_u16(), &bytes))
     }

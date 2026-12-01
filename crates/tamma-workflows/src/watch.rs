@@ -470,6 +470,45 @@ impl Workflows {
         })
     }
 
+    /// GitHub reported a change in `project_id`'s repository (the event type only, never its
+    /// content): the project's GitHub issue watchers look again on the next tick instead of
+    /// waiting out their interval. What they find, and whether that wakes Tamma or takes on an
+    /// issue, still follows each watcher's own rules. Returns how many watchers were moved up.
+    pub fn github_nudge(&self, project_id: &str) -> Result<usize> {
+        stable_id("project_id", project_id)?;
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let rows: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT watch_id, spec FROM watchers
+                     WHERE project_id = ?1 AND state = 'active' AND kind = 'alert'",
+                )?;
+                let rows = stmt
+                    .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                rows
+            };
+            let mut moved = 0;
+            for (watch_id, spec) in rows {
+                let Ok(WatchSpec::Alert { query, .. }) = serde_json::from_str::<WatchSpec>(&spec)
+                else {
+                    continue;
+                };
+                if query.source != crate::issues::AlertSource::Issues
+                    || query.tracker == Some(crate::issues::Tracker::Linear)
+                {
+                    continue;
+                }
+                moved += tx.execute(
+                    "UPDATE watchers SET next_at_ms = ?2
+                     WHERE watch_id = ?1 AND (next_at_ms IS NULL OR next_at_ms > ?2)",
+                    params![watch_id, now_ms],
+                )?;
+            }
+            Ok(moved)
+        })
+    }
+
     /// Evaluates every active watcher once. Fires wake only the watcher's own project.
     pub fn watch_tick(&self) -> Result<Value> {
         let now_ms = self.now_ms();

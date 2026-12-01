@@ -78,7 +78,7 @@ pub(crate) fn load(conn: &Connection, account_id: &str) -> Result<Option<Account
         .optional()?)
 }
 
-fn active(conn: &Connection) -> Result<Vec<Account>> {
+pub(super) fn active(conn: &Connection) -> Result<Vec<Account>> {
     let mut stmt = conn.prepare_cached(&format!(
         "{SELECT} WHERE status = 'active' ORDER BY account_id"
     ))?;

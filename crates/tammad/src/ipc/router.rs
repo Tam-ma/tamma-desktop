@@ -121,6 +121,8 @@ pub struct ServerState {
     extra_agent_pids: Mutex<std::collections::HashSet<u32>>,
     /// Tamma AI remote workflow Brain client (Wave 14C); `None` if its state failed to open.
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
+    /// The Tamma Desktop GitHub App (connect, repo bindings, updates); `None` without Brain state.
+    pub github: Option<Arc<tamma_brain_client::GithubApp>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     instance_id: uuid::Uuid,
@@ -169,6 +171,7 @@ impl ServerState {
             agent_pids,
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
+            github: None,
             turns,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),

@@ -511,19 +511,27 @@ impl SeatAuth {
 
     /// The current seat value, refreshed first when it expires within a minute. A failed
     /// refresh falls back to the current value while it is still valid.
+    /// A request asks for one seat: if, while it waited for another refresh, the stored session
+    /// became another seat, it fails (`Cancelled`) instead of going out as that seat.
     pub async fn bearer(&self) -> BrainResult<Zeroizing<String>> {
         let s = self.load()?;
         if !s.needs_refresh(now_ms()) || !self.can_refresh(&s) {
             return Ok(s.seat_jwt);
         }
+        let expected = crate::github_app::seat_key(&s.brain_origin, &s.seat_jwt);
         let _guard = self.refresh_lock.lock().await;
         // Another request may have rotated it while we waited.
         let s = self.load()?;
+        if crate::github_app::seat_key(&s.brain_origin, &s.seat_jwt) != expected {
+            return Err(BrainClientError::Cancelled);
+        }
         if !s.needs_refresh(now_ms()) || !self.can_refresh(&s) {
             return Ok(s.seat_jwt);
         }
         match self.refresh(&s).await {
             Ok(fresh) => Ok(fresh),
+            // Refreshed into another seat: this request belonged to the old one.
+            Err(BrainClientError::Cancelled) => Err(BrainClientError::Cancelled),
             Err(e) if s.expired(now_ms()) => Err(e),
             Err(e) => {
                 tracing::debug!(code = %e.stable_code(), "seat refresh failed; using current value");
@@ -541,6 +549,12 @@ impl SeatAuth {
         let _guard = self.refresh_lock.lock().await;
         let s = self.load()?;
         if s.seat_jwt.as_str() != rejected {
+            // Rotated meanwhile; if into another seat, this request doesn't go out as it.
+            if crate::github_app::seat_key(&s.brain_origin, rejected)
+                != crate::github_app::seat_key(&s.brain_origin, &s.seat_jwt)
+            {
+                return Err(BrainClientError::Cancelled);
+            }
             return Ok(Some(s.seat_jwt));
         }
         if !self.can_refresh(&s) {
@@ -562,6 +576,8 @@ impl SeatAuth {
                     if let Ok(next_device) = self.device.rotate() {
                         let _ = self.session.clear();
                         let _ = self.store.set_device_registered(false);
+                        // The device was revoked: GitHub updates of this seat stop.
+                        let _ = self.store.gh_reset();
                         tracing::info!(
                             old_device_id = %device.device_id(),
                             new_device_id = %next_device.device_id(),
@@ -595,9 +611,20 @@ impl SeatAuth {
             tamma_ai_enabled: Some(r.tamma_ai_enabled),
             email,
         };
+        let changed = crate::github_app::seat_changed(Some(s), &s.brain_origin, &next.seat_jwt);
+        if changed {
+            // The refreshed value is another seat: forget the old seat's GitHub state first,
+            // so nothing of it is ever used with the new seat.
+            self.store.gh_reset()?;
+        }
         self.session.save_session(&next)?;
         self.store.set_seat_tier(r.seat_tier)?;
         tracing::info!(seat_tier = r.seat_tier.as_str(), "tamma ai seat refreshed");
+        if changed {
+            // The request that asked for this refresh was made for the old seat (an events
+            // request carries its cursor): it fails instead of being sent again as the new one.
+            return Err(BrainClientError::Cancelled);
+        }
         Ok(next.seat_jwt.clone())
     }
 }
@@ -890,6 +917,13 @@ impl LoginFlow {
                 Err(_) => tracing::warn!("ignoring an invalid brain_url from the identity portal"),
             }
         }
+        // Signing in as another seat, or at another gateway, forgets the previous seat's GitHub
+        // updates (installation, bindings and its event cursor).
+        let previous = self.session.load_any().ok().flatten();
+        if crate::github_app::seat_changed(previous.as_ref(), &brain_origin, &seat_value) {
+            self.store.gh_reset()?;
+        }
+        drop(previous);
         {
             let _guard = self.refresh_lock.lock().await;
             self.session.save_session(&SeatSession {
@@ -996,6 +1030,63 @@ impl LoginFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_bearer_waiting_for_a_refresh_never_returns_another_seats_value() {
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let identity =
+            DeviceIdentity::load_or_create(dir.path()).unwrap_or_else(|_| unreachable!());
+        let device = DeviceSlot::new(dir.path().to_path_buf(), Arc::new(identity));
+        let session = SessionStore::new(dir.path());
+        let store = Arc::new(BrainStore::open_in_memory().unwrap_or_else(|_| unreachable!()));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (origin, portal) = ("https://brain.example", "https://portal.example");
+        let save = |sub: &str| {
+            let claims = serde_json::json!({"tid": "t1", "sub": sub});
+            let seat = [
+                "h.",
+                &crate::device::b64e(claims.to_string().as_bytes()),
+                ".s",
+            ]
+            .concat();
+            session
+                .save_session(&SeatSession {
+                    brain_origin: origin.into(),
+                    auth_origin: Some(portal.into()),
+                    seat_jwt: Zeroizing::new(seat),
+                    refresh_token: Some(Zeroizing::new(format!(
+                        "rt-{}",
+                        uuid::Uuid::new_v4().simple()
+                    ))),
+                    // Due for a refresh, so the request queues on the refresh lock.
+                    expires_at_ms: Some(now_ms() + 1_000),
+                    seat_tier: Some(SeatTier::Pro),
+                    tamma_ai_enabled: Some(true),
+                    email: None,
+                })
+                .is_ok()
+        };
+        assert!(save("seat-a"));
+        let auth = SeatAuth::new(
+            session.clone(),
+            origin.into(),
+            Some(DeviceAuthClient::new(reqwest::Client::new(), portal.into())),
+            device,
+            store,
+            lock.clone(),
+        );
+        let held = lock.lock().await;
+        let waiting = tokio::spawn(async move { auth.bearer().await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Another request refreshed into seat B while A's request waited.
+        assert!(save("seat-b"));
+        drop(held);
+        let got = waiting.await.ok();
+        assert!(
+            matches!(got, Some(Err(BrainClientError::Cancelled))),
+            "A's request must fail, not carry B's value"
+        );
+    }
 
     #[test]
     fn verification_links_must_be_tls_and_free_of_secrets() {

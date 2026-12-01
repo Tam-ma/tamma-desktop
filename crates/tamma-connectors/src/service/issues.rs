@@ -90,6 +90,18 @@ struct IssueSearchParams {
     team_id: Option<String>,
 }
 
+/// `tracker.github.repo_id`: a repository named `owner/name`, read with the project's
+/// GitHub account.
+#[derive(Debug, Deserialize)]
+struct RepoIdParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    /// The remote's host (`github.com` unless a GitHub Enterprise server).
+    #[serde(default)]
+    host: Option<String>,
+}
+
 /// Which tracker a request addresses.
 enum Target {
     Github { repo: String, number: u64 },
@@ -415,6 +427,99 @@ impl Connectors {
                 Ok((response, commit))
             },
         )
+    }
+
+    /// `tracker.github.repo_id`: the repository's numeric id (stable across renames), read
+    /// with the user's own GitHub sign-in. Only the id is returned.
+    pub(super) fn github_repo_id(&self, raw: Value) -> Result<Value> {
+        let p: RepoIdParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        let host = p
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or("github.com")
+            .to_ascii_lowercase();
+        validate_remote_id("host", &host)?;
+        let owner = p.repo.split('/').next().unwrap_or_default().to_owned();
+        let account = self.github_account_for(&p.sel, &host, &owner)?;
+        let repo = p.repo;
+        let v = self.with_api(&account, None, |api| {
+            api.json("GET", &format!("/repos/{repo}"), None)
+        })?;
+        let id = v["id"]
+            .as_u64()
+            .ok_or_else(|| ConnectorError::invalid("GitHub did not return a repository id"))?;
+        Ok(json!({"repo_id": id}))
+    }
+
+    /// The GitHub account for a repository on `host` owned by `owner`, chosen among GitHub
+    /// accounts on that host only (a GitLab or Gitea account never makes it ambiguous): the
+    /// project's binding, then a binding for the owner's org, then the only such account.
+    fn github_account_for(&self, sel: &Sel, host: &str, owner: &str) -> Result<Account> {
+        let fits = |a: &Account| {
+            a.kind == ConnectorKind::Github
+                && a.status == "active"
+                && a.host.eq_ignore_ascii_case(host)
+        };
+        if let Some(id) = &sel.account_id {
+            let a = self.require_account(id)?;
+            require_github(&a)?;
+            if !fits(&a) {
+                return Err(ConnectorError::invalid(format!(
+                    "account `{id}` is not a GitHub account on {host}"
+                )));
+            }
+            return Ok(a);
+        }
+        let scopes = [("project", sel.project_id.as_deref()), ("org", Some(owner))];
+        let bound: Vec<String> = self.read(|c| {
+            let mut out = Vec::new();
+            for (kind, scope) in scopes {
+                let Some(scope) = scope else { continue };
+                let mut stmt = c.prepare_cached(
+                    "SELECT account_id FROM project_bindings
+                     WHERE scope_kind = ?1 AND scope_id = ?2 COLLATE NOCASE
+                       AND purpose IN ('forge', 'github_projects')
+                     ORDER BY purpose",
+                )?;
+                let ids = stmt
+                    .query_map(rusqlite::params![kind, scope], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                out.extend(ids);
+            }
+            Ok(out)
+        })?;
+        for id in bound {
+            if let Ok(a) = self.require_account(&id) {
+                if fits(&a) {
+                    return Ok(a);
+                }
+            }
+        }
+        let candidates: Vec<Account> = self
+            .read(super::accounts::active)?
+            .into_iter()
+            .filter(|a| fits(a))
+            .collect();
+        match candidates.len() {
+            1 => candidates
+                .into_iter()
+                .next()
+                .ok_or_else(|| ConnectorError::internal("empty")),
+            0 => Err(ConnectorError::coded(
+                tamma_core::ErrorCode::NotFound,
+                crate::error::codes::ACCOUNT_NOT_FOUND,
+                format!("no GitHub account is connected for {host}"),
+            )),
+            _ => Err(ConnectorError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                crate::error::codes::ACCOUNT_AMBIGUOUS,
+                format!("several GitHub accounts on {host} could read `{owner}`; bind one to the project or org"),
+            )
+            .with_detail(json!({"candidates": candidates.iter().map(|a| a.account_id.clone()).collect::<Vec<_>>()}))),
+        }
     }
 
     pub(super) fn issue_search(&self, raw: Value) -> Result<Value> {

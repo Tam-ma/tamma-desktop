@@ -11,6 +11,10 @@
 //! | `brain.device.register` / `revoke` | Device-bound DPoP key enrolment and revocation |
 //! | `brain.run.start` | Server-side `workflow_id` + issue context only (no custom workflows) |
 //! | `brain.run.status` / `list` / `cancel` | Opaque run metadata (never directive content) |
+//! | `brain.github.status` | Tamma Desktop GitHub App: connected, bound repos, last update, problem |
+//! | `brain.github.connect.start` / `status` / `cancel` | Browser install; the ticket comes back to a loopback port |
+//! | `brain.github.connect.code` | `{ code }` — the code GitHub's page shows when no port could be opened |
+//! | `brain.github.disconnect` / `sync` | Unbind and forget / re-check bindings now |
 //!
 //! Free mode (Tamma AI OFF, the default) never reaches the Brain: every Brain method fails
 //! locally with `ENTITLEMENT.TAMMA_AI_REQUIRED`. Only the explicit, user-initiated sign-in /
@@ -69,6 +73,9 @@ pub(crate) async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    if method.starts_with("brain.github.") {
+        return github(state, method, raw).await;
+    }
     let brain = brain_of(state)?;
     let r = match method {
         "brain.status" => {
@@ -149,3 +156,60 @@ pub(crate) async fn dispatch(
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeParams {
+    code: String,
+}
+
+/// `brain.github.*`: the Tamma Desktop GitHub App. Answers never carry a ticket or token.
+async fn github(
+    state: &Arc<ServerState>,
+    method: &str,
+    raw: Option<Value>,
+) -> Result<Value, RpcError> {
+    let app = state.github.clone().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Internal,
+            "GitHub updates are unavailable: Tamma AI state failed to open at start-up",
+        )
+        .with_data(json!({"code": "BRAIN.UNAVAILABLE"}))
+    })?;
+    let r = match method {
+        "brain.github.status" | "brain.github.connect.status" => {
+            params::<Empty>(raw)?;
+            app.status()
+        }
+        "brain.github.connect.start" => {
+            params::<Empty>(raw)?;
+            app.connect_start().await.and_then(|_| app.status())
+        }
+        "brain.github.connect.code" => {
+            let p: CodeParams = params(raw)?;
+            if p.code.len() > 64 {
+                return Err(RpcError::new(ErrorCode::InvalidParams, "code is too long"));
+            }
+            app.connect_code(&p.code).await.and_then(|_| app.status())
+        }
+        "brain.github.connect.cancel" => {
+            params::<Empty>(raw)?;
+            app.connect_cancel()
+        }
+        "brain.github.disconnect" => {
+            params::<Empty>(raw)?;
+            app.disconnect().await
+        }
+        "brain.github.sync" => {
+            params::<Empty>(raw)?;
+            app.sync_now()
+        }
+        other => {
+            return Err(RpcError::new(
+                ErrorCode::MethodNotFound,
+                format!("unknown method `{other}`"),
+            ))
+        }
+    };
+    r.map_err(rpc_error)
+}

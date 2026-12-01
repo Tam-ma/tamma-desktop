@@ -323,6 +323,14 @@ impl BrainService {
         matches!(self.current_session(), Ok(Some(_)))
     }
 
+    /// The key the current seat's GitHub App state is stored under (see
+    /// [`crate::github_app::seat_key`]), or `None` when signed out or the seat does not name
+    /// a tenant and seat id.
+    pub fn github_seat_key(&self) -> Option<String> {
+        let session = self.current_session().ok().flatten()?;
+        crate::github_app::seat_key(&session.brain_origin, &session.seat_jwt)
+    }
+
     /// Stable account identity (`sub` or `user_id`) for the currently signed-in session, if any.
     /// Email-only sessions without a stable subject return `None` so peer verification fails closed.
     /// Never returns tokens.
@@ -426,12 +434,19 @@ impl BrainService {
                 self.store.set_device_registered(false)?;
                 self.store.set_seat_tier(SeatTier::Free)?;
                 self.store.set_url(&normalized)?;
+                // GitHub updates (cursor, installation, bindings) belong to the old seat.
+                self.store.gh_reset()?;
             }
         }
         if let Some(enabled) = p.tamma_ai_enabled {
+            let was = self.store.settings()?.tamma_ai_enabled;
             self.store.set_enabled(enabled)?;
             if !enabled {
                 self.cancel_all();
+                // Tamma AI off: GitHub updates stop at once (no request stays held).
+                if was {
+                    self.store.gh_reset()?;
+                }
             }
         }
         self.status()
@@ -447,7 +462,7 @@ impl BrainService {
 
     /// A Brain client whose bearer is the stored session, refreshed silently near expiry and
     /// once after a `401`.
-    fn client(&self) -> BrainResult<RemoteWorkflowBrain> {
+    pub(crate) fn client(&self) -> BrainResult<RemoteWorkflowBrain> {
         let (url, _) = self.brain_url()?;
         if self.current_session()?.is_none() {
             return Err(BrainClientError::NotSignedIn);
@@ -638,6 +653,9 @@ impl BrainService {
         drop(guard);
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
+        // GitHub updates belong to the seat that connected them (its cursor would acknowledge
+        // another seat's events).
+        self.store.gh_reset()?;
         let mut v = self.status()?;
         v["signed_out"] = json!(existed);
         v["revoked"] = json!(revoked);
@@ -647,13 +665,20 @@ impl BrainService {
     /// `brain.auth.set_session`. Stores the bearer `0600`; returns status only.
     pub async fn set_session(&self, p: SetSessionParams) -> BrainResult<Value> {
         let (origin, _) = self.brain_url()?;
+        let previous = self.session.load_any()?;
+        // Another seat: its GitHub state is forgotten before the new session is saved.
+        if crate::github_app::seat_changed(previous.as_ref(), &origin, &p.seat_jwt) {
+            self.store.gh_reset()?;
+        }
+        drop(previous);
         self.session.save(&origin, &p.seat_jwt)?;
         let tier = p
             .seat_tier
             .or_else(|| unverified_seat_tier(&p.seat_jwt))
             .unwrap_or_default();
         self.store.set_seat_tier(tier)?;
-        // A new session may belong to another seat: registration must be re-proven.
+        // A new session may belong to another seat: registration must be re-proven, and
+        // GitHub updates connected by another seat are forgotten.
         self.store.set_device_registered(false)?;
         let auto = p.auto_register_device.unwrap_or(false);
         drop(p);
@@ -676,6 +701,7 @@ impl BrainService {
         let existed = self.session.clear()?;
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
+        self.store.gh_reset()?;
         let mut v = self.status()?;
         v["cleared"] = json!(existed);
         Ok(v)
@@ -722,6 +748,8 @@ impl BrainService {
         if own {
             self.cancel_all();
             self.store.set_device_registered(false)?;
+            // This computer can no longer use the seat: its GitHub updates stop.
+            self.store.gh_reset()?;
         }
         Ok(json!({"device_id": target, "revoked": resp.revoked, "this_device": own}))
     }

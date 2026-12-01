@@ -635,6 +635,25 @@ pub fn unverified_seat_subject(bearer: &str) -> Option<String> {
     None
 }
 
+/// The **unverified** `(tid, sub)` pair (tenant and seat ids) of a compact JWT: the identity
+/// the gateway keys GitHub App state by. `None` unless both are present, non-empty and plain.
+pub fn unverified_seat_identity(bearer: &str) -> Option<(String, String)> {
+    let payload = bearer.split('.').nth(1)?;
+    if payload.len() > MAX_BEARER_CHARS {
+        return None;
+    }
+    let bytes = Zeroizing::new(b64d(payload)?);
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let field = |key: &str| {
+        v.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    Some((field("tid")?, field("sub")?))
+}
+
 pub(crate) fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)

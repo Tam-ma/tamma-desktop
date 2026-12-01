@@ -101,6 +101,29 @@ struct State {
     receipts: Vec<Value>,
     request_bodies: Vec<Value>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
+    gh: GhMock,
+}
+
+/// The GitHub App routes' state (see [`MockBrain::github_ticket`] and friends).
+#[derive(Debug, Default)]
+struct GhMock {
+    /// Installations linked to the tenant.
+    linked: Vec<u64>,
+    /// Repositories each installation may bind.
+    repos: HashMap<u64, Vec<u64>>,
+    /// One-time tickets waiting for confirmation.
+    pending: HashMap<String, (u64, Vec<u64>)>,
+    /// `port` of each `/install` call (`None` without one).
+    install_ports: Vec<Option<u16>>,
+    bindings: HashSet<(u64, u64)>,
+    queue: VecDeque<Value>,
+    next_seq: u64,
+    /// A gap is reported until a cursor at or past this seq acknowledges it.
+    gap_through: Option<u64>,
+    /// The cursor each `GET /v2/events` acknowledged.
+    acks: Vec<u64>,
+    /// Routes answered only after this many milliseconds.
+    delays: HashMap<String, u64>,
 }
 
 /// Running mock server.
@@ -237,6 +260,82 @@ impl MockBrain {
     pub fn stop(&self) {
         self.stop.cancel();
     }
+
+    fn gh<T>(&self, f: impl FnOnce(&mut GhMock) -> T) -> T {
+        let mut st = self.state.lock().expect("mock state");
+        f(&mut st.gh)
+    }
+
+    /// Lets `installation_id` bind `repo_ids` (as if the app were installed on them).
+    pub fn github_allow(&self, installation_id: u64, repo_ids: &[u64]) {
+        self.gh(|g| {
+            g.repos.insert(installation_id, repo_ids.to_vec());
+        });
+    }
+
+    /// Links `installation_id` to the tenant (as if another seat had connected it).
+    pub fn github_link(&self, installation_id: u64) {
+        self.gh(|g| g.linked.push(installation_id));
+    }
+
+    /// Simulates the GitHub callback: a verified install waiting behind a one-time ticket.
+    pub fn github_ticket(&self, installation_id: u64, repo_ids: &[u64]) -> String {
+        let n = self.gh(|g| g.pending.len() + 1);
+        let ticket = format!("TKT{n:02}-ABCDE");
+        self.gh(|g| {
+            g.repos.insert(installation_id, repo_ids.to_vec());
+            g.pending
+                .insert(ticket.clone(), (installation_id, repo_ids.to_vec()));
+        });
+        ticket
+    }
+
+    /// The `port` of every `/install` call so far.
+    pub fn github_install_ports(&self) -> Vec<Option<u16>> {
+        self.gh(|g| g.install_ports.clone())
+    }
+
+    /// Current `(installation_id, repo_id)` bindings.
+    pub fn github_bindings(&self) -> Vec<(u64, u64)> {
+        let mut v: Vec<_> = self.gh(|g| g.bindings.iter().copied().collect());
+        v.sort_unstable();
+        v
+    }
+
+    /// Queues an event (its `seq` is assigned here) and returns the seq.
+    pub fn github_push(&self, mut event: Value) -> u64 {
+        self.gh(|g| {
+            g.next_seq += 1;
+            event["seq"] = json!(g.next_seq.to_string());
+            g.queue.push_back(event);
+            g.next_seq
+        })
+    }
+
+    /// Drops every queued event and reports a gap (queue overflow).
+    pub fn github_drop_queue(&self) {
+        self.gh(|g| {
+            g.queue.clear();
+            g.gap_through = Some(g.next_seq);
+        });
+    }
+
+    /// Answers `path` (without its query) only after `ms` milliseconds.
+    pub fn github_delay(&self, path: &str, ms: u64) {
+        self.gh(|g| {
+            g.delays.insert(path.to_owned(), ms);
+        });
+    }
+
+    /// Events still waiting (not acknowledged).
+    pub fn github_queue_len(&self) -> usize {
+        self.gh(|g| g.queue.len())
+    }
+
+    /// The cursor each events request acknowledged, in order.
+    pub fn github_acks(&self) -> Vec<u64> {
+        self.gh(|g| g.acks.clone())
+    }
 }
 
 impl Drop for MockBrain {
@@ -308,7 +407,30 @@ async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
     let Some(req) = read_request(&mut stream).await? else {
         return Ok(());
     };
-    let (status, body) = handle(&ctx, &req);
+    let delay = ctx.state.lock().ok().and_then(|s| {
+        s.gh.delays
+            .get(req.path.split('?').next().unwrap_or_default())
+            .copied()
+    });
+    if let Some(ms) = delay {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+    let (mut status, mut body) = handle(&ctx, &req);
+    if status == 200 && req.method == "GET" && req.path.starts_with("/v2/events") {
+        // Long-poll: hold until something is queued or `wait` runs out.
+        let wait = query_u64(&req.path, "wait").unwrap_or(30).min(55);
+        let cursor = query_u64(&req.path, "cursor").unwrap_or(0);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+        while body["events"].as_array().is_some_and(Vec::is_empty)
+            && body["gap"] != json!(true)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Ok(mut st) = ctx.state.lock() {
+                (status, body) = gh_read(&mut st.gh, cursor, false);
+            }
+        }
+    }
     if let Ok(mut s) = ctx.state.lock() {
         s.seen.push(Seen {
             method: req.method.clone(),
@@ -332,6 +454,9 @@ fn err(status: u16, code: ErrorCode, message: &str) -> (u16, Value) {
 fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     if req.method == "GET" && req.path == "/healthz" {
         return (200, json!({"status": "ok"}));
+    }
+    if req.path.starts_with("/v2/") {
+        return gh_handle(ctx, req);
     }
     if req.method != "POST" {
         return err(404, ErrorCode::NotFound, "route");
@@ -371,7 +496,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     } else {
         None
     };
-    let claims = match verify_proof(&mut st, &proof, &req.path, &bearer, register_key) {
+    let claims = match verify_proof(&mut st, &proof, "POST", &req.path, &bearer, register_key) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -420,6 +545,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
 fn verify_proof(
     st: &mut State,
     proof: &str,
+    method: &str,
     path: &str,
     bearer: &str,
     register_key: Option<VerifyingKey>,
@@ -433,7 +559,7 @@ fn verify_proof(
         .try_into()
         .map_err(|_| bad())?;
     if !(16..=128).contains(&claims.jti.len())
-        || claims.htm != "POST"
+        || claims.htm != method
         || claims.htu != path
         || claims.ath != access_hash(bearer)
     {
@@ -465,6 +591,152 @@ fn verify_proof(
         return Err(err(403, ErrorCode::ReplayDetected, "replay"));
     }
     Ok(claims)
+}
+
+fn query_u64(target: &str, key: &str) -> Option<u64> {
+    let (_, query) = target.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+        .and_then(|v| v.parse().ok())
+}
+
+/// The GitHub App routes, strict like the gateway: seat bearer, a DPoP proof over the method
+/// and the path without its query, and ids-only bodies.
+fn gh_handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
+    let Ok(mut st) = ctx.state.lock() else {
+        return err(500, ErrorCode::Internal, "poisoned");
+    };
+    let path = req.path.split('?').next().unwrap_or_default().to_owned();
+    if let Some(i) = st.injected.iter().position(|(p, _, _)| *p == path) {
+        if let Some((_, status, code)) = st.injected.remove(i) {
+            return err(status, code, "injected");
+        }
+    }
+    let auth = req
+        .headers
+        .get("authorization")
+        .cloned()
+        .unwrap_or_default();
+    let bearer = match auth.strip_prefix("Bearer ") {
+        Some(b) if ctx.ledger.accepts(b) => b.to_owned(),
+        _ => return err(401, ErrorCode::Unauthorized, "invalid bearer"),
+    };
+    let proof = req.headers.get(DPOP_HEADER).cloned().unwrap_or_default();
+    if let Err(e) = verify_proof(&mut st, &proof, &req.method, &path, &bearer, None) {
+        return e;
+    }
+    let body: Value = if req.method == "POST" {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return err(400, ErrorCode::BadRequest, "malformed json"),
+        }
+    } else {
+        Value::Null
+    };
+    if req.method == "POST" {
+        st.request_bodies.push(body.clone());
+    }
+    let json_accept = req
+        .headers
+        .get("accept")
+        .is_some_and(|a| a.contains("application/json"));
+    let g = &mut st.gh;
+    match (req.method.as_str(), path.as_str()) {
+        ("GET", "/v2/github/install") => {
+            if !json_accept {
+                return err(
+                    400,
+                    ErrorCode::BadRequest,
+                    "expected Accept: application/json",
+                );
+            }
+            let port = query_u64(&req.path, "port").and_then(|p| u16::try_from(p).ok());
+            g.install_ports.push(port);
+            (
+                200,
+                json!({
+                    "install_url": format!("https://github.com/apps/tamma-desktop-worker/installations/new?state=s{}", g.install_ports.len()),
+                    "expires_at_ms": now_ms() + 600_000,
+                }),
+            )
+        }
+        ("POST", "/v2/github/installations") => {
+            let ticket = body["ticket"].as_str().unwrap_or_default();
+            match g.pending.remove(ticket) {
+                Some((inst, repos)) => {
+                    if !g.linked.contains(&inst) {
+                        g.linked.push(inst);
+                    }
+                    (200, json!({"installation_id": inst, "repo_ids": repos}))
+                }
+                None => err(404, ErrorCode::NotFound, "ticket"),
+            }
+        }
+        ("GET", "/v2/github/installations") => (200, json!({"installation_ids": g.linked})),
+        ("POST", "/v2/github/bindings") => {
+            let (Some(inst), Some(repo)) =
+                (body["installation_id"].as_u64(), body["repo_id"].as_u64())
+            else {
+                return err(400, ErrorCode::BadRequest, "binding");
+            };
+            if !g.linked.contains(&inst) {
+                return err(403, ErrorCode::Forbidden, "installation not linked");
+            }
+            if !g.repos.get(&inst).is_some_and(|r| r.contains(&repo)) {
+                return err(404, ErrorCode::NotFound, "repo not in installation");
+            }
+            g.bindings.insert((inst, repo));
+            (
+                201,
+                json!({"installation_id": inst, "repo_id": repo, "bound": true}),
+            )
+        }
+        ("DELETE", "/v2/github/bindings") => {
+            let (Some(inst), Some(repo)) = (
+                query_u64(&req.path, "installation_id"),
+                query_u64(&req.path, "repo_id"),
+            ) else {
+                return err(400, ErrorCode::BadRequest, "binding");
+            };
+            g.bindings.remove(&(inst, repo));
+            (
+                200,
+                json!({"installation_id": inst, "repo_id": repo, "bound": false}),
+            )
+        }
+        ("GET", "/v2/events") => {
+            let cursor = query_u64(&req.path, "cursor").unwrap_or(0);
+            gh_read(g, cursor, true)
+        }
+        _ => err(404, ErrorCode::NotFound, "route"),
+    }
+}
+
+/// Acknowledges up to `cursor`, then returns what is queued.
+fn gh_read(g: &mut GhMock, cursor: u64, record: bool) -> (u16, Value) {
+    if record {
+        g.acks.push(cursor);
+    }
+    g.queue.retain(|e| {
+        e["seq"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|s| s > cursor)
+    });
+    if g.gap_through.is_some_and(|t| cursor >= t) {
+        g.gap_through = None;
+    }
+    let events: Vec<Value> = g.queue.iter().take(100).cloned().collect();
+    let next = events
+        .last()
+        .and_then(|e| e["seq"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| cursor.max(g.gap_through.unwrap_or(0)).to_string());
+    (
+        200,
+        json!({"events": events, "cursor": next, "gap": g.gap_through.is_some()}),
+    )
 }
 
 fn directive(

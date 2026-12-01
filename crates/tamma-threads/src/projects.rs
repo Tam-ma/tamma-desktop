@@ -19,6 +19,17 @@ impl Threads {
         })
     }
 
+    /// Every registered project as `(id, name, folder)`. Folders stay on this computer.
+    pub fn project_folders(&self) -> Result<Vec<(String, String, String)>> {
+        self.read(|db| {
+            let mut stmt = db.prepare("SELECT id, name, path FROM projects ORDER BY name, id")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn project_path(&self, id: &str) -> Result<Option<String>> {
         self.read(|db| {
             Ok(db

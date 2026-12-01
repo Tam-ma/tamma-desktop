@@ -3,6 +3,9 @@
 //! Persists **only opaque run metadata**. There is deliberately no column for a compiled
 //! brief, acceptance checks, exact calls, watermark, prompt, graph or any other directive
 //! content: the schema itself makes leaking Brain IP to disk impossible through this store.
+//! The `github_seat*` tables hold the Tamma Desktop GitHub App's local state, keyed by seat
+//! (gateway, tenant and seat id): ids, the event cursor and which local project each repository
+//! belongs to (that mapping never leaves this computer).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -46,6 +49,28 @@ CREATE TABLE IF NOT EXISTS brain_runs (
 );
 CREATE INDEX IF NOT EXISTS brain_runs_parent ON brain_runs(parent_run_id);
 CREATE INDEX IF NOT EXISTS brain_runs_created ON brain_runs(created_at);
+DROP TABLE IF EXISTS github_app;
+DROP TABLE IF EXISTS github_bindings;
+CREATE TABLE IF NOT EXISTS github_seat (
+    seat_key          TEXT PRIMARY KEY,
+    installation_id   INTEGER,
+    connected_at_ms   INTEGER,
+    cursor            TEXT NOT NULL DEFAULT '0',
+    last_event_at_ms  INTEGER,
+    last_sync_at_ms   INTEGER,
+    problem           TEXT
+);
+CREATE TABLE IF NOT EXISTS github_seat_bindings (
+    seat_key          TEXT NOT NULL,
+    project_id        TEXT NOT NULL,
+    project_name      TEXT NOT NULL,
+    repo              TEXT NOT NULL,
+    repo_id           INTEGER,
+    installation_id   INTEGER,
+    bound_at_ms       INTEGER,
+    problem           TEXT,
+    PRIMARY KEY (seat_key, project_id)
+);
 ";
 
 /// Run lifecycle states.
@@ -130,9 +155,21 @@ pub struct RunUpdate<'a> {
     pub last_error_code: Option<&'a str>,
 }
 
-#[derive(Debug)]
+/// Called after the GitHub App state was reset (see [`BrainStore::gh_reset`]).
+pub type GhResetHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 pub struct BrainStore {
     conn: Mutex<Connection>,
+    /// Bumped by every GitHub App reset, under the connection lock. Writes carry the epoch they
+    /// started in and are dropped once it has moved on.
+    pub(crate) gh_epoch: std::sync::atomic::AtomicU64,
+    pub(crate) gh_hooks: Mutex<Vec<GhResetHook>>,
+}
+
+impl std::fmt::Debug for BrainStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrainStore").finish_non_exhaustive()
+    }
 }
 
 fn now() -> String {
@@ -164,10 +201,12 @@ impl BrainStore {
         )?;
         Ok(BrainStore {
             conn: Mutex::new(conn),
+            gh_epoch: std::sync::atomic::AtomicU64::new(0),
+            gh_hooks: Mutex::new(Vec::new()),
         })
     }
 
-    fn lock(&self) -> BrainResult<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> BrainResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| BrainClientError::Local("brain store lock poisoned".into()))

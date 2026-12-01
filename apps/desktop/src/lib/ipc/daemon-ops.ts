@@ -224,6 +224,14 @@ export type DaemonOp =
   | { op: "brain_login_status"; login_id?: string }
   | { op: "brain_login_cancel"; login_id?: string }
   | { op: "brain_logout" }
+  // Tamma Desktop GitHub App: the install ticket returns to tammad's loopback port; only a
+  // typed fallback code crosses here.
+  | { op: "brain_github_status" }
+  | { op: "brain_github_connect_start" }
+  | { op: "brain_github_connect_code"; code: string }
+  | { op: "brain_github_connect_cancel" }
+  | { op: "brain_github_disconnect" }
+  | { op: "brain_github_sync" }
   // Epic D7 mobile companion pairing & device management (tamma-saqr)
   | { op: "saqr_status" }
   | { op: "saqr_host_bundle" }

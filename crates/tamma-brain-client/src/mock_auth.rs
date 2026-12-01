@@ -43,6 +43,10 @@ pub struct MockAuthOptions {
     pub verification_uri_override: Option<String>,
     /// Optional account email returned with an approval (and embedded in the seat claims).
     pub email: Option<String>,
+    /// Seat id (`sub`) of minted seats; the device id when unset.
+    pub subject: Option<String>,
+    /// Tenant id (`tid`) of minted seats; none when unset.
+    pub tenant: Option<String>,
 }
 
 impl Default for MockAuthOptions {
@@ -56,6 +60,8 @@ impl Default for MockAuthOptions {
             brain_url: None,
             verification_uri_override: None,
             email: None,
+            subject: None,
+            tenant: None,
         }
     }
 }
@@ -286,6 +292,15 @@ impl MockAuthServer {
         }
     }
 
+    /// Changes the seat and tenant ids of seats minted from now on (a refresh can then turn
+    /// into another seat).
+    pub fn set_identity(&self, subject: Option<&str>, tenant: Option<&str>) {
+        if let Ok(mut o) = self.opts.lock() {
+            o.subject = subject.map(str::to_owned);
+            o.tenant = tenant.map(str::to_owned);
+        }
+    }
+
     /// Every request received so far.
     pub fn seen(&self) -> Vec<Seen> {
         self.with(|s| s.seen.clone()).unwrap_or_default()
@@ -346,9 +361,12 @@ fn mint(ctx: &Ctx, st: &mut AuthState, device_id: &str, thumb: &str) -> (String,
     let mut claims = json!({
         "seat_tier": opts.seat_tier,
         "cnf": {"jkt": thumb},
-        "sub": device_id,
+        "sub": opts.subject.as_deref().unwrap_or(device_id),
         "n": st.counter,
     });
+    if let Some(tid) = &opts.tenant {
+        claims["tid"] = json!(tid);
+    }
     if let Some(email) = &opts.email {
         claims["email"] = json!(email);
     }

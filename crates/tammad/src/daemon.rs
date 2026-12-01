@@ -425,6 +425,27 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.brain = open_brain(&config, &server_state).await;
+    if let Some(brain) = &server_state.brain {
+        let host = crate::github_host::DaemonGithubHost::new(
+            server_state
+                .threads
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+            server_state
+                .workflows
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+            forge_connectors.clone(),
+            server_state.workspace.clone(),
+        );
+        server_state.github = Some(tamma_brain_client::GithubApp::new(
+            brain.clone(),
+            Arc::new(host),
+            tamma_brain_client::GithubAppConfig::default(),
+        ));
+    }
     if let (Some(wf), Some(service)) = (&server_state.workflows, &server_state.brain) {
         wf.set_cloud_planner(Arc::new(crate::brain_exec::ChatPlanner {
             workflows: Arc::downgrade(wf),
@@ -453,6 +474,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     }
     if let Some(wf) = state.workflows.clone() {
         start_workflow_background(wf, config.schedule_tick, shutdown.clone());
+    }
+    // GitHub App updates run with the other background work (bindings and the event poll; no
+    // network at all until the person connects GitHub).
+    if let (Some(github), Some(_)) = (&state.github, config.schedule_tick) {
+        github.start();
     }
     start_watchdog(
         state.clone(),
@@ -1089,6 +1115,9 @@ async fn serve(
         .is_err()
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
+    }
+    if let Some(g) = state.github.clone() {
+        g.shutdown(config.drain_timeout).await;
     }
     // Remote Brain runs stop at their next await point and record `cancelled`.
     if let Some(b) = state.brain.clone() {
