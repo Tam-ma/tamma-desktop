@@ -943,6 +943,7 @@ pub enum DaemonOp {
     },
     DevicePeerComplete {
         pairing_id: String,
+        sas: String,
         #[serde(default)]
         label: Option<String>,
     },
@@ -3011,8 +3012,20 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             }
             "device.peer.connect"
         }
-        DaemonOp::DevicePeerComplete { pairing_id, label } => {
+        DaemonOp::DevicePeerComplete {
+            pairing_id,
+            sas,
+            label,
+        } => {
             m.insert("pairingId".into(), json!(id("pairing_id", pairing_id)?));
+            let trimmed_sas = sas.trim();
+            if trimmed_sas.len() < 4
+                || trimmed_sas.len() > 16
+                || trimmed_sas.chars().any(char::is_control)
+            {
+                return Err(bad("confirm the 4-character verification code first"));
+            }
+            m.insert("sas".into(), json!(trimmed_sas));
             if let Some(lbl) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if lbl.chars().count() > 64 || lbl.chars().any(char::is_control) {
                     return Err(bad("computer name must be 1-64 printable characters"));
@@ -4168,7 +4181,7 @@ mod tests {
                 "device.peer.connect",
             ),
             (
-                json!({"op": "device_peer_complete", "pairing_id": "pair-1", "label": "Mac Studio"}),
+                json!({"op": "device_peer_complete", "pairing_id": "pair-1", "sas": "7K2M", "label": "Mac Studio"}),
                 "device.peer.complete",
             ),
         ];

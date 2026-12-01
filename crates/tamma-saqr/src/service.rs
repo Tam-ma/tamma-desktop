@@ -118,8 +118,12 @@ pub struct SaqrConfig {
     pub routes: Vec<RouteHint>,
     pub pairing_ttl_ms: u64,
     pub max_attempts_per_invitation: u32,
-    /// Global provisional-handshake budget per minute.
+    /// Global provisional-handshake budget per minute (op 2).
     pub pairing_attempts_per_minute: usize,
+    /// Global session-open attempt budget per minute (op 3).
+    pub session_attempts_per_minute: usize,
+    /// Global offline/peer envelope ingest attempt budget per minute (op 6).
+    pub envelope_attempts_per_minute: usize,
     pub dpop_max_age_ms: u64,
     pub dpop_future_skew_ms: u64,
     pub reassembly_timeout_ms: u64,
@@ -146,6 +150,8 @@ impl SaqrConfig {
             pairing_ttl_ms: PAIRING_TTL_MS,
             max_attempts_per_invitation: 5,
             pairing_attempts_per_minute: 30,
+            session_attempts_per_minute: 120,
+            envelope_attempts_per_minute: 240,
             dpop_max_age_ms: 60_000,
             dpop_future_skew_ms: 5_000,
             reassembly_timeout_ms: crate::record::DEFAULT_REASSEMBLY_TIMEOUT_MS,
@@ -170,6 +176,8 @@ struct Memory {
     sessions: HashMap<String, Session>,
     routes: RouteManager,
     attempts: VecDeque<u64>,
+    session_attempts: VecDeque<u64>,
+    envelope_attempts: VecDeque<u64>,
 }
 
 /// Derives a stable, non-secret account subject digest from a signed-in user identity (e.g.
@@ -451,6 +459,8 @@ impl Saqr {
             sessions: HashMap::new(),
             routes,
             attempts: VecDeque::new(),
+            session_attempts: VecDeque::new(),
+            envelope_attempts: VecDeque::new(),
         };
         let saqr = Saqr {
             cfg,
@@ -1140,24 +1150,57 @@ impl Saqr {
         }))
     }
 
-    fn rate_limit_pairing(&self, now: u64) -> Result<()> {
-        let mut mem = self.mem()?;
-        while mem
-            .attempts
+    fn record_attempt(
+        bucket: &mut VecDeque<u64>,
+        now: u64,
+        limit: usize,
+        code: &'static str,
+        message: &'static str,
+    ) -> Result<()> {
+        while bucket
             .front()
             .is_some_and(|t| now.saturating_sub(*t) > 60_000)
         {
-            mem.attempts.pop_front();
+            bucket.pop_front();
         }
-        if mem.attempts.len() >= self.cfg.pairing_attempts_per_minute {
-            return Err(SaqrError::new(
-                ErrorKind::RateLimited,
-                codes::PAIRING_RATE_LIMITED,
-                "too many pairing attempts; wait a minute",
-            ));
+        if bucket.len() >= limit {
+            return Err(SaqrError::new(ErrorKind::RateLimited, code, message));
         }
-        mem.attempts.push_back(now);
+        bucket.push_back(now);
         Ok(())
+    }
+
+    fn rate_limit_pairing(&self, now: u64) -> Result<()> {
+        let mut mem = self.mem()?;
+        Self::record_attempt(
+            &mut mem.attempts,
+            now,
+            self.cfg.pairing_attempts_per_minute,
+            codes::PAIRING_RATE_LIMITED,
+            "too many pairing attempts; wait a minute",
+        )
+    }
+
+    fn rate_limit_session_open(&self, now: u64) -> Result<()> {
+        let mut mem = self.mem()?;
+        Self::record_attempt(
+            &mut mem.session_attempts,
+            now,
+            self.cfg.session_attempts_per_minute,
+            codes::RATE_LIMITED,
+            "too many session attempts; wait a minute",
+        )
+    }
+
+    fn rate_limit_envelope_ingest(&self, now: u64) -> Result<()> {
+        let mut mem = self.mem()?;
+        Self::record_attempt(
+            &mut mem.envelope_attempts,
+            now,
+            self.cfg.envelope_attempts_per_minute,
+            codes::RATE_LIMITED,
+            "too many envelope ingest attempts; wait a minute",
+        )
     }
 
     /// Provisional pairing: Noise IK message 1 carrying the pairing request.
@@ -1731,6 +1774,7 @@ impl Saqr {
 
     fn session_open(&self, message: &[u8]) -> Result<Value> {
         let now = self.now();
+        self.rate_limit_session_open(now)?;
         let host_id = self.host_id()?;
         let mut responder =
             self.with_identity(|i| Responder::new(i.noise_secret(), &prologue(&host_id)))?;
@@ -2147,6 +2191,7 @@ impl Saqr {
     /// An offline envelope (held by the relay or retried directly by the phone).
     fn envelope_ingest(&self, frame: &[u8]) -> Result<Value> {
         let now = self.now();
+        self.rate_limit_envelope_ingest(now)?;
         let host_id = self.host_id()?;
         let parsed = sealed::parse(frame)?;
         if !matches!(parsed.purpose, Purpose::PhoneToHost | Purpose::DesktopPeer) {

@@ -38,6 +38,7 @@ tamma-brain-client = { workspace = true, features = ["mock"] }
 tamma-providers.workspace = true
 tamma-saqr.workspace = true
 tempfile.workspace = true
+tokio-tungstenite = "0.28"
 
 [lints]
 workspace = true

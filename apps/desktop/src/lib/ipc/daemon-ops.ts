@@ -232,7 +232,7 @@ export type DaemonOp =
   | { op: "device_list" }
   | { op: "device_revoke"; device_id: string }
   | { op: "device_peer_connect"; uri: string; route?: string }
-  | { op: "device_peer_complete"; pairing_id: string; label?: string }
+  | { op: "device_peer_complete"; pairing_id: string; sas: string; label?: string }
   // Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs; write/delete/check/verify only)
   | { op: "decision_key_set"; key: string }
   | { op: "decision_key_clear" }

@@ -71,6 +71,55 @@ async fn sign_in_subject(desktop: &mut Client, sub: &str) {
         .unwrap();
 }
 
+async fn enable_lan(client: &mut Client) -> String {
+    client
+        .call(
+            "remote.config.set",
+            json!({"lan": {"enabled": true, "bind": "127.0.0.1", "port": 0}}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let st = client.call("remote.status", json!({})).await.unwrap();
+            if let Some(addr) = st["routes"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["kind"] == "lan"))
+                .and_then(|r| r["address"].as_str())
+                .filter(|a| a.starts_with("ws://127.0.0.1:"))
+            {
+                break addr.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("LAN gateway did not publish a route")
+}
+
+async fn ws_gateway_op(url: &str, op: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let (mut ws, _) = tokio::time::timeout(WAIT, tokio_tungstenite::connect_async(url))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut pkt = Vec::with_capacity(1 + payload.len());
+    pkt.push(op);
+    pkt.extend_from_slice(payload);
+    ws.send(Message::binary(pkt)).await.unwrap();
+    let reply = tokio::time::timeout(WAIT, ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data();
+    let _ = ws.close(None).await;
+    if reply.first() == Some(&op) {
+        Ok(reply[1..].to_vec())
+    } else {
+        Err(String::from_utf8_lossy(&reply[1..]).into_owned())
+    }
+}
+
 async fn pair_desktop_peer(
     host_client: &mut Client,
     peer_keys: &DeviceKeys,
@@ -79,6 +128,7 @@ async fn pair_desktop_peer(
     peer_identity: &str,
     peer_route: Option<&str>,
 ) {
+    let lan_url = enable_lan(host_client).await;
     let start = host_client
         .call("device.pair.start", json!({}))
         .await
@@ -88,14 +138,22 @@ async fn pair_desktop_peer(
     let pairing = PairingClient::new(peer_keys, qr, &bundle, label, "macos")
         .unwrap()
         .with_desktop_peer(remote_host_id, tamma_saqr::account_subject(peer_identity));
+    let expected_sas = pairing.sas();
     let (m1, _init) = pairing.request(now_ms()).unwrap();
-    let hs = host_client
-        .call("remote.pair.handshake", json!({"message": b64url(&m1)}))
+    ws_gateway_op(&lan_url, 2, &m1).await.unwrap();
+    let pending = host_client
+        .call("device.pair.pending", json!({}))
         .await
         .unwrap();
+    let req = pending["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["sas"] == expected_sas)
+        .expect("pending pairing request must exist");
     let mut approve = json!({
-        "requestId": hs["requestId"],
-        "sas": hs["sas"],
+        "requestId": req["requestId"],
+        "sas": expected_sas,
     });
     if let Some(route) = peer_route {
         approve["peerRoute"] = json!(route);
@@ -259,7 +317,10 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
     let mut client_a = client(&daemon_a).await;
     let mut client_b = client(&daemon_b).await;
 
-    // 1. Email-only session JWT (no `sub`/`user_id`) must fail closed on remote pairing.
+    // Enable Daemon B's real LAN WebSocket gateway on an ephemeral loopback port.
+    let route_b = enable_lan(&mut client_b).await;
+
+    // 1. Email-only session JWT (no `sub`/`user_id`) must fail closed on remote pairing over WS.
     client_b
         .call(
             "brain.auth.set_session",
@@ -280,19 +341,12 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
         .request(now_ms())
         .unwrap()
         .0;
-    let email_only_err = client_b
-        .call(
-            "remote.pair.handshake",
-            json!({"message": b64url(&email_only_req)}),
-        )
+    let email_only_err = ws_gateway_op(&route_b, 2, &email_only_req)
         .await
         .unwrap_err();
     assert_eq!(
-        email_only_err
-            .rpc()
-            .and_then(|r| r.data.as_ref())
-            .and_then(|d| d["code"].as_str()),
-        Some(tamma_saqr::codes::SIGN_IN_REQUIRED),
+        email_only_err,
+        tamma_saqr::codes::SIGN_IN_REQUIRED,
         "email-only JWT must fail closed: {email_only_err}"
     );
 
@@ -305,34 +359,10 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
     let proj_a = register_project(&mut client_a, repos.path(), "app-a").await;
     let proj_b = register_project(&mut client_b, repos.path(), "service-b").await;
 
-    // 3. Enable Daemon B's real LAN WebSocket gateway on an ephemeral loopback port.
-    client_b
-        .call(
-            "remote.config.set",
-            json!({"lan": {"enabled": true, "bind": "127.0.0.1", "port": 0}}),
-        )
-        .await
-        .unwrap();
-    let _route_b = tokio::time::timeout(WAIT, async {
-        loop {
-            let st = client_b.call("remote.status", json!({})).await.unwrap();
-            if let Some(addr) = st["routes"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|r| r["kind"] == "lan"))
-                .and_then(|r| r["address"].as_str())
-            {
-                break addr.to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("Daemon B LAN gateway did not publish a route");
-
-    // 4. Real end-to-end N3 desktop-to-desktop pairing:
+    // 3. Real end-to-end N3 desktop-to-desktop pairing:
     //    Daemon B creates a pairing link -> Daemon A calls `device.peer.connect` ->
-    //    both screens show the EXACT same 4-char SAS -> Daemon B approves with SAS ->
-    //    Daemon A calls `device.peer.complete` which completes Noise IK and stores route + secret!
+    //    both screens show the EXACT same 4-char SAS -> Daemon A confirms SAS ->
+    //    Daemon B approves with SAS -> Daemon A calls `device.peer.complete` with SAS!
     let start_b = client_b.call("device.pair.start", json!({})).await.unwrap();
     let pair_uri = start_b["uri"].as_str().unwrap().to_owned();
     let challenge = client_a
@@ -343,11 +373,29 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
     let sas_a = challenge["sas"].as_str().unwrap().to_owned();
     assert_eq!(sas_a.len(), 4);
 
-    // Calling `device.peer.complete` before Daemon B approves returns PAIRING.PENDING.
+    // Initiating side MUST explicitly confirm the matching SAS before completing.
+    for bad_params in [
+        json!({"pairingId": pairing_id, "label": "Alice Mac Studio"}),
+        json!({"pairingId": pairing_id, "sas": "ZZZZ", "label": "Alice Mac Studio"}),
+    ] {
+        let bad_err = client_a
+            .call("device.peer.complete", bad_params)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            bad_err
+                .rpc()
+                .and_then(|r| r.data.as_ref())
+                .and_then(|d| d["code"].as_str()),
+            Some(tamma_saqr::codes::SAS_MISMATCH)
+        );
+    }
+
+    // Calling `device.peer.complete` with confirmed SAS before Daemon B approves returns PAIRING.PENDING.
     let pending_err = client_a
         .call(
             "device.peer.complete",
-            json!({"pairingId": pairing_id, "label": "Alice Mac Studio"}),
+            json!({"pairingId": pairing_id, "sas": sas_a, "label": "Alice Mac Studio"}),
         )
         .await
         .unwrap_err();
@@ -383,7 +431,7 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
     let completed = client_a
         .call(
             "device.peer.complete",
-            json!({"pairingId": pairing_id, "label": "Alice Mac Studio"}),
+            json!({"pairingId": pairing_id, "sas": sas_a, "label": "Alice Mac Studio"}),
         )
         .await
         .unwrap();
@@ -466,11 +514,17 @@ async fn local_ipc_blocks_envelope_ingest_and_gates_peer_methods_to_desktop_and_
         .unwrap();
 
     // 1. Plain same-UID client MUST be refused with GOVERNANCE.USER_SESSION_REQUIRED on all
-    //    peer configuration/pairing methods and on `remote.envelope.ingest`.
+    //    pairing/peer methods and remote transport wire methods.
     for (method, params) in [
+        ("device.pair.start", json!({})),
         ("device.peer.configure", json!({"deviceId": "dev-1"})),
         ("device.peer.connect", json!({"uri": "tamma://pair?v=1"})),
-        ("device.peer.complete", json!({"pairingId": "pair-1"})),
+        (
+            "device.peer.complete",
+            json!({"pairingId": "pair-1", "sas": "7K2M"}),
+        ),
+        ("remote.pair.handshake", json!({"message": "AAAA"})),
+        ("remote.session.open", json!({"message": "AAAA"})),
         ("remote.envelope.ingest", json!({"frame": "AAAA"})),
     ] {
         let err = plain.call(method, params).await.unwrap_err();
@@ -485,19 +539,22 @@ async fn local_ipc_blocks_envelope_ingest_and_gates_peer_methods_to_desktop_and_
         );
     }
 
-    // 2. Even a verified Desktop session MUST NEVER reach `remote.envelope.ingest` over local IPC.
-    let desktop_ingest_err = desktop
-        .call("remote.envelope.ingest", json!({"frame": "AAAA"}))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        desktop_ingest_err
-            .rpc()
-            .and_then(|r| r.data.as_ref())
-            .and_then(|d| d["code"].as_str()),
-        Some(tamma_saqr::codes::METHOD_FORBIDDEN),
-        "remote.envelope.ingest must be blocked on local IPC even for Desktop: {desktop_ingest_err}"
-    );
+    // 2. Even a verified Desktop session MUST NEVER reach remote transport wire methods over local IPC.
+    for (method, params) in [
+        ("remote.pair.handshake", json!({"message": "AAAA"})),
+        ("remote.session.open", json!({"message": "AAAA"})),
+        ("remote.envelope.ingest", json!({"frame": "AAAA"})),
+    ] {
+        let desktop_err = desktop.call(method, params).await.unwrap_err();
+        assert_eq!(
+            desktop_err
+                .rpc()
+                .and_then(|r| r.data.as_ref())
+                .and_then(|d| d["code"].as_str()),
+            Some(tamma_saqr::codes::METHOD_FORBIDDEN),
+            "{method} must be blocked on local IPC even for Desktop: {desktop_err}"
+        );
+    }
 
     // 3. A provider/agent subprocess attempting `device.peer.configure`, `device.peer.connect`,
     //    `device.peer.complete`, or `remote.envelope.ingest` over local IPC MUST be refused with
@@ -557,9 +614,12 @@ def rpc(method, params):
     return res
 
 results = {{
+    "pair_start": rpc("device.pair.start", {{}}),
     "configure": rpc("device.peer.configure", {{"deviceId": "dev-1"}}),
     "connect": rpc("device.peer.connect", {{"uri": "tamma://pair?v=1"}}),
-    "complete": rpc("device.peer.complete", {{"pairingId": "pair-1"}}),
+    "complete": rpc("device.peer.complete", {{"pairingId": "pair-1", "sas": "7K2M"}}),
+    "handshake": rpc("remote.pair.handshake", {{"message": "AAAA"}}),
+    "session_open": rpc("remote.session.open", {{"message": "AAAA"}}),
     "ingest": rpc("remote.envelope.ingest", {{"frame": "AAAA"}}),
 }}
 with open(report_path, "w") as f:
@@ -612,7 +672,15 @@ print(json.dumps({{
 
     let report: Value =
         serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
-    for key in ["configure", "connect", "complete", "ingest"] {
+    for key in [
+        "pair_start",
+        "configure",
+        "connect",
+        "complete",
+        "handshake",
+        "session_open",
+        "ingest",
+    ] {
         assert_eq!(
             report[key]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
             "agent session calling {key} must be refused with {CODE_AGENT_FORBIDDEN}: {report}"

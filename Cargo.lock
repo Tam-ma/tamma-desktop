@@ -3272,6 +3272,7 @@ dependencies = [
  "tammad",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "zeroize",
 ]
 

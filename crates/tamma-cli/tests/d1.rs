@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tamma_saqr::client::PairingClient;
 use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
 use tamma_saqr::qr::PairingQr;
-use tamma_saqr::util::{b64url, now_ms};
+use tamma_saqr::util::now_ms;
 
 fn ok(out: &std::process::Output) -> Value {
     assert_eq!(
@@ -187,32 +187,57 @@ async fn scripting_json_contracts_and_exit_codes() {
     let v = ok(&tamma_async(p, &["cost", "--json"]).await);
     assert_eq!(v["buckets"], json!(["actual", "estimated", "imputed"]));
 
-    // pair / devices: real Saqr pairing against tammad. The phone side is the reference
-    // `tamma_saqr::client`; the CLI starts the invitation, lists the pending request with its
-    // 4-character code, approves it with the code the phone shows, then revokes.
+    // pair / devices: starting and approving pairing require Tamma Desktop; the phone completes
+    // its Noise IK provisional handshake over the LAN WebSocket gateway (`op = 2`), while the CLI
+    // lists pending requests/devices and revokes access.
     let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
     assert_eq!(
         (v["count"].as_u64(), v["pending"].as_array().map(Vec::len)),
         (Some(0), Some(0))
     );
-    let v = ok(&tamma_async(p, &["pair", "--json"]).await);
-    assert_eq!(v["command"], "pair");
-    assert!(v["sessionId"].is_string());
-    assert!(
-        v.get("payload").is_none(),
-        "invitation URI only with --show-payload"
-    );
-    let v = ok(&tamma_async(p, &["pair", "--show-payload", "--json"]).await);
-    let qr = PairingQr::parse(v["payload"].as_str().unwrap(), now_ms()).unwrap();
+    let out = tamma_async(p, &["pair", "--json"]).await;
+    assert_eq!(code(&out), 9, "only Tamma Desktop can start device pairing");
     let mut c = client(&daemon).await;
-    let bundle: HostKeyBundle =
-        serde_json::from_value(c.call("saqr.host.bundle", json!({})).await.unwrap()).unwrap();
+    c.call(
+        "remote.config.set",
+        json!({"lan": {"enabled": true, "bind": "127.0.0.1", "port": 0}}),
+    )
+    .await
+    .unwrap();
+    let lan_url = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let st = c.call("remote.status", json!({})).await.unwrap();
+            if let Some(addr) = st["routes"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["kind"] == "lan"))
+                .and_then(|r| r["address"].as_str())
+                .filter(|a| a.starts_with("ws://127.0.0.1:"))
+            {
+                break addr.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("LAN gateway did not publish a route");
+    let started = c.call("device.pair.start", json!({})).await.unwrap();
+    let qr = PairingQr::parse(started["uri"].as_str().unwrap(), now_ms()).unwrap();
+    let bundle: HostKeyBundle = serde_json::from_value(started["bundle"].clone()).unwrap();
     let phone = DeviceKeys::generate();
     let pairing = PairingClient::new(&phone, qr, &bundle, "CLI Phone", "android").unwrap();
     let (m1, _init) = pairing.request(now_ms()).unwrap();
-    c.call("remote.pair.handshake", json!({"message": b64url(&m1)}))
-        .await
-        .unwrap();
+    {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut ws, _) = tokio_tungstenite::connect_async(&lan_url).await.unwrap();
+        let mut pkt = Vec::with_capacity(1 + m1.len());
+        pkt.push(2);
+        pkt.extend_from_slice(&m1);
+        ws.send(Message::binary(pkt)).await.unwrap();
+        let reply = ws.next().await.unwrap().unwrap().into_data();
+        assert_eq!(reply.first(), Some(&2));
+        let _ = ws.close(None).await;
+    }
     let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
     let pending = &v["pending"][0];
     assert_eq!(pending["deviceId"], json!(phone.device_id));

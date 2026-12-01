@@ -158,6 +158,7 @@ pub mod codes {
     pub const ROUTE_UNAVAILABLE: &str = "REMOTE.ROUTE_UNAVAILABLE";
     pub const PEER_OWNER_MISMATCH: &str = "REMOTE.PEER_OWNER_MISMATCH";
     pub const SIGN_IN_REQUIRED: &str = "REMOTE.SIGN_IN_REQUIRED";
+    pub const RATE_LIMITED: &str = "REMOTE.RATE_LIMITED";
 
     pub const BACKUP_MALFORMED: &str = "BACKUP.MALFORMED";
     pub const BACKUP_PARAMS: &str = "BACKUP.PARAMS_REJECTED";

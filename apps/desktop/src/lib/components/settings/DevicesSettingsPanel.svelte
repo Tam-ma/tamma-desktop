@@ -61,6 +61,7 @@
   let connectingPeer = $state(false);
   let completingPeer = $state(false);
   let peerChallenge = $state<PeerConnectChallenge | null>(null);
+  let peerSasConfirmed = $state(false);
   let peerError = $state<string | null>(null);
   let peerStatus = $state<string | null>(null);
 
@@ -211,6 +212,7 @@
 
   function openAddComputer(): void {
     addingComputer = true;
+    peerSasConfirmed = false;
     peerError = null;
     peerStatus = null;
   }
@@ -218,6 +220,7 @@
   function closeAddComputer(): void {
     addingComputer = false;
     peerChallenge = null;
+    peerSasConfirmed = false;
     peerUriDraft = "";
     peerLabelDraft = "";
     peerError = null;
@@ -227,6 +230,7 @@
     const uri = peerUriDraft.trim();
     if (!uri) return;
     connectingPeer = true;
+    peerSasConfirmed = false;
     peerError = null;
     peerStatus = null;
     try {
@@ -241,14 +245,15 @@
   }
 
   async function finishComputerConnect(): Promise<void> {
-    if (!peerChallenge) return;
+    if (!peerChallenge || !peerSasConfirmed) return;
     completingPeer = true;
     peerError = null;
     try {
-      await daemon.completeComputerPeer(peerChallenge.pairingId, peerLabelDraft);
+      await daemon.completeComputerPeer(peerChallenge.pairingId, peerChallenge.sas, peerLabelDraft);
       peerStatus = i18n.t("devices.computer.connected");
       addingComputer = false;
       peerChallenge = null;
+      peerSasConfirmed = false;
       peerUriDraft = "";
       peerLabelDraft = "";
     } catch (e) {
@@ -594,7 +599,7 @@
               <button
                 type="button"
                 class="btn btn-sm btn-primary self-end sm:self-center"
-                disabled={daemonOffline || completingPeer}
+                disabled={daemonOffline || completingPeer || !peerSasConfirmed}
                 data-testid="complete-peer-btn"
                 onclick={() => void finishComputerConnect()}
               >
@@ -602,6 +607,15 @@
                 {completingPeer ? i18n.t("devices.computer.finishing") : i18n.t("devices.computer.finish")}
               </button>
             </div>
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-fg">
+              <input
+                type="checkbox"
+                bind:checked={peerSasConfirmed}
+                disabled={daemonOffline || completingPeer}
+                data-testid="peer-sas-confirm-checkbox"
+              />
+              <span>{i18n.t("devices.computer.confirmSas")}</span>
+            </label>
           {/if}
 
           {#if peerError}

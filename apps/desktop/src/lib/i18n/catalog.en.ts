@@ -745,6 +745,7 @@ export const en = {
   "devices.computer.connect": "Connect",
   "devices.computer.connecting": "Connecting…",
   "devices.computer.verifyHint": "Confirm that this exact 4-character code appears on your other computer, click Approve there, then finish connecting here.",
+  "devices.computer.confirmSas": "I see this exact 4-character code on my other computer",
   "devices.computer.finish": "Finish connecting",
   "devices.computer.finishing": "Finishing…",
   "devices.computer.connected": "Connected to your other computer.",

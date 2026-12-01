@@ -756,6 +756,7 @@ export const ar: Record<MessageKey, string> = {
   "devices.computer.connect": "اتصال",
   "devices.computer.connecting": "جارٍ الاتصال…",
   "devices.computer.verifyHint": "تأكّد من ظهور هذا الرمز المكوّن من 4 أحرف بالضبط على حاسوبك الآخر، اضغط موافقة هناك، ثم أكمل الاتصال هنا.",
+  "devices.computer.confirmSas": "أرى هذا الرمز المكوّن من 4 أحرف بالضبط على حاسوبي الآخر",
   "devices.computer.finish": "إكمال الاتصال",
   "devices.computer.finishing": "جارٍ الإكمال…",
   "devices.computer.connected": "تم الاتصال بحاسوبك الآخر.",

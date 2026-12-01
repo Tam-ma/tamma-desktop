@@ -520,11 +520,18 @@ describe("Settings → Devices (mobile pairing UI)", () => {
       uri: "tamma://pair?v=1&host=host-studio-1&sfp=a&nfp=b&inv=tok&exp=9999999999999",
     });
 
-    await userEvent.click(screen.getByTestId("complete-peer-btn"));
+    // Finish connecting stays disabled until the user explicitly confirms the 4-character SAS code.
+    const completeBtn = screen.getByTestId("complete-peer-btn");
+    expect(completeBtn).toBeDisabled();
+    await userEvent.click(screen.getByTestId("peer-sas-confirm-checkbox"));
+    expect(completeBtn).toBeEnabled();
+
+    await userEvent.click(completeBtn);
     expect(await screen.findByTestId("peer-connect-status")).toHaveTextContent("Connected to your other computer.");
     expect(daemonCallOps(transport)).toContainEqual({
       op: "device_peer_complete",
       pairing_id: "pair-comp-1",
+      sas: "K7M2",
       label: "Mac Studio",
     });
 

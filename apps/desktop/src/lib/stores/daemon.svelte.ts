@@ -714,12 +714,12 @@ export class DaemonStore {
     return challenge;
   }
 
-  async completeComputerPeer(pairingId: string, label?: string): Promise<unknown> {
+  async completeComputerPeer(pairingId: string, sas: string, label?: string): Promise<unknown> {
     const trimmed = label?.trim();
     const result = await this.request("daemon_call", {
       op: trimmed
-        ? { op: "device_peer_complete", pairing_id: pairingId, label: trimmed }
-        : { op: "device_peer_complete", pairing_id: pairingId },
+        ? { op: "device_peer_complete", pairing_id: pairingId, sas, label: trimmed }
+        : { op: "device_peer_complete", pairing_id: pairingId, sas },
     });
     await this.loadDevices().catch(() => {});
     return result;

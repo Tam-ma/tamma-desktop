@@ -337,6 +337,7 @@ struct PendingPeerPair {
     remote_host_id: String,
     remote_noise_public: [u8; 32],
     route: String,
+    sas: String,
     expires_at: u64,
 }
 
@@ -912,6 +913,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
                 remote_host_id: remote_host_id.clone(),
                 remote_noise_public: verified_keys.noise,
                 route: route.clone(),
+                sas: sas.clone(),
                 expires_at,
             },
         );
@@ -932,6 +934,18 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "pairingId is required"))?
+        .to_owned();
+    let provided_sas = raw["sas"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                "Confirm the 4-character verification code before finishing.",
+            )
+            .with_data(json!({"code": tamma_saqr::codes::SAS_MISMATCH}))
+        })?
         .to_owned();
     let custom_label = raw["label"]
         .as_str()
@@ -959,6 +973,13 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
                 "This pairing link expired. Start again on the other computer.",
             )
             .with_data(json!({"code": tamma_saqr::codes::INVITATION_EXPIRED})));
+        }
+        if !tamma_saqr::sas::sas_matches(&p.sas, &provided_sas) {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "The 4-character verification code did not match.",
+            )
+            .with_data(json!({"code": tamma_saqr::codes::SAS_MISMATCH})));
         }
         let (m1, pending_sess) = tamma_saqr::client::open_session(
             &p.keys,
@@ -1056,12 +1077,16 @@ pub(crate) async fn dispatch(
             "saqr is not configured for this daemon",
         )
     })?;
-    // N1: `remote.envelope.ingest` is accepted ONLY over the authenticated remote gateway or
-    // relay transport, never over local IPC.
-    if method == "remote.envelope.ingest" {
+    // Remote-transport wire methods (`remote.pair.handshake`, `remote.session.open`, and
+    // `remote.envelope.ingest`) are accepted ONLY over the authenticated remote gateway or relay
+    // transport, never over local IPC.
+    if matches!(
+        method,
+        "remote.pair.handshake" | "remote.session.open" | "remote.envelope.ingest"
+    ) {
         return Err(RpcError::new(
             ErrorCode::InvalidRequest,
-            "remote.envelope.ingest is only accepted over the remote gateway or relay transport",
+            format!("{method} is only accepted over the remote gateway or relay transport"),
         )
         .with_data(json!({"code": tamma_saqr::codes::METHOD_FORBIDDEN})));
     }
