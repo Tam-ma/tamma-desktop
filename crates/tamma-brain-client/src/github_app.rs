@@ -651,6 +651,25 @@ impl GithubApp {
         self.store().gh_at(a.epoch, &a.seat)
     }
 
+    /// A gateway client that sends only as the attempt's seat: another bearer (a refresh into
+    /// another seat, a new sign-in) fails the request before it goes out.
+    fn client_for(&self, a: &Attempt) -> BrainResult<crate::client::RemoteWorkflowBrain> {
+        Ok(self.brain.client()?.pinned_to(a.seat.clone()))
+    }
+
+    /// Runs `fut` unless the attempt is cancelled first (a reset): cancellation always wins.
+    async fn guarded<T>(
+        &self,
+        a: &Attempt,
+        fut: impl std::future::Future<Output = BrainResult<T>>,
+    ) -> BrainResult<T> {
+        tokio::select! {
+            biased;
+            _ = a.cancel.cancelled() => Err(stale()),
+            r = fut => r,
+        }
+    }
+
     /// Starts the background loop (bindings and events). Call once, inside a Tokio runtime.
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
@@ -786,6 +805,9 @@ impl GithubApp {
             self.put_connect(v.clone(), CancellationToken::new());
             to_json(&v)
         };
+        // A stale attempt (reset, another seat) records nothing: the state it would write
+        // belongs to nobody now, and must not overwrite a newer attempt.
+        let stale_view = || to_json(&fail(copy::CANCELLED));
         if let Err(e) = self.brain.check_can_run() {
             return failed(plain(&e));
         }
@@ -794,7 +816,7 @@ impl GithubApp {
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.ok();
         if !self.still(&a) {
-            return failed(copy::CANCELLED);
+            return stale_view();
         }
         let port = listener
             .as_ref()
@@ -802,13 +824,13 @@ impl GithubApp {
             .map(|a| a.port())
             .filter(|p| *p >= 1024);
         let listener = listener.filter(|_| port.is_some());
-        let install = match self.brain.client() {
-            Ok(c) => c.github_install(port).await,
+        let install = match self.client_for(&a) {
+            Ok(c) => self.guarded(&a, c.github_install(port)).await,
             Err(e) => Err(e),
         };
         // Signed out, another seat or a reset while asking: nothing is kept.
         if !self.still(&a) {
-            return failed(copy::CANCELLED);
+            return stale_view();
         }
         let install = match install {
             Ok(i) => i,
@@ -829,7 +851,24 @@ impl GithubApp {
             message: None,
         };
         let cancel = a.cancel.child_token();
-        self.put_connect(view.clone(), cancel.clone());
+        // Stored only if the attempt is still current, checked under the same lock a reset
+        // takes to clear it: either the reset sees this entry and ends it, or it already
+        // happened and nothing is stored.
+        {
+            let Ok(mut g) = self.connect.lock() else {
+                return stale_view();
+            };
+            if !self.still(&a) {
+                return stale_view();
+            }
+            if let Some(old) = g.take() {
+                old.cancel.cancel();
+            }
+            *g = Some(ConnectEntry {
+                view: view.clone(),
+                cancel: cancel.clone(),
+            });
+        }
         // Timed locally (monotonic): a clock that disagrees with the gateway's cannot end the
         // attempt early or keep it open past the state's own 10 minutes.
         let wait = self.cfg.connect_timeout;
@@ -963,8 +1002,8 @@ impl GithubApp {
         }
         // Tamma AI off, signed out or not set up: nothing is sent.
         self.brain.check_can_run().map_err(|e| plain(&e))?;
-        let client = self.brain.client().map_err(|e| plain(&e))?;
-        let resp = client.github_confirm(ticket).await;
+        let client = self.client_for(a).map_err(|e| plain(&e))?;
+        let resp = self.guarded(a, client.github_confirm(ticket)).await;
         if !self.still(a) {
             return Err(copy::CANCELLED);
         }
@@ -1068,21 +1107,22 @@ impl GithubApp {
             Ok(()) => self.attempt(),
             Err(_) => None,
         };
-        if let Some(a) = a {
+        if let Some(a) = &a {
+            let a = a.clone();
             let bindings = self.store().gh_bindings(&a.seat)?;
             let pairs: HashSet<(u64, u64)> = bindings
                 .iter()
                 .filter(|b| b.bound_at_ms.is_some())
                 .filter_map(|b| Some((b.installation_id?, b.repo_id?)))
                 .collect();
-            if let Ok(client) = self.brain.client() {
+            if let Ok(client) = self.client_for(&a) {
                 for (inst, repo) in pairs {
                     if !self.still(&a) {
                         break;
                     }
                     match tokio::time::timeout(
                         Duration::from_secs(10),
-                        client.github_unbind(inst, repo),
+                        self.guarded(&a, client.github_unbind(inst, repo)),
                     )
                     .await
                     {
@@ -1095,7 +1135,11 @@ impl GithubApp {
                 }
             }
         }
-        self.store().gh_reset()?;
+        // Forget only what this disconnect was for: if another seat took over meanwhile, its
+        // state stays.
+        if a.as_ref().is_none_or(|a| self.still(a)) {
+            self.store().gh_reset()?;
+        }
         let mut v = self.status()?;
         v["unbound"] = json!(unbound);
         Ok(v)
@@ -1129,12 +1173,16 @@ impl GithubApp {
             return Ok(false);
         };
         let host = self.host.clone();
-        let projects = tokio::task::spawn_blocking(move || host.github_projects())
-            .await
-            .map_err(|_| BrainClientError::Local("project lookup failed".into()))?;
+        let projects = self
+            .guarded(a, async {
+                tokio::task::spawn_blocking(move || host.github_projects())
+                    .await
+                    .map_err(|_| BrainClientError::Local("project lookup failed".into()))
+            })
+            .await?;
         self.check(a)?;
         let existing = self.store().gh_bindings(&a.seat)?;
-        let client = self.brain.client()?;
+        let client = self.client_for(a)?;
         let wanted: HashSet<&str> = projects.iter().map(|p| p.project_id.as_str()).collect();
 
         // Projects that are gone: forget them locally, unbind their repo if no other project
@@ -1164,9 +1212,15 @@ impl GithubApp {
                 None => {
                     let host = self.host.clone();
                     let (pid, repo) = (p.project_id.clone(), p.repo.clone());
-                    let r = tokio::task::spawn_blocking(move || host.repo_id(&pid, &repo))
-                        .await
-                        .unwrap_or_else(|_| Err(copy::FAILED.to_owned()));
+                    let r = self
+                        .guarded(a, async {
+                            Ok(
+                                tokio::task::spawn_blocking(move || host.repo_id(&pid, &repo))
+                                    .await
+                                    .unwrap_or_else(|_| Err(copy::FAILED.to_owned())),
+                            )
+                        })
+                        .await?;
                     self.check(a)?;
                     r
                 }
@@ -1231,7 +1285,8 @@ impl GithubApp {
                 continue;
             }
             self.check(a)?;
-            match client.github_unbind(inst, repo).await {
+            match self.guarded(a, client.github_unbind(inst, repo)).await {
+                Err(BrainClientError::Cancelled) => return Err(stale()),
                 Ok(_) => {}
                 Err(e) if e.http_status() == Some(404) => {}
                 Err(e) => tracing::debug!(code = %e.stable_code(), "github unbind failed"),
@@ -1260,7 +1315,10 @@ impl GithubApp {
             if i == candidates.len() {
                 if tenant.is_none() {
                     self.check(a)?;
-                    let listed = client.github_installations().await;
+                    let listed = self.guarded(a, client.github_installations()).await;
+                    if matches!(listed, Err(BrainClientError::Cancelled)) {
+                        return Err(stale());
+                    }
                     self.check(a)?;
                     *tenant = Some(match listed {
                         Ok(r) => r.installation_ids,
@@ -1287,7 +1345,10 @@ impl GithubApp {
             let inst = candidates[i];
             i += 1;
             self.check(a)?;
-            let bound = client.github_bind(inst, repo_id).await;
+            let bound = self.guarded(a, client.github_bind(inst, repo_id)).await;
+            if matches!(bound, Err(BrainClientError::Cancelled)) {
+                return Err(stale());
+            }
             self.check(a)?;
             match bound {
                 Ok(_) => return Ok(Ok(inst)),
@@ -1390,12 +1451,14 @@ impl GithubApp {
                 continue;
             }
             let polled = async {
-                let client = self.brain.client()?;
+                let client = self.client_for(&a)?;
                 client.github_events(&cursor, wait_s).await
             };
             // A held request gives way to project changes and new connections: nothing is
             // lost, since unacknowledged events are returned again by the next request.
             let result = tokio::select! {
+                // Shutdown and a reset always win over an answer that is ready at the same time.
+                biased;
                 _ = self.shutdown.cancelled() => break,
                 _ = a.cancel.cancelled() => continue,
                 _ = self.wake.notified() => continue,

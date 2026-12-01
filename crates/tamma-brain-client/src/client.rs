@@ -138,6 +138,8 @@ pub struct RemoteWorkflowBrain {
     device: Arc<DeviceIdentity>,
     bearer: Option<Bearer>,
     store: Arc<crate::store::BrainStore>,
+    /// Seat requests made with this view go out only as this seat (a GitHub App seat key).
+    pinned_seat: Option<String>,
 }
 
 impl std::fmt::Debug for RemoteWorkflowBrain {
@@ -165,6 +167,7 @@ impl RemoteWorkflowBrain {
             device,
             store,
             bearer: bearer.map(|b| Bearer::Static(Arc::new(b))),
+            pinned_seat: None,
         }
     }
 
@@ -183,7 +186,22 @@ impl RemoteWorkflowBrain {
             device,
             store,
             bearer: Some(Bearer::Managed(auth)),
+            pinned_seat: None,
         }
+    }
+
+    /// This view, sending seat requests only as the seat with key `seat` (see
+    /// [`crate::github_app::seat_key`]): any other bearer fails the request with `Cancelled`
+    /// before it is sent.
+    pub(crate) fn pinned_to(mut self, seat: String) -> Self {
+        self.pinned_seat = Some(seat);
+        self
+    }
+
+    fn seat_is_pinned_one(&self, bearer: &str) -> bool {
+        self.pinned_seat.as_deref().is_none_or(|p| {
+            crate::github_app::seat_key(&self.base_url, bearer).as_deref() == Some(p)
+        })
     }
 
     fn require_consent(&self) -> BrainResult<()> {
@@ -399,6 +417,9 @@ impl RemoteWorkflowBrain {
     ) -> BrainResult<Resp> {
         self.require_consent()?;
         let bearer = self.bearer().await?;
+        if !self.seat_is_pinned_one(&bearer) {
+            return Err(BrainClientError::Cancelled);
+        }
         let payload = match body {
             Some(b) => {
                 Some(serde_json::to_vec(b).map_err(|e| BrainClientError::Invalid(e.to_string()))?)
@@ -414,8 +435,9 @@ impl RemoteWorkflowBrain {
                     // The request was made for one seat (an events request carries that
                     // seat's cursor): it is never sent again as another seat.
                     Ok(Some(fresh))
-                        if crate::github_app::seat_key(&self.base_url, &bearer)
-                            != crate::github_app::seat_key(&self.base_url, &fresh) =>
+                        if !self.seat_is_pinned_one(&fresh)
+                            || crate::github_app::seat_key(&self.base_url, &bearer)
+                                != crate::github_app::seat_key(&self.base_url, &fresh) =>
                     {
                         Err(BrainClientError::Cancelled)
                     }

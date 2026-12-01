@@ -926,8 +926,11 @@ async fn a_reset_while_asking_for_the_install_link_keeps_nothing() {
     let v = starting.await.unwrap().unwrap();
     assert_eq!(v["status"], "failed", "{v}");
     let s = app.status().unwrap();
-    assert_ne!(s["connect"]["status"], "waiting");
-    assert!(s["connect"]["install_url"].is_null());
+    // Nothing recorded: no stale "failed" view, no dead "waiting" entry blocking Connect.
+    assert!(s["connect"].is_null(), "{s}");
+    // Connect works again right away.
+    fx.mock.github_delay("/v2/github/install", 0);
+    assert_eq!(app.connect_start().await.unwrap()["status"], "waiting");
     assert!(!fx.brain.store().gh_any_state().unwrap());
 }
 
@@ -1050,4 +1053,36 @@ async fn a_refresh_into_another_seat_mid_poll_never_resends_the_old_cursor() {
     );
     assert_ne!(brain.github_seat_key().as_deref(), Some(key.as_str()));
     app.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn a_disconnect_racing_a_seat_switch_keeps_the_new_seats_state() {
+    let fx = fx().await;
+    fx.host.add("p-a", PROJECT_A, REPO_A, 1001);
+    let app = fx.app(fast());
+    fx.connect(&app, &[1001]).await;
+    app.sync_bindings().await.unwrap();
+    assert_eq!(fx.mock.github_bindings().len(), 1);
+    // Unbinding seat A's repository is slow; seat B signs in meanwhile.
+    fx.mock.github_delay("/v2/github/bindings", 400);
+    let disconnecting = {
+        let app = app.clone();
+        tokio::spawn(async move { app.disconnect().await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fx.brain
+        .set_session(
+            serde_json::from_value(json!({"seat_jwt": seat_for(Some("tenant-1"), "seat-b")}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let b = fx.key();
+    let w = fx.brain.store().gh_unchecked(&b);
+    w.set_installation(Some(88), 1).unwrap();
+    w.set_cursor("4").unwrap();
+    disconnecting.await.unwrap().unwrap();
+    let st = fx.brain.store().gh_state(&b).unwrap();
+    assert_eq!(st.installation_id, Some(88), "seat B's connection survives");
+    assert_eq!(st.cursor, "4");
 }

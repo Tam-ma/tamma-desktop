@@ -511,14 +511,20 @@ impl SeatAuth {
 
     /// The current seat value, refreshed first when it expires within a minute. A failed
     /// refresh falls back to the current value while it is still valid.
+    /// A request asks for one seat: if, while it waited for another refresh, the stored session
+    /// became another seat, it fails (`Cancelled`) instead of going out as that seat.
     pub async fn bearer(&self) -> BrainResult<Zeroizing<String>> {
         let s = self.load()?;
         if !s.needs_refresh(now_ms()) || !self.can_refresh(&s) {
             return Ok(s.seat_jwt);
         }
+        let expected = crate::github_app::seat_key(&s.brain_origin, &s.seat_jwt);
         let _guard = self.refresh_lock.lock().await;
         // Another request may have rotated it while we waited.
         let s = self.load()?;
+        if crate::github_app::seat_key(&s.brain_origin, &s.seat_jwt) != expected {
+            return Err(BrainClientError::Cancelled);
+        }
         if !s.needs_refresh(now_ms()) || !self.can_refresh(&s) {
             return Ok(s.seat_jwt);
         }
@@ -543,6 +549,12 @@ impl SeatAuth {
         let _guard = self.refresh_lock.lock().await;
         let s = self.load()?;
         if s.seat_jwt.as_str() != rejected {
+            // Rotated meanwhile; if into another seat, this request doesn't go out as it.
+            if crate::github_app::seat_key(&s.brain_origin, rejected)
+                != crate::github_app::seat_key(&s.brain_origin, &s.seat_jwt)
+            {
+                return Err(BrainClientError::Cancelled);
+            }
             return Ok(Some(s.seat_jwt));
         }
         if !self.can_refresh(&s) {
@@ -1018,6 +1030,63 @@ impl LoginFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_bearer_waiting_for_a_refresh_never_returns_another_seats_value() {
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let identity =
+            DeviceIdentity::load_or_create(dir.path()).unwrap_or_else(|_| unreachable!());
+        let device = DeviceSlot::new(dir.path().to_path_buf(), Arc::new(identity));
+        let session = SessionStore::new(dir.path());
+        let store = Arc::new(BrainStore::open_in_memory().unwrap_or_else(|_| unreachable!()));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (origin, portal) = ("https://brain.example", "https://portal.example");
+        let save = |sub: &str| {
+            let claims = serde_json::json!({"tid": "t1", "sub": sub});
+            let seat = [
+                "h.",
+                &crate::device::b64e(claims.to_string().as_bytes()),
+                ".s",
+            ]
+            .concat();
+            session
+                .save_session(&SeatSession {
+                    brain_origin: origin.into(),
+                    auth_origin: Some(portal.into()),
+                    seat_jwt: Zeroizing::new(seat),
+                    refresh_token: Some(Zeroizing::new(format!(
+                        "rt-{}",
+                        uuid::Uuid::new_v4().simple()
+                    ))),
+                    // Due for a refresh, so the request queues on the refresh lock.
+                    expires_at_ms: Some(now_ms() + 1_000),
+                    seat_tier: Some(SeatTier::Pro),
+                    tamma_ai_enabled: Some(true),
+                    email: None,
+                })
+                .is_ok()
+        };
+        assert!(save("seat-a"));
+        let auth = SeatAuth::new(
+            session.clone(),
+            origin.into(),
+            Some(DeviceAuthClient::new(reqwest::Client::new(), portal.into())),
+            device,
+            store,
+            lock.clone(),
+        );
+        let held = lock.lock().await;
+        let waiting = tokio::spawn(async move { auth.bearer().await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Another request refreshed into seat B while A's request waited.
+        assert!(save("seat-b"));
+        drop(held);
+        let got = waiting.await.ok();
+        assert!(
+            matches!(got, Some(Err(BrainClientError::Cancelled))),
+            "A's request must fail, not carry B's value"
+        );
+    }
 
     #[test]
     fn verification_links_must_be_tls_and_free_of_secrets() {
