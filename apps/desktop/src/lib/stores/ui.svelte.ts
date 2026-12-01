@@ -105,8 +105,8 @@ function safeStorage(): Storage | null {
 }
 
 /** Global views open in the center zone; the 4-zone shell stays intact. */
-export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings" | "welcome" | "connectors" | "lineage" | "preferences";
-export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings", "welcome", "connectors", "lineage", "preferences"];
+export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings" | "welcome" | "connectors" | "lineage" | "preferences" | "activity";
+export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings", "welcome", "connectors", "lineage", "preferences", "activity"];
 
 /** `true` when the OS asks for reduced motion (animations are also disabled in CSS). */
 export function prefersReducedMotion(): boolean {
@@ -165,6 +165,9 @@ export class UiStore {
   dockTab = $state<string | null>(null);
   dockSplitTab = $state<string | null>(null);
 
+  /** Checkpoint requested by the project's Activity view. */
+  focusCheckpoint = $state<string | null>(null);
+  focusCheckpointRequest = $state(0);
   /** Lawh decision to highlight in the Reading Room / right pane. */
   focusDecision = $state<string | null>(null);
 
@@ -343,6 +346,12 @@ export class UiStore {
     this.leaveZen();
     this.rightOpen = true;
     this.setRightTab(tab);
+  }
+
+  openCheckpoint(checkpointId: string): void {
+    this.focusCheckpoint = checkpointId;
+    this.focusCheckpointRequest += 1;
+    this.openRight("diff");
   }
 
   /** Open a global view; selecting the active one again returns to orc. */

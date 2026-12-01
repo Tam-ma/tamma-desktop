@@ -16,6 +16,7 @@
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
   const PAGE_ROWS = 400;
+  let { focusId = null, focusRequest = 0 }: { focusId?: string | null; focusRequest?: number } = $props();
   const checkpoints = $derived(daemon.state.checkpoints.filter(cp => (!cp.projectId || cp.projectId === daemon.state.activeProjectId)).sort((a, b) => Number(b.threadId === ui.treeSelection) - Number(a.threadId === ui.treeSelection) || b.at - a.at));
   let selectedId = $state<string | null>(null);
   const selected = $derived<Checkpoint | null>(checkpoints.find((c) => c.id === selectedId) ?? checkpoints[0] ?? null);
@@ -51,6 +52,14 @@
       if (selected?.id === requested) loading = false;
     }
   }
+
+  $effect(() => {
+    focusRequest;
+    if (focusId && focusId === ui.focusCheckpoint && checkpoints.some((checkpoint) => checkpoint.id === focusId)) {
+      selectedId = focusId;
+      ui.focusCheckpoint = null;
+    }
+  });
 
   $effect(() => {
     if (selected?.state !== "open") return;

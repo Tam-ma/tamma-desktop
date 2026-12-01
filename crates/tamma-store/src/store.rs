@@ -1,7 +1,7 @@
 //! The [`Store`] handle: one dedicated blocking writer thread fed by a bounded mailbox, a small
 //! pool of short-lived read connections, a commit-hint broadcast, and the blob store.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -188,6 +188,124 @@ fn configure(conn: &Connection, config: &StoreConfig, writer: bool) -> Result<()
     Ok(())
 }
 
+const REPLAY_BATCH: usize = 512;
+const REPLAY_CHECKPOINT_INTERVAL: u64 = 2_048;
+const MAX_REPLAY_CHECKPOINTS: usize = 16;
+
+/// Resumable historical projection. Periodic in-memory snapshots make backward scrubbing start
+/// near the requested sequence instead of folding the entire log again.
+pub struct ReplaySession {
+    mem: Connection,
+    cursor: Seq,
+    checkpoints: BTreeMap<Seq, Connection>,
+    next_checkpoint: u64,
+}
+
+impl fmt::Debug for ReplaySession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplaySession")
+            .field("cursor", &self.cursor)
+            .field("checkpoints", &self.checkpoints.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReplaySession {
+    pub fn new() -> Result<Self> {
+        let mem = Connection::open_in_memory()?;
+        mem.execute_batch(migrations::PROJECTION_SCHEMA)?;
+        Ok(Self {
+            mem,
+            cursor: Seq::ZERO,
+            checkpoints: BTreeMap::new(),
+            next_checkpoint: REPLAY_CHECKPOINT_INTERVAL,
+        })
+    }
+
+    fn copy_projection(source: &Connection) -> Result<Connection> {
+        let mut dest = Connection::open_in_memory()?;
+        rusqlite::backup::Backup::new(source, &mut dest)?.run_to_completion(
+            128,
+            Duration::ZERO,
+            None,
+        )?;
+        Ok(dest)
+    }
+
+    fn restore_before(&mut self, target: Seq) -> Result<()> {
+        let nearest = self
+            .checkpoints
+            .range(..=target)
+            .next_back()
+            .map(|(seq, _)| *seq);
+        if let Some(seq) = nearest {
+            self.mem = Self::copy_projection(&self.checkpoints[&seq])?;
+            self.cursor = seq;
+        } else {
+            *self = Self::new()?;
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&mut self) -> Result<()> {
+        if self.cursor.get() < self.next_checkpoint {
+            return Ok(());
+        }
+        let snapshot = Self::copy_projection(&self.mem)?;
+        self.checkpoints.insert(self.cursor, snapshot);
+        while self.checkpoints.len() > MAX_REPLAY_CHECKPOINTS {
+            if let Some(oldest) = self.checkpoints.keys().next().copied() {
+                self.checkpoints.remove(&oldest);
+            }
+        }
+        self.next_checkpoint = self.cursor.get().saturating_add(REPLAY_CHECKPOINT_INTERVAL);
+        Ok(())
+    }
+
+    fn fold_to(&mut self, store: &Store, target: Seq) -> Result<Seq> {
+        let through = target.min(store.head()?);
+        if through < self.cursor {
+            self.restore_before(through)?;
+        }
+        let all = EventFilter::all();
+        while self.cursor < through {
+            let after = self.cursor;
+            let batch = store
+                .read(|conn| query::matching_events(conn, &all, after, through, REPLAY_BATCH))?;
+            let Some(last) = batch.last() else {
+                break;
+            };
+            for event in &batch {
+                projection::apply(&self.mem, event)?;
+            }
+            self.cursor = last.seq;
+            self.checkpoint()?;
+        }
+        Ok(through)
+    }
+
+    pub fn state_at(&mut self, store: &Store, target: Seq) -> Result<(Snapshot, String)> {
+        let through = self.fold_to(store, target)?;
+        let snapshot = query::snapshot_at(&self.mem, through, usize::MAX >> 1)?;
+        Ok((snapshot, projection::digest(&self.mem)?))
+    }
+
+    /// Reads one projected row at `target` without materializing every projection table.
+    pub fn projection_at(
+        &mut self,
+        store: &Store,
+        target: Seq,
+        aggregate: &str,
+        id: &str,
+    ) -> Result<(Seq, Option<projection::ProjectionRow>)> {
+        let spec = projection::spec_for(aggregate)
+            .ok_or_else(|| StoreError::Invalid(format!("unknown projection `{aggregate}`")))?;
+        let through = self.fold_to(store, target)?;
+        let row = projection::read_row(&self.mem, spec, id)?;
+        Ok((through, row))
+    }
+}
+
 impl Store {
     /// Opens the store inside a canonical state root (`tamma.db`, `blobs/`).
     pub fn open(root: &StateRoot, config: StoreConfig) -> Result<Store> {
@@ -362,27 +480,7 @@ impl Store {
     /// using the same reducers as the live writer. Never touches live state or dispatches
     /// effects. Returns the snapshot and its digest.
     pub fn state_at(&self, target: Seq) -> Result<(Snapshot, String)> {
-        const BATCH: usize = 512;
-        let mem = Connection::open_in_memory()?;
-        mem.execute_batch(migrations::PROJECTION_SCHEMA)?;
-        let through = self.read(|c| {
-            let through = target.min(query::head(c)?);
-            let all = EventFilter::all();
-            let mut after = Seq::ZERO;
-            loop {
-                let batch = query::matching_events(c, &all, after, through, BATCH)?;
-                for event in &batch {
-                    projection::apply(&mem, event)?;
-                }
-                match batch.last() {
-                    Some(last) if batch.len() == BATCH => after = last.seq,
-                    _ => break,
-                }
-            }
-            Ok(through)
-        })?;
-        let snapshot = query::snapshot_at(&mem, through, usize::MAX >> 1)?;
-        Ok((snapshot, projection::digest(&mem)?))
+        ReplaySession::new()?.state_at(self, target)
     }
 
     pub fn receipt(

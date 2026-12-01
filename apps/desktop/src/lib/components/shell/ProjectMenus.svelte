@@ -36,6 +36,7 @@
           {#if project.id === daemon.state.activeProjectId}<Icon name="check" class="ms-auto" size={13}/>{/if}
         </DropdownMenu.Item>
       {/each}
+      <DropdownMenu.Item class={itemClass} disabled={!daemon.activeProject} onSelect={() => ui.openView("activity")}>{i18n.t("view.activity.title")}<Icon name="activity" class="ms-auto" size={13}/></DropdownMenu.Item>
       {#if daemon.state.projects.some(p => !p.scratch)}<DropdownMenu.Separator class="my-1 h-px bg-line" />{/if}
       <DropdownMenu.Item class={itemClass} disabled={!daemon.isLive} onSelect={() => void addProjectFromWindow()}>{i18n.t("project.add")}</DropdownMenu.Item>
     </DropdownMenu.Content>

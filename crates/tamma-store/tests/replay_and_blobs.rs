@@ -8,8 +8,8 @@ use common::*;
 use serde_json::json;
 use tamma_core::{EventFilter, Seq, REPLAY_WINDOW};
 use tamma_store::{
-    AppendRequest, BlobLookup, EventQuery, Retention, SnapshotReason, Store, StoreConfig,
-    StoreError, SyncResponse,
+    AppendRequest, BlobLookup, EventQuery, ReplaySession, Retention, SnapshotReason, Store,
+    StoreConfig, StoreError, SyncResponse,
 };
 
 fn fill(store: &Store, scope: &str, n: usize) {
@@ -216,6 +216,74 @@ fn historical_replay_matches_live_projections() {
 
     // Historical reads never move live state.
     assert_eq!(store.head().unwrap(), head);
+}
+
+#[test]
+fn resumable_replay_folds_forward_and_restores_nearest_snapshots() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    append_one(
+        &store,
+        ev(
+            "WORKFLOW.START.COMPLETED",
+            json!({"workflow_id": "w", "project_id": "p"}),
+            &[],
+        ),
+    );
+    let mid = append_one(
+        &store,
+        ev(
+            "WORKFLOW.STAGE.COMPLETED",
+            json!({"workflow_id": "w", "project_id": "p", "status": "planning"}),
+            &[],
+        ),
+    );
+    fill(&store, "noise", 5_000);
+    let done = append_one(
+        &store,
+        ev(
+            "WORKFLOW.STAGE.COMPLETED",
+            json!({"workflow_id": "w", "project_id": "p", "status": "done"}),
+            &[],
+        ),
+    );
+
+    let mut session = ReplaySession::new().unwrap();
+    for target in [done, mid, Seq::new(3_000).unwrap(), mid, done] {
+        let (through, row) = session
+            .projection_at(&store, target, "WORKFLOW", "w")
+            .unwrap();
+        assert_eq!(through, target);
+        let row = row.unwrap();
+        let (snapshot, _) = store.state_at(target).unwrap();
+        let expected = snapshot
+            .tables
+            .iter()
+            .find(|table| table.name == "workflows")
+            .unwrap()
+            .rows
+            .iter()
+            .find(|row| row.id == "w")
+            .unwrap();
+        assert_eq!(row, *expected);
+    }
+
+    let latest = append_one(
+        &store,
+        ev(
+            "WORKFLOW.STAGE.COMPLETED",
+            json!({"workflow_id": "w", "project_id": "p", "status": "latest"}),
+            &[],
+        ),
+    );
+    let (_, row) = session
+        .projection_at(&store, latest, "WORKFLOW", "w")
+        .unwrap();
+    assert_eq!(row.unwrap().status, "latest");
+    let (_, missing) = session
+        .projection_at(&store, latest, "WORKFLOW", "other")
+        .unwrap();
+    assert!(missing.is_none());
 }
 
 #[test]
