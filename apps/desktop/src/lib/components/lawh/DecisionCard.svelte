@@ -25,6 +25,7 @@
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
   import ReviewThread from "../review/ReviewThread.svelte";
+  import CollapsibleSummary from "./CollapsibleSummary.svelte";
   import DocumentPreview from "./DocumentPreview.svelte";
 
   let { decision, compact = false, highlighted = false }: { decision: LawhDecision; compact?: boolean; highlighted?: boolean } = $props();
@@ -50,6 +51,7 @@
   const headerLabel = $derived(formatDecisionHeader(decision, project));
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const displaySummary = $derived(plainDecisionSummary(decision.summary));
+  const verdict = $derived(typeof decision.documentBody?.["verdict"] === "string" ? decision.documentBody["verdict"].trim().replaceAll("_", " ") : "");
   const detailRows = $derived(decisionDetailRows(decision));
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
@@ -203,14 +205,17 @@
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
   </div>
-  <h3 id="decision-title-{decision.id}" class="mt-2 text-sm leading-snug font-semibold">{displayTitle}</h3>
+  <div class="mt-2 flex flex-wrap items-center gap-2">
+    <h3 id="decision-title-{decision.id}" class="text-sm leading-snug font-semibold">{displayTitle}</h3>
+    {#if verdict}<span class="chip text-muted" data-testid="decision-verdict">{verdict}</span>{/if}
+  </div>
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
-  {#if displaySummary && (!compact || isTask)}<p class="mt-1 text-muted">{displaySummary}</p>{/if}
+  {#if displaySummary && (!compact || isTask)}<CollapsibleSummary text={displaySummary} class="mt-1 text-muted" />{/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
       <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
     {/if}
-    <DocumentPreview {decision} projectName={project} maxHeight={compact ? "14rem" : "22rem"} />
+    <DocumentPreview {decision} hideVerdict={!!verdict} projectName={project} maxHeight={compact ? "14rem" : "22rem"} />
   {/if}
 
   {#if askConflict !== null}
@@ -220,6 +225,21 @@
       <button type="button" class="btn btn-sm" onclick={() => (askConflict = null)}>{i18n.t("reversible.pinWins")}</button>
     </div>
   {/if}
+
+  {#if detailRows.length > 0}
+    <details class="mt-2.5 text-2xs text-muted" data-testid="decision-details">
+      <summary class="cursor-pointer select-none hover:text-fg">{i18n.t("decision.details")}</summary>
+      <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
+        {#each detailRows as row (row.label)}
+          <dt class="text-faint">{row.label}</dt>
+          <dd class="truncate text-fg select-text" title={row.value}>{row.value}</dd>
+        {/each}
+      </dl>
+    </details>
+  {/if}
+
+  {#if !locked && conflict}<p class="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-danger" role="alert" data-testid="decision-conflict">{conflict}</p>{/if}
+  {#if !locked && error}<p class="mt-2 text-danger" role="alert" data-testid="decision-error">{error}</p>{/if}
 
   {#if isMultiVoter}
     <div class="mt-3" data-testid="agreement">
@@ -266,26 +286,28 @@
     {/if}
 
     {#if !locked && decision.options.length}
-      {#if decision.severity === "always_escalate"}
-        <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
-          <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
-          {i18n.t("decision.ack")}
-        </label>
-      {/if}
-      <div class="mt-3 flex items-center gap-2">
-        <span class="text-2xs text-muted">
-          {#if decision.myVote && selected === decision.myVote}
-            {i18n.t("decision.voteRecorded")}
-          {:else if selected}
-            {i18n.t("decision.confirmToRecord")}
-          {:else}
-            {i18n.t("decision.voteThenLock")}
-          {/if}
-        </span>
-        <button type="button" class="btn btn-sm btn-primary ms-auto" disabled={!canSubmit} onclick={() => selected && void submit(selected)} data-testid="decision-submit">
-          <Icon name={willSettle ? "lock" : "checkCircle"} size={13} />{busy ? i18n.t("decision.recording") : willSettle ? i18n.t("decision.lock") : i18n.t("decision.submitVote")}
-        </button>
-      </div>
+      <footer class="sticky bottom-0 z-10 -mx-4 mt-3 border-t border-line bg-surface px-4 py-2">
+        {#if decision.severity === "always_escalate"}
+          <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
+            <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
+            {i18n.t("decision.ack")}
+          </label>
+        {/if}
+        <div class="mt-3 flex items-center gap-2">
+          <span class="text-2xs text-muted">
+            {#if decision.myVote && selected === decision.myVote}
+              {i18n.t("decision.voteRecorded")}
+            {:else if selected}
+              {i18n.t("decision.confirmToRecord")}
+            {:else}
+              {i18n.t("decision.voteThenLock")}
+            {/if}
+          </span>
+          <button type="button" class="btn btn-sm btn-primary ms-auto" disabled={!canSubmit} onclick={() => selected && void submit(selected)} data-testid="decision-submit">
+            <Icon name={willSettle ? "lock" : "checkCircle"} size={13} />{busy ? i18n.t("decision.recording") : willSettle ? i18n.t("decision.lock") : i18n.t("decision.submitVote")}
+          </button>
+        </div>
+      </footer>
     {/if}
   {:else if decision.options.length}
     {#if locked}
@@ -305,85 +327,72 @@
         <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
       {/if}
     {:else}
-      {#if decision.severity === "always_escalate"}
-        <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
-          <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
-          {i18n.t("decision.ack")}
-        </label>
-      {/if}
-      <div class="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: displayTitle })} data-testid="decision-actions">
-        {#each decision.options as o (o.id)}
-          {@const primary = !needsTwoStep(o) && (o.recommended || o.id === "accept")}
-          {@const activePending = pendingOption === o.id}
-          <button
-            type="button"
-            class="btn btn-sm {primary ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
-            disabled={busy || !ackSatisfied}
-            title={o.detail}
-            data-testid="decision-option-{o.id}"
-            onclick={() => clickSingleOption(o)}
-          >
-            {busy && submittingId === o.id ? i18n.t("decision.recording") : o.label}
-          </button>
-        {/each}
-      </div>
-      {#if pendingChoice}
-        <div class="mt-2.5 rounded-lg border border-line bg-surface-2 p-2.5" data-testid="decision-confirm">
-          {#if needsFeedback}
-            <label class="flex flex-col gap-1 text-2xs text-muted">
-              <span>{i18n.t("decision.feedbackLabel")}</span>
-              <textarea
-                rows="2"
-                class="field h-auto w-full resize-y py-1.5 text-xs"
-                placeholder={i18n.t("decision.feedbackPlaceholder")}
-                bind:value={feedback}
-                disabled={busy}
-                data-testid="decision-feedback"
-              ></textarea>
-            </label>
-          {:else}
-            <p class="text-xs text-muted">{i18n.t("decision.confirmDestructive", { label: pendingChoice.label })}</p>
-          {/if}
-          <div class="mt-2 flex items-center justify-end gap-2">
+      <footer class="sticky bottom-0 z-10 -mx-4 mt-3 border-t border-line bg-surface px-4 py-2">
+        {#if decision.severity === "always_escalate"}
+          <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
+            <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} />
+            {i18n.t("decision.ack")}
+          </label>
+        {/if}
+        <div class="flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: displayTitle })} data-testid="decision-actions">
+          {#each decision.options as o (o.id)}
+            {@const primary = !needsTwoStep(o) && (o.recommended || o.id === "accept")}
+            {@const activePending = pendingOption === o.id}
             <button
               type="button"
-              class="btn btn-sm btn-ghost"
-              disabled={busy}
-              data-testid="decision-confirm-cancel"
-              onclick={() => {
-                pendingOption = null;
-                feedback = "";
-              }}
+              class="btn btn-sm {primary ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
+              disabled={busy || !ackSatisfied}
+              title={o.detail}
+              data-testid="decision-option-{o.id}"
+              onclick={() => clickSingleOption(o)}
             >
-              {i18n.t("common.cancel")}
+              {busy && submittingId === o.id ? i18n.t("decision.recording") : o.label}
             </button>
-            <button
-              type="button"
-              class="btn btn-sm {isDestructiveOption(pendingChoice) ? 'btn-danger' : 'btn-primary'}"
-              disabled={!canConfirmPending}
-              data-testid="decision-confirm-submit"
-              onclick={() => void submit(pendingChoice.id)}
-            >
-              {busy ? i18n.t("decision.recording") : i18n.t("decision.confirmAction")}
-            </button>
-          </div>
+          {/each}
         </div>
-      {/if}
+        {#if pendingChoice}
+          <div class="mt-2.5 rounded-lg border border-line bg-surface-2 p-2.5" data-testid="decision-confirm">
+            {#if needsFeedback}
+              <label class="flex flex-col gap-1 text-2xs text-muted">
+                <span>{i18n.t("decision.feedbackLabel")}</span>
+                <textarea
+                  rows="2"
+                  class="field h-auto w-full resize-y py-1.5 text-xs"
+                  placeholder={i18n.t("decision.feedbackPlaceholder")}
+                  bind:value={feedback}
+                  disabled={busy}
+                  data-testid="decision-feedback"
+                ></textarea>
+              </label>
+            {:else}
+              <p class="text-xs text-muted">{i18n.t("decision.confirmDestructive", { label: pendingChoice.label })}</p>
+            {/if}
+            <div class="mt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                disabled={busy}
+                data-testid="decision-confirm-cancel"
+                onclick={() => {
+                  pendingOption = null;
+                  feedback = "";
+                }}
+              >
+                {i18n.t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm {isDestructiveOption(pendingChoice) ? 'btn-danger' : 'btn-primary'}"
+                disabled={!canConfirmPending}
+                data-testid="decision-confirm-submit"
+                onclick={() => void submit(pendingChoice.id)}
+              >
+                {busy ? i18n.t("decision.recording") : i18n.t("decision.confirmAction")}
+              </button>
+            </div>
+          </div>
+        {/if}
+      </footer>
     {/if}
-  {/if}
-
-  {#if !locked && conflict}<p class="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-danger" role="alert" data-testid="decision-conflict">{conflict}</p>{/if}
-  {#if !locked && error}<p class="mt-2 text-danger" role="alert" data-testid="decision-error">{error}</p>{/if}
-
-  {#if detailRows.length > 0}
-    <details class="mt-2.5 text-2xs text-muted" data-testid="decision-details">
-      <summary class="cursor-pointer select-none hover:text-fg">{i18n.t("decision.details")}</summary>
-      <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
-        {#each detailRows as row (row.label)}
-          <dt class="text-faint">{row.label}</dt>
-          <dd class="truncate text-fg select-text" title={row.value}>{row.value}</dd>
-        {/each}
-      </dl>
-    </details>
   {/if}
 </article>

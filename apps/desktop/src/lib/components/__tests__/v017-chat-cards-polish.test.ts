@@ -129,7 +129,7 @@ describe("v0.1.7 copy polish", () => {
     expect(state.decisions[0]?.summary).toBe("Check the reviewer's verdict and decide whether work should continue.");
   });
 
-  it("shows project + plain subject on DecisionCard and hides raw task/worktree ids in Details", () => {
+  it("shows project + plain subject on DecisionCard and hides raw task/worktree ids in Details", async () => {
     daemon.state.projects = [
       {
         id: "shop",
@@ -160,7 +160,7 @@ describe("v0.1.7 copy polish", () => {
       documentId: "doc-review-1",
       documentType: "review",
       documentBody: {
-        summary: "Looks good — all pagination tests pass.",
+        summary: "All pagination tests pass. ".repeat(30),
         verdict: "approve",
         subject: { kind: "diff", id: "wt-01a22e01-deadbeef", revision: "abcdef1234567890" },
       },
@@ -173,6 +173,9 @@ describe("v0.1.7 copy polish", () => {
       lockedOption: null,
     };
 
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.textContent?.startsWith("All pagination tests pass.") ? 100 : 0;
+    });
     render(DecisionCard, { props: { decision: reviewDecision } });
 
     expect(screen.getByTestId("decision-header-meta")).toHaveTextContent("Change in shop-utils");
@@ -180,6 +183,17 @@ describe("v0.1.7 copy polish", () => {
     expect(screen.getByTestId("decision-document")).toHaveTextContent("Change in shop-utils");
     expect(screen.getByTestId("decision-document").textContent).not.toContain("wt-01a22e01");
     expect(screen.getByText("Check the reviewer's verdict and decide whether work should continue.")).toBeInTheDocument();
+
+    expect(screen.getByTestId("decision-verdict")).toHaveTextContent("approve");
+    expect(screen.getByTestId("decision-document")).not.toHaveTextContent("Verdict");
+    expect(screen.getByTestId("decision-actions").closest("footer")).toHaveClass("sticky", "bottom-0");
+    const toggle = screen.getByRole("button", { name: "Show more" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    toggle.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+    await userEvent.keyboard(" ");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
 
     const details = screen.getByTestId("decision-details") as HTMLDetailsElement;
     expect(details.open).toBe(false);

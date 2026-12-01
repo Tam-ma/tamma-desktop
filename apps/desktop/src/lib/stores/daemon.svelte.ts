@@ -598,16 +598,20 @@ export class DaemonStore {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let running = false;
+    const graceMs = 300;
+    let firstSeen = new Map<string, number>();
+    let nextApprovalCheck = Infinity;
     const drainedTurns = new Set<string>();
     const schedule = () => {
       if (stopped) return;
       clearTimeout(timer);
       const activeChat = Object.keys(this.chatSessions).length > 0 || Object.keys(this.chatInFlight).length > 0;
-      timer = setTimeout(() => void refresh(), activeChat ? 40 : 500);
+      timer = setTimeout(() => void refresh(), Math.min(activeChat ? 40 : 500, nextApprovalCheck));
     };
     const refresh = async () => {
       if (stopped || running) return;
       running = true;
+      nextApprovalCheck = Infinity;
       try {
         const live = await this.liveTurns();
         if (stopped) return;
@@ -656,7 +660,20 @@ export class DaemonStore {
           }
           return page.approvals.map(a => ({ ...a, projectId: String(t["project_id"] ?? ""), subThreadId: typeof t["sub_thread_id"] === "string" ? t["sub_thread_id"] : null }));
         }));
-        if (!stopped) this.approvals = pages.flat();
+        if (!stopped) {
+          const now = Date.now();
+          const current = new Map<string, number>();
+          this.approvals = pages.flat().filter(approval => {
+            const key = JSON.stringify([approval.turnId, approval.requestId]);
+            const since = firstSeen.get(key) ?? now;
+            current.set(key, since);
+            const remaining = since + graceMs - now;
+            if (remaining <= 0) return true;
+            nextApprovalCheck = Math.min(nextApprovalCheck, remaining);
+            return false;
+          });
+          firstSeen = current;
+        }
       } catch {
         // The live snapshot is rebuilt on the next successful poll.
       } finally {
