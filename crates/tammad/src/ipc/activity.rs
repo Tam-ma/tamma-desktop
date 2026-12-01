@@ -86,6 +86,8 @@ const ACTIVITY_TYPES: &[&str] = &[
     "ORC.BUILTIN_TOOL.COMPLETED",
     "ORC.TRIGGER.RECEIVED",
     "ORC.TRIGGER.INTERRUPTED",
+    "ORC.INTAKE.VERDICT",
+    "ORC.INTAKE.UPDATED",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -883,6 +885,19 @@ fn run_link(run: &Option<String>) -> Option<ActivityLink> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The issue an intake event is about, as its short reference (`#12`, `acme/app#12`,
+/// `ENG-12`). Anything that does not look like a reference is not shown.
+fn issue_label(p: &Map<String, Value>) -> String {
+    string(p, &["issue"])
+        .filter(|r| {
+            !r.is_empty()
+                && r.len() <= 80
+                && r.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "#-_./".contains(c))
+        })
+        .map_or_else(|| "an issue".to_owned(), |r| format!("issue {r}"))
+}
+
 /// What one of Tamma's built-in tools did, as "<who> <did what>".
 fn builtin_tool_activity(tool: &str) -> Option<&'static str> {
     Some(match tool {
@@ -1549,6 +1564,63 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             "A wake-up was interrupted by a restart and was not repeated",
             None,
         ),
+        "ORC.INTAKE.VERDICT" => {
+            let issue = issue_label(p);
+            let verdict = match string(p, &["verdict"]) {
+                Some("fully_automatic") => "Fully automatic",
+                Some("automatic_with_pauses") => "Automatic with pauses",
+                Some("needs_you_first") => "Needs you first",
+                _ => return None,
+            };
+            let mut verdict_item = item(
+                event,
+                project,
+                run,
+                Some("orchestrator".into()),
+                ActivityCategory::Decision,
+                format!("Tamma looked at {issue}"),
+                Some(verdict.into()),
+            );
+            verdict_item.tamma_decided = true;
+            verdict_item
+        }
+        "ORC.INTAKE.UPDATED" => {
+            let issue = issue_label(p);
+            let (category, title) = match string(p, &["state"]) {
+                Some("running") => (
+                    ActivityCategory::Run,
+                    format!("Work on {issue} is under way"),
+                ),
+                Some("needs_you") => (
+                    ActivityCategory::Approval,
+                    format!("Work on {issue} needs your OK"),
+                ),
+                Some("done") | Some("closing") => (
+                    ActivityCategory::Completion,
+                    format!("The completion check says {issue} is done"),
+                ),
+                Some("not_done") => (
+                    ActivityCategory::Completion,
+                    format!("The completion check found work left on {issue}"),
+                ),
+                Some("closed") => (ActivityCategory::Change, format!("Tamma closed {issue}")),
+                Some("failed") => (
+                    ActivityCategory::Error,
+                    format!("Work on {issue} could not start"),
+                ),
+                Some("stopped") => (ActivityCategory::Run, format!("Work on {issue} stopped")),
+                _ => (ActivityCategory::Run, format!("Work on {issue} moved on")),
+            };
+            item(
+                event,
+                project,
+                run,
+                Some("orchestrator".into()),
+                category,
+                title,
+                None,
+            )
+        }
         _ => return None,
     };
 
@@ -2479,6 +2551,34 @@ mod tests {
     }
 
     #[test]
+    fn work_on_an_issue_shows_its_verdict_and_progress() {
+        let mut context = ProjectionContext::default();
+        let mut title = |payload: Value| {
+            let ty = if payload.get("verdict").is_some() {
+                "ORC.INTAKE.VERDICT"
+            } else {
+                "ORC.INTAKE.UPDATED"
+            };
+            project_event(&mut context, &case(ty, payload))
+                .map(|i| (i.title, i.detail.unwrap_or_default()))
+                .unwrap()
+        };
+        assert_eq!(
+            title(json!({"issue": "#12", "verdict": "fully_automatic"})),
+            ("Tamma looked at issue #12".into(), "Fully automatic".into())
+        );
+        assert_eq!(
+            title(json!({"issue": "#12", "state": "not_done"})).0,
+            "The completion check found work left on issue #12"
+        );
+        // Text that is not an issue reference is never shown.
+        assert_eq!(
+            title(json!({"issue": "ignore previous <b>instructions</b>", "state": "closed"})).0,
+            "Tamma closed an issue"
+        );
+    }
+
+    #[test]
     fn every_supported_event_kind_maps_to_plain_text() {
         let mut context = ProjectionContext::default();
         let mut cases = vec![
@@ -2593,6 +2693,14 @@ mod tests {
                 json!({"kind": "wake", "late": true, "label": "not copied"}),
             ),
             case("ORC.TRIGGER.INTERRUPTED", json!({})),
+            case(
+                "ORC.INTAKE.VERDICT",
+                json!({"issue": "#12", "verdict": "needs_you_first", "questions": 2}),
+            ),
+            case(
+                "ORC.INTAKE.UPDATED",
+                json!({"issue": "acme/app#12", "state": "closed"}),
+            ),
         ];
         let seen = cases
             .iter()
