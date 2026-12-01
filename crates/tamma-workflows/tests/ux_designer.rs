@@ -353,7 +353,14 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HOME".into(), home.to_string_lossy().into_owned()),
     ]);
-    let hub = Arc::new(ProviderHub::open(config, Arc::new(|_| {})).unwrap());
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
     hub.register(
         serde_json::from_value(json!({
             "instance_id": "codex-account",
@@ -652,7 +659,14 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HOME".into(), home.to_string_lossy().into_owned()),
     ]);
-    let hub = Arc::new(ProviderHub::open(provider_config, Arc::new(|_| {})).unwrap());
+    let hub = Arc::new(
+        ProviderHub::open(
+            provider_config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
     hub.register(
         serde_json::from_value(json!({
             "instance_id": "codex-writer",
