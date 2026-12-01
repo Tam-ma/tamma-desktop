@@ -1,21 +1,51 @@
 /**
  * Fast structured decisions (Epic D12 / Story D12-8): settings model, catalog
- * policy serialization (`decisions.consent`, `decisions.P1`..`decisions.P7`),
- * and plain-English decision explanations.
+ * policy serialization (`decisions.consent`, `decisions.P3`..`decisions.P7`),
+ * and plain-English decision explanations. P1 and P2 stay permanently local.
  *
  * All user-facing wording stays plain English and complies with the desktop
  * copy guard (no internal subsystem names).
  */
 import type { DecisionPointPolicyWire, DecisionRoleModelPairWire } from "../ipc/daemon-ops";
 
-export const DECISION_POINT_IDS = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"] as const;
+export const DECISION_POINT_IDS = ["P3", "P4", "P5", "P6", "P7"] as const;
 export type DecisionPointId = (typeof DECISION_POINT_IDS)[number];
 
 export const DECISION_MODES = ["off", "observe", "recommend", "act"] as const;
 export type DecisionMode = (typeof DECISION_MODES)[number];
 
 export const FAST_DECISIONS_CONSENT_TEXT =
-  "Tamma will send short summaries (your request, tool commands, review comments) to TypeSafe to decide faster. Code files are not sent.";
+  "Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.";
+
+export const TYPESAFE_KEYS_URL = "https://console.typesafe.ai/settings/keys";
+
+export type KeyStorePlatform = "macos" | "windows" | "linux";
+
+export type DecisionKeyVerifyStatus = "valid" | "rejected" | "rate_limited" | "unreachable" | "missing";
+
+export interface DecisionKeyStatus {
+  present: boolean;
+  last4: string | null;
+}
+
+export interface DecisionKeyVerifyResult {
+  valid: boolean;
+  status: DecisionKeyVerifyStatus;
+}
+
+/** Resolves the OS secret store label platform from host `shell_info.platform` or browser userAgent. */
+export function normalizeKeyStorePlatform(
+  platform: string | null | undefined,
+  userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent,
+): KeyStorePlatform {
+  const raw = (platform ?? "").trim().toLowerCase();
+  if (raw === "macos" || raw === "darwin" || raw === "mac") return "macos";
+  if (raw === "windows" || raw === "win32" || raw === "win64") return "windows";
+  if (raw === "linux") return "linux";
+  if (/macintosh|mac os x|darwin/i.test(userAgent)) return "macos";
+  if (/windows|win32|win64/i.test(userAgent)) return "windows";
+  return "linux";
+}
 
 export const DEFAULT_DEADLINE_MS = 1500;
 export const DEFAULT_RETRY_BUDGET = 1;
@@ -50,40 +80,30 @@ export interface DecisionPointMeta {
 
 export const DECISION_POINT_META: readonly DecisionPointMeta[] = [
   {
-    id: "P1",
-    label: "Chat requests",
-    description: "Recognizes questions, work requests, and settings requests, then picks a matching flow.",
-  },
-  {
-    id: "P2",
-    label: "Clarity check",
-    description: "Checks whether a request has enough detail to plan or asks a focused follow-up question.",
-  },
-  {
     id: "P3",
     label: "Model size per task",
-    description: "Judges task size so simpler tasks can use your smaller model and harder ones use your larger model.",
+    description: "Uses role and coarse size buckets so simpler tasks can use your smaller model and harder ones use your larger model.",
   },
   {
     id: "P4",
     label: "Tool safety hints",
-    description: "Flags risky tool calls for extra review. It can only ask for approval, never skip a safety check.",
+    description: "Flags risky action categories for extra review. It can only ask for approval, never skip a safety check.",
     tightenOnly: true,
   },
   {
     id: "P5",
     label: "Review feedback",
-    description: "Separates blocking review comments from minor notes so small edits avoid extra review rounds.",
+    description: "Uses abstract severity tags, counts, and file categories to separate blocking review rounds from minor polish.",
   },
   {
     id: "P6",
     label: "Failure recovery",
-    description: "Tells temporary errors that can retry once apart from issues that need your input or should stop.",
+    description: "Uses failure class, stage, attempt count, and duration bucket to tell temporary errors apart from failures that need help.",
   },
   {
     id: "P7",
     label: "Notifications",
-    description: "Judges whether an update needs your attention right away or can stay quiet.",
+    description: "Judges from the event class whether an update needs your attention right away or can stay quiet.",
   },
 ];
 
@@ -114,8 +134,6 @@ export function defaultFastDecisionSettings(): FastDecisionSettings {
   return {
     consent: false,
     points: {
-      P1: defaultPointPolicy(),
-      P2: defaultPointPolicy(),
       P3: defaultPointPolicy(),
       P4: defaultPointPolicy(),
       P5: defaultPointPolicy(),
@@ -437,7 +455,7 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
 function fallbackSentence(reason: string | null, confidencePct: number | null): string {
   switch (reason) {
     case "flag_off":
-      return "Fast decisions are disabled at launch, so Tamma used its standard rules.";
+      return "Fast decisions were disabled when this ran, so Tamma used its standard rules.";
     case "point_off":
       return "This decision point is turned off, so Tamma used its standard rules.";
     case "consent_required":

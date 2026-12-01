@@ -127,6 +127,8 @@ export interface DaemonState {
   fastDecisions: FastDecisionSettings;
   /** Whether a TypeSafe key is saved in the OS keychain (`null` until checked; never holds the key). */
   fastDecisionKeyPresent: boolean | null;
+  /** Trailing 4 characters of a saved TypeSafe key, when available (never holds the full key). */
+  fastDecisionKeyLast4: string | null;
   /** Recent local decision evaluations (`DECISION.EVALUATE.COMPLETED`), chronological. */
   decisionEvaluations: DecisionEvaluationRecord[];
   /** Epic D7 paired mobile devices projected from `device.list` and `DEVICE.*` events. */
@@ -181,6 +183,7 @@ export function initialDaemonState(): DaemonState {
     agentMessaging: { ...DEFAULT_AGENT_MESSAGING_SETTINGS },
     fastDecisions: defaultFastDecisionSettings(),
     fastDecisionKeyPresent: null,
+    fastDecisionKeyLast4: null,
     decisionEvaluations: [],
     pairedDevices: [],
     pendingPairings: [],

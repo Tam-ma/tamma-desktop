@@ -1,7 +1,8 @@
 <!--
-  Settings → Advanced → Fast decisions (TypeSafe Jev) (Story D12-8).
+  Settings → Agents → Fast decisions (TypeSafe Jev) (Story D12-8).
 
-  Only mounted when the host enabled the experimental `jev` launch flag.
+  Always visible in Settings; off by default until the user saves their own
+  TypeSafe key in the OS secret store, accepts consent, and enables a point.
   Split into three short tabs (Setup, Decision points, Recent decisions) so
   every view fits one window without a long scroll.
 -->
@@ -13,13 +14,17 @@
     DECISION_POINT_IDS,
     DECISION_POINT_META,
     FAST_DECISIONS_CONSENT_TEXT,
+    TYPESAFE_KEYS_URL,
     explainDecision,
     hasCalibratedThresholds,
+    normalizeKeyStorePlatform,
+    type DecisionKeyVerifyResult,
     type DecisionMode,
     type DecisionPointId,
     type DecisionPointPolicy,
   } from "../../decisions/fast-decisions";
   import { i18n } from "../../i18n/i18n.svelte";
+  import { openExternal } from "../../shell/open-external";
   import { daemon } from "../../stores/daemon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
 
@@ -29,9 +34,12 @@
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let keyDraft = $state("");
-  let keyBusy = $state<"save" | "clear" | null>(null);
+  let keyBusy = $state<"save" | "clear" | "check" | null>(null);
+  let replacingKey = $state(false);
+  let confirmingRemove = $state(false);
   let keyError = $state<string | null>(null);
   let keyStatus = $state<string | null>(null);
+  let keyCheckResult = $state<DecisionKeyVerifyResult | null>(null);
   let consentAck = $state(false);
   let consentBusy = $state(false);
   let consentError = $state<string | null>(null);
@@ -47,6 +55,22 @@
 
   const settings = $derived(daemon.state.fastDecisions);
   const keyPresent = $derived(daemon.state.fastDecisionKeyPresent);
+  const keyLast4 = $derived(daemon.state.fastDecisionKeyLast4);
+  const keyPlatform = $derived(normalizeKeyStorePlatform(daemon.connection.platform));
+  const keyStoreName = $derived(
+    keyPlatform === "macos"
+      ? i18n.t("fastDecisions.key.store.macos")
+      : keyPlatform === "windows"
+        ? i18n.t("fastDecisions.key.store.windows")
+        : i18n.t("fastDecisions.key.store.linux"),
+  );
+  const keySavedLabel = $derived(
+    keyPlatform === "macos"
+      ? i18n.t("fastDecisions.key.saved.macos")
+      : keyPlatform === "windows"
+        ? i18n.t("fastDecisions.key.saved.windows")
+        : i18n.t("fastDecisions.key.saved.linux"),
+  );
   const activeCount = $derived(
     DECISION_POINT_IDS.filter((id) => settings.points[id].mode !== "off").length,
   );
@@ -56,6 +80,21 @@
       .slice(0, 12)
       .map((entry) => ({ entry, view: explainDecision(entry) })),
   );
+
+  function verifyStatusMessage(result: DecisionKeyVerifyResult): string {
+    switch (result.status) {
+      case "valid":
+        return i18n.t("fastDecisions.key.valid");
+      case "rejected":
+        return i18n.t("fastDecisions.key.rejected");
+      case "rate_limited":
+        return i18n.t("fastDecisions.key.rateLimited");
+      case "missing":
+        return i18n.t("fastDecisions.key.missing");
+      default:
+        return i18n.t("fastDecisions.key.unreachable");
+    }
+  }
 
   async function refresh(): Promise<void> {
     loading = true;
@@ -69,7 +108,8 @@
       await daemon.checkFastDecisionKey();
     } catch (e) {
       daemon.state.fastDecisionKeyPresent = null;
-      keyError = e instanceof Error && e.message ? e.message : "Could not access the system keychain.";
+      daemon.state.fastDecisionKeyLast4 = null;
+      keyError = e instanceof Error && e.message ? e.message : `Could not access your ${keyStoreName}.`;
     } finally {
       loading = false;
     }
@@ -82,6 +122,8 @@
     return () => {
       // Clear any typed key immediately when leaving this page.
       keyDraft = "";
+      replacingKey = false;
+      confirmingRemove = false;
     };
   });
 
@@ -89,38 +131,88 @@
     event.preventDefault();
     const trimmed = keyDraft.trim();
     if (!trimmed) {
-      keyError = "Enter a TypeSafe key first.";
+      keyError = i18n.t("fastDecisions.key.enterFirst");
       return;
     }
     keyBusy = "save";
     keyError = null;
     keyStatus = null;
+    keyCheckResult = null;
     try {
-      const present = await daemon.setFastDecisionKey(trimmed);
+      const saved = await daemon.setFastDecisionKey(trimmed);
       keyDraft = "";
-      keyStatus = present ? "Key saved in your system keychain." : "Key was not saved.";
+      replacingKey = false;
+      confirmingRemove = false;
+      keyStatus = saved.present ? keySavedLabel : i18n.t("fastDecisions.key.notSaved");
     } catch (e) {
-      const raw = e instanceof Error ? e.message : "Could not save the key to your system keychain.";
+      const fallback = i18n.t("fastDecisions.key.saveError", { store: keyStoreName });
+      const raw = e instanceof Error ? e.message : fallback;
       // Guard against echoing the typed key even if a transport error includes request context.
-      keyError = raw.includes(trimmed) ? "Could not save the key to your system keychain." : raw;
+      keyError = raw.includes(trimmed) ? fallback : raw;
     } finally {
       keyBusy = null;
     }
   }
 
-  async function removeKey(): Promise<void> {
+  function startReplaceKey(): void {
+    confirmingRemove = false;
+    replacingKey = true;
+    keyDraft = "";
+    keyError = null;
+    keyStatus = null;
+  }
+
+  function cancelReplaceKey(): void {
+    replacingKey = false;
+    keyDraft = "";
+    keyError = null;
+  }
+
+  function requestRemoveKey(): void {
+    replacingKey = false;
+    keyDraft = "";
+    keyError = null;
+    confirmingRemove = true;
+  }
+
+  function cancelRemoveKey(): void {
+    confirmingRemove = false;
+  }
+
+  async function confirmRemoveKey(): Promise<void> {
     keyBusy = "clear";
     keyError = null;
     keyStatus = null;
+    keyCheckResult = null;
     try {
       await daemon.clearFastDecisionKey();
       keyDraft = "";
-      keyStatus = "Key removed from your system keychain.";
+      replacingKey = false;
+      confirmingRemove = false;
+      keyStatus = i18n.t("fastDecisions.key.removed", { store: keyStoreName });
     } catch (e) {
-      keyError = e instanceof Error ? e.message : "Could not remove the saved key.";
+      keyError = e instanceof Error ? e.message : i18n.t("fastDecisions.key.removeError");
     } finally {
       keyBusy = null;
     }
+  }
+
+  async function checkSavedKey(): Promise<void> {
+    keyBusy = "check";
+    keyError = null;
+    keyStatus = null;
+    keyCheckResult = null;
+    try {
+      keyCheckResult = await daemon.verifyFastDecisionKey();
+    } catch (e) {
+      keyError = e instanceof Error && e.message ? e.message : i18n.t("fastDecisions.key.checkError");
+    } finally {
+      keyBusy = null;
+    }
+  }
+
+  function openTypeSafeKeys(): void {
+    void openExternal(TYPESAFE_KEYS_URL).catch(() => {});
   }
 
   async function updateConsent(next: boolean): Promise<void> {
@@ -235,7 +327,7 @@
         data-testid="fast-decisions-tab-points"
         onclick={() => (activeTab = "points")}
       >
-        Decision points ({activeCount}/7)
+        Decision points ({activeCount}/{DECISION_POINT_IDS.length})
       </button>
       <button
         type="button"
@@ -300,7 +392,7 @@
             disabled={consentBusy}
             data-testid="fast-decisions-consent-checkbox"
           />
-          <span>I understand and allow short summaries to be sent to TypeSafe for the decision points I turn on.</span>
+          <span>I understand and allow abstract categories, action types, and counts to be sent to TypeSafe for the decision points I turn on.</span>
         </label>
         <div class="flex items-center gap-2">
           <button
@@ -333,49 +425,143 @@
       {/if}
     </section>
 
-    <section class="card flex flex-col gap-2.5 p-4" aria-label="TypeSafe API key" data-testid="fast-decisions-key-card">
-      <div class="flex items-center justify-between gap-2">
+    <section class="card flex flex-col gap-3 p-4" aria-label="TypeSafe API key" data-testid="fast-decisions-key-card">
+      <div class="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h3 class="text-[13px] font-semibold">TypeSafe API key</h3>
           <p class="text-xs text-muted">
-            Stored only in your system keychain and never shown back or written to config files.
+            Stored only in your {keyStoreName} and never shown back or written to config files.
           </p>
         </div>
-        {#if keyPresent === true}
-          <button
-            type="button"
-            class="btn-ghost h-7 px-2.5 text-xs text-danger"
-            disabled={keyBusy !== null}
-            data-testid="fast-decisions-key-clear"
-            onclick={() => void removeKey()}
-          >
-            {keyBusy === "clear" ? "Removing…" : "Remove key"}
-          </button>
-        {/if}
+        <button
+          type="button"
+          class="btn-ghost h-7 shrink-0 px-2.5 text-xs text-accent"
+          data-testid="fast-decisions-get-key"
+          onclick={openTypeSafeKeys}
+        >
+          {i18n.t("fastDecisions.key.getKey")} ↗
+        </button>
       </div>
 
-      <form class="flex items-center gap-2" onsubmit={(e) => void saveKey(e)}>
-        <input
-          type="password"
-          class="field h-8 flex-1 text-xs"
-          placeholder={keyPresent === true ? "Enter a new key to replace the saved one" : "Paste your TypeSafe API key"}
-          aria-label="TypeSafe API key"
-          autocomplete="off"
-          spellcheck="false"
-          bind:value={keyDraft}
-          disabled={keyBusy !== null}
-          data-testid="fast-decisions-key-input"
-        />
-        <button
-          type="submit"
-          class="btn-primary h-8 shrink-0 px-3 text-xs"
-          disabled={keyBusy !== null || keyDraft.trim().length === 0}
-          data-testid="fast-decisions-key-save"
+      {#if keyPresent === true}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs"
+          data-testid="fast-decisions-key-saved-summary"
         >
-          {keyBusy === "save" ? "Saving…" : "Save key"}
-        </button>
-      </form>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-medium text-ok" data-testid="fast-decisions-key-saved-label">{keySavedLabel}</span>
+            {#if keyLast4}
+              <span class="rounded bg-surface px-1.5 py-0.5 font-mono text-2xs text-muted" data-testid="fast-decisions-key-last4">
+                {i18n.t("fastDecisions.key.endingIn", { last4: keyLast4 })}
+              </span>
+            {/if}
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="btn-ghost h-7 px-2.5 text-xs"
+              disabled={keyBusy !== null}
+              data-testid="fast-decisions-key-check"
+              onclick={() => void checkSavedKey()}
+            >
+              {keyBusy === "check" ? i18n.t("fastDecisions.key.checking") : i18n.t("fastDecisions.key.check")}
+            </button>
+            <button
+              type="button"
+              class="btn-ghost h-7 px-2.5 text-xs"
+              disabled={keyBusy !== null}
+              data-testid="fast-decisions-key-replace"
+              onclick={startReplaceKey}
+            >
+              {i18n.t("fastDecisions.key.replace")}
+            </button>
+            <button
+              type="button"
+              class="btn-ghost h-7 px-2.5 text-xs text-danger"
+              disabled={keyBusy !== null}
+              data-testid="fast-decisions-key-clear"
+              onclick={requestRemoveKey}
+            >
+              {keyBusy === "clear" ? i18n.t("fastDecisions.key.removing") : i18n.t("fastDecisions.key.remove")}
+            </button>
+          </div>
+        </div>
 
+        {#if confirmingRemove}
+          <div
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-xs"
+            role="alert"
+            data-testid="fast-decisions-key-remove-confirm"
+          >
+            <span class="text-fg">{i18n.t("fastDecisions.key.removeConfirm", { store: keyStoreName })}</span>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="btn-ghost h-7 px-2.5 text-xs"
+                disabled={keyBusy !== null}
+                data-testid="fast-decisions-key-clear-cancel"
+                onclick={cancelRemoveKey}
+              >
+                {i18n.t("fastDecisions.key.cancel")}
+              </button>
+              <button
+                type="button"
+                class="btn-primary h-7 bg-danger px-2.5 text-xs text-white"
+                disabled={keyBusy !== null}
+                data-testid="fast-decisions-key-clear-confirm"
+                onclick={() => void confirmRemoveKey()}
+              >
+                {keyBusy === "clear" ? i18n.t("fastDecisions.key.removing") : i18n.t("fastDecisions.key.removeConfirmAction")}
+              </button>
+            </div>
+          </div>
+        {/if}
+      {/if}
+
+      {#if keyPresent !== true || replacingKey}
+        <form class="flex items-center gap-2" onsubmit={(e) => void saveKey(e)}>
+          <input
+            type="password"
+            class="field h-8 flex-1 text-xs"
+            placeholder={keyPresent === true ? "Enter a new key to replace the saved one" : "Paste your TypeSafe API key"}
+            aria-label="TypeSafe API key"
+            autocomplete="off"
+            spellcheck="false"
+            bind:value={keyDraft}
+            disabled={keyBusy !== null}
+            data-testid="fast-decisions-key-input"
+          />
+          <button
+            type="submit"
+            class="btn-primary h-8 shrink-0 px-3 text-xs"
+            disabled={keyBusy !== null || keyDraft.trim().length === 0}
+            data-testid="fast-decisions-key-save"
+          >
+            {keyBusy === "save" ? i18n.t("fastDecisions.key.saving") : i18n.t("fastDecisions.key.save")}
+          </button>
+          {#if replacingKey}
+            <button
+              type="button"
+              class="btn-ghost h-8 shrink-0 px-2.5 text-xs"
+              disabled={keyBusy !== null}
+              data-testid="fast-decisions-key-replace-cancel"
+              onclick={cancelReplaceKey}
+            >
+              {i18n.t("fastDecisions.key.cancel")}
+            </button>
+          {/if}
+        </form>
+      {/if}
+
+      {#if keyCheckResult}
+        <p
+          class="text-xs {keyCheckResult.valid ? 'text-ok' : 'text-danger'}"
+          role={keyCheckResult.valid ? "status" : "alert"}
+          data-testid="fast-decisions-key-check-result"
+        >
+          {verifyStatusMessage(keyCheckResult)}
+        </p>
+      {/if}
       {#if keyStatus}
         <p class="text-xs text-ok" role="status" data-testid="fast-decisions-key-status">{keyStatus}</p>
       {/if}

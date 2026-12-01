@@ -10,7 +10,9 @@ pub const DECISION_EVENT_TYPE: &str = "DECISION.EVALUATE.COMPLETED";
 pub const DEFAULT_NOUL_CERTAINTY: f64 = 0.7;
 pub const MAX_DEADLINE: Duration = Duration::from_millis(1500);
 pub const MODEL: &str = "jev-1.14.0";
-pub const POINT_IDS: [&str; 7] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
+/// Active TypeSafe Jev decision points. P1 (chat intent/flow) and P2 (clarity check)
+/// stay permanently local so user messages and issue text never leave the device.
+pub const POINT_IDS: [&str; 5] = ["P3", "P4", "P5", "P6", "P7"];
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -111,40 +113,13 @@ impl DecisionPoint {
     }
 }
 
-/// Only these summary fields can cross the network boundary.
-#[derive(Default, Debug)]
-pub struct StateBuilder {
-    pub request: Option<String>,
-    pub plan_summary: Option<String>,
-    pub tool_name: Option<String>,
-    pub tool_arguments: Option<String>,
-    pub review_comment: Option<String>,
-}
-#[derive(Clone, Debug, Serialize)]
-pub struct DecisionState(BTreeMap<&'static str, String>);
-impl StateBuilder {
-    pub fn build(self) -> Result<DecisionState, &'static str> {
-        let mut fields = BTreeMap::new();
-        for (name, value) in [
-            ("request", self.request),
-            ("plan_summary", self.plan_summary),
-            ("tool_name", self.tool_name),
-            ("tool_arguments", self.tool_arguments),
-            ("review_comment", self.review_comment),
-        ] {
-            if let Some(value) = value {
-                if value.len() > 16384 {
-                    return Err("oversize_state");
-                }
-                fields.insert(name, tamma_core::redact::redact(&value));
-            }
-        }
-        if serde_json::to_vec(&fields).expect("string map").len() > 16384 {
-            return Err("oversize_state");
-        }
-        Ok(DecisionState(fields))
-    }
-}
+mod state;
+pub use state::{
+    ApprovalState, DecisionState, DurationBucket, FailureClass, FailureTriageState, FileKind,
+    IssueCategory, IssueSeverity, ModelSizeState, NotificationClass, NotificationState,
+    PolicyDisposition, ReviewIssueTag, ReviewTriageState, ReviewVerdict, ReviewerKind, RoleKind,
+    SizeBucket, StageKind, ToolKind, ToolOperation,
+};
 /// Ledger-safe evaluation. The baseline action delegates to the existing deterministic or generative path.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Evaluation {
@@ -190,17 +165,6 @@ pub trait DecisionEngine: Debug + Send + Sync {
         None
     }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
-    /// Includes builder rejection in the decision audit without retaining rejected bytes.
-    fn evaluate_built(
-        &self,
-        point: &DecisionPoint,
-        state: Result<DecisionState, &'static str>,
-    ) -> Evaluation {
-        match state {
-            Ok(state) => self.evaluate(point, &state),
-            Err(_) => RulesEngine::rejected_state(point),
-        }
-    }
     fn noul(&self, batch: &Evaluation, name: &str) -> Option<f64> {
         batch.noul(name)
     }
@@ -213,14 +177,6 @@ pub trait DecisionEngine: Debug + Send + Sync {
 }
 #[derive(Default, Debug)]
 pub struct RulesEngine;
-impl RulesEngine {
-    pub fn rejected_state(point: &DecisionPoint) -> Evaluation {
-        let mut evaluation = RulesEngine.evaluate(point, &DecisionState(BTreeMap::new()));
-        evaluation.inputs_hash.clear();
-        evaluation.fallback_reason = Some("oversize_state".into());
-        evaluation
-    }
-}
 impl DecisionEngine for RulesEngine {
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
         let bytes = serde_json::to_vec(&(state, point)).expect("serializable decision input");
@@ -243,7 +199,7 @@ impl DecisionEngine for RulesEngine {
 mod policy;
 pub use policy::{DecisionSettings, PointPolicy, RoleModelPair};
 mod jev;
-pub use jev::{Candidate, JevEngine};
+pub use jev::{Candidate, JevEngine, KeyCheckOutcome};
 
 /// Caller-defined mapping from a complete batch to a governed action and its weakest supporting evidence.
 pub type ActionMapping = fn(&DecisionPoint, &BTreeMap<String, Answer>) -> Option<Candidate>;

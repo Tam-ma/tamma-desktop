@@ -12,7 +12,32 @@ pub struct Candidate {
     pub action: String,
     pub probability: f64,
 }
-/// Construct only after both the experimental flag and stored credential are available.
+
+/// Outcome of validating a stored TypeSafe API key against `GET /v1/models`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCheckOutcome {
+    Valid,
+    Rejected,
+    RateLimited,
+    Unreachable,
+}
+
+impl KeyCheckOutcome {
+    pub fn is_valid(self) -> bool {
+        matches!(self, Self::Valid)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Rejected => "rejected",
+            Self::RateLimited => "rate_limited",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// Construct only after both user consent and a stored credential are available.
 #[derive(Debug)]
 pub struct JevEngine {
     transport: Arc<dyn HttpTransport>,
@@ -20,17 +45,37 @@ pub struct JevEngine {
 }
 impl JevEngine {
     pub fn gated(
-        enabled: bool,
+        consented: bool,
         key: Option<Secret>,
         transport: Arc<dyn HttpTransport>,
     ) -> Option<Self> {
-        if !enabled {
+        if !consented {
             return None;
         }
         Some(Self {
             transport,
             key: key?,
         })
+    }
+
+    /// Validates a TypeSafe API key with a free read-only `GET /v1/models` request.
+    /// Never makes a paid decision call and never returns or logs the key.
+    pub fn check_key(key: &Secret, transport: &dyn HttpTransport) -> KeyCheckOutcome {
+        let request = HttpRequest {
+            method: "GET".into(),
+            url: "https://api.typesafe.ai/v1/models".into(),
+            headers: vec![("authorization".into(), format!("Bearer {}", key.expose()))],
+            body: None,
+        };
+        let Ok(response) = transport.send_with_timeout(&request, Duration::from_secs(10)) else {
+            return KeyCheckOutcome::Unreachable;
+        };
+        match response.status {
+            200..=299 => KeyCheckOutcome::Valid,
+            401 | 403 => KeyCheckOutcome::Rejected,
+            429 | 529 => KeyCheckOutcome::RateLimited,
+            _ => KeyCheckOutcome::Unreachable,
+        }
     }
 
     fn run(
@@ -301,13 +346,44 @@ fn matches_question(question: &Question, answer: &Answer) -> bool {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+    use tamma_connectors::http::HttpResponse;
+
     #[test]
-    fn gated_requires_both_flag_and_key() {
+    fn gated_requires_both_consent_and_key() {
         let wire = Arc::new(tamma_connectors::testing::Scripted::new());
         let key = Secret::new("fixture").expect("fixture key");
         assert!(JevEngine::gated(false, Some(key.clone()), wire.clone()).is_none());
         assert!(JevEngine::gated(true, None, wire.clone()).is_none());
         assert!(JevEngine::gated(true, Some(key), wire.clone()).is_some());
         assert!(wire.requests().is_empty());
+    }
+
+    #[test]
+    fn check_key_uses_free_models_endpoint_and_maps_statuses() {
+        let key = Secret::new("ts_test_fake_key_9942").expect("fixture key");
+        for (status, expected) in [
+            (200, KeyCheckOutcome::Valid),
+            (401, KeyCheckOutcome::Rejected),
+            (403, KeyCheckOutcome::Rejected),
+            (429, KeyCheckOutcome::RateLimited),
+            (529, KeyCheckOutcome::RateLimited),
+            (500, KeyCheckOutcome::Unreachable),
+        ] {
+            let wire = tamma_connectors::testing::Scripted::new();
+            wire.on("GET", "/v1/models", HttpResponse::new(status, "{}"));
+            assert_eq!(JevEngine::check_key(&key, &wire), expected);
+            let reqs = wire.requests();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].method, "GET");
+            assert_eq!(reqs[0].url, "https://api.typesafe.ai/v1/models");
+            assert!(reqs[0].body.is_none());
+        }
+
+        // Transport failure (no scripted response) maps to Unreachable.
+        let offline = tamma_connectors::testing::Scripted::new();
+        assert_eq!(
+            JevEngine::check_key(&key, &offline),
+            KeyCheckOutcome::Unreachable
+        );
     }
 }

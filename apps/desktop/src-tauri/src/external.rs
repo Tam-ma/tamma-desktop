@@ -83,7 +83,12 @@ fn validate_url(raw: &str, auth_origin: Option<&str>) -> Result<Url, ExternalErr
     let allowed = url.port().is_none()
         && matches!(
             host,
-            "desktop.tamma.dev" | "tamma.dev" | "github.com" | "claude.ai" | "opencode.ai"
+            "desktop.tamma.dev"
+                | "tamma.dev"
+                | "github.com"
+                | "claude.ai"
+                | "opencode.ai"
+                | "console.typesafe.ai"
         );
     if !allowed && !configured.is_some_and(|origin| origin.origin() == url.origin()) {
         return Err(ExternalError::OriginNotAllowed);
@@ -142,6 +147,7 @@ mod tests {
             "https://github.com/login/device",
             "https://claude.ai",
             "https://opencode.ai",
+            "https://console.typesafe.ai/settings/keys",
             "http://127.0.0.1:3000/app",
             "http://localhost:5173",
             "https://portal.example:8443/device",
@@ -156,6 +162,9 @@ mod tests {
             "tamma://device",
             "https://evil.com",
             "https://desktop.tamma.dev.evil.com",
+            "https://console.typesafe.ai.evil.com",
+            "http://console.typesafe.ai/settings/keys",
+            "https://console.typesafe.ai:8443/settings/keys",
             "https://user@desktop.tamma.dev",
             "https://github.com@evil.com",
             "https://user:pw@github.com",

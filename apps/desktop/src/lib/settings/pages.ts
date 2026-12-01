@@ -31,6 +31,8 @@ export interface SettingsPageDef {
   summary: string;
   /** Extra words the settings search matches (lower case). */
   keywords: string;
+  /** Optional small pill label shown next to the page name (e.g. "Experimental"). */
+  badge?: string;
   /** Optional experimental launch flag required before this page is visible or reachable. */
   experimentalFlag?: string;
 }
@@ -81,6 +83,13 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     pages: [
       { id: "autonomy", label: "Autonomy", summary: "How much Tamma does without asking you first.", keywords: "autonomy dial trust ask approve level policy" },
       { id: "approvals", label: "Approvals", summary: "Which changes always need a person, and how many reviews are required.", keywords: "review approvals breaking changes gates humans autonomy" },
+      {
+        id: "fast-decisions",
+        label: en["fastDecisions.title"],
+        summary: en["fastDecisions.summary"],
+        keywords: "fast decisions typesafe jev consent key api model size clarity intent triage notifications",
+        badge: en["fastDecisions.badge"],
+      },
       { id: "messaging", label: "Messaging", summary: "Whether agents may message other threads.", keywords: "agents messaging threads cross project send wait" },
     ],
   },
@@ -155,17 +164,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
 ];
 
 /** Experimental pages appended only when the host enabled their launch flag. */
-const EXPERIMENTAL_SECTION_PAGES: Readonly<Partial<Record<SettingsSectionId, readonly SettingsPageDef[]>>> = {
-  advanced: [
-    {
-      id: "fast-decisions",
-      label: "Fast decisions (TypeSafe Jev)",
-      summary: "Optional quick choices with your own TypeSafe key, off until you opt in.",
-      keywords: "fast decisions typesafe jev consent key api model size clarity intent triage notifications",
-      experimentalFlag: "jev",
-    },
-  ],
-};
+const EXPERIMENTAL_SECTION_PAGES: Readonly<Partial<Record<SettingsSectionId, readonly SettingsPageDef[]>>> = {};
 
 /** Section ids used before the two-level map; still accepted everywhere. */
 const LEGACY_TARGETS: Readonly<Record<string, { section: SettingsSectionId; page: string }>> = {

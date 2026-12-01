@@ -35,22 +35,33 @@ class DecisionsTestTransport implements Transport {
   private inner: DemoTransport;
   private sink: EventSink | null = null;
   readonly calls: RecordedCall[] = [];
+  readonly openedUrls: string[] = [];
   keychainError: string | null = null;
   resolveOverride: Record<string, unknown> | null = null;
+  verifyResult: { valid: boolean; status: string } = { valid: true, status: "valid" };
   private persistedLocal = new Map<string, unknown>();
   private keyPresent = false;
+  private keyLast4: string | null = null;
   private generation = 1;
 
-  constructor(private readonly experimental: string[] = ["jev"]) {
-    this.inner = new DemoTransport({ replyDelayMs: 0, experimental });
+  constructor(
+    private readonly experimental: string[] = [],
+    platform?: string,
+  ) {
+    this.inner = new DemoTransport({
+      replyDelayMs: 0,
+      experimental,
+      ...(platform ? { platform } : {}),
+    });
   }
 
   seedLocal(path: string, value: unknown): void {
     this.persistedLocal.set(path, value);
   }
 
-  seedKey(present: boolean): void {
+  seedKey(present: boolean, last4: string | null = present ? "9942" : null): void {
     this.keyPresent = present;
+    this.keyLast4 = present ? last4 : null;
   }
 
   snapshotLocal(): Record<string, unknown> {
@@ -72,23 +83,37 @@ class DecisionsTestTransport implements Transport {
   }
 
   async request<K extends CommandName>(command: K, args: CommandArgs<K>): Promise<CommandResult<K>> {
+    if (command === "open_external") {
+      this.openedUrls.push((args as CommandArgs<"open_external">).url);
+      return null as CommandResult<K>;
+    }
     if (command === "daemon_call") {
       const op = (args as CommandArgs<"daemon_call">).op;
       this.calls.push({ op: op.op, payload: { ...(op as Record<string, unknown>) } });
 
       if (op.op === "decision_key_check") {
         if (this.keychainError) throw new Error(this.keychainError);
-        return { present: this.keyPresent } as CommandResult<K>;
+        return { present: this.keyPresent, last4: this.keyLast4 } as CommandResult<K>;
       }
       if (op.op === "decision_key_set") {
         if (this.keychainError) throw new Error(this.keychainError);
+        const trimmed = op.key.trim();
         this.keyPresent = true;
-        return { present: true } as CommandResult<K>;
+        this.keyLast4 = trimmed.length >= 8 ? trimmed.slice(-4) : null;
+        return { present: true, last4: this.keyLast4 } as CommandResult<K>;
       }
       if (op.op === "decision_key_clear") {
         if (this.keychainError) throw new Error(this.keychainError);
         this.keyPresent = false;
-        return { present: false } as CommandResult<K>;
+        this.keyLast4 = null;
+        return { present: false, last4: null } as CommandResult<K>;
+      }
+      if (op.op === "decision_key_verify") {
+        if (this.keychainError) throw new Error(this.keychainError);
+        if (!this.keyPresent) {
+          return { valid: false, status: "missing" } as CommandResult<K>;
+        }
+        return this.verifyResult as CommandResult<K>;
       }
       if (op.op === "config_resolve") {
         if (this.resolveOverride) {
@@ -98,7 +123,7 @@ class DecisionsTestTransport implements Transport {
         const decisions: Record<string, unknown> = {
           consent: this.persistedLocal.get("decisions.consent") ?? false,
         };
-        for (const id of ["P1", "P2", "P3", "P4", "P5", "P6", "P7"]) {
+        for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
           decisions[id] = this.persistedLocal.get(`decisions.${id}`) ?? defaultPoint();
         }
         return {
@@ -130,7 +155,7 @@ class DecisionsTestTransport implements Transport {
   }
 }
 
-describe("D12-8: Fast decisions flag gating (hidden by default)", () => {
+describe("D12-8: Fast decisions is always visible in Settings → Agents (no launch flag)", () => {
   beforeEach(() => {
     localStorage.clear();
     i18n.setExperimental([]);
@@ -146,66 +171,46 @@ describe("D12-8: Fast decisions flag gating (hidden by default)", () => {
     i18n.setExperimental([]);
   });
 
-  it("hides Fast decisions from catalog, search, navigation, and saved route resolution unless jev is enabled", async () => {
-    // Pure map checks without the flag (and with unrelated flags like arabic).
-    for (const flags of [[], ["arabic"]] as const) {
-      const advanced = settingsSections(flags).find((s) => s.id === "advanced")!;
-      expect(advanced.pages.some((p) => p.id === "fast-decisions")).toBe(false);
-      expect(searchSettings("Fast decisions", flags)).toEqual([]);
-      expect(searchSettings("TypeSafe", flags)).toEqual([]);
-      expect(searchSettings("jev", flags)).toEqual([]);
-      expect(resolveSettingsTarget("advanced", "fast-decisions", flags)).toEqual({
-        section: "advanced",
-        page: "presets",
+  it("shows Fast decisions under Agents next to Autonomy and Approvals without any launch flag, with an Experimental badge", async () => {
+    for (const flags of [[], ["arabic"], ["jev"]] as const) {
+      const agents = settingsSections(flags).find((s) => s.id === "agents")!;
+      const ids = agents.pages.map((p) => p.id);
+      expect(ids).toContain("fast-decisions");
+      expect(ids.indexOf("fast-decisions")).toBeGreaterThan(ids.indexOf("approvals"));
+      const page = agents.pages.find((p) => p.id === "fast-decisions")!;
+      expect(page.badge).toBe("Experimental");
+
+      expect(searchSettings("Fast decisions", flags)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            section: "agents",
+            page: "fast-decisions",
+            pageLabel: "Fast decisions (TypeSafe Jev)",
+          }),
+        ]),
+      );
+      expect(resolveSettingsTarget("agents", "fast-decisions", flags)).toEqual({
+        section: "agents",
+        page: "fast-decisions",
       });
     }
 
-    // Rendered Settings shell without the flag.
+    // Rendered Settings shell WITHOUT any experimental flags.
     const transport = new DecisionsTestTransport([]);
     render(App, { props: { transport } });
     await waitFor(() => expect(screen.getByTestId("orc-stream")).toBeInTheDocument());
 
-    ui.showSettings("advanced", "fast-decisions");
+    ui.showSettings("agents", "fast-decisions");
     const hub = await screen.findByTestId("settings-hub");
-    expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", "presets");
-    expect(within(hub).queryByTestId("settings-page-advanced-fast-decisions")).toBeNull();
-    expect(screen.queryByTestId("fast-decisions-panel")).toBeNull();
-
-    // Even a forced stale/saved page id cannot mount the panel without the flag.
-    ui.settingsSection = "advanced";
-    ui.settingsPage = "fast-decisions";
-    await waitFor(() => expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", "presets"));
-    expect(screen.queryByTestId("fast-decisions-panel")).toBeNull();
-
-    // Search inside Settings cannot find it either.
-    const search = within(hub).getByTestId("settings-search");
-    await userEvent.type(search, "TypeSafe");
-    expect(within(hub).getByText("No matching settings.")).toBeInTheDocument();
-  });
-
-  it("reveals Settings → Advanced → Fast decisions (TypeSafe Jev) when host reports jev", async () => {
-    const transport = new DecisionsTestTransport(["jev"]);
-    render(App, { props: { transport } });
-    await waitFor(() => expect(screen.getByTestId("orc-stream")).toBeInTheDocument());
-    await waitFor(() => expect(i18n.jevEnabled).toBe(true));
-
-    expect(searchSettings("Fast decisions", i18n.experimental)).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          section: "advanced",
-          page: "fast-decisions",
-          pageLabel: "Fast decisions (TypeSafe Jev)",
-        }),
-      ]),
-    );
-
-    ui.showSettings("advanced", "fast-decisions");
-    const hub = await screen.findByTestId("settings-hub");
-    expect(within(hub).getByTestId("settings-page-advanced-fast-decisions")).toHaveTextContent(
+    expect(screen.getByTestId("settings-content")).toHaveAttribute("data-section", "agents");
+    expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", "fast-decisions");
+    expect(within(hub).getByTestId("settings-page-agents-fast-decisions")).toHaveTextContent(
       "Fast decisions (TypeSafe Jev)",
     );
+    expect(within(hub).getByTestId("settings-page-agents-fast-decisions")).toHaveTextContent("Experimental");
     expect(await screen.findByTestId("fast-decisions-panel")).toBeInTheDocument();
     expect(screen.getByTestId("settings-page-title")).toHaveTextContent("Fast decisions (TypeSafe Jev)");
+    expect(screen.getByTestId("settings-page-badge")).toHaveTextContent("Experimental");
   });
 });
 
@@ -213,12 +218,13 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
   let transport: DecisionsTestTransport;
 
   beforeEach(async () => {
-    i18n.setExperimental(["jev"]);
-    transport = new DecisionsTestTransport(["jev"]);
+    i18n.setExperimental([]);
+    transport = new DecisionsTestTransport([], "macos");
     daemon.stop();
     await daemon.start(transport);
     daemon.state.fastDecisions = defaultFastDecisionSettings();
     daemon.state.fastDecisionKeyPresent = null;
+    daemon.state.fastDecisionKeyLast4 = null;
     daemon.state.decisionEvaluations = [];
   });
 
@@ -232,17 +238,22 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     transport.seedKey(true);
     render(FastDecisionsPanel);
 
-    // Exact epic §7 consent text is shown before acceptance.
+    // Exact abstract-only consent text is shown before acceptance.
     expect(await screen.findByTestId("fast-decisions-consent-text")).toHaveTextContent(
+      "Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.",
+    );
+    expect(screen.getByTestId("fast-decisions-consent-text")).toHaveTextContent(
       FAST_DECISIONS_CONSENT_TEXT,
     );
     const acceptBtn = screen.getByTestId("fast-decisions-consent-accept");
     expect(acceptBtn).toBeDisabled();
 
-    // Points tab disables all 7 switches while consent is false.
+    // Points tab disables all 5 active switches while consent is false; P1 and P2 are permanently hidden.
     await userEvent.click(screen.getByTestId("fast-decisions-tab-points"));
     expect(screen.getByTestId("fast-decisions-consent-gate-notice")).toBeInTheDocument();
-    for (const id of ["P1", "P2", "P3", "P4", "P5", "P6", "P7"]) {
+    expect(screen.queryByTestId("fast-decision-point-P1")).toBeNull();
+    expect(screen.queryByTestId("fast-decision-point-P2")).toBeNull();
+    for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
       const row = screen.getByTestId(`fast-decision-point-${id}`);
       expect(within(row).getByRole("switch")).toBeDisabled();
       expect(screen.getByTestId(`fast-decision-mode-${id}`)).toBeDisabled();
@@ -250,7 +261,7 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
 
     // Store-level guard also refuses writing a non-off point before consent.
     await expect(
-      daemon.setFastDecisionPoint("P1", {
+      daemon.setFastDecisionPoint("P4", {
         mode: "observe",
         thresholds: {},
         deadline_ms: 1500,
@@ -286,9 +297,14 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     });
   });
 
-  it("masks and clears the TypeSafe key, never echoes it, handles remove and vault errors", async () => {
-    const secret = "fixture-not-a-real-key-two";
+  it("supports save, last-4 display, check key, replace, confirmed remove, get-a-key link, platform labels, and never echoes the secret", async () => {
+    const secret = "ts_test_fake_key_9942";
+    const replacement = "ts_test_fake_key_7788";
     const { container, unmount } = render(FastDecisionsPanel);
+
+    // Get a key opens https://console.typesafe.ai/settings/keys via openExternal.
+    await userEvent.click(await screen.findByTestId("fast-decisions-get-key"));
+    expect(transport.openedUrls).toEqual(["https://console.typesafe.ai/settings/keys"]);
 
     const input = (await screen.findByTestId("fast-decisions-key-input")) as HTMLInputElement;
     expect(input.type).toBe("password");
@@ -298,8 +314,10 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     await userEvent.click(screen.getByTestId("fast-decisions-key-save"));
 
     await waitFor(() => expect(screen.getByTestId("fast-decisions-key-pill")).toHaveTextContent("Key saved"));
-    // Cleared immediately on success and never displayed back anywhere.
-    expect(input.value).toBe("");
+    expect(screen.getByTestId("fast-decisions-key-saved-label")).toHaveTextContent("Key saved in your Keychain");
+    expect(screen.getByTestId("fast-decisions-key-last4")).toHaveTextContent("••••9942");
+
+    // Full key is never displayed back anywhere or stored in daemon.state.
     expect(container.textContent).not.toContain(secret);
     expect(JSON.stringify(daemon.state)).not.toContain(secret);
 
@@ -308,14 +326,47 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
       payload: { op: "decision_key_set", key: secret },
     });
 
-    // Removing the key calls decision_key_clear.
+    // Check key calls decision_key_verify and shows plain English results.
+    transport.verifyResult = { valid: true, status: "valid" };
+    await userEvent.click(screen.getByTestId("fast-decisions-key-check"));
+    expect(await screen.findByTestId("fast-decisions-key-check-result")).toHaveTextContent("Key works");
+    expect(transport.calls.some((c) => c.op === "decision_key_verify")).toBe(true);
+
+    transport.verifyResult = { valid: false, status: "rejected" };
+    await userEvent.click(screen.getByTestId("fast-decisions-key-check"));
+    expect(await screen.findByTestId("fast-decisions-key-check-result")).toHaveTextContent(
+      "TypeSafe rejected this key",
+    );
+
+    // Replace key reveals masked input and updates stored key + last 4 without leaking.
+    await userEvent.click(screen.getByTestId("fast-decisions-key-replace"));
+    const replaceInput = (await screen.findByTestId("fast-decisions-key-input")) as HTMLInputElement;
+    expect(replaceInput.type).toBe("password");
+    expect(replaceInput.value).toBe("");
+    await userEvent.type(replaceInput, replacement);
+    await userEvent.click(screen.getByTestId("fast-decisions-key-save"));
+    await waitFor(() => expect(screen.getByTestId("fast-decisions-key-last4")).toHaveTextContent("••••7788"));
+    expect(container.textContent).not.toContain(replacement);
+    expect(JSON.stringify(daemon.state)).not.toContain(replacement);
+
+    // Remove key asks for confirmation first; Cancel keeps the key.
     await userEvent.click(screen.getByTestId("fast-decisions-key-clear"));
+    expect(await screen.findByTestId("fast-decisions-key-remove-confirm")).toBeInTheDocument();
+    expect(transport.calls.some((c) => c.op === "decision_key_clear")).toBe(false);
+    await userEvent.click(screen.getByTestId("fast-decisions-key-clear-cancel"));
+    expect(screen.queryByTestId("fast-decisions-key-remove-confirm")).toBeNull();
+    expect(screen.getByTestId("fast-decisions-key-pill")).toHaveTextContent("Key saved");
+
+    // Confirming remove calls decision_key_clear.
+    await userEvent.click(screen.getByTestId("fast-decisions-key-clear"));
+    await userEvent.click(await screen.findByTestId("fast-decisions-key-clear-confirm"));
     await waitFor(() => expect(screen.getByTestId("fast-decisions-key-pill")).toHaveTextContent("No key"));
     expect(transport.calls.some((c) => c.op === "decision_key_clear")).toBe(true);
 
     // Denied keychain error never echoes the typed key.
     transport.keychainError = `OS credential store unavailable while saving ${secret}`;
-    await userEvent.type(input, secret);
+    const retryInput = (await screen.findByTestId("fast-decisions-key-input")) as HTMLInputElement;
+    await userEvent.type(retryInput, secret);
     await userEvent.click(screen.getByTestId("fast-decisions-key-save"));
     const err = await screen.findByTestId("fast-decisions-key-error");
     expect(err.textContent).not.toContain(secret);
@@ -328,9 +379,26 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     expect(freshInput.value).toBe("");
   });
 
+  it("shows platform-appropriate secret store names for macOS, Windows, and Linux", async () => {
+    for (const [platform, expected] of [
+      ["macos", "Key saved in your Keychain"],
+      ["windows", "Key saved in your Credential Manager"],
+      ["linux", "Key saved in your system keyring"],
+    ] as const) {
+      cleanup();
+      daemon.stop();
+      const t = new DecisionsTestTransport([], platform);
+      t.seedKey(true, "1234");
+      await daemon.start(t);
+      render(FastDecisionsPanel);
+      expect(await screen.findByTestId("fast-decisions-key-saved-label")).toHaveTextContent(expected);
+      expect(screen.getByTestId("fast-decisions-key-last4")).toHaveTextContent("••••1234");
+    }
+  });
+
   it("toggles individual points without touching neighbors, gates act on calibrated thresholds, and saves P3 model pairs", async () => {
     transport.seedLocal("decisions.consent", true);
-    transport.seedLocal("decisions.P1", {
+    transport.seedLocal("decisions.P4", {
       mode: "off",
       thresholds: { noul_certainty: 0.8 },
       deadline_ms: 1500,
@@ -352,39 +420,39 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     // Missing-key notice is shown, but point opt-in remains configurable independently of key presence.
     expect(screen.getByTestId("fast-decisions-missing-key-notice")).toBeInTheDocument();
 
-    // Turning P1 on starts in "observe" (Compare only) and writes daemon-wide `decisions.P1` object.
-    const p1Row = screen.getByTestId("fast-decision-point-P1");
-    await userEvent.click(within(p1Row).getByRole("switch"));
-    await waitFor(() => expect(within(p1Row).getByRole("switch")).toHaveAttribute("aria-checked", "true"));
+    // Turning P4 on starts in "observe" (Compare only) and writes daemon-wide `decisions.P4` object.
+    const p4Row = screen.getByTestId("fast-decision-point-P4");
+    await userEvent.click(within(p4Row).getByRole("switch"));
+    await waitFor(() => expect(within(p4Row).getByRole("switch")).toHaveAttribute("aria-checked", "true"));
 
     expect(transport.calls).toContainEqual({
       op: "config_set_local",
       payload: {
         op: "config_set_local",
-        path: "decisions.P1",
+        path: "decisions.P4",
         value: { mode: "observe", thresholds: { noul_certainty: 0.8 }, deadline_ms: 1500, retry_budget: 1 },
       },
     });
 
-    // Neighbor P2 stayed off.
-    expect(within(screen.getByTestId("fast-decision-point-P2")).getByRole("switch")).toHaveAttribute(
+    // Neighbor P5 stayed off.
+    expect(within(screen.getByTestId("fast-decision-point-P5")).getByRole("switch")).toHaveAttribute(
       "aria-checked",
       "false",
     );
 
-    // Uncalibrated P1 cannot select "act" ("Use when confident").
-    const p1Select = screen.getByTestId("fast-decision-mode-P1") as HTMLSelectElement;
-    const p1ActOption = p1Select.querySelector('option[value="act"]') as HTMLOptionElement;
-    expect(p1ActOption.disabled).toBe(true);
+    // Uncalibrated P4 cannot select "act" ("Use when confident").
+    const p4Select = screen.getByTestId("fast-decision-mode-P4") as HTMLSelectElement;
+    const p4ActOption = p4Select.querySelector('option[value="act"]') as HTMLOptionElement;
+    expect(p4ActOption.disabled).toBe(true);
 
-    // P1 can move to "recommend" (Show suggestions).
-    await userEvent.selectOptions(p1Select, "recommend");
+    // P4 can move to "recommend" (Show suggestions).
+    await userEvent.selectOptions(p4Select, "recommend");
     await waitFor(() =>
       expect(transport.calls).toContainEqual({
         op: "config_set_local",
         payload: {
           op: "config_set_local",
-          path: "decisions.P1",
+          path: "decisions.P4",
           value: { mode: "recommend", thresholds: { noul_certainty: 0.8 }, deadline_ms: 1500, retry_budget: 1 },
         },
       }),
@@ -446,7 +514,7 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
   it("handles legacy settings with missing decisions section safely (all points off, consent false)", () => {
     const parsed = extractFastDecisionSettings({ value: { agents: { messaging: { enabled: true } } } });
     expect(parsed.consent).toBe(false);
-    for (const id of ["P1", "P2", "P3", "P4", "P5", "P6", "P7"] as const) {
+    for (const id of ["P3", "P4", "P5", "P6", "P7"] as const) {
       expect(parsed.points[id]).toEqual({
         mode: "off",
         thresholds: {},
@@ -462,8 +530,8 @@ describe("D12-8: Plain-English decision explanations", () => {
   let transport: DecisionsTestTransport;
 
   beforeEach(async () => {
-    i18n.setExperimental(["jev"]);
-    transport = new DecisionsTestTransport(["jev"]);
+    i18n.setExperimental([]);
+    transport = new DecisionsTestTransport([]);
     daemon.stop();
     await daemon.start(transport);
     daemon.state.decisionEvaluations = [];

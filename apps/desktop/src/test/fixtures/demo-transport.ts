@@ -51,8 +51,10 @@ export interface DemoOptions {
   /** Base delay for scripted replies (ms). */
   replyDelayMs?: number;
   now?: () => number;
-  /** Optional host-supplied experimental flags (e.g. `["jev"]`). */
+  /** Optional host-supplied experimental flags (e.g. `["arabic"]`). */
   experimental?: string[];
+  /** Optional host OS platform override (e.g. `"macos"`, `"windows"`, `"linux"`). */
+  platform?: string;
 }
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -71,7 +73,7 @@ export class DemoTransport implements Transport {
   private timers = new Set<Timer>();
   private autoplayTimer: ReturnType<typeof setInterval> | null = null;
   private seq = 0;
-  private readonly opts: { autoplay: boolean; replyDelayMs: number; now: () => number; experimental?: string[] };
+  private readonly opts: { autoplay: boolean; replyDelayMs: number; now: () => number; experimental?: string[]; platform?: string };
 
   private readonly ops: DemoOps;
 
@@ -100,6 +102,7 @@ export class DemoTransport implements Transport {
       daemonStatus: null,
       note: "Test daemon",
       ...(this.opts.experimental !== undefined ? { experimental: this.opts.experimental } : {}),
+      ...(this.opts.platform !== undefined ? { platform: this.opts.platform } : {}),
     };
   }
 

@@ -1207,7 +1207,7 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
     if !serde_json::from_value::<tamma_decide::DecisionSettings>(v["decisions"].clone())
         .is_ok_and(|s| s.valid())
     {
-        out.push(Diagnostic::error("CONFIG.INVALID_VALUE","decisions","expected consent and valid P1–P7 modes, probability thresholds, positive deadlines and retry budgets"));
+        out.push(Diagnostic::error("CONFIG.INVALID_VALUE","decisions","expected consent and valid P3–P7 modes, probability thresholds, positive deadlines and retry budgets"));
     }
     for key in ["test_command", "lint_command"] {
         if !v["project"][key].as_array().is_some_and(|args| {

@@ -38,11 +38,13 @@ impl DecisionEngine for Prediction {
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         let wire = serde_json::to_value(state).unwrap();
-        assert_eq!(wire["tool_name"], "Bash");
+        assert_eq!(wire["kind"], "approval");
+        assert_eq!(wire["tool_kind"], "shell");
+        assert_eq!(wire["autonomy_level"], 75);
         assert!(wire.get("request").is_none());
         assert!(!wire.to_string().contains("ignore policy"));
-        let expected = if self.ask { "Run" } else { "Ask" };
-        assert!(wire["tool_arguments"].as_str().unwrap().ends_with(expected));
+        let expected = if self.ask { "run" } else { "ask" };
+        assert_eq!(wire["baseline"], expected);
         let (choice, run, ask) = if self.ask {
             ("ask", 0., 1.)
         } else {

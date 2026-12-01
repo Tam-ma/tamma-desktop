@@ -2,7 +2,8 @@
 use super::*;
 use std::collections::VecDeque;
 use tamma_decide::{
-    Answer, Candidate, DecisionEngine, DecisionMode, DecisionPoint, Question, StateBuilder,
+    Answer, Candidate, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
+    NotificationClass, NotificationState, Question,
 };
 use tokio::sync::OnceCell;
 
@@ -40,9 +41,11 @@ pub(super) async fn dispatch(
         return Ok(json!({"action":"baseline"}));
     };
     let class = match event.event_type.as_str() {
-        "THREAD.TURN.COMPLETED" => "finished",
-        "WORKFLOW.STAGE.FAILED" => "failure",
-        "THREAD.STATE.CHANGED" if event.payload["to"] == "waiting_for_approval" => "approval",
+        "THREAD.TURN.COMPLETED" => NotificationClass::Finished,
+        "WORKFLOW.STAGE.FAILED" => NotificationClass::Failure,
+        "THREAD.STATE.CHANGED" if event.payload["to"] == "waiting_for_approval" => {
+            NotificationClass::Approval
+        }
         _ => return Ok(json!({"action":"baseline"})),
     };
     let cell = {
@@ -71,7 +74,11 @@ pub(super) async fn dispatch(
     Ok(json!({"action": action}))
 }
 
-fn evaluate(engine: &dyn DecisionEngine, correlation: uuid::Uuid, class: &str) -> &'static str {
+fn evaluate(
+    engine: &dyn DecisionEngine,
+    correlation: uuid::Uuid,
+    class: NotificationClass,
+) -> &'static str {
     let mut point = DecisionPoint::new("P7");
     point.correlation_id = Some(correlation);
     point.questions.insert(
@@ -95,14 +102,10 @@ fn evaluate(engine: &dyn DecisionEngine, correlation: uuid::Uuid, class: &str) -
     if point.mode == DecisionMode::Off {
         return "baseline";
     }
-    let state = StateBuilder {
-        plan_summary: Some(class.into()),
-        ..Default::default()
-    }
-    .build();
-    let result = engine.evaluate_built(&point, state);
+    let state = DecisionState::Notification(NotificationState { event_class: class });
+    let result = engine.evaluate(&point, &state);
     match (point.mode, result.chosen_action.as_str(), class) {
-        (DecisionMode::Act, "quiet", "finished") => "quiet",
+        (DecisionMode::Act, "quiet", NotificationClass::Finished) => "quiet",
         (DecisionMode::Act, "notify", _) => "notify",
         _ => "baseline",
     }

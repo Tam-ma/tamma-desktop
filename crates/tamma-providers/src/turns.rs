@@ -280,7 +280,13 @@ impl LiveTurn {
             Disposition::Ask
         };
         let review = entry.get_or_init(|| {
-            ApprovalReview::evaluate(self.decisions.as_ref(), &self.turn_id, req, baseline)
+            ApprovalReview::evaluate(
+                self.decisions.as_ref(),
+                &self.turn_id,
+                req,
+                baseline,
+                self.policy.dial,
+            )
         });
         let disposition = if review.disposition == Disposition::Run {
             baseline

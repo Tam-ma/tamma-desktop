@@ -737,12 +737,13 @@ pub enum DaemonOp {
         device_id: String,
     },
     // -- Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs) ---------
-    // Write/delete/presence only; there is deliberately no key readback op.
+    // Write/delete/presence/verify only; there is deliberately no key readback op.
     DecisionKeySet {
         key: DecisionKeyInput,
     },
     DecisionKeyClear {},
     DecisionKeyCheck {},
+    DecisionKeyVerify {},
 }
 
 /// Redacted wrapper for a TypeSafe decision API key so Debug logs never leak it.
@@ -2519,6 +2520,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         }
         DaemonOp::DecisionKeyClear {} => "decision.key.clear",
         DaemonOp::DecisionKeyCheck {} => "decision.key.check",
+        DaemonOp::DecisionKeyVerify {} => "decision.key.verify",
     };
     Ok((method, Value::Object(m)))
 }
@@ -3820,6 +3822,11 @@ mod tests {
             plan(&op(json!({ "op": "decision_key_clear" })).unwrap()).unwrap();
         assert_eq!(clear_method, "decision.key.clear");
         assert_eq!(clear_params, json!({}));
+
+        let (verify_method, verify_params) =
+            plan(&op(json!({ "op": "decision_key_verify" })).unwrap()).unwrap();
+        assert_eq!(verify_method, "decision.key.verify");
+        assert_eq!(verify_params, json!({}));
 
         let consent = op(json!({
             "op": "config_set_local",

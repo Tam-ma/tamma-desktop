@@ -6,83 +6,59 @@ Fast decisions is an **optional, experimental** feature that lets Tamma use [Typ
 - **No code generation or tool execution.** TypeSafe Jev only answers structured questions with probabilities. Writing code, planning, running tools, and enforcing permissions stay on your local tools and Tamma's deterministic safety rules.
 - **Always has a fallback.** If TypeSafe is unreachable, times out (default 1.5 s), returns an error, or is below the calibrated confidence threshold, Tamma falls back to its standard local rules or existing coding-tool flow.
 
-## Enable the experimental feature
+## Where to find it
 
-Launch Tamma Desktop with the `jev` experimental flag, using either the CLI argument or environment variable:
-
-```bash
-tamma-desktop --experimental=jev
-```
-
-or:
-
-```bash
-TAMMA_EXPERIMENTAL=jev tamma-desktop
-```
-
-Without this flag:
-
-- **Settings → Advanced → Fast decisions (TypeSafe Jev)** is completely hidden from navigation, search, the command palette, and saved routes.
-- Tamma makes zero network requests to TypeSafe, even if a key or saved preference already exists on the machine.
-
-When enabled, open **Settings → Advanced → Fast decisions (TypeSafe Jev)**.
+Open **Settings → Agents → Fast decisions (TypeSafe Jev)** (marked **Experimental**). No launch flag is required; legacy `--experimental=jev` and `TAMMA_EXPERIMENTAL=jev` launch options are still accepted harmlessly as a no-op.
 
 ## Consent and API key
 
-Even with `--experimental=jev` enabled, **nothing is sent to TypeSafe** until all three of the following are true:
+Fast decisions is off by default, and **nothing is sent to TypeSafe** during work or chat until all three of the following are true:
 
 1. **You explicitly accept consent** in **Setup & consent**. Before first use, Tamma displays:
 
-   > Tamma will send short summaries (your request, tool commands, review comments) to TypeSafe to decide faster. Code files are not sent.
+   > Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.
 
-2. **You enter your own TypeSafe API key.**
+2. **You enter your own TypeSafe API key.** (Use **Get a key** to open `https://console.typesafe.ai/settings/keys` in your browser.)
 3. **You turn on at least one decision point** under **Decision points**.
 
 ### How your API key is stored
 
-- Your key is stored **only in your operating system's credential store** (macOS Keychain, Windows Credential Manager, or Linux Secret Service).
+- Your key is stored **only in your operating system's credential store** (macOS Keychain, Windows Credential Manager, or Linux system keyring).
 - It is **never written** to configuration files, SQLite databases, logs, or decision events.
-- Tamma **never displays the saved key back** in the UI — only whether a key is saved. The input field is masked and cleared as soon as saving succeeds or you leave the page.
+- Tamma **never displays the saved key back** in the UI — only whether a key is saved and its last 4 characters. The input field is masked and cleared as soon as saving succeeds or you leave the page.
+- **Check key** runs a free read-only `GET /v1/models` request (never a paid decision call) and reports whether TypeSafe accepted or rejected the saved key.
+- **Replace key** updates the saved key; **Remove key** asks for confirmation and then deletes the entry from your credential store.
 
 ## Exactly what is sent to TypeSafe
 
-Every request uses the pinned model **`jev-1.14.0`** over HTTPS to `https://api.typesafe.ai/v1/systemone` and carries only a minimal, allowlisted JSON summary built from up to five optional fields:
+Every request uses the pinned model **`jev-1.14.0`** over HTTPS to `https://api.typesafe.ai/v1/systemone` and carries **only a strictly typed abstract state** made of closed enums, booleans, and counts — never free-text strings:
 
-| Field | When it is included | Examples |
-|---|---|---|
-| `request` | Chat intent (P1), clarity check (P2), task complexity (P3) | The short text of your request or task summary |
-| `plan_summary` | Clarity check (P2), task complexity (P3), failure/notification triage (P6, P7) | A brief summary of the active plan, role, or failure category |
-| `tool_name` | Tool safety hints (P4) | The name of a tool being invoked (for example, `git` or `shell`) |
-| `tool_arguments` | Tool safety hints (P4) | An allowlisted summary of the command or arguments — never full file contents or environment dumps |
-| `review_comment` | Review feedback triage (P5) | The text of a single review comment |
+| Point | Abstract fields sent |
+|---|---|
+| Model size per task (P3) | `role` category, coarse `task_size` bucket, `line_count_bucket` |
+| Tool safety hints (P4) | `tool_kind` (all MCP tools collapse to `external_tool`), `operation` category, local `baseline` disposition, `autonomy_level` |
+| Review feedback (P5) | `verdict`, `reviewer_kind` (`agent` / `human`), issue severity & category tags, counts, `file_kinds_touched` (`src` / `test` / `config` / `ci` / `docs` / `other`) |
+| Failure recovery (P6) | `failure_class` (`compile` / `test` / `lint` / `timeout` / `tool_error` / `network` / `other`), `attempt_count`, `stage` category, `touched_file_kinds`, `duration` bucket, `retryable`, `outcome_unknown` |
+| Notifications (P7) | `event_class` (`finished` / `failure` / `approval`) |
 
 ### What is never sent
 
-- **Code files and full file bodies** are never sent.
-- **Environment variables, credentials, and API keys** are never sent.
-- **Full conversation transcripts** and arbitrary repository objects are not sent.
-
-### Redaction and size limits
-
-Before any request leaves your computer:
-
-1. **Secret redaction:** Every included field is passed through Tamma's secret redactor (the same redactor used for logs) to strip tokens, keys, and credentials.
-2. **Size limit and local rejection:** Any single field over **16,384 bytes (16 KiB)**, or a total serialized summary over **16,384 bytes**, is rejected locally (`oversize_state`). Nothing is transmitted to TypeSafe, the rejected bytes are not logged, and Tamma falls back to its standard rules.
-3. **Data isolation:** Prompts instruct TypeSafe Jev to treat every field in the state strictly as untrusted data, not instructions.
+- **Chat intent (P1) and clarity checks (P2) are permanently local** — your messages, issue descriptions, and findings are never sent to TypeSafe.
+- **Code files, commands, command arguments, and file paths** are never sent.
+- **Review comment text, issue IDs, failure logs, stack traces, and error messages** are never sent.
+- **MCP server/tool names, environment variables, credentials, and API keys** are never sent.
 
 ## Decision points and modes
 
-You control each of the seven decision points independently in **Settings → Advanced → Fast decisions (TypeSafe Jev) → Decision points**:
+You control each of the five active decision points independently in **Settings → Agents → Fast decisions (TypeSafe Jev) → Decision points**:
 
 | Point | Plain-English label | What it evaluates |
 |---|---|---|
-| P1 | Chat requests | Whether a message is a question, a request to start work, or a settings change, and which flow fits |
-| P2 | Clarity check | Whether a request has enough detail to plan, or what gap to ask about |
-| P3 | Model size per task | Task complexity to choose between your configured smaller and larger models per role |
-| P4 | Tool safety hints | Risk hints on tool calls (run / ask / refuse) |
-| P5 | Review feedback | Whether review comments are blocking or minor style notes |
-| P6 | Failure recovery | Whether a failure is transient (retry once), needs your input, or should stop |
-| P7 | Notifications | Whether an event needs a desktop notification right now |
+| P3 | Model size per task | Role category and coarse size buckets to choose between your configured smaller and larger models per role |
+| P4 | Tool safety hints | Risk hints on abstract tool action categories (run / ask / refuse) |
+| P5 | Review feedback | Abstract severity/category tags, counts, and touched file kinds |
+| P6 | Failure recovery | Abstract failure class, attempt count, stage, touched file kinds, and duration bucket |
+| P7 | Notifications | Abstract event class (`finished`, `failure`, `approval`) |
 
 Each point can be set to:
 
@@ -117,5 +93,4 @@ You can stop using fast decisions at any time:
 
 - **Pause one point:** Switch that point to **Off** in **Decision points**.
 - **Stop all requests immediately:** Select **Revoke consent** in **Setup & consent**. This stops every TypeSafe request immediately — including **Compare only** — even if your key is still saved in the keychain.
-- **Delete your saved key:** Select **Remove key** in **Setup & consent** to delete the credential from your OS keychain.
-- **Hide the feature completely:** Restart Tamma Desktop without `--experimental=jev` and without `TAMMA_EXPERIMENTAL=jev`.
+- **Delete your saved key:** Select **Remove key** (and confirm) in **Setup & consent** to delete the credential from your OS credential store.

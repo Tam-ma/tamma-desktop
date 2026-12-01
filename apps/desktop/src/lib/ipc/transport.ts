@@ -14,6 +14,8 @@ export interface ConnectionInfo {
   note: string;
   /** Host-supplied read-only experimental launch flags (e.g. `["arabic"]`). */
   experimental?: string[];
+  /** Host OS reported by `shell_info` (e.g. `"macos"`, `"windows"`, `"linux"`). */
+  platform?: string;
 }
 
 /**

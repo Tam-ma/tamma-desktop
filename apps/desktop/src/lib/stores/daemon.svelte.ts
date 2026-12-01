@@ -27,6 +27,9 @@ import {
 import {
   extractFastDecisionSettings,
   toPointPolicyWire,
+  type DecisionKeyStatus,
+  type DecisionKeyVerifyResult,
+  type DecisionKeyVerifyStatus,
   type DecisionPointId,
   type DecisionPointPolicy,
   type FastDecisionSettings,
@@ -61,6 +64,7 @@ export interface ConnectionState {
   phase: ConnectionPhase;
   source: ConnectionInfo["source"] | null;
   native: boolean;
+  platform: string | null;
   note: string;
   daemonVersion: string | null;
   capabilities: string[];
@@ -85,6 +89,7 @@ export class DaemonStore {
     phase: "idle",
     source: null,
     native: false,
+    platform: null,
     note: "",
     daemonVersion: null,
     capabilities: [],
@@ -149,6 +154,7 @@ export class DaemonStore {
         if (info.experimental) i18n.setExperimental(info.experimental);
         this.connection.source = info.source;
         this.connection.native = info.native;
+        this.connection.platform = info.platform ?? null;
         this.connection.note = info.note;
         // Lifecycle events emitted during connect precede our subscription.
         if (info.daemonStatus) this.state.lifecycle = info.daemonStatus.lifecycle;
@@ -341,25 +347,51 @@ export class DaemonStore {
     return next;
   }
 
-  async checkFastDecisionKey(): Promise<boolean> {
+  private parseFastDecisionKeyStatus(raw: unknown): DecisionKeyStatus {
+    const data = obj(raw);
+    const present = b(data["present"]);
+    const rawLast4 = sOrNull(data["last4"]);
+    const last4 = present && rawLast4 && rawLast4.length <= 4 ? rawLast4 : null;
+    this.state.fastDecisionKeyPresent = present;
+    this.state.fastDecisionKeyLast4 = last4;
+    return { present, last4 };
+  }
+
+  async checkFastDecisionKey(): Promise<DecisionKeyStatus> {
     const raw = await this.request("daemon_call", { op: { op: "decision_key_check" } });
-    const present = b(obj(raw)["present"]);
-    this.state.fastDecisionKeyPresent = present;
-    return present;
+    return this.parseFastDecisionKeyStatus(raw);
   }
 
-  async setFastDecisionKey(key: string): Promise<boolean> {
+  async setFastDecisionKey(key: string): Promise<DecisionKeyStatus> {
     const raw = await this.request("daemon_call", { op: { op: "decision_key_set", key } });
-    const present = b(obj(raw)["present"]);
-    this.state.fastDecisionKeyPresent = present;
-    return present;
+    return this.parseFastDecisionKeyStatus(raw);
   }
 
-  async clearFastDecisionKey(): Promise<boolean> {
+  async clearFastDecisionKey(): Promise<DecisionKeyStatus> {
     const raw = await this.request("daemon_call", { op: { op: "decision_key_clear" } });
-    const present = b(obj(raw)["present"]);
-    this.state.fastDecisionKeyPresent = present;
-    return present;
+    return this.parseFastDecisionKeyStatus(raw);
+  }
+
+  async verifyFastDecisionKey(): Promise<DecisionKeyVerifyResult> {
+    const raw = await this.request("daemon_call", { op: { op: "decision_key_verify" } });
+    const data = obj(raw);
+    const valid = b(data["valid"]);
+    const rawStatus = s(data["status"]);
+    const status: DecisionKeyVerifyStatus =
+      rawStatus === "valid" ||
+      rawStatus === "rejected" ||
+      rawStatus === "rate_limited" ||
+      rawStatus === "unreachable" ||
+      rawStatus === "missing"
+        ? rawStatus
+        : valid
+          ? "valid"
+          : "unreachable";
+    if (status === "missing") {
+      this.state.fastDecisionKeyPresent = false;
+      this.state.fastDecisionKeyLast4 = null;
+    }
+    return { valid, status };
   }
 
   async setFastDecisionConsent(consent: boolean): Promise<FastDecisionSettings> {

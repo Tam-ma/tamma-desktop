@@ -6,14 +6,19 @@ use common::{client, submit_params, Home};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tamma_core::CommandId;
-use tamma_decide::{DecisionEngine, DecisionMode, DecisionPoint, RulesEngine, StateBuilder};
+use tamma_decide::{
+    DecisionEngine, DecisionMode, DecisionPoint, DecisionState, NotificationClass,
+    NotificationState, RulesEngine,
+};
 
 #[tokio::test]
 async fn shadow_batches_survive_paged_replay_with_their_operation_ids() {
     let home = Home::new();
     let daemon = home.start().await;
     let mut client = client(&daemon).await;
-    let state = StateBuilder::default().build().unwrap();
+    let state = DecisionState::Notification(NotificationState {
+        event_class: NotificationClass::Finished,
+    });
     let mut expected = BTreeMap::new();
     let mut events = Vec::new();
     for id in tamma_decide::POINT_IDS {
