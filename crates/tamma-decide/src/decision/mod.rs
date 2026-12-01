@@ -1110,6 +1110,12 @@ impl AuditEvent {
         }
     }
 
+    /// Overrides the recorded decider on this audit event (e.g. for aggregated read-only summaries).
+    pub const fn with_decider(mut self, decider: DeciderKind) -> Self {
+        self.decider = decider;
+        self
+    }
+
     /// Serializes into a merge-patch-safe JSON payload (no `null` fields) for DCB storage.
     pub fn to_payload(&self) -> serde_json::Value {
         let mut obj = serde_json::json!({

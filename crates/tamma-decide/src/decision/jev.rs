@@ -50,7 +50,29 @@ impl JevDecider {
         }
     }
 
-    /// Creates a pluggable Jev decider with acting enabled (tighten-only, abstract-only).
+    /// Creates a pluggable Jev decider gated by the user's [`crate::DecisionSettings`] and
+    /// whether a TypeSafe key is saved in the secret store.
+    ///
+    /// Acting is enabled ONLY when `settings.consent && settings.act_enabled && key_present`.
+    pub fn with_policy(
+        engine: Arc<dyn DecisionEngine>,
+        settings: &crate::DecisionSettings,
+        key_present: bool,
+    ) -> Self {
+        let enabled = settings.consent && settings.act_enabled && key_present;
+        Self {
+            engine,
+            act_mode: if enabled {
+                ActMode::Enabled
+            } else {
+                ActMode::Disabled
+            },
+        }
+    }
+
+    /// Creates a pluggable Jev decider with acting enabled (test-only helper; production
+    /// callers must use [`JevDecider::from_engine`] or [`JevDecider::with_policy`]).
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn acting(engine: Arc<dyn DecisionEngine>) -> Self {
         Self {
             engine,
@@ -58,7 +80,10 @@ impl JevDecider {
         }
     }
 
-    /// Creates a pluggable Jev decider with an explicit static `act_enabled` toggle.
+    /// Creates a pluggable Jev decider with an explicit static `act_enabled` toggle
+    /// (test-only helper; production callers must use [`JevDecider::from_engine`] or
+    /// [`JevDecider::with_policy`]).
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn with_act_enabled(engine: Arc<dyn DecisionEngine>, act_enabled: bool) -> Self {
         Self {
             engine,

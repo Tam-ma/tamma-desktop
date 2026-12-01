@@ -897,4 +897,5 @@ export const ar: Record<MessageKey, string> = {
   "fastDecisions.act.enabledStatus": "Fast decisions can now act on borderline choices (tighten-only).",
   "fastDecisions.act.disabledStatus": "Fast decisions are back to compare-only.",
   "fastDecisions.act.saveError": "Could not update this fast decisions setting.",
+  "fastDecisions.sharedDecisionsLabel": "Shared decisions",
 };

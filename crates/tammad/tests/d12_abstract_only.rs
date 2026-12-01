@@ -450,7 +450,15 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
             }),
         ),
     );
-    let acting_jev = Arc::new(tamma_decide::decision::JevDecider::acting(jev.clone()));
+    let acting_jev = Arc::new(tamma_decide::decision::JevDecider::with_policy(
+        jev.clone(),
+        &tamma_decide::DecisionSettings {
+            consent: true,
+            act_enabled: true,
+            ..Default::default()
+        },
+        true,
+    ));
     let module_req = tamma_decide::decision::DecisionRequest {
         project_id: format!("proj-{MARKER}"),
         run_id: format!("run-{MARKER}"),

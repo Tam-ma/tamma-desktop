@@ -6,10 +6,14 @@
  * All user-facing wording stays plain English and complies with the desktop
  * copy guard (no internal subsystem names).
  */
+import { en } from "../i18n/catalog.en";
 import type { DecisionPointPolicyWire, DecisionRoleModelPairWire } from "../ipc/daemon-ops";
 
 export const DECISION_POINT_IDS = ["P3", "P4", "P5", "P6", "P7"] as const;
 export type DecisionPointId = (typeof DECISION_POINT_IDS)[number];
+
+/** Internal wire point ID emitted for shared decision-module evaluations. */
+export const DECISION_MODULE_POINT_ID = "decision_module";
 
 export const DECISION_MODES = ["off", "observe", "recommend", "act"] as const;
 export type DecisionMode = (typeof DECISION_MODES)[number];
@@ -336,6 +340,9 @@ export function formatModelName(raw: string | null | undefined): string | null {
 }
 
 function pointLabelOf(pointId: string): string {
+  if (pointId === DECISION_MODULE_POINT_ID) {
+    return en["fastDecisions.sharedDecisionsLabel"];
+  }
   return DECISION_POINT_META.find((p) => p.id === pointId)?.label ?? pointId;
 }
 
@@ -352,6 +359,7 @@ function primaryEvidence(record: DecisionEvaluationRecord): {
   }
   // Prefer canonical question names per point when multiple answers are batched.
   const preferredOrder = [
+    ...(record.chosenAction === "escalate" ? ["escalate", "choice"] : ["choice", "escalate"]),
     "complexity",
     "disposition",
     "intent",
@@ -416,6 +424,15 @@ function judgmentPhrase(record: DecisionEvaluationRecord, evidence: ReturnType<t
     case "P7":
       if (action === "notify" || (evidence.rawNoul !== null && evidence.rawNoul >= 0.5)) return "worth a notification now";
       return "something that can wait quietly";
+    case DECISION_MODULE_POINT_ID:
+      if (action === "escalate") return "a borderline action that warrants asking first";
+      if (action === "deny" || action === "reject") return "an action to block";
+      if (action === "request_revision") return "a submission that needs revision";
+      if (action === "stop_escalate") return "a failure that needs your input";
+      if (action === "allow_once" || action === "accept" || action === "proceed") {
+        return "a routine action within your automation level";
+      }
+      return "a borderline decision";
     default:
       return "a quick decision";
   }
@@ -451,6 +468,15 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
       return record.chosenAction === "notify"
         ? "so it sent a notification"
         : "so it kept quiet";
+    case DECISION_MODULE_POINT_ID:
+      if (record.chosenAction === "escalate") return "so it asked for your approval";
+      if (record.chosenAction === "deny" || record.chosenAction === "reject") return "so it blocked the action";
+      if (record.chosenAction === "request_revision") return "so it requested a revision";
+      if (record.chosenAction === "stop_escalate") return "so it paused for your input";
+      if (record.chosenAction === "allow_once" || record.chosenAction === "accept") {
+        return "so it proceeded automatically";
+      }
+      return "so it applied that choice";
     default:
       return "so it applied that choice";
   }
@@ -460,6 +486,8 @@ function fallbackSentence(reason: string | null, confidencePct: number | null): 
   switch (reason) {
     case "flag_off":
       return "Fast decisions were disabled when this ran, so Tamma used its standard rules.";
+    case "act_disabled":
+      return "Fast decisions acting is turned off, so Tamma used its standard rules.";
     case "point_off":
       return "This decision point is turned off, so Tamma used its standard rules.";
     case "consent_required":

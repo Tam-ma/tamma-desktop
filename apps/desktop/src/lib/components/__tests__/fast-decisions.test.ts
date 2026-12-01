@@ -768,5 +768,36 @@ describe("D12-8: Plain-English decision explanations", () => {
     });
     expect(oversize.sentence).toContain("above the size limit");
     expect(oversize.sentence).toContain("nothing was sent");
+
+    // Shared decision-module evaluations show a plain label (never raw `decision_module`).
+    const sharedRecord: DecisionEvaluationRecord = {
+      id: "ev-shared-act",
+      at: Date.parse("2026-11-30T15:05:00Z"),
+      correlationId: "corr-shared",
+      pointId: "decision_module",
+      mode: "act",
+      answers: {
+        escalate: {
+          type: "choice",
+          choice: "escalate",
+          confidence: 0.91,
+          probabilities: { proceed: 0.09, escalate: 0.91 },
+        },
+      },
+      chosenAction: "escalate",
+      engine: "jev",
+      fallbackReason: null,
+      model: "jev-1.14.0",
+      latencyMs: 120,
+      inputTokens: 90,
+      costUsd: 0.0000038,
+    };
+    daemon.state.decisionEvaluations = [...daemon.state.decisionEvaluations, sharedRecord];
+    const sharedCard = await screen.findByTestId("fast-decision-item-ev-shared-act");
+    expect(sharedCard).toHaveTextContent("Shared decisions");
+    expect(sharedCard.textContent).not.toContain("decision_module");
+    expect(screen.getByTestId("fast-decision-explanation-ev-shared-act")).toHaveTextContent(
+      "Tamma judged this a borderline action that warrants asking first (91%), so it asked for your approval.",
+    );
   });
 });

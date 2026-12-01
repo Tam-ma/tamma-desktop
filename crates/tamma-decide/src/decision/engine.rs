@@ -500,17 +500,17 @@ impl DecisionModule {
                     };
                     (outcome, Some(choice), reason, self.decider.kind())
                 } else {
+                    let outcome = if baseline_choice == ChoiceId::deny() {
+                        DecisionOutcome::Refuse
+                    } else {
+                        DecisionOutcome::Proceed
+                    };
                     let reason = if req.choices.contains(&choice) {
                         DecisionReason::overrode_looser(&choice, &baseline_choice)
                     } else {
                         DecisionReason::overrode_invalid(&baseline_choice)
                     };
-                    (
-                        DecisionOutcome::Proceed,
-                        Some(baseline_choice),
-                        reason,
-                        DeciderKind::Rules,
-                    )
+                    (outcome, Some(baseline_choice), reason, DeciderKind::Rules)
                 }
             }
         }

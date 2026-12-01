@@ -1207,9 +1207,23 @@ impl Workflows {
     /// View item. Idempotent — safe to redeliver after a restart.
     pub(crate) fn route_acceptance(&self, bookmark_id: &str) -> Result<()> {
         let now = self.now();
+        #[derive(PartialEq, Eq)]
+        struct AcceptanceFingerprint {
+            dial: u8,
+            decision: Decision,
+            min_autonomy: u8,
+            always_escalate: bool,
+            user_review: bool,
+            subject_id: String,
+            revision: u32,
+            action: crate::decision::ActionRef,
+        }
+
         // When experimental fast-decisions acting is enabled, read the bookmark & policy first
         // and invoke the remote decider outside the SQLite write transaction so DB locks never
-        // span network I/O.
+        // span network I/O. Inside the write transaction below, we always re-evaluate fresh
+        // deterministic rules first and reuse the precomputed Jev result ONLY if fresh rules
+        // still proceed AND every governing input matches this snapshot.
         let decider = std::sync::Arc::new(crate::decision::JevDecider::from_engine(
             self.cfg.ports.decisions.clone(),
         ));
@@ -1224,7 +1238,8 @@ impl Workflows {
                 let doc = require_document(c, &bm.subject_id)?;
                 let key = doc.envelope.document_type;
                 let mut resolved = crate::policy::decide(c, &key.action_key())?;
-                if bm.request["user_review"] == true {
+                let user_review = bm.request["user_review"] == true;
+                if user_review {
                     resolved.decision = Decision::Human;
                 }
                 let project_id = bm.request["project_id"]
@@ -1251,16 +1266,26 @@ impl Workflows {
                     doc.envelope.revision,
                     bm.request["stage_id"].as_str(),
                 );
-                Ok(Some((resolved.dial, req)))
+                let fp = AcceptanceFingerprint {
+                    dial: resolved.dial,
+                    decision: resolved.decision,
+                    min_autonomy: resolved.min_autonomy,
+                    always_escalate: resolved.always_escalate,
+                    user_review,
+                    subject_id: bm.subject_id.clone(),
+                    revision: doc.envelope.revision,
+                    action: req.action.clone(),
+                };
+                Ok(Some((fp, req)))
             })?;
-            snapshot.map(|(dial, req)| {
+            snapshot.map(|(fp, req)| {
                 let outcome = crate::decision::DecisionModule::new(
-                    dial,
+                    fp.dial,
                     decider.clone(),
                     std::sync::Arc::new(crate::decision::NoopAuditSink),
                 )
                 .decide_with_audit(&req);
-                (dial, outcome)
+                (fp, outcome)
             })
         } else {
             None
@@ -1298,21 +1323,34 @@ impl Workflows {
                 })
                 .unwrap_or_else(|| crate::orc::DEFAULT_PROJECT.to_owned());
             let orc = crate::orc::ensure_orc(tx, &project_id, &now)?;
+            let req = crate::decision::acceptance_request(
+                &project_id,
+                &bm.workflow_id,
+                key,
+                &resolved,
+                &bm.subject_id,
+                doc.envelope.revision,
+                bm.request["stage_id"].as_str(),
+            );
+            let fresh_fp = AcceptanceFingerprint {
+                dial: resolved.dial,
+                decision: resolved.decision,
+                min_autonomy: resolved.min_autonomy,
+                always_escalate: resolved.always_escalate,
+                user_review,
+                subject_id: bm.subject_id.clone(),
+                revision: doc.envelope.revision,
+                action: req.action.clone(),
+            };
+            let fresh_rules =
+                crate::decision::DecisionModule::with_rules(resolved.dial).decide_with_audit(&req);
+            let fresh_rules_proceeds = fresh_rules.0.is_proceed()
+                && fresh_rules.0.choice.as_ref() == Some(&crate::decision::ChoiceId::accept());
             let (governed, audit) = match precomputed {
-                Some((snap_dial, result)) if snap_dial == resolved.dial => result,
-                _ => {
-                    let req = crate::decision::acceptance_request(
-                        &project_id,
-                        &bm.workflow_id,
-                        key,
-                        &resolved,
-                        &bm.subject_id,
-                        doc.envelope.revision,
-                        bm.request["stage_id"].as_str(),
-                    );
-                    crate::decision::DecisionModule::with_rules(resolved.dial)
-                        .decide_with_audit(&req)
+                Some((snap_fp, jev_result)) if fresh_rules_proceeds && snap_fp == fresh_fp => {
+                    jev_result
                 }
+                _ => fresh_rules,
             };
             crate::decision::emit_decision_audit(tx, &audit)?;
             let automated = !governed.escalate

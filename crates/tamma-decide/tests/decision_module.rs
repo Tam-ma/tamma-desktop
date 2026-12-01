@@ -13,7 +13,7 @@ use tamma_decide::decision::{
     DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, JevDecider, LocalContext,
     PlanVerdict, PlannedAction, ReasonCode, RulesDecider, ALWAYS_HUMAN, DECISION_MADE_EVENT,
 };
-use tamma_decide::{JevEngine, RulesEngine, MODEL};
+use tamma_decide::{DecisionSettings, JevEngine, RulesEngine, MODEL};
 
 #[derive(Debug)]
 struct ScriptedDecider {
@@ -616,6 +616,101 @@ fn test_jev_engine(wire: Arc<Scripted>) -> Arc<JevEngine> {
     )
 }
 
+fn acting_settings() -> DecisionSettings {
+    DecisionSettings {
+        consent: true,
+        act_enabled: true,
+        ..Default::default()
+    }
+}
+
+fn acting_jev_decider(wire: Arc<Scripted>) -> Arc<JevDecider> {
+    Arc::new(JevDecider::with_policy(
+        test_jev_engine(wire),
+        &acting_settings(),
+        true,
+    ))
+}
+
+#[test]
+fn jev_decider_with_policy_requires_consent_toggle_and_saved_key() {
+    let engine = Arc::new(RulesEngine);
+    assert!(
+        !JevDecider::with_policy(
+            engine.clone(),
+            &DecisionSettings {
+                consent: false,
+                act_enabled: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .is_acting_enabled(),
+        "consent=false must never enable acting"
+    );
+    assert!(
+        !JevDecider::with_policy(
+            engine.clone(),
+            &DecisionSettings {
+                consent: true,
+                act_enabled: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .is_acting_enabled(),
+        "act_enabled=false must never enable acting"
+    );
+    assert!(
+        !JevDecider::with_policy(engine.clone(), &acting_settings(), false).is_acting_enabled(),
+        "missing key must never enable acting"
+    );
+    assert!(
+        JevDecider::with_policy(engine, &acting_settings(), true).is_acting_enabled(),
+        "consent + act_enabled + saved key enables acting"
+    );
+}
+
+#[test]
+fn deny_baseline_overridden_from_looser_choice_maps_to_refuse() {
+    let sink = Arc::new(CollectingAuditSink::new());
+    let mut req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_write", "Edit project file", 75),
+    );
+    req.concrete.baseline_choice = Some(ChoiceId::deny());
+
+    let looser = ScriptedDecider::new(
+        DeciderKind::FastDecisions,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::allow_once(),
+            reason: DecisionReason::new(ReasonCode::FastDecisionsChosen),
+        },
+    );
+    let d = DecisionModule::new(90, looser, sink.clone()).decide(&req);
+    assert_eq!(d.outcome, DecisionOutcome::Refuse);
+    assert!(d.is_refused());
+    assert!(!d.escalate);
+    assert_eq!(d.choice, Some(ChoiceId::deny()));
+    assert_eq!(d.decider, DeciderKind::Rules);
+    assert_eq!(d.reason.code(), ReasonCode::DeciderOverrodeLooser);
+
+    let invalid = ScriptedDecider::new(
+        DeciderKind::FastDecisions,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::new("bogus"),
+            reason: DecisionReason::new(ReasonCode::FastDecisionsChosen),
+        },
+    );
+    let d2 = DecisionModule::new(90, invalid, sink).decide(&req);
+    assert_eq!(d2.outcome, DecisionOutcome::Refuse);
+    assert!(d2.is_refused());
+    assert!(!d2.escalate);
+    assert_eq!(d2.choice, Some(ChoiceId::deny()));
+    assert_eq!(d2.decider, DeciderKind::Rules);
+    assert_eq!(d2.reason.code(), ReasonCode::DeciderOverrodeInvalid);
+}
+
 #[test]
 fn jev_decider_toggle_off_never_acts_or_calls_typesafe() {
     let wire = Arc::new(Scripted::new());
@@ -630,9 +725,14 @@ fn jev_decider_toggle_off_never_acts_or_calls_typesafe() {
             0.95,
         ),
     );
-    let jev = Arc::new(JevDecider::with_act_enabled(
+    let jev = Arc::new(JevDecider::with_policy(
         test_jev_engine(wire.clone()),
-        false,
+        &DecisionSettings {
+            consent: true,
+            act_enabled: false,
+            ..Default::default()
+        },
+        true,
     ));
     assert!(!jev.is_acting_enabled());
 
@@ -656,7 +756,7 @@ fn jev_decider_toggle_off_never_acts_or_calls_typesafe() {
 #[test]
 fn jev_decider_acting_tightens_proceed_to_escalate_and_ignores_escalate_to_proceed() {
     let wire = Arc::new(Scripted::new());
-    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let jev = acting_jev_decider(wire.clone());
     assert!(jev.is_acting_enabled());
     let sink = Arc::new(CollectingAuditSink::new());
 
@@ -726,7 +826,7 @@ fn jev_decider_acting_tightens_proceed_to_escalate_and_ignores_escalate_to_proce
 #[test]
 fn jev_decider_acting_picks_from_choice_set_and_overrides_looser_choice() {
     let wire = Arc::new(Scripted::new());
-    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let jev = acting_jev_decider(wire.clone());
     let sink = Arc::new(CollectingAuditSink::new());
 
     let tool_req = sample_request(
@@ -826,12 +926,8 @@ fn jev_decider_acting_falls_back_to_rules_on_failure_and_records_reason() {
     // 1. Offline / unreachable transport (no scripted response).
     let offline_wire = Arc::new(Scripted::new());
     let sink = Arc::new(CollectingAuditSink::new());
-    let d_offline = DecisionModule::new(
-        85,
-        Arc::new(JevDecider::acting(test_jev_engine(offline_wire))),
-        sink.clone(),
-    )
-    .decide(&req);
+    let d_offline =
+        DecisionModule::new(85, acting_jev_decider(offline_wire), sink.clone()).decide(&req);
     assert!(d_offline.is_proceed());
     assert_eq!(d_offline.choice, Some(ChoiceId::allow_once()));
     assert_eq!(d_offline.decider, DeciderKind::Rules);
@@ -844,12 +940,7 @@ fn jev_decider_acting_falls_back_to_rules_on_failure_and_records_reason() {
     // 2. HTTP 500 server error.
     let err_wire = Arc::new(Scripted::new());
     err_wire.on("POST", "/systemone", HttpResponse::new(500, "boom"));
-    let d_err = DecisionModule::new(
-        85,
-        Arc::new(JevDecider::acting(test_jev_engine(err_wire))),
-        sink.clone(),
-    )
-    .decide(&req);
+    let d_err = DecisionModule::new(85, acting_jev_decider(err_wire), sink.clone()).decide(&req);
     assert!(d_err.is_proceed());
     assert_eq!(d_err.choice, Some(ChoiceId::allow_once()));
     assert_eq!(d_err.decider, DeciderKind::Rules);
@@ -868,12 +959,7 @@ fn jev_decider_acting_falls_back_to_rules_on_failure_and_records_reason() {
             0.36,
         ),
     );
-    let d_low = DecisionModule::new(
-        85,
-        Arc::new(JevDecider::acting(test_jev_engine(low_wire))),
-        sink,
-    )
-    .decide(&req);
+    let d_low = DecisionModule::new(85, acting_jev_decider(low_wire), sink).decide(&req);
     assert!(d_low.is_proceed());
     assert_eq!(d_low.choice, Some(ChoiceId::allow_once()));
     assert_eq!(d_low.decider, DeciderKind::Rules);
@@ -895,7 +981,7 @@ fn jev_decider_acting_never_leaks_concrete_context_to_typesafe() {
             0.9,
         ),
     );
-    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let jev = acting_jev_decider(wire.clone());
     let mut req = DecisionRequest {
         project_id: format!("proj-{CANARY}"),
         run_id: format!("run-{CANARY}"),
@@ -950,7 +1036,7 @@ fn jev_decider_acting_never_leaks_concrete_context_to_typesafe() {
 #[test]
 fn preview_emits_no_audit_event_and_makes_zero_typesafe_requests() {
     let wire = Arc::new(Scripted::new());
-    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let jev = acting_jev_decider(wire.clone());
     let sink = Arc::new(CollectingAuditSink::new());
     let module = DecisionModule::new(80, jev, sink.clone());
 
@@ -987,7 +1073,7 @@ fn preview_emits_no_audit_event_and_makes_zero_typesafe_requests() {
 #[test]
 fn forecast_plan_classifies_fully_automatic_pauses_and_needs_you_first() {
     let wire = Arc::new(Scripted::new());
-    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let jev = acting_jev_decider(wire.clone());
     let sink = Arc::new(CollectingAuditSink::new());
     let module = DecisionModule::new(75, jev, sink.clone());
 

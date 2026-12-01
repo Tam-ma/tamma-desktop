@@ -270,9 +270,9 @@ struct ReviewSlot {
 struct TurnState {
     reviews: HashMap<String, ReviewSlot>,
     /// Per-turn aggregation of auto-allowed read-only tool calls:
-    /// `(action_id, action_label) -> (level, count)`. Flushed as one summary audit event
+    /// `(action_id, action_label, decider) -> (level, count)`. Flushed as one summary audit event
     /// when the turn finishes so read-heavy turns do not flood the event store.
-    readonly_auto_allowed: BTreeMap<(String, String), (u8, u32)>,
+    readonly_auto_allowed: BTreeMap<(String, String, DeciderKind), (u8, u32)>,
     status: LiveTurnStatus,
     events: VecDeque<BufferedEvent>,
     next_seq: u64,
@@ -436,20 +436,23 @@ impl LiveTurn {
             }
 
             let is_readonly_auto_allowed = final_disposition == Disposition::Run
-                && jev_decision_audit.as_ref().is_none_or(|a| {
-                    a.decider == DeciderKind::Rules
-                        && a.reason.code() != ReasonCode::FastDecisionsFallback
-                })
                 && decision_req
                     .abstract_view
                     .traits
                     .contains(&ActionTrait::ReadOnly);
 
             if is_readonly_auto_allowed {
+                let ro_decider = jev_decision_audit
+                    .as_ref()
+                    .map_or(DeciderKind::Rules, |a| a.decider);
                 let mut st = self.lock();
                 let entry = st
                     .readonly_auto_allowed
-                    .entry((meta.action_id.clone(), meta.action_label.clone()))
+                    .entry((
+                        meta.action_id.clone(),
+                        meta.action_label.clone(),
+                        ro_decider,
+                    ))
                     .or_insert((meta.level, 0));
                 entry.1 = entry.1.saturating_add(1);
             } else {
@@ -1002,7 +1005,7 @@ impl ActiveTurnRegistry {
             std::mem::take(&mut st.readonly_auto_allowed)
         };
         let project_id = turn.project_id.as_deref().unwrap_or("");
-        for ((action_id, action_label), (level, count)) in readonly_summary {
+        for ((action_id, action_label, decider), (level, count)) in readonly_summary {
             if count > 0 {
                 let audit = AuditEvent::read_only_summary(
                     project_id,
@@ -1012,7 +1015,8 @@ impl ActiveTurnRegistry {
                     level,
                     turn.policy.dial,
                     count,
-                );
+                )
+                .with_decider(decider);
                 turn.emit_decision_audit(&audit, None);
             }
         }
@@ -1541,6 +1545,108 @@ mod tests {
         assert_eq!(summary_events[0].payload["outcome"], "proceed");
         assert_eq!(summary_events[0].payload["choice"], "allow_once");
         assert_eq!(summary_events[0].payload["reasonCode"], "read_only_summary");
+
+        // 2b. Read-only auto-allowed calls when fast decisions acting is ON are also aggregated
+        //     into ONE per-turn summary audit event with decider=fast_decisions.
+        #[derive(Debug)]
+        struct ActingAllowOnceJev;
+        impl DecisionEngine for ActingAllowOnceJev {
+            fn decision_module_act_enabled(&self) -> bool {
+                true
+            }
+            fn evaluate(
+                &self,
+                point: &tamma_decide::DecisionPoint,
+                _state: &tamma_decide::DecisionState,
+            ) -> tamma_decide::Evaluation {
+                let mut answers = BTreeMap::new();
+                answers.insert(
+                    "escalate".into(),
+                    tamma_decide::Answer::Choice {
+                        choice: "proceed".into(),
+                        confidence: 0.9,
+                        probabilities: BTreeMap::from([
+                            ("proceed".into(), 0.9),
+                            ("escalate".into(), 0.1),
+                        ]),
+                    },
+                );
+                answers.insert(
+                    "choice".into(),
+                    tamma_decide::Answer::Choice {
+                        choice: "allow_once".into(),
+                        confidence: 0.9,
+                        probabilities: BTreeMap::from([
+                            ("allow_session".into(), 0.05),
+                            ("allow_once".into(), 0.9),
+                            ("deny".into(), 0.05),
+                        ]),
+                    },
+                );
+                tamma_decide::Evaluation {
+                    point_id: point.id.clone(),
+                    inputs_hash: "fake".into(),
+                    answers,
+                    option_order: BTreeMap::new(),
+                    chosen_action: "allow_once".into(),
+                    engine: "jev".into(),
+                    fallback_reason: None,
+                    model: Some(tamma_decide::MODEL.into()),
+                    latency_ms: 1,
+                    input_tokens: 10,
+                    output_tokens: None,
+                    cost_usd: 0.0,
+                }
+            }
+        }
+        let jev_ro_stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+        let jev_ro_cap = jev_ro_stored.clone();
+        let jev_ro_registry = ActiveTurnRegistry::new(Arc::new(move |e| {
+            jev_ro_cap.lock().unwrap().push(e);
+        }));
+        let (jev_ro_turn, jev_ro_exec) = jev_ro_registry
+            .register(
+                Arc::new(ActingAllowOnceJev),
+                &ro_spec,
+                None,
+                true,
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+        for i in 0..4 {
+            let r = ApprovalRequest {
+                request_id: format!("jev-ro-{i}"),
+                tool_name: "Read".into(),
+                input: json!({"file_path": root.path().join("a.txt")}),
+                tool_use_id: None,
+                suggestions: None,
+            };
+            assert_eq!(jev_ro_exec.decide(&r), ApprovalDecision::AllowOnce);
+        }
+        assert_eq!(
+            jev_ro_stored
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == DECISION_MADE_EVENT)
+                .count(),
+            0,
+            "acting fast decisions on read-only calls must still batch into per-turn summary"
+        );
+        ActiveTurnRegistry::finish(&jev_ro_turn, &Ok(json!({"status": "completed"})));
+        let jev_ro_summary: Vec<_> = jev_ro_stored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == DECISION_MADE_EVENT)
+            .cloned()
+            .collect();
+        assert_eq!(jev_ro_summary.len(), 1);
+        assert_eq!(jev_ro_summary[0].payload["count"], 4);
+        assert_eq!(jev_ro_summary[0].payload["decider"], "fast_decisions");
+        assert_eq!(jev_ro_summary[0].payload["reasonCode"], "read_only_summary");
 
         // 3. Non-interactive turn (timeout=None) records outcome=refuse, escalate=false, choice=deny.
         let ni_stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();

@@ -191,6 +191,7 @@ impl DecisionEngine for EscalatingJevEngine {
                 model: None,
                 latency_ms: 1,
                 input_tokens: 0,
+                output_tokens: None,
                 cost_usd: 0.0,
             };
         }
@@ -214,6 +215,7 @@ impl DecisionEngine for EscalatingJevEngine {
             model: Some("jev-1.14.0".into()),
             latency_ms: 5,
             input_tokens: 20,
+            output_tokens: None,
             cost_usd: 0.0,
         }
     }
@@ -347,4 +349,135 @@ fn forecast_planned_actions_uses_catalog_thresholds_without_auditing() {
         forecast.summary(),
         "Automatic with pauses at: Accept plan, Merge PR"
     );
+}
+
+#[derive(Debug)]
+struct FlipPlanToHumanDuringEval {
+    workflows: Arc<std::sync::OnceLock<Arc<tamma_workflows::Workflows>>>,
+    flipped: std::sync::atomic::AtomicBool,
+}
+
+impl DecisionEngine for FlipPlanToHumanDuringEval {
+    fn decision_module_act_enabled(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+        if let DecisionState::Module(m) = state {
+            if m.decision_kind == DecisionKind::PlanAcceptance
+                && !self.flipped.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                // Simulate a concurrent governance change while the remote Jev call is in flight:
+                // dial stays unchanged at 85, while Plan's acceptor flips to Human.
+                let wf = self.workflows.get().expect("workflows handle installed");
+                wf.governance_dial_set(
+                    json!({
+                        "value": 85,
+                        "document_overrides": [
+                            {"documentType": "plan", "acceptor": "human"}
+                        ]
+                    }),
+                    "local:test",
+                )
+                .unwrap();
+            }
+        }
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "escalate".into(),
+            Answer::Choice {
+                choice: "proceed".into(),
+                confidence: 0.95,
+                probabilities: BTreeMap::from([
+                    ("proceed".into(), 0.95),
+                    ("escalate".into(), 0.05),
+                ]),
+            },
+        );
+        answers.insert(
+            "choice".into(),
+            Answer::Choice {
+                choice: "accept".into(),
+                confidence: 0.95,
+                probabilities: BTreeMap::from([
+                    ("accept".into(), 0.95),
+                    ("request_revision".into(), 0.05),
+                ]),
+            },
+        );
+        Evaluation {
+            point_id: point.id.clone(),
+            inputs_hash: "fake".into(),
+            answers,
+            option_order: BTreeMap::new(),
+            chosen_action: "accept".into(),
+            engine: "jev".into(),
+            fallback_reason: None,
+            model: Some("jev-1.14.0".into()),
+            latency_ms: 5,
+            input_tokens: 20,
+            output_tokens: None,
+            cost_usd: 0.0,
+        }
+    }
+}
+
+#[test]
+fn route_acceptance_discards_stale_jev_when_policy_acceptor_flips_mid_call() {
+    let h = Harness::new();
+    let wf_slot = Arc::new(std::sync::OnceLock::new());
+    let engine = Arc::new(FlipPlanToHumanDuringEval {
+        workflows: wf_slot.clone(),
+        flipped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut cfg = h.config();
+    cfg.ports.decisions = engine.clone();
+    let evs = h.events.clone();
+    let wf = Arc::new(
+        tamma_workflows::Workflows::open(
+            cfg,
+            Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+                evs.lock().unwrap().push(e.clone());
+                Ok(())
+            }),
+        )
+        .unwrap(),
+    );
+    wf_slot.set(wf.clone()).unwrap();
+
+    // Start at dial 85 so Plan (level 80) would normally self-accept before Jev returns.
+    wf.governance_dial_set(json!({"value": 85}), "local:test")
+        .unwrap();
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISSUE-RACE-1",
+                "project_id": "proj-race",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert!(
+        engine.flipped.load(std::sync::atomic::Ordering::SeqCst),
+        "Jev evaluation hook must have run on PlanAcceptance"
+    );
+    assert_eq!(
+        started["status"], "waiting",
+        "Plan must NOT self-accept after acceptor flipped to Human mid-call: {started}"
+    );
+    let workflow_id = started["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, workflow_id);
+    assert_eq!(task["action_key"], "document-type:plan");
+
+    let audits = h.events_of(DECISION_MADE_EVENT);
+    let plan_audit = audits
+        .iter()
+        .find(|e| e["actionId"] == "document-type:plan")
+        .expect("plan decision audit");
+    assert_eq!(plan_audit["outcome"], "escalate");
+    assert_eq!(plan_audit["escalate"], true);
+    assert_eq!(plan_audit["decider"], "rules");
+    assert_eq!(plan_audit["reasonCode"], "policy_human_required");
 }
