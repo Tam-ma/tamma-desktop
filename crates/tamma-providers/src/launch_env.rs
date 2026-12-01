@@ -443,4 +443,47 @@ mod tests {
         }
         assert!(!is_forbidden_override("MY_FEATURE_FLAG"));
     }
+
+    #[test]
+    fn inherited_tool_folders_never_reach_a_tool_and_each_account_sets_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let spec = InstanceSpec {
+            instance_id: "claude-work".into(),
+            driver: "claude".into(),
+            ..InstanceSpec::default()
+        };
+        let inst = reg.create(spec, 1).unwrap().clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        // What the service sees when Tamma was opened from a shell with tool folders set.
+        let launched_with = canaries()
+            .into_iter()
+            .chain([("CODEX_HOME".to_owned(), "/elsewhere/codex".to_owned())]);
+        let ambient = tamma_core::tool_folders::without_tool_folder_vars(launched_with);
+
+        let mut normal = inst.clone();
+        normal.account_home = crate::registry::AccountHome::System;
+        let env = LaunchEnv::build(&normal, &profile, &ambient, None);
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR"),
+            None,
+            "normal sign-in uses ~/.claude"
+        );
+        assert_eq!(env.get("CODEX_HOME"), None);
+
+        let mut separate = inst.clone();
+        separate.account_home = crate::registry::AccountHome::Isolated;
+        let env = LaunchEnv::build(&separate, &profile, &ambient, None);
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").unwrap(),
+            profile.driver_home.as_ref().unwrap().to_string_lossy()
+        );
+
+        let mut existing = inst;
+        existing.account_home = crate::registry::AccountHome::Custom("/folders/claude-work".into());
+        let env = LaunchEnv::build(&existing, &profile, &ambient, None);
+        assert_eq!(env.get("CLAUDE_CONFIG_DIR"), Some("/folders/claude-work"));
+        assert_eq!(env.get("CODEX_HOME"), None);
+    }
 }

@@ -47,16 +47,8 @@ impl AccountFolders<'_> {
                 let var = driver.profile_env_var()?;
                 self.env(var).or_else(|| {
                     Some(self.home()?.join(match var {
-                        "CLAUDE_CONFIG_DIR" => ".claude",
-                        "CODEX_HOME" => ".codex",
-                        "CURSOR_CONFIG_DIR" => ".cursor",
-                        "PI_CODING_AGENT_DIR" => ".pi/agent",
-                        "GEMINI_HOME" => ".gemini",
-                        "KIMI_CODE_HOME" => ".kimi-code",
-                        "KIMI_SHARE_DIR" => ".kimi",
-                        "QWEN_HOME" => ".qwen",
                         "XDG_CONFIG_HOME" => ".config",
-                        _ => return None,
+                        _ => tamma_core::tool_folders::default_folder(var)?,
                     }))
                 })
             }

@@ -2187,9 +2187,11 @@ impl ProviderHub {
 
     fn ambient_vars(&self) -> Vec<(String, String)> {
         match &self.ambient {
-            AmbientEnv::Process => std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .collect(),
+            // "Normal sign-in" is the tool's default folder however Tamma was launched.
+            AmbientEnv::Process => tamma_core::tool_folders::without_tool_folder_vars(
+                std::env::vars_os()
+                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+            ),
             AmbientEnv::Fixed(v) => v.clone(),
         }
     }

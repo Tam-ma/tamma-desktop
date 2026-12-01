@@ -3221,23 +3221,46 @@ pub async fn pick_account_folder(
 async fn pick_folder_native(
     app: &tauri::AppHandle,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
-    use tauri_plugin_dialog::DialogExt;
-    let (send, recv) = tokio::sync::oneshot::channel();
-    app.dialog().file().pick_folder(move |folder| {
-        let _ = send.send(folder);
-    });
-    let folder = recv.await.map_err(|_| CommandError {
+    let options =
+        crate::account_env::picker_options(&std::env::vars().collect::<Vec<(String, String)>>());
+    let closed = || CommandError {
         code: "DIALOG.CLOSED".into(),
         message: "Folder picker closed".into(),
-    })?;
-    folder
-        .map(|f| {
-            f.into_path().map_err(|e| CommandError {
-                code: "DIALOG.PATH".into(),
-                message: e.to_string(),
-            })
+    };
+    // The native panel can list hidden folders such as `~/.claude-work`; the dialog plugin cannot.
+    #[cfg(target_os = "macos")]
+    {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = send.send(crate::account_env::pick_folder_macos(&options));
         })
-        .transpose()
+        .map_err(|e| CommandError {
+            code: "DIALOG.OPEN".into(),
+            message: e.to_string(),
+        })?;
+        recv.await.map_err(|_| closed())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let mut dialog = app.dialog().file();
+        if let Some(start) = &options.start {
+            dialog = dialog.set_directory(start);
+        }
+        dialog.pick_folder(move |folder| {
+            let _ = send.send(folder);
+        });
+        let folder = recv.await.map_err(|_| closed())?;
+        folder
+            .map(|f| {
+                f.into_path().map_err(|e| CommandError {
+                    code: "DIALOG.PATH".into(),
+                    message: e.to_string(),
+                })
+            })
+            .transpose()
+    }
 }
 
 /// Executes one validated op using an injectable folder picker (for `ProjectAdd`) and call runner.

@@ -259,6 +259,8 @@ fn spawn_tammad(
     if let Ok(exe) = std::env::current_exe() {
         cmd.arg("--consent-executable").arg(exe);
     }
+    // "Normal sign-in" is each tool's default folder, however Tamma itself was launched.
+    crate::account_env::scrub(&mut cmd);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

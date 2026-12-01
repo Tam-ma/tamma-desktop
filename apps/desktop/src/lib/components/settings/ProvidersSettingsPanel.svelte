@@ -36,11 +36,34 @@
     providerSettingsStore,
     type InstanceModelPrefs,
   } from "./providers/providerStore.svelte";
+  import {
+    loadInheritedFolders,
+    markInheritedFolderSeen,
+    type InheritedFolder,
+  } from "./providers/inheritedFolders";
+  import { TOOL_FOLDER_DRIVERS } from "./providers/AddProviderInstanceDialog.logic";
 
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let reconnecting = $state(false);
   let initialDriver = $state<ProviderDriverKind>();
+  let initialHome = $state<AccountHome>();
+  let inherited = $state<InheritedFolder[]>([]);
+
+  $effect(() => {
+    void loadInheritedFolders().then((found) => (inherited = found));
+  });
+
+  function closeInherited(folder: InheritedFolder) {
+    markInheritedFolderSeen(folder);
+    inherited = inherited.filter((f) => f !== folder);
+  }
+
+  function addInherited(folder: InheritedFolder) {
+    closeInherited(folder);
+    const tool = TOOL_FOLDER_DRIVERS[folder.variable];
+    openWizard(tool?.driver as ProviderDriverKind | undefined, { custom: folder.folder });
+  }
   let addOpen = $state(false);
   let selectedId = $state<string | null>(null);
   let refreshingModelsFor = $state<string | null>(null);
@@ -215,8 +238,9 @@
     }
   }
 
-  function openWizard(driver?: ProviderDriverKind) {
+  function openWizard(driver?: ProviderDriverKind, home?: AccountHome) {
     initialDriver = driver;
+    initialHome = home;
     addOpen = true;
   }
 
@@ -333,6 +357,21 @@
     </div>
   {/if}
 
+  {#each inherited as folder (folder.variable)}
+    <div class="card flex flex-wrap items-center gap-3 border-warn/40 bg-warn/10 p-4 text-xs" data-testid="inherited-folder-notice">
+      <Icon name="alert" size={16} class="shrink-0 text-warn" />
+      <p class="min-w-0 flex-1 text-fg">
+        {folder.defaultFolder
+          ? t("provider.inheritedNotice", { variable: folder.variable, folder: folder.folder, defaultFolder: folder.defaultFolder })
+          : t("provider.inheritedNoticeNoDefault", { variable: folder.variable, folder: folder.folder, tool: TOOL_FOLDER_DRIVERS[folder.variable]?.name ?? folder.variable })}
+      </p>
+      <button type="button" class="btn btn-sm btn-primary" disabled={daemonOffline} onclick={() => addInherited(folder)}>
+        {t("provider.inheritedAdd", { folder: folder.folder })}
+      </button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={() => closeInherited(folder)}>{t("provider.inheritedDismiss")}</button>
+    </div>
+  {/each}
+
   {#if sortedInstances.length === 0}
     <section
       class="card flex flex-col items-center gap-3 border-dashed px-6 py-8 text-center"
@@ -443,6 +482,7 @@
   <AddProviderInstanceDialog
     bind:open={addOpen}
     {initialDriver}
+    {initialHome}
     {existingIds}
     {daemonOffline}
     onCreated={handleCreated}

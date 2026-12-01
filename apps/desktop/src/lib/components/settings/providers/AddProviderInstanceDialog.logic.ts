@@ -3,6 +3,7 @@
  * modeled on T3 Code's `AddProviderInstanceDialog.logic.ts`.
  */
 import type { AccountHome } from "../../../ipc/daemon-ops";
+import { getDriverMeta } from "./providerDriverMeta";
 
 export const ADD_PROVIDER_WIZARD_STEPS = ["Provider", "Setup & Identity", "Sign in"] as const;
 
@@ -102,13 +103,16 @@ export function systemTool(driver: string): string {
 
 /**
  * The existing account that already signs in through this tool's normal folder, if any.
- * Matches the backend rule in `account_folder.rs`, which refuses a second one.
+ * Matches the backend rule in `account_folder.rs`, which refuses a second one for
+ * subscription accounts.
  */
 export function normalFolderOwner(
   accounts: readonly FolderAccount[],
   driver: string,
   exceptInstanceId?: string,
+  billing: string = "subscription",
 ): FolderAccount | null {
+  if (billing !== "subscription") return null;
   const tool = systemTool(driver);
   return accounts.find((a) =>
     a.instanceId.toLowerCase() !== exceptInstanceId?.toLowerCase()
@@ -116,10 +120,52 @@ export function normalFolderOwner(
     && systemTool(a.driver) === tool) ?? null;
 }
 
+/**
+ * Each tool's default folder, with home shown as `~`. Mirrors `tamma_core::tool_folders` and
+ * `account_folder.rs`: "Normal sign-in" always means this folder, whatever Tamma was opened with.
+ */
+const NORMAL_FOLDER_BY_VAR: Readonly<Record<string, string>> = {
+  CLAUDE_CONFIG_DIR: "~/.claude",
+  CODEX_HOME: "~/.codex",
+  CURSOR_CONFIG_DIR: "~/.cursor",
+  PI_CODING_AGENT_DIR: "~/.pi/agent",
+  GEMINI_HOME: "~/.gemini",
+  KIMI_CODE_HOME: "~/.kimi-code",
+  KIMI_SHARE_DIR: "~/.kimi",
+  QWEN_HOME: "~/.qwen",
+};
+
+/** The folder "Normal sign-in" uses for this tool, preferring what the backend resolved. */
+export function normalFolderFor(
+  accounts: readonly FolderAccount[],
+  driver: string,
+  profileEnvVar: string | null | undefined,
+): string | null {
+  const resolved = normalFolderOwner(accounts, driver)?.accountFolder;
+  if (resolved) return resolved;
+  if (systemTool(driver) === "opencode") return "~/.local/share/opencode";
+  return profileEnvVar ? NORMAL_FOLDER_BY_VAR[profileEnvVar] ?? null : null;
+}
+
+/** Tool account-folder variables and the tool each belongs to (the wizard's driver ids). */
+export const TOOL_FOLDER_DRIVERS: Readonly<Record<string, { driver: string; name: string }>> = {
+  CLAUDE_CONFIG_DIR: { driver: "claudeAgent", name: "Claude" },
+  CODEX_HOME: { driver: "codex", name: "Codex" },
+  CURSOR_CONFIG_DIR: { driver: "cursor", name: "Cursor" },
+  PI_CODING_AGENT_DIR: { driver: "pi", name: "Pi" },
+  GEMINI_HOME: { driver: "gemini", name: "Gemini" },
+  KIMI_CODE_HOME: { driver: "acpRegistry:kimi-code", name: "Kimi Code" },
+  KIMI_SHARE_DIR: { driver: "acpRegistry:kimi", name: "Kimi" },
+  QWEN_HOME: { driver: "acpRegistry:qwen-code", name: "Qwen Code" },
+  GOOSE_PATH_ROOT: { driver: "acpRegistry:goose", name: "Goose" },
+};
+
 export const ACCOUNT_FOLDER_FALLBACK = "Something went wrong adding this account. Try again, or choose a different folder.";
 
 const RAW_RPC = /^Tamma reported an error -?\d+:\s*/;
 const IN_USE = /Account folder already used by\s+(\S+)/;
+// The backend's own folder guidance that is already written for people.
+const PLAIN_ADVICE = /^(Choose |This tool |This agent |Account folder must not traverse a symbolic link|[A-Z_]+ must contain an absolute folder path)/;
 
 /**
  * Turn an add/change-folder failure into plain English. Internal codes and text never reach
@@ -135,17 +181,16 @@ export function accountFolderErrorMessage(
   if (inUse) {
     const id = inUse[1]!.toLowerCase();
     const other = accounts.find((a) => a.instanceId.toLowerCase() === id);
-    const who = other ? `Your other ${toolName} account (${other.displayName})` : `Another ${toolName} account`;
-    const where = other?.accountFolder ? ` (${other.accountFolder})` : "";
-    if (!other || (other.accountHome ?? "system") === "system") {
-      return `${who} already uses the normal ${toolName} folder${where}. Choose 'Separate account' to sign in fresh, or pick another existing ${toolName} folder.`;
-    }
-    return `${who} already uses this folder${where}. Choose 'Separate account' to sign in fresh, or pick a different folder.`;
+    const next = "Choose 'Separate account' to sign in fresh, or pick a different folder.";
+    if (!other) return `This folder is already used by another account. ${next}`;
+    // Name the other account's own tool: a custom folder can collide across tools.
+    const otherTool = getDriverMeta(other.driver)?.shortLabel ?? toolName;
+    const folder = other.accountFolder ?? "This folder";
+    return `${folder} is already used by your ${otherTool} account '${other.displayName}'. ${next}`;
   }
   if (RAW_RPC.test(error.message)) {
     const detail = error.message.replace(RAW_RPC, "");
-    // The backend's own folder guidance is already written for people.
-    if (/^(Choose |This tool |This agent )/.test(detail)) return detail;
+    if (PLAIN_ADVICE.test(detail)) return detail;
     console.warn("[providers] account folder request failed", error.code, error.message);
     return fallback;
   }

@@ -17,6 +17,7 @@
   import {
     accountFolderErrorMessage,
     getProviderIdentityDraft,
+    normalFolderFor,
     normalFolderOwner,
     resolveWizardNavigation,
     updateProviderIdentityDraft,
@@ -52,12 +53,15 @@
   let {
     open = $bindable(false),
     initialDriver,
+    initialHome,
     existingIds,
     daemonOffline = false,
     onCreated,
   }: {
     open?: boolean;
     initialDriver?: ProviderDriverKind | undefined;
+    /** Folder to start with, e.g. an existing folder Tamma was opened with. */
+    initialHome?: AccountHome | undefined;
     existingIds: ReadonlySet<string>;
     daemonOffline?: boolean;
     onCreated: (instance: ProviderInstance, detection: ProviderDetection | null) => void;
@@ -90,7 +94,8 @@
   const folderVariable = $derived(selectedMeta.profileEnvVar ?? providerSettingsStore.instances.find(i => i.driver === selectedDriver)?.profileEnvVar);
   const isolationUnavailable = $derived(selectedDriver.startsWith("acpRegistry:") && !folderVariable);
   // Only one account per tool can use the tool's normal folder; the backend enforces this too.
-  const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, selectedDriver));
+  const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, selectedDriver, undefined, "subscription"));
+  const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, selectedDriver, folderVariable));
   const onlyAccountTaken = $derived(isolationUnavailable && !!normalOwner);
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
@@ -136,6 +141,7 @@
     step = 0;
     selectedDriver = initialDriver ?? "claudeAgent";
     resetFolder(selectedDriver);
+    if (initialHome) accountHome = typeof initialHome === "object" ? { custom: initialHome.custom } : initialHome;
     showMore = false;
     drafts = {};
     probeResult = null;
@@ -218,6 +224,9 @@
   }
 
   async function createInstance(): Promise<void> {
+    // The step header can start this too; a tool whose only folder is taken can't add another.
+    if (onlyAccountTaken) return;
+    if (typeof accountHome === "object" && !accountHome.custom.trim()) return;
     if (daemonOffline) {
       error = "Reconnect Tamma before adding a provider.";
       return;
@@ -500,7 +509,7 @@
             {:else if isolationUnavailable}
               <p class="text-xs text-muted">{i18n.t("providers.unknownAccountFolder")}</p>
             {:else}
-              <AccountFolder bind:home={accountHome} custom={!!folderVariable} toolName={selectedMeta.shortLabel} normalInUse={normalOwner} />
+              <AccountFolder bind:home={accountHome} custom={!!folderVariable} toolName={selectedMeta.shortLabel} {normalFolder} normalInUse={normalOwner} />
             {/if}
 
             <!-- Identity -->

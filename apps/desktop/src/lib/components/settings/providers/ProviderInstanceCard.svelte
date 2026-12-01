@@ -23,7 +23,7 @@
     type ProviderInstance,
   } from "./providerStatus";
   import { providerSettingsStore, type InstanceModelPrefs } from "./providerStore.svelte";
-  import { accountFolderErrorMessage, normalFolderOwner } from "./AddProviderInstanceDialog.logic";
+  import { accountFolderErrorMessage, normalFolderFor, normalFolderOwner } from "./AddProviderInstanceDialog.logic";
 
   let {
     mode,
@@ -93,6 +93,7 @@
   const meta = $derived(getDriverMeta(instance.driver));
   const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
   const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, instance.driver, instance.instanceId));
+  const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, instance.driver, folderVariable));
   const statusKey = $derived(getProviderStatusKey(instance, detection));
   const summary = $derived(getProviderSummary(instance, detection));
   const versionLabel = $derived(getProviderVersionLabel(detection?.version));
@@ -429,7 +430,7 @@
         <p class="mb-3 text-xs text-muted">{t("providers.unknownAccountFolder")}</p>
       {:else if onUpdateFolder && meta}
         <div class="mb-3">
-          <AccountFolder bind:home={folderDraft} custom={!!folderVariable} toolName={meta.shortLabel} normalInUse={normalOwner} />
+          <AccountFolder bind:home={folderDraft} custom={!!folderVariable} toolName={meta.shortLabel} {normalFolder} normalInUse={normalOwner} />
           {#if JSON.stringify(folderDraft) !== JSON.stringify(instance.accountHome ?? "system")}
             <button type="button" class="btn btn-sm mt-2" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{t("provider.saveFolder")}</button>
           {/if}
