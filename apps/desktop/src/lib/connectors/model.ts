@@ -11,6 +11,200 @@ import { redactSecrets, redactValue } from "../redact";
 export type ConnectorKind = "github" | "gitlab" | "gitea" | "linear" | "jira" | "github_projects";
 export const CONNECTOR_KINDS: readonly ConnectorKind[] = ["github", "gitlab", "gitea", "linear", "jira", "github_projects"];
 
+export type BindableConnectorKind = "github" | "gitlab" | "gitea" | "linear" | "jira";
+export type ConnectorCatalogId = "github" | "github-enterprise" | "gitlab" | "gitea" | "linear" | "jira";
+
+export interface ConnectorCatalogItem {
+  id: ConnectorCatalogId;
+  kind: BindableConnectorKind;
+  name: string;
+  description: string;
+  defaultHost?: string;
+  hostRequired: boolean;
+  hostEditable: boolean;
+  hostLabel?: string;
+  hostPlaceholder?: string;
+  needsUsername: boolean;
+  tokenLabel: string;
+  tokenPlaceholder: string;
+  tokenUrl?: string;
+  tokenLinkLabel?: string;
+  scopesSummary: string;
+  permissions: readonly string[];
+  defaultScopes: readonly string[];
+  supportsGhCli?: boolean;
+  manualResourceHint: string;
+  manualResourcePrefix: "repo:" | "jira_project:" | "github_project:" | "";
+}
+
+export const GITHUB_FINE_GRAINED_TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
+
+export const CONNECTOR_CATALOG: readonly ConnectorCatalogItem[] = [
+  {
+    id: "github",
+    kind: "github",
+    name: "GitHub",
+    description: "Syncs pull requests, checks, code reviews, and GitHub Projects issues.",
+    defaultHost: "github.com",
+    hostRequired: false,
+    hostEditable: false,
+    needsUsername: false,
+    tokenLabel: "Personal access token",
+    tokenPlaceholder: "Paste a fine-grained GitHub token",
+    tokenUrl: GITHUB_FINE_GRAINED_TOKEN_URL,
+    tokenLinkLabel: "Create a token on GitHub",
+    scopesSummary: "Fine-grained repository permissions (and optional Projects permission).",
+    permissions: [
+      "Contents: Read and write",
+      "Pull requests: Read and write",
+      "Issues: Read and write",
+      "Checks: Read",
+      "Actions: Read and write (optional, for rerunning checks)",
+      "Metadata: Read",
+      "Projects: Read and write (optional, for GitHub Projects)",
+    ],
+    defaultScopes: ["repo", "project"],
+    supportsGhCli: true,
+    manualResourceHint: "owner/repository",
+    manualResourcePrefix: "repo:",
+  },
+  {
+    id: "github-enterprise",
+    kind: "github",
+    name: "GitHub Enterprise",
+    description: "Syncs pull requests, checks, and reviews from your self-hosted GitHub server.",
+    hostRequired: true,
+    hostEditable: true,
+    hostLabel: "Server URL",
+    hostPlaceholder: "github.company.com",
+    needsUsername: false,
+    tokenLabel: "Access token",
+    tokenPlaceholder: "Paste a GitHub Enterprise access token",
+    scopesSummary: "Required scopes: repo (plus project for GitHub Projects).",
+    permissions: ["repo (pull requests, checks, and reviews)", "project (optional, for GitHub Projects)"],
+    defaultScopes: ["repo", "project"],
+    manualResourceHint: "owner/repository",
+    manualResourcePrefix: "repo:",
+  },
+  {
+    id: "gitlab",
+    kind: "gitlab",
+    name: "GitLab",
+    description: "Syncs merge requests, pipelines, and inline code reviews.",
+    defaultHost: "gitlab.com",
+    hostRequired: false,
+    hostEditable: true,
+    hostLabel: "Server URL",
+    hostPlaceholder: "gitlab.com or gitlab.company.com",
+    needsUsername: false,
+    tokenLabel: "Access token",
+    tokenPlaceholder: "Paste a GitLab personal access token",
+    scopesSummary: "Required scope: api (or read_api for read-only access).",
+    permissions: ["api (merge requests, pipelines, and reviews)", "read_api (read-only alternative)"],
+    defaultScopes: ["api"],
+    manualResourceHint: "group/project",
+    manualResourcePrefix: "repo:",
+  },
+  {
+    id: "gitea",
+    kind: "gitea",
+    name: "Gitea",
+    description: "Syncs pull requests, commit statuses, and reviews from Gitea or Forgejo.",
+    hostRequired: true,
+    hostEditable: true,
+    hostLabel: "Server URL",
+    hostPlaceholder: "codeberg.org or git.company.com",
+    needsUsername: false,
+    tokenLabel: "Access token",
+    tokenPlaceholder: "Paste a Gitea or Forgejo access token",
+    scopesSummary: "Required scopes: write:repository and read:user.",
+    permissions: ["write:repository (pull requests and reviews)", "read:user (verify your account)"],
+    defaultScopes: ["write:repository"],
+    manualResourceHint: "owner/repository",
+    manualResourcePrefix: "repo:",
+  },
+  {
+    id: "linear",
+    kind: "linear",
+    name: "Linear",
+    description: "Syncs teams, projects, milestones, cycles, issues, and documents.",
+    defaultHost: "linear.app",
+    hostRequired: false,
+    hostEditable: false,
+    needsUsername: false,
+    tokenLabel: "API key",
+    tokenPlaceholder: "Paste a Linear personal API key",
+    scopesSummary: "Create a personal API key in Linear under Settings → Security & access → Personal API keys.",
+    permissions: ["Read and write access for issues, projects, and documents"],
+    defaultScopes: ["read", "write"],
+    manualResourceHint: "linear",
+    manualResourcePrefix: "",
+  },
+  {
+    id: "jira",
+    kind: "jira",
+    name: "Jira",
+    description: "Syncs Jira projects, sprints, issues, and workflow transitions.",
+    hostRequired: true,
+    hostEditable: true,
+    hostLabel: "Site URL",
+    hostPlaceholder: "your-team.atlassian.net",
+    needsUsername: true,
+    tokenLabel: "API token",
+    tokenPlaceholder: "Paste your Atlassian API token",
+    scopesSummary: "Use your Atlassian site URL, account email, and an API token from Atlassian Account → Security → API tokens.",
+    permissions: ["Read projects, boards, sprints, and issues", "Transition issues when confirmed"],
+    defaultScopes: [],
+    manualResourceHint: "PROJ",
+    manualResourcePrefix: "jira_project:",
+  },
+];
+
+export function catalogEntry(id: ConnectorCatalogId): ConnectorCatalogItem {
+  return CONNECTOR_CATALOG.find((c) => c.id === id) ?? CONNECTOR_CATALOG[0]!;
+}
+
+export function catalogIdForAccount(account: Pick<ConnectorAccount, "kind" | "host">): ConnectorCatalogId {
+  if (account.kind === "github" || account.kind === "github_projects") {
+    return account.host && account.host !== "github.com" ? "github-enterprise" : "github";
+  }
+  return account.kind;
+}
+
+export interface ConnectorResource {
+  id: string;
+  label: string;
+  kind: string;
+  description: string | null;
+}
+
+export function normalizeResources(raw: unknown): ConnectorResource[] {
+  return arr(obj(raw)["resources"]).flatMap((item) => {
+    const o = obj(item);
+    const id = s(o["id"]);
+    if (!id) return [];
+    return [
+      {
+        id,
+        label: s(o["label"], id),
+        kind: s(o["kind"], "repo"),
+        description: sOrNull(o["description"]),
+      },
+    ];
+  });
+}
+
+/** Strips any submitted credential value and standard token shapes before showing an error. */
+export function sanitizeConnectorError(err: unknown, submittedSecret?: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  let clean = redactSecrets(raw);
+  const trimmed = submittedSecret?.trim();
+  if (trimmed && clean.includes(trimmed)) {
+    clean = clean.split(trimmed).join("[redacted]");
+  }
+  return clean.trim() || "Something went wrong. Please try again.";
+}
+
 export type SyncHealth = "healthy" | "stale" | "expired" | "degraded" | "unknown";
 
 export interface ConnectorAccount {
@@ -18,6 +212,7 @@ export interface ConnectorAccount {
   kind: ConnectorKind;
   host: string;
   login: string;
+  username: string | null;
   authStatus: string;
   status: string;
   writable: boolean;
@@ -45,6 +240,7 @@ export function normalizeAccounts(raw: unknown): ConnectorAccount[] {
         kind,
         host: s(o["host"]),
         login: s(obj(o["principal"])["login"]),
+        username: sOrNull(o["username"]),
         authStatus: s(o["auth_status"], "unknown"),
         status: s(o["status"], "active"),
         writable: write["writable"] === undefined ? true : b(write["writable"]),

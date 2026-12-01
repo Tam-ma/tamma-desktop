@@ -22,6 +22,7 @@
   import ConfigStudio from "../views/ConfigStudio.svelte";
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
+  import CliInstallPanel from "./CliInstallPanel.svelte";
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
@@ -64,7 +65,9 @@
       ? "max-w-5xl"
       : key === "advanced/fast-decisions"
         ? "max-w-3xl"
-        : (WIDTH[section.id] ?? "max-w-[44rem]"),
+        : key === "advanced/cli"
+          ? "max-w-[44rem]"
+          : (WIDTH[section.id] ?? "max-w-[44rem]"),
   );
   const hits = $derived(searchSettings(query, i18n.experimental));
 
@@ -203,6 +206,8 @@
 
       {#if studioPage}
         <!-- rendered above -->
+      {:else if key === "advanced/cli"}
+        <CliInstallPanel />
       {:else if key === "advanced/fast-decisions" && i18n.jevEnabled}
         <FastDecisionsPanel />
       {:else if key === "providers/accounts"}

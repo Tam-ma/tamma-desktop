@@ -12,7 +12,6 @@
   import TasksBoard from "./TasksBoard.svelte";
   import KeybindingsEditor from "./KeybindingsEditor.svelte";
   import WelcomeView from "../welcome/WelcomeView.svelte";
-  import ConnectorsView from "../connectors/ConnectorsView.svelte";
   import LineageView from "../lineage/LineageView.svelte";
   import SettingsView from "../settings/SettingsView.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -69,7 +68,12 @@
       {:else if view === "welcome"}
         <WelcomeView />
       {:else if view === "connectors"}
-        <ConnectorsView />
+        <div class="mx-auto flex max-w-md flex-col items-center gap-3 p-8 text-center text-xs text-muted">
+          <p>{i18n.t("connectors.emptyBody")}</p>
+          <button type="button" class="btn btn-sm btn-primary" onclick={() => ui.showSettings("connectors")}>
+            Open Connectors in Settings
+          </button>
+        </div>
       {:else if view === "lineage"}
         <LineageView />
       {:else}

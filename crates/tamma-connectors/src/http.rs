@@ -453,7 +453,10 @@ impl Api<'_> {
         let mutation = method != "GET";
         let resp = self.send(method, path, body, mutation)?;
         if !resp.is_success() {
-            return Err(status_error(&resp, mutation));
+            return Err(scrub_secret_error(
+                status_error(&resp, mutation),
+                self.secret,
+            ));
         }
         resp.parse_json()
     }
@@ -462,7 +465,7 @@ impl Api<'_> {
     pub fn text(&self, path: &str) -> Result<String> {
         let resp = self.send("GET", path, None, false)?;
         if !resp.is_success() {
-            return Err(status_error(&resp, false));
+            return Err(scrub_secret_error(status_error(&resp, false), self.secret));
         }
         Ok(resp.text())
     }
@@ -479,15 +482,23 @@ impl Api<'_> {
         let body = json!({"operationName": operation, "query": query, "variables": variables});
         let resp = self.send("POST", url, Some(&body), mutation)?;
         if !resp.is_success() {
-            return Err(status_error(&resp, mutation));
+            return Err(scrub_secret_error(
+                status_error(&resp, mutation),
+                self.secret,
+            ));
         }
         let v = resp.parse_json()?;
+        let secret_raw = self.secret.expose();
         let errors: Vec<String> = v["errors"]
             .as_array()
             .map(|a| {
                 a.iter()
                     .map(|e| {
-                        tamma_core::redact::sanitize(e["message"].as_str().unwrap_or("error"), 300)
+                        let clean = tamma_core::redact::sanitize(
+                            e["message"].as_str().unwrap_or("error"),
+                            300,
+                        );
+                        scrub_text(&clean, secret_raw)
                     })
                     .collect()
             })
@@ -497,6 +508,47 @@ impl Api<'_> {
             errors,
         })
     }
+}
+
+fn scrub_text(text: &str, secret: &str) -> String {
+    if secret.is_empty() || !text.contains(secret) {
+        return text.to_owned();
+    }
+    text.replace(secret, "[redacted]")
+}
+
+fn scrub_value(v: &mut Value, secret: &str) {
+    if secret.is_empty() {
+        return;
+    }
+    match v {
+        Value::String(s) => {
+            if s.contains(secret) {
+                *s = s.replace(secret, "[redacted]");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_value(item, secret);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_value(val, secret);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ensures an outbound credential can never appear in any client-facing error message or detail.
+pub fn scrub_secret_error(mut err: ConnectorError, secret: &Secret) -> ConnectorError {
+    let raw = secret.expose();
+    err.message = scrub_text(&err.message, raw);
+    if let Some(data) = err.data.as_mut() {
+        scrub_value(data, raw);
+    }
+    err
 }
 
 /// Maps a non-2xx provider response to a typed error (messages redacted and bounded).
@@ -611,5 +663,23 @@ mod tests {
     #[test]
     fn encodes_segments() {
         assert_eq!(encode_segment("group/sub proj"), "group%2Fsub%20proj");
+    }
+
+    #[test]
+    fn scrub_secret_error_removes_echoed_token() {
+        let secret = Secret::new("fake-echoed-secret-7777").unwrap();
+        let err = ConnectorError::coded(
+            ErrorCode::InvalidRequest,
+            codes::AUTH_EXPIRED,
+            "rejected fake-echoed-secret-7777",
+        )
+        .with_detail(json!({"remote_message": "bad token fake-echoed-secret-7777"}));
+        let cleaned = scrub_secret_error(err, &secret);
+        assert!(!cleaned.message.contains("fake-echoed-secret-7777"));
+        assert!(!cleaned
+            .data
+            .unwrap()
+            .to_string()
+            .contains("fake-echoed-secret-7777"));
     }
 }

@@ -339,6 +339,9 @@ export class DemoOps {
       case "document_list":
       case "document_lineage":
       case "connector_account_list":
+      case "connector_account_bind":
+      case "connector_account_remove":
+      case "connector_account_resources":
       case "connector_account_status":
       case "connector_sync_run":
       case "stack_list":

@@ -135,6 +135,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
       { id: "file", label: "Configuration file", summary: "Edit the same configuration as text.", keywords: "toml power config file text editor" },
       { id: "layers", label: "Layers", summary: "Where each value comes from, and importing an older setup.", keywords: "layers provenance resolved built-in project desktop import legacy validate" },
       { id: "assistant", label: "Ask Tamma", summary: "Describe a change in words and review what Tamma proposes.", keywords: "ask tamma configure proposal natural language" },
+      { id: "cli", label: "Command-line tool", summary: "Install the tamma command on your PATH to use it from any terminal.", keywords: "cli command line tool terminal path install tamma symlink" },
     ],
   },
   {

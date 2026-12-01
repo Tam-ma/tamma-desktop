@@ -31,6 +31,10 @@
     "allow-set-project-completed",
     "allow-task-focus",
     "allow-pick-account-folder",
-    "allow-daemon-call"
+    "allow-daemon-call",
+    "allow-gh-cli-status",
+    "allow-connector-connect-gh-cli",
+    "allow-cli-install-status",
+    "allow-cli-install"
   ]
 }

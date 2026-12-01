@@ -10,6 +10,8 @@
 <script lang="ts">
   import { announcer } from "../../a11y/announcer.svelte";
   import {
+    catalogIdForAccount,
+    CONNECTOR_CATALOG,
     containsSecrets,
     destinationCapability,
     flowReduce,
@@ -24,10 +26,12 @@
     receiptFromLawh,
     receiptFromLinear,
     renderPreview,
+    sanitizeConnectorError,
     stackResumable,
     type AccountStatus,
     type BranchStack,
     type ConnectorAccount,
+    type ConnectorCatalogId,
     type FlowAction,
     type PublishDestination,
     type SyncHealth,
@@ -35,17 +39,17 @@
   } from "../../connectors/model";
   import { i18n } from "../../i18n/i18n.svelte";
   import { arr, obj, type DaemonOp } from "../../ipc/daemon-ops";
-  import { redactSecrets } from "../../redact";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { typeName } from "../../lineage/model";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
+  import ConnectorConnectDialog from "./ConnectorConnectDialog.svelte";
 
   type Tab = "accounts" | "stacks" | "publish";
   let tab = $state<Tab>("accounts");
 
   const call = (op: DaemonOp) => daemon.request("daemon_call", { op });
-  const message = (e: unknown) => redactSecrets(e instanceof Error ? e.message : String(e));
+  const message = (e: unknown) => sanitizeConnectorError(e);
 
   // -- accounts -------------------------------------------------------------------
   let accounts = $state<ConnectorAccount[] | null>(null);
@@ -60,6 +64,40 @@
   let probing = $state<string | null>(null);
   let syncing = $state<string | null>(null);
   let initialResources = $state<Record<string, string>>({});
+  let connectModal = $state<{ catalogId: ConnectorCatalogId; reconnectAccount: ConnectorAccount | null } | null>(null);
+  let confirmDisconnect = $state<string | null>(null);
+  let disconnecting = $state<string | null>(null);
+
+  const CATALOG_ICON: Record<ConnectorCatalogId, IconName> = {
+    github: "branch",
+    "github-enterprise": "server",
+    gitlab: "branch",
+    gitea: "code",
+    linear: "ticket",
+    jira: "kanban",
+  };
+
+  function connectedCount(catalogId: ConnectorCatalogId): number {
+    return (accounts ?? []).filter((a) => catalogIdForAccount(a) === catalogId).length;
+  }
+
+  function openConnect(catalogId: ConnectorCatalogId, reconnectAccount: ConnectorAccount | null = null): void {
+    connectModal = { catalogId, reconnectAccount };
+  }
+
+  async function disconnectAccount(account: ConnectorAccount): Promise<void> {
+    disconnecting = account.id;
+    try {
+      await call({ op: "connector_account_remove", account_id: account.id });
+      confirmDisconnect = null;
+      await loadAccounts();
+      ui.notice = { level: "info", message: i18n.t("connectors.disconnected", { account: account.login || account.id }) };
+    } catch (e) {
+      ui.notice = { level: "error", message: message(e) };
+    } finally {
+      disconnecting = null;
+    }
+  }
 
   function resourceHint(account: ConnectorAccount): string {
     if (account.kind === "jira") return "jira_project:KEY";
@@ -221,61 +259,96 @@
   </div>
 
   {#if tab === "accounts"}
-    <section aria-labelledby="conn-accounts-title" class="flex flex-col gap-2">
-      <h2 id="conn-accounts-title" class="text-sm font-semibold">{i18n.t("connectors.accounts.title")}</h2>
-      {#if accountsError}<p class="text-xs text-warn" role="alert">{i18n.t("connectors.loadError", { reason: accountsError })}</p>{/if}
-      {#if accounts === null}
-        <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>
-      {:else}
-        <ul class="flex flex-col gap-2">
-          {#each shownAccounts as a (a.id)}
-            {@const st = statuses[a.id] ?? null}
-            {@const h = healthOf(a, st)}
-            <li class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-{a.id}" data-health={h}>
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="chip !h-5 font-mono text-2xs">{i18n.t(`connectors.kind.${a.kind}`)}</span>
-                <span class="font-medium">{a.id}</span>
-                <span class="text-muted">{a.login}@{a.host}</span>
-                <span class="ms-auto flex items-center gap-1 {HEALTH[h].cls}"><Icon name={HEALTH[h].icon} size={13} />{i18n.t(`connectors.health.${h}`)}</span>
-              </div>
-              {#if !a.writable}<p class="text-2xs text-muted">{i18n.t("connectors.readOnly", { reason: a.writeReason ?? "—" })}</p>{/if}
-              {#if st?.probe && !st.probe.ok}<p class="text-2xs text-danger">{syncError(st.probe.code, i18n.t(`connectors.kind.${a.kind}`), st.probe.reason ?? "")}</p>{/if}
-              {#if st}
-                <div class="flex flex-wrap items-center gap-2 text-2xs text-muted">
-                  {#if st.sync.length === 0}
-                    {#if a.kind !== "linear"}
-                      <input class="field !h-7 !w-56" aria-label={i18n.t("connectors.resource")} placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
-                    {/if}
-                    <button type="button" class="btn btn-sm btn-ghost" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
-                  {/if}
-                  {#each st.sync as c (c.resource)}
-                    <span class="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 {c.stale ? 'text-warn' : ''}">
-                      <span class="font-mono">{c.resource}</span>· {c.syncedAt ? i18n.t("connectors.syncedAt", { time: i18n.time(c.syncedAt) }) : i18n.t("connectors.neverSynced")}
-                      <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing !== null} onclick={() => void syncNow(c.resource, a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
-                    </span>
-                  {/each}
-                  {#if st.budget}<span>{i18n.t("connectors.budget", { remaining: st.budget.remaining, limit: st.budget.limit })}</span>{/if}
-                  {#if (st.mutations["quarantined"] ?? 0) > 0}<span class="text-warn">{i18n.t("connectors.quarantined", { count: st.mutations["quarantined"] ?? 0 })}</span>{/if}
+    <section aria-labelledby="conn-accounts-title" class="flex flex-col gap-3">
+      <div class="flex flex-col gap-2">
+        <h2 id="conn-accounts-title" class="text-sm font-semibold">{i18n.t("connectors.accounts.title")}</h2>
+        {#if accountsError}<p class="text-xs text-warn" role="alert">{i18n.t("connectors.loadError", { reason: accountsError })}</p>{/if}
+        {#if accounts === null}
+          <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>
+        {:else}
+          <ul class="flex flex-col gap-2">
+            {#each shownAccounts as a (a.id)}
+              {@const st = statuses[a.id] ?? null}
+              {@const h = healthOf(a, st)}
+              <li class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-{a.id}" data-health={h}>
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="chip !h-5 font-mono text-2xs">{i18n.t(`connectors.kind.${a.kind}`)}</span>
+                  <span class="font-medium">{a.id}</span>
+                  <span class="text-muted">{a.login}@{a.host}</span>
+                  <span class="ms-auto flex items-center gap-1 {HEALTH[h].cls}"><Icon name={HEALTH[h].icon} size={13} />{i18n.t(`connectors.health.${h}`)}</span>
                 </div>
-              {/if}
-              <button type="button" class="btn btn-sm self-start" disabled={probing === a.id} onclick={() => void loadStatus(a.id, true)}>{probing === a.id ? i18n.t("connectors.probing") : i18n.t("connectors.probe")}</button>
-            </li>
-          {:else}
-            <li class="card flex flex-col items-center gap-2 p-8 text-center text-xs text-muted" data-testid="connectors-empty">
-              <Icon name="key" size={24} class="text-faint" />
-              <h3 class="text-sm font-semibold text-fg">{i18n.t("connectors.emptyTitle")}</h3>
-              {i18n.t("connectors.emptyBody")}
-            </li>
-          {/each}
-        </ul>
-        {#if accountPages > 1}
-          <nav class="flex items-center justify-end gap-2 text-xs text-muted" aria-label={i18n.t("connectors.accounts.title")} data-testid="connectors-pager">
-            <span class="tabular-nums" aria-live="polite">{accountPageIndex * ACCOUNTS_PER_PAGE + 1}–{Math.min((accountPageIndex + 1) * ACCOUNTS_PER_PAGE, accounts.length)} / {accounts.length}</span>
-            <button type="button" class="icon-btn" aria-label={i18n.t("common.previous")} disabled={accountPageIndex === 0} onclick={() => (accountPage = accountPageIndex - 1)}><Icon name="chevronRight" size={14} class="rotate-180 rtl:rotate-0" /></button>
-            <button type="button" class="icon-btn" aria-label={i18n.t("common.next")} disabled={accountPageIndex >= accountPages - 1} onclick={() => (accountPage = accountPageIndex + 1)}><Icon name="chevronRight" size={14} class="rtl:rotate-180" /></button>
-          </nav>
+                {#if !a.writable}<p class="text-2xs text-muted">{i18n.t("connectors.readOnly", { reason: a.writeReason ?? "—" })}</p>{/if}
+                {#if st?.probe && !st.probe.ok}<p class="text-2xs text-danger">{syncError(st.probe.code, i18n.t(`connectors.kind.${a.kind}`), st.probe.reason ?? "")}</p>{/if}
+                {#if st}
+                  <div class="flex flex-wrap items-center gap-2 text-2xs text-muted">
+                    {#if st.sync.length === 0}
+                      <span>{i18n.t("connectors.neverSynced")}</span>
+                      {#if a.kind !== "linear"}
+                        <input class="field !h-7 !w-56" aria-label={i18n.t("connectors.resource")} placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
+                      {/if}
+                      <button type="button" class="btn btn-sm btn-ghost" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                    {/if}
+                    {#each st.sync as c (c.resource)}
+                      <span class="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 {c.stale ? 'text-warn' : ''}">
+                        <span class="font-mono">{c.resource}</span>· {c.syncedAt ? i18n.t("connectors.syncedAt", { time: i18n.time(c.syncedAt) }) : i18n.t("connectors.neverSynced")}
+                        <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing !== null} onclick={() => void syncNow(c.resource, a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                      </span>
+                    {/each}
+                    {#if st.budget}<span>{i18n.t("connectors.budget", { remaining: st.budget.remaining, limit: st.budget.limit })}</span>{/if}
+                    {#if (st.mutations["quarantined"] ?? 0) > 0}<span class="text-warn">{i18n.t("connectors.quarantined", { count: st.mutations["quarantined"] ?? 0 })}</span>{/if}
+                  </div>
+                {/if}
+                <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button type="button" class="btn btn-sm" disabled={probing === a.id} onclick={() => void loadStatus(a.id, true)}>{probing === a.id ? i18n.t("connectors.probing") : i18n.t("connectors.probe")}</button>
+                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => openConnect(catalogIdForAccount(a), a)}>{i18n.t("connectors.reconnectAction")}</button>
+                  {#if confirmDisconnect === a.id}
+                    <button type="button" class="btn btn-sm border-danger/50 text-danger" disabled={disconnecting === a.id} onclick={() => void disconnectAccount(a)}>{i18n.t("connectors.confirmDisconnect")}</button>
+                    <button type="button" class="btn btn-sm btn-ghost" disabled={disconnecting === a.id} onclick={() => (confirmDisconnect = null)}>{i18n.t("common.cancel")}</button>
+                  {:else}
+                    <button type="button" class="btn btn-sm btn-ghost text-muted hover:text-danger" onclick={() => (confirmDisconnect = a.id)}>{i18n.t("connectors.disconnect")}</button>
+                  {/if}
+                </div>
+              </li>
+            {:else}
+              <li class="card flex items-center gap-3 px-4 py-3 text-xs text-muted" data-testid="connectors-empty">
+                <Icon name="key" size={16} class="shrink-0 text-faint" />
+                <span>{i18n.t("connectors.emptyBody")}</span>
+              </li>
+            {/each}
+          </ul>
+          {#if accountPages > 1}
+            <nav class="flex items-center justify-end gap-2 text-xs text-muted" aria-label={i18n.t("connectors.accounts.title")} data-testid="connectors-pager">
+              <span class="tabular-nums" aria-live="polite">{accountPageIndex * ACCOUNTS_PER_PAGE + 1}–{Math.min((accountPageIndex + 1) * ACCOUNTS_PER_PAGE, accounts.length)} / {accounts.length}</span>
+              <button type="button" class="icon-btn" aria-label={i18n.t("common.previous")} disabled={accountPageIndex === 0} onclick={() => (accountPage = accountPageIndex - 1)}><Icon name="chevronRight" size={14} class="rotate-180 rtl:rotate-0" /></button>
+              <button type="button" class="icon-btn" aria-label={i18n.t("common.next")} disabled={accountPageIndex >= accountPages - 1} onclick={() => (accountPage = accountPageIndex + 1)}><Icon name="chevronRight" size={14} class="rtl:rotate-0" /></button>
+            </nav>
+          {/if}
         {/if}
-      {/if}
+      </div>
+
+      <div class="flex flex-col gap-2">
+        <h3 class="text-sm font-semibold">{i18n.t("connectors.availableTitle")}</h3>
+        <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {#each CONNECTOR_CATALOG as item (item.id)}
+            {@const count = connectedCount(item.id)}
+            <article class="card flex flex-col justify-between gap-2.5 p-3 text-xs" data-testid="connector-catalog-{item.id}">
+              <div class="flex flex-col gap-1">
+                <div class="flex items-center gap-2">
+                  <Icon name={CATALOG_ICON[item.id]} size={14} class="text-muted" />
+                  <span class="font-semibold text-fg">{item.name}</span>
+                  {#if count > 0}
+                    <span class="chip ms-auto !h-5 text-2xs text-ok">{i18n.t("connectors.connectedCount", { count })}</span>
+                  {/if}
+                </div>
+                <p class="leading-relaxed text-muted">{item.description}</p>
+              </div>
+              <button type="button" class="btn btn-sm self-start" onclick={() => openConnect(item.id)}>
+                {i18n.t("connectors.connect")}
+              </button>
+            </article>
+          {/each}
+        </div>
+      </div>
     </section>
   {:else if tab === "stacks"}
     <section aria-labelledby="conn-stacks-title" class="flex flex-col gap-2">
@@ -404,3 +477,12 @@
     </section>
   {/if}
 </div>
+
+{#if connectModal}
+  <ConnectorConnectDialog
+    catalogId={connectModal.catalogId}
+    reconnectAccount={connectModal.reconnectAccount}
+    onClose={() => (connectModal = null)}
+    onConnected={() => loadAccounts()}
+  />
+{/if}

@@ -126,6 +126,20 @@ export type DaemonOp =
   | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate"; feedback?: string; reason?: string; wait?: boolean }
   // D8-6 connectors, branch stacks and document publishing
   | { op: "connector_account_list"; kind?: string }
+  | {
+      op: "connector_account_bind";
+      account_id?: string;
+      kind: "github" | "gitlab" | "gitea" | "linear" | "jira";
+      host?: string;
+      label?: string;
+      credential_kind?: "pat" | "oauth" | "app";
+      secret: string;
+      username?: string;
+      scopes?: string[];
+      expected_generation?: number;
+    }
+  | { op: "connector_account_remove"; account_id: string; expected_generation?: number }
+  | { op: "connector_account_resources"; account_id: string }
   | { op: "connector_account_status"; account_id: string; probe?: boolean }
   | { op: "connector_sync_run"; resource: string; account_id?: string }
   | { op: "stack_list"; repo_path?: string }
