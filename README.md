@@ -70,12 +70,24 @@ The [mobile companion guide](docs/guides/MOBILE-COMPANION.md) covers pairing a p
 
 You need Rust 1.89 or newer, Node.js 22 or newer, and pnpm 10 or newer.
 
+On Linux, install the native packages used by the desktop CI job:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
+  libssl-dev libxdo-dev libgtk-3-dev build-essential pkg-config
+```
+
 ```sh
 git clone https://github.com/Tam-ma/tamma-desktop.git
 cd tamma-desktop
 pnpm install --frozen-lockfile
+cargo install --locked --path crates/tammad
 pnpm --filter @tamma/desktop tauri dev
 ```
+
+The `cargo install` step builds `tammad` and installs it in Cargo's binary directory. Keep that directory on `PATH`; the desktop host looks for `tammad` there or beside its executable.
 
 To build a native installer:
 
