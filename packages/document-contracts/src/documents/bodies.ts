@@ -517,7 +517,16 @@ export const UxSpecBody = z
           id: StableId,
           name: Title,
           purpose: ShortText,
-          states: z.strictObject({ empty: StateSpec, loading: StateSpec, error: StateSpec }),
+          layout: ShortText.optional(),
+          components: z.array(ShortText).max(128).optional(),
+          copy: ShortText.optional(),
+          states: z.strictObject({
+            empty: StateSpec,
+            loading: StateSpec,
+            error: StateSpec,
+            longContent: StateSpec.optional(),
+            rtl: StateSpec.optional(),
+          }),
           accessibility: ShortText,
         }),
       )
@@ -532,13 +541,62 @@ export const UxSpecBody = z
         }),
       )
       .max(128),
+    designSystem: z
+      .strictObject({
+        summary: ShortText,
+        sourceFiles: z.array(RelativePath).max(64),
+        tokens: z.array(z.strictObject({ name: ShortText, value: ShortText })).max(256),
+        components: z.array(ShortText).max(256),
+      })
+      .optional(),
+    accessibility: z
+      .strictObject({ contrast: ShortText, focusOrder: ShortText, keyboard: ShortText })
+      .optional(),
+    responsive: z
+      .strictObject({
+        breakpoints: z
+          .array(z.strictObject({ name: Title, range: ShortText, layout: ShortText }))
+          .min(1)
+          .max(32),
+      })
+      .optional(),
+    avoid: z.array(ShortText).min(1).max(64).optional(),
+    checkableItems: z
+      .array(
+        z.strictObject({
+          id: StableId,
+          section: z.enum([
+            "design_system",
+            "layout",
+            "components",
+            "empty",
+            "loading",
+            "error",
+            "long_content",
+            "rtl",
+            "copy",
+            "accessibility",
+            "responsive",
+            "avoid",
+          ]),
+          screenId: StableId.optional(),
+          expectation: ShortText,
+        }),
+      )
+      .min(1)
+      .max(512)
+      .optional(),
   })
   .superRefine((doc, ctx) => {
     const screens = checkUnique(ctx, doc.screens, (s) => s.id, "UX_SPEC.DUPLICATE_SCREEN_ID", (i) => ["screens", i, "id"]);
     checkUnique(ctx, doc.flows, (f) => f.id, "UX_SPEC.DUPLICATE_FLOW_ID", (i) => ["flows", i, "id"]);
+    checkUnique(ctx, doc.checkableItems ?? [], (item) => item.id, "UX_SPEC.DUPLICATE_CHECK_ID", (i) => ["checkableItems", i, "id"]);
     doc.flows.forEach((f, i) =>
       checkRefs(ctx, f.steps.map((s) => s.screenId), screens, "UX_SPEC.UNKNOWN_SCREEN", (j) => ["flows", i, "steps", j, "screenId"]),
     );
+    (doc.checkableItems ?? []).forEach((item, i) => {
+      if (item.screenId) checkRefs(ctx, [item.screenId], screens, "UX_SPEC.UNKNOWN_SCREEN", () => ["checkableItems", i, "screenId"]);
+    });
   });
 
 /* 17. Prose ---------------------------------------------------------------- */

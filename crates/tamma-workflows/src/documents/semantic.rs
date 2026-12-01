@@ -569,6 +569,22 @@ pub fn check_semantics(key: DocumentTypeKey, d: &Value) -> Vec<Violation> {
                     p("flows", i, "steps").idx(j).key("screenId")
                 });
             }
+            let checks = a(d, "checkableItems");
+            c.unique(
+                checks.iter().map(|x| s(x, "id")),
+                "UX_SPEC.DUPLICATE_CHECK_ID",
+                |i| p("checkableItems", i, "id"),
+            );
+            for (i, check) in checks.iter().enumerate() {
+                if has(check, "screenId") {
+                    c.refs(
+                        &[s(check, "screenId")],
+                        &screens,
+                        "UX_SPEC.UNKNOWN_SCREEN",
+                        |_| p("checkableItems", i, "screenId"),
+                    );
+                }
+            }
         }
         K::Prose => {
             // JavaScript `String.prototype.trim` also strips U+FEFF.

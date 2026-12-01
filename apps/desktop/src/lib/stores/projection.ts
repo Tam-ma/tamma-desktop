@@ -225,6 +225,7 @@ const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
   research: { title: "Research", agent: "researcher" },
   ambiguity: { title: "Clarity check", agent: "analyst" },
   plan: { title: "Plan", agent: "planner" },
+  ux_design: { title: "Design the interface", agent: "ux_designer" },
   test_spec: { title: "Plan tests", agent: "tester" },
   implement: { title: "Implement", agent: "implementer" },
   visual_verify: { title: "Check app screens", agent: "tester" },

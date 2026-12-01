@@ -106,6 +106,7 @@ const ROLE_KEYS: Record<string, MessageKey> = {
   orc: "role.orchestrator",
   implementer: "role.implementer",
   developer: "role.developer",
+  ux_designer: "role.ux_designer",
   reviewer: "role.reviewer",
   tester: "role.tester",
   qa: "role.qa",

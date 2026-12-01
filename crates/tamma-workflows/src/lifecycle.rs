@@ -661,6 +661,11 @@ impl Workflows {
                 None => ValidationReport::from_violations(vec![output_violation()]),
             };
             let mut report = report;
+            if report.ok && spec.role == crate::ux_design::ROLE {
+                if let Some(b) = &body {
+                    report = crate::ux_design::validate_brief(b, ctx.cwd.as_deref());
+                }
+            }
             if report.ok {
                 if let (Some(subject), Some(b)) = (&spec.subject, &body) {
                     if b["subject"] != subject.to_value() {
@@ -687,7 +692,31 @@ impl Workflows {
                         "violation_codes": codes,
                     }),
                 )?;
-                if run.repair_attempt >= limits.max_repairs {
+                let max_repairs = if spec.role == crate::ux_design::ROLE {
+                    1
+                } else {
+                    limits.max_repairs
+                };
+                if run.repair_attempt >= max_repairs {
+                    if spec.role == crate::ux_design::ROLE {
+                        let sections = report
+                            .violations
+                            .iter()
+                            .map(|v| v.pointer.as_str())
+                            .take(8)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            "UX_DESIGN.BRIEF_INVALID",
+                            format!("Design brief is incomplete after one retry. Fix: {sections}."),
+                        )
+                        .with_data(json!({
+                            "code": "UX_DESIGN.BRIEF_INVALID",
+                            "violations": report.violations,
+                            "retries": 1,
+                        })));
+                    }
                     self.escalate(
                         tx,
                         ctx,

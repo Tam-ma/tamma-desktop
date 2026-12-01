@@ -35,6 +35,7 @@ pub mod schedule;
 pub mod service;
 pub mod tasks;
 pub mod tools;
+pub(crate) mod ux_design;
 pub mod visual_verify;
 pub mod watch;
 

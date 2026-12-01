@@ -920,6 +920,7 @@ export const en = {
   "role.orchestrator": "Tamma",
   "role.implementer": "Developer",
   "role.developer": "Developer",
+  "role.ux_designer": "UX designer",
   "role.reviewer": "Reviewer",
   "role.tester": "Tester",
   "role.qa": "QA",

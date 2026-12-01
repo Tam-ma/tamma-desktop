@@ -326,6 +326,9 @@ impl Agent for HubAgent {
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
+        if req.role == crate::ux_design::ROLE {
+            spec.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+        }
         let v = self.run_owned(spec, &req.sub_thread_id)?;
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         let identity = v["selected"]["instance_id"]
@@ -525,9 +528,30 @@ pub struct ImplementRequest {
     pub plan: Value,
     #[serde(default)]
     pub test_spec: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_brief: Option<Value>,
     #[serde(default)]
     pub diagnosis: Option<Value>,
     pub attempt: u32,
+}
+
+impl ImplementRequest {
+    fn instruction(&self) -> &'static str {
+        match self.phase {
+            ImplementPhase::Red => "Write a failing regression test without changing the implementation.",
+            ImplementPhase::Green => "Implement the plan and make the regression tests pass.",
+            ImplementPhase::Fix if self.diagnosis.as_ref().is_some_and(|d| d["issues"].is_array()) => "Address the review comments. In the summary, put each issue ID followed by ' - ' and what changed on its own line.",
+            ImplementPhase::Fix => "Fix the diagnosed verification failure.",
+        }
+    }
+
+    pub fn render_prompt(&self) -> String {
+        let mut prompt = format!("{} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\nPlan: {}\nTest specification: {}\nDiagnosis: {}", self.instruction(), self.plan, json!(self.test_spec), json!(self.diagnosis));
+        if let Some(brief) = &self.design_brief {
+            prompt.push_str(&format!("\nDesign brief (required): {brief}"));
+        }
+        prompt
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,19 +573,13 @@ pub trait Implementer: Send + Sync + Debug {
 
 impl Implementer for HubAgent {
     fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
-        let instruction = match req.phase {
-            ImplementPhase::Red => {
-                "Write a failing regression test without changing the implementation."
-            }
-            ImplementPhase::Green => "Implement the plan and make the regression tests pass.",
-            ImplementPhase::Fix if req.diagnosis.as_ref().is_some_and(|d| d["issues"].is_array()) => "Address the review comments. In the summary, put each issue ID followed by ' - ' and what changed on its own line.",
-            ImplementPhase::Fix => "Fix the diagnosed verification failure.",
-        };
+        let instruction = req.instruction();
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id, "project_id": req.project_id,
             "role": "implementer", "phase": req.phase, "task": instruction,
-            "input": format!("{instruction} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\nPlan: {}\nTest specification: {}\nDiagnosis: {}", req.plan, json!(req.test_spec), json!(req.diagnosis)),
-        })).map_err(|e| PortError::fatal(e.to_string()))?;
+            "input": req.render_prompt(),
+        }))
+        .map_err(|e| PortError::fatal(e.to_string()))?;
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
         let sub = format!("{}:implement", req.workflow_id);

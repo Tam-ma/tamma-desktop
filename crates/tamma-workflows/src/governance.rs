@@ -28,6 +28,8 @@ pub const PROVISIONAL_BROWSER_AUTOMATION_LEVEL: u8 = 85;
 /// Project-to-project peer message governance action (provisional ask-the-user level;
 /// remote-computer sends always require human approval).
 pub const PEER_MESSAGE_ACTION_KEY: &str = "agent-action:peer.message";
+/// New action ids whose permanent action-level matrix entry is not yet approved.
+pub const PROVISIONAL_ACTION_KEYS: &[&str] = &["agent-action:design-ux"];
 
 /// Level for new actions whose product level is not approved yet: they ask the person at
 /// every dial below the maximum. Unlike [`ALWAYS_HUMAN`] this is not a floor, so the approved
@@ -216,6 +218,14 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 true,
                 70,
                 "Decompose, design and plan work.",
+            ),
+            d(
+                "agent-action:design-ux",
+                "planning-and-analysis",
+                "read-only",
+                true,
+                ALWAYS_HUMAN,
+                "Provisional: ask the user before preparing a project-specific UI design brief.",
             ),
             d(
                 "agent-action:implement-task",
@@ -1011,6 +1021,10 @@ mod tests {
             cat.get(MCP_TOOL_INVOKE_KEY).unwrap().shipped_min_autonomy,
             ALWAYS_HUMAN
         );
+        let design = cat.get("agent-action:design-ux").unwrap();
+        assert_eq!(design.shipped_min_autonomy, ALWAYS_HUMAN);
+        assert!(design.description.contains("Provisional"));
+        assert!(PROVISIONAL_ACTION_KEYS.contains(&design.key.as_str()));
     }
 
     #[test]
