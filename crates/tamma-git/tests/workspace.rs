@@ -882,3 +882,47 @@ fn prune_preserves_unmerged_and_dirty_runs() {
     assert!(!rec.worktree_path.exists());
     assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
 }
+
+#[test]
+fn removal_keeps_a_pushed_branch_and_its_checkpoint() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let rec = fx.create(&ws, "wf-kept", "HEAD");
+    let short = rec
+        .branch
+        .as_deref()
+        .unwrap()
+        .trim_start_matches("refs/heads/");
+    assert!(!ws.branch_pushed(&rec).unwrap());
+    write(&rec.worktree_path, "wip.txt", "draft\n");
+    let cp = ws.capture_failed(&rec.worktree_id).unwrap();
+    // A remote-tracking ref is the local evidence of a push.
+    git(
+        &fx.repo,
+        &[
+            "update-ref",
+            &format!("refs/remotes/origin/{short}"),
+            &rec.resolved_base_oid,
+        ],
+    );
+    assert!(ws.branch_pushed(&rec).unwrap());
+
+    let out = ws.remove_failed(&cp, true).unwrap();
+    assert_eq!(out.branch_retained.as_deref(), Some(short));
+    assert!(!rec.worktree_path.exists());
+    assert_eq!(git(&fx.repo, &["rev-parse", "--verify", short]).len(), 40);
+    assert!(ws.list(None).unwrap().is_empty());
+    assert_eq!(
+        git(
+            &fx.repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/tamma/cp/{}/after", cp.checkpoint_id)
+            ]
+        )
+        .len(),
+        40,
+        "the snapshot stays pinned for inspection"
+    );
+}
