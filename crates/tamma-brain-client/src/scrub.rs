@@ -5,74 +5,205 @@
 //!
 //! * **credentials** pasted by mistake (provider keys, forge tokens, JWTs, private keys) become
 //!   `[REDACTED]`;
-//! * **home folders** become `~`, so a pasted path (`<home>/project/src/x.rs` or a Windows
-//!   `C:\Users\<name>\…`) keeps its project-relative part but never carries this computer's
-//!   user name.
+//! * **home folders** become `~`, so a pasted path keeps its project-relative part but never
+//!   carries this computer's user name.
 //!
-//! Applied while serializing [`crate::protocol::IssueContext`], so every caller (Desktop, CLI,
-//! chat) is covered, then clipped back to the server's limits.
+//! Home folders are recognised in two ways:
+//! 1. this computer's own home folder (`USERPROFILE` and `HOME`), matched exactly, ignoring case
+//!    and slash style for Windows paths;
+//! 2. the usual home locations of any user: macOS `/Users/<name>`, Linux `/home/<name>/`, and
+//!    Windows `X:\Users\<name>` in every spelling people paste (`\`, `\\` or `/`, any case,
+//!    names with spaces, Git Bash `/c/Users/<name>` and WSL `/mnt/c/Users/<name>`).
+//!
+//! A path is only rewritten where a path can start: at the start of the text, after a space, a
+//! quote, a bracket, `=`, `,`, `;`, `*` or `|`, or right after `file://`. Web addresses
+//! (`https://host/users/me`), API routes (`GET /users/me`) and files such as `/home/hero.tsx`
+//! are left alone, and punctuation that ends a sentence is never consumed.
+//!
+//! [`split_request`] scrubs a whole request before cutting it into title and summary, so nothing
+//! can slip through by straddling the cut. [`crate::protocol::IssueContext`] scrubs each field
+//! again while serializing, so every caller (Desktop, CLI, chat, schedules) is covered.
 
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
+
+use crate::protocol::limits;
 
 /// What a home folder is shortened to.
 pub const HOME: &str = "~";
 
-/// `/Users/<name>`, `/home/<name>` and `X:\Users\<name>` (either slash), at the start of a path.
-fn home_pattern() -> &'static Regex {
+/// One user-name word: no separators, quotes or brackets, and dots only inside it, so a
+/// sentence-ending `.` or `!` stays in the text.
+const WORD: &str = r#"[^\s\\/"'`<>|:*?,;()\[\]{}.!]+(?:\.[^\s\\/"'`<>|:*?,;()\[\]{}.!]+)*"#;
+/// A path separator as pasted: `\\` (escaped), `\` or `/`.
+const SEP: &str = r"(?:\\\\|\\|/)";
+
+fn compile(pattern: &str) -> Regex {
+    Regex::new(pattern).unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+}
+
+/// Windows drive form, any case and slash style. A name of up to three words is taken whole when
+/// a separator, a closing quote or the end follows it; otherwise only its first word.
+fn windows_drive() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)(^|[\s"'`(\[{<=,;:/])((?:[a-z]:)?[/\\](?:users|home)[/\\])[^/\\\s"'`<>|:*?()\[\]{},;]+"#,
-        )
-        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+        compile(&format!(
+            r#"(?i)[a-z]:{SEP}users{SEP}(?:(?P<multi>{WORD}(?: {WORD}){{1,2}})(?P<after>{SEP}|["'`)\]]|\z)|{WORD})"#
+        ))
     })
 }
 
-/// This computer's home folder (`HOME`, or `USERPROFILE` on Windows), when it names a real path.
-fn local_home() -> Option<String> {
-    ["HOME", "USERPROFILE"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(|h| h.trim_end_matches(['/', '\\']).to_owned())
-        .find(|h| h.len() > 2 && h.contains(['/', '\\']))
+/// macOS `/Users/<name>`, also reached from Git Bash (`/c/Users/<name>`) and WSL
+/// (`/mnt/c/Users/<name>`). `Users` keeps its capital, so `/users/me` routes are left alone.
+fn posix_users() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile(&format!(
+            r"(?:/mnt/[A-Za-z]|/[A-Za-z])?/Users/(?P<name>{WORD})"
+        ))
+    })
 }
 
-/// Replaces `home` wherever it is a whole path prefix (followed by a separator or a non-path
-/// character), so `/srv/alice` does not shorten `/srv/alicetools`.
-fn shorten_home(text: &str, home: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find(home) {
-        let after = &rest[i + home.len()..];
-        let whole = after
-            .chars()
-            .next()
-            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')));
-        out.push_str(&rest[..i]);
-        out.push_str(if whole { HOME } else { home });
-        rest = after;
+/// Linux `/home/<name>/`: only when the path goes on inside the folder, so `/home/hero.tsx`
+/// (a file, not a home folder) is left alone.
+fn linux_home() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| compile(&format!(r"/home/{WORD}/")))
+}
+
+/// Whether a path may start at byte `at`: the start of the text, after a space, a quote, an
+/// opening bracket or a list/assignment mark, or right after `file://`. Never inside a word or
+/// a web address.
+fn path_starts_at(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    match before.chars().next_back() {
+        None => true,
+        Some(c) if c.is_whitespace() || "\"'`([{<=,;*|".contains(c) => true,
+        Some(_) => before.ends_with("file://"),
     }
-    out.push_str(rest);
+}
+
+/// Whether byte `at` ends a path segment: the end of the text, a separator, or any character
+/// that cannot continue a file or user name.
+fn segment_ends_at(text: &str, at: usize) -> bool {
+    text[at..].chars().next().is_none_or(|c| {
+        !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            || c == '.' && {
+                // `…/alice.` ends a sentence; `…/alice.bak` continues the name.
+                text[at + 1..]
+                    .chars()
+                    .next()
+                    .is_none_or(|n| !(n.is_alphanumeric() || n == '_'))
+            }
+    })
+}
+
+/// This computer's home folders: `USERPROFILE` (Windows) and `HOME`, both when set.
+fn local_homes() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in ["USERPROFILE", "HOME"] {
+        if let Ok(v) = std::env::var(key) {
+            let v = v.trim().trim_end_matches(['/', '\\']).to_owned();
+            if v.len() > 2 && v.contains(['/', '\\']) && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
     out
 }
 
-/// Scrubs one piece of request text with an explicit home folder (tests) or none.
-pub fn scrub_with_home(text: &str, home: Option<&str>) -> String {
+/// Replaces exact occurrences of `home` (as a whole path prefix) with `~`. Windows-style homes
+/// also match in any case and with `/`, `\` or `\\` separators.
+fn shorten_home(text: &str, home: &str) -> String {
+    let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
+    let mut variants = vec![home.to_owned()];
+    if windows {
+        let parts: Vec<&str> = home.split(['\\', '/']).collect();
+        for sep in ["\\", "/", "\\\\"] {
+            let v = parts.join(sep);
+            if !variants.contains(&v) {
+                variants.push(v);
+            }
+        }
+    }
+    let mut out = text.to_owned();
+    for variant in variants {
+        // ASCII case folding keeps byte offsets identical between `hay` and `out`.
+        let fold = |s: &str| {
+            if windows {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_owned()
+            }
+        };
+        let needle = fold(&variant);
+        let mut next = String::with_capacity(out.len());
+        let mut last = 0;
+        let hay = fold(&out);
+        let mut from = 0;
+        while let Some(rel) = hay[from..].find(&needle) {
+            let at = from + rel;
+            let end = at + needle.len();
+            if path_starts_at(&out, at) && segment_ends_at(&out, end) {
+                next.push_str(&out[last..at]);
+                next.push_str(HOME);
+                last = end;
+            }
+            from = end;
+        }
+        next.push_str(&out[last..]);
+        out = next;
+    }
+    out
+}
+
+/// Applies `re` only where a path may start, using `replace` for each accepted match.
+fn replace_paths(
+    text: &str,
+    re: &Regex,
+    replace: impl Fn(&Captures<'_>) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else { continue };
+        if m.start() < last || !path_starts_at(text, m.start()) {
+            continue;
+        }
+        let Some(with) = replace(&caps) else { continue };
+        out.push_str(&text[last..m.start()]);
+        out.push_str(&with);
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Scrubs one piece of request text against the given local home folders (tests pass their own).
+pub fn scrub_with_homes(text: &str, homes: &[&str]) -> String {
     let mut out = tamma_core::redact::redact_known_tokens(text);
-    if let Some(home) = home {
+    for home in homes {
         out = shorten_home(&out, home);
     }
-    if home_pattern().is_match(&out) {
-        out = home_pattern().replace_all(&out, "${1}~").into_owned();
-    }
-    out
+    out = replace_paths(&out, windows_drive(), |c| {
+        Some(match (c.name("multi"), c.name("after")) {
+            (Some(_), Some(after)) => [HOME, after.as_str()].concat(),
+            _ => HOME.to_owned(),
+        })
+    });
+    out = replace_paths(&out, posix_users(), |c| {
+        // `/Users/Shared` is not anyone's home folder.
+        (c.name("name")?.as_str() != "Shared").then(|| HOME.to_owned())
+    });
+    replace_paths(&out, linux_home(), |_| Some([HOME, "/"].concat()))
 }
 
 /// Scrubs one piece of request text for this computer.
 pub fn scrub_request_text(text: &str) -> String {
-    scrub_with_home(text, local_home().as_deref())
+    let homes = local_homes();
+    let homes: Vec<&str> = homes.iter().map(String::as_str).collect();
+    scrub_with_homes(text, &homes)
 }
 
 /// Scrubs, then keeps at most `max` characters (a replacement can be longer than what it hid).
@@ -85,50 +216,115 @@ pub fn scrub_clipped(text: &str, max: usize) -> String {
     }
 }
 
+/// Scrubs a whole typed request, then cuts it into the title (first 256 characters) and the
+/// summary (the rest), so nothing straddling the cut escapes the scrub.
+pub fn split_request(request: &str) -> (String, String) {
+    let clean = scrub_request_text(request);
+    let mut chars = clean.chars();
+    let title: String = chars.by_ref().take(limits::MAX_TITLE_CHARS).collect();
+    (title, chars.collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Paths are assembled at runtime so the source never holds a real-looking home folder.
-    fn mac(name: &str) -> String {
-        format!("/{}/{name}", "Users")
+    fn users() -> String {
+        ["", "Users", ""].join("/")
+    }
+
+    fn scrub(text: &str) -> String {
+        scrub_with_homes(text, &[])
     }
 
     #[test]
-    fn home_folders_lose_the_user_name_but_keep_the_project_path() {
-        let text = format!(
-            "Fix {}/code/app/src/main.rs and `{}\\{}\\acme\\lib.rs` and /{}/{}/w/x.py",
-            mac("alice"),
-            "C:",
-            ["Users", "Bob"].join("\\"),
-            "home",
-            "carol"
-        );
-        let out = scrub_with_home(&text, None);
-        for name in ["alice", "Bob", "carol"] {
-            assert!(!out.contains(name), "{out}");
-        }
+    fn macos_and_linux_homes_lose_the_user_name() {
+        let u = users();
         assert_eq!(
-            out,
-            "Fix ~/code/app/src/main.rs and `~\\acme\\lib.rs` and ~/w/x.py"
+            scrub(&format!("Fix {u}alice/code/app/src/main.rs")),
+            "Fix ~/code/app/src/main.rs"
+        );
+        assert_eq!(scrub(&format!("my home is {u}alice.")), "my home is ~.");
+        assert_eq!(scrub(&format!("(\"{u}alice\")")), "(\"~\")");
+        assert_eq!(
+            scrub(&format!("open file://{u}alice/x.txt")),
+            "open file://~/x.txt"
+        );
+        assert_eq!(scrub("log in /home/carol/w/x.py!"), "log in ~/w/x.py!");
+        assert_eq!(scrub(&format!("HOME={u}john.doe/a")), "HOME=~/a");
+        assert_eq!(scrub(&format!("{u}Shared/x")), format!("{u}Shared/x"));
+    }
+
+    #[test]
+    fn every_windows_spelling_loses_the_user_name() {
+        let cases = [
+            (
+                ["C:", "Users", "John Doe", "proj", "a.rs"].join("\\"),
+                "~\\proj\\a.rs".to_owned(),
+            ),
+            (
+                ["c:", "users", "alice", "proj"].join("/"),
+                "~/proj".to_owned(),
+            ),
+            (
+                ["C:", "Users", "alice", "proj"].join("\\\\"),
+                "~\\\\proj".to_owned(),
+            ),
+            (
+                ["D:", "USERS", "Mary Ann Lee", "x"].join("\\"),
+                "~\\x".to_owned(),
+            ),
+            (format!("/c{}alice/proj", users()), "~/proj".to_owned()),
+            (format!("/mnt/c{}alice/proj", users()), "~/proj".to_owned()),
+        ];
+        for (path, want) in cases {
+            let out = scrub(&format!("see {path} now"));
+            assert_eq!(out, format!("see {want} now"), "{path}");
+        }
+        let quoted = format!("`{}`", ["C:", "Users", "John Doe"].join("\\"));
+        assert_eq!(scrub(&quoted), "`~`");
+        let end = ["C:", "Users", "John Doe"].join("\\");
+        assert_eq!(scrub(&format!("home: {end}")), "home: ~");
+    }
+
+    #[test]
+    fn the_local_home_is_shortened_exactly() {
+        let mac = format!("{}dana", users());
+        assert_eq!(
+            shorten_home(&format!("{mac}bot/b.rs"), &mac),
+            format!("{mac}bot/b.rs")
+        );
+        assert_eq!(
+            scrub_with_homes(&format!("see {mac}/proj/a.rs, not {mac}bot/b.rs"), &[&mac]),
+            // The exact local home stops at `dana`; `danabot` is another user's home folder.
+            "see ~/proj/a.rs, not ~/b.rs"
+        );
+        let odd = "/srv/people/dana";
+        assert_eq!(scrub_with_homes("at /srv/people/dana.", &[odd]), "at ~.");
+        assert_eq!(
+            scrub_with_homes("https://example.test/srv/people/dana/x", &[odd]),
+            "https://example.test/srv/people/dana/x"
+        );
+        let win = ["C:", "Users", "Dana Q"].join("\\");
+        let pasted = ["c:", "users", "dana q", "repo"].join("/");
+        assert_eq!(
+            scrub_with_homes(&format!("in {pasted}"), &[&win]),
+            "in ~/repo"
         );
     }
 
     #[test]
-    fn the_local_home_is_shortened_even_outside_the_usual_places() {
-        let home = "/srv/people/dana";
-        let out = scrub_with_home(
-            "see /srv/people/dana/proj/a.rs, not /srv/people/danabot/b.rs, and /srv/people/dana",
-            Some(home),
-        );
-        assert_eq!(out, "see ~/proj/a.rs, not /srv/people/danabot/b.rs, and ~");
-    }
-
-    #[test]
-    fn ordinary_words_and_urls_are_untouched() {
-        let text =
-            "Add users/home pages; see https://example.test/Users/guide and the token refresh flow";
-        assert_eq!(scrub_with_home(text, None), text);
+    fn ordinary_text_routes_and_urls_are_untouched() {
+        for text in [
+            "GET /users/me",
+            "GET /users/123/orders and /home/hero.tsx",
+            "see https://example.test/Users/guide and https://example.test/home/alice/x",
+            "Add users/home pages; the token refresh flow; sk-adapter-cloudflare.",
+            "Use a/Users/b and C:Users",
+        ] {
+            assert_eq!(scrub(text), text);
+        }
     }
 
     #[test]
@@ -138,13 +334,40 @@ mod tests {
             ["sk", "ant", "api03"].join("-"),
             "-A1b2C3d4A1b2C3d4A1b2C3d4A1b2"
         );
-        let out = scrub_with_home(&format!("use key {key} please"), None);
-        assert_eq!(out, "use key [REDACTED] please");
+        assert_eq!(
+            scrub(&format!("use key {key} please")),
+            "use key [REDACTED] please"
+        );
+    }
+
+    #[test]
+    fn a_request_is_scrubbed_before_it_is_split() {
+        let key = format!(
+            "{}{}",
+            ["sk", "proj"].join("-"),
+            "-Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9"
+        );
+        let home = format!("{}straddler/x", users());
+        for lead in [250, 254, 255] {
+            for secret in [key.as_str(), home.as_str()] {
+                let text = format!("{} {secret} tail", "a".repeat(lead));
+                let (title, summary) = split_request(&text);
+                let sent = [title.as_str(), summary.as_str()].concat();
+                assert!(
+                    !sent.contains("Zq9Zq9") && !sent.contains("straddler"),
+                    "{lead}: {sent}"
+                );
+                assert_eq!(
+                    title.chars().count(),
+                    limits::MAX_TITLE_CHARS.min(sent.chars().count())
+                );
+            }
+        }
     }
 
     #[test]
     fn clipping_keeps_the_server_limit() {
-        let text = format!("{} {}", "x".repeat(10), mac("someone"));
+        let text = format!("{} {}someone", "x".repeat(10), users());
         assert_eq!(scrub_clipped(&text, 12).chars().count(), 12);
         assert_eq!(scrub_clipped("short", 12), "short");
     }

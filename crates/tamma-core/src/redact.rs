@@ -24,8 +24,11 @@ fn token_patterns() -> &'static [Regex] {
     PATTERNS.get_or_init(|| {
         [
             r"tamma_agent_[0-9a-f]{64}",
-            // Anthropic / OpenAI style keys: sk-<scope>-<body> and legacy sk-<body>.
-            r"sk-(?:[a-z]{2,8}-)?[A-Za-z0-9_\-]{16,}",
+            // `sk-` keys (see [`sk_key_tail`]): the `ant`, `proj`, `svcacct` and `admin` scopes,
+            // whose bodies may hold dashes; up to two short scope segments before a long
+            // dash-free body (`or` + `v1`, `None`); or a legacy dash-free body. Kebab-case names
+            // such as `sk-adapter-cloudflare` are words, not keys.
+            r"sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_\-]{16,}|(?:[A-Za-z0-9]{1,8}-){1,2}[A-Za-z0-9_]{20,}|[A-Za-z0-9_]{16,})",
             // GitHub tokens (classic, OAuth, user/server, refresh) and fine-grained PATs.
             r"gh[pousr]_[A-Za-z0-9]{20,}",
             r"github_pat_[A-Za-z0-9_]{20,}",
@@ -117,6 +120,48 @@ pub fn redact(input: &str) -> String {
     }
     out
 }
+
+/// Scopes after `sk-` whose key bodies may contain `-` (Anthropic and OpenAI project, service
+/// account and admin keys).
+const SK_SCOPES: &[&str] = &["ant-", "proj-", "svcacct-", "admin-"];
+
+/// Length of the key-shaped tail after an `sk-` / `sk_` prefix, by the same rule as the `sk-`
+/// redaction pattern: a known scope followed by `[A-Za-z0-9_-]`; up to two short scope segments
+/// (1–8 letters or digits and a dash, as in `or-v1-` or `None-`) followed by a dash-free body of
+/// at least [`SK_SCOPED_BODY`] characters; otherwise a dash-free run of `[A-Za-z0-9_]`.
+/// Dash-separated words (`adapter-cloudflare`, `loading-skeleton`) therefore stop at the first
+/// dash. Shared with the activity feed's secret check, so both agree on what a key is.
+pub fn sk_key_tail(after_prefix: &str) -> usize {
+    let lower = after_prefix.to_ascii_lowercase();
+    if let Some(scope) = SK_SCOPES.iter().find(|s| lower.starts_with(**s)) {
+        return lower[scope.len()..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .count();
+    }
+    let run = |s: &str| {
+        s.bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count()
+    };
+    let plain = run(&lower);
+    let mut rest = lower.as_str();
+    for _ in 0..2 {
+        let seg = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        if !(1..=8).contains(&seg) || rest.as_bytes().get(seg) != Some(&b'-') {
+            break;
+        }
+        rest = &rest[seg + 1..];
+        let body = run(rest);
+        if body >= SK_SCOPED_BODY {
+            return body;
+        }
+    }
+    plain
+}
+
+/// Shortest dash-free body accepted after short scope segments (`sk-or-v1-…`).
+const SK_SCOPED_BODY: usize = 20;
 
 /// Scrubs only well-known credential shapes (provider keys, forge tokens, JWTs, PEM private
 /// keys). Unlike [`redact`] it leaves `token …` / `password: …` wording alone, so it is safe for
@@ -246,6 +291,26 @@ mod tests {
         );
         let out = redact_known_tokens(&text);
         assert!(!out.contains(&key) && !out.contains(&gh), "{out}");
+        for word in [
+            "sk-adapter-cloudflare",
+            "sk-loading-skeleton",
+            "use sk-adapter-cloudflare-workers here",
+        ] {
+            assert_eq!(redact_known_tokens(word), word);
+            assert_eq!(redact(word), word);
+        }
+        assert_eq!(sk_key_tail("adapter-cloudflare"), "adapter".len());
+        // Other providers' scoped keys are still keys (assembled so no literal key sits here).
+        for scoped in [
+            ["sk", "or", "v1", &"0a1b2c3d".repeat(8)].join("-"),
+            ["sk", "None", "Ab12Cd34Ef56Gh78Ij90Kl12"].join("-"),
+        ] {
+            let text = format!("key {scoped} end");
+            assert_eq!(redact_known_tokens(&text), format!("key {REDACTED} end"));
+            assert_eq!(redact(&text), format!("key {REDACTED} end"));
+            assert!(sk_key_tail(&scoped[3..]) >= SK_SCOPED_BODY);
+        }
+        assert_eq!(sk_key_tail("proj-Ab12-cd_34"), "Ab12-cd_34".len());
         assert!(
             out.contains(&format!("my key is {REDACTED} and ({REDACTED})")),
             "{out}"

@@ -791,10 +791,7 @@ fn looks_secret_like(raw: &str) -> bool {
     let bytes = lower.as_bytes();
     AMBIGUOUS_KEY_PREFIXES.iter().any(|prefix| {
         lower.match_indices(prefix).any(|(at, _)| {
-            let tail = bytes[at + prefix.len()..]
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                .count();
+            let tail = tamma_core::redact::sk_key_tail(&lower[at + prefix.len()..]);
             at_word_start(bytes, at) && tail >= MIN_SECRET_TAIL
         })
     })
@@ -3702,6 +3699,8 @@ mod tests {
             "x%3Ask-12",
             "risk-assessment-for-release",
             "desk_lamp_controller",
+            "sk-adapter-cloudflare",
+            "sk-loading-skeleton",
             "0191e5a4-7b1c-7d3e-9f00-123456789abc",
         ]
         .into_iter()
@@ -3727,6 +3726,8 @@ mod tests {
             embedded("x%3A", "sk-"),
             embedded("q=a%2F", "sk_"),
             key("sk-", "abcdefgh12345678"),
+            key("sk-or-v1-", &"0a1b2c3d".repeat(8)),
+            key("sk-None-", "Ab12Cd34Ef56Gh78Ij90Kl12"),
             key("sk_", "test_FAKE_MARKER_XYZ"),
             ["key=", &key("sk_", "live_abcdefghijk")].concat(),
             key("ghp_", "0123456789abcdefghij"),

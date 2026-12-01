@@ -666,46 +666,153 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
     assert!(!serde_json::to_string(&bodies).unwrap().contains(MARKER));
 }
 
-/// Regression: a typed request reaches Tamma AI without pasted credentials or the computer's
-/// user name (home folders become `~`), whichever caller built it. Paths and the key are
-/// assembled at runtime so the source holds neither.
-#[tokio::test]
-async fn the_request_sent_never_carries_credentials_or_home_folders() {
+/// Starts one run with the given issue and returns the `issue` object the mock Tamma AI server
+/// received, plus every request body it saw.
+async fn sent_issue(title: &str, summary: &str, labels: &[String]) -> (serde_json::Value, String) {
     let dir = tempfile::tempdir().unwrap();
     let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
     let svc = paid(dir.path(), &mock, "h.e30.s", Arc::new(Recorder::default())).await;
-    let user = "privacyprobeuser";
-    let mac_home = format!("/{}/{user}", "Users");
-    let win_home = format!("{}\\{}\\{user}", "D:", "Users");
-    let key = format!(
-        "{}{}",
-        ["sk", "ant", "api03"].join("-"),
-        "-Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9"
-    );
     let params: RunStartParams = serde_json::from_value(json!({
         "workflow_id": "feature.v1",
-        "issue": {
-            "title": format!("Fix {mac_home}/acme/src/lib.rs"),
-            "summary": format!("Fails in {win_home}\\acme\\main.rs with key {key}"),
-            "labels": [format!("{mac_home}/x")],
-        },
+        "issue": {"title": title, "summary": summary, "labels": labels},
         "wait": true,
     }))
     .unwrap();
     let run = svc.run_start(params).await.unwrap();
     assert_eq!(run["status"], "completed", "{run}");
     let bodies = mock.request_bodies();
-    let start = bodies
+    let issue = bodies
         .iter()
-        .find(|b| b.get("issue").is_some())
+        .find_map(|b| b.get("issue").cloned())
         .expect("start request");
-    assert_eq!(start["issue"]["title"], "Fix ~/acme/src/lib.rs");
+    (issue, serde_json::to_string(&bodies).unwrap())
+}
+
+/// Key- and path-shaped values are assembled at runtime so the source holds neither.
+fn fake_key() -> String {
+    format!(
+        "{}{}",
+        ["sk", "ant", "api03"].join("-"),
+        "-Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9"
+    )
+}
+
+fn mac_users() -> String {
+    ["", "Users", ""].join("/")
+}
+
+/// Regression: a typed request reaches Tamma AI without pasted credentials or the computer's
+/// user name (home folders become `~`), whichever caller built it.
+#[tokio::test]
+async fn the_request_sent_never_carries_credentials_or_home_folders() {
+    let user = "privacyprobeuser";
+    let mac_home = format!("{}{user}", mac_users());
+    let win_home = ["D:", "Users", user].join("\\");
+    let key = fake_key();
+    let (issue, wire) = sent_issue(
+        &format!("Fix {mac_home}/acme/src/lib.rs"),
+        &format!("Fails in {win_home}\\acme\\main.rs with key {key}"),
+        &[format!("{mac_home}/x")],
+    )
+    .await;
+    assert_eq!(issue["title"], "Fix ~/acme/src/lib.rs");
     assert_eq!(
-        start["issue"]["summary"],
+        issue["summary"],
         "Fails in ~\\acme\\main.rs with key [REDACTED]"
     );
-    assert_eq!(start["issue"]["labels"], json!(["~/x"]));
-    let wire = serde_json::to_string(&bodies).unwrap();
+    assert_eq!(issue["labels"], json!(["~/x"]));
     assert!(!wire.contains(user), "{wire}");
     assert!(!wire.contains(&key), "{wire}");
+}
+
+/// Regression: chat and scheduled runs cut one typed request into a title (first 256
+/// characters) and a summary. A key or a home folder straddling that cut must still be removed.
+#[tokio::test]
+async fn a_key_or_home_folder_straddling_the_title_cut_never_reaches_the_wire() {
+    let key = fake_key();
+    let home = format!("{}straddleprobe/acme", mac_users());
+    for (lead, secret, needle) in [
+        (245, key.as_str(), "Zq9Zq9"),
+        (252, key.as_str(), "Zq9Zq9"),
+        (250, home.as_str(), "straddleprobe"),
+    ] {
+        let request = format!("{} {secret} and more", "a".repeat(lead));
+        let (title, summary) = tamma_brain_client::scrub::split_request(&request);
+        let (issue, wire) = sent_issue(&title, &summary, &[]).await;
+        assert!(!wire.contains(needle), "lead {lead}: {wire}");
+        let sent = [
+            issue["title"].as_str().unwrap(),
+            issue["summary"].as_str().unwrap(),
+        ]
+        .concat();
+        assert!(sent.ends_with(" and more"), "{sent}");
+    }
+}
+
+/// Regression: every way a Windows, Linux or macOS home folder is pasted loses its user name on
+/// the wire, including this computer's own home folder (`USERPROFILE` / `HOME`), while routes,
+/// web addresses and kebab-case names stay exactly as typed.
+#[tokio::test]
+async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
+    let u = mac_users();
+    let cases: Vec<(String, String)> = vec![
+        (
+            ["C:", "Users", "John Doe", "proj", "a.rs"].join("\\"),
+            "~\\proj\\a.rs".into(),
+        ),
+        (["c:", "users", "alice", "proj"].join("/"), "~/proj".into()),
+        (
+            ["C:", "Users", "alice", "proj"].join("\\\\"),
+            "~\\\\proj".into(),
+        ),
+        (format!("/c{u}alice/proj"), "~/proj".into()),
+        (format!("/mnt/c{u}alice/proj"), "~/proj".into()),
+        ("/home/carol/w/x.py".into(), "~/w/x.py".into()),
+        (format!("{u}dave/src"), "~/src".into()),
+        ("GET /users/me".into(), "GET /users/me".into()),
+        ("/users/123/orders".into(), "/users/123/orders".into()),
+        ("/home/hero.tsx".into(), "/home/hero.tsx".into()),
+        (
+            "https://example.test/Users/guide".into(),
+            "https://example.test/Users/guide".into(),
+        ),
+        (
+            "sk-adapter-cloudflare".into(),
+            "sk-adapter-cloudflare".into(),
+        ),
+        ("sk-loading-skeleton.".into(), "sk-loading-skeleton.".into()),
+    ];
+    let mut summary = cases
+        .iter()
+        .map(|(input, _)| input.as_str())
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    let mut want = cases
+        .iter()
+        .map(|(_, out)| out.as_str())
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    // This computer's own home folder, read the same way the scrubber reads it.
+    let local = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|h| h.trim_end_matches(['/', '\\']).to_owned())
+        .filter(|h| h.len() > 2 && h.contains(['/', '\\']));
+    if let Some(home) = &local {
+        summary.push_str(&format!(" ; {home}/proj"));
+        want.push_str(" ; ~/proj");
+    }
+    let (issue, wire) = sent_issue("Check home folders", &summary, &[]).await;
+    assert_eq!(issue["summary"], want.as_str());
+    for name in ["John Doe", "alice", "carol", "dave"] {
+        assert!(!wire.contains(name), "{name}: {wire}");
+    }
+    if let Some(home) = local {
+        let name = home.rsplit(['/', '\\']).next().unwrap();
+        assert!(!wire.contains(&home), "{wire}");
+        assert!(!issue["summary"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{name}/proj")));
+    }
 }
