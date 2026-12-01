@@ -562,6 +562,8 @@ impl SeatAuth {
                     if let Ok(next_device) = self.device.rotate() {
                         let _ = self.session.clear();
                         let _ = self.store.set_device_registered(false);
+                        // The device was revoked: GitHub updates of this seat stop.
+                        let _ = self.store.gh_reset();
                         tracing::info!(
                             old_device_id = %device.device_id(),
                             new_device_id = %next_device.device_id(),
@@ -595,8 +597,13 @@ impl SeatAuth {
             tamma_ai_enabled: Some(r.tamma_ai_enabled),
             email,
         };
+        let other = crate::github_app::other_seat(s, &s.brain_origin, &next.seat_jwt);
         self.session.save_session(&next)?;
         self.store.set_seat_tier(r.seat_tier)?;
+        if other {
+            // The refreshed value names another account: forget the old seat's GitHub state.
+            self.store.gh_reset()?;
+        }
         tracing::info!(seat_tier = r.seat_tier.as_str(), "tamma ai seat refreshed");
         Ok(next.seat_jwt.clone())
     }
@@ -890,6 +897,13 @@ impl LoginFlow {
                 Err(_) => tracing::warn!("ignoring an invalid brain_url from the identity portal"),
             }
         }
+        // Signing in as another seat, or at another gateway, forgets the previous seat's GitHub
+        // updates (installation, bindings and its event cursor).
+        let previous = self.session.load_any().ok().flatten();
+        if !crate::github_app::same_seat(previous.as_ref(), &brain_origin, &seat_value) {
+            self.store.gh_reset()?;
+        }
+        drop(previous);
         {
             let _guard = self.refresh_lock.lock().await;
             self.session.save_session(&SeatSession {

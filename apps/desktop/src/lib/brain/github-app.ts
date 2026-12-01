@@ -48,9 +48,12 @@ function num(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+/** `https://github.com/apps/<slug>/installations/new[?query]` and nothing else. */
+const INSTALL_URL = /^https:\/\/github\.com\/apps\/[a-z0-9-]{1,100}\/installations\/new(\?[^\s#@\\]*)?$/;
+
 export function safeInstallUrl(v: unknown): string | null {
   const s = str(v);
-  return s && s.startsWith(INSTALL_URL_PREFIX) && s.length <= 2048 && !/[\s@\\]/.test(s) ? s : null;
+  return s && s.length <= 2048 && INSTALL_URL.test(s) ? s : null;
 }
 
 export function normalizeGithubStatus(raw: unknown): GithubAppStatus {

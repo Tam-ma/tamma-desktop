@@ -1265,7 +1265,7 @@ fn device_label(label: &Option<String>) -> Result<Option<String>, CommandError> 
 
 /// Response keys that must never reach the WebView from a `brain.*` method. tammad never
 /// sends them; the host strips them anyway (defence in depth).
-const BRAIN_SECRET_KEYS: [&str; 3] = ["device_code", "seat_jwt", "refresh_token"];
+const BRAIN_SECRET_KEYS: [&str; 4] = ["device_code", "seat_jwt", "refresh_token", "ticket"];
 
 fn scrub_brain_secrets(method: &str, mut v: Value) -> Value {
     fn walk(v: &mut Value) {
@@ -3867,6 +3867,7 @@ mod tests {
             "status": "completed",
             "device_code": "dc",
             "nested": {"seat_jwt": "s", "keep": 1, "list": [{"refresh_token": "r", "ok": true}]},
+            "ticket": "t",
         });
         let out = scrub_brain_secrets("brain.login.status", v.clone());
         assert_eq!(

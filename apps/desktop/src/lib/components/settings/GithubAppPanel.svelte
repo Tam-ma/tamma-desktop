@@ -8,6 +8,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { ago, normalizeGithubStatus, updatesLabel, type GithubAppStatus } from "../../brain/github-app";
+  import { tammaAi } from "../../brain/brain.svelte";
   import { openExternal } from "../../shell/open-external";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -15,8 +16,10 @@
   interface Props {
     /** Interval between status checks while connecting (tests shorten it). */
     pollMs?: number;
+    /** Delay before looking again after "Check again" (tests shorten it). */
+    recheckMs?: number;
   }
-  let { pollMs = 1500 }: Props = $props();
+  let { pollMs = 1500, recheckMs = 2000 }: Props = $props();
 
   let status = $state<GithubAppStatus | null>(null);
   let loadError = $state<string | null>(null);
@@ -85,6 +88,15 @@
     if (status?.connected) code = "";
   }
 
+  /** "Check again": the bindings are re-checked in the background, so look again shortly. */
+  async function checkAgain(): Promise<void> {
+    await act({ op: "brain_github_sync" });
+    for (const delay of [recheckMs, recheckMs * 2]) {
+      await new Promise((r) => setTimeout(r, delay));
+      await call({ op: "brain_github_status" });
+    }
+  }
+
   async function disconnect(): Promise<void> {
     confirmingDisconnect = false;
     await act({ op: "brain_github_disconnect" });
@@ -97,6 +109,16 @@
     return () => {
       if (timer !== null) clearTimeout(timer);
     };
+  });
+
+  // Signing in or out of Tamma AI (or turning it off) resets GitHub updates: look again.
+  let seenAccount: string | null | undefined;
+  $effect(() => {
+    const account = tammaAi.status ? `${tammaAi.status.signedIn}:${tammaAi.status.enabled}:${tammaAi.status.email ?? ""}` : null;
+    untrack(() => {
+      if (seenAccount !== undefined && account !== seenAccount) void call({ op: "brain_github_status" });
+      seenAccount = account;
+    });
   });
 </script>
 
@@ -132,6 +154,9 @@
 
     {#if connecting && connect}
       <div class="flex flex-col gap-2 rounded-md border border-line p-3" data-testid="github-app-connecting" aria-live="polite">
+        {#if connect.message && connect.status === "waiting"}
+          <p class="text-warn" role="status" data-testid="github-app-connect-note">{connect.message}</p>
+        {/if}
         {#if connect.status === "confirming"}
           <p class="font-medium">Finishing up…</p>
         {:else if connect.needsCode}
@@ -223,7 +248,7 @@
         </div>
       {:else}
         <div class="flex flex-wrap gap-2">
-          <button type="button" class="btn btn-sm" disabled={busy} onclick={() => act({ op: "brain_github_sync" })} data-testid="github-app-sync"><Icon name="refresh" size={13} />Check again</button>
+          <button type="button" class="btn btn-sm" disabled={busy} onclick={checkAgain} data-testid="github-app-sync"><Icon name="refresh" size={13} />Check again</button>
           <button type="button" class="btn btn-sm" disabled={busy} onclick={() => (confirmingDisconnect = true)} data-testid="github-app-disconnect"><Icon name="power" size={13} />Disconnect</button>
         </div>
       {/if}

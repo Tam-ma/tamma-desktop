@@ -58,15 +58,31 @@ fn invalid(message: &str) -> PortError {
     }
 }
 
-/// `owner/name` from a GitHub remote URL (the first one when git lists several).
+/// `owner/name` from a github.com remote URL (the first one when git lists several):
+/// `https://[user@]github.com/o/r`, `[user@]github.com:o/r` (scp form) and
+/// `ssh://[user@]github.com[:port]/o/r`, with the host in any case.
 pub(crate) fn github_slug(origin: &str) -> Option<String> {
     let origin = origin.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let rest = origin
-        .strip_prefix("https://github.com/")
-        .or_else(|| origin.strip_prefix("git@github.com:"))
-        .or_else(|| origin.strip_prefix("ssh://git@github.com/"))?;
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let slug = rest.strip_suffix(".git").unwrap_or(rest);
+    let (authority, path) = if let Some(rest) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("ssh://"))
+        .or_else(|| origin.strip_prefix("git+ssh://"))
+    {
+        rest.split_once('/')?
+    } else if !origin.contains("://") {
+        // scp form: `[user@]host:owner/name`.
+        origin.split_once(':')?
+    } else {
+        return None;
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.split_once(':').map_or(host, |(h, _)| h);
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let slug = path.strip_suffix(".git").unwrap_or(path);
     let mut parts = slug.split('/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty() => Some(slug.to_owned()),
@@ -432,6 +448,13 @@ mod tests {
                 "\nhttps://github.com/acme/app.git\nhttps://github.com/mirror/app.git\n",
                 Some("acme/app"),
             ),
+            ("https://user@GitHub.com/acme/app.git", Some("acme/app")),
+            ("alice@github.com:acme/app.git", Some("acme/app")),
+            ("ssh://git@github.com:22/acme/app.git", Some("acme/app")),
+            ("git+ssh://git@GITHUB.COM/acme/app", Some("acme/app")),
+            ("https://github.com.evil.example/acme/app", None),
+            ("http://github.com/acme/app", None),
+            ("ssh://git@gitlab.com/acme/app", None),
             ("https://gitlab.com/acme/app.git", None),
             ("https://github.com/acme", None),
             ("", None),

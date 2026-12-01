@@ -635,7 +635,7 @@ async fn with_tamma_ai_off_nothing_is_sent_and_signing_out_forgets_github() {
     fx.connect(&app, &[1001]).await;
     app.sync_bindings().await.unwrap();
     assert_eq!(fx.mock.github_bindings(), vec![(77, 1001)]);
-    fx.brain.store().gh_set_cursor("12").unwrap();
+    fx.brain.store().gh_unchecked().set_cursor("12").unwrap();
 
     // Tamma AI switched off: a typed code and Disconnect stay on this computer.
     fx.brain
@@ -665,10 +665,153 @@ async fn with_tamma_ai_off_nothing_is_sent_and_signing_out_forgets_github() {
         })
         .unwrap();
     fx.connect(&app, &[1001]).await;
-    fx.brain.store().gh_set_cursor("40").unwrap();
+    fx.brain.store().gh_unchecked().set_cursor("40").unwrap();
     fx.brain.logout().await.unwrap();
     let st = fx.brain.store().gh_state().unwrap();
     assert_eq!(st.installation_id, None);
     assert_eq!(st.cursor, "0");
     assert!(fx.brain.store().gh_bindings().unwrap().is_empty());
+}
+
+fn seat_for(sub: &str) -> String {
+    let claims = tamma_brain_client::device::b64e(
+        json!({"sub": sub, "seat_tier": "pro", "nonce": uuid::Uuid::new_v4().to_string()})
+            .to_string()
+            .as_bytes(),
+    );
+    ["h.", claims.as_str(), ".s"].concat()
+}
+
+#[tokio::test]
+async fn a_late_answer_after_a_reset_writes_nothing_and_the_held_request_stops() {
+    let fx = fx().await;
+    fx.host.add("p-a", PROJECT_A, REPO_A, 1001);
+    // Held requests as long as in production.
+    let mut cfg = fast();
+    cfg.long_wait_s = 50;
+    let app = fx.app(cfg);
+    fx.connect(&app, &[1001]).await;
+
+    // An answer that was in flight when the state was reset is dropped.
+    let stale = fx.brain.store().gh_epoch();
+    app.reset().unwrap();
+    fx.connect(&app, &[1001]).await;
+    let late = tamma_brain_client::github::EventsResponse {
+        events: vec![serde_json::from_value(event("issues", "opened", 1001, 9)).unwrap()],
+        cursor: "50".into(),
+        gap: false,
+    };
+    app.handle_events(late, stale).await.unwrap();
+    let st = fx.brain.store().gh_state().unwrap();
+    assert_eq!(st.cursor, "0");
+    assert!(st.last_event_at_ms.is_none());
+    assert!(fx.host.delivered().is_empty());
+
+    // A held request is cancelled by the reset: an event queued just after it is not taken.
+    app.start();
+    eventually("bound", || fx.mock.github_bindings().len() == 1).await;
+    // No events were requested before the loop started, so one ack means a request is held.
+    eventually("request held", || !fx.mock.github_acks().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fx.brain
+        .configure(ConfigureParams {
+            tamma_ai_enabled: Some(false),
+            brain_url: None,
+        })
+        .unwrap();
+    fx.mock.github_push(event("issues", "opened", 1001, 10));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        fx.host.delivered().is_empty(),
+        "the held request was dropped"
+    );
+    assert_eq!(fx.mock.github_queue_len(), 1, "nothing was acknowledged");
+    let s = app.status().unwrap();
+    assert_eq!(s["connected"], false);
+    assert_eq!(s["updates"], "off");
+    app.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn signing_in_as_another_seat_clears_github_state_and_the_same_seat_keeps_it() {
+    let fx = fx().await;
+    let set = |seat: String| {
+        let brain = fx.brain.clone();
+        async move {
+            brain
+                .set_session(serde_json::from_value(json!({"seat_jwt": seat})).unwrap())
+                .await
+                .unwrap();
+        }
+    };
+    let w = fx.brain.store().gh_unchecked();
+    // The fixture's seat names no account: switching to one that does counts as a change.
+    w.set_installation(Some(77), 1).unwrap();
+    w.set_cursor("9").unwrap();
+    set(seat_for("account-a")).await;
+    assert_eq!(fx.brain.store().gh_state().unwrap().installation_id, None);
+
+    // The same account signing in again keeps its connection and cursor.
+    w.set_installation(Some(77), 1).unwrap();
+    w.set_cursor("9").unwrap();
+    set(seat_for("account-a")).await;
+    let st = fx.brain.store().gh_state().unwrap();
+    assert_eq!(st.installation_id, Some(77));
+    assert_eq!(st.cursor, "9");
+
+    // Another account: everything of the previous seat is forgotten.
+    set(seat_for("account-b")).await;
+    let st = fx.brain.store().gh_state().unwrap();
+    assert_eq!(st.installation_id, None);
+    assert_eq!(st.cursor, "0");
+
+    // Pointing Tamma at another gateway forgets it too.
+    w.set_installation(Some(77), 1).unwrap();
+    fx.brain
+        .configure(ConfigureParams {
+            tamma_ai_enabled: None,
+            brain_url: Some("http://127.0.0.1:9".into()),
+        })
+        .unwrap();
+    assert_eq!(fx.brain.store().gh_state().unwrap().installation_id, None);
+}
+
+#[tokio::test]
+async fn a_mistyped_code_is_explained_while_the_browser_attempt_keeps_waiting() {
+    let fx = fx().await;
+    let app = fx.app(fast());
+    let v = app.connect_start().await.unwrap();
+    assert_eq!(v["status"], "waiting");
+    let v = app.connect_code("ABCDE-FGHJU").await.unwrap();
+    assert_eq!(v["status"], "waiting");
+    assert!(v["message"]
+        .as_str()
+        .unwrap()
+        .contains("ten letters and numbers"));
+    // The status answer shows it too, not an unchanged "waiting".
+    let s = app.status().unwrap();
+    assert!(s["connect"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("ten letters"));
+    // A code the gateway doesn't know: still waiting, with the reason.
+    let v = app.connect_code("ZZZZZ-99999").await.unwrap();
+    assert_eq!(v["status"], "waiting");
+    assert!(v["message"]
+        .as_str()
+        .unwrap()
+        .contains("expired or was already used"));
+    // A stray ticket on the loopback port doesn't end the attempt either.
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    let page = reqwest::get(format!(
+        "http://127.0.0.1:{port}/github/linked?ticket=YYYYY-88888"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(app.status().unwrap()["connect"]["status"], "waiting");
+    // The right one connects (typing O for 0 is fine, as on the gateway).
+    let ticket = fx.mock.github_ticket(77, &[]);
+    let v = app.connect_code(&ticket.replace('0', "o")).await.unwrap();
+    assert_eq!(v["status"], "connected", "{v}");
 }

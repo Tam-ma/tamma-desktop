@@ -152,21 +152,28 @@ pub struct ConfirmInstallationResponse {
     pub repo_ids: Vec<u64>,
 }
 
-/// Normalizes a confirmation ticket typed or received as `XXXXX-XXXXX` (case, spaces and
-/// dashes ignored). Anything else is refused before it is sent.
+/// The gateway's ticket alphabet (Crockford base32: no `I`, `L`, `O` or `U`).
+pub const TICKET_ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Normalizes a confirmation ticket exactly as the gateway does: case, dashes and spaces are
+/// ignored and `O`, `I`, `L` read as `0`, `1`, `1`; the result must be 10 characters of the
+/// alphabet. Anything else is refused before it is sent.
 pub fn normalize_ticket(raw: &str) -> Option<String> {
     if raw.len() > 64 {
         return None;
     }
-    let chars: Vec<char> = raw
+    let s: String = raw
         .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '\t'))
-        .map(|c| c.to_ascii_uppercase())
+        .filter(|c| !matches!(c, '-' | ' '))
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        })
         .collect();
-    if chars.len() != 10 || !chars.iter().all(char::is_ascii_alphanumeric) {
+    if s.len() != 10 || !s.chars().all(|c| TICKET_ALPHABET.contains(c)) {
         return None;
     }
-    let s: String = chars.into_iter().collect();
     Some(format!("{}-{}", &s[..5], &s[5..]))
 }
 
@@ -178,11 +185,46 @@ pub fn parse_cursor(raw: &str) -> Option<u64> {
     raw.parse().ok()
 }
 
-/// The install link must open GitHub's install page for an app, nothing else.
+/// The install link must open GitHub's install page for an app, nothing else:
+/// `https://github.com/apps/<slug>/installations/new[?query]`, no port, credentials,
+/// fragment or dot segments.
 pub fn valid_install_url(raw: &str) -> bool {
-    raw.len() <= 2048
-        && raw.starts_with(INSTALL_URL_PREFIX)
-        && !raw.contains(['\\', ' ', '\n', '\r', '@'])
+    if raw.len() > 2048
+        || !raw.starts_with(INSTALL_URL_PREFIX)
+        || raw.contains(['\\', ' ', '\n', '\r', '@'])
+    {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let raw_path = raw[INSTALL_URL_PREFIX.len() - "/apps/".len()..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    if raw_path
+        .split('/')
+        .any(|seg| seg == ".." || seg == "." || seg.contains('%'))
+    {
+        return false;
+    }
+    let segs: Vec<&str> = url.path().trim_start_matches('/').split('/').collect();
+    matches!(
+        segs.as_slice(),
+        ["apps", slug, "installations", "new"]
+            if !slug.is_empty()
+                && slug.len() <= 100
+                && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    )
 }
 
 impl RemoteWorkflowBrain {
@@ -319,12 +361,24 @@ mod tests {
             normalize_ticket("abcde12345").as_deref(),
             Some("ABCDE-12345")
         );
+        // Read like the gateway: O, I and L are 0, 1 and 1.
+        assert_eq!(
+            normalize_ticket("abcde-fghjo").as_deref(),
+            Some("ABCDE-FGHJ0")
+        );
+        assert_eq!(
+            normalize_ticket("IL000-00000").as_deref(),
+            Some("11000-00000")
+        );
         for bad in [
             "",
             "ABCDE-1234",
             "ABCDE-123456",
             "ABCDE-1234!",
             "ÄBCDE-12345",
+            // U is not in the alphabet; tabs are not ignored by the gateway.
+            "ABCDE-FGHJU",
+            "ABCDE\t12345",
         ] {
             assert!(normalize_ticket(bad).is_none(), "{bad}");
         }
@@ -351,6 +405,14 @@ mod tests {
             "https://evil.example/https://github.com/apps/x",
             "https://github.com/apps/x@evil.example",
             "https://github.com/login",
+            "https://github.com/apps/x",
+            "https://github.com/apps/x/installations/new/extra",
+            "https://github.com/apps/../login/installations/new",
+            "https://github.com/apps/x/../y/installations/new",
+            "https://github.com/apps/x/installations/new#frag",
+            "https://github.com:8443/apps/x/installations/new",
+            "https://github.com/apps/X%2F/installations/new",
+            "https://github.com/apps/Upper/installations/new",
         ] {
             assert!(!valid_install_url(bad), "{bad}");
         }

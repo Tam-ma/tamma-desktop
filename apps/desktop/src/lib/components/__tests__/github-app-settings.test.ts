@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ago } from "../../brain/github-app";
+import { tammaAi } from "../../brain/brain.svelte";
+import { ago, safeInstallUrl } from "../../brain/github-app";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { daemon } from "../../stores/daemon.svelte";
 import GithubAppPanel from "../settings/GithubAppPanel.svelte";
@@ -53,6 +54,7 @@ function serve(script: Partial<Record<DaemonOp["op"], unknown[]>>) {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  tammaAi.status = null;
 });
 
 function expectPlainWords(el: HTMLElement): void {
@@ -172,11 +174,49 @@ describe("Settings → GitHub updates", () => {
     expect(await screen.findByTestId("github-app-error")).toHaveTextContent("Couldn't check GitHub updates.");
   });
 
+  it("says why a typed code was refused while the attempt keeps waiting", async () => {
+    const waiting = { ...off, connect: { connect_id: "ghc-6", status: "waiting", install_url: INSTALL, needs_code: true } };
+    const refused = {
+      ...off,
+      connect: { ...waiting.connect, message: "That code doesn't look right. It has ten letters and numbers, like ABCDE-12345." },
+    };
+    serve({ brain_github_status: [waiting], brain_github_connect_code: [refused] });
+    render(GithubAppPanel, { props: { pollMs: 5000 } });
+    await fireEvent.input(await screen.findByTestId("github-app-code"), { target: { value: "ABCDE-FGHJU" } });
+    await fireEvent.submit(screen.getByTestId("github-app-code-form"));
+    expect(await screen.findByTestId("github-app-connect-note")).toHaveTextContent("doesn't look right");
+    expect(screen.getByTestId("github-app-code-form")).toBeInTheDocument();
+  });
+
+  it("looks again shortly after Check again, and after a Tamma AI sign-in change", async () => {
+    const { ops } = serve({ brain_github_status: [connected()], brain_github_sync: [connected()] });
+    render(GithubAppPanel, { props: { recheckMs: 10 } });
+    await fireEvent.click(await screen.findByTestId("github-app-sync"));
+    await vi.waitFor(() => expect(ops.filter((o) => o.op === "brain_github_status").length).toBeGreaterThanOrEqual(3));
+    const before = ops.filter((o) => o.op === "brain_github_status").length;
+    tammaAi.status = { ...(tammaAi.status ?? ({} as NonNullable<typeof tammaAi.status>)), signedIn: false, enabled: true, email: null };
+    await vi.waitFor(() => expect(ops.filter((o) => o.op === "brain_github_status").length).toBeGreaterThan(before));
+  });
+
   it("describes times plainly", () => {
     const now = 1_000_000_000;
     expect(ago(now - 10_000, now)).toBe("just now");
     expect(ago(now - 60_000, now)).toBe("1 minute ago");
     expect(ago(now - 3 * 3_600_000, now)).toBe("3 hours ago");
     expect(ago(now - 2 * 86_400_000, now)).toBe("2 days ago");
+  });
+
+  it("opens only GitHub's install page", () => {
+    expect(safeInstallUrl(INSTALL)).toBe(INSTALL);
+    for (const bad of [
+      "https://github.com/apps/x",
+      "https://github.com/apps/../login/installations/new",
+      "https://github.com/apps/x/installations/new#frag",
+      "https://github.com.evil.example/apps/x/installations/new",
+      "https://github.com/apps/x/installations/new/extra",
+      "https://user@github.com/apps/x/installations/new",
+    ]) {
+      expect(safeInstallUrl(bad)).toBeNull();
+    }
   });
 });

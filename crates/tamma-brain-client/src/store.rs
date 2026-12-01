@@ -150,9 +150,21 @@ pub struct RunUpdate<'a> {
     pub last_error_code: Option<&'a str>,
 }
 
-#[derive(Debug)]
+/// Called after the GitHub App state was reset (see [`BrainStore::gh_reset`]).
+pub type GhResetHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 pub struct BrainStore {
     conn: Mutex<Connection>,
+    /// Bumped by every GitHub App reset, under the connection lock. Writes carry the epoch they
+    /// started in and are dropped once it has moved on.
+    pub(crate) gh_epoch: std::sync::atomic::AtomicU64,
+    pub(crate) gh_hooks: Mutex<Vec<GhResetHook>>,
+}
+
+impl std::fmt::Debug for BrainStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrainStore").finish_non_exhaustive()
+    }
 }
 
 fn now() -> String {
@@ -184,6 +196,8 @@ impl BrainStore {
         )?;
         Ok(BrainStore {
             conn: Mutex::new(conn),
+            gh_epoch: std::sync::atomic::AtomicU64::new(0),
+            gh_hooks: Mutex::new(Vec::new()),
         })
     }
 

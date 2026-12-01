@@ -426,20 +426,20 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     }
     server_state.brain = open_brain(&config, &server_state).await;
     if let Some(brain) = &server_state.brain {
-        let host = crate::github_host::DaemonGithubHost {
-            threads: server_state
+        let host = crate::github_host::DaemonGithubHost::new(
+            server_state
                 .threads
                 .as_ref()
                 .map(Arc::downgrade)
                 .unwrap_or_default(),
-            workflows: server_state
+            server_state
                 .workflows
                 .as_ref()
                 .map(Arc::downgrade)
                 .unwrap_or_default(),
-            connectors: forge_connectors.clone(),
-            workspace: server_state.workspace.clone(),
-        };
+            forge_connectors.clone(),
+            server_state.workspace.clone(),
+        );
         server_state.github = Some(tamma_brain_client::GithubApp::new(
             brain.clone(),
             Arc::new(host),

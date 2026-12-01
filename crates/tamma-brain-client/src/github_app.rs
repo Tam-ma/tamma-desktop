@@ -113,6 +113,19 @@ pub enum ConnectStatus {
     Failed,
 }
 
+impl ConnectStatus {
+    /// Connected, cancelled, expired or failed: the attempt is over.
+    pub fn is_final(self) -> bool {
+        !matches!(self, ConnectStatus::Waiting | ConnectStatus::Confirming)
+    }
+}
+
+/// Whether a refused confirmation was about the code itself (mistyped, used, or another
+/// account's): the attempt keeps waiting for the right one.
+fn code_refused(message: &str) -> bool {
+    [copy::CODE_SHAPE, copy::CODE_USED, copy::CODE_OTHER].contains(&message)
+}
+
 /// A connect attempt as the app sees it (never the ticket).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConnectView {
@@ -190,6 +203,53 @@ impl BrainStore {
             .map(|_| ())
     }
 
+    /// The current GitHub App epoch (see [`Self::gh_reset`]).
+    pub fn gh_epoch(&self) -> u64 {
+        self.gh_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Writes applied only while `epoch` is current.
+    pub fn gh_at(&self, epoch: u64) -> GhWriter<'_> {
+        GhWriter {
+            store: self,
+            epoch: Some(epoch),
+        }
+    }
+
+    /// Writes applied whatever the epoch (tests and local maintenance only).
+    pub fn gh_unchecked(&self) -> GhWriter<'_> {
+        GhWriter {
+            store: self,
+            epoch: None,
+        }
+    }
+
+    /// Runs after every reset (the GitHub App cancels its requests and connect attempt).
+    pub fn gh_on_reset(&self, hook: crate::store::GhResetHook) {
+        if let Ok(mut h) = self.gh_hooks.lock() {
+            h.push(hook);
+        }
+    }
+
+    /// Forgets everything about the GitHub App on this computer and moves the epoch on, so a
+    /// request still in flight can no longer write the old seat's cursor, installation or
+    /// bindings back. Called on sign-out, seat or URL changes, revocation, Tamma AI off and
+    /// Disconnect.
+    pub fn gh_reset(&self) -> BrainResult<()> {
+        {
+            let c = self.lock()?;
+            self.gh_epoch.fetch_add(1, Ordering::SeqCst);
+            c.execute("DELETE FROM github_bindings", [])?;
+            c.execute("DELETE FROM github_app", [])?;
+        }
+        let hooks: Vec<crate::store::GhResetHook> =
+            self.gh_hooks.lock().map(|h| h.clone()).unwrap_or_default();
+        for hook in hooks {
+            hook();
+        }
+        Ok(())
+    }
+
     pub fn gh_state(&self) -> BrainResult<GhState> {
         let c = self.lock()?;
         Self::gh_ensure(&c)?;
@@ -208,57 +268,6 @@ impl BrainStore {
                 })
             },
         )?)
-    }
-
-    fn gh_update(&self, sql: &str, p: impl rusqlite::Params) -> BrainResult<()> {
-        let c = self.lock()?;
-        Self::gh_ensure(&c)?;
-        c.execute(sql, p)?;
-        Ok(())
-    }
-
-    pub fn gh_set_installation(&self, installation_id: Option<u64>, at_ms: u64) -> BrainResult<()> {
-        self.gh_update(
-            "UPDATE github_app SET installation_id = ?1,
-                connected_at_ms = CASE WHEN ?1 IS NULL THEN NULL ELSE ?2 END WHERE id = 1",
-            params![installation_id.map(to_i64), to_i64(at_ms)],
-        )
-    }
-
-    /// Stores the cursor only if it moves forward (cursors compare as integers).
-    pub fn gh_set_cursor(&self, cursor: &str) -> BrainResult<()> {
-        let Some(next) = parse_cursor(cursor) else {
-            return Ok(());
-        };
-        let current = parse_cursor(&self.gh_state()?.cursor).unwrap_or(0);
-        if next >= current {
-            self.gh_update(
-                "UPDATE github_app SET cursor = ?1 WHERE id = 1",
-                params![next.to_string()],
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn gh_set_last_event(&self, at_ms: u64) -> BrainResult<()> {
-        self.gh_update(
-            "UPDATE github_app SET last_event_at_ms = ?1 WHERE id = 1",
-            params![to_i64(at_ms)],
-        )
-    }
-
-    pub fn gh_set_last_sync(&self, at_ms: u64) -> BrainResult<()> {
-        self.gh_update(
-            "UPDATE github_app SET last_sync_at_ms = ?1 WHERE id = 1",
-            params![to_i64(at_ms)],
-        )
-    }
-
-    pub fn gh_set_problem(&self, problem: Option<&str>) -> BrainResult<()> {
-        self.gh_update(
-            "UPDATE github_app SET problem = ?1 WHERE id = 1",
-            params![problem],
-        )
     }
 
     pub fn gh_bindings(&self) -> BrainResult<Vec<GhBinding>> {
@@ -290,43 +299,7 @@ impl BrainStore {
             .find(|b| b.project_id == project_id))
     }
 
-    pub fn gh_put_binding(&self, b: &GhBinding) -> BrainResult<()> {
-        self.lock()?.execute(
-            "INSERT INTO github_bindings
-                (project_id, project_name, repo, repo_id, installation_id, bound_at_ms, problem)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(project_id) DO UPDATE SET project_name = ?2, repo = ?3, repo_id = ?4,
-                installation_id = ?5, bound_at_ms = ?6, problem = ?7",
-            params![
-                b.project_id,
-                b.project_name,
-                b.repo,
-                b.repo_id.map(to_i64),
-                b.installation_id.map(to_i64),
-                b.bound_at_ms.map(to_i64),
-                b.problem
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn gh_delete_binding(&self, project_id: &str) -> BrainResult<()> {
-        self.lock()?.execute(
-            "DELETE FROM github_bindings WHERE project_id = ?1",
-            [project_id],
-        )?;
-        Ok(())
-    }
-
-    /// Forgets everything about the GitHub App on this computer.
-    pub fn gh_forget(&self) -> BrainResult<()> {
-        let c = self.lock()?;
-        c.execute("DELETE FROM github_bindings", [])?;
-        c.execute("DELETE FROM github_app", [])?;
-        Ok(())
-    }
-
-    /// Whether a binding row exists for this project (used by tests and status).
+    /// Whether a binding row exists for this project.
     pub fn gh_has_binding(&self, project_id: &str) -> BrainResult<bool> {
         Ok(self
             .lock()?
@@ -338,6 +311,163 @@ impl BrainStore {
             .optional()?
             .is_some())
     }
+}
+
+/// Writes to the GitHub App state. With an epoch, each write is applied only while that epoch
+/// is still current (checked under the connection lock), so nothing that started before a
+/// reset can bring old state back. Returns whether the write was applied.
+#[derive(Debug, Clone, Copy)]
+pub struct GhWriter<'a> {
+    store: &'a BrainStore,
+    epoch: Option<u64>,
+}
+
+impl GhWriter<'_> {
+    fn exec(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<()>,
+    ) -> BrainResult<bool> {
+        let c = self.store.lock()?;
+        if self.epoch.is_some_and(|e| e != self.store.gh_epoch()) {
+            return Ok(false);
+        }
+        BrainStore::gh_ensure(&c)?;
+        f(&c)?;
+        Ok(true)
+    }
+
+    pub fn set_installation(&self, installation_id: Option<u64>, at_ms: u64) -> BrainResult<bool> {
+        self.exec(|c| {
+            c.execute(
+                "UPDATE github_app SET installation_id = ?1,
+                    connected_at_ms = CASE WHEN ?1 IS NULL THEN NULL ELSE ?2 END WHERE id = 1",
+                params![installation_id.map(to_i64), to_i64(at_ms)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Stores the cursor only if it moves forward (cursors compare as integers).
+    pub fn set_cursor(&self, cursor: &str) -> BrainResult<bool> {
+        let Some(next) = parse_cursor(cursor) else {
+            return Ok(false);
+        };
+        self.exec(|c| {
+            let current: String =
+                c.query_row("SELECT cursor FROM github_app WHERE id = 1", [], |r| {
+                    r.get(0)
+                })?;
+            if next >= parse_cursor(&current).unwrap_or(0) {
+                c.execute(
+                    "UPDATE github_app SET cursor = ?1 WHERE id = 1",
+                    params![next.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_last_event(&self, at_ms: u64) -> BrainResult<bool> {
+        self.exec(|c| {
+            c.execute(
+                "UPDATE github_app SET last_event_at_ms = ?1 WHERE id = 1",
+                params![to_i64(at_ms)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn set_last_sync(&self, at_ms: u64) -> BrainResult<bool> {
+        self.exec(|c| {
+            c.execute(
+                "UPDATE github_app SET last_sync_at_ms = ?1 WHERE id = 1",
+                params![to_i64(at_ms)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn set_problem(&self, problem: Option<&str>) -> BrainResult<bool> {
+        self.exec(|c| {
+            c.execute(
+                "UPDATE github_app SET problem = ?1 WHERE id = 1",
+                params![problem],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn put_binding(&self, b: &GhBinding) -> BrainResult<bool> {
+        self.exec(|c| {
+            c.execute(
+                "INSERT INTO github_bindings
+                    (project_id, project_name, repo, repo_id, installation_id, bound_at_ms, problem)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(project_id) DO UPDATE SET project_name = ?2, repo = ?3, repo_id = ?4,
+                    installation_id = ?5, bound_at_ms = ?6, problem = ?7",
+                params![
+                    b.project_id,
+                    b.project_name,
+                    b.repo,
+                    b.repo_id.map(to_i64),
+                    b.installation_id.map(to_i64),
+                    b.bound_at_ms.map(to_i64),
+                    b.problem
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn delete_binding(&self, project_id: &str) -> BrainResult<bool> {
+        self.exec(|c| {
+            c.execute(
+                "DELETE FROM github_bindings WHERE project_id = ?1",
+                [project_id],
+            )
+            .map(|_| ())
+        })
+    }
+}
+
+/// Whether a new seat value continues the same seat at the same gateway as `prev` (a refresh
+/// or a repeated sign-in). Anything else — no previous session, another gateway, another
+/// account, or a seat whose account can't be read — counts as a change, and the GitHub App
+/// state of the previous seat is reset.
+pub(crate) fn same_seat(
+    prev: Option<&crate::device::SeatSession>,
+    origin: &str,
+    seat: &str,
+) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    if prev.brain_origin != origin {
+        return false;
+    }
+    match (
+        crate::device::unverified_seat_subject(&prev.seat_jwt),
+        crate::device::unverified_seat_subject(seat),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether a refreshed seat value clearly belongs to another seat: another gateway, or both
+/// values name an account and they differ. A refresh whose account can't be read keeps the
+/// state (it is the same session being renewed).
+pub(crate) fn other_seat(prev: &crate::device::SeatSession, origin: &str, seat: &str) -> bool {
+    if prev.brain_origin != origin {
+        return true;
+    }
+    matches!(
+        (
+            crate::device::unverified_seat_subject(&prev.seat_jwt),
+            crate::device::unverified_seat_subject(seat),
+        ),
+        (Some(a), Some(b)) if a != b
+    )
 }
 
 // ── plain-English messages ──────────────────────────────────────────────────────────────────
@@ -392,7 +522,7 @@ fn plain(e: &BrainClientError) -> &'static str {
 
 fn confirm_message(e: &BrainClientError) -> &'static str {
     match (e, e.http_status()) {
-        (BrainClientError::Invalid(_), _) => copy::CODE_SHAPE,
+        (BrainClientError::Invalid(_), _) | (_, Some(400)) => copy::CODE_SHAPE,
         (_, Some(404)) | (_, Some(410)) => copy::CODE_USED,
         (_, Some(403)) if e.stable_code() != ENTITLEMENT_REQUIRED => copy::CODE_OTHER,
         _ => plain(e),
@@ -429,23 +559,56 @@ impl GithubApp {
         host: Arc<dyn GithubHost>,
         cfg: GithubAppConfig,
     ) -> Arc<Self> {
-        Arc::new(GithubApp {
-            brain,
-            host,
-            cfg,
-            wake: Notify::new(),
-            connect: Mutex::new(None),
-            live: Mutex::new(Live {
-                mode: Mode::Off,
-                problem: None,
-            }),
-            poll_gen: Mutex::new(CancellationToken::new()),
-            projects_dirty: AtomicBool::new(true),
-            reconcile_due: AtomicBool::new(true),
-            shutdown: CancellationToken::new(),
-            tasks: tokio_util::task::TaskTracker::new(),
-            sync_lock: tokio::sync::Mutex::new(()),
-        })
+        let app = Arc::new_cyclic(|weak: &std::sync::Weak<GithubApp>| {
+            let weak = weak.clone();
+            brain.store().gh_on_reset(Arc::new(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.after_reset();
+                }
+            }));
+            GithubApp {
+                brain,
+                host,
+                cfg,
+                wake: Notify::new(),
+                connect: Mutex::new(None),
+                live: Mutex::new(Live {
+                    mode: Mode::Off,
+                    problem: None,
+                }),
+                poll_gen: Mutex::new(CancellationToken::new()),
+                projects_dirty: AtomicBool::new(true),
+                reconcile_due: AtomicBool::new(true),
+                shutdown: CancellationToken::new(),
+                tasks: tokio_util::task::TaskTracker::new(),
+                sync_lock: tokio::sync::Mutex::new(()),
+            }
+        });
+        app
+    }
+
+    /// Forgets the GitHub App state for this computer (see [`BrainStore::gh_reset`]); the
+    /// held request and any connect attempt stop at once.
+    pub fn reset(&self) -> BrainResult<()> {
+        self.store().gh_reset()
+    }
+
+    /// Runs after any reset, wherever it came from (sign-out, seat or URL change, revocation,
+    /// Tamma AI off, Disconnect): cancels the held request and a pending connect attempt.
+    fn after_reset(&self) {
+        if let Ok(mut g) = self.poll_gen.lock() {
+            g.cancel();
+            *g = CancellationToken::new();
+        }
+        if let Ok(mut g) = self.connect.lock() {
+            if let Some(e) = g.take() {
+                e.cancel.cancel();
+            }
+        }
+        self.set_live(Mode::Off, None);
+        self.reconcile_due.store(true, Ordering::SeqCst);
+        self.projects_dirty.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
     }
 
     fn store(&self) -> &Arc<BrainStore> {
@@ -495,9 +658,13 @@ impl GithubApp {
     fn update_connect(&self, connect_id: &str, status: ConnectStatus, message: Option<&str>) {
         if let Ok(mut g) = self.connect.lock() {
             if let Some(e) = g.as_mut().filter(|e| e.view.connect_id == connect_id) {
+                // Once an attempt has ended, it stays ended.
+                if e.view.status.is_final() {
+                    return;
+                }
                 e.view.status = status;
                 e.view.message = message.map(str::to_owned);
-                if status != ConnectStatus::Waiting {
+                if status.is_final() {
                     e.view.install_url = None;
                     e.cancel.cancel();
                 }
@@ -592,7 +759,9 @@ impl GithubApp {
         };
         let cancel = self.shutdown.child_token();
         self.put_connect(view.clone(), cancel.clone());
-        let wait = Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
+        // Timed locally (monotonic): a clock that disagrees with the gateway's cannot end the
+        // attempt early or keep it open past the state's own 10 minutes.
+        let wait = self.cfg.connect_timeout;
         let me = self.clone();
         self.tasks.spawn(async move {
             me.await_ticket(listener, connect_id, cancel, wait).await;
@@ -618,10 +787,11 @@ impl GithubApp {
     ) {
         let deadline = tokio::time::sleep(wait);
         tokio::pin!(deadline);
+        let mut accept_errors = 0u32;
         loop {
             let accepted = async {
                 match &listener {
-                    Some(l) => l.accept().await.ok(),
+                    Some(l) => Some(l.accept().await),
                     None => std::future::pending().await,
                 }
             };
@@ -632,27 +802,75 @@ impl GithubApp {
                     return;
                 }
                 conn = accepted => {
-                    let Some((mut stream, _)) = conn else { continue };
+                    let mut stream = match conn {
+                        Some(Ok((stream, _))) => {
+                            accept_errors = 0;
+                            stream
+                        }
+                        Some(Err(_)) | None => {
+                            // No tight loop on a failing listener; after many failures in a
+                            // row the person can still type the code.
+                            accept_errors += 1;
+                            if accept_errors >= 50 {
+                                self.set_needs_code(&connect_id);
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
                     let Some(ticket) = read_ticket(&mut stream).await else {
                         let _ = reply(&mut stream, 404, "Not found", "This page isn't part of Tamma Desktop.").await;
                         continue;
                     };
                     self.update_connect(&connect_id, ConnectStatus::Confirming, None);
-                    let outcome = self.confirm(&ticket).await;
-                    match outcome {
+                    match self.confirm(&ticket).await {
                         Ok(()) => {
                             let _ = reply(&mut stream, 200, "GitHub is connected",
                                 "You can close this tab and go back to Tamma Desktop.").await;
                             self.update_connect(&connect_id, ConnectStatus::Connected, None);
+                            return;
+                        }
+                        // A ticket that doesn't belong to this attempt (stale tab, someone
+                        // else's link) is refused, and the attempt keeps waiting.
+                        Err(message) if code_refused(message) => {
+                            let _ = reply(&mut stream, 200, "Couldn't finish connecting",
+                                "Go back to Tamma Desktop to try again.").await;
+                            self.note_connect(&connect_id, message);
                         }
                         Err(message) => {
                             let _ = reply(&mut stream, 200, "Couldn't finish connecting",
                                 "Go back to Tamma Desktop to try again.").await;
                             self.update_connect(&connect_id, ConnectStatus::Failed, Some(message));
+                            return;
                         }
                     }
-                    return;
                 }
+            }
+        }
+    }
+
+    /// Back to waiting, with a note on why the last code was refused.
+    fn note_connect(&self, connect_id: &str, message: &str) {
+        if let Ok(mut g) = self.connect.lock() {
+            if let Some(e) = g
+                .as_mut()
+                .filter(|e| e.view.connect_id == connect_id && !e.view.status.is_final())
+            {
+                e.view.status = ConnectStatus::Waiting;
+                e.view.message = Some(message.to_owned());
+            }
+        }
+    }
+
+    /// The loopback listener gave up: the person types the code instead.
+    fn set_needs_code(&self, connect_id: &str) {
+        if let Ok(mut g) = self.connect.lock() {
+            if let Some(e) = g
+                .as_mut()
+                .filter(|e| e.view.connect_id == connect_id && !e.view.status.is_final())
+            {
+                e.view.needs_code = true;
             }
         }
     }
@@ -661,16 +879,21 @@ impl GithubApp {
     async fn confirm(&self, ticket: &str) -> Result<(), &'static str> {
         // Tamma AI off, signed out or not set up: nothing is sent.
         self.brain.check_can_run().map_err(|e| plain(&e))?;
+        let epoch = self.store().gh_epoch();
         let client = self.brain.client().map_err(|e| plain(&e))?;
         let resp = client.github_confirm(ticket).await.map_err(|e| {
             tracing::debug!(code = %e.stable_code(), "github install confirmation failed");
             confirm_message(&e)
         })?;
-        let store = self.store();
-        store
-            .gh_set_installation(Some(resp.installation_id), now_ms())
-            .and_then(|()| store.gh_set_problem(None))
+        let w = self.store().gh_at(epoch);
+        let applied = w
+            .set_installation(Some(resp.installation_id), now_ms())
+            .and_then(|a| Ok(a && w.set_problem(None)?))
             .map_err(|_| copy::FAILED)?;
+        if !applied {
+            // Signed out or switched seats while confirming.
+            return Err(copy::FAILED);
+        }
         self.set_live(Mode::Live, None);
         self.reconcile_due.store(true, Ordering::SeqCst);
         self.projects_changed();
@@ -679,36 +902,43 @@ impl GithubApp {
 
     /// `brain.github.connect.code`: the code GitHub's page showed (no loopback listener).
     pub async fn connect_code(&self, code: &str) -> BrainResult<Value> {
-        let connect_id = self
+        let pending = self
             .connect_view()
-            .map(|v| v.connect_id)
-            .unwrap_or_else(|| format!("ghc-{}", uuid::Uuid::new_v4().simple()));
-        let Some(ticket) = normalize_ticket(code) else {
-            return to_json(&ConnectView {
-                connect_id,
-                status: ConnectStatus::Failed,
-                install_url: None,
-                expires_at_ms: None,
-                needs_code: true,
-                message: Some(copy::CODE_SHAPE.into()),
-            });
+            .filter(|v| !v.status.is_final())
+            .map(|v| v.connect_id);
+        // Without a browser attempt to go back to, a refused code ends this one.
+        let standalone = pending.is_none();
+        let connect_id = match pending {
+            Some(id) => id,
+            None => {
+                let id = format!("ghc-{}", uuid::Uuid::new_v4().simple());
+                self.put_connect(
+                    ConnectView {
+                        connect_id: id.clone(),
+                        status: ConnectStatus::Waiting,
+                        install_url: None,
+                        expires_at_ms: None,
+                        needs_code: true,
+                        message: None,
+                    },
+                    CancellationToken::new(),
+                );
+                id
+            }
         };
-        if self.connect_view().is_none() {
-            self.put_connect(
-                ConnectView {
-                    connect_id: connect_id.clone(),
-                    status: ConnectStatus::Confirming,
-                    install_url: None,
-                    expires_at_ms: None,
-                    needs_code: true,
-                    message: None,
-                },
-                CancellationToken::new(),
-            );
-        }
+        let Some(ticket) = normalize_ticket(code) else {
+            // Recorded on the attempt, so status shows why (it keeps waiting for a good code).
+            if standalone {
+                self.update_connect(&connect_id, ConnectStatus::Failed, Some(copy::CODE_SHAPE));
+            } else {
+                self.note_connect(&connect_id, copy::CODE_SHAPE);
+            }
+            return to_json(&self.connect_view());
+        };
         self.update_connect(&connect_id, ConnectStatus::Confirming, None);
         match self.confirm(&ticket).await {
             Ok(()) => self.update_connect(&connect_id, ConnectStatus::Connected, None),
+            Err(m) if code_refused(m) && !standalone => self.note_connect(&connect_id, m),
             Err(m) => self.update_connect(&connect_id, ConnectStatus::Failed, Some(m)),
         }
         to_json(&self.connect_view())
@@ -771,7 +1001,7 @@ impl GithubApp {
                 }
             }
         }
-        self.store().gh_forget()?;
+        self.store().gh_reset()?;
         self.set_live(Mode::Off, None);
         self.wake.notify_one();
         let mut v = self.status()?;
@@ -791,6 +1021,8 @@ impl GithubApp {
     /// gateway could not be reached for some of them).
     pub async fn sync_bindings(&self) -> BrainResult<bool> {
         let _g = self.sync_lock.lock().await;
+        let epoch = self.store().gh_epoch();
+        let w = self.store().gh_at(epoch);
         let st = self.store().gh_state()?;
         let Some(local_inst) = st.installation_id else {
             return Ok(false);
@@ -810,7 +1042,7 @@ impl GithubApp {
             .iter()
             .filter(|b| !wanted.contains(b.project_id.as_str()))
         {
-            self.store().gh_delete_binding(&b.project_id)?;
+            w.delete_binding(&b.project_id)?;
             if let (Some(inst), Some(repo), Some(_)) = (b.installation_id, b.repo_id, b.bound_at_ms)
             {
                 to_unbind.push((inst, repo));
@@ -848,7 +1080,7 @@ impl GithubApp {
                 Ok(id) => id,
                 Err(reason) => {
                     row.problem = Some(reason);
-                    self.store().gh_put_binding(&row)?;
+                    w.put_binding(&row)?;
                     continue;
                 }
             };
@@ -887,7 +1119,7 @@ impl GithubApp {
                 }
                 None => {}
             }
-            self.store().gh_put_binding(&row)?;
+            w.put_binding(&row)?;
         }
 
         for (inst, repo) in to_unbind {
@@ -900,7 +1132,7 @@ impl GithubApp {
                 Err(e) => tracing::debug!(code = %e.stable_code(), "github unbind failed"),
             }
         }
-        self.store().gh_set_last_sync(now_ms())?;
+        w.set_last_sync(now_ms())?;
         Ok(retry_soon)
     }
 
@@ -922,7 +1154,12 @@ impl GithubApp {
                         Ok(r) => r.installation_ids,
                         Err(e) => {
                             tracing::debug!(code = %e.stable_code(), "github installations failed");
-                            Vec::new()
+                            // A refusal means there are none to try; anything else is
+                            // temporary: keep what is bound and try again soon.
+                            match e.http_status() {
+                                Some(400..=499) if e.http_status() != Some(429) => Vec::new(),
+                                _ => return Err((plain(&e), true)),
+                            }
                         }
                     });
                     for id in tenant.iter().flatten() {
@@ -984,6 +1221,7 @@ impl GithubApp {
         let mut timeouts: u32 = 0;
         let mut plain_until: Option<tokio::time::Instant> = None;
         while !self.shutdown.is_cancelled() {
+            let epoch = self.store().gh_epoch();
             let st = match self.store().gh_state() {
                 Ok(s) => s,
                 Err(_) => {
@@ -1051,7 +1289,7 @@ impl GithubApp {
                         },
                         None,
                     );
-                    if let Err(e) = self.handle_events(resp).await {
+                    if let Err(e) = self.handle_events(resp, epoch).await {
                         tracing::debug!(code = %e.stable_code(), "github events not recorded");
                     }
                     if plain_mode {
@@ -1109,7 +1347,12 @@ impl GithubApp {
 
     /// Routes one answer: installation changes first, then each event to the projects bound
     /// to its repositories, then the cursor (acknowledged on the next request).
-    pub async fn handle_events(&self, resp: EventsResponse) -> BrainResult<()> {
+    /// Every write is tied to `epoch`: an answer that arrives after a reset changes nothing.
+    pub async fn handle_events(&self, resp: EventsResponse, epoch: u64) -> BrainResult<()> {
+        let w = self.store().gh_at(epoch);
+        if self.store().gh_epoch() != epoch {
+            return Ok(());
+        }
         let EventsResponse {
             events,
             cursor,
@@ -1119,7 +1362,7 @@ impl GithubApp {
         let mut latest: Option<u64> = None;
         for ev in events {
             latest = Some(latest.unwrap_or(0).max(ev.received_at_ms.max(1)));
-            self.apply_installation_change(&ev)?;
+            self.apply_installation_change(&ev, w)?;
             let bindings = self.store().gh_bindings()?;
             for repo in ev.repo_ids() {
                 for b in bindings.iter().filter(|b| b.repo_id == Some(repo)) {
@@ -1136,14 +1379,14 @@ impl GithubApp {
         if gap {
             self.reconcile_all().await;
         }
-        self.store().gh_set_cursor(&cursor)?;
+        w.set_cursor(&cursor)?;
         if let Some(at) = latest {
-            self.store().gh_set_last_event(at)?;
+            w.set_last_event(at)?;
         }
         Ok(())
     }
 
-    fn apply_installation_change(&self, ev: &GitHubEvent) -> BrainResult<()> {
+    fn apply_installation_change(&self, ev: &GitHubEvent, w: GhWriter<'_>) -> BrainResult<()> {
         let store = self.store();
         match (ev.event.as_str(), ev.action.as_deref()) {
             ("installation", Some(action @ ("deleted" | "suspend"))) => {
@@ -1159,7 +1402,7 @@ impl GithubApp {
                             b.bound_at_ms = None;
                         }
                         b.problem = Some(message.into());
-                        store.gh_put_binding(&b)?;
+                        w.put_binding(&b)?;
                     }
                 }
                 let st = store.gh_state()?;
@@ -1169,17 +1412,14 @@ impl GithubApp {
                             .gh_bindings()?
                             .into_iter()
                             .find_map(|b| b.installation_id.filter(|_| b.bound_at_ms.is_some()));
-                        store.gh_set_installation(
-                            other,
-                            st.connected_at_ms.unwrap_or_else(now_ms),
-                        )?;
+                        w.set_installation(other, st.connected_at_ms.unwrap_or_else(now_ms))?;
                     }
-                    store.gh_set_problem(Some(message))?;
+                    w.set_problem(Some(message))?;
                 }
             }
             ("installation", Some("unsuspend" | "new_permissions_accepted"))
             | ("installation_repositories", Some("added")) => {
-                store.gh_set_problem(None)?;
+                w.set_problem(None)?;
                 self.projects_dirty.store(true, Ordering::SeqCst);
             }
             ("installation_repositories", Some("removed")) => {
@@ -1187,7 +1427,7 @@ impl GithubApp {
                     if b.repo_id.is_some_and(|r| ev.repos_removed.contains(&r)) {
                         b.bound_at_ms = None;
                         b.problem = Some(copy::REMOVED.into());
-                        store.gh_put_binding(&b)?;
+                        w.put_binding(&b)?;
                     }
                 }
             }
@@ -1303,15 +1543,19 @@ mod tests {
     #[test]
     fn cursor_only_moves_forward_and_state_is_forgotten() {
         let store = BrainStore::open_in_memory().unwrap_or_else(|_| unreachable!());
-        store.gh_set_cursor("5").ok();
-        store.gh_set_cursor("3").ok();
-        store.gh_set_cursor("not-a-number").ok();
+        let w = store.gh_unchecked();
+        w.set_cursor("5").ok();
+        w.set_cursor("3").ok();
+        w.set_cursor("not-a-number").ok();
         assert_eq!(
             store.gh_state().map(|s| s.cursor).ok().as_deref(),
             Some("5")
         );
-        store.gh_set_installation(Some(9), 1).ok();
-        store.gh_forget().ok();
+        w.set_installation(Some(9), 1).ok();
+        let stale = store.gh_epoch();
+        store.gh_reset().ok();
+        // A write that started before the reset is dropped.
+        assert_eq!(store.gh_at(stale).set_cursor("99").ok(), Some(false));
         let st = store.gh_state().unwrap_or_default();
         assert_eq!(st.installation_id, None);
         assert_eq!(st.cursor, "0");

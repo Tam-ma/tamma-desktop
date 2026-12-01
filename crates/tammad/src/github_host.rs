@@ -7,9 +7,10 @@
 //! wakes the project's Tamma or takes on an issue (issue intake). Nothing starts work that the
 //! same watcher would not have started on its next scheduled look.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tamma_brain_client::github::GitHubEvent;
@@ -28,15 +29,118 @@ const ISSUE_EVENTS: &[&str] = &[
     "issue_dependencies",
 ];
 
+/// At most one watcher nudge per project in this window; events inside it are coalesced into
+/// one trailing nudge at its end.
+const NUDGE_WINDOW: Duration = Duration::from_secs(12);
+
+/// Whether an event can change what an issue watcher finds. Comments on pull requests arrive
+/// as `issue_comment` too; they are not issue activity.
+pub(crate) fn is_issue_event(e: &GitHubEvent) -> bool {
+    ISSUE_EVENTS.contains(&e.event.as_str())
+        && !(e.event == "issue_comment" && e.on_pull_request == Some(true))
+}
+
+type Nudge = Arc<dyn Fn(&BTreeSet<String>) + Send + Sync>;
+
+/// Rate-limits nudges per project: the first event nudges at once, the rest of a burst (even
+/// across several poll answers) waits for one nudge at the end of the window, so a flood of
+/// events costs a project at most one GitHub look per window.
+pub(crate) struct Debouncer {
+    window: Duration,
+    nudge: Nudge,
+    state: Arc<Mutex<DebounceState>>,
+}
+
+#[derive(Default)]
+struct DebounceState {
+    last: HashMap<String, Instant>,
+    scheduled: HashSet<String>,
+}
+
+impl std::fmt::Debug for Debouncer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Debouncer")
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Debouncer {
+    pub(crate) fn new(window: Duration, nudge: Nudge) -> Self {
+        Debouncer {
+            window,
+            nudge,
+            state: Arc::new(Mutex::new(DebounceState::default())),
+        }
+    }
+
+    pub(crate) fn offer(&self, projects: &BTreeSet<String>) {
+        let now = Instant::now();
+        let mut due = BTreeSet::new();
+        let mut later: Vec<(String, Duration)> = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            for p in projects {
+                if st.scheduled.contains(p) {
+                    continue;
+                }
+                match st.last.get(p).copied() {
+                    Some(t) if now.duration_since(t) < self.window => {
+                        st.scheduled.insert(p.clone());
+                        later.push((p.clone(), self.window - now.duration_since(t)));
+                    }
+                    _ => {
+                        st.last.insert(p.clone(), now);
+                        due.insert(p.clone());
+                    }
+                }
+            }
+        }
+        if !due.is_empty() {
+            (self.nudge)(&due);
+        }
+        for (project, wait) in later {
+            let state = self.state.clone();
+            let nudge = self.nudge.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(wait);
+                {
+                    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.scheduled.remove(&project);
+                    st.last.insert(project.clone(), Instant::now());
+                }
+                nudge(&BTreeSet::from([project]));
+            });
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DaemonGithubHost {
     pub threads: Weak<tamma_threads::Threads>,
-    pub workflows: Weak<tamma_workflows::Workflows>,
     pub connectors: Arc<OnceLock<Weak<Connectors>>>,
     pub workspace: Option<Arc<tamma_git::Workspace>>,
+    debounce: Debouncer,
 }
 
 impl DaemonGithubHost {
+    pub(crate) fn new(
+        threads: Weak<tamma_threads::Threads>,
+        workflows: Weak<tamma_workflows::Workflows>,
+        connectors: Arc<OnceLock<Weak<Connectors>>>,
+        workspace: Option<Arc<tamma_git::Workspace>>,
+    ) -> Self {
+        DaemonGithubHost {
+            threads,
+            connectors,
+            workspace,
+            debounce: Debouncer::new(
+                NUDGE_WINDOW,
+                Arc::new(move |projects: &BTreeSet<String>| nudge(&workflows, projects)),
+            ),
+        }
+    }
+
     fn origin(&self, folder: &Path) -> Option<String> {
         let git = match &self.workspace {
             Some(ws) => ws.git().clone(),
@@ -49,10 +153,12 @@ impl DaemonGithubHost {
             .ok()?;
         crate::workflow_issues::github_slug(&out.text())
     }
+}
 
-    /// Moves up the issue watchers of `projects`, then evaluates watchers once if any moved.
-    fn nudge(&self, projects: &BTreeSet<String>) {
-        let Some(wf) = self.workflows.upgrade() else {
+/// Moves up the issue watchers of `projects`, then evaluates watchers once if any moved.
+fn nudge(workflows: &Weak<tamma_workflows::Workflows>, projects: &BTreeSet<String>) {
+    {
+        let Some(wf) = workflows.upgrade() else {
             return;
         };
         let mut moved = 0;
@@ -105,7 +211,7 @@ impl GithubHost for DaemonGithubHost {
             .call(
                 "tracker.github.repo_id",
                 PRINCIPAL,
-                json!({"project_id": project_id, "repo": repo}),
+                json!({"project_id": project_id, "repo": repo, "host": "github.com"}),
             )
             .map_err(|e| match e.stable_code() {
                 Some(codes::ACCOUNT_NOT_FOUND) => {
@@ -126,7 +232,7 @@ impl GithubHost for DaemonGithubHost {
     fn deliver(&self, batch: &[(String, GitHubEvent)]) {
         let projects: BTreeSet<String> = batch
             .iter()
-            .filter(|(_, e)| ISSUE_EVENTS.contains(&e.event.as_str()))
+            .filter(|(_, e)| is_issue_event(e))
             .map(|(p, _)| p.clone())
             .collect();
         tracing::debug!(
@@ -134,10 +240,64 @@ impl GithubHost for DaemonGithubHost {
             projects = projects.len(),
             "github updates received"
         );
-        self.nudge(&projects);
+        self.debounce.offer(&projects);
     }
 
     fn reconcile(&self, project_ids: &[String]) {
-        self.nudge(&project_ids.iter().cloned().collect());
+        self.debounce.offer(&project_ids.iter().cloned().collect());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn ev(event: &str, on_pr: Option<bool>) -> GitHubEvent {
+        GitHubEvent {
+            event: event.into(),
+            on_pull_request: on_pr,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pull_request_comments_are_not_issue_activity() {
+        assert!(is_issue_event(&ev("issues", None)));
+        assert!(is_issue_event(&ev("issue_comment", None)));
+        assert!(is_issue_event(&ev("issue_comment", Some(false))));
+        assert!(!is_issue_event(&ev("issue_comment", Some(true))));
+        assert!(is_issue_event(&ev("sub_issues", None)));
+        assert!(!is_issue_event(&ev("pull_request", None)));
+        assert!(!is_issue_event(&ev("check_run", None)));
+    }
+
+    #[test]
+    fn a_burst_of_events_nudges_each_project_once_now_and_once_at_the_end() {
+        let calls: Arc<Mutex<Vec<BTreeSet<String>>>> = Arc::default();
+        let seen = calls.clone();
+        let d = Debouncer::new(
+            Duration::from_millis(150),
+            Arc::new(move |p: &BTreeSet<String>| seen.lock().unwrap().push(p.clone())),
+        );
+        let a = BTreeSet::from(["a".to_owned()]);
+        let ab = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
+        d.offer(&a);
+        // Many more for `a` (as from several poll answers), and a first one for `b`.
+        for _ in 0..20 {
+            d.offer(&a);
+        }
+        d.offer(&ab);
+        {
+            let c = calls.lock().unwrap();
+            assert_eq!(c.len(), 2, "{c:?}");
+            assert_eq!(c[0], a);
+            assert_eq!(c[1], BTreeSet::from(["b".to_owned()]));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let c = calls.lock().unwrap();
+        // One trailing nudge for `a` covers the whole burst; `b` had nothing after its first.
+        assert_eq!(c.len(), 3, "{c:?}");
+        assert_eq!(c[2], a);
     }
 }

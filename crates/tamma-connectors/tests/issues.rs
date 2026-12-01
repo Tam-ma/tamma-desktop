@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Fx, GH_TOKEN_A};
+use common::{Fx, GH_TOKEN_A, GH_TOKEN_B};
 use serde_json::json;
 use tamma_connectors::Decision;
 
@@ -188,6 +188,34 @@ fn reads_a_repository_id_and_nothing_else() {
         "tracker.github.repo_id",
         json!({"account_id": "gh-a", "repo": "not-a-repo"}),
     );
+}
+
+#[test]
+fn repository_ids_use_a_github_account_on_the_remotes_host() {
+    let fx = seeded();
+    // A second GitHub account: without a binding the choice is ambiguous.
+    fx.bind_github("gh-b", GH_TOKEN_B);
+    let e = fx.err("tracker.github.repo_id", json!({"repo": "acme/app"}));
+    assert_eq!(e.stable_code(), Some("CONNECTOR.ACCOUNT.AMBIGUOUS"));
+    // An org binding for the repository's owner settles it.
+    fx.call(
+        "connector.account.bind",
+        json!({"account_id": "gh-b", "kind": "github", "credential": {"secret": GH_TOKEN_B},
+               "scopes": ["repo"], "bindings": [{"org": "Acme", "purpose": "forge"}]}),
+    );
+    let v = fx.call("tracker.github.repo_id", json!({"repo": "acme/app"}));
+    assert!(v["repo_id"].as_u64().is_some());
+    // A remote on another host never uses a github.com account.
+    let e = fx.err(
+        "tracker.github.repo_id",
+        json!({"repo": "acme/app", "host": "ghe.example.com"}),
+    );
+    assert_eq!(e.stable_code(), Some("CONNECTOR.ACCOUNT.NOT_FOUND"));
+    let e = fx.err(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "acme/app", "host": "ghe.example.com"}),
+    );
+    assert!(e.to_string().contains("not a GitHub account on"));
 }
 
 #[test]

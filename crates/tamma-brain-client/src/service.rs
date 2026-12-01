@@ -427,13 +427,18 @@ impl BrainService {
                 self.store.set_seat_tier(SeatTier::Free)?;
                 self.store.set_url(&normalized)?;
                 // GitHub updates (cursor, installation, bindings) belong to the old seat.
-                self.store.gh_forget()?;
+                self.store.gh_reset()?;
             }
         }
         if let Some(enabled) = p.tamma_ai_enabled {
+            let was = self.store.settings()?.tamma_ai_enabled;
             self.store.set_enabled(enabled)?;
             if !enabled {
                 self.cancel_all();
+                // Tamma AI off: GitHub updates stop at once (no request stays held).
+                if was {
+                    self.store.gh_reset()?;
+                }
             }
         }
         self.status()
@@ -642,7 +647,7 @@ impl BrainService {
         self.store.set_seat_tier(SeatTier::Free)?;
         // GitHub updates belong to the seat that connected them (its cursor would acknowledge
         // another seat's events).
-        self.store.gh_forget()?;
+        self.store.gh_reset()?;
         let mut v = self.status()?;
         v["signed_out"] = json!(existed);
         v["revoked"] = json!(revoked);
@@ -652,6 +657,9 @@ impl BrainService {
     /// `brain.auth.set_session`. Stores the bearer `0600`; returns status only.
     pub async fn set_session(&self, p: SetSessionParams) -> BrainResult<Value> {
         let (origin, _) = self.brain_url()?;
+        let previous = self.session.load_any()?;
+        let same = crate::github_app::same_seat(previous.as_ref(), &origin, &p.seat_jwt);
+        drop(previous);
         self.session.save(&origin, &p.seat_jwt)?;
         let tier = p
             .seat_tier
@@ -659,9 +667,11 @@ impl BrainService {
             .unwrap_or_default();
         self.store.set_seat_tier(tier)?;
         // A new session may belong to another seat: registration must be re-proven, and
-        // GitHub updates connected by the previous seat are forgotten.
+        // GitHub updates connected by another seat are forgotten.
         self.store.set_device_registered(false)?;
-        self.store.gh_forget()?;
+        if !same {
+            self.store.gh_reset()?;
+        }
         let auto = p.auto_register_device.unwrap_or(false);
         drop(p);
         let mut out = self.status()?;
@@ -683,7 +693,7 @@ impl BrainService {
         let existed = self.session.clear()?;
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
-        self.store.gh_forget()?;
+        self.store.gh_reset()?;
         let mut v = self.status()?;
         v["cleared"] = json!(existed);
         Ok(v)
@@ -730,6 +740,8 @@ impl BrainService {
         if own {
             self.cancel_all();
             self.store.set_device_registered(false)?;
+            // This computer can no longer use the seat: its GitHub updates stop.
+            self.store.gh_reset()?;
         }
         Ok(json!({"device_id": target, "revoked": resp.revoked, "this_device": own}))
     }
