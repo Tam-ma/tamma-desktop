@@ -12,7 +12,7 @@
   import { tammaAi } from "../../brain/brain.svelte";
   import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
-  import LegalLinks from "../legal/LegalLinks.svelte";
+  import TammaAiSentNotice from "../legal/TammaAiSentNotice.svelte";
   import Icon from "../primitives/Icon.svelte";
   import LimitsSnapshot from "../usage/LimitsSnapshot.svelte";
   import ComposerModelPicker from "./ComposerModelPicker.svelte";
@@ -191,9 +191,7 @@
   <div class="thread-col relative">
     {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
       <section class="card mb-2 p-3 text-sm" aria-live="polite">
-        <p>{i18n.t("tammaAi.workflowNotice")}</p>
-        <LegalLinks links={["privacy"]} place="composer-consent" class="mt-1" />
-        <p class="mt-1 text-muted">{i18n.t("tammaAi.pastedRequest")}</p>
+        <TammaAiSentNotice place="composer-consent" />
         <button class="btn btn-sm mt-2" type="button" disabled={sending || !draft.trim()} onclick={() => void send(true)}>{i18n.t("tammaAi.acceptSend")}</button>
       </section>
     {/if}

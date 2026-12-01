@@ -22,3 +22,19 @@ export const LEGAL_LINKS: Readonly<Record<LegalLinkId, LegalLink>> = {
   terms: { id: "terms", url: TERMS_URL, label: "legal.terms" },
   "your-data": { id: "your-data", url: YOUR_DATA_URL, label: "legal.yourData" },
 };
+
+/**
+ * What the computer sends to Tamma AI, in the order the privacy policy lists it. The in-app
+ * notice renders exactly these items, and a test pins their wording, so the policy and the app
+ * change together.
+ */
+export const TAMMA_AI_SENT_ITEMS: readonly MessageKey[] = [
+  "tammaAi.sent.request",
+  "tammaAi.sent.results",
+  "tammaAi.sent.fingerprints",
+  "tammaAi.sent.steps",
+  "tammaAi.sent.ids",
+  "tammaAi.sent.times",
+  "tammaAi.sent.version",
+  "tammaAi.sent.device",
+];

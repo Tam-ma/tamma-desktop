@@ -19,6 +19,7 @@
   import { isCompletionAllDone } from "../../workflows/completion";
   import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
   import LegalLinks from "../legal/LegalLinks.svelte";
+  import TammaAiSentNotice from "../legal/TammaAiSentNotice.svelte";
   import Icon from "../primitives/Icon.svelte";
 
   $effect(() => {
@@ -131,9 +132,8 @@
     <div class="flex flex-wrap gap-2">
       {#if paid && st.signedIn && !st.registered}
         {#if !st.workflowConsent}
-          <div class="flex basis-full flex-col gap-1" data-testid="tamma-ai-consent">
-            <p class="text-xs">{i18n.t("tammaAi.workflowNotice")}</p>
-            <LegalLinks links={["privacy"]} place="consent" />
+          <div class="basis-full text-xs" data-testid="tamma-ai-consent">
+            <TammaAiSentNotice place="consent" />
           </div>
         {/if}
         <button type="button" class="btn btn-sm btn-primary" disabled={tammaAi.busy} onclick={() => tammaAi.register(!st.workflowConsent)} data-testid="tamma-ai-register"><Icon name="key" size={13} />{i18n.t(st.workflowConsent ? "tammaAi.register" : "tammaAi.acceptRegister")}</button>

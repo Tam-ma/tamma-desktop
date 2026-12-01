@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
 import { en } from "../../i18n/catalog.en";
 import { i18n } from "../../i18n/i18n.svelte";
-import { LEGAL_LINKS, PRIVACY_POLICY_URL, TERMS_URL, YOUR_DATA_URL } from "../../legal/links";
+import { LEGAL_LINKS, PRIVACY_POLICY_URL, TAMMA_AI_SENT_ITEMS, TERMS_URL, YOUR_DATA_URL } from "../../legal/links";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
@@ -21,6 +21,33 @@ import SettingsView from "../settings/SettingsView.svelte";
 const PRIVACY = "https://tamma.dev/privacy";
 const TERMS = "https://tamma.dev/terms";
 const YOUR_DATA = "https://desktop.tamma.dev/account#your-data";
+
+/**
+ * The exact list of what Tamma AI receives, in the privacy policy's order. Changing it here means
+ * the published policy (tamma.dev/privacy) must change too, and the other way round.
+ */
+const SENT_INTRO = "Only if you turn on Tamma AI and agree here, your computer sends it:";
+const SENT = [
+  "your request: what you type or paste when you ask for work, with the first 256 characters as its title and up to 4,000 more characters as its summary, plus any labels you add. Before sending, the app replaces recognisable credentials (such as API keys and tokens) with [REDACTED] and your home folder’s name with ~",
+  "results: whether each step’s tests, lint and review passed or failed",
+  "fingerprints and sizes: the type, SHA-256 fingerprint and size of what each step produced, never its content",
+  "step labels and failure reasons: short labels and reason codes from a fixed list",
+  "random identifiers: an id for your computer, its signing public key and that key’s fingerprint, ids for each request and run, and the name of the playbook used. These are not linked to your name inside Tamma AI",
+  "timestamps: the exact time of each request, used to reject replayed requests",
+  "the app version, used to tell you when an update is required",
+  "a device name: “Tamma Desktop”, unless you give the device another name from the command line",
+];
+const SENT_NEVER =
+  "Tamma AI never reads your code or files. It never receives your repository, files, diffs, the output of your AI tools, file paths or your computer’s name. Anything you type or paste into a request is sent with it.";
+
+/** The rendered notice says exactly the pinned intro and items, in order. */
+function expectSentList(container: HTMLElement, place: string): void {
+  const notice = within(container).getByTestId(`tamma-ai-sent-${place}`);
+  expect(within(notice).getByText(SENT_INTRO)).toBeInTheDocument();
+  const items = within(within(notice).getByTestId(`tamma-ai-sent-list-${place}`)).getAllByRole("listitem");
+  expect(items.map((li) => li.textContent?.trim())).toEqual(SENT);
+  expect(within(notice).getByTestId(`tamma-ai-sent-never-${place}`)).toHaveTextContent(SENT_NEVER);
+}
 
 /** Asserts the link's address and that clicking it asks the host to open exactly that address once. */
 async function expectOpens(testId: string, url: string, label: string): Promise<void> {
@@ -46,6 +73,15 @@ describe("legal link addresses", () => {
       ["terms", TERMS],
       ["your-data", YOUR_DATA],
     ]);
+  });
+
+  it("the list of what Tamma AI receives is pinned word for word", () => {
+    expect(en["tammaAi.sent.intro"]).toBe(SENT_INTRO);
+    expect(TAMMA_AI_SENT_ITEMS.map((k) => en[k])).toEqual(SENT);
+    expect(SENT).toHaveLength(8);
+    expect(en["tammaAi.sent.never"]).toBe(SENT_NEVER);
+    // Not sent today, so never listed.
+    expect(SENT.join(" ")).not.toMatch(/autonomy|tools and models|you have set up/i);
   });
 
   it("use plain-English labels", () => {
@@ -91,7 +127,7 @@ describe("legal links in the app", () => {
     render(TammaAiPanel);
     await userEvent.click(await screen.findByRole("radio", { name: "Tamma AI" }));
     const consent = await screen.findByTestId("tamma-ai-consent");
-    expect(within(consent).getByText(en["tammaAi.workflowNotice"])).toBeInTheDocument();
+    expectSentList(consent, "consent");
     expect(within(consent).getByTestId("legal-privacy-consent")).toBeInTheDocument();
     await expectOpens("legal-privacy-consent", PRIVACY, "Privacy policy");
   });
@@ -102,8 +138,9 @@ describe("legal links in the app", () => {
     render(Composer);
     await userEvent.type(screen.getByRole("textbox"), "Fix the counter");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
-    const notice = (await screen.findByText(en["tammaAi.workflowNotice"])).closest("section");
+    const notice = (await screen.findByText(SENT_INTRO)).closest("section");
     expect(notice).not.toBeNull();
+    expectSentList(notice as HTMLElement, "composer-consent");
     expect(within(notice as HTMLElement).getByTestId("legal-privacy-composer-consent")).toBeInTheDocument();
     await expectOpens("legal-privacy-composer-consent", PRIVACY, "Privacy policy");
   });
