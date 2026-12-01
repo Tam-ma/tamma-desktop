@@ -1,0 +1,56 @@
+# Autonomy and approvals
+
+The autonomy dial controls what Tamma may do without asking first. Higher numbers mean fewer questions.
+
+These are the default thresholds. Your custom rules can require approval at a higher level. They cannot remove the approvals listed under [What always asks](#what-always-asks).
+
+## What still asks at each level
+
+### 75
+
+Tamma can read project files, research, plan, review diffs, edit its own working copy, and run declared tests. It still asks to:
+
+- Accept plans, reviews, and design documents with higher thresholds.
+- Push a branch or update an issue.
+- Run an arbitrary command or open a pull request.
+- Send a message outside the computer or across project boundaries.
+- Merge a pull request.
+
+Automatic edits are limited to the working copy created for the run. Other writes can still ask.
+
+### 94
+
+Tamma still asks to merge a pull request. The actions under [What always asks](#what-always-asks) also ask.
+
+### 95–100
+
+Tamma can merge a pull request without asking. The actions under [What always asks](#what-always-asks) still ask.
+
+## Commands that can run without asking
+
+At autonomy 75 and above, safe read-only commands can run when their paths stay inside the working copy. Supported readers include `cat`, `ls`, `head`, `tail`, `find`, `grep`, `rg`, and read-only forms of `git status`, `git diff`, `git log`, and `git show`.
+
+Every stage of a pipeline or command list must pass the same checks. Safe pipeline filters include `wc`, `sort`, `uniq`, `cut`, `tr`, simple `sed`, `awk`, and `jq` forms.
+
+Examples:
+
+```sh
+cat README.md | head -50
+grep -r TODO src | wc -l
+cd src && ls
+git log --oneline | head
+```
+
+A write, path escape, command substitution, unsafe stage, or request for extra permissions makes the command ask. Declared test commands can also run at 75.
+
+## What always asks
+
+These actions need a person at every dial setting:
+
+- Force-pushing.
+- Deleting a repository or branch.
+- Deploying to production.
+- Revealing or rotating a secret.
+- Calling a dynamic external tool.
+
+Unanswered tool approval requests are denied. Fast decisions, when enabled, can make a command ask; they cannot make an unsafe command run automatically.
