@@ -33,6 +33,9 @@ jobs:
         with:
           node-version: 22
       - uses: Swatinem/rust-cache@v2
+      - name: Verify Windows account folder paths and ownership
+        if: matrix.package == 'native-codex'
+        run: cargo test -p tamma-providers --lib account_folder::review_regressions
       - name: Verify Codex account directory junctions
         if: matrix.package == 'native-codex'
         run: cargo test -p tamma-providers --lib codex_overlay::tests

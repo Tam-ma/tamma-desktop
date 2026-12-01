@@ -189,6 +189,24 @@ pub enum CredentialSpec {
     Env { var: String },
 }
 
+impl CredentialSpec {
+    fn validate(&self) -> Result<(), HubError> {
+        match self {
+            Self::Inline { value } => crate::profiles::validate_secret(value),
+            Self::Env { var }
+                if var.is_empty()
+                    || var.len() > 128
+                    || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+            {
+                Err(HubError::invalid(
+                    "credential env var name must be [A-Za-z0-9_]{1,128}",
+                ))
+            }
+            Self::Env { .. } => Ok(()),
+        }
+    }
+}
+
 impl std::fmt::Debug for CredentialSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1543,17 +1561,7 @@ impl ProviderHub {
                     .layout
                     .stage_secret(&inst.instance_id, generation, value)?,
             }),
-            CredentialSpec::Env { var } => {
-                let ok = !var.is_empty()
-                    && var.len() <= 128
-                    && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-                if !ok {
-                    return Err(HubError::invalid(
-                        "credential env var name must be [A-Za-z0-9_]{1,128}",
-                    ));
-                }
-                Ok(CredentialBinding::AmbientEnv { var: var.clone() })
-            }
+            CredentialSpec::Env { var } => Ok(CredentialBinding::AmbientEnv { var: var.clone() }),
         }
     }
 
@@ -1577,6 +1585,9 @@ impl ProviderHub {
             &registry,
         )?;
         let mut inst = registry.create(instance_spec, now)?.clone();
+        if let Some(c) = &credential {
+            c.validate()?;
+        }
         crate::account_folder::create_custom(&inst.account_home)?;
         self.layout.ensure(&inst.instance_id, &inst.driver)?;
         folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
@@ -1709,6 +1720,7 @@ impl ProviderHub {
             .check_generation(id, expected_generation)?;
         let inst = inner.state.registry.live(id)?.clone();
         let next_gen = inst.credential_generation + 1;
+        spec.validate()?;
         let binding = self.bind_credential(&inst, &spec, next_gen)?;
         let fenced = Self::fence_instance(&mut inner, id);
         let updated = {

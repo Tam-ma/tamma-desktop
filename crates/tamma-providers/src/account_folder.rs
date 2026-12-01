@@ -79,6 +79,14 @@ impl AccountFolders<'_> {
         mode: &AccountHome,
         driver: &DriverKind,
     ) -> Result<(), HubError> {
+        if *mode == AccountHome::Isolated
+            && matches!(driver, DriverKind::AcpRegistry(_))
+            && driver.profile_env_var().is_none()
+        {
+            return Err(HubError::invalid(
+                "This agent has no supported separate account folder",
+            ));
+        }
         if *mode == AccountHome::System
             || (*driver == DriverKind::Codex && *mode == AccountHome::Isolated)
         {
