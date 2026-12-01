@@ -106,6 +106,8 @@ TAMMA_EXPERIMENTAL=arabic pnpm --filter @tamma/desktop tauri dev
 | Flag | Effect |
 |---|---|
 | `arabic` | Exposes Arabic (`ar`) and right-to-left layout in the language picker, status bar, and command palette. Without it, the app stays in English/LTR even if `"ar"` was previously saved. |
+| `browser` | Exposes the unfinished Browser preview tab in the right pane and its "Open browser preview" command-palette entry. Without it, the tab is hidden and any previously saved `"browser"` tab falls back to Decisions. |
+| `simulator` | Exposes the unfinished Simulator tab in the right pane and its "Open simulator" command-palette entry. Without it, the tab is hidden and any previously saved `"simulator"` tab falls back to Decisions. |
 
 ## Not in this slice (tracked follow-ups)
 

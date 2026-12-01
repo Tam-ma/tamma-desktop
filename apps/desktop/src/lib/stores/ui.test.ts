@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { i18n } from "../i18n/i18n.svelte";
 import { LAYOUT_STORAGE_KEY, UiStore } from "./ui.svelte";
 
 function memoryStorage(): Storage {
@@ -16,6 +17,8 @@ function memoryStorage(): Storage {
 }
 
 describe("UiStore (locked 4-zone layout)", () => {
+  afterEach(() => i18n.setExperimental([]));
+
   it("defaults to left + dock open and the right pane collapsed", () => {
     const ui = new UiStore(memoryStorage());
     expect(ui.showLeft).toBe(true);
@@ -53,10 +56,20 @@ describe("UiStore (locked 4-zone layout)", () => {
     expect(ui.dockMode).toBe("open");
   });
 
-  it("auto-opens the right pane on attention, unless toggled off", () => {
+  it("auto-opens the right pane on attention, unless toggled off or tab is gated", () => {
     const ui = new UiStore(memoryStorage());
+    // Gated tabs are ignored when their experimental flag is off.
     ui.attention("simulator");
+    expect(ui.showRight).toBe(false);
+    expect(ui.rightTab).toBe("lawh");
+    expect(ui.attentionBadges.simulator).toBe(false);
+
+    ui.attention("diff");
     expect(ui.showRight).toBe(true);
+    expect(ui.rightTab).toBe("diff");
+
+    i18n.setExperimental(["simulator"]);
+    ui.attention("simulator");
     expect(ui.rightTab).toBe("simulator");
 
     const off = new UiStore(memoryStorage());
@@ -69,6 +82,15 @@ describe("UiStore (locked 4-zone layout)", () => {
   it("does not break Zen focus for attention; it badges instead", () => {
     const ui = new UiStore(memoryStorage());
     ui.toggleZen();
+    ui.attention("browser");
+    expect(ui.zen).toBe(true);
+    expect(ui.attentionBadges.browser).toBe(false);
+
+    ui.attention("diff");
+    expect(ui.zen).toBe(true);
+    expect(ui.attentionBadges.diff).toBe(true);
+
+    i18n.setExperimental(["browser"]);
     ui.attention("browser");
     expect(ui.zen).toBe(true);
     expect(ui.attentionBadges.browser).toBe(true);
@@ -92,6 +114,33 @@ describe("UiStore (locked 4-zone layout)", () => {
     storage.setItem(LAYOUT_STORAGE_KEY, "{not json");
     expect(new UiStore(storage).leftOpen).toBe(true);
   });
+
+  it.each(["browser", "simulator"] as const)(
+    "preserves a saved %s rightTab across unrelated layout saves while its flag is off",
+    (tab) => {
+      const storage = memoryStorage();
+      i18n.setExperimental([tab]);
+      const first = new UiStore(storage);
+      first.setRightTab(tab);
+      expect(first.rightTab).toBe(tab);
+
+      // Relaunch without the flag: resolved tab falls back to "lawh",
+      // while unrelated layout saves must leave the persisted tab intact.
+      i18n.setExperimental([]);
+      const hidden = new UiStore(storage);
+      expect(hidden.rightTab).toBe("lawh");
+      hidden.toggleLeft();
+      hidden.setTheme("light");
+      expect(hidden.rightTab).toBe("lawh");
+      expect(JSON.parse(storage.getItem(LAYOUT_STORAGE_KEY) ?? "{}")).toMatchObject({ rightTab: tab });
+
+      // Relaunch with the flag re-enabled: original selection returns.
+      const restored = new UiStore(storage);
+      expect(restored.rightTab).toBe("lawh");
+      i18n.setExperimental([tab]);
+      expect(restored.rightTab).toBe(tab);
+    },
+  );
 
   it("persists the theme, dock panel and usage range; ignores junk", () => {
     const st = memoryStorage();

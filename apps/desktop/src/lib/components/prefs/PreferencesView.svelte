@@ -49,6 +49,16 @@
   };
   let previewLevel = $state<Verbosity>(announcer.verbosity);
   const THEMES: ThemePref[] = ["system", "light", "dark", "high-contrast"];
+  const autoOpenHint = $derived.by(() => {
+    const triggers = ["decision", "diff"];
+    if (i18n.browserEnabled) triggers.push("preview");
+    if (i18n.simulatorEnabled) triggers.push("simulator");
+    const list =
+      triggers.length === 2
+        ? `${triggers[0]} or ${triggers[1]}`
+        : `${triggers.slice(0, -1).join(", ")} or ${triggers.at(-1)}`;
+    return `When there is a new ${list} to look at. Never in focus mode.`;
+  });
 
   function firePreview(): void {
     const prev = announcer.verbosity;
@@ -68,7 +78,7 @@
   {/if}
   {#if page === "window"}
     <section class="card px-4 py-2.5" data-testid="prefs-panels">
-      <Toggle label="Open the side panel by itself" hint="When there is a new decision, preview or simulator to look at. Never in focus mode." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+      <Toggle label="Open the side panel by itself" hint={autoOpenHint} checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
     </section>
     <section class="card flex items-center justify-between gap-4 p-4">
       <span class="text-[13px]">Go through the first-run setup again</span>

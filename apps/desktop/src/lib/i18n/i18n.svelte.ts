@@ -70,6 +70,8 @@ export class I18nStore {
   experimental = $state<readonly string[]>([]);
   arabicEnabled = $derived(this.experimental.includes("arabic"));
   jevEnabled = $derived(this.experimental.includes("jev"));
+  browserEnabled = $derived(this.experimental.includes("browser"));
+  simulatorEnabled = $derived(this.experimental.includes("simulator"));
   availableLocales = $derived<readonly Locale[]>(this.arabicEnabled ? LOCALES : ["en"]);
   dir = $derived<Direction>(directionOf(this.locale));
 
