@@ -12,6 +12,7 @@
  *   refill depends on both resets.
  * - The hatched part of a segment is what its next reset restores.
  */
+import { providerLabel } from "./model";
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
 
 export type WindowKind = "session" | "weekly" | "monthly" | "model";
@@ -99,7 +100,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         provider: s(proj["provider"]) || id.split(/[:/]/)[0] || "provider",
         label: s(proj["account"]) || id,
         plan: s(proj["plan"]) || "—",
-        authProfile: s(proj["driver"]) || s(proj["billing"]) || "—",
+        authProfile: providerLabel(s(proj["driver"])) || s(proj["billing"]) || "—",
         environment: s(proj["environment"]) || "local",
         status: s(o["status"]) || s(proj["status"]) || "unknown",
         windows,

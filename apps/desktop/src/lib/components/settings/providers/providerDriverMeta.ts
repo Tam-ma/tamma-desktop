@@ -5,6 +5,8 @@
  * collects or manages API keys here.
  */
 
+import snapshot from "../../../../../../../crates/tamma-providers/resources/acp-registry.json";
+
 export type ProviderDriverKind =
   | "claudeAgent"
   | "codex"
@@ -12,12 +14,15 @@ export type ProviderDriverKind =
   | "cursor"
   | "opencode"
   | "pi"
-  | "antigravity";
+  | "antigravity"
+  | `acpRegistry:${string}`;
 
 export interface ProviderDriverMeta {
   readonly driverKind: ProviderDriverKind;
   readonly label: string;
   readonly shortLabel: string;
+  readonly installHint?: string;
+  readonly available?: boolean;
   readonly featured: boolean;
   readonly defaultBinary: string;
   readonly loginCommandDisplay: string;
@@ -127,9 +132,38 @@ export const MORE_DRIVERS: readonly ProviderDriverMeta[] = ALL_CLI_DRIVERS.filte
 
 const BY_KIND = new Map<string, ProviderDriverMeta>(ALL_CLI_DRIVERS.map((d) => [d.driverKind, d]));
 
+export function registryDrivers(response: unknown): ProviderDriverMeta[] {
+  if (!Array.isArray(response)) return [];
+  const result: ProviderDriverMeta[] = [];
+  for (const agent of response) {
+    if (!agent || typeof agent.id !== "string" || !/^[a-z0-9-]{1,48}$/.test(agent.id) || typeof agent.name !== "string") continue;
+    const item: ProviderDriverMeta = {
+      driverKind: `acpRegistry:${agent.id}`, label: agent.name, shortLabel: agent.name,
+      defaultBinary: agent.binary ?? agent.id, featured: false,
+      available: Boolean(agent.binary), installHint: agent.install ?? "",
+      profileEnvVar: agent.profile_env ?? null, summary: "", loginCommandDisplay: "",
+      customModelPlaceholder: "", docsUrl: agent.docs ?? "", defaultAccent: "#657b8a",
+    };
+    BY_KIND.set(item.driverKind, item);
+    result.push(item);
+  }
+  return result.sort((a, b) => a.label.localeCompare(b.label));
+}
+
+// Seed product names before the picker opens, including restored and offline accounts.
+registryDrivers(snapshot.agents.map(agent => ({
+  id: agent.id, name: agent.id === "goose" ? "Goose" : agent.name,
+})));
+
+export function registryLabel(driver: string): string | undefined {
+  const id = driver.replace(/^acpRegistry:/, "");
+  return BY_KIND.get(`acpRegistry:${id}`)?.label ?? (id !== driver ? id.replaceAll("-", " ") : undefined);
+}
+
 export function canonicalDriverKind(raw: string): ProviderDriverKind | null {
   const trimmed = raw.trim();
   if (trimmed === "claude") return "claudeAgent";
+  if (/^acpRegistry:[a-z0-9-]{1,48}$/.test(trimmed)) return trimmed as ProviderDriverKind;
   return BY_KIND.has(trimmed) ? (trimmed as ProviderDriverKind) : null;
 }
 

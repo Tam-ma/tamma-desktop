@@ -9,6 +9,8 @@
  * and cost into another model (using the target's price).
  */
 
+import { registryLabel } from "../components/settings/providers/providerDriverMeta";
+
 export const USAGE_PROVIDERS = ["claude", "codex", "kimi", "antigravity", "gemini", "opencode", "cursor"] as const;
 export type UsageProvider = (typeof USAGE_PROVIDERS)[number];
 
@@ -23,7 +25,7 @@ export const PROVIDER_LABEL: Record<UsageProvider, string> = {
 };
 
 export function providerLabel(p: string): string {
-  return (PROVIDER_LABEL as Record<string, string>)[p] ?? p;
+  return (PROVIDER_LABEL as Record<string, string>)[p] ?? registryLabel(p) ?? p;
 }
 
 function cleanLabelPart(v: string | null | undefined): string {

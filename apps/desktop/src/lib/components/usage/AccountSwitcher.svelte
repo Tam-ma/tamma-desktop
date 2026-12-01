@@ -9,6 +9,7 @@
   (`PROVIDER.QUOTA.RECOVERED` auto switch-back) switches differently.
 -->
 <script lang="ts">
+  import { providerLabel } from "../../usage/model";
   import { Dialog, DropdownMenu } from "bits-ui";
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -27,7 +28,7 @@
   const accounts = $derived(daemon.state.accounts);
   const active = $derived(daemon.activeAccount);
   const trail = $derived(timeline(daemon.state.failover).slice(0, 8));
-  const label = (a: ProviderAccount) => `${a.provider} ${a.account}`;
+  const label = (a: ProviderAccount) => `${providerLabel(a.provider)} ${a.account}`;
   const nameOf = (id: string) => {
     const a = accounts.find((x) => x.id === id);
     return a ? label(a) : id;

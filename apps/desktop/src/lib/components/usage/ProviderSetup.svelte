@@ -7,13 +7,13 @@
   WebView: the device page and one-time code are the only things shown.
 -->
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { normalizeLogin, normalizeSetup, type LoginView, type SetupReport } from "../../usage/provider-setup";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  let { instanceId, pollMs = 1_500 }: { instanceId: string; pollMs?: number } = $props();
+  let { instanceId, pollMs = 1_500, initialLogin = false, onClose }: { instanceId: string; pollMs?: number; initialLogin?: boolean; onClose?: (() => void) | undefined } = $props();
 
   let report = $state<SetupReport | null>(null);
   let login = $state<LoginView | null>(null);
@@ -29,6 +29,7 @@
     timer = null;
   }
   onDestroy(stopPolling);
+  onMount(() => { if (initialLogin) void signIn(); });
 
   async function check(): Promise<void> {
     busy = "check";
@@ -74,6 +75,19 @@
     }
   }
 
+  async function closeLogin(): Promise<void> {
+    if (login?.status === "pending") {
+      try {
+        await daemon.request("daemon_call", { op: { op: "provider_login_cancel", login_id: login.loginId } });
+      } catch (e) {
+        error = message(e);
+        return;
+      }
+    }
+    stopPolling();
+    onClose?.();
+  }
+
   async function refreshModels(): Promise<void> {
     busy = "models";
     error = null;
@@ -88,11 +102,16 @@
   }
 
   const authKey = $derived(report ? (`providerSetup.auth.${report.auth.state}` as const) : null);
-  const canSignIn = $derived(report !== null && report.auth.state === "required" && login?.status !== "pending");
+  const canSignIn = $derived(report !== null && (report.auth.state === "required" || report.loginMethod === "acp_authenticate") && login?.status !== "pending");
 </script>
 
 <section class="flex flex-col gap-2" data-testid="provider-setup" aria-labelledby="provider-setup-title">
   <div class="flex items-center gap-2">
+    {#if onClose}
+      <button type="button" class="btn btn-sm" disabled={busy === "login"} onclick={() => void closeLogin()}>
+        {i18n.t(login?.status === "pending" ? "common.cancel" : "common.close")}
+      </button>
+    {/if}
     <h4 id="provider-setup-title" class="eyebrow flex-1">{i18n.t("providerSetup.title")}</h4>
     <button type="button" class="btn btn-sm" disabled={busy !== null} onclick={() => void check()}>
       {busy === "check" ? i18n.t("providerSetup.checking") : i18n.t("providerSetup.check")}

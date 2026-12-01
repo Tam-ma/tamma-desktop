@@ -90,6 +90,7 @@
 
   const customModels = $derived(instance.customModels ?? modelPrefs.customModels);
   const meta = $derived(getDriverMeta(instance.driver));
+  const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
   const statusKey = $derived(getProviderStatusKey(instance, detection));
   const summary = $derived(getProviderSummary(instance, detection));
   const versionLabel = $derived(getProviderVersionLabel(detection?.version));
@@ -222,7 +223,7 @@
         class="flex size-7 shrink-0 items-center justify-center rounded-md border border-line bg-surface-2 text-2xs font-semibold text-accent"
         style={accentStyle}
       >
-        {(meta?.shortLabel ?? instance.driver).slice(0, 2).toUpperCase()}
+        {(meta?.shortLabel ?? instance.displayName).slice(0, 2).toUpperCase()}
       </span>
       <span class="min-w-0 flex-1">
         <span class="flex items-center gap-1.5">
@@ -268,12 +269,12 @@
         class="flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-2 text-xs font-semibold text-accent"
         style={accentStyle}
       >
-        {(meta?.shortLabel ?? instance.driver).slice(0, 2).toUpperCase()}
+        {(meta?.shortLabel ?? instance.displayName).slice(0, 2).toUpperCase()}
       </span>
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-2">
           <h3 class="text-sm font-semibold text-fg">{instance.displayName}</h3>
-          <span class="chip text-2xs text-muted">{meta?.label ?? instance.driver}</span>
+          <span class="chip text-2xs text-muted">{meta?.label ?? instance.displayName}</span>
           <span class="font-mono text-2xs text-faint">{instance.instanceId}</span>
           {#if versionLabel}
             <span class="chip font-mono text-2xs text-muted">{versionLabel}</span>
@@ -361,7 +362,7 @@
       {#if instance.enabled && instance.discoveredAtMs === undefined && !daemonOffline}
         <p role="status" class="text-xs text-muted">{i18n.t("accountModel.finding")}</p>
       {/if}
-      {#if instance.discoveryError}<p class="text-xs text-warn">{i18n.t("accountModel.failed", {tool: meta?.shortLabel ?? instance.driver, reason: instance.discoveryError})}</p>{/if}
+      {#if instance.discoveryError}<p class="text-xs text-warn">{i18n.t("accountModel.failed", {tool: meta?.shortLabel ?? instance.displayName, reason: instance.discoveryError})}</p>{/if}
       {#if instance.catalogBuiltin !== undefined && instance.models.some(m => !customModels.includes(m))}
         <p class="text-xs text-muted">{i18n.t(instance.catalogBuiltin ? "accountModel.builtin" : "accountModel.account")}</p>
       {/if}
@@ -421,9 +422,11 @@
 
     <!-- Sign in section -->
     <div class="p-4">
-      {#if onUpdateFolder && meta}
+      {#if instance.driver.startsWith("acpRegistry:") && !folderVariable}
+        <p class="mb-3 text-xs text-muted">{t("providers.unknownAccountFolder")}</p>
+      {:else if onUpdateFolder && meta}
         <div class="mb-3">
-          <AccountFolder bind:home={folderDraft} custom={!!meta.profileEnvVar} />
+          <AccountFolder bind:home={folderDraft} custom={!!folderVariable} />
           {#if JSON.stringify(folderDraft) !== JSON.stringify(instance.accountHome ?? "system")}
             <button type="button" class="btn btn-sm mt-2" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{t("provider.saveFolder")}</button>
           {/if}
@@ -449,7 +452,7 @@
             {#if detection?.installed && detection.binaryPath}
               Detected at <code class="font-mono text-fg">{detection.binaryPath}</code>
             {:else}
-              Leave blank to auto-detect <code class="font-mono text-fg">{meta?.defaultBinary ?? instance.driver}</code> on PATH.
+              Leave blank to auto-detect <code class="font-mono text-fg">{detection?.binaryName ?? meta?.defaultBinary ?? instance.displayName}</code> on PATH.
             {/if}
           </p>
         </div>
@@ -474,7 +477,7 @@
         <input
           type="text"
           class="field !h-8 min-w-52 flex-1 font-mono text-xs"
-          placeholder={detection?.binaryPath ?? meta?.defaultBinary ?? instance.driver}
+          placeholder={detection?.binaryPath ?? meta?.defaultBinary ?? instance.displayName}
           aria-label="CLI binary path"
           spellcheck="false"
           disabled={daemonOffline || busy === "binary"}

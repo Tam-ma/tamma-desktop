@@ -76,6 +76,13 @@ pub fn driver_binary_candidates(driver: &DriverKind) -> &'static [&'static str] 
 /// Official login argv (subcommand arguments after the binary) for a CLI driver.
 pub fn driver_login_args(driver: &DriverKind) -> Option<&'static [&'static str]> {
     match driver {
+        DriverKind::AcpRegistry(id) => match id.as_str() {
+            "kimi-code" | "kimi" => Some(&["login"]),
+            "glm-acp-agent" => Some(&["--setup"]),
+            "qwen-code" => Some(&[]),
+            "goose" => Some(&["configure"]),
+            _ => None,
+        },
         DriverKind::ClaudeAgent => Some(&["auth", "login"]),
         DriverKind::Codex => Some(&["login"]),
         DriverKind::Gemini => Some(&[]),

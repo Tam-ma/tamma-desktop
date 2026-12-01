@@ -5,6 +5,7 @@
   multi-provider review panel matrix (siblings sharing a panel_id).
 -->
 <script lang="ts">
+  import { providerLabel } from "../../usage/model";
   import { obj } from "../../ipc/daemon-ops";
   import { untrack } from "svelte";
   import { actionsFor, flatten, normalizeTree, panels, rootsOf, type ThreadNode } from "../../threads/tree";
@@ -141,7 +142,7 @@
             </button>
             <span class="text-2xs text-faint">{r.node.role}</span>
             {#if r.node.workspaceMode === "worktree"}<span class="chip !h-5 font-mono text-2xs" title={r.node.branch ?? "worktree"}><Icon name="branch" size={10} />worktree</span>{/if}
-            {#if r.node.provider}<span class="chip !h-5 text-2xs" title={r.node.model ?? ""}>{r.node.provider}</span>{/if}
+            {#if r.node.provider}<span class="chip !h-5 text-2xs" title={r.node.model ?? ""}>{providerLabel(r.node.provider)}</span>{/if}
             <span class="flex w-28 items-center justify-end truncate text-right text-2xs {stateTone(r.node.workState)}">
               {#if r.node.workState === "completed" && r.depth === 0 && isCompletionAllDone(daemon.state.completions[r.node.id])}
                 <TamStamp size={16} />
@@ -203,7 +204,7 @@
           <tbody>
             {#each m.columns as c (c.threadId)}
               <tr>
-                <td class="py-0.5">{c.provider}</td>
+                <td class="py-0.5">{providerLabel(c.provider)}</td>
                 <td class="truncate py-0.5 font-mono text-2xs text-faint">{c.model}</td>
                 <td class="py-0.5 text-right {stateTone(c.status)}">{formatStatusLabel(c.status)}</td>
               </tr>

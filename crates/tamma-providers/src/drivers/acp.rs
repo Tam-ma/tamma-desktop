@@ -1010,7 +1010,86 @@ impl AcpDriver {
     }
 }
 
+type TerminalAuth = (Vec<String>, BTreeMap<String, String>);
+
 impl AcpDriver {
+    /// Explicit foreground check after native sign-in. A fresh session checks credentials
+    /// through the agent without sending a prompt or retaining the session.
+    pub(crate) fn verify_session(&self, ctx: &DriverContext) -> Result<(), ProviderError> {
+        let cancel = crate::driver::TurnControl::new();
+        self.with_agent(ctx, &cancel, |conn, _| {
+            self.check_session(conn, ctx, &cancel)
+        })
+    }
+
+    fn check_session(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+    ) -> Result<(), ProviderError> {
+        let result = conn
+            .call(
+                "session/new",
+                json!({"cwd":ctx.profile_root, "mcpServers":[]}),
+                self.limits.request_timeout,
+                cancel,
+            )
+            .map_err(|e| match e {
+                CallError::Rpc(r) => Self::rpc_failure(&r),
+                other => call_error("session/new", other, conn),
+            })?;
+        if str_at(&result, "sessionId").is_none() {
+            return Err(ProviderError::unsupported(
+                "The agent did not open a session.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Discover the vendor's terminal method only on explicit sign-in. The executable
+    /// remains the configured agent. All arguments must also be safe Windows shim tokens.
+    pub(crate) fn terminal_auth(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<Option<TerminalAuth>, ProviderError> {
+        self.with_agent(ctx, &crate::driver::TurnControl::new(), |_, init| {
+            let Some(method) = init["authMethods"]
+                .as_array()
+                .and_then(|methods| methods.iter().find(|m| m["type"] == "terminal"))
+            else {
+                return Ok(None);
+            };
+            let mut args = Self::args(ctx)?;
+            if let Some(raw) = method.get("args") {
+                args.extend(
+                    serde_json::from_value::<Vec<String>>(raw.clone()).map_err(|_| {
+                        ProviderError::unsupported("Invalid terminal sign-in arguments")
+                    })?,
+                );
+            }
+            if args.len() > 32
+                || args.iter().any(|a| {
+                    a.len() > 256
+                        || !a
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._:/@=-".contains(&b))
+                })
+            {
+                return Err(ProviderError::unsupported(
+                    "Unsupported terminal sign-in arguments",
+                ));
+            }
+            let env = method
+                .get("env")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|_| ProviderError::unsupported("Invalid terminal sign-in environment"))?
+                .unwrap_or_default();
+            Ok(Some((args, env)))
+        })
+    }
+
     /// Runs `f` on an initialized (pooled) agent connection without creating a session.
     fn with_agent<T>(
         &self,
@@ -1151,6 +1230,9 @@ impl ProviderDriver for AcpDriver {
                 .and_then(Value::as_array)
                 .map(|a| {
                     a.iter()
+                        .filter(|m| {
+                            matches!(m.get("type").and_then(Value::as_str), None | Some("agent"))
+                        })
                         .filter_map(|m| m.get("id").and_then(Value::as_str))
                         .filter(|id| safe_token("auth method", id).is_ok())
                         .map(str::to_owned)
@@ -1158,6 +1240,17 @@ impl ProviderDriver for AcpDriver {
                 })
                 .unwrap_or_default();
             if methods.is_empty() {
+                if init["authMethods"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    return Err(ProviderError::unsupported(
+                        "Use the agent’s native sign-in.",
+                    ));
+                }
+                if matches!(self.kind, DriverKind::AcpRegistry(_)) {
+                    self.check_session(conn, ctx, cancel)?;
+                }
                 return Ok(crate::setup::LoginOutcome {
                     verified: true,
                     detail: "the agent requires no sign-in".into(),

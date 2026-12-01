@@ -18,7 +18,7 @@ import { en } from "./i18n/catalog.en";
 const SRC = fileURLToPath(new URL("..", import.meta.url));
 
 /** Names of internal parts. The thing people talk to is "Tamma"; the optional cloud feature is "Tamma AI". */
-const BANNED = /tammad|daemon|orchestrat|brain|tammaai|lawh|saqr|\bpool(?:ed|ing|s)?\b|fail ?over|rotation/i;
+const BANNED = /acpRegistry:|tammad|daemon|orchestrat|brain|tammaai|lawh|saqr|\bpool(?:ed|ing|s)?\b|fail ?over|rotation/i;
 /** The same names as they were rendered in Arabic. `لوح` is allowed inside `لوحة` (panel, keyboard). */
 const BANNED_AR = /لوح(?!ة)|صقر|منسّق|منسق|عقل|الخادم|محرّك|محرك/;
 

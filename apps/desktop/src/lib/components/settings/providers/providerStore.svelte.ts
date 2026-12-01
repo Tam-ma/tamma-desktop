@@ -238,7 +238,7 @@ export async function probeProviderCli(options: {
     }
   }
 
-  if (!options.instanceId && options.driver && isTauri()) {
+  if (!options.instanceId && options.driver && !options.driver.startsWith("acpRegistry:") && isTauri()) {
     try {
       const raw = await invoke<unknown>("detect_provider", {
         driver: options.driver,
