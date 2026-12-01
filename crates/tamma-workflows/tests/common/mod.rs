@@ -76,7 +76,11 @@ impl Harness {
     }
 
     pub fn config(&self) -> WorkflowsConfig {
-        let mut cfg = WorkflowsConfig::new(self.base.join("state").join("workflows"));
+        let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let mut cfg = WorkflowsConfig::new(
+            self.base.join("state").join("workflows"),
+            agent_pids.clone(),
+        );
         cfg.ports = Ports {
             agent: self.agent.clone(),
             implementer: self.implementer.clone(),
@@ -86,7 +90,7 @@ impl Harness {
             workspace: self.workspace.clone(),
             hub: None,
             native: self.native.clone(),
-            ..Ports::default()
+            ..Ports::with_agent_pids(agent_pids)
         };
         cfg.clock = self.clock.clone();
         cfg.faults = self.faults.clone();

@@ -135,6 +135,7 @@ impl ServerState {
         let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
             super::provider_event_sink(store.clone()),
         ));
+        let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         ServerState {
             notice_cache: Default::default(),
             decisions: None,
@@ -148,6 +149,7 @@ impl ServerState {
             workspace: None,
             pty: Arc::new(tamma_pty::PtySupervisor::new(
                 tamma_pty::SupervisorConfig::default(),
+                agent_pids.clone(),
             )),
             workspace_roots: Vec::new(),
             providers: None,
@@ -160,7 +162,7 @@ impl ServerState {
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
             user_session_secret: super::UserSessionSecret::generate(),
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            agent_pids,
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
             turns,

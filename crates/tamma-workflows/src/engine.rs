@@ -3614,7 +3614,10 @@ mod tests {
     fn waiting_driver_hands_off_before_its_guard_drops() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wf = Workflows::open(
-            crate::WorkflowsConfig::new(dir.path().into()),
+            crate::WorkflowsConfig::new(
+                dir.path().into(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
             std::sync::Arc::new(|_| Ok(())),
         )
         .expect("open workflow store");

@@ -264,7 +264,7 @@ fn fixture(driver: &str, config: Value) -> Fixture {
         profile_root: profile.root,
         cwd: Some(ws),
         mcp_servers: vec![McpServerSpec::new("tamma", "tamma").arg("mcp")],
-        agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
     };
     Fixture {
         _tmp: tmp,

@@ -26,6 +26,11 @@ const ERROR_BAD_LENGTH: i32 = 24;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const ERROR_PARTIAL_COPY: i32 = 299;
 
+/// Classifies Win32 errors from Toolhelp32 snapshot/walk APIs.
+///
+/// `ERROR_BAD_LENGTH` is explicitly documented by Microsoft as retryable when the process table
+/// changes during `CreateToolhelp32Snapshot`; the remaining codes are observed transient
+/// conditions under heavy process churn.
 fn is_transient_snapshot_error(code: Option<i32>) -> bool {
     matches!(
         code,
@@ -39,13 +44,16 @@ fn is_transient_snapshot_error(code: Option<i32>) -> bool {
     )
 }
 
-fn classify_last_error() -> SnapshotError {
-    let code = std::io::Error::last_os_error().raw_os_error();
+fn classify_os_error(code: Option<i32>) -> SnapshotError {
     if is_transient_snapshot_error(code) {
         SnapshotError::Transient(code)
     } else {
         SnapshotError::Permanent(code)
     }
+}
+
+fn classify_last_error() -> SnapshotError {
+    classify_os_error(std::io::Error::last_os_error().raw_os_error())
 }
 
 struct OwnedHandle(HANDLE);
@@ -108,6 +116,10 @@ pub(crate) fn try_process_parents() -> Result<HashMap<u32, u32>, SnapshotError> 
         parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
         // SAFETY: same live snapshot handle and valid initialized `PROCESSENTRY32W`.
         ok = unsafe { Process32NextW(snap.raw(), &mut entry) };
+    }
+    let err = std::io::Error::last_os_error().raw_os_error();
+    if err != Some(ERROR_NO_MORE_FILES) {
+        return Err(classify_os_error(err));
     }
     Ok(parents)
 }

@@ -150,6 +150,19 @@ jobs:
       - run: cargo test --locked -p tamma-connectors --lib vault::windows_acl
       - run: cargo test --locked -p tamma-decide --test replay
 
+  daemon-windows:
+    name: Daemon & Core (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked -p tamma-core -p tammad --lib -- -D warnings
+      - run: cargo test --locked -p tamma-core
+      - run: cargo test --locked -p tammad --lib
+
   desktop-tauri:
     name: Desktop Host (${{ matrix.os }})
     # apps/desktop/src-tauri is its own Cargo project (not a workspace member).

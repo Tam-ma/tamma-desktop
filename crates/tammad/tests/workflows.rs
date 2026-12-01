@@ -67,7 +67,7 @@ impl Fx {
             chat: self.chat.clone(),
             workspace: None,
             hub: None,
-            ..Ports::default()
+            ..Ports::with_agent_pids(tamma_core::agent_pids::AgentPidRegistry::new())
         };
         config.workflow_ports_injected = true;
         config.workflows.faults = self.faults.clone();
@@ -464,7 +464,9 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         &[("sum.js", "module.exports = (a,b) => a + b;")],
     );
     let daemon = fx
-        .start_with_runner(Arc::new(tamma_workflows::ports::ProcessRunner::default()))
+        .start_with_runner(Arc::new(tamma_workflows::ports::ProcessRunner::new(
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )))
         .await;
     let mut c = client(&daemon).await;
     call(
@@ -1365,7 +1367,7 @@ async fn only_the_desktop_session_answers_an_agents_question() {
     let mut cfg = fx.home.config().workflows;
     cfg.ports = Ports {
         chat: fx.chat.clone(),
-        ..Ports::default()
+        ..Ports::with_agent_pids(tamma_core::agent_pids::AgentPidRegistry::new())
     };
     cfg.clock = fx.clock.clone();
     let tamma = tamma_workflows::Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();

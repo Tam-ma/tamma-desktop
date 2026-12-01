@@ -12,8 +12,15 @@ use tamma_pty::{PtySupervisor, SpawnRequest};
 #[ignore = "requires the Windows CI provider installation"]
 fn official_login_streams_visible_output() {
     let root = tempfile::tempdir().unwrap();
-    let hub =
-        Arc::new(ProviderHub::open(HubConfig::new(root.path().into()), Arc::new(|_| {})).unwrap());
+    let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig::new(root.path().into()),
+            Arc::new(|_| {}),
+            agent_pids.clone(),
+        )
+        .unwrap(),
+    );
     let driver = std::env::var("SMOKE_DRIVER").unwrap();
     hub.register(serde_json::from_value(json!({"instance_id":"smoke","driver":driver})).unwrap())
         .unwrap();
@@ -28,7 +35,7 @@ fn official_login_streams_visible_output() {
     // Supply an inert browser only to the test process. No browser override is
     // inherited by production login terminals.
     launch.env.push(("BROWSER".into(), "where.exe".into()));
-    let supervisor = PtySupervisor::new(Default::default());
+    let supervisor = PtySupervisor::new(Default::default(), agent_pids);
     let term = supervisor
         .spawn_login(
             launch.cwd,

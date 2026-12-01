@@ -65,12 +65,13 @@ impl DaemonExecutor {
         workspace_root: Option<PathBuf>,
         workflows: Weak<Workflows>,
         workflow: Option<WorkflowRow>,
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     ) -> Self {
         DaemonExecutor {
             hub,
             workspace_root,
             projects: None,
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
+            agent_pids,
             workflows,
             workflow,
             worktree: OnceLock::new(),
@@ -912,14 +913,13 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             wait: false,
         };
         let root = workflow.params["repo_path"].as_str().map(PathBuf::from);
-        let mut exec = DaemonExecutor::new(
+        let exec = Arc::new(DaemonExecutor::new(
             self.hub.clone(),
             root,
             self.workflows.clone(),
             Some(workflow.clone()),
-        );
-        exec.agent_pids = self.agent_pids.clone();
-        let exec = Arc::new(exec);
+            self.agent_pids.clone(),
+        ));
         let run = self
             .runtime
             .block_on(self.service.run_from_chat(params, exec))

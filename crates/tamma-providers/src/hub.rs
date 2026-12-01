@@ -1640,7 +1640,11 @@ struct Dispatch {
 
 impl ProviderHub {
     /// Opens (or initializes) the hub under `config.providers_dir`.
-    pub fn open(config: HubConfig, sink: EventSink) -> Result<Self, HubError> {
+    pub fn open(
+        config: HubConfig,
+        sink: EventSink,
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    ) -> Result<Self, HubError> {
         let layout = ProfileLayout::new(config.providers_dir.clone())?;
         let state_path = config.providers_dir.join("state.json");
         let mut state: HubState = match std::fs::read(&state_path) {
@@ -1695,7 +1699,7 @@ impl ProviderHub {
             ambient: config.ambient,
             sink,
             default_mcp_servers: config.default_mcp_servers,
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
+            agent_pids,
             logins: LoginRegistry::default(),
             identity_salt,
             pricing,

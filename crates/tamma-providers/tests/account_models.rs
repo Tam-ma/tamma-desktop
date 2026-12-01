@@ -20,7 +20,14 @@ fn add_discovers_and_startup_refreshes_only_empty_or_stale_catalogs() {
         let mut cfg = HubConfig::new(dir.path().into());
         cfg.clock = clock.clone();
         cfg.factory = factory.clone();
-        Arc::new(ProviderHub::open(cfg, Arc::new(|_| {})).unwrap())
+        Arc::new(
+            ProviderHub::open(
+                cfg,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        )
     };
     let hub = open();
     let shim = factory.account("work");
@@ -92,7 +99,14 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","se
     let mut cfg = HubConfig::new(home.join(".tamma/providers"));
     cfg.ambient =
         tamma_providers::AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
-    let hub = Arc::new(ProviderHub::open(cfg, Arc::new(|_| {})).unwrap());
+    let hub = Arc::new(
+        ProviderHub::open(
+            cfg,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
     hub.register(spec(json!({"driver":"claude","account_home":{"custom":account_folder},"instance_id":"work","config":{"binary":script}}))).unwrap();
     hub.update(spec(json!({"instance_id":"work","default_model":"haiku"})))
         .unwrap();
@@ -116,8 +130,14 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","se
 #[test]
 fn model_id_limit_is_identical_for_defaults_and_routes() {
     let dir = tempfile::tempdir().unwrap();
-    let hub =
-        Arc::new(ProviderHub::open(HubConfig::new(dir.path().into()), Arc::new(|_| {})).unwrap());
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig::new(dir.path().into()),
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
     hub.register(spec(json!({"driver":"claude","instance_id":"work"})))
         .unwrap();
     for length in [128, 129] {
@@ -137,7 +157,14 @@ fn restrictive_role_checks_the_current_account_default_before_launch() {
     let factory = ScriptedFactory::new();
     let mut cfg = HubConfig::new(dir.path().into());
     cfg.factory = factory.clone();
-    let hub = Arc::new(ProviderHub::open(cfg, Arc::new(|_| {})).unwrap());
+    let hub = Arc::new(
+        ProviderHub::open(
+            cfg,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
     hub.register(spec(json!({"driver":"claude","instance_id":"work"})))
         .unwrap();
     for rules in [
@@ -192,6 +219,7 @@ fn registration_returns_while_catalog_driver_is_blocked() {
                     done.send(()).unwrap();
                 }
             }),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );
@@ -215,7 +243,14 @@ fn saving_an_automatic_task_preserves_the_account_default_reference() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = HubConfig::new(dir.path().into());
     cfg.factory = ScriptedFactory::new();
-    let hub = Arc::new(ProviderHub::open(cfg, Arc::new(|_| {})).unwrap());
+    let hub = Arc::new(
+        ProviderHub::open(
+            cfg,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
     hub.register(spec(json!({"driver":"claude","instance_id":"work"})))
         .unwrap();
     hub.update(spec(json!({"instance_id":"work","default_model":"haiku"})))
@@ -269,6 +304,7 @@ if [ -f '{}' ]; then echo '{{"loggedIn":true}}'; else echo '{{"loggedIn":false}}
                     tx.send(()).unwrap();
                 }
             }),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );

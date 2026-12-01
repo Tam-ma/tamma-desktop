@@ -109,6 +109,7 @@ fn every_emitted_event_is_accepted_by_the_store() {
                 default_mcp_servers: Vec::new(),
             },
             sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );
@@ -247,6 +248,7 @@ fn changing_the_binary_retries_an_unsupported_quota_method() {
                 ..HubConfig::new(dir.path().join("providers"))
             },
             Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );

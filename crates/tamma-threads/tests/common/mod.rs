@@ -108,6 +108,7 @@ impl Fx {
                     default_mcp_servers: Vec::new(),
                 },
                 Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
             )
             .unwrap(),
         );

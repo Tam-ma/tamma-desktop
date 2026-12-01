@@ -54,7 +54,7 @@ fn mk_ctx(driver: &str, config: Value, bound: Option<&str>) -> (tempfile::TempDi
         profile_root: profile.root,
         cwd: None,
         mcp_servers: Vec::new(),
-        agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
     };
     (tmp, ctx)
 }

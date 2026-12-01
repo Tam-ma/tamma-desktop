@@ -71,8 +71,6 @@ pub struct SupervisorConfig {
     /// Exited terminals kept for post-exit scrollback before the oldest is dropped.
     pub max_exited_retained: usize,
     pub default_lease_ttl: Duration,
-    /// Registry where non-user-opened terminal PIDs are tracked for governance checks.
-    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
 impl Default for SupervisorConfig {
@@ -84,7 +82,6 @@ impl Default for SupervisorConfig {
             max_terminals: 32,
             max_exited_retained: 16,
             default_lease_ttl: Duration::from_secs(30),
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
         }
     }
 }
@@ -113,6 +110,7 @@ pub struct SpawnRequest {
 /// The registry of supervised terminals.
 pub struct PtySupervisor {
     config: SupervisorConfig,
+    agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     session_generation: u64,
     terminals: Mutex<HashMap<String, Arc<Terminal>>>,
     events: Mutex<Option<EventSink>>,
@@ -128,11 +126,15 @@ impl std::fmt::Debug for PtySupervisor {
 }
 
 impl PtySupervisor {
-    pub fn new(config: SupervisorConfig) -> Self {
+    pub fn new(
+        config: SupervisorConfig,
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    ) -> Self {
         // A fresh generation per daemon run: leases from a previous run can never match.
         let session_generation = uuid::Uuid::now_v7().as_u64_pair().0;
         PtySupervisor {
             config,
+            agent_pids,
             session_generation,
             terminals: Mutex::new(HashMap::new()),
             events: Mutex::new(None),
@@ -255,7 +257,7 @@ impl PtySupervisor {
                 max_bytes: self.config.max_bytes,
                 grace: self.config.kill_grace,
                 events: self.sink(),
-                agent_pids: self.config.agent_pids.clone(),
+                agent_pids: self.agent_pids.clone(),
             },
         )?;
         self.map().insert(id, terminal.clone());

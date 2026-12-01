@@ -33,6 +33,7 @@ fn hub(dir: &std::path::Path, ids: &[&str]) -> (Arc<ScriptedFactory>, Arc<Provid
                 default_mcp_servers: Vec::new(),
             },
             sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );
@@ -220,7 +221,12 @@ fn legacy_subscription_policy_loads_and_is_removed_on_save() {
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let mut config = HubConfig::new(root.clone());
         config.factory = ScriptedFactory::new();
-        let reopened = ProviderHub::open(config, Arc::new(|_| {})).unwrap();
+        let reopened = ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap();
         let r = reopened
             .run_turn(spec(turn("wf-migrate", None, None)))
             .unwrap();
@@ -251,6 +257,7 @@ fn default_chain_and_review_authors_fail_closed_with_restrictions_unenforced() {
                 default_mcp_servers: Vec::new(),
             },
             sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );

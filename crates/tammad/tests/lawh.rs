@@ -44,7 +44,7 @@ impl Fx {
             chat: ScriptedChat::new(),
             workspace: None,
             hub: None,
-            ..Ports::default()
+            ..Ports::with_agent_pids(tamma_core::agent_pids::AgentPidRegistry::new())
         };
         config.workflow_ports_injected = true;
         config.schedule_tick = None;

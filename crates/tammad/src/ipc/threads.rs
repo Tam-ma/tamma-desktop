@@ -152,7 +152,10 @@ mod settings_tests {
 
         let policies = Arc::new(
             tamma_workflows::Workflows::open(
-                tamma_workflows::WorkflowsConfig::for_state_root(&root),
+                tamma_workflows::WorkflowsConfig::for_state_root(
+                    &root,
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
                 Arc::new(|_| Ok(())),
             )
             .unwrap(),

@@ -5,7 +5,9 @@
 //! or approve actions on the user's behalf.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 /// Environment marker injected into every provider/agent process launched by `tammad`.
 /// Governance CLI commands refuse to execute whenever this marker is present, regardless of TTY.
@@ -15,28 +17,26 @@ pub const AGENT_SESSION_ENV: &str = "TAMMA_AGENT_SESSION";
 ///
 /// Each `tammad` daemon instance owns its own [`AgentPidRegistry::new`] so multiple in-process
 /// daemon instances (e.g. parallel integration tests) never leak tracked PIDs into each other.
-/// Standalone callers that do not pass a custom registry default to [`AgentPidRegistry::global`].
+/// Intentionally does NOT implement `Default` (and exposes no global fallback outside `#[cfg(test)]`)
+/// so any new spawn site that forgets to thread the daemon's registry fails to compile instead of
+/// failing open.
 #[derive(Debug, Clone)]
 pub struct AgentPidRegistry {
     pids: Arc<Mutex<HashMap<u32, usize>>>,
 }
 
-impl Default for AgentPidRegistry {
-    fn default() -> Self {
-        Self::global()
-    }
-}
-
 impl AgentPidRegistry {
     /// Creates an isolated registry scoped to one daemon instance.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
             pids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Returns the process-global fallback registry.
-    pub fn global() -> Self {
+    /// Returns a process-global registry for unit tests inside `tamma-core`.
+    #[cfg(test)]
+    fn global() -> Self {
         static GLOBAL: OnceLock<AgentPidRegistry> = OnceLock::new();
         GLOBAL.get_or_init(Self::new).clone()
     }
@@ -100,17 +100,20 @@ impl Drop for AgentPidGuard {
     }
 }
 
-/// Records `pid` in the process-global registry until the returned guard is dropped.
+/// Records `pid` in the test-only process-global registry until the returned guard is dropped.
+#[cfg(test)]
 pub fn register(pid: u32) -> AgentPidGuard {
     AgentPidRegistry::global().register(pid)
 }
 
-/// Returns `true` if `pid` is currently registered in the process-global registry.
+/// Returns `true` if `pid` is currently registered in the test-only process-global registry.
+#[cfg(test)]
 pub fn contains(pid: u32) -> bool {
     AgentPidRegistry::global().contains(pid)
 }
 
-/// Snapshot of all currently registered provider/agent child PIDs in the process-global registry.
+/// Snapshot of all currently registered provider/agent child PIDs in the test-only global registry.
+#[cfg(test)]
 pub fn snapshot() -> HashSet<u32> {
     AgentPidRegistry::global().snapshot()
 }

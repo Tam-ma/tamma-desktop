@@ -370,6 +370,11 @@ fn walk_parents_intersects(
     min_root_ppid: u32,
     mut creation_time: impl FnMut(u32) -> Option<u64>,
 ) -> bool {
+    if !parents.contains_key(&pid) {
+        // Fail closed if the peer itself is missing from the snapshot (truncated snapshot or
+        // peer exited mid-check while an agent process is active).
+        return true;
+    }
     let mut cur = pid;
     let mut cur_ctime = creation_time(cur);
     let mut visited = HashSet::new();
@@ -471,7 +476,16 @@ fn try_ps_parents() -> Result<HashMap<u32, u32>, SnapshotError> {
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LC_ALL", "C")
         .output()
-        .map_err(|e| SnapshotError::Transient(e.raw_os_error()))?;
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) {
+                SnapshotError::Transient(e.raw_os_error())
+            } else {
+                SnapshotError::Permanent(e.raw_os_error())
+            }
+        })?;
     if !out.status.success() {
         return Err(SnapshotError::Transient(out.status.code()));
     }
@@ -756,30 +770,154 @@ mod tests {
 
     #[test]
     fn recycled_windows_parent_pid_does_not_falsely_flag_older_peer_while_real_child_is_blocked() {
-        let tracked: HashSet<u32> = [4200].into_iter().collect();
+        // Realistic Windows process tree:
+        //   dead logon/launcher PID 100 -> explorer (200, t=100) -> TammaDesktop (300, t=200)
+        //                                                        -> tammad (400, t=300)
+        // Later at t=500, tammad spawns an agent child that Windows assigns recycled PID 100.
+        // That agent spawns grandchild 500 at t=600.
+        let tracked: HashSet<u32> = [100].into_iter().collect();
         let mut table = HashMap::new();
-        // Peer 9000 (Desktop / test runner) was spawned at t=100 by dead parent PID 4200.
-        // Later at t=500, daemon spawned an agent child that Windows assigned recycled PID 4200.
-        // That agent spawned grandchild 9500 at t=600.
-        table.insert(9000, 4200);
-        table.insert(4200, 9000);
-        table.insert(9500, 4200);
-        let ctimes: HashMap<u32, u64> = [(9000, 100), (4200, 500), (9500, 600)]
-            .into_iter()
-            .collect();
+        table.insert(200, 100); // explorer -> dead logon PID 100 (now recycled)
+        table.insert(300, 200); // TammaDesktop -> explorer
+        table.insert(400, 300); // tammad -> TammaDesktop
+        table.insert(100, 400); // recycled agent child -> tammad
+        table.insert(500, 100); // agent grandchild -> recycled agent child
+        let ctimes: HashMap<u32, u64> =
+            [(200, 100), (300, 200), (400, 300), (100, 500), (500, 600)]
+                .into_iter()
+                .collect();
 
         assert!(
-            !walk_parents_intersects(9000, &table, &tracked, 0, |p| ctimes.get(&p).copied()),
-            "older peer whose dead parent PID was recycled for a newer agent must not be flagged"
+            !walk_parents_intersects(300, &table, &tracked, 0, |p| ctimes.get(&p).copied()),
+            "TammaDesktop must not be flagged when an older ancestor's dead parent PID is recycled for a newer agent"
         );
         assert!(
-            walk_parents_intersects(9500, &table, &tracked, 0, |p| ctimes.get(&p).copied()),
-            "real child created after the tracked agent must remain blocked"
+            walk_parents_intersects(500, &table, &tracked, 0, |p| ctimes.get(&p).copied()),
+            "real agent grandchild created after the tracked agent must remain blocked"
         );
         assert!(
-            walk_parents_intersects(9500, &table, &tracked, 0, |_| None),
+            walk_parents_intersects(500, &table, &tracked, 0, |_| None),
             "unavailable creation times must remain fail-closed"
         );
+    }
+
+    #[test]
+    fn missing_peer_in_snapshot_fails_closed() {
+        let tracked: HashSet<u32> = [500].into_iter().collect();
+        let mut table = HashMap::new();
+        table.insert(500, 1);
+        assert!(
+            walk_parents_intersects(999, &table, &tracked, 0, |_| None),
+            "peer missing from snapshot must fail closed while an agent is active"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_command_registers_pid_so_grandchild_is_caught_as_agent_descendant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let reg = tamma_core::agent_pids::AgentPidRegistry::new();
+        let empty = HashSet::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; echo 'http://127.0.0.1:{port}/'; wait",
+            pid_file.display()
+        );
+        let argv = vec!["sh".to_owned(), "-c".to_owned(), script];
+        let (_url, guard) = tamma_workflows::visual_verify::start_preview_command_with_timeout(
+            tmp.path(),
+            &argv,
+            None,
+            Duration::from_secs(5),
+            &reg,
+        )
+        .expect("preview command should start");
+        let preview_pid = match &guard {
+            tamma_workflows::visual_verify::AppUnderTest::PreviewProcess(g) => g.pid(),
+            other => panic!("expected PreviewProcess, got {other:?}"),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let grandchild_pid: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild pid was never written"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        assert!(
+            is_agent_descendant(preview_pid, &reg, &empty),
+            "preview_command process itself must be classified as an agent"
+        );
+        assert!(
+            is_agent_descendant(grandchild_pid, &reg, &empty),
+            "grandchild spawned by preview_command must be classified as an agent descendant"
+        );
+
+        drop(guard);
+        drop(listener);
+        assert!(
+            !reg.contains(preview_pid),
+            "preview_command PID must be unregistered after guard drop"
+        );
+        assert!(
+            !is_agent_descendant(preview_pid, &reg, &empty),
+            "dropped preview_command PID must no longer match agent ancestry"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_toolhelp_snapshot_and_creation_time_work_on_real_processes() {
+        let self_pid = std::process::id();
+        let parents = snapshot_parents_with_retry(
+            PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+            default_snapshot_retry_delay,
+            crate::ipc::win_peer::try_process_parents,
+        )
+        .expect("Toolhelp32 process snapshot should succeed on Windows");
+        assert!(
+            parents.contains_key(&self_pid),
+            "current test process PID {self_pid} must appear in Toolhelp32 snapshot"
+        );
+        let self_ctime = crate::ipc::win_peer::process_creation_time(self_pid)
+            .expect("GetProcessTimes should return creation time for current process");
+        assert!(self_ctime > 0);
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 15 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("spawn child process on Windows");
+        let child_pid = child.id();
+        let child_ctime = crate::ipc::win_peer::process_creation_time(child_pid)
+            .expect("GetProcessTimes should return creation time for spawned child");
+        assert!(
+            child_ctime >= self_ctime,
+            "child creation time ({child_ctime}) must be >= parent creation time ({self_ctime})"
+        );
+
+        let reg = tamma_core::agent_pids::AgentPidRegistry::new();
+        let other = tamma_core::agent_pids::AgentPidRegistry::new();
+        let empty = HashSet::new();
+        let _guard = reg.register(self_pid);
+        assert!(
+            is_agent_descendant(child_pid, &reg, &empty),
+            "spawned child must be detected as descendant of registered parent PID on Windows"
+        );
+        assert!(
+            !is_agent_descendant(child_pid, &other, &empty),
+            "unrelated daemon registry must not classify child as an agent"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

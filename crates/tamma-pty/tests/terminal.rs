@@ -100,7 +100,10 @@ fn wait_gone(pattern: &str) {
 #[test]
 fn native_spawn_resize_and_failed_start() {
     let (_dir, ws) = workspace();
-    let sup = PtySupervisor::new(SupervisorConfig::default());
+    let sup = PtySupervisor::new(
+        SupervisorConfig::default(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
     let t = sh(&sup, &ws);
     assert!(t.pid().is_some());
     let lease = t.acquire_lease(1, "tester", TTL, false).unwrap();
@@ -185,7 +188,10 @@ fn native_spawn_resize_and_failed_start() {
 #[test]
 fn ring_bounds_and_resume_gap() {
     let (_dir, ws) = workspace();
-    let sup = PtySupervisor::new(SupervisorConfig::default());
+    let sup = PtySupervisor::new(
+        SupervisorConfig::default(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
 
     // 6,000 lines: bounded to 5,000 with an exact retained offset.
     let lines = sup
@@ -297,7 +303,10 @@ fn ring_bounds_and_resume_gap() {
 #[test]
 fn reattach_after_view_exit() {
     let (_dir, ws) = workspace();
-    let sup = PtySupervisor::new(SupervisorConfig::default());
+    let sup = PtySupervisor::new(
+        SupervisorConfig::default(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
     let t = sh(&sup, &ws);
     let pid = t.pid();
 
@@ -344,7 +353,10 @@ fn reattach_after_view_exit() {
 #[test]
 fn competing_terminal_writers() {
     let (_dir, ws) = workspace();
-    let sup = PtySupervisor::new(SupervisorConfig::default());
+    let sup = PtySupervisor::new(
+        SupervisorConfig::default(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
     let t = sh(&sup, &ws);
 
     // Two simultaneous acquisitions grant exactly one lease.
@@ -426,7 +438,10 @@ fn competing_terminal_writers() {
 #[test]
 fn process_tree_exit_cleanup() {
     let (_dir, ws) = workspace();
-    let sup = PtySupervisor::new(SupervisorConfig::default());
+    let sup = PtySupervisor::new(
+        SupervisorConfig::default(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
     let exits = Arc::new(AtomicUsize::new(0));
     {
         let exits = exits.clone();
