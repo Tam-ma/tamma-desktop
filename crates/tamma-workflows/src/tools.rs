@@ -593,8 +593,21 @@ impl Workflows {
             })
         };
         let port = |e: crate::ports::PortError| {
+            if e.reason.as_deref() == Some("GOVERNANCE.CONFIRMATION_REQUIRED") {
+                return WorkflowError::invalid(
+                    "Changing this issue needs your OK at the current automation level.",
+                );
+            }
             WorkflowError::invalid(tamma_core::redact::sanitize(&e.message, 600))
         };
+        // Only a person's explicit confirmation counts as one for the tracker's own rules.
+        let confirmed = matches!(
+            caller,
+            ToolCaller::Person {
+                confirmed: true,
+                ..
+            }
+        );
         match planned {
             Planned::IssueRead(issue) => {
                 let found = self.issue_tracker().read(&ctx()?, &issue).map_err(port)?;
@@ -606,7 +619,7 @@ impl Workflows {
                 let command_id = command_id.unwrap_or_else(|| format!("issue-update-{}", new_id()));
                 let out = self
                     .issue_tracker()
-                    .update(&ctx()?, &issue, &change, &command_id)
+                    .update(&ctx()?, &issue, &change, &command_id, confirmed)
                     .map_err(port)?;
                 self.tool_event(
                     caller,
@@ -616,11 +629,26 @@ impl Workflows {
                 Ok(out)
             }
             Planned::Watch(spec, label) => {
+                if let WatchSpec::Alert { query, .. } = &spec {
+                    self.issue_tracker()
+                        .check_query(&ctx()?, query)
+                        .map_err(port)?;
+                }
                 let w = self.watch_create(project_id, spec, &label, &caller.principal())?;
+                self.tool_event(caller, tool, json!({"watchId": w.watch_id, "kind": w.kind}))?;
                 Ok(json!({"watch": w}))
             }
-            Planned::List => self.watch_list_for(project_id),
-            Planned::Cancel(id) => self.watch_cancel_for(project_id, &id, &caller.principal()),
+            Planned::List => {
+                let out = self.watch_list_for(project_id)?;
+                let count = out["watchers"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"count": count}))?;
+                Ok(out)
+            }
+            Planned::Cancel(id) => {
+                let out = self.watch_cancel_for(project_id, &id, &caller.principal())?;
+                self.tool_event(caller, tool, json!({"watchId": id}))?;
+                Ok(out)
+            }
         }
     }
 

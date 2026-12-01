@@ -39,8 +39,16 @@ pub type Waker = Arc<dyn Fn(String, String) + Send + Sync>;
 
 /// Active watchers per project.
 pub const MAX_WATCHERS_PER_PROJECT: i64 = 50;
-/// Files a file watcher fingerprints per poll.
+/// Directory entries a file watcher looks at per poll.
 const MAX_WALK: usize = 20_000;
+/// A file watcher walks its project folder at most this often.
+const FILE_POLL_MS: i64 = 2 * 60_000;
+/// Shortest gap between two runs of a repeating wake-up.
+const WAKE_MIN_GAP_MS: i64 = 5 * 60_000;
+/// Upcoming runs checked for that gap.
+const WAKE_GAP_SAMPLES: usize = 64;
+/// Issue keys one alert firing names; the rest wait for the next poll.
+const MAX_FIRE_KEYS: usize = 10;
 /// Alert poll interval bounds (minutes).
 const ALERT_MIN_MINUTES: u64 = 5;
 const ALERT_MAX_MINUTES: u64 = 24 * 60;
@@ -141,26 +149,41 @@ pub(crate) fn validate_glob(glob: &str) -> Result<String> {
     Ok(g)
 }
 
-/// Fingerprint of every file under `root` matching `glob`: `(digest, matched)`.
-pub(crate) fn fingerprint(root: &Path, glob: &str) -> (String, usize) {
+/// A fingerprint of the files a watcher matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    pub digest: String,
+    pub matched: usize,
+    /// The walk stopped at [`MAX_WALK`] entries. Directories are walked in name order, so a
+    /// truncated walk still covers the same part of the folder every time.
+    pub truncated: bool,
+}
+
+/// Fingerprint of every file under `root` matching `glob`.
+pub(crate) fn fingerprint(root: &Path, glob: &str) -> Fingerprint {
     let mut entries: Vec<(String, u64, u128)> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
+    let mut truncated = false;
+    'walk: while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in rd.flatten() {
+        let mut children: Vec<std::fs::DirEntry> = rd.flatten().collect();
+        children.sort_by_key(std::fs::DirEntry::file_name);
+        let mut subdirs = Vec::new();
+        for entry in children {
             visited += 1;
             if visited > MAX_WALK {
-                break;
+                truncated = true;
+                break 'walk;
             }
             let Ok(meta) = entry.metadata() else { continue };
             let path = entry.path();
             if meta.is_dir() {
                 let name = entry.file_name();
                 if !SKIP_DIRS.iter().any(|s| name == *s) {
-                    stack.push(path);
+                    subdirs.push(path);
                 }
                 continue;
             }
@@ -180,6 +203,8 @@ pub(crate) fn fingerprint(root: &Path, glob: &str) -> (String, usize) {
                 entries.push((rel, meta.len(), mtime));
             }
         }
+        // Depth first, in name order.
+        stack.extend(subdirs.into_iter().rev());
     }
     entries.sort();
     let mut h = Sha256::new();
@@ -189,7 +214,41 @@ pub(crate) fn fingerprint(root: &Path, glob: &str) -> (String, usize) {
         h.update(len.to_le_bytes());
         h.update(mtime.to_le_bytes());
     }
-    (hex::encode(h.finalize()), entries.len())
+    Fingerprint {
+        digest: hex::encode(h.finalize()),
+        matched: entries.len(),
+        truncated,
+    }
+}
+
+/// How a watcher moves on after a check, written in the same transaction as its firing.
+#[derive(Debug, Clone, Default)]
+struct Advance {
+    /// The new cursor (`None` keeps it).
+    cursor: Option<Value>,
+    next_at_ms: Option<i64>,
+    /// The watcher is done (a one-off wake-up).
+    finish: bool,
+}
+
+/// Refuses a repeating schedule that would run more often than every 5 minutes.
+fn check_wake_gap(cron: &Cron, off: time::UtcOffset, now_ms: i64) -> Result<i64> {
+    let first = cron
+        .next_after(now_ms, off)
+        .ok_or_else(|| WorkflowError::invalid("that schedule never runs"))?;
+    let mut prev = first;
+    for _ in 0..WAKE_GAP_SAMPLES {
+        let Some(next) = cron.next_after(prev, off) else {
+            break;
+        };
+        if next - prev < WAKE_MIN_GAP_MS {
+            return Err(WorkflowError::invalid(
+                "a repeating wake-up may run at most once every 5 minutes",
+            ));
+        }
+        prev = next;
+    }
+    Ok(first)
 }
 
 /// A stored watcher.
@@ -316,10 +375,7 @@ impl Workflows {
                 let cron = Cron::parse(expr).map_err(WorkflowError::invalid)?;
                 let off =
                     parse_offset(tz.as_deref().unwrap_or("UTC")).map_err(WorkflowError::invalid)?;
-                Some(
-                    cron.next_after(now_ms, off)
-                        .ok_or_else(|| WorkflowError::invalid("that schedule never runs"))?,
-                )
+                Some(check_wake_gap(&cron, off, now_ms)?)
             }
             WatchSpec::Wake {
                 at_ms: Some(at), ..
@@ -327,8 +383,7 @@ impl Workflows {
             WatchSpec::Wake { .. } => {
                 return Err(WorkflowError::invalid("give a cron schedule or a time"))
             }
-            WatchSpec::Alert { .. } => Some(now_ms),
-            WatchSpec::File { .. } => None,
+            WatchSpec::Alert { .. } | WatchSpec::File { .. } => Some(now_ms),
         };
         let label = plain_label(label);
         let watch_id = format!("watch-{}", new_id());
@@ -433,7 +488,7 @@ impl Workflows {
         for w in watchers {
             let outcome = match &w.spec {
                 WatchSpec::Wake { .. } => self.tick_wake(&w, now_ms),
-                WatchSpec::File { path_glob } => self.tick_file(&w, path_glob),
+                WatchSpec::File { path_glob } => self.tick_file(&w, path_glob, now_ms),
                 WatchSpec::Alert {
                     query,
                     interval_minutes,
@@ -448,17 +503,6 @@ impl Workflows {
             }
         }
         Ok(json!({"fired": fired}))
-    }
-
-    fn set_cursor(&self, w: &Watch, cursor: &Value, next_at_ms: Option<i64>) -> Result<()> {
-        let now = self.now();
-        self.tx(|tx| {
-            tx.execute(
-                "UPDATE watchers SET cursor = ?2, next_at_ms = ?3, updated_at = ?4 WHERE watch_id = ?1 AND state = 'active'",
-                params![w.watch_id, serde_json::to_string(cursor)?, next_at_ms, now],
-            )?;
-            Ok(())
-        })
     }
 
     fn tick_wake(&self, w: &Watch, now_ms: i64) -> Result<Option<String>> {
@@ -479,54 +523,64 @@ impl Workflows {
             }
             None => None,
         };
-        let fired = self.wake_project(
+        self.wake_project(
             w,
-            &WakeEvent {
+            Some(&WakeEvent {
                 source_key: format!("at:{due}"),
                 count: 1,
                 keys: Vec::new(),
                 late,
+            }),
+            &Advance {
+                cursor: None,
+                next_at_ms: next,
+                finish: next.is_none(),
             },
-        )?;
-        let now = self.now();
-        self.tx(|tx| {
-            if next.is_some() {
-                tx.execute(
-                    "UPDATE watchers SET next_at_ms = ?2, updated_at = ?3 WHERE watch_id = ?1 AND state = 'active'",
-                    params![w.watch_id, next, now],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE watchers SET state = 'finished', next_at_ms = NULL, updated_at = ?2 WHERE watch_id = ?1 AND state = 'active'",
-                    params![w.watch_id, now],
-                )?;
-            }
-            Ok(())
-        })?;
-        Ok(fired)
+        )
     }
 
-    fn tick_file(&self, w: &Watch, glob: &str) -> Result<Option<String>> {
+    fn tick_file(&self, w: &Watch, glob: &str, now_ms: i64) -> Result<Option<String>> {
+        if w.next_at_ms.is_some_and(|n| n > now_ms) {
+            return Ok(None);
+        }
+        let next = Some(now_ms.saturating_add(FILE_POLL_MS));
         let Some(root) = self.known_project_folder(&w.project_id)? else {
-            return Ok(None);
+            return self.wake_project(
+                w,
+                None,
+                &Advance {
+                    cursor: None,
+                    next_at_ms: next,
+                    finish: false,
+                },
+            );
         };
-        let (digest, count) = fingerprint(&root, glob);
+        let fp = fingerprint(&root, glob);
         let previous = w.cursor["digest"].as_str().map(str::to_owned);
-        if previous.as_deref() == Some(digest.as_str()) {
-            return Ok(None);
-        }
-        self.set_cursor(w, &json!({"digest": digest, "count": count}), None)?;
+        let changed = previous.as_deref() != Some(fp.digest.as_str());
+        // Each change gets the next generation, so returning to an earlier state of the files
+        // is a change too, while a replay of the same change stays a no-op.
+        let generation = w.cursor["generation"].as_u64().unwrap_or(0) + u64::from(changed);
+        let cursor = json!({
+            "digest": fp.digest,
+            "count": fp.matched,
+            "generation": generation,
+            "truncated": fp.truncated,
+        });
         // The first look is the baseline: watching starts from what is there now.
-        if previous.is_none() {
-            return Ok(None);
-        }
+        let fire = (changed && previous.is_some()).then(|| WakeEvent {
+            source_key: format!("files:{generation}:{}", fp.digest),
+            count: fp.matched,
+            keys: Vec::new(),
+            late: false,
+        });
         self.wake_project(
             w,
-            &WakeEvent {
-                source_key: format!("files:{digest}"),
-                count,
-                keys: Vec::new(),
-                late: false,
+            fire.as_ref(),
+            &Advance {
+                cursor: Some(cursor),
+                next_at_ms: next,
+                finish: false,
             },
         )
     }
@@ -557,8 +611,15 @@ impl Workflows {
                     cursor = json!({});
                 }
                 cursor["last_error"] = json!(tamma_core::redact::sanitize(&e.message, 200));
-                self.set_cursor(w, &cursor, next)?;
-                return Ok(None);
+                return self.wake_project(
+                    w,
+                    None,
+                    &Advance {
+                        cursor: Some(cursor),
+                        next_at_ms: next,
+                        finish: false,
+                    },
+                );
             }
         };
         let seen: BTreeMap<String, String> = w.cursor["seen"]
@@ -574,41 +635,101 @@ impl Workflows {
             .take(MAX_ALERT_KEYS)
             .map(|i| (i.key.clone(), i.updated_at.clone()))
             .collect();
-        let changed: Vec<String> = current
-            .iter()
-            .filter(|(k, v)| seen.get(*k) != Some(*v))
-            .map(|(k, _)| k.clone())
-            .collect();
         let baseline = w.cursor["seen"].is_null();
-        self.set_cursor(w, &json!({"seen": current}), next)?;
-        if baseline || changed.is_empty() {
-            return Ok(None);
+        let changed: Vec<String> = if baseline {
+            Vec::new()
+        } else {
+            current
+                .iter()
+                .filter(|(k, v)| self.alert_counts(w, &seen, k, v))
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        // One firing names at most `MAX_FIRE_KEYS` items. The others keep their earlier
+        // state in the cursor, so the next poll picks them up instead of dropping them.
+        let (named, later) = changed.split_at(changed.len().min(MAX_FIRE_KEYS));
+        let mut remembered = current.clone();
+        for k in later {
+            match seen.get(k) {
+                Some(v) => remembered.insert(k.clone(), v.clone()),
+                None => remembered.remove(k),
+            };
         }
-        let mut h = Sha256::new();
-        for k in &changed {
-            h.update(k.as_bytes());
-            h.update([0]);
-            h.update(current.get(k).map_or("", String::as_str).as_bytes());
-            h.update([0]);
-        }
-        let keys: Vec<String> = changed.iter().take(10).cloned().collect();
+        let next = if later.is_empty() {
+            next
+        } else {
+            Some(now_ms.saturating_add(ALERT_MIN_MINUTES as i64 * 60_000))
+        };
+        let fire = (!named.is_empty()).then(|| {
+            let mut h = Sha256::new();
+            for k in named {
+                h.update(k.as_bytes());
+                h.update([0]);
+                h.update(current.get(k).map_or("", String::as_str).as_bytes());
+                h.update([0]);
+            }
+            WakeEvent {
+                source_key: format!("alert:{}", hex::encode(h.finalize())),
+                count: named.len(),
+                keys: named.to_vec(),
+                late: false,
+            }
+        });
         self.wake_project(
             w,
-            &WakeEvent {
-                source_key: format!("alert:{}", hex::encode(h.finalize())),
-                count: changed.len(),
-                keys,
-                late: false,
+            fire.as_ref(),
+            &Advance {
+                cursor: Some(json!({"seen": remembered})),
+                next_at_ms: next,
+                finish: false,
             },
         )
     }
 
-    /// Records one wake for `w`'s project (at most once per `(watch, source_key)`) and asks
-    /// the host to run that project's Tamma. Returns the trigger message id when it fired.
-    pub(crate) fn wake_project(&self, w: &Watch, e: &WakeEvent) -> Result<Option<String>> {
+    /// Whether `key` (last changed at `updated_at`) is news for alert watcher `w`.
+    fn alert_counts(
+        &self,
+        _w: &Watch,
+        seen: &BTreeMap<String, String>,
+        key: &str,
+        updated_at: &str,
+    ) -> bool {
+        seen.get(key).map(String::as_str) != Some(updated_at)
+    }
+
+    /// Moves `w` on (`advance`) and, when `fire` is given, records one wake for `w`'s project
+    /// (at most once per `(watch, source_key)`), all in one transaction, so a restart can
+    /// neither lose a change nor fire it twice. Then asks the host to run that project's
+    /// Tamma. Returns the trigger message id when it fired.
+    fn wake_project(
+        &self,
+        w: &Watch,
+        fire: Option<&WakeEvent>,
+        advance: &Advance,
+    ) -> Result<Option<String>> {
         let now = self.now();
-        let text = wake_text(w, e);
         let fired = self.tx(|tx| {
+            let cursor = advance
+                .cursor
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let moved = tx.execute(
+                "UPDATE watchers SET cursor = COALESCE(?2, cursor), next_at_ms = ?3,
+                    state = CASE WHEN ?4 THEN 'finished' ELSE state END, updated_at = ?5
+                 WHERE watch_id = ?1 AND state = 'active'",
+                params![
+                    w.watch_id,
+                    cursor,
+                    if advance.finish { None } else { advance.next_at_ms },
+                    advance.finish,
+                    now
+                ],
+            )?;
+            let Some(e) = fire.filter(|_| moved == 1) else {
+                return Ok(None);
+            };
+            let text = wake_text(w, e);
             let inserted = tx.execute(
                 "INSERT INTO watch_fires (watch_id, source_key, fired_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT DO NOTHING",

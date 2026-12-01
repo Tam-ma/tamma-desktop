@@ -305,7 +305,7 @@ pub static TOOLS: &[ToolDef] = &[
         wait_timeout: false,
         args: &[
             s("cron", "Five-field cron expression."),
-            s("tz", "IANA time zone for `cron`."),
+            s("tz", "Time zone for `cron`: UTC or a fixed offset such as +02:00 (not a region name)."),
             s("at", "One-off time (RFC 3339)."),
             Arg {name: "in_minutes", description: "One-off delay in minutes.", ..LIMIT},
             s("label", "A short name for this wake-up."),

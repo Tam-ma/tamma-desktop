@@ -738,12 +738,14 @@ impl Workflows {
             )?;
             let dial = crate::policy::load_policy(c)?.global_dial;
             let flow_instruction = hint.instruction();
+            let untrusted = crate::issues::UNTRUSTED_NOTE;
             let mut out = format!(
                 "You are Tamma. Speak in everyday language. Keep tool names and internal identifiers out of your replies. \
                  {flow_instruction} \
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command as argument arrays for human confirmation. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
-                 Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated.\n\
+                 Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated. \
+                 {untrusted}\n\
                  Active project: {project}. {running} active runs, {pending} pending decisions, autonomy dial {dial}.\n\
                  Tools (reply with one JSON object per line: {{\"tool\": name, \"args\": {{…}}}}):\n"
             );
@@ -1293,7 +1295,7 @@ impl Workflows {
                 req.prompt.push_str(&format!(
                     "Tool request: {}\nResult: {}\n",
                     serde_json::to_string(call)?,
-                    r.to_string().chars().take(32_000).collect::<String>()
+                    prompt_tool_result(&r)
                 ));
                 self.tx(|tx| {
                     let ty = match r["status"].as_str() {
@@ -1436,4 +1438,15 @@ struct OrcTurn<'a> {
     root: Option<&'a (String, String)>,
     /// Tamma AI planning may receive `text` as the request (only for a person's message).
     allow_cloud: bool,
+}
+/// A tool result as Tamma's prompt shows it. Issue tools return text that anyone who can file
+/// an issue wrote, so their results are fenced as untrusted data (see
+/// [`crate::issues::fence_untrusted`]).
+fn prompt_tool_result(r: &Value) -> String {
+    let text: String = r.to_string().chars().take(32_000).collect();
+    if r["tool"].as_str().is_some_and(|t| t.starts_with("issue.")) {
+        crate::issues::fence_untrusted(&text)
+    } else {
+        text
+    }
 }

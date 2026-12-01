@@ -548,6 +548,12 @@ fn file_and_alert_watchers_fire_on_change_after_a_quiet_baseline() {
     );
     std::fs::write(folder.join("src/new.rs"), "fn b() {}\n").unwrap();
     std::fs::write(folder.join("README.md"), "not watched\n").unwrap();
+    assert_eq!(
+        wf.watch_tick().unwrap()["fired"],
+        json!([]),
+        "files are checked at most every 2 minutes"
+    );
+    h.clock.advance(2 * 60_000);
     let fired = wf.watch_tick().unwrap();
     assert_eq!(fired["fired"].as_array().unwrap().len(), 1, "{fired}");
     let rows = trigger_rows("proj-a", &h);
@@ -571,7 +577,7 @@ fn file_and_alert_watchers_fire_on_change_after_a_quiet_baseline() {
         },
     ]);
     assert_eq!(wf.watch_tick().unwrap()["fired"], json!([]), "not due yet");
-    h.clock.advance(5 * 60_000);
+    h.clock.advance(3 * 60_000);
     let fired = wf.watch_tick().unwrap();
     assert_eq!(fired["fired"].as_array().unwrap().len(), 1, "{fired}");
     let rows = trigger_rows("proj-a", &h);
@@ -625,10 +631,287 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
     let followup = &h.chat.calls()[3];
     assert!(followup.prompt.contains("Crash when saving an empty file"));
+    // Issue text reaches Tamma only fenced as untrusted data, with the rule for it.
+    assert!(followup
+        .prompt
+        .contains(tamma_workflows::issues::UNTRUSTED_NOTE));
+    let fenced = followup
+        .prompt
+        .split("<untrusted_issue_data>\n")
+        .nth(1)
+        .and_then(|rest| rest.split("</untrusted_issue_data>").next())
+        .unwrap();
+    assert!(fenced.contains("Crash when saving an empty file"));
     let tools = wf.orc_tools().unwrap();
     assert!(tools["tools"]
         .as_array()
         .unwrap()
         .iter()
         .any(|t| t["name"] == "watch.alert" && t["action_key"] == "tool:watch.alert"));
+}
+
+fn file_project(h: &Harness) -> (Workflows, std::path::PathBuf) {
+    let (wf, _) = open_with_issues(h);
+    let folder = h.base.join("project-files");
+    std::fs::create_dir_all(folder.join("tmp")).unwrap();
+    let root = folder.clone();
+    wf.set_project_folder(Arc::new(move |p: &str| {
+        Ok((p == "proj-a").then(|| root.clone()))
+    }));
+    dial(&wf, 100);
+    (wf, folder)
+}
+
+#[test]
+fn a_file_change_back_to_an_earlier_state_still_fires() {
+    let h = Harness::new();
+    let (wf, folder) = file_project(&h);
+    wf.builtin_tool_call(
+        &tamma("proj-a"),
+        "watch.file",
+        json!({"path_glob": "tmp/*.txt"}),
+    )
+    .unwrap();
+    assert_eq!(wf.watch_tick().unwrap()["fired"], json!([]), "baseline");
+    // Add, remove, add another, remove: the folder returns to its first state twice.
+    let steps: [(&str, bool); 4] = [
+        ("a.txt", true),
+        ("a.txt", false),
+        ("b.txt", true),
+        ("b.txt", false),
+    ];
+    for (n, (name, add)) in steps.into_iter().enumerate() {
+        let path = folder.join("tmp").join(name);
+        if add {
+            std::fs::write(&path, "x").unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        h.clock.advance(2 * 60_000);
+        let fired = wf.watch_tick().unwrap();
+        assert_eq!(
+            fired["fired"].as_array().unwrap().len(),
+            1,
+            "change {n} fires: {fired}"
+        );
+        // Nothing new: nothing fires.
+        h.clock.advance(2 * 60_000);
+        assert_eq!(wf.watch_tick().unwrap()["fired"], json!([]));
+    }
+    assert_eq!(trigger_rows("proj-a", &h).len(), 4);
+}
+
+#[test]
+fn repeating_wake_ups_run_at_most_every_five_minutes() {
+    let h = Harness::new();
+    let (wf, _) = open_with_issues(&h);
+    dial(&wf, 100);
+    for cron in ["* * * * *", "0,1 * * * *", "*/2 * * * *"] {
+        let e = wf
+            .builtin_tool_call(&tamma("proj-a"), "wake.schedule", json!({"cron": cron}))
+            .unwrap_err();
+        assert!(
+            e.message.contains("every 5 minutes"),
+            "{cron}: {}",
+            e.message
+        );
+    }
+    for cron in ["*/5 * * * *", "0 9 * * 1-5"] {
+        let out = wf
+            .builtin_tool_call(&tamma("proj-a"), "wake.schedule", json!({"cron": cron}))
+            .unwrap();
+        assert_eq!(out["status"], "completed", "{cron}: {out}");
+    }
+}
+
+#[test]
+fn missed_wake_ups_collapse_into_one_late_wake_up() {
+    let h = Harness::new();
+    let (wf, _) = open_with_issues(&h);
+    dial(&wf, 100);
+    wf.builtin_tool_call(
+        &tamma("proj-a"),
+        "wake.schedule",
+        json!({"cron": "0 * * * *", "label": "Hourly"}),
+    )
+    .unwrap();
+    // Five hourly runs pass while nothing ticks (Tamma was offline).
+    h.clock.advance(5 * 60 * 60_000 + 10 * 60_000);
+    let fired = wf.watch_tick().unwrap();
+    assert_eq!(fired["fired"].as_array().unwrap().len(), 1, "{fired}");
+    assert_eq!(wf.watch_tick().unwrap()["fired"], json!([]));
+    let rows = trigger_rows("proj-a", &h);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1["late"], true);
+}
+
+#[test]
+fn a_project_has_at_most_fifty_watchers() {
+    let h = Harness::new();
+    let (wf, _) = open_with_issues(&h);
+    dial(&wf, 100);
+    for _ in 0..tamma_workflows::watch::MAX_WATCHERS_PER_PROJECT {
+        let out = wf
+            .builtin_tool_call(&tamma("proj-a"), "wake.schedule", json!({"in_minutes": 30}))
+            .unwrap();
+        assert_eq!(out["status"], "completed");
+    }
+    let e = wf
+        .builtin_tool_call(&tamma("proj-a"), "wake.schedule", json!({"in_minutes": 30}))
+        .unwrap_err();
+    assert!(e.message.contains("cancel one first"), "{}", e.message);
+    // Another project has its own allowance.
+    let out = wf
+        .builtin_tool_call(&tamma("proj-b"), "wake.schedule", json!({"in_minutes": 30}))
+        .unwrap();
+    assert_eq!(out["status"], "completed");
+}
+
+#[test]
+fn an_alert_names_ten_issues_at_a_time_and_keeps_the_rest_for_later() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    let _woken = recording_waker(&wf);
+    dial(&wf, 100);
+    issues.push_search(vec![]);
+    wf.builtin_tool_call(
+        &tamma("proj-a"),
+        "watch.alert",
+        json!({"labels": "bug", "interval_minutes": 60}),
+    )
+    .unwrap();
+    assert_eq!(wf.watch_tick().unwrap()["fired"], json!([]), "baseline");
+    let items: Vec<AlertItem> = (1..=13)
+        .map(|n| AlertItem {
+            key: format!("#{n:02}"),
+            updated_at: "t1".into(),
+            labels: vec![],
+        })
+        .collect();
+    issues.push_search(items);
+    h.clock.advance(60 * 60_000);
+    assert_eq!(
+        wf.watch_tick().unwrap()["fired"].as_array().unwrap().len(),
+        1
+    );
+    // The other three come up on the next short poll, not an hour later, and none is lost.
+    h.clock.advance(5 * 60_000);
+    assert_eq!(
+        wf.watch_tick().unwrap()["fired"].as_array().unwrap().len(),
+        1
+    );
+    let rows = trigger_rows("proj-a", &h);
+    assert_eq!(rows[0].1["keys"].as_array().unwrap().len(), 10);
+    assert_eq!(rows[1].1["keys"], json!(["#11", "#12", "#13"]));
+    h.clock.advance(60 * 60_000);
+    assert_eq!(wf.watch_tick().unwrap()["fired"], json!([]));
+}
+
+#[test]
+fn watcher_calls_by_agents_and_people_show_in_the_activity() {
+    let h = Harness::new();
+    let (wf, _) = open_with_issues(&h);
+    dial(&wf, 100);
+    let out = wf
+        .builtin_tool_call(&agent("proj-a"), "wake.schedule", json!({"in_minutes": 30}))
+        .unwrap();
+    let watch_id = out["result"]["watch"]["watch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wf.builtin_tool_call(&agent("proj-a"), "watch.list", json!({}))
+        .unwrap();
+    let person = ToolCaller::Person {
+        project_id: "proj-a".into(),
+        principal: "local-uid:501".into(),
+        confirmed: false,
+    };
+    wf.builtin_tool_call(&person, "watch.cancel", json!({"watch_id": watch_id}))
+        .unwrap();
+    let done: Vec<(String, String)> = h
+        .events_of("ORC.BUILTIN_TOOL.COMPLETED")
+        .iter()
+        .map(|e| {
+            (
+                e["tool"].as_str().unwrap().to_owned(),
+                e["caller"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        done,
+        vec![
+            ("wake.schedule".to_owned(), "agent".to_owned()),
+            ("watch.list".to_owned(), "agent".to_owned()),
+            ("watch.cancel".to_owned(), "person".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn an_alert_watcher_for_another_repository_is_refused_when_created() {
+    #[derive(Debug)]
+    struct OwnRepoOnly;
+    impl tamma_workflows::issues::IssueTracker for OwnRepoOnly {
+        fn read(
+            &self,
+            _: &tamma_workflows::issues::IssueContext,
+            _: &tamma_workflows::issues::IssueRef,
+        ) -> Result<Issue, tamma_workflows::ports::PortError> {
+            Err(tamma_workflows::ports::PortError::fatal("unused"))
+        }
+        fn update(
+            &self,
+            _: &tamma_workflows::issues::IssueContext,
+            _: &tamma_workflows::issues::IssueRef,
+            _: &tamma_workflows::issues::IssueChange,
+            _: &str,
+            _: bool,
+        ) -> Result<Value, tamma_workflows::ports::PortError> {
+            Err(tamma_workflows::ports::PortError::fatal("unused"))
+        }
+        fn search(
+            &self,
+            _: &tamma_workflows::issues::IssueContext,
+            _: &tamma_workflows::issues::AlertQuery,
+        ) -> Result<Vec<AlertItem>, tamma_workflows::ports::PortError> {
+            Ok(vec![])
+        }
+        fn check_query(
+            &self,
+            _: &tamma_workflows::issues::IssueContext,
+            q: &tamma_workflows::issues::AlertQuery,
+        ) -> Result<(), tamma_workflows::ports::PortError> {
+            match q.repo.as_deref() {
+                Some(r) if r != "acme/app" => Err(tamma_workflows::ports::PortError::fatal(
+                    "Tamma's issue tools work only with this project's repository (acme/app).",
+                )),
+                _ => Ok(()),
+            }
+        }
+    }
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_issue_tracker(Arc::new(OwnRepoOnly));
+    dial(&wf, 100);
+    let e = wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "watch.alert",
+            json!({"repo": "other/secret", "labels": "bug"}),
+        )
+        .unwrap_err();
+    assert!(e.message.contains("only with this project's repository"));
+    let listed = wf
+        .builtin_tool_call(&tamma("proj-a"), "watch.list", json!({}))
+        .unwrap();
+    assert_eq!(listed["result"]["watchers"], json!([]));
+    let ok = wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "watch.alert",
+            json!({"repo": "acme/app", "labels": "bug"}),
+        )
+        .unwrap();
+    assert_eq!(ok["status"], "completed");
 }

@@ -176,7 +176,7 @@ fn tool_call(
     method: &str,
     raw: Value,
 ) -> Result<Value, WorkflowError> {
-    let name = method.trim_start_matches("orc.tool.");
+    let name = method.strip_prefix("orc.tool.").unwrap_or(method);
     let caller = tool_caller(threads, desktop, principal, &raw)?;
     let mut args = raw;
     if let Some(o) = args.as_object_mut() {

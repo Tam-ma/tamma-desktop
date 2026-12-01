@@ -52,12 +52,20 @@ fn refuses_ambiguous_references_and_pull_requests() {
         "tracker.issue.read",
         json!({"account_id": "gh-a", "repo": "acme/app"}),
     );
-    assert!(e.to_string().contains("repo"), "{e}");
+    assert!(
+        e.to_string().contains("repo"),
+        "code: {:?}",
+        e.stable_code()
+    );
     let e = fx.err(
         "tracker.issue.read",
         json!({"account_id": "gh-a", "repo": "acme/app", "number": 99}),
     );
-    assert!(e.to_string().to_lowercase().contains("not found"), "{e}");
+    assert!(
+        e.to_string().to_lowercase().contains("not found"),
+        "code: {:?}",
+        e.stable_code()
+    );
 }
 
 #[test]
@@ -122,7 +130,11 @@ fn updates_follow_the_connector_autonomy_gate() {
         "tracker.issue.update",
         json!({"account_id": "gh-a", "repo": "acme/app", "number": 3}),
     );
-    assert!(e.to_string().contains("no issue changes"), "{e}");
+    assert!(
+        e.to_string().contains("no issue changes"),
+        "code: {:?}",
+        e.stable_code()
+    );
 }
 
 #[test]
@@ -175,5 +187,9 @@ fn reads_linear_issues_from_the_offline_cache() {
         "tracker.issue.update",
         json!({"key": "ENG-2", "comment": "On it."}),
     );
-    assert!(e.to_string().contains("not available yet"), "{e}");
+    assert!(
+        e.to_string().contains("not available yet"),
+        "code: {:?}",
+        e.stable_code()
+    );
 }

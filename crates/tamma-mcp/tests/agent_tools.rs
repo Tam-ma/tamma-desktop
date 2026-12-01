@@ -393,6 +393,11 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
         "tamma_issue_read",
         json!({"issue": "#1", "project_id": "other"}),
     ));
+    requests.push(call_request(
+        10,
+        "tamma_watch_file",
+        json!({"path_glob": "src/**/*.rs", "label": "Rust sources"}),
+    ));
     let responses = run(&mut server, &requests);
     assert_eq!(responses[7]["result"]["isError"], true);
     assert_eq!(responses[8]["result"]["isError"], true);
@@ -407,6 +412,7 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
             "orc.tool.wake.schedule",
             "orc.tool.watch.list",
             "orc.tool.watch.cancel",
+            "orc.tool.watch.file",
         ]
     );
     for (_, params) in &plane.calls {
@@ -417,4 +423,6 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
         assert!(params.get("project_id").is_none());
     }
     assert_eq!(plane.calls[1].1["labels_add"], "bug, ui");
+    assert_eq!(plane.calls[6].1["path_glob"], "src/**/*.rs");
+    assert_eq!(plane.calls[6].1["label"], "Rust sources");
 }

@@ -2,10 +2,11 @@
 //! connector runtime, bound to the calling project.
 //!
 //! GitHub calls are scoped to the project's own `origin` repository: `#123` resolves to it, and
-//! a reference naming any other repository is refused. Linear calls use the account bound to
-//! the project.
-//! The tool call itself was already decided by the project's governance gate, so connector
-//! mutations go out confirmed; the connector's own "disabled" verdict still refuses them.
+//! a reference naming any other repository is refused. Linear calls use only a Linear account
+//! bound to this project (never another project's, nor a lone account bound to none).
+//! The tool call was already decided by the project's governance gate; the connector still
+//! applies its own rule for `effect:tracker.issue.update`, and a mutation counts as confirmed
+//! only when a person at Tamma Desktop confirmed the call.
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -57,14 +58,15 @@ fn invalid(message: &str) -> PortError {
     }
 }
 
-/// `owner/name` from a GitHub remote URL.
+/// `owner/name` from a GitHub remote URL (the first one when git lists several).
 pub(crate) fn github_slug(origin: &str) -> Option<String> {
-    let origin = origin.trim();
+    let origin = origin.lines().map(str::trim).find(|l| !l.is_empty())?;
     let rest = origin
         .strip_prefix("https://github.com/")
         .or_else(|| origin.strip_prefix("git@github.com:"))
         .or_else(|| origin.strip_prefix("ssh://git@github.com/"))?;
-    let slug = rest.trim_end_matches('/').trim_end_matches(".git");
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let slug = rest.strip_suffix(".git").unwrap_or(rest);
     let mut parts = slug.split('/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty() => Some(slug.to_owned()),
@@ -84,7 +86,7 @@ impl ConnectorIssues {
 
     fn project_repo(&self, root: Option<&Path>) -> Result<String, PortError> {
         let unknown = || {
-            invalid("Could not tell which GitHub repository this project uses. Name it like owner/repo#123.")
+            invalid("Could not tell which GitHub repository this project uses. Set the project folder's `origin` remote to its GitHub repository.")
         };
         let (Some(ws), Some(root)) = (&self.workspace, root) else {
             return Err(unknown());
@@ -92,7 +94,7 @@ impl ConnectorIssues {
         let out = ws
             .git()
             .cmd(root)
-            .args(["remote", "get-url", "--push", "origin"])
+            .args(["remote", "get-url", "origin"])
             .run_allow_fail()
             .map_err(|_| unknown())?;
         github_slug(&out.text()).ok_or_else(unknown)
@@ -111,13 +113,42 @@ impl ConnectorIssues {
         }
     }
 
+    /// The Linear account bound to this project. Without a binding there is none: falling
+    /// back to the only connected account would let every project see the same workspace.
+    fn linear_account(&self, ctx: &IssueContext) -> Result<String, PortError> {
+        let list = self
+            .svc()?
+            .call(
+                "connector.account.list",
+                PRINCIPAL,
+                json!({"kind": "linear"}),
+            )
+            .map_err(port_error)?;
+        list["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| {
+                b["scope_kind"] == "project"
+                    && b["scope_id"] == ctx.project_id.as_str()
+                    && b["purpose"] == "linear"
+            })
+            .and_then(|b| b["account_id"].as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                invalid("Choose a Linear account for this project in Settings → Connectors to work with its Linear issues.")
+            })
+    }
+
     fn selector(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Value, PortError> {
         Ok(match issue.tracker {
             Tracker::Github => {
                 let repo = self.scoped_repo(ctx, issue.repo.as_deref())?;
                 json!({"project_id": ctx.project_id, "repo": repo, "number": issue.number})
             }
-            Tracker::Linear => json!({"project_id": ctx.project_id, "key": issue.key}),
+            Tracker::Linear => {
+                json!({"account_id": self.linear_account(ctx)?, "key": issue.key})
+            }
         })
     }
 }
@@ -139,6 +170,7 @@ impl IssueTracker for ConnectorIssues {
         issue: &IssueRef,
         change: &IssueChange,
         command_id: &str,
+        confirmed: bool,
     ) -> Result<Value, PortError> {
         let mut params = self.selector(ctx, issue)?;
         params["state"] = match change.state {
@@ -151,7 +183,7 @@ impl IssueTracker for ConnectorIssues {
         params["comment"] = json!(change.comment);
         params["link_pr"] = json!(change.link_pr);
         params["command_id"] = json!(command_id);
-        params["confirmed"] = json!(true);
+        params["confirmed"] = json!(confirmed);
         if let Some(o) = params.as_object_mut() {
             o.retain(|_, v| !v.is_null());
         }
@@ -170,7 +202,9 @@ impl IssueTracker for ConnectorIssues {
                 AlertSource::SecurityAlerts => "security_alerts",
             },
         });
-        if query.tracker != Some(Tracker::Linear) {
+        if query.tracker == Some(Tracker::Linear) {
+            params["account_id"] = json!(self.linear_account(ctx)?);
+        } else {
             params["repo"] = json!(self.scoped_repo(ctx, query.repo.as_deref())?);
         }
         let v = self
@@ -180,26 +214,44 @@ impl IssueTracker for ConnectorIssues {
         serde_json::from_value(v["items"].clone())
             .map_err(|_| invalid("The issue tracker returned results Tamma could not read."))
     }
+
+    fn check_query(&self, ctx: &IssueContext, query: &AlertQuery) -> Result<(), PortError> {
+        if query.tracker == Some(Tracker::Linear) {
+            self.linear_account(ctx).map(|_| ())
+        } else {
+            self.scoped_repo(ctx, query.repo.as_deref()).map(|_| ())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tamma_connectors::testing::FakeProviders;
     use tamma_connectors::vault::MemoryVault;
     use tamma_connectors::{ConnectorsConfig, Decision, Governance};
     use tamma_git::WorkspaceConfig;
 
+    /// The connector's own rule, changeable during a test.
     #[derive(Debug)]
-    struct AllowAll;
-    impl Governance for AllowAll {
+    struct Rule(Mutex<Decision>);
+    impl Governance for Rule {
         fn decide(&self, _: &str) -> Decision {
-            Decision::Automated
+            *self.0.lock().unwrap()
         }
     }
 
-    #[test]
-    fn issue_calls_stay_inside_the_project_repository() {
+    struct Fx {
+        _dir: tempfile::TempDir,
+        fake: Arc<FakeProviders>,
+        svc: Arc<Connectors>,
+        rule: Arc<Rule>,
+        issues: ConnectorIssues,
+        ctx: IssueContext,
+    }
+
+    fn fx() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -213,12 +265,14 @@ mod tests {
         }
         let fake = Arc::new(FakeProviders::new());
         fake.add_token("tok-gh-1", "101", "alice");
+        fake.add_token("tok-lin-1", "lin-user-1", "Ada");
         fake.gh_add_issue("acme/app", 7, "Broken login", "Steps…", &["bug"]);
         fake.gh_add_issue("other/secret", 1, "Private", "Do not read", &[]);
+        let rule = Arc::new(Rule(Mutex::new(Decision::Automated)));
         let mut cfg = ConnectorsConfig::new(dir.path().join("connectors"));
         cfg.transport = fake.clone();
         cfg.vault = Some(Arc::new(MemoryVault::new()));
-        cfg.governance = Arc::new(AllowAll);
+        cfg.governance = rule.clone();
         let svc = Arc::new(Connectors::open(cfg, tamma_connectors::null_sink()).unwrap());
         svc.call(
             "connector.account.bind",
@@ -229,43 +283,61 @@ mod tests {
         .unwrap();
         let cell = Arc::new(OnceLock::new());
         let _ = cell.set(Arc::downgrade(&svc));
-        let issues = ConnectorIssues {
-            workspace: Some(ws),
-            connectors: cell,
-        };
-        let ctx = IssueContext {
-            project_id: "p1".into(),
-            repo_path: Some(repo),
-        };
+        Fx {
+            _dir: dir,
+            fake,
+            svc,
+            rule,
+            issues: ConnectorIssues {
+                workspace: Some(ws),
+                connectors: cell,
+            },
+            ctx: IssueContext {
+                project_id: "p1".into(),
+                repo_path: Some(repo),
+            },
+        }
+    }
 
-        let own = issues.read(&ctx, &IssueRef::parse("#7").unwrap()).unwrap();
+    fn comment(text: &str) -> IssueChange {
+        IssueChange {
+            comment: Some(text.into()),
+            ..IssueChange::default()
+        }
+    }
+
+    #[test]
+    fn issue_calls_stay_inside_the_project_repository() {
+        let f = fx();
+        let own = f
+            .issues
+            .read(&f.ctx, &IssueRef::parse("#7").unwrap())
+            .unwrap();
         assert_eq!(own.reference, "acme/app#7");
-        let same = issues
-            .read(&ctx, &IssueRef::parse("ACME/app#7").unwrap())
+        let same = f
+            .issues
+            .read(&f.ctx, &IssueRef::parse("ACME/app#7").unwrap())
             .unwrap();
         assert_eq!(same.title, "Broken login");
 
-        let e = issues
-            .read(&ctx, &IssueRef::parse("other/secret#1").unwrap())
+        let e = f
+            .issues
+            .read(&f.ctx, &IssueRef::parse("other/secret#1").unwrap())
             .unwrap_err();
-        assert!(
-            e.message.contains("only with this project's repository"),
-            "{}",
-            e.message
-        );
-        let e = issues
+        assert!(e.message.contains("only with this project's repository"));
+        let e = f
+            .issues
             .update(
-                &ctx,
+                &f.ctx,
                 &IssueRef::parse("other/secret#1").unwrap(),
-                &IssueChange {
-                    comment: Some("hi".into()),
-                    ..IssueChange::default()
-                },
+                &comment("hi"),
                 "cmd-1",
+                true,
             )
             .unwrap_err();
         assert!(e.message.contains("only with this project's repository"));
-        assert!(fake
+        assert!(f
+            .fake
             .gh_issue("other/secret", 1)
             .unwrap()
             .comments
@@ -277,7 +349,70 @@ mod tests {
             repo: Some("other/secret".into()),
             tracker: None,
         };
-        assert!(issues.search(&ctx, &query).is_err());
+        assert!(f.issues.search(&f.ctx, &query).is_err());
+        assert!(f.issues.check_query(&f.ctx, &query).is_err());
+        let own_query = AlertQuery {
+            repo: Some("acme/app".into()),
+            ..query
+        };
+        assert!(f.issues.check_query(&f.ctx, &own_query).is_ok());
+    }
+
+    #[test]
+    fn updates_follow_the_connector_rule_and_only_a_person_confirms() {
+        let f = fx();
+        let seven = IssueRef::parse("#7").unwrap();
+        // The connector asks for a person: an unconfirmed call is refused and nothing posts.
+        *f.rule.0.lock().unwrap() = Decision::Human;
+        let e = f
+            .issues
+            .update(&f.ctx, &seven, &comment("On it."), "cmd-a", false)
+            .unwrap_err();
+        assert_eq!(
+            e.reason.as_deref(),
+            Some("GOVERNANCE.CONFIRMATION_REQUIRED")
+        );
+        assert!(f.fake.gh_issue("acme/app", 7).unwrap().comments.is_empty());
+        // A person's confirmation satisfies it.
+        f.issues
+            .update(&f.ctx, &seven, &comment("On it."), "cmd-b", true)
+            .unwrap();
+        assert_eq!(f.fake.gh_issue("acme/app", 7).unwrap().comments.len(), 1);
+        // Turned off: even a confirmed call is refused.
+        *f.rule.0.lock().unwrap() = Decision::Denied;
+        assert!(f
+            .issues
+            .update(&f.ctx, &seven, &comment("Again."), "cmd-c", true)
+            .is_err());
+        assert_eq!(f.fake.gh_issue("acme/app", 7).unwrap().comments.len(), 1);
+    }
+
+    #[test]
+    fn linear_needs_an_account_bound_to_this_project() {
+        let f = fx();
+        f.svc
+            .call(
+                "connector.account.bind",
+                "test",
+                json!({"account_id": "lin-1", "kind": "linear", "credential": {"secret": "tok-lin-1"},
+                       "scopes": ["read"]}),
+            )
+            .unwrap();
+        // The only Linear account is bound to no project: this project cannot use it.
+        let e = f
+            .issues
+            .read(&f.ctx, &IssueRef::parse("ENG-2").unwrap())
+            .unwrap_err();
+        assert!(e.message.contains("Choose a Linear account"));
+        let query = AlertQuery {
+            source: AlertSource::Issues,
+            labels: vec![],
+            state: None,
+            repo: None,
+            tracker: Some(Tracker::Linear),
+        };
+        assert!(f.issues.search(&f.ctx, &query).is_err());
+        assert!(f.issues.check_query(&f.ctx, &query).is_err());
     }
 
     #[test]
@@ -286,8 +421,20 @@ mod tests {
             ("https://github.com/acme/app.git\n", Some("acme/app")),
             ("git@github.com:acme/app.git", Some("acme/app")),
             ("ssh://git@github.com/acme/app", Some("acme/app")),
+            ("https://github.com/acme/app/", Some("acme/app")),
+            // Only one `.git` suffix comes off.
+            (
+                "https://github.com/acme/tools.git.git",
+                Some("acme/tools.git"),
+            ),
+            // Several URLs: the first one counts.
+            (
+                "\nhttps://github.com/acme/app.git\nhttps://github.com/mirror/app.git\n",
+                Some("acme/app"),
+            ),
             ("https://gitlab.com/acme/app.git", None),
             ("https://github.com/acme", None),
+            ("", None),
         ] {
             assert_eq!(github_slug(url).as_deref(), want, "{url}");
         }
