@@ -688,7 +688,7 @@ type Layer = fn(&[(char, Range<usize>)]) -> Option<Reading>;
 /// chains, each repeated for up to [`MAX_DECODE_ROUNDS`] rounds or until nothing changes:
 /// percent, JSON, quotes and shell backslashes; and percent, JSON and quotes. Shell backslash
 /// decoding halves backslashes and drops one before punctuation, which is right for a shell
-/// command but breaks a Windows path that needs another round (`\\Ü` in double JSON,
+/// command but breaks a Windows path that needs another round (`\\\u00dc` in double JSON,
 /// `\_work\John%2520Doe`), so the second chain leaves it out but keeps the quotes. Each layer
 /// keeps the original bytes of every character, so the byte maps compose; only the latest
 /// reading of a chain is kept.
