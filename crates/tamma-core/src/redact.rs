@@ -126,6 +126,17 @@ const SK_SCOPES: &[&str] = &["ant-", "proj-", "svcacct-", "admin-"];
 /// Shortest key body that [`redact`] and [`redact_known_tokens`] treat as an `sk-` key.
 const SK_MIN_BODY: usize = 16;
 
+/// How far past an `sk-` prefix the key rule looks. A longer run is taken as a key (failing
+/// closed), so a long `sk-a-sk-a-…` run is checked in linear time.
+const SK_SCAN_CAP: usize = 256;
+
+/// Byte length of the `[A-Za-z0-9_-]` run at the start of `s`.
+fn key_run_len(s: &str) -> usize {
+    s.bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        .count()
+}
+
 /// Splits what follows an `sk-` / `sk_` prefix into `(scope length, key body length)`.
 ///
 /// The body is the whole run of `[A-Za-z0-9_-]` after any known scope, so random keys whose
@@ -139,10 +150,10 @@ fn sk_parts(after_prefix: &str) -> (usize, usize) {
         .find(|s| after_prefix.starts_with(**s))
         .map_or(0, |s| s.len());
     let body = &after_prefix[scope..];
-    let run = &body[..body
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        .count()];
+    let run = &body[..key_run_len(&body[..body.len().min(SK_SCAN_CAP + 1)])];
+    if run.len() > SK_SCAN_CAP {
+        return (scope, run.len());
+    }
     let lowercase_words = run.contains('-')
         && run
             .split('-')
@@ -178,9 +189,14 @@ fn redact_sk_keys(input: &str, word_start: bool) -> String {
         if word_start && joined {
             continue;
         }
-        let (scope, body) = sk_parts(&input[at + prefix.len()..]);
+        let after = &input[at + prefix.len()..];
+        let (scope, mut body) = sk_parts(after);
         if body < SK_MIN_BODY {
             continue;
+        }
+        if body > SK_SCAN_CAP {
+            // Past the scan cap: the whole run goes, once.
+            body = key_run_len(&after[scope..]);
         }
         out.push_str(&input[last..at]);
         out.push_str(REDACTED);
@@ -359,6 +375,23 @@ mod tests {
             "{out}"
         );
         assert!(out.starts_with("Fix the token expiry and the password: validation bug in disk-usage-monitoring-service-for-teams;"), "{out}");
+    }
+
+    #[test]
+    fn long_sk_runs_are_checked_in_linear_time() {
+        // Quadratic scanning would take minutes here; linear scanning takes milliseconds.
+        let run = "sk-a-".repeat(40_000);
+        let started = std::time::Instant::now();
+        let logged = redact(&run);
+        let prose = redact_known_tokens(&run);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Past the scan cap a run counts as a key, so it fails closed.
+        assert_eq!(logged, REDACTED);
+        assert_eq!(prose, REDACTED);
+        assert!(sk_key_tail(&run[3..]) > SK_SCAN_CAP);
+        // Below the cap, kebab-case names are still words.
+        let short = ["sk-a-".repeat(20), "end".into()].concat();
+        assert_eq!(redact(&short), short);
     }
 
     #[test]

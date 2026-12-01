@@ -791,9 +791,10 @@ fn looks_secret_like(raw: &str) -> bool {
     let bytes = lower.as_bytes();
     AMBIGUOUS_KEY_PREFIXES.iter().any(|prefix| {
         lower.match_indices(prefix).any(|(at, _)| {
+            // Word start first (cheap); the key rule's scan is capped, so this stays linear.
             // ASCII lowercasing keeps byte offsets, and the shared rule needs the original case.
-            let tail = tamma_core::redact::sk_key_tail(&raw[at + prefix.len()..]);
-            at_word_start(bytes, at) && tail >= MIN_SECRET_TAIL
+            at_word_start(bytes, at)
+                && tamma_core::redact::sk_key_tail(&raw[at + prefix.len()..]) >= MIN_SECRET_TAIL
         })
     })
 }

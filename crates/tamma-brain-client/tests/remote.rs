@@ -701,6 +701,22 @@ fn mac_users() -> String {
     ["", "Users", ""].join("/")
 }
 
+/// User names that broke earlier shape rules: lower case, particles, initials, apostrophes,
+/// four words, Arabic and Japanese (written as escapes so the source stays ASCII).
+fn leak_names() -> Vec<String> {
+    vec![
+        "john doe".into(),
+        "Mary van der Berg".into(),
+        "Dr. Smith".into(),
+        "John A. Doe".into(),
+        "Maria De La Cruz".into(),
+        "O'Brien".into(),
+        "Pat O'Brien".into(),
+        "\u{645}\u{62d}\u{645}\u{62f} \u{62f}\u{631}\u{648}\u{64a}\u{634}".into(),
+        "\u{5c71}\u{7530} \u{592a}\u{90ce}".into(),
+    ]
+}
+
 /// Regression: a typed request reaches Tamma AI without pasted credentials or the computer's
 /// user name (home folders become `~`), whichever caller built it.
 #[tokio::test]
@@ -828,7 +844,8 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         ),
         (
             [&["C:", "Users", "frank"].join("\\"), " and foo/bar"].concat(),
-            "~ and foo/bar".into(),
+            // Over-redaction is preferred to leaking part of a name.
+            "~/bar".into(),
         ),
         ("cd /home/erin".into(), "cd ~".into()),
         (
@@ -854,6 +871,45 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         ),
         ("sk-loading-skeleton.".into(), "sk-loading-skeleton.".into()),
     ];
+    // Names that broke earlier shape rules, in every Windows spelling (round-3 review).
+    let mut cases = cases;
+    for name in leak_names() {
+        for (path, want) in [
+            (["C:", "Users", &name, "proj"].join("\\"), "~\\proj"),
+            (["", "c", "users", &name, "proj"].join("/"), "~/proj"),
+            (["", "mnt", "c", "users", &name, "proj"].join("/"), "~/proj"),
+            (
+                format!(r"\\?\{}", ["C:", "Users", &name, "proj"].join("\\")),
+                r"\\?\~\proj",
+            ),
+            (
+                format!("FILE:///{}", ["c:", "users", &name, "proj"].join("/")),
+                "FILE:///~/proj",
+            ),
+        ] {
+            cases.push((path, want.into()));
+        }
+        cases.push((
+            format!("{}.", ["C:", "Users", &name].join("\\")),
+            "~.".into(),
+        ));
+    }
+    cases.extend([
+        (format!("{u}O'Brien/proj"), "~/proj".into()),
+        ("/home/o'brien/proj".into(), "~/proj".into()),
+        (format!("File://{u}frank/x"), "File://~/x".into()),
+        (
+            format!("file://localhost{u}frank/x"),
+            "file://localhost~/x".into(),
+        ),
+        (
+            format!(
+                "cannot open {}: Permission denied",
+                ["C:", "Users", "Grace Hopper"].join("\\")
+            ),
+            "cannot open ~: Permission denied".into(),
+        ),
+    ]);
     let mut summary = cases
         .iter()
         .map(|(input, _)| input.as_str())
@@ -885,6 +941,13 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         "frank",
         "Grace",
         "Hopper",
+        "Berg",
+        "Smith",
+        "Cruz",
+        "Brien",
+        "brien",
+        "\u{62f}\u{631}\u{648}\u{64a}\u{634}",
+        "\u{592a}\u{90ce}",
         "Doe",
         "9KqZ_t7Lm2Np4Rs",
     ] {
