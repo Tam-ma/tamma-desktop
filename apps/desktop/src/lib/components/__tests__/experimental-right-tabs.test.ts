@@ -157,4 +157,31 @@ describe("Experimental gating for Browser and Simulator right-pane tabs", () => 
     expect(screen.getByRole("option", { name: "Open browser preview" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "Open simulator" })).toBeInTheDocument();
   });
+
+  it("updates Settings → Appearance → Window & panels auto-open hint based on enabled flags", async () => {
+    await renderWithFlags([]);
+    ui.showSettings("appearance", "window");
+    const panels = await screen.findByTestId("prefs-panels");
+    expect(panels).toHaveTextContent("When there is a new decision or diff to look at. Never in focus mode.");
+    expect(panels).not.toHaveTextContent(/preview|simulator/i);
+
+    i18n.setExperimental(["browser"]);
+    await waitFor(() =>
+      expect(panels).toHaveTextContent("When there is a new decision, diff or preview to look at. Never in focus mode."),
+    );
+    expect(panels).not.toHaveTextContent(/simulator/i);
+
+    i18n.setExperimental(["simulator"]);
+    await waitFor(() =>
+      expect(panels).toHaveTextContent("When there is a new decision, diff or simulator to look at. Never in focus mode."),
+    );
+    expect(panels).not.toHaveTextContent(/preview/i);
+
+    i18n.setExperimental(["browser", "simulator"]);
+    await waitFor(() =>
+      expect(panels).toHaveTextContent(
+        "When there is a new decision, diff, preview or simulator to look at. Never in focus mode.",
+      ),
+    );
+  });
 });

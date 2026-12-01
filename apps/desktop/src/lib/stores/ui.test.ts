@@ -115,6 +115,33 @@ describe("UiStore (locked 4-zone layout)", () => {
     expect(new UiStore(storage).leftOpen).toBe(true);
   });
 
+  it.each(["browser", "simulator"] as const)(
+    "preserves a saved %s rightTab across unrelated layout saves while its flag is off",
+    (tab) => {
+      const storage = memoryStorage();
+      i18n.setExperimental([tab]);
+      const first = new UiStore(storage);
+      first.setRightTab(tab);
+      expect(first.rightTab).toBe(tab);
+
+      // Relaunch without the flag: resolved tab falls back to "lawh",
+      // while unrelated layout saves must leave the persisted tab intact.
+      i18n.setExperimental([]);
+      const hidden = new UiStore(storage);
+      expect(hidden.rightTab).toBe("lawh");
+      hidden.toggleLeft();
+      hidden.setTheme("light");
+      expect(hidden.rightTab).toBe("lawh");
+      expect(JSON.parse(storage.getItem(LAYOUT_STORAGE_KEY) ?? "{}")).toMatchObject({ rightTab: tab });
+
+      // Relaunch with the flag re-enabled: original selection returns.
+      const restored = new UiStore(storage);
+      expect(restored.rightTab).toBe("lawh");
+      i18n.setExperimental([tab]);
+      expect(restored.rightTab).toBe(tab);
+    },
+  );
+
   it("persists the theme, dock panel and usage range; ignores junk", () => {
     const st = memoryStorage();
     const ui = new UiStore(st);

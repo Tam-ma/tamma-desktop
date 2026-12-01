@@ -264,7 +264,7 @@ export class UiStore {
       rightOpen: this.rightOpen,
       dockMode: this.dockMode,
       dockSplit: this.dockSplit,
-      rightTab: this.rightTab,
+      rightTab: this.selectedRightTab,
       autoOpen: this.autoOpen,
       completedOpen: this.completedOpen,
       dockPanel: this.dockPanel,
