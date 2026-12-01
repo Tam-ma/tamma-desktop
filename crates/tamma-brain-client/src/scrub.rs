@@ -268,7 +268,7 @@ fn windows_name_len(s: &str, open: Opening) -> usize {
     while let Some((i, c)) = chars.next() {
         if matches!(c, '\\' | '/') {
             let end = match (quote, quote_close) {
-                (Some(q), Some(at)) if !quote_inside_name(s, at, q) => at,
+                (Some(q), Some(at)) if !quote_inside_name(s, at, i, q) => at,
                 _ => i,
             };
             return trim_windows_name(s, end);
@@ -308,12 +308,15 @@ fn windows_name_len(s: &str, open: Opening) -> usize {
     trim_windows_name(s, quote_close.unwrap_or(end))
 }
 
-/// Whether the closing-quote candidate at byte `at` of `s` is part of the name, as in
-/// `'C:\Users\James' Office\proj'`: later on the same line (within 1024 characters) an unmatched
+/// Whether the closing-quote candidate at byte `at` of `s`, before a separator at byte `sep`, is
+/// part of the name, as in `'C:\Users\James' Office\proj'`. Later quotes on the same line (within
+/// 1024 characters) decide when there are any: the candidate is inside the name when an unmatched
 /// closing quote is left. Runs of the quote (`~~`, `__`) count once, and quotes between two
-/// letters or digits (`don't`, `O''Brien`) are apostrophes, not quotes. Otherwise the quote closes
-/// the path, as in `` `C:\Users\alice` and the bug is in src/main.rs ``.
-fn quote_inside_name(s: &str, at: usize, close: char) -> bool {
+/// letters or digits (`don't`, `O''Brien`) are apostrophes, not quotes. With no later quote (a
+/// path whose quote never closes), it is inside the name when at most one word stands between it
+/// and the separator (`'C:\Users\James' Office\proj`), so a name is never cut short; otherwise it
+/// closes the path, keeping the prose in `` `C:\Users\alice` and the bug is in src/main.rs ``.
+fn quote_inside_name(s: &str, at: usize, sep: usize, close: char) -> bool {
     let openers: &[char] = match close {
         '\u{201D}' => &['\u{201C}', '\u{201E}'],
         '\u{2019}' => &['\u{2018}', '\u{201A}'],
@@ -345,6 +348,10 @@ fn quote_inside_name(s: &str, at: usize, close: char) -> bool {
             }
         }
         i += run;
+    }
+    if closers + opens == 0 {
+        let gap = s[at..sep].trim_start_matches(close);
+        return gap.split_whitespace().count() <= 1;
     }
     if openers.is_empty() {
         closers % 2 == 1
@@ -1105,9 +1112,13 @@ mod tests {
                 format!("My home is {open}~{close} and the bug is in src/main.rs")
             );
         }
-        // An apostrophe inside the name still keeps it whole when the path closes later.
+        // An apostrophe inside the name still keeps it whole when the path closes later, and
+        // when the quote never closes.
         let james = ["C:", "Users", "James' Office", "proj"].join("\\");
         assert_eq!(scrub(&format!("'{james}' ok")), "'~\\proj' ok");
+        assert_eq!(scrub(&format!("'{james} ok")), "'~\\proj ok");
+        let chris = ["C:", "Users", "Chris\u{2019} Laptop", "x"].join("\\");
+        assert_eq!(scrub(&format!("\u{2018}{chris}")), "\u{2018}~\\x");
         // Two quoted paths: each closes at its own quote.
         assert_eq!(
             scrub(&format!("'{home}' and 'src/main.rs'")),
