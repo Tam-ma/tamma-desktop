@@ -744,6 +744,12 @@ impl Workflows {
                         return json!({"tool":name,"status":"failed","reason":"Select a local workflow definition."});
                     }
                     if cloud_enabled {
+                        if let Some(Err(e)) =
+                            self.cloud.get().map(|c| c.validate_request(&chat.text))
+                        {
+                            return json!({"tool":name,"status":"failed","reason":e.message});
+                        }
+                        let dry_run = args.get("dry_run").cloned();
                         let playbook = match playbook.as_ref().and_then(Value::as_str) {
                             Some(id @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) => id,
                             _ => cloud_playbook(&chat.text),
@@ -752,6 +758,9 @@ impl Workflows {
                         // history and paths must never become the remote issue.
                         args = json!({"definition_id":format!("tamma-ai.{playbook}"), "project_id":project,
                                 "brief":chat.text, "wait":false});
+                        if let Some(value) = dry_run {
+                            args["dry_run"] = value;
+                        }
                         if let Some((_, path)) = root {
                             args["repo_path"] = json!(path);
                         }

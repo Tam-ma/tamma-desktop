@@ -218,6 +218,7 @@ export function guidanceFor(code: string | null | undefined): BrainGuidance {
     case "CELL.UNAVAILABLE":
     case "CELL.UPSTREAM_ERROR":
     case "BRAIN.UNAVAILABLE":
+    case "BRAIN.UNREACHABLE":
     case "BRAIN.NETWORK":
     case "BRAIN.TIMEOUT":
       return "cell";

@@ -172,6 +172,8 @@ describe("Tamma AI workflow start UI", () => {
 
   it("preserves the request and waits for consent once before sending from the composer", async () => {
     await tammaAi.setEnabled(true);
+    // The CLI has enabled cloud planning after the desktop cached a local status.
+    tammaAi.status = { ...tammaAi.status!, enabled: false };
     const send = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
     render(Composer);
     const box = screen.getByRole("textbox");
@@ -186,6 +188,19 @@ describe("Tamma AI workflow start UI", () => {
     await userEvent.type(box, "Try another fix");
     await userEvent.click(screen.getByRole("button", {name: "Send"}));
     await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  });
+
+  it("dismisses an outstanding notice when planning switches back to this computer", async () => {
+    await tammaAi.setEnabled(true);
+    const send = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
+    render(Composer);
+    await userEvent.type(screen.getByRole("textbox"), "Fix the counter");
+    await userEvent.click(screen.getByRole("button", {name: "Send"}));
+    expect(await screen.findByText(i18n.t("tammaAi.workflowNotice"))).toBeVisible();
+    await tammaAi.setEnabled(false);
+    await waitFor(() => expect(screen.queryByText(i18n.t("tammaAi.workflowNotice"))).toBeNull());
+    await userEvent.click(screen.getByRole("button", {name: "Send"}));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
   });
 
   it("keeps signed-in Settings focused on connection and planning", async () => {

@@ -560,6 +560,8 @@ export const en = {
   "tammaAi.notEntitled": "Your account doesn't include Tamma AI. Manage your plan to turn on cloud planning.",
   "tammaAi.managePlan": "Manage plan",
   "tammaAi.signOut": "Sign out",
+  "tammaAi.requestLength": "Shorten your request to 4,256 characters or fewer for Tamma AI.",
+  "tammaAi.acceptRegister": "Accept and connect this computer",
   "tammaAi.register": "Connect this computer",
   "tammaAi.revoke": "Disconnect this computer",
   "tammaAi.unavailable": "Tamma AI settings aren't available in this version of Tamma.",

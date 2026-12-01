@@ -843,6 +843,12 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
     // Still answered over stdio, so anything outside the allowlist reaches the session gate.
     assert!(args.iter().any(|a| a == "--permission-prompt-tool=stdio"));
 
+    let mutating = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&["Edit", "Bash"]), Some(2)))
+        .unwrap();
+    assert!(!mutating.args.iter().any(|arg| arg == "--allowedTools"));
+    assert!(mutating.args.iter().any(|arg| arg == "--setting-sources="));
+
     // `Some([])` = no tools at all: an explicit empty `--tools` value, nothing pre-approved.
     let none = ClaudeDriver::new()
         .prepare(&ctx, &restricted(Some(&[]), Some(1)))
@@ -887,6 +893,10 @@ fn agent_sdk_start_frame_carries_restrictions_only_when_restricted() {
         .unwrap();
     let start = &launch.opening[0];
     assert_eq!(start["allowedTools"], json!(["Read"]));
+    let mutating = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&["Edit", "Bash"]), Some(2)))
+        .unwrap();
+    assert_eq!(mutating.opening[0]["requireToolApproval"], true);
     assert_eq!(start["maxTurns"], 3);
     let empty = ClaudeDriver::new()
         .prepare(&ctx, &restricted(Some(&[]), None))

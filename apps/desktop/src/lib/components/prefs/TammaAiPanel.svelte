@@ -116,7 +116,10 @@
 
     <div class="flex flex-wrap gap-2">
       {#if paid && st.signedIn && !st.registered}
-        <button type="button" class="btn btn-sm btn-primary" disabled={tammaAi.busy} onclick={() => tammaAi.register()} data-testid="tamma-ai-register"><Icon name="key" size={13} />{i18n.t("tammaAi.register")}</button>
+        {#if !st.workflowConsent}
+          <p class="text-xs">{i18n.t("tammaAi.workflowNotice")}</p>
+        {/if}
+        <button type="button" class="btn btn-sm btn-primary" disabled={tammaAi.busy} onclick={() => tammaAi.register(!st.workflowConsent)} data-testid="tamma-ai-register"><Icon name="key" size={13} />{i18n.t(st.workflowConsent ? "tammaAi.register" : "tammaAi.acceptRegister")}</button>
       {/if}
       {#if paid && st.registered}
         <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.revoke()} data-testid="tamma-ai-revoke"><Icon name="shield" size={13} />{i18n.t("tammaAi.revoke")}</button>

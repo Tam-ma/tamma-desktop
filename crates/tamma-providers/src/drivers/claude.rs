@@ -951,19 +951,26 @@ impl ClaudeDriver {
                     let list = tools.join(",");
                     args.push("--tools".into());
                     args.push(list.clone());
-                    if !tools.is_empty() {
+                    // Mutating tools always go through the local argument approval handler.
+                    let read_only = tools
+                        .iter()
+                        .filter(|name| matches!(name.as_str(), "Read" | "read" | "Grep" | "Glob"))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !read_only.is_empty() {
                         args.push("--allowedTools".into());
-                        args.push(list);
+                        args.push(read_only.join(","));
                     }
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
                     args.push("--strict-mcp-config".into());
                     // Keep host permission rules out of restricted turns while retaining CLI login.
-                    let sources =
-                        if ctx.instance.account_home == crate::registry::AccountHome::Isolated {
-                            "--setting-sources=user"
-                        } else {
-                            "--setting-sources="
-                        };
+                    let sources = if read_only.len() == tools.len()
+                        && ctx.instance.account_home == crate::registry::AccountHome::Isolated
+                    {
+                        "--setting-sources=user"
+                    } else {
+                        "--setting-sources="
+                    };
                     args.push(sources.into());
                     args.push("--permission-mode=default".into());
                 }
@@ -1016,6 +1023,13 @@ impl ClaudeDriver {
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
                     start["allowedTools"] = json!(tools);
+                    if tools
+                        .iter()
+                        .any(|t| !matches!(t.as_str(), "Read" | "read" | "Grep" | "Glob"))
+                    {
+                        // Older bridges reject unknown start fields, before launching a turn.
+                        start["requireToolApproval"] = json!(true);
+                    }
                 }
                 if let Some(n) = req.max_turns {
                     start["maxTurns"] = json!(n);

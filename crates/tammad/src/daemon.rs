@@ -380,6 +380,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.brain = open_brain(&config, &server_state).await;
     if let (Some(wf), Some(service)) = (&server_state.workflows, &server_state.brain) {
         wf.set_cloud_planner(Arc::new(crate::brain_exec::ChatPlanner {
+            workflows: Arc::downgrade(wf),
             service: service.clone(),
             hub: server_state.providers.clone(),
             runtime: tokio::runtime::Handle::current(),
@@ -767,6 +768,12 @@ async fn open_brain(
             .workspace_roots
             .iter()
             .find_map(|p| std::fs::canonicalize(p).ok()),
+        state
+            .workflows
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default(),
+        None,
     ));
     let cfg = config.brain.clone();
     match tokio::task::spawn_blocking(move || tamma_brain_client::BrainService::open(cfg, exec))

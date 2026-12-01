@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use serde::{Deserialize, Serialize};
 
@@ -760,7 +760,7 @@ impl<F: Fn(&ApprovalRequest) -> ApprovalDecision + Send + Sync> ApprovalHandler 
 /// A cloneable abort handle shared between the caller and a running turn.
 #[derive(Debug, Clone, Default)]
 pub struct TurnControl {
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancellationToken,
 }
 
 impl TurnControl {
@@ -768,13 +768,17 @@ impl TurnControl {
         Self::default()
     }
 
+    pub fn from_token(cancelled: CancellationToken) -> Self {
+        Self { cancelled }
+    }
+
     /// Requests cancellation: drivers interrupt gracefully, then kill after a bounded grace.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancelled.cancel();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancelled.is_cancelled()
     }
 }
 

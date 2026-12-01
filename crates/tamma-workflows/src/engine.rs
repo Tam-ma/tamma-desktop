@@ -53,6 +53,26 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
     }
 }
 
+fn workflow_checkout(
+    ws: &tamma_git::Workspace,
+    wf: &WorkflowRow,
+    repo: &std::path::Path,
+) -> tamma_git::Result<tamma_git::WorktreeRecord> {
+    if let Some(record) = ws
+        .list(None)?
+        .into_iter()
+        .find(|r| r.workflow_id == wf.workflow_id)
+    {
+        return Ok(record);
+    }
+    ws.create(&tamma_git::CreateRequest {
+        repo_path: repo.to_owned(),
+        workflow_id: wf.workflow_id.clone(),
+        base_ref: wf.params["base_ref"].as_str().unwrap_or("HEAD").to_owned(),
+        mode: tamma_git::CheckoutMode::Branch,
+    })
+}
+
 /// One stage of a workflow definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -592,6 +612,16 @@ impl Workflows {
                 return Ok(status);
             }
         }
+        if def
+            .stages
+            .iter()
+            .any(|stage| matches!(stage, StageDef::Cloud { .. }))
+        {
+            self.cloud
+                .get()
+                .ok_or_else(|| WorkflowError::invalid("Tamma AI is unavailable."))?
+                .validate_request(p.brief.as_deref().unwrap_or_default())?;
+        }
         if approved_proposal {
             if let Some(lint) = p.input.as_ref().and_then(|input| input.get("lint_command")) {
                 p.lint_command = Some(serde_json::from_value(lint.clone()).map_err(|_| {
@@ -876,6 +906,7 @@ impl Workflows {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
         let normalized = json!({"workflow_id": p.workflow_id, "reason": p.reason});
+        let mut cloud_id = None;
         let result = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "workflow.cancel", cid, &normalized)? {
@@ -891,6 +922,9 @@ impl Workflows {
                 "UPDATE bookmarks SET closed_at = ?2, consumed_by = 'cancelled' WHERE workflow_id = ?1 AND closed_at IS NULL",
                 params![wf.workflow_id, now],
             )?;
+            if let Some(StageDef::Cloud { playbook }) = wf.graph.get(wf.stage_index) {
+                cloud_id=wf.outputs[playbook]["run_id"].as_str().map(str::to_owned);
+            }
             let cancelled = cancel_tasks(tx, &wf.workflow_id, &now)?;
             tx.execute(
                 "UPDATE workflows SET status = 'cancelled', generation = generation + 1, updated_at = ?2 WHERE workflow_id = ?1",
@@ -908,6 +942,9 @@ impl Workflows {
             }
             Ok(response)
         })?;
+        if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
+            cloud.cancel(&id)?;
+        }
         self.cfg.ports.agent.cancel(&p.workflow_id);
         Ok(result)
     }
@@ -1610,6 +1647,70 @@ impl Workflows {
         })
     }
 
+    /// Authorize one cloud-directed operation against the current local policy. A standalone
+    /// run has no task inbox and therefore cannot execute an operation that needs a person.
+    pub fn authorize_cloud_action(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        title: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let Some(wf) = workflow else {
+            return self
+                .read(|c| Ok(crate::policy::decide(c, action)?.decision == Decision::Automated));
+        };
+        if cancelled()
+            || !self.read(|c| {
+                let current = load_workflow(c, &wf.workflow_id)?;
+                Ok(current.status == "running" && current.generation == wf.generation)
+            })?
+        {
+            return Ok(false);
+        }
+        // Locally generated per invocation: an approval cannot authorize a second child or step.
+        match self.action_gate(wf, &new_id(), action, title)? {
+            None => Ok(true),
+            Some(Step::Waiting { bookmark_id, .. }) => loop {
+                if cancelled() {
+                    return Ok(false);
+                }
+                let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;
+                match bookmark {
+                    Some(b) if b.is_open() => {
+                        std::thread::sleep(std::time::Duration::from_millis(50))
+                    }
+                    Some(b) => {
+                        return Ok(b.response.is_some_and(|r| r["decision"] == "accept")
+                            && self.read(|c| {
+                                Ok(crate::policy::decide(c, action)?.decision != Decision::Denied)
+                            })?)
+                    }
+                    None => return Ok(false),
+                }
+            },
+            Some(_) => Ok(false),
+        }
+    }
+
+    /// Edits and checks share this workflow's managed checkout across root and child turns.
+    pub fn cloud_worktree(&self, wf: &WorkflowRow) -> Result<PathBuf> {
+        let ws = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .ok_or_else(|| WorkflowError::conflict("Project worktree unavailable."))?;
+        let repo = wf.params["repo_path"].as_str().ok_or_else(|| {
+            WorkflowError::invalid("Choose a repository folder for this project.")
+        })?;
+        let git_error = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let repo = std::path::Path::new(repo);
+        self.require_git_identity(repo)?;
+        let record = workflow_checkout(ws, wf, repo).map_err(git_error)?;
+        ws.active_path(&record.worktree_id).map_err(git_error)
+    }
+
     /// Opens (or re-reads) a governed approval gate for `action_key` on this stage. Returns
     /// `Ok(None)` when approved, `Some(step)` when waiting or declined.
     fn action_gate(
@@ -1642,6 +1743,11 @@ impl Workflows {
             attempt: 0,
         };
         let bm = self.tx(|tx| {
+            // A cancellation can race the policy lookup. Do not open a task on a terminal run.
+            let current=load_workflow(tx,&wf.workflow_id)?;
+            if current.generation!=wf.generation || !matches!(current.status.as_str(),"running"|"waiting") {
+                return Err(WorkflowError::conflict("This run is no longer active."));
+            }
             let (bm, _) = open_bookmark(tx, &gate, &json!({"action_key": action_key, "stage_id": stage_id}), "action-approval/v1", &now)?;
             if bm.is_open() {
                 create_task(tx, &bm.bookmark_id, &NewTask {
@@ -1654,7 +1760,8 @@ impl Workflows {
                         "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
                         "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
                         "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
-                        _ => "This allows implementation to begin in the project worktree.",
+                        "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
+                        _ => title,
                     }.into(),
                     subject: json!({"kind": "action", "id": stage_id, "action_key": action_key}),
                     action_key: action_key.to_owned(),
@@ -1735,22 +1842,7 @@ impl Workflows {
         let worktree_id = match state["worktree_id"].as_str() {
             Some(id) => id.to_owned(),
             None => {
-                let existing = ws
-                    .list(None)
-                    .map_err(git_err)?
-                    .into_iter()
-                    .find(|r| r.workflow_id == wf.workflow_id);
-                let rec = match existing {
-                    Some(r) => r,
-                    None => ws
-                        .create(&tamma_git::worktrees::CreateRequest {
-                            repo_path: repo_path.clone(),
-                            workflow_id: wf.workflow_id.clone(),
-                            base_ref: wf.params["base_ref"].as_str().unwrap_or("HEAD").to_owned(),
-                            mode: tamma_git::registry::CheckoutMode::Branch,
-                        })
-                        .map_err(git_err)?,
-                };
+                let rec = workflow_checkout(&ws, wf, &repo_path).map_err(git_err)?;
                 state["worktree_id"] = json!(rec.worktree_id);
                 state["branch"] = json!(rec.branch);
                 state["base_branch"] = if rec.requested_base_ref == "HEAD" {

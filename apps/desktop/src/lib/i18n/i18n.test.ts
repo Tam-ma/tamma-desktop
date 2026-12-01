@@ -6,7 +6,7 @@ import { en, type MessageKey } from "./catalog.en";
 import { CATALOGS, directionOf, format, I18nStore, i18n, LOCALE_STORAGE_KEY, LOCALES, placeholders } from "./i18n.svelte";
 
 // These newly introduced keys use the approved English copy in the experimental locale.
-const englishFallback = new Set(["tammaAi.workflowNotice", "tammaAi.pastedRequest", "tammaAi.acceptSend", "tammaAi.planLabel", "tammaAi.issueToPr", "tammaAi.bugfix", "tammaAi.parallel"]);
+const englishFallback = new Set(["tammaAi.requestLength", "tammaAi.acceptRegister", "tammaAi.workflowNotice", "tammaAi.pastedRequest", "tammaAi.acceptSend", "tammaAi.planLabel", "tammaAi.issueToPr", "tammaAi.bugfix", "tammaAi.parallel"]);
 
 const keys = Object.keys(en) as MessageKey[];
 /** Keys whose whole value is the product name "Tamma AI" (kept in Latin script in Arabic). */

@@ -71,6 +71,7 @@ async fn tamma_ai_free_and_paid_flows() {
         base: Duration::from_millis(5),
         max: Duration::from_millis(20),
     };
+    let brain_dir = cfg.brain.dir.clone();
     let daemon = tammad::start(cfg).await.unwrap();
     let p = home.path();
 
@@ -173,6 +174,35 @@ async fn tamma_ai_free_and_paid_flows() {
 
     let v = ok(&tamma_async(p, &["ai", "enable", "--json"]).await);
     assert_eq!(v["mode"], "paid_tamma_ai");
+    let reg = tamma_async(p, &["ai", "device", "register", "--label", "ci", "--json"]).await;
+    assert_eq!(
+        stdout_json(&reg)["error"]["daemonCode"],
+        "BRAIN.CONSENT_REQUIRED"
+    );
+    // A previously registered computer still needs to accept the notice before a CLI run.
+    tamma_brain_client::store::BrainStore::open(&brain_dir)
+        .unwrap()
+        .set_device_registered(true)
+        .unwrap();
+    let start = tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "Fix",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(
+        stdout_json(&start)["error"]["daemonCode"],
+        "BRAIN.CONSENT_REQUIRED"
+    );
+    assert_eq!(mock.request_count(), 0);
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
     let v = ok(&tamma_async(p, &["ai", "device", "register", "--label", "ci", "--json"]).await);
     assert_eq!(v["device_registered"], true);
 

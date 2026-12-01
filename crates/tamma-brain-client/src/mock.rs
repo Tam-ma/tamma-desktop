@@ -84,6 +84,7 @@ struct RunState {
     children: Vec<String>,
     phase: u8,
     scenario_full: bool,
+    repeat_turn: bool,
 }
 
 #[derive(Debug, Default)]
@@ -512,7 +513,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     };
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
-    let full = workflow == "feature.v1";
+    let full = matches!(workflow, "feature.v1" | "parallel-feature");
     st.runs.insert(
         run_id.clone(),
         RunState {
@@ -522,6 +523,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             children: Vec::new(),
             phase: 0,
             scenario_full: full,
+            repeat_turn: workflow == "repeat-provider.v1",
         },
     );
     let token = mint(st, &run_id);
@@ -546,6 +548,13 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 args_schema_ref: "schemas/workflow_status.json".into(),
             },
         ]
+    } else if workflow == "issue-to-pr" {
+        vec![ExactCall::ProviderTurn {
+            role: Role::Implementer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec![],
+            max_turns: 2,
+        }]
     } else if workflow == "provider_turn.v1" {
         vec![ExactCall::ProviderTurn {
             role: Role::Planner,
@@ -598,6 +607,28 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
         )
     };
+    if st
+        .runs
+        .get(&run_id)
+        .is_some_and(|r| r.repeat_turn && r.phase < 2)
+    {
+        let seq = u32::from(phase) + 2;
+        if let Some(r) = st.runs.get_mut(&run_id) {
+            r.phase += 1;
+        }
+        let token = mint(st, &run_id);
+        let d = Decision::Execute(directive(
+            &ctx.marker,
+            seq,
+            "follow-up",
+            Role::Planner,
+            vec![],
+        ));
+        return (
+            200,
+            json!({"protocol_version":PROTOCOL_VERSION,"run_token":token,"decision":d}),
+        );
+    }
     if parent.is_some() || !full {
         if let Some(r) = st.runs.get_mut(&run_id) {
             r.phase += 1;
@@ -619,6 +650,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         children: Vec::new(),
                         phase: 0,
                         scenario_full: false,
+                        repeat_turn: false,
                     },
                 );
                 let token = mint(st, &child_id);

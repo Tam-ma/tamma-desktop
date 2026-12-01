@@ -136,6 +136,7 @@ pub struct RemoteWorkflowBrain {
     base_url: String,
     device: Arc<DeviceIdentity>,
     bearer: Option<Bearer>,
+    store: Arc<crate::store::BrainStore>,
 }
 
 impl std::fmt::Debug for RemoteWorkflowBrain {
@@ -155,11 +156,13 @@ impl RemoteWorkflowBrain {
         base_url: String,
         device: Arc<DeviceIdentity>,
         bearer: Option<Zeroizing<String>>,
+        store: Arc<crate::store::BrainStore>,
     ) -> Self {
         RemoteWorkflowBrain {
             http,
             base_url,
             device,
+            store,
             bearer: bearer.map(|b| Bearer::Static(Arc::new(b))),
         }
     }
@@ -171,13 +174,22 @@ impl RemoteWorkflowBrain {
         base_url: String,
         device: Arc<DeviceIdentity>,
         auth: Arc<SeatAuth>,
+        store: Arc<crate::store::BrainStore>,
     ) -> Self {
         RemoteWorkflowBrain {
             http,
             base_url,
             device,
+            store,
             bearer: Some(Bearer::Managed(auth)),
         }
+    }
+
+    fn require_consent(&self) -> BrainResult<()> {
+        if !self.store.workflow_consent()? {
+            return Err(BrainClientError::ConsentRequired);
+        }
+        Ok(())
     }
 
     pub fn base_url(&self) -> &str {
@@ -190,6 +202,7 @@ impl RemoteWorkflowBrain {
 
     /// `GET /healthz` (unauthenticated).
     pub async fn healthz(&self) -> BrainResult<bool> {
+        self.require_consent()?;
         let url = format!("{}{}", self.base_url, paths::HEALTHZ);
         let resp = self
             .http
@@ -281,6 +294,7 @@ impl RemoteWorkflowBrain {
         body: &Req,
         authorizer: Option<String>,
     ) -> BrainResult<Resp> {
+        self.require_consent()?;
         let bearer = self.bearer().await?;
         let payload =
             serde_json::to_vec(body).map_err(|e| BrainClientError::Invalid(e.to_string()))?;

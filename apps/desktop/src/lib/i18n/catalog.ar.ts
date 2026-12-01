@@ -561,6 +561,8 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.notEntitled": "حسابك لا يتضمن Tamma AI. أدر خطتك لتفعيل التخطيط السحابي.",
   "tammaAi.managePlan": "إدارة الخطة",
   "tammaAi.signOut": "تسجيل الخروج",
+  "tammaAi.requestLength": "Shorten your request to 4,256 characters or fewer for Tamma AI.",
+  "tammaAi.acceptRegister": "Accept and connect this computer",
   "tammaAi.register": "تسجيل هذا الجهاز",
   "tammaAi.revoke": "إلغاء الجهاز",
   "tammaAi.unavailable": "إعدادات Tamma AI غير متاحة في هذه النسخة من Tamma.",

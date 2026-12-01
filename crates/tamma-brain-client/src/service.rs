@@ -443,6 +443,7 @@ impl BrainService {
             url,
             self.device.clone(),
             seat,
+            self.store.clone(),
         ))
     }
 
@@ -603,6 +604,7 @@ impl BrainService {
         if auto && self.store.settings()?.tamma_ai_enabled {
             match self.register_device(RegisterParams::default()).await {
                 Ok(_) => out = self.status()?,
+                Err(BrainClientError::ConsentRequired) => {}
                 Err(e) => {
                     out["auto_register_error"] = json!(e.stable_code());
                 }
@@ -676,11 +678,6 @@ impl BrainService {
         p: RunStartParams,
         exec: Arc<dyn ExactCallExecutor>,
     ) -> BrainResult<Value> {
-        if !self.store.workflow_consent()? {
-            return Err(BrainClientError::Invalid(
-                "Workflow consent required".into(),
-            ));
-        }
         self.run_with_executor(p, exec).await
     }
 

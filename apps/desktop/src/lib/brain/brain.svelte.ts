@@ -84,7 +84,8 @@ class TammaAiStore {
     await this.act({ op: "brain_configure", tamma_ai_enabled: on });
   }
 
-  async register(): Promise<void> {
+  async register(acceptNotice = false): Promise<void> {
+    if (acceptNotice && !(await this.act({ op: "brain_workflow_consent" }))) return;
     await this.act({ op: "brain_device_register", label: "Tamma Desktop" });
   }
 

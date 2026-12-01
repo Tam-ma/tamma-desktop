@@ -177,6 +177,7 @@ pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
 /// crosses the service boundary. The repository path stays with the local executor.
 pub trait CloudPlanner: Send + Sync {
     fn enabled(&self) -> Result<bool>;
+    fn validate_request(&self, request: &str) -> Result<()>;
     fn start(&self, workflow: &crate::engine::WorkflowRow, playbook: &str) -> Result<String>;
     fn status(&self, run_id: &str) -> Result<String>;
     fn cancel(&self, run_id: &str) -> Result<()>;

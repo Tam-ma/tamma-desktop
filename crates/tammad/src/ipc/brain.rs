@@ -37,6 +37,7 @@ fn rpc_error(e: BrainClientError) -> RpcError {
         BrainClientError::Invalid(_) | BrainClientError::InvalidUrl(_) => ErrorCode::InvalidParams,
         BrainClientError::NotFound(_) => ErrorCode::NotFound,
         BrainClientError::TammaAiDisabled
+        | BrainClientError::ConsentRequired
         | BrainClientError::NotSignedIn
         | BrainClientError::DeviceNotRegistered => ErrorCode::InvalidRequest,
         BrainClientError::Api { status: 409, .. } => ErrorCode::Conflict,

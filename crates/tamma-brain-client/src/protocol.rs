@@ -325,6 +325,7 @@ fn unknown_document_label(label: &str) -> bool {
 pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
     match value {
         "cancelled"
+        | "governance.denied"
         | "provider_turn.no_provider_hub"
         | "provider_turn.failed"
         | "provider_turn.no_route"
@@ -546,7 +547,7 @@ pub struct EvaluateResponse {
 pub struct ModelOffer {
     pub model_id: String,
     pub tier: ModelTier,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub cost_weight: Option<f32>,
 }
 

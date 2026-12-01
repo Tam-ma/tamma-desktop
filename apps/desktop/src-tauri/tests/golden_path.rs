@@ -86,6 +86,57 @@ async fn dial_94_asks_only_for_merge() {
         .expect("merge approval timed out");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_requires_consent_for_registration_and_previously_registered_runs() {
+    use tamma_brain_client::{mock::MockBrain, store::BrainStore};
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let brain_dir = cfg.brain.dir.clone();
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut ipc = client(&daemon).await;
+    let (desktop, _events) = DaemonClient::connect(
+        &discover_endpoint(home.dir.path()).unwrap(),
+        "0.1.5",
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    host(
+        &desktop,
+        json!({"op":"brain_configure","tamma_ai_enabled":true}),
+    )
+    .await;
+    call(
+        &mut ipc,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    BrainStore::open(&brain_dir)
+        .unwrap()
+        .set_device_registered(true)
+        .unwrap();
+    let register = json!({"op":"brain_device_register","label":"Test computer"});
+    let start =
+        json!({"op":"brain_run_start","workflow_id":"bugfix-fast","title":"Fix the counter"});
+    for raw in [register.clone(), start.clone()] {
+        let op = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            execute_with_client(&desktop, &op).await.unwrap_err().code,
+            "BRAIN.CONSENT_REQUIRED"
+        );
+    }
+    assert_eq!(mock.request_count(), 0);
+    host(&desktop, json!({"op":"brain_workflow_consent"})).await;
+    host(&desktop, register).await;
+    host(&desktop, start).await;
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    drop(desktop);
+    daemon.shutdown().await;
+}
+
 #[derive(Debug)]
 struct TestForge {
     bare: std::path::PathBuf,

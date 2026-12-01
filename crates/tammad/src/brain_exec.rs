@@ -15,8 +15,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, FnApprovals};
+use tamma_workflows::{engine::WorkflowRow, Workflows};
 
 use serde_json::Value;
 use tamma_brain_client::protocol::{
@@ -34,7 +36,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub(crate) struct DaemonExecutor {
     hub: Option<Arc<ProviderHub>>,
     workspace_root: Option<PathBuf>,
-    approved_mcp: Vec<(String, String)>,
+    workflows: Weak<Workflows>,
+    workflow: Option<WorkflowRow>,
+    worktree: OnceLock<PathBuf>,
 }
 
 impl std::fmt::Debug for DaemonExecutor {
@@ -47,12 +51,60 @@ impl std::fmt::Debug for DaemonExecutor {
 }
 
 impl DaemonExecutor {
-    pub(crate) fn new(hub: Option<Arc<ProviderHub>>, workspace_root: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        hub: Option<Arc<ProviderHub>>,
+        workspace_root: Option<PathBuf>,
+        workflows: Weak<Workflows>,
+        workflow: Option<WorkflowRow>,
+    ) -> Self {
         DaemonExecutor {
             hub,
             workspace_root,
-            approved_mcp: Vec::new(),
+            workflows,
+            workflow,
+            worktree: OnceLock::new(),
         }
+    }
+
+    fn allowed(&self, ctx: &StepContext<'_>, action: &str, title: &str) -> bool {
+        self.workflows.upgrade().is_some_and(|w| {
+            w.authorize_cloud_action(self.workflow.as_ref(), action, title, || {
+                ctx.cancel.is_cancelled()
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    fn ensure_worktree(&self, ctx: &StepContext<'_>) -> bool {
+        if self.worktree.get().is_some() {
+            return true;
+        }
+        let Some(wf) = self.workflow.as_ref() else {
+            return false;
+        };
+        if !self.allowed(ctx, "effect:worktree.create", "Create a project worktree?") {
+            return false;
+        }
+        let Some(path) = self
+            .workflows
+            .upgrade()
+            .and_then(|w| w.cloud_worktree(wf).ok())
+        else {
+            return false;
+        };
+        let _ = self.worktree.set(path);
+        true
+    }
+
+    fn root(&self) -> Option<&PathBuf> {
+        self.worktree.get().or(self.workspace_root.as_ref())
+    }
+
+    fn commands(&self) -> Vec<Vec<String>> {
+        self.workflow
+            .as_ref()
+            .and_then(|wf| serde_json::from_value(wf.params["confirmed_commands"].clone()).ok())
+            .unwrap_or_default()
     }
 
     fn provider_turn(
@@ -62,6 +114,23 @@ impl DaemonExecutor {
         allowed_tools: &[String],
         max_turns: u16,
     ) -> CallOutcome {
+        let Some(permissions) = TurnPermissions::for_call(role, allowed_tools) else {
+            return CallOutcome::blocked("provider_turn.invalid_tool_allowlist");
+        };
+        let confirmed = self.commands();
+        let commands = permissions.commands(&confirmed, self.workflow.as_ref());
+        if permissions.shell && commands.is_empty() {
+            return CallOutcome::blocked("verify_gate.unknown_check");
+        }
+        if permissions
+            .actions
+            .iter()
+            .any(|(action, title)| !self.allowed(ctx, action, title))
+            || ((permissions.write || permissions.shell) && !self.ensure_worktree(ctx))
+            || ctx.cancel.is_cancelled()
+        {
+            return CallOutcome::blocked("governance.denied");
+        }
         let Some(hub) = &self.hub else {
             return CallOutcome::blocked("provider_turn.no_provider_hub");
         };
@@ -81,10 +150,10 @@ impl DaemonExecutor {
         let spec = TurnSpec {
             required_session: None,
             approval_policy: Default::default(),
-            cwd: self.workspace_root.clone(),
+            cwd: self.root().cloned(),
             workflow_id,
             input: input.to_string(),
-            project_id: None,
+            project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
             role: Some(role.as_str().to_owned()),
             task_type: None,
             phase: Some(d.stage_id.clone()),
@@ -96,11 +165,51 @@ impl DaemonExecutor {
             review_authors: Vec::new(),
             ephemeral: true,
             mcp_servers: Vec::new(),
-            allowed_tools: Some(allowed_tools.to_vec()),
+            allowed_tools: Some(permissions.tools),
             max_turns: Some(max_turns),
         };
         drop(input);
-        let result = hub.run_turn(spec);
+        let scope = spec.cwd.clone();
+        let policy = tamma_providers::approvals::ReadPolicy {
+            // The action gates above already obtained authority; still check each concrete
+            // tool argument against the same path and command rules as local implementation.
+            worktree_edits: permissions.write,
+            commands,
+            ..Default::default()
+        };
+        let workflows = self.workflows.clone();
+        let workflow = self.workflow.clone();
+        let cancel = ctx.cancel.clone();
+        let execution = tamma_providers::driver::TurnExecutionContext::default()
+            .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
+                if cancel.is_cancelled() || !policy.in_scope(scope.as_deref(), request) {
+                    return ApprovalDecision::deny(
+                        "Outside the approved project worktree or commands.",
+                    );
+                }
+                let (action, title) = match request.tool_name.as_str() {
+                    "Write" | "Edit" | "MultiEdit" => (
+                        "tool:file_write",
+                        "Apply this edit in the project worktree?",
+                    ),
+                    "Bash" => ("tool:shell_execute", "Run this project command?"),
+                    _ => ("tool:file_read", "Read this project file?"),
+                };
+                if workflows.upgrade().is_some_and(|w| {
+                    w.authorize_cloud_action(workflow.as_ref(), action, title, || {
+                        cancel.is_cancelled()
+                    })
+                    .unwrap_or(false)
+                }) {
+                    ApprovalDecision::AllowOnce
+                } else {
+                    ApprovalDecision::deny("Project policy requires approval.")
+                }
+            })))
+            .with_control(tamma_providers::driver::TurnControl::from_token(
+                ctx.cancel.clone(),
+            ));
+        let result = hub.run_turn_streaming(spec, &execution);
         match result {
             Ok(v) => match v.get("status").and_then(Value::as_str) {
                 Some("completed") => {
@@ -149,16 +258,40 @@ impl DaemonExecutor {
     }
 
     fn verify_gate(&self, ctx: &StepContext<'_>, checks: &[String]) -> CallOutcome {
-        let Some(root) = &self.workspace_root else {
+        let confirmed = self.commands();
+        if confirmed.is_empty()
+            || !self.allowed(ctx, "tool:test_run", "Run the project checks?")
+            || !self.allowed(ctx, "tool:shell_execute", "Run confirmed project commands?")
+            || !self.ensure_worktree(ctx)
+        {
+            return CallOutcome::blocked("governance.denied");
+        }
+        let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
         let mut tests: Option<bool> = None;
         let mut lint: Option<bool> = None;
         let mut report = String::new();
         for check in checks.iter().take(16) {
-            let Some((family, argv)) = check_command(root, check) else {
+            let configured = match check.as_str() {
+                "tests" => Some(("tests", "test_command")),
+                "lint" => Some(("lint", "lint_command")),
+                _ => None,
+            }
+            .and_then(|(family, key)| {
+                self.workflow
+                    .as_ref()
+                    .and_then(|wf| {
+                        serde_json::from_value::<Vec<String>>(wf.params[key].clone()).ok()
+                    })
+                    .map(|argv| (family, argv))
+            });
+            let Some((family, argv)) = configured.or_else(|| check_command(root, check)) else {
                 return CallOutcome::blocked("verify_gate.unknown_check");
             };
+            if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
+                return CallOutcome::blocked("governance.denied");
+            }
             let passed = run_bounded(root, &argv, ctx).unwrap_or(false);
             if ctx.cancel.is_cancelled() {
                 return CallOutcome::failed("verify_gate.cancelled");
@@ -199,7 +332,15 @@ impl DaemonExecutor {
             "diff_stat" => &["git", "diff", "--stat"],
             _ => return CallOutcome::blocked("git_action.requires_approval"),
         };
-        let Some(root) = &self.workspace_root else {
+        let action = if key == "status" {
+            "tool:git_status"
+        } else {
+            "tool:git_operations.read"
+        };
+        if !self.allowed(ctx, action, "Inspect the project changes?") {
+            return CallOutcome::blocked("governance.denied");
+        }
+        let Some(root) = self.root() else {
             return CallOutcome::blocked("git_action.no_workspace");
         };
         let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
@@ -278,20 +419,92 @@ impl ExactCallExecutor for DaemonExecutor {
                 required_checks, ..
             } => self.verify_gate(ctx, required_checks),
             ExactCall::GitAction { action_key } => self.git_action(ctx, action_key),
-            ExactCall::McpTool { server, tool, .. } => {
-                if self
-                    .approved_mcp
-                    .iter()
-                    .any(|(s, t)| s == server && t == tool)
-                {
-                    // Approved tools are executed by the provider harness itself through the
-                    // injected MCP bridge; locally we only record the approval.
-                    CallOutcome::default()
-                } else {
-                    CallOutcome::blocked("mcp_tool.not_approved")
+            ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
+        }
+    }
+}
+
+/// Translate only recognized remote tool names, and collect all local actions that one turn
+/// can exercise. Generic forge, Git, MCP and unknown capabilities never enter the harness.
+#[derive(Default)]
+struct TurnPermissions {
+    actions: Vec<(&'static str, &'static str)>,
+    tools: Vec<String>,
+    write: bool,
+    shell: bool,
+    tests: bool,
+    lint: bool,
+}
+
+impl TurnPermissions {
+    fn require(&mut self, action: (&'static str, &'static str)) {
+        if !self.actions.contains(&action) {
+            self.actions.push(action);
+        }
+    }
+
+    fn for_call(role: Role, names: &[String]) -> Option<Self> {
+        const IMPLEMENT: (&str, &str) = (
+            "agent-action:implement-task",
+            "Implement the requested change?",
+        );
+        const TEST: (&str, &str) = ("tool:test_run", "Run project checks?");
+        let mut p = Self::default();
+        p.require(match role {
+            Role::Implementer | Role::Repairer => IMPLEMENT,
+            Role::Reviewer => ("agent-action:review-diff", "Review the project changes?"),
+            Role::Tester => TEST,
+            Role::Planner | Role::Orchestrator => {
+                ("agent-action:plan-work", "Plan the requested work?")
+            }
+        });
+        for name in names {
+            let tool = match name.as_str() {
+                "read" | "Read" | "read_file" | "Grep" | "search" | "Glob" => {
+                    p.require(("tool:file_read", "Read project files?"));
+                    match name.as_str() {
+                        "read_file" => "Read",
+                        "search" => "Grep",
+                        other => other,
+                    }
                 }
+                "Write" | "Edit" | "edit_file" | "MultiEdit" => {
+                    p.write = true;
+                    p.require(IMPLEMENT);
+                    p.require(("tool:file_write", "Edit files in the project worktree?"));
+                    if name == "edit_file" {
+                        "Edit"
+                    } else {
+                        name
+                    }
+                }
+                "Bash" | "run_tests" | "run_lint" => {
+                    p.shell = true;
+                    p.tests |= name != "run_lint";
+                    p.lint |= name != "run_tests";
+                    p.require(TEST);
+                    p.require(("tool:shell_execute", "Run confirmed project commands?"));
+                    "Bash"
+                }
+                _ => return None,
+            };
+            if !p.tools.iter().any(|t| t == tool) {
+                p.tools.push(tool.to_owned());
             }
         }
+        Some(p)
+    }
+
+    fn commands(&self, confirmed: &[Vec<String>], wf: Option<&WorkflowRow>) -> Vec<Vec<String>> {
+        let Some(wf) = wf else { return vec![] };
+        [(self.tests, "test_command"), (self.lint, "lint_command")]
+            .into_iter()
+            .filter(|(needed, _)| *needed)
+            .filter_map(|(_, key)| {
+                serde_json::from_value::<Vec<String>>(wf.params[key].clone()).ok()
+            })
+            .filter(|argv| confirmed.contains(argv))
+            .collect()
     }
 }
 
@@ -377,19 +590,39 @@ fn turn_restriction_gap(allowed_tools: &[String], max_turns: u16) -> Option<&'st
 }
 
 pub(crate) struct ChatPlanner {
+    pub workflows: Weak<Workflows>,
     pub service: Arc<tamma_brain_client::BrainService>,
     pub hub: Option<Arc<ProviderHub>>,
     pub runtime: tokio::runtime::Handle,
 }
 
 fn workflow_error(e: tamma_brain_client::BrainClientError) -> tamma_workflows::WorkflowError {
-    let code = e.stable_code().replacen("BRAIN.", "TAMMA_AI.", 1);
+    workflow_error_code(&e.stable_code())
+}
+
+fn workflow_error_code(code: &str) -> tamma_workflows::WorkflowError {
+    let code = code.replacen("BRAIN.", "TAMMA_AI.", 1);
     tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, "Tamma AI")
 }
 
 impl tamma_workflows::service::CloudPlanner for ChatPlanner {
     fn enabled(&self) -> tamma_workflows::Result<bool> {
         self.service.planning_enabled().map_err(workflow_error)
+    }
+
+    fn validate_request(&self, request: &str) -> tamma_workflows::Result<()> {
+        use tamma_brain_client::protocol::limits::{MAX_SUMMARY_CHARS, MAX_TITLE_CHARS};
+        if request
+            .chars()
+            .take(MAX_TITLE_CHARS)
+            .all(char::is_whitespace)
+            || request.chars().count() > MAX_TITLE_CHARS + MAX_SUMMARY_CHARS
+        {
+            return Err(tamma_workflows::WorkflowError::invalid(
+                "Enter a request of 1 to 4,256 characters for Tamma AI.",
+            ));
+        }
+        Ok(())
     }
 
     fn start(
@@ -416,7 +649,12 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             wait: false,
         };
         let root = workflow.params["repo_path"].as_str().map(PathBuf::from);
-        let exec = Arc::new(DaemonExecutor::new(self.hub.clone(), root));
+        let exec = Arc::new(DaemonExecutor::new(
+            self.hub.clone(),
+            root,
+            self.workflows.clone(),
+            Some(workflow.clone()),
+        ));
         let run = self
             .runtime
             .block_on(self.service.run_from_chat(params, exec))
@@ -434,7 +672,13 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 run_id: run_id.into(),
             })
             .map_err(workflow_error)?;
-        Ok(run["status"].as_str().unwrap_or("failed").to_owned())
+        let status = run["status"].as_str().unwrap_or("failed");
+        if !matches!(status, "running" | "awaiting_children" | "completed") {
+            if let Some(code) = run["last_error_code"].as_str() {
+                return Err(workflow_error_code(code));
+            }
+        }
+        Ok(status.to_owned())
     }
 
     fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {
@@ -473,6 +717,27 @@ mod tests {
         // Well-formed restrictions pass on to the hub, which enforces them by routing.
         assert_eq!(turn_restriction_gap(&read, 4), None);
         assert_eq!(turn_restriction_gap(&[], 1), None);
+    }
+
+    #[test]
+    fn mutating_tools_require_local_actions_regardless_of_the_requested_role() {
+        let p = TurnPermissions::for_call(Role::Planner, &["edit_file".into(), "run_tests".into()])
+            .unwrap();
+        let keys: Vec<_> = p.actions.iter().map(|(key, _)| *key).collect();
+        assert_eq!(
+            keys,
+            [
+                "agent-action:plan-work",
+                "agent-action:implement-task",
+                "tool:file_write",
+                "tool:test_run",
+                "tool:shell_execute"
+            ]
+        );
+        assert!(p.write && p.tests && !p.lint);
+        for name in ["git.push", "forge.pr.create", "forge.pr.merge", "*", "Task"] {
+            assert!(TurnPermissions::for_call(Role::Implementer, &[name.into()]).is_none());
+        }
     }
 
     #[test]

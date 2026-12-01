@@ -65,7 +65,7 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
       ? {}
       : {
           tools: [...start.allowedTools],
-          allowedTools: [...start.allowedTools],
+          allowedTools: start.requireToolApproval ? [] : [...start.allowedTools],
           // No user/project/local settings (their allow rules or permissive modes could
           // approve tools past `canUseTool`), no foreign MCP servers, prompting mode.
           settingSources: [],

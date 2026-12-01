@@ -8,6 +8,7 @@
   the next send.
 -->
 <script lang="ts">
+  import { MAX_RUN_TITLE_CHARS, MAX_RUN_SUMMARY_CHARS } from "../../brain/tamma-ai";
   import { tammaAi } from "../../brain/brain.svelte";
   import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -97,13 +98,20 @@
     sending = true;
     error = null;
     try {
-      if (!tammaAi.status) await tammaAi.refresh();
+      await tammaAi.refresh();
+      if (tammaAi.status?.enabled && [...text].length > MAX_RUN_TITLE_CHARS + MAX_RUN_SUMMARY_CHARS) {
+        error = i18n.t("tammaAi.requestLength");
+        return;
+      }
       if (tammaAi.status?.enabled && !tammaAi.status.workflowConsent) {
         if (!acceptConsent || consentFor !== pid) {
           consentFor = pid;
           return;
         }
         await daemon.call({ op: "brain_workflow_consent" });
+        if (tammaAi.status.signedIn && !tammaAi.status.registered) {
+          await daemon.call({ op: "brain_device_register", label: "Tamma Desktop" });
+        }
         await tammaAi.refresh();
       }
       consentFor = null;
@@ -170,7 +178,7 @@
   aria-label={i18n.t("chat.message")}
 >
   <div class="thread-col relative">
-    {#if consentFor && consentFor === projectId}
+    {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
       <section class="card mb-2 p-3 text-sm" aria-live="polite">
         <p>{i18n.t("tammaAi.workflowNotice")}</p>
         <p class="mt-1 text-muted">{i18n.t("tammaAi.pastedRequest")}</p>
