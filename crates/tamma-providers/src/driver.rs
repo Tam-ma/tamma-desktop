@@ -423,6 +423,47 @@ pub fn check_turn_options(options: &TurnOptions, supported: &[ModelOption]) -> R
     Ok(())
 }
 
+/// What a fallback model keeps of a turn's options: a chosen option the model advertises
+/// (with that choice) stays; the rest is dropped and named. Never fails the turn.
+pub fn trim_turn_options(
+    options: &TurnOptions,
+    supported: &[ModelOption],
+    name_of: &dyn Fn(&str) -> String,
+) -> (Option<TurnOptions>, Vec<String>) {
+    // Each chosen option as `(id, the choice as the model lists it, whether it is a boolean)`.
+    let chosen = [
+        (
+            "reasoning_effort",
+            options.reasoning_effort.as_deref(),
+            false,
+        ),
+        (
+            "fast_mode",
+            options.fast_mode.map(|b| if b { "true" } else { "false" }),
+            true,
+        ),
+    ];
+    let mut kept = TurnOptions::default();
+    let mut dropped = Vec::new();
+    for (id, value, boolean) in chosen
+        .into_iter()
+        .filter_map(|(id, v, b)| v.map(|v| (id, v, b)))
+    {
+        let keeps = supported
+            .iter()
+            .find(|o| o.id == id)
+            .is_some_and(|o| o.choice_ids().contains(&value));
+        if !keeps {
+            dropped.push(name_of(id));
+        } else if boolean {
+            kept.fast_mode = Some(value == "true");
+        } else {
+            kept.reasoning_effort = Some(value.to_owned());
+        }
+    }
+    (if kept.is_empty() { None } else { Some(kept) }, dropped)
+}
+
 /// One turn dispatch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnRequest {

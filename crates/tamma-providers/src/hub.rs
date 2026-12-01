@@ -24,9 +24,9 @@ use crate::clock::{rfc3339, Clock, SystemClock};
 use crate::cost::{format_usd, Attribution, Bucket, CostLedger, Micros, Period, PriceBook};
 use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
 use crate::driver::{
-    check_turn_options, model_options, Capabilities, DriverContext, DriverFactory, ErrorKind,
-    HealthReport, McpServerSpec, ProviderError, RedeemOutcome, TurnExecutionContext, TurnOptions,
-    TurnOutcome, TurnRequest,
+    check_turn_options, model_options, trim_turn_options, Capabilities, DriverContext,
+    DriverFactory, ErrorKind, HealthReport, McpServerSpec, ProviderError, RedeemOutcome,
+    TurnExecutionContext, TurnOptions, TurnOutcome, TurnRequest,
 };
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
@@ -510,8 +510,8 @@ fn pin_fallback_note(
     let chosen = fallback["instance_id"].as_str().unwrap_or_default();
     let reason = fallback["reason"].as_str().unwrap_or("cannot_run");
     let used = label(used_instance);
-    format!(
-        "Your chosen account {} {}; used {}{} instead.",
+    let mut note = format!(
+        "Your chosen account {} {}; used {}{} instead",
         label(chosen),
         pin_fallback_phrase(reason),
         used,
@@ -520,7 +520,40 @@ fn pin_fallback_note(
         } else {
             format!(" {used_model}")
         }
-    )
+    );
+    // Options the fallback model does not support were dropped: say which.
+    let dropped: Vec<&str> = fallback["dropped_options"]
+        .as_array()
+        .map(|xs| xs.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    if !dropped.is_empty() {
+        let list = match dropped.as_slice() {
+            [one] => (*one).to_owned(),
+            [first, last] => format!("{first} and {last}"),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            [] => String::new(),
+        };
+        note.push_str(&format!(
+            "; {} {} available there",
+            list,
+            if dropped.len() == 1 {
+                "isn't"
+            } else {
+                "aren't"
+            }
+        ));
+    }
+    note.push('.');
+    note
+}
+
+/// The name of a turn option when the pinned model's own label cannot be read.
+fn pin_option_name(id: &str) -> &'static str {
+    match id {
+        "reasoning_effort" => "Reasoning effort",
+        "fast_mode" => "Fast mode",
+        _ => "an option",
+    }
 }
 
 /// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
@@ -2995,6 +3028,7 @@ impl ProviderHub {
         let mut attempts: Vec<Value> = Vec::new();
         // Set when the pinned account could not run and the turn fell back to the order.
         let mut pin_fallback: Option<Value> = None;
+        let pinned = pin.clone();
         let max_rounds = {
             let inner = self.lock();
             inner
@@ -3064,10 +3098,38 @@ impl ProviderHub {
                 };
                 let inst = inner.state.registry.live(&selection.instance_id)?.clone();
                 // Options come from the WebView: only what the model's driver advertises runs.
-                if let Some(options) = &spec.options {
-                    let supported = model_options(&inst.driver, &inst.config, &selection.model);
-                    check_turn_options(options, &supported).map_err(HubError::invalid)?;
-                }
+                // A pinned turn that fell back keeps what the fallback model supports; the rest
+                // is dropped and named in the note, never held against the turn.
+                let supported = model_options(&inst.driver, &inst.config, &selection.model);
+                let options = match &spec.options {
+                    Some(options) if pin_fallback.is_some() => {
+                        let (kept, dropped) = trim_turn_options(options, &supported, &|id| {
+                            pinned
+                                .as_ref()
+                                .and_then(|(instance_id, model)| {
+                                    inner.state.registry.get(instance_id).map(|i| {
+                                        model_options(&i.driver, &i.config, model)
+                                            .into_iter()
+                                            .find(|o| o.id == id)
+                                            .map(|o| o.label)
+                                    })
+                                })
+                                .flatten()
+                                .unwrap_or_else(|| pin_option_name(id).to_owned())
+                        });
+                        if let Some(fallback) = pin_fallback.as_mut().and_then(Value::as_object_mut)
+                        {
+                            fallback.insert("dropped_options".into(), json!(dropped));
+                        }
+                        kept
+                    }
+                    other => {
+                        if let Some(options) = other {
+                            check_turn_options(options, &supported).map_err(HubError::invalid)?;
+                        }
+                        other.clone()
+                    }
+                };
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
                     inst.instance_id.as_str(),
@@ -3196,7 +3258,7 @@ impl ProviderHub {
                     fork_session: false,
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
-                    options: spec.options.clone(),
+                    options,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);

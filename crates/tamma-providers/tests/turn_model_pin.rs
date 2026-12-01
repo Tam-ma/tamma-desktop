@@ -327,3 +327,96 @@ fn the_account_list_advertises_options_per_model() {
         .get("claude-3-opus-20240229")
         .is_none());
 }
+
+/// Options the fallback model does not support are dropped and named, never held against the turn.
+fn chat_with_options(wf: &str, pin: Value, fast_mode: bool) -> tamma_providers::hub::TurnSpec {
+    spec(json!({
+        "workflow_id": wf, "role": "orchestrator", "task_type": "chat", "input": "hello",
+        "model": pin, "options": {"fast_mode": fast_mode},
+    }))
+}
+
+#[test]
+fn a_fallback_drops_options_its_model_lacks_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub) = pinned_hub(dir.path(), &["sonnet", "opus"]);
+    // Opus (second) has Fast mode; the account it falls back to runs Sonnet, which has not.
+    hub.set_chain(spec(json!({"chain": {
+        "id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+        "entries": [{"instance_id": "first", "model": "sonnet"}, {"instance_id": "second", "model": "opus"}]
+    }})))
+    .unwrap();
+
+    // During the turn: the pinned account runs out of quota after it was asked.
+    factory.account("second").fail_next_turn(quota());
+    let r = hub
+        .run_turn(chat_with_options(
+            "a",
+            json!({"instance_id": "second", "model": "opus"}),
+            false,
+        ))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "first");
+    assert_eq!(r["selected"]["model"], "sonnet");
+    assert_eq!(r["pin_fallback"]["dropped_options"], json!(["Fast mode"]));
+    assert_eq!(
+        r["pin_fallback"]["note"],
+        "Your chosen account Tool (second) is out of quota; used Tool (first) sonnet instead; Fast mode isn't available there."
+    );
+    // Opus was asked with the explicit Off; Sonnet was asked with no option at all.
+    let second_requests = factory.account("second").requests();
+    assert_eq!(second_requests.len(), 1);
+    assert_eq!(
+        second_requests[0].options.as_ref().unwrap().fast_mode,
+        Some(false)
+    );
+    let first_requests = factory.account("first").requests();
+    assert_eq!(first_requests.len(), 1);
+    assert!(
+        first_requests[0].options.is_none(),
+        "{:?}",
+        first_requests[0].options
+    );
+
+    // Before the turn: the account is already blocked, so admission falls back at once.
+    let r = hub
+        .run_turn(chat_with_options(
+            "b",
+            json!({"instance_id": "second", "model": "opus"}),
+            true,
+        ))
+        .unwrap();
+    assert_eq!(r["selected"]["instance_id"], "first");
+    assert_eq!(r["selected"]["model"], "sonnet");
+    assert_eq!(r["pin_fallback"]["dropped_options"], json!(["Fast mode"]));
+    assert!(r["pin_fallback"]["note"]
+        .as_str()
+        .unwrap()
+        .ends_with("Fast mode isn't available there."));
+    // A pinned turn that stays on its model keeps its options: Opus is asked for Fast mode.
+    let (_factory, hub) = pinned_hub(&dir.path().join("fresh"), &["sonnet", "opus"]);
+    hub.set_chain(spec(json!({"chain": {
+        "id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+        "entries": [{"instance_id": "first", "model": "sonnet"}, {"instance_id": "second", "model": "opus"}]
+    }})))
+    .unwrap();
+    let r = hub
+        .run_turn(chat_with_options(
+            "c",
+            json!({"instance_id": "second", "model": "opus"}),
+            true,
+        ))
+        .unwrap();
+    assert_eq!(r["selected"]["instance_id"], "second");
+    assert!(r.get("pin_fallback").is_none());
+    // The pin itself still has to be an option the pinned model supports.
+    let err = hub
+        .run_turn(chat_with_options(
+            "d",
+            json!({"instance_id": "first", "model": "sonnet"}),
+            true,
+        ))
+        .unwrap_err();
+    assert!(err.message.contains("not an option of this model"), "{err}");
+}

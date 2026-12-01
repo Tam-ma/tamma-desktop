@@ -103,3 +103,59 @@ fn a_reply_that_fell_back_opens_with_the_reason() {
         "Your chosen account Tool (second) is out of quota; used Tool (first) m instead.\n\n[first:m] done: hello"
     );
 }
+
+#[test]
+fn a_fallback_reply_names_the_options_it_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let sink: EventSink = Arc::new(|_| {});
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.path().join("providers"),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                default_mcp_servers: Vec::new(),
+            },
+            sink,
+        )
+        .unwrap(),
+    );
+    for id in ["first", "second"] {
+        hub.register(spec(json!({
+            "instance_id": id, "driver": "claude", "account": id, "account_home": "isolated",
+            "display_name": "Tool", "models": ["sonnet", "opus"],
+        })))
+        .unwrap();
+    }
+    // Opus has Fast mode; the Sonnet account it falls back to has not.
+    hub.set_chain(spec(json!({"chain": {
+        "id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+        "entries": [{"instance_id": "first", "model": "sonnet"}, {"instance_id": "second", "model": "opus"}]
+    }})))
+    .unwrap();
+    let chat = HubChat::new(
+        hub,
+        Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+            |_| {},
+        ))),
+    );
+    factory
+        .account("second")
+        .fail_next_turn(ProviderError::quota("weekly", WindowKind::Weekly, Some(1)));
+    let mut req = request(Some(ModelPin {
+        instance_id: "second".into(),
+        model: "opus".into(),
+    }));
+    req.options = Some(tamma_providers::driver::TurnOptions {
+        reasoning_effort: None,
+        fast_mode: Some(false),
+    });
+    let reply = chat.reply(&req).unwrap();
+    assert_eq!(reply.provider_instance_id.as_deref(), Some("first"));
+    assert_eq!(
+        reply.text,
+        "Your chosen account Tool (second) is out of quota; used Tool (first) sonnet instead; Fast mode isn't available there.\n\n[first:sonnet] done: hello"
+    );
+}
