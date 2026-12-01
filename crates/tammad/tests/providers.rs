@@ -130,7 +130,7 @@ async fn multi_account_isolation_registry_and_restart() {
     assert!(features.iter().any(|f| f == "providers"));
 
     register(&mut c, json!({"instance_id": "claude-work", "driver": "claude", "account_home": "isolated", "account": "work", "plan": "max", "models": ["claude-opus-5-5"]})).await;
-    let personal_account = register(&mut c, json!({"instance_id": "claude-personal", "driver": "claude", "account_home": "isolated", "account": "personal", "plan": "pro", "models": ["claude-opus-5-5"]})).await;
+    register(&mut c, json!({"instance_id": "claude-personal", "driver": "claude", "account_home": "isolated", "account": "personal", "plan": "pro", "models": ["claude-opus-5-5"]})).await;
     let api = register(
         &mut c,
         json!({"instance_id": "api-work", "driver": "anthropicApi", "models": ["claude-sonnet-5-5"],
@@ -230,9 +230,16 @@ async fn multi_account_isolation_registry_and_restart() {
         .await
         .unwrap_err();
     assert_eq!(code(&err), Some(ErrorCode::Conflict));
+    let personal = c
+        .call(
+            "provider.account.status",
+            json!({"instance_id":"claude-personal"}),
+        )
+        .await
+        .unwrap();
     c.call(
         "provider.account.remove",
-        json!({"instance_id": "claude-personal", "expected_generation": personal_account["config_generation"]}),
+        json!({"instance_id": "claude-personal", "expected_generation": personal["account"]["config_generation"]}),
     )
     .await
     .unwrap();

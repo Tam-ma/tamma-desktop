@@ -705,6 +705,7 @@ export const en = {
   "devices.palette": "Settings · Devices (Pair a phone)",
   "devices.dismissError": "Dismiss error",
 
+  "accountModel.finding": "Finding models…",
   "accountModel.label": "Model",
   "accountModel.auto": "Tool default",
   "accountModel.add": "Add a model…",

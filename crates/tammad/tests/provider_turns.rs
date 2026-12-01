@@ -346,6 +346,17 @@ async fn setup_check_login_and_models_refresh() {
     register_claude(&mut c, "work").await;
     let shim = factory.account("work");
 
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let list = c.call("provider.account.list", json!({})).await.unwrap();
+            if list["accounts"][0]["discovered_at_ms"].is_number() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(shim.counters().discoveries, 1);
     // Signed out: the setup check reports a sign-in step and never starts a login itself.
     shim.set_auth(AuthStatus::new(AuthState::Required, "not signed in"));

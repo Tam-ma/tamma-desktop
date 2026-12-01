@@ -177,6 +177,8 @@ struct Inner {
     probing: std::collections::BTreeSet<String>,
     state: HubState,
     attempts: AttemptCoordinator,
+    catalog_locks: BTreeMap<String, Arc<Mutex<()>>>,
+    observed_cli_auth: BTreeMap<String, (u64, crate::setup::AuthState)>,
     pending_model_hints: BTreeMap<String, model_size::Hint>,
 }
 
@@ -1397,6 +1399,8 @@ impl ProviderHub {
                 probing: Default::default(),
                 state,
                 attempts: AttemptCoordinator::default(),
+                catalog_locks: BTreeMap::new(),
+                observed_cli_auth: BTreeMap::new(),
                 pending_model_hints: BTreeMap::new(),
             }),
             layout,
@@ -1540,7 +1544,12 @@ impl ProviderHub {
         // Pass the resolved program through the same override used by driver runs.
         let mut runtime = inst.clone();
         let candidates = crate::detect::driver_binary_candidates(&inst.driver);
-        let configured = inst.config.get("binary").and_then(Value::as_str);
+        let configured = inst
+            .config
+            .get("binary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if let Some(path) = configured
             .into_iter()
             .chain(candidates.iter().copied().filter(|_| configured.is_none()))
@@ -1585,7 +1594,7 @@ impl ProviderHub {
     // ----------------------------------------------------------------- accounts (D3-1)
 
     /// `provider.account.register`.
-    pub fn register(&self, spec: RegisterSpec) -> Result<Value, HubError> {
+    pub fn register(self: &Arc<Self>, spec: RegisterSpec) -> Result<Value, HubError> {
         let now = self.now();
         let mut inner = self.lock();
         let (mut instance_spec, credential) = spec.split();
@@ -1643,11 +1652,9 @@ impl ProviderHub {
         self.emit(events);
         drop(inner);
         if inst.driver.is_known() {
-            self.models_refresh(inst.instance_id.as_str())?;
+            self.schedule_catalog_refresh(inst.instance_id);
         }
-        Ok(instance_view(
-            self.lock().state.registry.live(inst.instance_id.as_str())?,
-        ))
+        Ok(view)
     }
 
     /// Tool and account names suitable for a stored review by this instance.
@@ -1932,7 +1939,10 @@ impl ProviderHub {
         let current = inner.state.registry.live(id)?.clone();
         let gen = inst.credential_generation;
         if gen != current.credential_generation
-            || inst.config_generation != current.config_generation
+            || inst.config != current.config
+            || inst.env != current.env
+            || inst.account_home != current.account_home
+            || inst.enabled != current.enabled
             || current.state != InstanceState::Active
         {
             return Ok(
@@ -2257,7 +2267,7 @@ impl ProviderHub {
                 }
                 Some(crate::chains::ChainEntry {
                     instance_id: inst.instance_id.to_string(),
-                    model: inst.default_model.clone().unwrap_or_default(),
+                    model: String::new(),
                     tier: None,
                     allow_roles: vec![],
                     deny_roles: vec![],
@@ -3312,7 +3322,7 @@ impl ProviderHub {
                 .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
         ]);
         drop(guard);
-        self.models_refresh(id)?;
+        self.refresh_after_change(id);
         Ok(())
     }
 
@@ -3345,6 +3355,32 @@ impl ProviderHub {
         Ok(json!({"login": self.logins.cancel(login_id)?}))
     }
 
+    fn schedule_catalog_refresh(self: &Arc<Self>, id: ProviderInstanceId) {
+        let hub = self.clone();
+        std::thread::spawn(move || hub.refresh_after_change(id.as_str()));
+    }
+
+    // Account creation and verified sign-in have already committed. Report catalog
+    // failures independently so a refresh cannot change their outcome.
+    fn refresh_after_change(&self, id: &str) {
+        if let Err(error) = self.models_refresh(id) {
+            tracing::warn!(code = ?error.code, "could not complete account model discovery");
+            let mut inner = self.lock();
+            if let Ok(i) = inner.state.registry.live_mut(id) {
+                i.discovery_error =
+                    Some("the catalog could not be saved; refresh models to try again".into());
+                let inst = i.clone();
+                let _ = self.save(&inner);
+                self.emit(vec![inner.state.account_event(
+                    ev::ACCOUNT_MODELS_REFRESHED,
+                    &inst,
+                    self.now(),
+                    json!({}),
+                )]);
+            }
+        }
+    }
+
     pub fn refresh_stale_catalogs(&self) {
         let now = self.now();
         let ids: Vec<_> = self
@@ -3373,6 +3409,14 @@ impl ProviderHub {
     /// `provider.account.models.refresh`: explicit catalog discovery, persisted to the
     /// instance (bounded, deduplicated) and announced to the projection.
     pub fn models_refresh(&self, id: &str) -> Result<Value, HubError> {
+        // Registration, sign-in, startup, and manual refresh may overlap. Serialize
+        // probes for this account only, taking a fresh credential snapshot in turn.
+        let gate = {
+            let mut inner = self.lock();
+            let key = inner.state.registry.live(id)?.instance_id.fold_key();
+            inner.catalog_locks.entry(key).or_default().clone()
+        };
+        let _probe = gate.lock().unwrap_or_else(|e| e.into_inner());
         let inst = self.lock().state.registry.live(id)?.clone();
         let driver = self.factory.driver(&inst);
         let result = self
@@ -3404,10 +3448,7 @@ impl ProviderHub {
         let inner = &mut *guard;
         let updated = {
             let i = inner.state.registry.live_mut(id)?;
-            if i.credential_generation != inst.credential_generation
-                || i.config != inst.config
-                || i.discovered_at_ms != inst.discovered_at_ms
-            {
+            if i.credential_generation != inst.credential_generation || i.config != inst.config {
                 return Err(HubError::conflict(
                     "the account changed during the refresh; refresh again",
                 ));
@@ -3534,6 +3575,39 @@ impl ProviderHub {
         Ok(view)
     }
 
+    fn observe_cli_auth(
+        self: &Arc<Self>,
+        observed: &ProviderInstance,
+        auth: crate::setup::AuthState,
+    ) -> Result<(), HubError> {
+        use crate::setup::AuthState;
+        let changed = {
+            let mut inner = self.lock();
+            let current = inner.state.registry.live(observed.instance_id.as_str())?;
+            if current.credential_generation != observed.credential_generation
+                || current.config != observed.config
+            {
+                return Ok(());
+            }
+            let previous = inner.observed_cli_auth.insert(
+                observed.instance_id.fold_key(),
+                (observed.credential_generation, auth),
+            );
+            let previous =
+                previous.filter(|(generation, _)| *generation == observed.credential_generation);
+            previous.is_some_and(|(_, state)| state != AuthState::Authenticated)
+                || (previous.is_none() && observed.discovery_error.is_some())
+                || observed.state == InstanceState::AuthRequired
+        };
+        if auth == AuthState::Authenticated {
+            self.recover_cli_login(observed)?;
+            if changed {
+                self.schedule_catalog_refresh(observed.instance_id.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Clear a previous authentication failure only for the exact configuration probed.
     fn recover_cli_login(&self, observed: &ProviderInstance) -> Result<(), HubError> {
         if observed.state != InstanceState::AuthRequired {
@@ -3572,7 +3646,7 @@ impl ProviderHub {
     /// When `instance_id` is provided, probes using that instance's isolated profile and
     /// configured binary override (unless `binary` is explicitly supplied). Otherwise probes
     /// `driver` against the daemon's host environment.
-    pub fn detect(&self, spec: DetectSpec) -> Result<Value, HubError> {
+    pub fn detect(self: &Arc<Self>, spec: DetectSpec) -> Result<Value, HubError> {
         let now = self.now();
         if let Some(id) = spec.instance_id.as_deref() {
             let (inst, ctx) = self.live_context(id)?;
@@ -3595,12 +3669,17 @@ impl ProviderHub {
                 Some(&ctx.profile_root),
                 now,
             );
-            if result.auth_state == crate::setup::AuthState::Authenticated
-                && spec.binary.as_deref().is_none_or(|bin| {
+            if spec
+                .binary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|bin| {
                     Some(bin) == ctx.instance.config.get("binary").and_then(Value::as_str)
+                        || Some(bin) == inst.config.get("binary").and_then(Value::as_str)
                 })
             {
-                self.recover_cli_login(&inst)?;
+                self.observe_cli_auth(&inst, result.auth_state)?;
             }
             let mut val = serde_json::to_value(&result)?;
             if let Some(o) = val.as_object_mut() {
@@ -3667,6 +3746,10 @@ impl ProviderHub {
             argv.push(resolved.to_string_lossy().into_owned());
         }
         argv.extend(login_args.iter().map(|s| (*s).to_owned()));
+        self.lock().observed_cli_auth.insert(
+            inst.instance_id.fold_key(),
+            (inst.credential_generation, crate::setup::AuthState::Unknown),
+        );
         Ok(LoginTerminalLaunch {
             instance_id: inst.instance_id.to_string(),
             cwd: ctx.profile_root,

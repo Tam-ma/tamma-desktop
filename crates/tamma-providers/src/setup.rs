@@ -250,6 +250,9 @@ pub fn run_status_command(ctx: &DriverContext, program: &str, args: &[String]) -
                 timed_out: c.timed_out,
             })
         }
+        Ok(c) if ctx.instance.driver == DriverKind::Pi && args == ["--list-models"] => {
+            crate::detect::pi_auth(c.success, &c.stdout)
+        }
         Ok(c) => interpret_status(c.success, c.timed_out, &c.stdout, &c.stderr),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => AuthStatus::new(
             AuthState::Unknown,

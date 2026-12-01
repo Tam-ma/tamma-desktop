@@ -378,7 +378,11 @@ impl Registry {
         }
         let inst = self.live_mut(&spec.instance_id)?;
         if let Some(model) = spec.default_model.as_deref().filter(|m| !m.is_empty()) {
-            bounded("default_model", model, 256)?;
+            if !crate::probers::valid_model_id(model) {
+                return Err(HubError::invalid(
+                    "model IDs must be 1-128 bytes without control characters",
+                ));
+            }
             if inst.billing == Billing::Subscription {
                 crate::drivers::harness::safe_token("model", model)
                     .map_err(|_| HubError::invalid("invalid CLI model ID"))?;

@@ -234,6 +234,7 @@
           generation: 1,
         };
       createdInstance = inst;
+      onCreated(inst, null);
       step = 2;
       const det = await probeProviderCli({
         instanceId: inst.instanceId,
@@ -245,7 +246,7 @@
         probeResult = det;
         providerSettingsStore.setInstanceDetection(inst.instanceId, det);
       }
-      onCreated(inst, det);
+
     } catch (e) {
       error = toTransportError(e).message;
     } finally {

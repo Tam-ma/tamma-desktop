@@ -5,6 +5,8 @@
     PRESET_META,
     ROLES,
     TASK_KINDS,
+    TASK_ROLE,
+    eligibleForRole,
 
     cloneConfig,
     diffConfig,
@@ -68,7 +70,7 @@
     }
   });
 
-  const issues = $derived(validateConfig(draft));
+  const issues = $derived(validateConfig(draft, daemon.choices));
   const changes = $derived(diffConfig(committed, draft));
   const dirty = $derived(changes.length > 0);
   const presetDrift = $derived(draft.preset === "custom" ? null : diffConfig(presetConfig(draft.preset), draft).length);
@@ -162,7 +164,7 @@
     const c = daemon.choices.find(choice => choice.key === key);
     return c?.accountLabel ? `${c.accountLabel} · ${c.model || i18n.t("accountModel.auto")}` : modelLabel(key);
   }
-  const roleEntries = $derived([...new Set(models.map((m) => providerOf(m.id)))].concat(models.map((m) => m.id)));
+  const roleEntries = $derived([...new Set(models.map((m) => providerOf(m.id)))].concat(models.filter(m => !m.id.endsWith("#default")).map((m) => m.id)));
   const addRole = (role: Role, list: "allow" | "deny", entry: string) =>
     entry && edit((c) => c.roles[role][list].includes(entry) || c.roles[role][list].push(entry));
   const removeRole = (role: Role, list: "allow" | "deny", entry: string) =>
@@ -362,7 +364,7 @@
                 <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label="Add model to {kind}" value="" onchange={(e) => { addModel(kind, e.currentTarget.value); e.currentTarget.value = ""; }}>
                   <option value="">＋ Add</option>
                   {#each accountIds as id (id)}
-                    {@const choices = daemon.choices.filter(c => c.instance_id === id && !draft.tasks[kind].includes(c.key))}
+                    {@const choices = daemon.choices.filter(c => c.instance_id === id && !draft.tasks[kind].includes(c.key) && !eligibleForRole(draft, TASK_ROLE[kind], c.key, c))}
                     {#if choices.length}
                       <optgroup label={choices[0]?.accountLabel ?? id}>
                         {#each choices as c (c.key)}

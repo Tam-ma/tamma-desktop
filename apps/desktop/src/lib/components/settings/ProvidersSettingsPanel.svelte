@@ -221,7 +221,10 @@
   }
 
   function handleCreated(instance: ProviderInstance, detection: ProviderDetection | null): void {
-    providerSettingsStore.upsertInstance(instance);
+    // Discovery may already have published a newer snapshot before the register reply arrived.
+    if (!providerSettingsStore.instances.some(i => i.instanceId === instance.instanceId)) {
+      providerSettingsStore.upsertInstance(instance);
+    }
     if (detection) {
       providerSettingsStore.setInstanceDetection(instance.instanceId, detection);
       lastCheckedAtMs = Math.max(lastCheckedAtMs ?? 0, detection.checkedAtMs);
@@ -412,6 +415,7 @@
 
       <!-- Detail editor -->
       {#if selectedInstance}
+        {#key selectedInstance.instanceId}
         <ProviderInstanceCard
           mode="editor"
           instance={selectedInstance}
@@ -431,6 +435,7 @@
           onRemove={() => removeInstance(selectedInstance)}
           onSignedOut={() => refreshAll()}
         />
+        {/key}
       {/if}
     </div>
   {/if}

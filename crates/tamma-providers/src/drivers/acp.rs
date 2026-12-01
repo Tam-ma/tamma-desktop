@@ -525,13 +525,26 @@ impl AcpDriver {
     }
 
     /// The agent entrypoint. Registry agents require an absolute `config.binary` naming an
-    /// existing file; Antigravity defaults to `antigravity-acp` on the isolated `PATH`.
+    /// existing file; Antigravity uses the same binary candidates as CLI detection.
     fn program(&self, ctx: &DriverContext) -> Result<String, ProviderError> {
         match &self.kind {
             DriverKind::Cursor => Ok(absolute_config_path(&ctx.instance, "binary")
                 .unwrap_or_else(|| "cursor-agent".into())),
-            DriverKind::Antigravity => Ok(absolute_config_path(&ctx.instance, "binary")
-                .unwrap_or_else(|| "antigravity-acp".to_owned())),
+            DriverKind::Antigravity => {
+                if let Some(program) = absolute_config_path(&ctx.instance, "binary") {
+                    return Ok(program);
+                }
+                let env: Vec<_> = ctx.env.vars().clone().into_iter().collect();
+                Ok(crate::detect::driver_binary_candidates(&self.kind)
+                    .iter()
+                    .find_map(|name| {
+                        crate::detect::resolve_executable_in_env(name, &env, cfg!(windows))
+                    })
+                    .map_or_else(
+                        || "antigravity-acp".to_owned(),
+                        |path| path.to_string_lossy().into_owned(),
+                    ))
+            }
             DriverKind::AcpRegistry(_) => absolute_config_path(&ctx.instance, "binary")
                 .filter(|p| Path::new(p).is_file())
                 .ok_or_else(|| {

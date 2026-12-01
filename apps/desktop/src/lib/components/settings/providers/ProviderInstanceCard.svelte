@@ -101,8 +101,6 @@
 
   $effect(() => {
     folderDraft = instance.accountHome ?? "system";
-    addingDefault = false;
-    newModel = "";
     displayNameDraft = instance.displayName;
     binaryPathDraft = instance.binaryPath ?? "";
     confirmRemove = false;
@@ -359,6 +357,9 @@
           <input class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
           <button class="btn btn-sm" disabled={busy === "model"}>{i18n.t("accountModel.save")}</button>
         </form>
+      {/if}
+      {#if instance.enabled && instance.discoveredAtMs === undefined && !daemonOffline}
+        <p role="status" class="text-xs text-muted">{i18n.t("accountModel.finding")}</p>
       {/if}
       {#if instance.discoveryError}<p class="text-xs text-warn">{i18n.t("accountModel.failed", {tool: meta?.shortLabel ?? instance.driver, reason: instance.discoveryError})}</p>{/if}
       {#if instance.catalogBuiltin !== undefined && instance.models.some(m => !customModels.includes(m))}

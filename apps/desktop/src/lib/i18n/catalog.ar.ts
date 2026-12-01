@@ -716,6 +716,7 @@ export const ar: Record<MessageKey, string> = {
   "devices.palette": "الإعدادات · الأجهزة (اقتران بهاتف)",
   "devices.dismissError": "إغلاق الخطأ",
 
+  "accountModel.finding": "جارٍ البحث عن النماذج…",
   "accountModel.label": "النموذج",
   "accountModel.auto": "الإعداد الافتراضي للأداة",
   "accountModel.add": "إضافة نموذج…",

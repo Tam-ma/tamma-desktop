@@ -15,7 +15,7 @@ export const ROUTING_ROLE: Record<TaskKind, string> = {
   docs: "tech-writer",
 };
 
-export interface ModelChoice extends SettingsEntry { key: string; vendor: string; accountLabel?: string; legacyKey?: string }
+export interface ModelChoice extends SettingsEntry { key: string; vendor: string; accountLabel?: string; legacyKey?: string; defaultModel?: string; provider?: string }
 
 export function modelChoices(raw: unknown): ModelChoice[] {
   const rows = Array.isArray(raw) ? raw : obj(raw)["accounts"];
@@ -29,10 +29,12 @@ export function modelChoices(raw: unknown): ModelChoice[] {
     if (a["billing"] === "subscription") models.push("");
     const tool = getDriverMeta(String(a["driver"]))?.shortLabel ?? vendor;
     const accountLabel = `${tool} (${a["account"] || a["display_name"] || id})`;
+    const provider = String(a["provider"] ?? (a["driver"] === "claudeAgent" ? "claude" : a["driver"] ?? vendor));
+    const defaultModel = typeof a["default_model"] === "string" ? a["default_model"] : "";
     return models.map(model => {
       const legacyKey = model.includes("/") ? model : `${vendor}/${model || "default"}`;
       const key = `${legacyKey}#${id}${model ? "" : "#default"}`;
-      return {key, legacyKey, vendor, instance_id: id, model, accountLabel};
+      return {key, legacyKey, vendor, instance_id: id, model, accountLabel, defaultModel, provider};
     });
   });
 }
@@ -59,12 +61,12 @@ export function settingsOrders(config: StudioConfig, choices: ModelChoice[]): Se
   );
   return roles.map(({kind, role, policy}) => {
     const entries = config.tasks[kind].flatMap(key => {
-      if (eligibleForRole(config, policy, key)) return [];
       const matching = choices.filter(c => c.key === key || c.legacyKey === key);
       if (!matching.length) throw new Error(`${kind}: ${key} is unavailable.`);
-      return matching.map(({instance_id, model}) => ({instance_id, model}));
+      return matching.filter(c => !eligibleForRole(config, policy, c.key, c)).map(({instance_id, model}) => ({instance_id, model}));
     });
     if (!entries.length) throw new Error(`${kind}: choose a model allowed for this role.`);
-    return {role, entries};
+    const rules = config.roles[policy];
+    return {role, entries, ...(rules.allow.length || rules.deny.length ? {role_models: rules} : {})};
   });
 }

@@ -1048,7 +1048,7 @@ export class DaemonStore {
   }
 
   async applyConfig(config: StudioConfig, revision: number, editorText: string): Promise<void> {
-    const issues = validateConfig(config);
+    const issues = validateConfig(config, this.choices);
     if (issues.length) throw new Error(issues.map(i => i.message).join("\n"));
     const validation = normalizeValidation(await this.call({op: "config_validate", json: true,
       content: JSON.stringify({config: {autonomy: config.autonomy, studio: config}}, null, 2)}));

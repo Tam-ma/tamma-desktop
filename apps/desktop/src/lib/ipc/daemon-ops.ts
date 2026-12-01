@@ -12,7 +12,7 @@ export interface DiffCursorWire {
 }
 
 export interface SettingsEntry { instance_id: string; model: string }
-export interface SettingsOrder { role: string; entries: SettingsEntry[] }
+export interface SettingsOrder { role: string; entries: SettingsEntry[]; role_models?: {allow: string[]; deny: string[]} }
 export interface DecisionRoleModelPairWire { small: string; large: string }
 export interface DecisionPointPolicyWire {
   mode: "off" | "observe" | "recommend" | "act";

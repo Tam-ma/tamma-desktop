@@ -333,6 +333,8 @@ describe("ProvidersSettingsPanel", () => {
     await waitFor(() => expect(picker).toHaveValue("gpt-5.4"));
     await userEvent.selectOptions(picker, "#add");
     await userEvent.type(screen.getByRole("textbox", {name: "Model ID"}), "my-model");
+    await userEvent.click(screen.getByTestId("providers-refresh-btn"));
+    await waitFor(() => expect(screen.getByRole("textbox", {name: "Model ID"})).toHaveValue("my-model"));
     await userEvent.click(screen.getByRole("button", {name: /^Save$/}));
     await waitFor(() => expect(picker).toHaveValue("my-model"));
     expect(daemonInstances[0]?.models).toContain("my-model");
