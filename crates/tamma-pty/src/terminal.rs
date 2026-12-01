@@ -197,6 +197,7 @@ pub(crate) struct SpawnContext {
     pub max_bytes: usize,
     pub grace: Duration,
     pub events: Option<EventSink>,
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
 impl Terminal {
@@ -263,7 +264,7 @@ impl Terminal {
         drop(pair.slave);
         let pid = child.process_id();
         let agent_pid_guard = if !spec.user_opened {
-            pid.map(tamma_core::agent_pids::register)
+            pid.map(|p| ctx.agent_pids.register(p))
         } else {
             None
         };

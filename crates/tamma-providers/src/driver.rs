@@ -284,6 +284,8 @@ pub struct DriverContext {
     /// Instance-level MCP servers (e.g. `tamma mcp`) injected into every session through an
     /// isolated, per-session config file — never through the user's global harness config.
     pub mcp_servers: Vec<McpServerSpec>,
+    /// Registry tracking spawned provider child PIDs for this daemon instance.
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
 /// A stdio MCP server Tamma injects into a harness session.
@@ -1265,6 +1267,7 @@ mod streaming_tests {
             profile_root: profile.root,
             cwd: None,
             mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
         };
         (tmp, ctx)
     }

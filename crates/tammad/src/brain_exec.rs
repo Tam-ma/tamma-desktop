@@ -43,6 +43,7 @@ pub(crate) struct DaemonExecutor {
     hub: Option<Arc<ProviderHub>>,
     workspace_root: Option<PathBuf>,
     pub(crate) projects: Option<Weak<tamma_threads::Threads>>,
+    pub(crate) agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     workflows: Weak<Workflows>,
     workflow: Option<WorkflowRow>,
     worktree: OnceLock<PathBuf>,
@@ -69,6 +70,7 @@ impl DaemonExecutor {
             hub,
             workspace_root,
             projects: None,
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
             workflows,
             workflow,
             worktree: OnceLock::new(),
@@ -424,7 +426,7 @@ Return a JSON object with:
             if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
                 return CallOutcome::blocked("governance.denied");
             }
-            let output = run_bounded(root, &argv, ctx);
+            let output = run_bounded(root, &argv, ctx, &self.agent_pids);
             let passed = output.passed();
             delivery.check_output.push_str(&output.output_tail);
             delivery.check_output.push('\n');
@@ -564,7 +566,7 @@ Return a JSON object with:
             return CallOutcome::blocked("git_action.no_workspace");
         };
         let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
-        if run_bounded(&root, &argv, ctx).passed() {
+        if run_bounded(&root, &argv, ctx, &self.agent_pids).passed() {
             CallOutcome::default()
         } else {
             CallOutcome::failed("git_action.failed")
@@ -815,9 +817,11 @@ fn run_bounded(
     cwd: &Path,
     argv: &[String],
     ctx: &StepContext<'_>,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> tamma_workflows::ports::CommandOutcome {
     tamma_workflows::ports::ProcessRunner {
         terminate_tree: Some(tamma_pty::process::terminate_tree),
+        agent_pids: agent_pids.clone(),
     }
     .run_cancellable(cwd, argv, CHECK_TIMEOUT, || ctx.cancel.is_cancelled())
 }
@@ -841,6 +845,7 @@ pub(crate) struct ChatPlanner {
     pub service: Arc<tamma_brain_client::BrainService>,
     pub hub: Option<Arc<ProviderHub>>,
     pub runtime: tokio::runtime::Handle,
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
 fn workflow_error(e: tamma_brain_client::BrainClientError) -> tamma_workflows::WorkflowError {
@@ -907,12 +912,14 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             wait: false,
         };
         let root = workflow.params["repo_path"].as_str().map(PathBuf::from);
-        let exec = Arc::new(DaemonExecutor::new(
+        let mut exec = DaemonExecutor::new(
             self.hub.clone(),
             root,
             self.workflows.clone(),
             Some(workflow.clone()),
-        ));
+        );
+        exec.agent_pids = self.agent_pids.clone();
+        let exec = Arc::new(exec);
         let run = self
             .runtime
             .block_on(self.service.run_from_chat(params, exec))

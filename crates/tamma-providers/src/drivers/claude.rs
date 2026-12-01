@@ -241,7 +241,7 @@ fn spawn_peer(
         };
         ProviderError::new(ErrorKind::Unavailable, msg)
     })?;
-    let pid_guard = tamma_core::agent_pids::register(child.id());
+    let pid_guard = ctx.agent_pids.register(child.id());
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {

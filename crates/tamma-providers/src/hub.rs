@@ -1608,6 +1608,8 @@ pub struct ProviderHub {
     ambient: AmbientEnv,
     sink: EventSink,
     default_mcp_servers: Vec<McpServerSpec>,
+    /// Registry tracking spawned provider child PIDs for this daemon instance.
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     logins: LoginRegistry,
     /// Random per-install salt for stored sign-in identity hashes (`identity-salt`).
     identity_salt: [u8; 32],
@@ -1693,6 +1695,7 @@ impl ProviderHub {
             ambient: config.ambient,
             sink,
             default_mcp_servers: config.default_mcp_servers,
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
             logins: LoginRegistry::default(),
             identity_salt,
             pricing,
@@ -1872,6 +1875,7 @@ impl ProviderHub {
             profile_root: profile.root,
             cwd: None,
             mcp_servers: self.default_mcp_servers.clone(),
+            agent_pids: self.agent_pids.clone(),
         })
     }
 

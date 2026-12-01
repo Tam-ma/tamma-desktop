@@ -50,6 +50,8 @@ pub const VISUAL_VERIFY_ROLE: &str = "tester";
 
 /// Governance action id for the visual verify step (provisional browser automation level).
 pub const ACTION_VISUAL_VERIFY: &str = "agent-action:visual-verify";
+/// Governance action id for starting a project `preview_command` (same level as command execution).
+pub const ACTION_PREVIEW_COMMAND: &str = "tool:visual_verify.preview_command";
 /// Governance action id for accepting a blocking visual finding (always asks the user; provisional).
 pub const ACTION_VISUAL_ACCEPT_BLOCKING: &str = "agent-action:visual-verify-accept-blocking";
 /// Governance action id for opening/navigating a page headlessly (provisional).
@@ -66,6 +68,7 @@ pub const EVENT_VISUAL_VERIFY_COMPLETED: &str = "WORKFLOW.VISUAL_VERIFY.COMPLETE
 
 const MAX_FINDINGS: usize = 40;
 const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PROMPT_COMMAND_CHARS: usize = 240;
 
 /// Per-project activation mode for visual UI testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -952,6 +955,71 @@ pub fn ensure_safe_artifacts_dir(
     Ok(canon_dir)
 }
 
+/// Returns true when `origin` is a valid, non-opaque (`!= "null"`) serialized origin.
+pub fn is_valid_origin(origin: &str) -> bool {
+    !origin.is_empty() && !origin.eq_ignore_ascii_case("null")
+}
+
+/// WHATWG same-origin comparison: `"null"` / opaque origins are NEVER same-origin, even with
+/// another `"null"` origin.
+pub fn is_same_origin(a: &str, b: &str) -> bool {
+    is_valid_origin(a) && is_valid_origin(b) && a == b
+}
+
+/// Formats a command argv for plain-English approval prompts:
+/// - shows the full command line (program + arguments), never just the program name;
+/// - scrubs embedded credentials and escapes whitespace, quotes, backticks, and control
+///   characters so arguments cannot break out of inline formatting or spoof prompt lines;
+/// - bounds the rendered string to `MAX_PROMPT_COMMAND_CHARS` characters.
+pub fn format_command_for_prompt(argv: &[String]) -> String {
+    if argv.is_empty() {
+        return "(empty command)".to_owned();
+    }
+    let formatted_args: Vec<String> = argv
+        .iter()
+        .map(|arg| escape_arg_for_prompt(&scrub_text(arg)))
+        .collect();
+    let joined = formatted_args.join(" ");
+    let char_count = joined.chars().count();
+    if char_count <= MAX_PROMPT_COMMAND_CHARS {
+        return joined;
+    }
+    let suffix = format!("… (truncated, {} args)", argv.len());
+    let keep = MAX_PROMPT_COMMAND_CHARS.saturating_sub(suffix.chars().count());
+    let prefix: String = joined.chars().take(keep).collect();
+    format!("{prefix}{suffix}")
+}
+
+fn escape_arg_for_prompt(arg: &str) -> String {
+    let is_safe_bare = !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | '/' | ':' | '=' | '@' | '+' | ',')
+        });
+    if is_safe_bare {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '`' => out.push_str("\\`"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Returns true when `url` targets a loopback address (`127.0.0.1`, `localhost`, `[::1]`).
 pub fn is_loopback_url(url: &str) -> bool {
     let origin = origin_of(url).to_ascii_lowercase();
@@ -1277,18 +1345,18 @@ impl Workflows {
 
         let interactions = extract_interactions(&wf.params, &plan, test_spec.as_ref());
 
-        // Build transparent approval prompt stating target URL, preview command, and interactions.
-        let target_desc = match (&preview_url, &preview_command) {
+        let preview_command_display = preview_command.as_deref().map(format_command_for_prompt);
+
+        // Build transparent approval prompt stating target URL, full escaped preview command, and interactions.
+        let target_desc = match (&preview_url, &preview_command_display) {
             (Some(u), Some(cmd)) => format!(
-                "Starts `{}` and opens {}",
-                cmd.first().map(String::as_str).unwrap_or("preview"),
+                "Starts the command `{cmd}` and opens {}",
                 strip_url_credentials(u)
             ),
             (Some(u), None) => format!("Opens {}", strip_url_credentials(u)),
-            (None, Some(cmd)) => format!(
-                "Starts `{}` and opens its local preview URL",
-                cmd.first().map(String::as_str).unwrap_or("preview")
-            ),
+            (None, Some(cmd)) => {
+                format!("Starts the command `{cmd}` and opens its local preview URL")
+            }
             (None, None) => "Serves the project's local HTML page on loopback".to_owned(),
         };
         let gate_summary = format!(
@@ -1300,7 +1368,7 @@ impl Workflows {
             "id": stage_id,
             "action_key": ACTION_VISUAL_VERIFY,
             "target_url": preview_url.as_deref().map(strip_url_credentials),
-            "preview_command": preview_command.as_ref().and_then(|c| c.first()).cloned(),
+            "preview_command": preview_command_display,
             "interactions": interactions.iter().map(|i| json!({
                 "kind": i.kind,
                 "target": match i.kind {
@@ -1357,14 +1425,57 @@ impl Workflows {
                 .is_some_and(|r| r["decision"] == "accept"))
         })?;
 
+        // Govern `preview_command` as its own command-execution action BEFORE spawning any process
+        // (same autonomy level as other project command execution; asks at default dial levels).
+        let has_preview_command = preview_command.is_some();
+        if let Some(cmd_display) = preview_command_display.as_deref() {
+            let preview_stage = format!("{stage_id}:preview-command");
+            let preview_summary = match preview_url.as_deref() {
+                Some(u) => format!(
+                    "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
+                    strip_url_credentials(u)
+                ),
+                None => format!(
+                    "Runs the project command `{cmd_display}` to start the local app preview before checking its screens."
+                ),
+            };
+            let preview_subject = json!({
+                "kind": "action",
+                "id": preview_stage,
+                "action_key": ACTION_PREVIEW_COMMAND,
+                "preview_command": cmd_display,
+                "target_url": preview_url.as_deref().map(strip_url_credentials),
+            });
+            if let Some(step) = self.action_gate_with_details(
+                wf,
+                &preview_stage,
+                ACTION_PREVIEW_COMMAND,
+                "Start the project's preview command?",
+                &preview_summary,
+                preview_subject,
+            )? {
+                return Ok(step);
+            }
+        }
+
         // Check cross-origin navigation steps BEFORE launching any dev server or browser.
         // Any navigation to an origin other than the preview origin needs its own human approval
-        // stating the exact URL.
+        // stating the exact URL. Opaque ("null") origins are NEVER same-origin and are NEVER
+        // admitted into `allowed_origins` / `approved_cross_origins`.
         let allowed_origins: HashSet<String> = wf.params["visual_verify"]["allowed_origins"]
             .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).map(origin_of).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(origin_of)
+                    .filter(|o| is_valid_origin(o))
+                    .collect()
+            })
             .unwrap_or_default();
-        let known_preview_origin = preview_url.as_deref().map(origin_of);
+        let known_preview_origin = preview_url
+            .as_deref()
+            .map(origin_of)
+            .filter(|o| is_valid_origin(o));
         let mut approved_cross_origins: HashSet<String> = allowed_origins;
         let mut declined_cross_origins: HashSet<String> = HashSet::new();
 
@@ -1377,7 +1488,14 @@ impl Workflows {
                 continue;
             }
             let nav_origin = origin_of(trimmed);
-            if known_preview_origin.as_deref() == Some(nav_origin.as_str())
+            if !is_valid_origin(&nav_origin) {
+                // Opaque/null origins are refused during execution; never treat them as
+                // same-origin or add `"null"` to `approved_cross_origins`.
+                continue;
+            }
+            if known_preview_origin
+                .as_deref()
+                .is_some_and(|p| is_same_origin(p, &nav_origin))
                 || approved_cross_origins.contains(&nav_origin)
             {
                 continue;
@@ -1452,6 +1570,7 @@ impl Workflows {
             &declined_cross_origins,
             &artifacts_dir,
             stage_approved_by_user,
+            has_preview_command,
         )?;
         self.finish_visual_verify(wf, stage_id, result)
     }
@@ -1468,8 +1587,12 @@ impl Workflows {
         declined_cross_origins: &HashSet<String>,
         artifacts_dir: &Path,
         stage_approved_by_user: bool,
+        has_preview_command: bool,
     ) -> Result<VisualVerifyResult> {
         let mut governed_actions = vec![ACTION_VISUAL_VERIFY.to_owned()];
+        if has_preview_command {
+            governed_actions.push(ACTION_PREVIEW_COMMAND.to_owned());
+        }
 
         // 1. Govern & open page headlessly.
         self.audit_browser_action(wf, stage_id, ACTION_BROWSER_OPEN, stage_approved_by_user)?;
@@ -1639,16 +1762,27 @@ impl Workflows {
                         Err(reason) => Err(tamma_computer_use::CuError::invalid(reason)),
                         Ok(nav_url) => {
                             let nav_origin = origin_of(&nav_url);
-                            let origin_allowed = nav_origin == preview_origin
-                                || (approved_cross_origins.contains(&nav_origin)
+                            let origin_allowed = is_same_origin(&nav_origin, &preview_origin)
+                                || (is_valid_origin(&nav_origin)
+                                    && approved_cross_origins.contains(&nav_origin)
                                     && !declined_cross_origins.contains(&nav_origin));
                             if !origin_allowed {
-                                Err(tamma_computer_use::CuError::forbidden(
-                                    tamma_computer_use::codes::CONSENT_REQUIRED,
+                                let msg = if !is_valid_origin(&nav_origin)
+                                    || !is_valid_origin(&preview_origin)
+                                {
+                                    format!(
+                                        "navigation to {} blocked: opaque or null origin is never same-origin",
+                                        strip_url_credentials(&nav_url)
+                                    )
+                                } else {
                                     format!(
                                         "navigation to {} blocked: origin {nav_origin} differs from preview origin {preview_origin}",
                                         strip_url_credentials(&nav_url)
-                                    ),
+                                    )
+                                };
+                                Err(tamma_computer_use::CuError::forbidden(
+                                    tamma_computer_use::codes::CONSENT_REQUIRED,
+                                    msg,
                                 ))
                             } else {
                                 seen_console_errors = 0;
@@ -2162,7 +2296,7 @@ pub fn resolve_interaction_url(
         return Err("protocol-relative navigation URLs are not allowed".to_owned());
     }
     let origin = origin_of(base_url);
-    if origin == "null" {
+    if !is_valid_origin(&origin) {
         return Err("preview base URL has no valid origin".to_owned());
     }
     if trimmed.starts_with('/') {
@@ -2343,7 +2477,8 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
-            serve_static_request(stream, &root);
+            let root = root.clone();
+            std::thread::spawn(move || serve_static_request(stream, &root));
         }
     });
     Ok((
@@ -2358,11 +2493,25 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
 
 fn serve_static_request(mut stream: TcpStream, root: &Path) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf) else {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    while buf.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if buf.is_empty() {
         return;
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    }
+    let req = String::from_utf8_lossy(&buf);
     let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
@@ -2507,6 +2656,70 @@ mod tests {
         assert!(resolve_interaction_url("http://127.0.0.1:4173/", "file:///etc/passwd").is_err());
         assert!(resolve_interaction_url("http://127.0.0.1:4173/", "javascript:alert(1)").is_err());
         assert!(resolve_interaction_url("http://127.0.0.1:4173/", "//evil.example/x").is_err());
+    }
+
+    #[test]
+    fn null_and_opaque_origins_are_never_same_origin() {
+        assert!(!is_valid_origin("null"));
+        assert!(!is_valid_origin("NULL"));
+        assert!(!is_valid_origin(""));
+        assert!(is_valid_origin("http://127.0.0.1:4173"));
+        assert!(!is_same_origin("null", "null"));
+        assert!(!is_same_origin("", ""));
+        assert!(!is_same_origin("null", "http://127.0.0.1:4173"));
+        assert!(is_same_origin(
+            "http://127.0.0.1:4173",
+            "http://127.0.0.1:4173"
+        ));
+        assert!(!is_same_origin(
+            "http://127.0.0.1:4173",
+            "http://127.0.0.1:4174"
+        ));
+        // Userinfo URLs both serialize to "null" via origin_of and must never compare equal.
+        let a = origin_of("http://u:p@127.0.0.1:4173/");
+        let b = origin_of("http://u:p@evil.example/");
+        assert_eq!(a, "null");
+        assert_eq!(b, "null");
+        assert!(!is_same_origin(&a, &b));
+    }
+
+    #[test]
+    fn format_command_for_prompt_shows_full_escaped_bounded_command() {
+        let simple = vec![
+            "pnpm".to_owned(),
+            "dev".to_owned(),
+            "--port".to_owned(),
+            "4173".to_owned(),
+        ];
+        assert_eq!(format_command_for_prompt(&simple), "pnpm dev --port 4173");
+
+        let tricky = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "echo hi\n\x1b[31mspoof`rm -rf /`".to_owned(),
+        ];
+        let rendered = format_command_for_prompt(&tricky);
+        assert!(rendered.starts_with("sh -c "), "{rendered}");
+        assert!(
+            !rendered.contains('\n') && !rendered.contains('\x1b'),
+            "control chars must be escaped: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("\\n") && rendered.contains("\\u{1b}") && rendered.contains("\\`"),
+            "newlines, ANSI escapes, and backticks must be visibly escaped: {rendered:?}"
+        );
+
+        let huge: Vec<String> = (0..40).map(|i| format!("--arg-{i}=value{i}")).collect();
+        let bounded = format_command_for_prompt(&huge);
+        assert!(
+            bounded.chars().count() <= MAX_PROMPT_COMMAND_CHARS,
+            "prompt command must be bounded to {MAX_PROMPT_COMMAND_CHARS} chars, got {}: {bounded}",
+            bounded.chars().count()
+        );
+        assert!(
+            bounded.contains("truncated"),
+            "long command must indicate truncation: {bounded}"
+        );
     }
 
     #[cfg(unix)]

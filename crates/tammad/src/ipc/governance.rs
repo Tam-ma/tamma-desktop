@@ -24,8 +24,9 @@
 //! cards to local Desktop principals (`local-uid:*`), so remote devices cannot approve CLI
 //! automation-level requests either.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tamma_core::{ErrorCode, UserSessionAuth};
@@ -126,10 +127,12 @@ pub(crate) async fn authenticate_hello(
         );
         return UserSessionKind::None;
     };
+    let agent_pids = state.agent_pids.clone();
     let extra = state.extra_agent_pids_snapshot();
-    let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
-        .await
-        .unwrap_or(true);
+    let is_agent =
+        tokio::task::spawn_blocking(move || is_agent_descendant(pid, &agent_pids, &extra))
+            .await
+            .unwrap_or(true);
     if is_agent {
         return UserSessionKind::None;
     }
@@ -256,10 +259,12 @@ pub(crate) async fn enforce_if_required(
         )
         .with_data(json!({"code": CODE_AGENT_FORBIDDEN})));
     };
+    let agent_pids = state.agent_pids.clone();
     let extra = state.extra_agent_pids_snapshot();
-    let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
-        .await
-        .unwrap_or(true);
+    let is_agent =
+        tokio::task::spawn_blocking(move || is_agent_descendant(pid, &agent_pids, &extra))
+            .await
+            .unwrap_or(true);
     if is_agent {
         let desc = action.unwrap_or("request automation level changes");
         tracing::warn!(
@@ -290,9 +295,136 @@ fn user_session_required(action: &str) -> RpcError {
     .with_data(json!({"code": CODE_USER_SESSION_REQUIRED}))
 }
 
+/// Classification for OS process-table snapshot failures during peer-PID ancestry checks.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotError {
+    /// Retryable transient failure (e.g. Win32 `ERROR_BAD_LENGTH` while processes spawn/exit).
+    Transient(Option<i32>),
+    /// Non-retryable failure; fail closed immediately.
+    Permanent(Option<i32>),
+}
+
+/// Bounded retry budget for transient process-table snapshot failures.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+const PROCESS_SNAPSHOT_MAX_ATTEMPTS: usize = 5;
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn default_snapshot_retry_delay(attempt: usize) -> Duration {
+    // 5ms, 10ms, 20ms, 40ms (bounded ~75ms worst case before failing closed).
+    let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(3).min(3);
+    Duration::from_millis(5u64 << shift)
+}
+
+/// Retries a process-table snapshot up to `max_attempts` on [`SnapshotError::Transient`].
+/// Stops immediately on [`SnapshotError::Permanent`] and returns `None` if all retries fail.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn snapshot_parents_with_retry<F>(
+    max_attempts: usize,
+    retry_delay: impl Fn(usize) -> Duration,
+    mut fetch: F,
+) -> Option<HashMap<u32, u32>>
+where
+    F: FnMut() -> Result<HashMap<u32, u32>, SnapshotError>,
+{
+    let limit = max_attempts.max(1);
+    for attempt in 1..=limit {
+        match fetch() {
+            Ok(parents) => return Some(parents),
+            Err(SnapshotError::Transient(code)) if attempt < limit => {
+                tracing::debug!(
+                    attempt,
+                    max_attempts = limit,
+                    os_error = ?code,
+                    "transient process-table snapshot failure; retrying"
+                );
+                let delay = retry_delay(attempt);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    attempt,
+                    ?err,
+                    "process-table snapshot failed; failing closed for agent ancestry check"
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Walks `parents` upward from `pid` checking whether any ancestor is in `tracked`.
+///
+/// When `creation_time` returns timestamps for both `cur` and `ppid` and `ppid` was created
+/// strictly *after* `cur`, `cur`'s real parent has exited and the OS recycled `ppid` for a newer
+/// process (a real parent cannot be created after its child), so the ancestry chain terminates.
+/// Whenever creation time is unavailable for a tracked `ppid`, this remains strictly fail-closed.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn walk_parents_intersects(
+    pid: u32,
+    parents: &HashMap<u32, u32>,
+    tracked: &HashSet<u32>,
+    min_root_ppid: u32,
+    mut creation_time: impl FnMut(u32) -> Option<u64>,
+) -> bool {
+    let mut cur = pid;
+    let mut cur_ctime = creation_time(cur);
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    for _ in 0..64 {
+        let Some(&ppid) = parents.get(&cur) else {
+            return false;
+        };
+        if ppid <= min_root_ppid || ppid == cur || !visited.insert(ppid) {
+            return false;
+        }
+        let ppid_ctime = creation_time(ppid);
+        if let (Some(child_t), Some(parent_t)) = (cur_ctime, ppid_ctime) {
+            if parent_t > child_t {
+                return false;
+            }
+        }
+        if tracked.contains(&ppid) {
+            return true;
+        }
+        cur = ppid;
+        cur_ctime = ppid_ctime;
+    }
+    false
+}
+
+/// Runs a bounded-retry process-table snapshot and checks ancestry; fails closed (`true`) if the
+/// snapshot cannot be obtained.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn ancestry_intersects_with_snapshot<F>(
+    pid: u32,
+    tracked: &HashSet<u32>,
+    min_root_ppid: u32,
+    max_attempts: usize,
+    retry_delay: impl Fn(usize) -> Duration,
+    fetch: F,
+    creation_time: impl FnMut(u32) -> Option<u64>,
+) -> bool
+where
+    F: FnMut() -> Result<HashMap<u32, u32>, SnapshotError>,
+{
+    let Some(parents) = snapshot_parents_with_retry(max_attempts, retry_delay, fetch) else {
+        // Fail closed when a provider process is active and the process table cannot be read.
+        return true;
+    };
+    walk_parents_intersects(pid, &parents, tracked, min_root_ppid, creation_time)
+}
+
 /// Returns `true` when `pid` is a tracked provider/agent process or descends from one.
-pub(crate) fn is_agent_descendant(pid: u32, extra_agent_pids: &HashSet<u32>) -> bool {
-    let mut tracked = tamma_core::agent_pids::snapshot();
+pub(crate) fn is_agent_descendant(
+    pid: u32,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+    extra_agent_pids: &HashSet<u32>,
+) -> bool {
+    let mut tracked = agent_pids.snapshot();
     tracked.extend(extra_agent_pids.iter().copied());
     if tracked.is_empty() {
         return false;
@@ -332,21 +464,18 @@ fn linux_ppid(pid: u32) -> Option<u32> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
-    let Ok(out) = std::process::Command::new("ps")
+fn try_ps_parents() -> Result<HashMap<u32, u32>, SnapshotError> {
+    let out = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "ppid="])
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LC_ALL", "C")
         .output()
-    else {
-        // Fail closed when a provider process is active and ps cannot be inspected.
-        return true;
-    };
+        .map_err(|e| SnapshotError::Transient(e.raw_os_error()))?;
     if !out.status.success() {
-        return true;
+        return Err(SnapshotError::Transient(out.status.code()));
     }
-    let mut parents = std::collections::HashMap::new();
+    let mut parents = HashMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut it = line.split_whitespace();
         if let (Some(p), Some(pp)) = (
@@ -356,46 +485,36 @@ fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
             parents.insert(p, pp);
         }
     }
-    let mut cur = pid;
-    let mut visited = HashSet::new();
-    visited.insert(cur);
-    for _ in 0..64 {
-        let Some(&ppid) = parents.get(&cur) else {
-            return false;
-        };
-        if ppid <= 1 || ppid == cur || !visited.insert(ppid) {
-            return false;
-        }
-        if tracked.contains(&ppid) {
-            return true;
-        }
-        cur = ppid;
+    if parents.is_empty() {
+        return Err(SnapshotError::Transient(None));
     }
-    false
+    Ok(parents)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
+    ancestry_intersects_with_snapshot(
+        pid,
+        tracked,
+        1,
+        PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+        default_snapshot_retry_delay,
+        try_ps_parents,
+        |_| None,
+    )
 }
 
 #[cfg(windows)]
 fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
-    let Some(parents) = super::win_peer::process_parents() else {
-        // Fail closed when a provider process is active and the process table cannot be read.
-        return true;
-    };
-    let mut cur = pid;
-    let mut visited = HashSet::new();
-    visited.insert(cur);
-    for _ in 0..64 {
-        let Some(&ppid) = parents.get(&cur) else {
-            return false;
-        };
-        if ppid == 0 || ppid == cur || !visited.insert(ppid) {
-            return false;
-        }
-        if tracked.contains(&ppid) {
-            return true;
-        }
-        cur = ppid;
-    }
-    false
+    ancestry_intersects_with_snapshot(
+        pid,
+        tracked,
+        0,
+        PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+        default_snapshot_retry_delay,
+        super::win_peer::try_process_parents,
+        super::win_peer::process_creation_time,
+    )
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -526,11 +645,158 @@ mod tests {
             .spawn()
             .unwrap();
         let child_pid = child.id();
+        let reg = tamma_core::agent_pids::AgentPidRegistry::new();
         let mut extra = HashSet::new();
         extra.insert(std::process::id());
-        assert!(is_agent_descendant(child_pid, &extra));
+        assert!(is_agent_descendant(child_pid, &reg, &extra));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn transient_snapshot_failure_retries_and_preserves_fail_closed_for_real_descendants() {
+        let tracked: HashSet<u32> = [500].into_iter().collect();
+        let mut table = HashMap::new();
+        table.insert(100, 10); // desktop peer -> non-agent parent
+        table.insert(10, 1);
+        table.insert(500, 200); // tracked agent process
+        table.insert(501, 500); // direct child of tracked agent
+        table.insert(502, 501); // grandchild of tracked agent
+
+        // 2 transient failures (e.g. Win32 ERROR_BAD_LENGTH = 24), then valid snapshot.
+        let mut attempts = 0usize;
+        let desktop_is_agent = ancestry_intersects_with_snapshot(
+            100,
+            &tracked,
+            0,
+            PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+            |_| Duration::ZERO,
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(SnapshotError::Transient(Some(24)))
+                } else {
+                    Ok(table.clone())
+                }
+            },
+            |_| None,
+        );
+        assert_eq!(
+            attempts, 3,
+            "should retry transient errors until snapshot succeeds"
+        );
+        assert!(
+            !desktop_is_agent,
+            "non-agent peer must not be downgraded after transient snapshot errors recover"
+        );
+
+        // Real agent grandchild must STILL be blocked after transient snapshot recovery.
+        let mut agent_attempts = 0usize;
+        let grandchild_is_agent = ancestry_intersects_with_snapshot(
+            502,
+            &tracked,
+            0,
+            PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+            |_| Duration::ZERO,
+            || {
+                agent_attempts += 1;
+                if agent_attempts == 1 {
+                    Err(SnapshotError::Transient(Some(24)))
+                } else {
+                    Ok(table.clone())
+                }
+            },
+            |_| None,
+        );
+        assert_eq!(agent_attempts, 2);
+        assert!(
+            grandchild_is_agent,
+            "real agent descendant must stay blocked after transient snapshot recovery"
+        );
+    }
+
+    #[test]
+    fn exhausted_or_permanent_snapshot_failures_fail_closed() {
+        let tracked: HashSet<u32> = [500].into_iter().collect();
+
+        // Exhausted transient retries -> fail closed (`true`).
+        let mut transient_attempts = 0usize;
+        let exhausted = ancestry_intersects_with_snapshot(
+            100,
+            &tracked,
+            0,
+            PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+            |_| Duration::ZERO,
+            || {
+                transient_attempts += 1;
+                Err(SnapshotError::Transient(Some(24)))
+            },
+            |_| None,
+        );
+        assert_eq!(transient_attempts, PROCESS_SNAPSHOT_MAX_ATTEMPTS);
+        assert!(exhausted, "exhausted snapshot retries must fail closed");
+
+        // Permanent error -> stop immediately and fail closed (`true`).
+        let mut perm_attempts = 0usize;
+        let permanent = ancestry_intersects_with_snapshot(
+            100,
+            &tracked,
+            0,
+            PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+            |_| Duration::ZERO,
+            || {
+                perm_attempts += 1;
+                Err(SnapshotError::Permanent(Some(5)))
+            },
+            |_| None,
+        );
+        assert_eq!(perm_attempts, 1, "permanent error must not retry");
+        assert!(permanent, "permanent snapshot failure must fail closed");
+    }
+
+    #[test]
+    fn recycled_windows_parent_pid_does_not_falsely_flag_older_peer_while_real_child_is_blocked() {
+        let tracked: HashSet<u32> = [4200].into_iter().collect();
+        let mut table = HashMap::new();
+        // Peer 9000 (Desktop / test runner) was spawned at t=100 by dead parent PID 4200.
+        // Later at t=500, daemon spawned an agent child that Windows assigned recycled PID 4200.
+        // That agent spawned grandchild 9500 at t=600.
+        table.insert(9000, 4200);
+        table.insert(4200, 9000);
+        table.insert(9500, 4200);
+        let ctimes: HashMap<u32, u64> = [(9000, 100), (4200, 500), (9500, 600)]
+            .into_iter()
+            .collect();
+
+        assert!(
+            !walk_parents_intersects(9000, &table, &tracked, 0, |p| ctimes.get(&p).copied()),
+            "older peer whose dead parent PID was recycled for a newer agent must not be flagged"
+        );
+        assert!(
+            walk_parents_intersects(9500, &table, &tracked, 0, |p| ctimes.get(&p).copied()),
+            "real child created after the tracked agent must remain blocked"
+        );
+        assert!(
+            walk_parents_intersects(9500, &table, &tracked, 0, |_| None),
+            "unavailable creation times must remain fail-closed"
+        );
+    }
+
+    #[test]
+    fn separate_daemon_agent_pid_registries_are_isolated() {
+        let reg_a = tamma_core::agent_pids::AgentPidRegistry::new();
+        let reg_b = tamma_core::agent_pids::AgentPidRegistry::new();
+        let empty = HashSet::new();
+        let my_pid = std::process::id();
+        let _guard = reg_a.register(my_pid);
+        assert!(
+            is_agent_descendant(my_pid, &reg_a, &empty),
+            "daemon A must reject PID registered in daemon A"
+        );
+        assert!(
+            !is_agent_descendant(my_pid, &reg_b, &empty),
+            "daemon B must not see PIDs registered only in daemon A"
+        );
     }
 
     #[tokio::test]

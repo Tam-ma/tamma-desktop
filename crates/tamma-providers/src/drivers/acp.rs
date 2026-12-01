@@ -626,6 +626,7 @@ impl AcpDriver {
             program,
             env,
             cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
+            agent_pids: ctx.agent_pids.clone(),
         })
     }
 

@@ -143,7 +143,7 @@ pub(crate) fn run_bounded(
         cmd.current_dir(&ctx.profile_root);
     }
     let mut child = cmd.spawn()?;
-    let _pid_guard = tamma_core::agent_pids::register(child.id());
+    let _pid_guard = ctx.agent_pids.register(child.id());
     let out = child.stdout.take().map(read_bounded);
     let err = child.stderr.take().map(read_bounded);
     let deadline = Instant::now() + timeout;
@@ -769,6 +769,7 @@ mod tests {
             profile_root: profile.root,
             cwd: None,
             mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
         };
         let h = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
         let caps = h.capabilities(&ctx);

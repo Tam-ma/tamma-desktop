@@ -71,6 +71,8 @@ pub struct SupervisorConfig {
     /// Exited terminals kept for post-exit scrollback before the oldest is dropped.
     pub max_exited_retained: usize,
     pub default_lease_ttl: Duration,
+    /// Registry where non-user-opened terminal PIDs are tracked for governance checks.
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
 impl Default for SupervisorConfig {
@@ -82,6 +84,7 @@ impl Default for SupervisorConfig {
             max_terminals: 32,
             max_exited_retained: 16,
             default_lease_ttl: Duration::from_secs(30),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::global(),
         }
     }
 }
@@ -252,6 +255,7 @@ impl PtySupervisor {
                 max_bytes: self.config.max_bytes,
                 grace: self.config.kill_grace,
                 events: self.sink(),
+                agent_pids: self.config.agent_pids.clone(),
             },
         )?;
         self.map().insert(id, terminal.clone());

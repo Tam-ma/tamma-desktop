@@ -22,8 +22,8 @@ use super::profile::ProfileKind;
 use crate::audit::lock;
 use crate::error::{CuError, Result};
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
-const NAV_TIMEOUT: Duration = Duration::from_secs(15);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const NAV_TIMEOUT: Duration = Duration::from_secs(25);
 const SHUTDOWN_CDP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Environment variable to override the Chromium / Chrome binary path.
@@ -124,6 +124,11 @@ pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<Strin
         "--disable-background-networking".to_owned(),
         "--disable-component-update".to_owned(),
         "--disable-sync".to_owned(),
+        "--disable-background-timer-throttling".to_owned(),
+        "--disable-renderer-backgrounding".to_owned(),
+        "--disable-backgrounding-occluded-windows".to_owned(),
+        "--password-store=basic".to_owned(),
+        "--use-mock-keychain".to_owned(),
         "--metrics-recording-only".to_owned(),
         "--mute-audio".to_owned(),
         "--disable-dev-shm-usage".to_owned(),
@@ -538,7 +543,7 @@ impl Drop for HeadlessState {
 
 enum StartupFailure {
     Exited { status: ExitStatus, stderr: String },
-    TimedOut,
+    TimedOut { stderr: String },
 }
 
 impl StartupFailure {
@@ -554,12 +559,26 @@ impl StartupFailure {
                     "sandbox_failed": sandbox_failed,
                 }))
             }
-            StartupFailure::TimedOut => {
+            StartupFailure::TimedOut { stderr } => {
+                let sandbox_failed = is_sandbox_launch_failure(&stderr);
+                let stderr_tail = crate::redact::scrub_text(stderr.trim());
+                let stderr_tail: String = stderr_tail
+                    .chars()
+                    .rev()
+                    .take(400)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let mut data = json!({
+                    "browser_launch_failed": true,
+                    "sandbox_failed": sandbox_failed,
+                });
+                if !stderr_tail.is_empty() {
+                    data["stderr_tail"] = Value::String(stderr_tail);
+                }
                 CuError::unavailable("timed out waiting for headless browser DevToolsActivePort")
-                    .with_data(json!({
-                        "browser_launch_failed": true,
-                        "sandbox_failed": false,
-                    }))
+                    .with_data(data)
             }
         }
     }
@@ -569,11 +588,11 @@ fn spawn_and_wait_cdp(
     bin: &Path,
     profile_dir: &Path,
     viewport: Viewport,
-) -> Result<(ChromeProcessGuard, String)> {
+) -> Result<(ChromeProcessGuard, CdpClient)> {
     let args = headless_launch_args(profile_dir, viewport);
     let mut guard = ChromeProcessGuard::spawn(bin, &args)?;
-    match wait_for_devtools_port(profile_dir, &mut guard) {
-        Ok(ws_url) => Ok((guard, ws_url)),
+    match wait_and_connect_cdp(profile_dir, &mut guard) {
+        Ok(cdp) => Ok((guard, cdp)),
         Err(first_failure) => {
             drop(guard);
             #[cfg(target_os = "linux")]
@@ -589,15 +608,16 @@ fn spawn_and_wait_cdp(
                         StartupFailure::Exited { stderr, .. } if is_sandbox_launch_failure(stderr)
                     );
                 if should_retry_no_sandbox {
+                    let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
                     let mut fallback_args = headless_launch_args(profile_dir, viewport);
                     if let Some(last) = fallback_args.pop() {
                         fallback_args.push("--no-sandbox".to_owned());
                         fallback_args.push(last);
                     }
                     let mut retry_guard = ChromeProcessGuard::spawn(bin, &fallback_args)?;
-                    let ws_url = wait_for_devtools_port(profile_dir, &mut retry_guard)
+                    let cdp = wait_and_connect_cdp(profile_dir, &mut retry_guard)
                         .map_err(StartupFailure::into_error)?;
-                    return Ok((retry_guard, ws_url));
+                    return Ok((retry_guard, cdp));
                 }
             }
             Err(first_failure.into_error())
@@ -605,10 +625,10 @@ fn spawn_and_wait_cdp(
     }
 }
 
-fn wait_for_devtools_port(
+fn wait_and_connect_cdp(
     profile_dir: &Path,
     process: &mut ChromeProcessGuard,
-) -> std::result::Result<String, StartupFailure> {
+) -> std::result::Result<CdpClient, StartupFailure> {
     let port_file = profile_dir.join("DevToolsActivePort");
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
@@ -618,7 +638,14 @@ fn wait_for_devtools_port(
                 if let Ok(port) = port_s.trim().parse::<u16>() {
                     let path = ws_path.trim();
                     if port >= 1024 && path.starts_with('/') {
-                        return Ok(format!("ws://127.0.0.1:{port}{path}"));
+                        let ws_url = format!("ws://127.0.0.1:{port}{path}");
+                        let remaining = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(5))
+                            .max(Duration::from_millis(250));
+                        if let Ok(cdp) = CdpClient::connect(&ws_url, remaining) {
+                            return Ok(cdp);
+                        }
                     }
                 }
             }
@@ -632,7 +659,9 @@ fn wait_for_devtools_port(
             });
         }
         if Instant::now() >= deadline {
-            return Err(StartupFailure::TimedOut);
+            return Err(StartupFailure::TimedOut {
+                stderr: process.stderr_text(),
+            });
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -650,7 +679,7 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 const SETTLE_JS: &str = r##"(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const deadline = Date.now() + 900;
+  const deadline = Date.now() + 2000;
   // Wait briefly for document.readyState === 'complete'.
   while (document.readyState !== 'complete' && Date.now() < deadline) {
     await sleep(25);
@@ -793,8 +822,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
 
         let viewport = DEFAULT_VIEWPORT;
         // `process` is a Drop guard: any `?` below terminates the whole Chromium process group.
-        let (process, ws_url) = spawn_and_wait_cdp(bin, &profile.dir, viewport)?;
-        let mut cdp = CdpClient::connect(&ws_url, STARTUP_TIMEOUT)?;
+        let (process, mut cdp) = spawn_and_wait_cdp(bin, &profile.dir, viewport)?;
 
         let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
         let target_id = created["targetId"]

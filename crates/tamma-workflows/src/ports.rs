@@ -706,10 +706,12 @@ pub trait CommandRunner: Send + Sync + Debug {
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
 /// environment limited to toolchain paths, stdin closed, bounded output tail, hard timeout.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct ProcessRunner {
     /// Optional host process-tree termination before reaping a timed-out child.
     pub terminate_tree: Option<fn(u32, Duration)>,
+    /// Registry tracking spawned command child PIDs for governance checks.
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
 const TAIL_BYTES: usize = 8 * 1024;
@@ -778,7 +780,7 @@ impl ProcessRunner {
                 }
             }
         };
-        let _pid_guard = tamma_core::agent_pids::register(child.id());
+        let _pid_guard = self.agent_pids.register(child.id());
         let readers: Vec<_> = [
             child
                 .stdout
