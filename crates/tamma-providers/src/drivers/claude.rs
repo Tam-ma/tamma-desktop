@@ -1126,7 +1126,17 @@ fn read_usage(peer: &mut Peer) -> Result<crate::usage::UsageSnapshot, ProviderEr
     Err(failure())
 }
 
-pub(crate) const MODEL_ALIASES: &[&str] = &["sonnet", "opus", "haiku"];
+/// Claude Code has no model-list command, so this built-in list is all users see: the stable
+/// aliases first (they follow the account's current default), then the current full model ids.
+pub(crate) const MODEL_ALIASES: &[&str] = &[
+    "sonnet",
+    "opus",
+    "haiku",
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+];
 
 impl ProviderDriver for ClaudeDriver {
     fn catalog_is_builtin(&self) -> bool {
@@ -1134,7 +1144,7 @@ impl ProviderDriver for ClaudeDriver {
     }
 
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
-        // Stable CLI aliases resolve through the signed-in account on each turn.
+        // Aliases and full ids both resolve through the signed-in account on each turn.
         Ok(MODEL_ALIASES.iter().map(|s| (*s).to_owned()).collect())
     }
 

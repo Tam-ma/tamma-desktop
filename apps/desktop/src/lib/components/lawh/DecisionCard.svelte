@@ -111,6 +111,12 @@
     if (locked || busy || !ackSatisfied || blockedByCliDaemon) return;
     error = null;
     conflict = null;
+    if (isTask && option.id === "add_account") {
+      // Opens Settings → AI accounts; the question stays open until they try again.
+      pendingOption = null;
+      ui.showSettings("providers", "accounts");
+      return;
+    }
     if (needsTwoStep(option)) {
       if (pendingOption === option.id) {
         pendingOption = null;

@@ -25,6 +25,11 @@ use crate::ports::{contained, EffectRequest, ImplementPhase, ImplementRequest, S
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Workflows};
 use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate, NewTask};
 
+/// The review could not find a signed-in account other than the author's.
+const NO_SECOND_ACCOUNT: &str = "workflow.review.no_second_account";
+/// Bookmark gate of the "No independent reviewer" question.
+const REVIEWER_GATE: &str = "reviewer";
+
 /// Preserve the provider's normalized reason through the workflow failure boundary.
 pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
     let reason = turn["error"]["kind"].as_str();
@@ -1067,6 +1072,16 @@ impl Workflows {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
+                Err(e)
+                    if e.stable_code() == Some(NO_SECOND_ACCOUNT) && !self.user_reviews(&wf)? =>
+                {
+                    // No independent reviewer: ask the person instead of failing.
+                    match self.ask_for_reviewer(&wf)? {
+                        Some(_) if !claim.finish(true) => continue,
+                        Some(status) => return Ok(status.into()),
+                        None => continue,
+                    }
+                }
                 Err(mut e) => {
                     match self.triage_failure(&wf, &mut e)? {
                         Some("retry") => {
@@ -1249,6 +1264,182 @@ impl Workflows {
             )?;
             wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({
                 "stage_id": stage.id(), "bookmark_id": bm.bookmark_id, "gate": "failure"
+            }))?;
+            Ok(Some("waiting"))
+        })
+    }
+
+    /// The person chose "Review it myself" for this run: their accept / reject is the review.
+    pub(crate) fn user_reviews(&self, wf: &WorkflowRow) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT 1 FROM bookmarks WHERE workflow_id = ?1 AND generation = ?2
+                   AND gate = ?3 AND json_extract(response, '$.decision') = 'accept'",
+                params![wf.workflow_id, wf.generation, REVIEWER_GATE],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+        })
+    }
+
+    /// "Try again" on the open reviewer question: check again. Still no reviewer → the same
+    /// card stays open (`false`). Otherwise the card closes as answered and the run goes on.
+    fn retry_reviewer_question(&self, wf: &WorkflowRow, bookmark_id: &str) -> Result<bool> {
+        let Some(task) = self.read(|c| crate::tasks::task_for_bookmark(c, bookmark_id))? else {
+            return Ok(false);
+        };
+        let requested = task.state == "pending"
+            && task.response.as_ref().and_then(|r| r["decision"].as_str()) == Some("retry");
+        if !requested {
+            return Ok(false);
+        }
+        let by = task
+            .response
+            .as_ref()
+            .and_then(|r| r["by"].as_str())
+            .unwrap_or("local")
+            .to_owned();
+        let still_missing = self.reviewer_check(wf) == Some(false);
+        let now = self.now();
+        self.tx(|tx| {
+            if still_missing {
+                tx.execute(
+                    "UPDATE tasks SET response = NULL WHERE task_id = ?1 AND state = 'pending'",
+                    [&task.task_id],
+                )?;
+                return Ok(false);
+            }
+            let decision = json!({"decision": "retry", "by": by});
+            let changed = tx.execute(
+                "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?2,
+                    resolved_by = ?3, updated_at = ?4 WHERE task_id = ?1 AND state = 'pending'",
+                params![task.task_id, decision.to_string(), by, now],
+            )?;
+            if changed != 1
+                || !crate::tasks::consume_bookmark(tx, bookmark_id, &by, &decision, &now)?
+            {
+                return Ok(false);
+            }
+            ev(
+                "TASK.GATE.RESOLVED",
+                json!({
+                    "task_id": task.task_id, "status": "retry", "workflow_id": task.workflow_id,
+                    "revision": task.revision + 1, "resolved_by": by,
+                }),
+            )
+            .tag("workflowId", &task.workflow_id)
+            .tag("projectId", &task.project_id)
+            .emit(tx)?;
+            ev(
+                "LAWH.DECISION.LOCKED",
+                json!({"decisionId": task.task_id, "optionId": "retry"}),
+            )
+            .tag("workflowId", &task.workflow_id)
+            .emit(tx)?;
+            Ok(true)
+        })
+    }
+
+    /// Whether any account could review the rest of this run (`None` = cannot tell, or no
+    /// review is needed).
+    fn reviewer_check(&self, wf: &WorkflowRow) -> Option<bool> {
+        let next_review = wf
+            .graph
+            .get(wf.stage_index..)?
+            .iter()
+            .find_map(|s| match s {
+                StageDef::Lifecycle { spec, review_of }
+                    if spec.reviewers > 0 || review_of.is_some() =>
+                {
+                    Some((spec.reviewers > 0).then(|| spec.role.clone()))
+                }
+                _ => None,
+            })?;
+        self.cfg
+            .ports
+            .agent
+            .reviewer_available(&wf.project_id, next_review.as_deref())
+    }
+
+    /// Before a lifecycle stage starts, whether the rest of the run needs an independent
+    /// review that no signed-in account can give — detected before any turn is spent.
+    fn reviewer_missing_before(&self, wf: &WorkflowRow, stage: &StageDef) -> Result<bool> {
+        let StageDef::Lifecycle { spec, .. } = stage else {
+            return Ok(false);
+        };
+        let needs_review = wf.graph[wf.stage_index..].iter().any(|s| {
+            matches!(s, StageDef::Lifecycle { spec, review_of } if spec.reviewers > 0 || review_of.is_some())
+        });
+        if !needs_review {
+            return Ok(false);
+        }
+        let started: bool = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT 1 FROM lifecycle_runs WHERE workflow_id = ?1 AND generation = ?2
+                   AND (stage_id = ?3 OR stage_id LIKE ?3 || '-r%') LIMIT 1",
+                params![wf.workflow_id, wf.generation, spec.stage_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+        })?;
+        if started || self.user_reviews(wf)? {
+            return Ok(false);
+        }
+        Ok(self.reviewer_check(wf) == Some(false))
+    }
+
+    /// Opens the "No independent reviewer" question: review it yourself, add another account
+    /// (then try again), or cancel. The run waits until the person answers.
+    fn ask_for_reviewer(&self, wf: &WorkflowRow) -> Result<Option<&'static str>> {
+        let Some(stage) = wf.graph.get(wf.stage_index) else {
+            return Ok(None);
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation
+                || cur.stage_index != wf.stage_index
+                || !matches!(cur.status.as_str(), "running" | "waiting")
+            {
+                return Ok(None);
+            }
+            let asked: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND generation = ?2 AND gate = ?3",
+                params![wf.workflow_id, wf.generation, REVIEWER_GATE],
+                |r| r.get(0),
+            )?;
+            let gate = Gate {
+                workflow_id: &wf.workflow_id,
+                generation: wf.generation,
+                gate: REVIEWER_GATE,
+                subject_id: stage.id(),
+                subject_revision: "reviewer",
+                attempt: asked,
+            };
+            let request = json!({"stage_id": stage.id(), "code": NO_SECOND_ACCOUNT});
+            let (bm, _) = open_bookmark(tx, &gate, &request, "reviewer-decision/v1", &now)?;
+            let task = NewTask {
+                kind: crate::tasks::REVIEWER_TASK,
+                workflow_id: wf.workflow_id.clone(),
+                issue_id: wf.issue_id.clone(),
+                project_id: wf.project_id.clone(),
+                title: "Who should review this work?".into(),
+                summary: "No independent reviewer is available. Review it yourself, or add another account.".into(),
+                subject: json!({"stage_id": stage.id()}),
+                action_key: stage.action_key(),
+                reason: "no independent reviewer".into(),
+                always_escalate: false,
+            };
+            create_task(tx, &bm.bookmark_id, &task, &now)?;
+            let escalation = json!({"reviewer_bookmark": bm.bookmark_id});
+            tx.execute(
+                "UPDATE workflows SET status='waiting', escalation=?2, updated_at=?3 WHERE workflow_id=?1",
+                params![wf.workflow_id, escalation.to_string(), now],
+            )?;
+            wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({
+                "stage_id": stage.id(), "bookmark_id": bm.bookmark_id, "gate": REVIEWER_GATE
             }))?;
             Ok(Some("waiting"))
         })
@@ -1445,6 +1636,38 @@ impl Workflows {
                 tx.execute("UPDATE workflows SET escalation=NULL WHERE workflow_id=?1 AND generation=?2 AND status='waiting'",params![wf.workflow_id,wf.generation])?;
                 Ok(())
             })?;
+        }
+        if let Some(id) = wf
+            .escalation
+            .as_ref()
+            .and_then(|v| v["reviewer_bookmark"].as_str())
+        {
+            let bm = self
+                .read(|c| get_bookmark(c, id))?
+                .ok_or_else(|| WorkflowError::internal("missing reviewer question"))?;
+            if bm.is_open() && !self.retry_reviewer_question(wf, &bm.bookmark_id)? {
+                return Ok(Some("waiting".into()));
+            }
+            let bm = self
+                .read(|c| get_bookmark(c, id))?
+                .ok_or_else(|| WorkflowError::internal("missing reviewer question"))?;
+            let decision = bm.response.as_ref().and_then(|v| v["decision"].as_str());
+            if decision == Some("reject") {
+                let by = bm.consumed_by.clone().unwrap_or_else(|| "local".into());
+                self.workflow_cancel(
+                    json!({"workflow_id": wf.workflow_id, "reason": "No independent reviewer was available."}),
+                    &by,
+                )?;
+                return Ok(Some("cancelled".into()));
+            }
+            // "Review it myself" is recorded on the bookmark; "Try again" checks again below.
+            self.tx(|tx| {
+                tx.execute("UPDATE workflows SET escalation=NULL WHERE workflow_id=?1 AND generation=?2 AND status='waiting'", params![wf.workflow_id, wf.generation])?;
+                Ok(())
+            })?;
+        }
+        if self.reviewer_missing_before(wf, &stage)? {
+            return self.ask_for_reviewer(wf).map(|s| s.map(str::to_owned));
         }
         if wf.status == "waiting" {
             self.tx(|tx| {
@@ -1731,6 +1954,7 @@ impl Workflows {
             approval_policy: self.approval_policy(wf)?,
             cwd,
             review_authors: Vec::new(),
+            user_reviews: self.user_reviews(wf)?,
             workflow_id: wf.workflow_id.clone(),
             issue_id: wf.issue_id.clone(),
             project_id: wf.project_id.clone(),

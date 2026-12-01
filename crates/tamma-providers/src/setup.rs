@@ -55,7 +55,8 @@ pub enum AuthState {
     Unknown,
 }
 
-/// Result of a quiet sign-in status check. Never carries account identifiers or tokens.
+/// Result of a quiet sign-in status check. Never carries tokens, and never serializes the
+/// signed-in identity: it is kept in memory only, until the hub stores a salted hash of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub state: AuthState,
@@ -63,6 +64,10 @@ pub struct AuthStatus {
     #[serde(default)]
     pub method: Option<String>,
     pub detail: String,
+    /// The signed-in identity, when the harness's status command reports one. Used to tell
+    /// whether two account folders are signed in to the same account.
+    #[serde(skip)]
+    pub identity: Option<IdentityKey>,
 }
 
 impl AuthStatus {
@@ -71,8 +76,66 @@ impl AuthStatus {
             state,
             method: None,
             detail: tamma_core::redact::sanitize(detail.as_ref(), 512),
+            identity: None,
         }
     }
+}
+
+/// The stable identifier of a signed-in person: the user id when the tool reports one, else
+/// the email (case and surrounding spaces ignored). The organization is deliberately left
+/// out — the same person in two organizations is still the same reviewer. Its `Debug` output
+/// never shows the value, and it is never serialized; store only [`IdentityKey::salted_hash`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct IdentityKey(String);
+
+impl std::fmt::Debug for IdentityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdentityKey(<redacted>)")
+    }
+}
+
+impl IdentityKey {
+    /// One-way hash of the identity, salted with this install's own random salt so the stored
+    /// value cannot be matched against hashes of known emails or across installs.
+    pub fn salted_hash(&self, salt: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(salt);
+        h.update(b"\0tamma-identity\0");
+        h.update(self.0.as_bytes());
+        hex::encode(&h.finalize()[..16])
+    }
+}
+
+/// The identity key for a user id and/or email (`None` when neither is usable).
+pub fn identity_key(email: Option<&str>, user_id: Option<&str>) -> Option<IdentityKey> {
+    fn clean(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty() && v.len() <= 256)
+    }
+    if let Some(user) = clean(user_id) {
+        return Some(IdentityKey(format!("user:{user}")));
+    }
+    clean(email).map(|e| IdentityKey(format!("email:{}", e.to_lowercase())))
+}
+
+/// The signed-in identity a JSON status answer reports (Claude: `accountUuid`, `email`; other
+/// harnesses use similar names). Organization ids are ignored.
+fn json_identity(v: &Value) -> Option<IdentityKey> {
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str))
+            .map(str::to_owned)
+    };
+    let email = pick(&["email", "accountEmail", "account_email", "emailAddress"]);
+    let user = pick(&[
+        "accountUuid",
+        "account_uuid",
+        "userId",
+        "user_id",
+        "accountId",
+        "account_id",
+    ]);
+    identity_key(email.as_deref(), user.as_deref())
 }
 
 /// How an instance signs in.
@@ -215,6 +278,12 @@ pub fn interpret_status(success: bool, timed_out: bool, stdout: &str, stderr: &s
             AuthStatus::new(AuthState::Required, "signed out (official status check)")
         };
         s.method = method;
+        if logged {
+            s.identity = serde_json::from_str::<Value>(stdout.trim())
+                .ok()
+                .as_ref()
+                .and_then(json_identity);
+        }
         return s;
     }
     if timed_out {

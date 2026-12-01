@@ -2041,9 +2041,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 return Err(bad("expected_revision must be >= 1"));
             }
             let resp = response.trim();
-            if !["accept", "request_revision", "reject", "escalate"].contains(&resp) {
+            if !["accept", "request_revision", "reject", "escalate", "retry"].contains(&resp) {
                 return Err(bad(
-                    "response must be accept, request_revision, reject, or escalate",
+                    "response must be accept, request_revision, reject, escalate, or retry",
                 ));
             }
             let fb = match feedback {
@@ -3738,6 +3738,17 @@ mod tests {
         assert_eq!(p["response"], "accept");
         assert!(p["command_id"].as_str().is_some_and(|s| !s.is_empty()));
 
+        // "Try again" answers the no-independent-reviewer question.
+        assert!(plan(
+            &op(json!({
+                "op": "task_respond",
+                "task_id": "task-123",
+                "expected_revision": 1,
+                "response": "retry"
+            }))
+            .unwrap()
+        )
+        .is_ok());
         // request_revision requires non-empty feedback; revision < 1 rejected.
         assert!(plan(
             &op(json!({

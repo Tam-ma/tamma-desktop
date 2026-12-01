@@ -65,6 +65,8 @@ pub(crate) struct StageCtx {
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub cwd: Option<std::path::PathBuf>,
     pub review_authors: Vec<String>,
+    /// The person chose "Review it myself": their accept / reject replaces the AI review.
+    pub user_reviews: bool,
     pub workflow_id: String,
     pub issue_id: String,
     pub project_id: String,
@@ -145,6 +147,12 @@ struct RunContext {
     clarifications: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reject_reason: Option<String>,
+    /// The acceptance gate is the person's review (no AI reviewer was available).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    user_review: bool,
+    /// The person's code-review verdict (`{verdict, feedback, by}`), already decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_verdict: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +375,53 @@ fn aggregate(verdicts: &[Option<(String, bool)>]) -> Verdict {
     }
 }
 
+/// A stage whose product is itself a code review of an implementation diff.
+fn user_code_review_spec(spec: &StageSpec) -> bool {
+    spec.document_type == DocumentTypeKey::Review && spec.subject.is_some() && spec.reviewers == 0
+}
+
+/// The Review body that stands for the person's own code review (when they chose "Review it
+/// myself"). Accepting it approves the change; an earlier "ask for changes" is carried in.
+fn user_code_review(ctx: &StageCtx, spec: &StageSpec, run: &Run) -> Option<Value> {
+    if !ctx.user_reviews || !user_code_review_spec(spec) {
+        return None;
+    }
+    let subject = spec.subject.as_ref()?.to_value();
+    Some(match &run.context.user_verdict {
+        Some(v) => {
+            let feedback = v["feedback"].as_str().unwrap_or("Changes requested.");
+            json!({
+                "subject": subject,
+                "verdict": "request_changes",
+                "summary": format!("You asked for changes: {feedback}"),
+                "issues": [{
+                    "id": "you-1",
+                    "severity": "blocking",
+                    "category": "correctness",
+                    "description": feedback,
+                    "proposedAction": feedback,
+                }],
+            })
+        }
+        None => json!({
+            "subject": subject,
+            "verdict": "approve",
+            "summary": "You are the reviewer. Accept to approve this change, ask for changes, or reject it.",
+            "issues": [],
+        }),
+    })
+}
+
+fn user_review_summary(key: DocumentTypeKey) -> String {
+    let what = match key {
+        DocumentTypeKey::Review => "the change".to_owned(),
+        _ => format!("the {}", key.name().to_lowercase()),
+    };
+    format!(
+        "No independent reviewer was available, so you are the reviewer. Accept {what}, ask for changes, or reject it."
+    )
+}
+
 impl Workflows {
     /// Runs (or re-enters) one lifecycle stage until it is accepted, waiting, or rejected.
     pub(crate) fn run_stage(&self, ctx: &StageCtx, spec: &StageSpec) -> Result<StageOutcome> {
@@ -572,7 +627,12 @@ impl Workflows {
             attempt: run.repair_attempt,
             round: run.round,
         };
-        let output = if spec.document_type == DocumentTypeKey::AmbiguityAssessment
+        let output = if let Some(body) = user_code_review(ctx, spec, &run) {
+            // The person is the code reviewer: no AI turn. Their accept / reject at the
+            // acceptance gate (or an earlier "ask for changes") is the verdict.
+            run.context.user_review = true;
+            json!({"body": body})
+        } else if spec.document_type == DocumentTypeKey::AmbiguityAssessment
             && spec.action == "assess-ambiguity"
             && run.round == 0
             && run.repair_attempt == 0
@@ -763,6 +823,14 @@ impl Workflows {
             .current_document_id
             .clone()
             .ok_or_else(|| WorkflowError::internal("review phase without a document"))?;
+        if ctx.user_reviews {
+            // No independent AI reviewer: the person reviews it at the acceptance gate.
+            let now = self.now();
+            run.context.user_review = true;
+            run.phase = Phase::Accept;
+            self.tx(|tx| save_run(tx, &run, None, &now))?;
+            return Ok(None);
+        }
         let doc = self.read(|c| require_document(c, &doc_id))?;
         let review_author: Option<String> = self.read(|conn| {
             Ok(conn.query_row(
@@ -1071,7 +1139,7 @@ impl Workflows {
                 subject_revision: &revision,
                 attempt: i64::from(run.round),
             };
-            let request = json!({
+            let mut request = json!({
                 "document_id": doc_id,
                 "document_type": spec.document_type.wire(),
                 "lineage_id": doc.envelope.lineage_id,
@@ -1081,6 +1149,9 @@ impl Workflows {
                 "issue_id": ctx.issue_id,
                 "project_id": ctx.project_id,
             });
+            if run.context.user_review {
+                request["user_review"] = json!(true);
+            }
             let (bm, fresh) = open_bookmark(tx, &gate, &request, "acceptance-decision/v1", &now)?;
             if fresh {
                 crate::orc::record_message(
@@ -1111,6 +1182,17 @@ impl Workflows {
             run.context.bookmark_id = Some(bm.bookmark_id.clone());
             run.context.gate = Some("accept".into());
             save_run(tx, &run, None, &now)?;
+            if let Some(verdict) = &run.context.user_verdict {
+                // The person already decided this review; do not ask them twice.
+                let by = verdict["by"].as_str().unwrap_or("local").to_owned();
+                consume_bookmark(
+                    tx,
+                    &bm.bookmark_id,
+                    &by,
+                    &json!({"decision": "accept", "by": by}),
+                    &now,
+                )?;
+            }
             Ok(bm.bookmark_id)
         })?;
         self.cfg.faults.hit("lifecycle.accept.after_open")?;
@@ -1132,7 +1214,12 @@ impl Workflows {
             }
             let doc = require_document(tx, &bm.subject_id)?;
             let key = doc.envelope.document_type;
-            let resolved = crate::policy::decide(tx, &key.action_key())?;
+            let mut resolved = crate::policy::decide(tx, &key.action_key())?;
+            let user_review = bm.request["user_review"] == true;
+            if user_review {
+                // The person is the reviewer: never accept on their behalf.
+                resolved.decision = Decision::Human;
+            }
             // Routed by the requesting project's own agent (created on first use).
             let project_id = bm.request["project_id"]
                 .as_str()
@@ -1204,16 +1291,20 @@ impl Workflows {
                 return Ok(());
             }
 
+            let mut subject = json!({"kind": "document", "id": doc.envelope.document_id, "revision": doc.envelope.revision.to_string()});
+            if user_review {
+                subject["user_review"] = json!(true);
+            }
             create_task(tx, bookmark_id, &NewTask {
                 kind: "acceptance",
                 workflow_id: bm.workflow_id.clone(),
                 issue_id: doc.issue_id.clone(),
                 project_id,
                 title: acceptance_title(tx, &bm, &doc),
-                summary: acceptance_summary(key),
-                subject: json!({"kind": "document", "id": doc.envelope.document_id, "revision": doc.envelope.revision.to_string()}),
+                summary: if user_review { user_review_summary(key) } else { acceptance_summary(key) },
+                subject,
                 action_key: key.action_key(),
-                reason: if resolved.decision == Decision::Denied { "action disabled by policy".into() } else { "below autonomy threshold".into() },
+                reason: if user_review { "you are the reviewer".into() } else if resolved.decision == Decision::Denied { "action disabled by policy".into() } else { "below autonomy threshold".into() },
                 always_escalate: resolved.always_escalate,
             }, &now)?;
             Ok(())
@@ -1290,6 +1381,20 @@ impl Workflows {
                     } else {
                         Phase::Accept
                     };
+                }
+                ("accept", "request_revision")
+                    if user_code_review_spec(spec) && run.context.user_review =>
+                {
+                    // The person asked for code changes: record their verdict and finish this
+                    // review as "request changes" so the implementation loop runs again.
+                    run.context.user_verdict = Some(json!({
+                        "verdict": "request_changes",
+                        "feedback": feedback,
+                        "by": bm.consumed_by,
+                    }));
+                    run.round += 1;
+                    run.repair_attempt = 0;
+                    run.phase = Phase::Produce;
                 }
                 (_, "request_revision") => {
                     if let Some(doc) = &doc {

@@ -83,6 +83,14 @@ export interface DecisionAnswerResult {
   reason?: string;
 }
 
+/** Options of the "No independent reviewer" question (mirrors `tasks.rs` `options_for`). */
+export const REVIEWER_OPTIONS = [
+  { id: "accept", label: "Review it myself", votes: 0, recommended: true },
+  { id: "add_account", label: "Add an account", votes: 0, recommended: false },
+  { id: "retry", label: "Try again", votes: 0, recommended: false },
+  { id: "reject", label: "Cancel", votes: 0, recommended: false },
+] as const;
+
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
   chatProvider = $state<string | null>(null);
@@ -908,7 +916,7 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "reviewer"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
@@ -921,6 +929,8 @@ export class DaemonStore {
     const options =
       existing?.options.length
         ? existing.options
+        : taskKind === "reviewer"
+          ? REVIEWER_OPTIONS.map((o) => ({ ...o }))
         : taskKind === "governance_change"
           ? [
               { id: "accept", label: "Allow", votes: 0, recommended: false },
@@ -1010,7 +1020,7 @@ export class DaemonStore {
     optionId: string,
     opts: { notes?: string; idempotencyKey?: string },
   ): Promise<DecisionAnswerResult> {
-    const valid = optionId === "accept" || optionId === "request_revision" || optionId === "reject" || optionId === "escalate";
+    const valid = optionId === "accept" || optionId === "request_revision" || optionId === "reject" || optionId === "escalate" || optionId === "retry";
     if (!valid) {
       return { state: "denied", code: "TASK.INVALID_OPTION", reason: i18n.t("decision.notRecorded", { state: "denied" }) };
     }
@@ -1057,7 +1067,8 @@ export class DaemonStore {
       }
       return {
         state: "committed",
-        settled: true,
+        // "Try again" keeps the same card open until a reviewer is available.
+        settled: confirmed.status === "decided",
         decision: confirmed,
       };
     } catch (e) {
