@@ -28,7 +28,7 @@ const YOUR_DATA = "https://desktop.tamma.dev/account#your-data";
  */
 const SENT_INTRO = "Only if you turn on Tamma AI and agree here, your computer sends it:";
 const SENT = [
-  "your request: what you type or paste when you ask for work, with the first 256 characters as its title and up to 4,000 more characters as its summary, plus any labels you add. Before sending, the app replaces recognisable credentials (such as API keys and tokens) with [REDACTED] and your home folder’s name with ~",
+  "your request: what you type or paste when you ask for work, with the first 256 characters as its title and up to 4,000 more characters as its summary, plus any labels you add. Before sending, the app replaces recognisable credentials (such as API keys and tokens) with [REDACTED], always replaces your own home folder with ~, and removes other people’s user names from home-folder paths it recognises.",
   "results: whether each step’s tests, lint and review passed or failed",
   "fingerprints and sizes: the type, SHA-256 fingerprint and size of what each step produced, never its content",
   "step labels and failure reasons: short labels and reason codes from a fixed list",
@@ -38,7 +38,7 @@ const SENT = [
   "a device name: “Tamma Desktop”, unless you give the device another name from the command line",
 ];
 const SENT_NEVER =
-  "Tamma AI never reads your code or files. It never receives your repository, files, diffs, the output of your AI tools, file paths or your computer’s name. Anything you type or paste into a request is sent with it.";
+  "Tamma AI never reads your code or files. It never receives your repository, files, diffs, the output of your AI tools or your computer’s name. Anything you type or paste into a request, including file paths, is sent with it after the clean-up described above.";
 
 /** The rendered notice says exactly the pinned intro and items, in order. */
 function expectSentList(container: HTMLElement, place: string): void {

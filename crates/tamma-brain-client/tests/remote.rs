@@ -962,6 +962,99 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
             "~\u{2028}ok".into(),
         ),
     ]);
+    // A second path on the same line, every opening quote or bracket, PowerShell quoting, diffs,
+    // Markdown and dotted Linux homes after `file:` or `host:` (round-5 review).
+    let win = |parts: &[&str]| parts.join("\\");
+    cases.extend([
+        (
+            format!(
+                "PATH={};{}",
+                win(&["C:", "Users", "alice"]),
+                win(&["C:", "Users", "bob", "bin"])
+            ),
+            "PATH=~;~\\bin".into(),
+        ),
+        (
+            format!(
+                "{} and my repo is {}",
+                win(&["C:", "Users", "alice"]),
+                win(&["C:", "Users", "alice", "repo"])
+            ),
+            "~ ~\\repo".into(),
+        ),
+        (
+            format!(
+                "{} and {}",
+                win(&["C:", "Users", "alice"]),
+                ["C%3A", "Users", "bob", "proj"].join("/")
+            ),
+            "~ ~/proj".into(),
+        ),
+        (
+            format!(
+                "see ({}) when running tests",
+                win(&["C:", "Users", "alice"])
+            ),
+            "see (~) when running tests".into(),
+        ),
+        (
+            format!("({}) ok", win(&["C:", "Users", "Bob (Work)", "x"])),
+            "(~\\x) ok".into(),
+        ),
+        (
+            format!(
+                "\u{201C}{}\u{201D} is mine",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{201C}~\u{201D} is mine".into(),
+        ),
+        (
+            format!(
+                "\u{2018}{}\u{2019} ok",
+                win(&["C:", "Users", "Grace Hopper", "x"])
+            ),
+            "\u{2018}~\\x\u{2019} ok".into(),
+        ),
+        (
+            format!("\u{AB}{}\u{BB} ok", win(&["C:", "Users", "Grace Hopper"])),
+            "\u{AB}~\u{BB} ok".into(),
+        ),
+        (
+            format!(
+                "\u{300C}{}\u{300D} ok",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{300C}~\u{300D} ok".into(),
+        ),
+        (
+            format!(
+                "\u{FF08}{}\u{FF09} ok",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{FF08}~\u{FF09} ok".into(),
+        ),
+        (
+            format!("'{}' ok", win(&["C:", "Users", "O''Brien", "proj"])),
+            "'~\\proj' ok".into(),
+        ),
+        (
+            format!("'{}' ok", win(&["C:", "Users", "James' Office", "proj"])),
+            "'~\\proj' ok".into(),
+        ),
+        (
+            format!("+{}", win(&["D:", "Users", "frank", "x"])),
+            "+~\\x".into(),
+        ),
+        ("-/home/erin/x".into(), "-~/x".into()),
+        ("_/home/erin/x_".into(), "_~/x_".into()),
+        (
+            format!("_{}_", win(&["C:", "Users", "first_last", "x"])),
+            "_~\\x_".into(),
+        ),
+        ("/home/John.Swift".into(), "~".into()),
+        ("file:///home/hero.tsx".into(), "file://~".into()),
+        ("build:/home/main.rs".into(), "build:~".into()),
+    ]);
     let mut summary = cases
         .iter()
         .map(|(input, _)| input.as_str())
@@ -1005,6 +1098,12 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         "\u{592a}\u{90ce}",
         "Doe",
         "9KqZ_t7Lm2Np4Rs",
+        "bob",
+        "Bob",
+        "James",
+        "Office",
+        "first_last",
+        "Swift",
     ] {
         assert!(!wire.contains(name), "{name}: {wire}");
     }
