@@ -27,6 +27,8 @@ pnpm dlx wrangler@4 secret put PUSH_GATEWAY_TOKEN [--env staging]
 
 `PUSH_GATEWAY_URL` and `RELAY_PUBLIC_ORIGIN` are plain vars. Set them in your own untracked override or with `--var`.
 
+If you deploy with your own config file (`wrangler deploy -c <override>`), copy the `[observability.logs]` block with `invocation_logs = false` into it. Without it, Cloudflare logs every request, including client IP addresses, which the relay privacy statement promises not to keep.
+
 ## CI pipeline
 
 [`relay-deploy.workflow.yml.example`](./relay-deploy.workflow.yml.example) is a ready-to-enable GitHub Actions workflow. It is manual-dispatch only, deploys staging first, and pulls credentials from repository secrets. To enable it, copy it to `.github/workflows/relay-deploy.yml`. It lives here so it never runs before an account exists.
