@@ -116,6 +116,45 @@ pub enum DaemonOp {
         source_message_id: Option<String>,
     },
     ProviderTurnList,
+    ActivityList {
+        project_id: String,
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        only_tamma: bool,
+        #[serde(default)]
+        before_seq: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    ActivityUpdates {
+        project_id: String,
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        only_tamma: bool,
+        after_seq: String,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    ActivityReplay {
+        project_id: String,
+        run_id: String,
+        #[serde(default)]
+        through_seq: Option<String>,
+    },
+    ActivityReplayState {
+        run_id: String,
+        seq: String,
+    },
     // -- D5-4 turn-scoped diffs, checkpoints, PR / CI / stacks -----------------
     WorktreeList {
         #[serde(default)]
@@ -1006,6 +1045,41 @@ fn opt_id(field: &str, v: &Option<String>) -> Result<Option<String>, CommandErro
     v.as_deref().map(|s| id(field, s)).transpose()
 }
 
+fn seq(field: &str, v: &str) -> Result<String, CommandError> {
+    let value = id(field, v)?;
+    value
+        .parse::<tamma_core::Seq>()
+        .map_err(|_| bad(format!("{field} must be a valid event sequence")))?;
+    Ok(value)
+}
+
+fn opt_seq(field: &str, v: &Option<String>) -> Result<Option<String>, CommandError> {
+    v.as_deref().map(|s| seq(field, s)).transpose()
+}
+
+fn activity_filters(
+    m: &mut Map<String, Value>,
+    project_id: &str,
+    run_id: &Option<String>,
+    agent: &Option<String>,
+    kind: &Option<String>,
+    only_tamma: bool,
+) -> Result<(), CommandError> {
+    m.insert("project_id".into(), json!(id("project_id", project_id)?));
+    put(m, "run_id", opt_id("run_id", run_id)?);
+    put(m, "agent", opt_id("agent", agent)?);
+    if let Some(kind) = kind.as_deref() {
+        if !["all", "decisions", "approvals", "changes", "errors"].contains(&kind) {
+            return Err(bad("invalid Activity kind filter"));
+        }
+        m.insert("kind".into(), json!(kind));
+    }
+    if only_tamma {
+        m.insert("only_tamma".into(), json!(true));
+    }
+    Ok(())
+}
+
 fn device_label(label: &Option<String>) -> Result<Option<String>, CommandError> {
     match label.as_deref().map(str::trim) {
         Some(l) if l.is_empty() || l.chars().count() > 64 || l.chars().any(char::is_control) => {
@@ -1231,6 +1305,49 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "orc.steer_mirror"
         }
         DaemonOp::ProviderTurnList => "provider.turn.list",
+        DaemonOp::ActivityList {
+            project_id,
+            run_id,
+            agent,
+            kind,
+            only_tamma,
+            before_seq,
+            limit,
+        } => {
+            activity_filters(&mut m, project_id, run_id, agent, kind, *only_tamma)?;
+            put(&mut m, "before_seq", opt_seq("before_seq", before_seq)?);
+            put(&mut m, "limit", limit.map(|n| n.clamp(1, 100)));
+            "activity.list"
+        }
+        DaemonOp::ActivityUpdates {
+            project_id,
+            run_id,
+            agent,
+            kind,
+            only_tamma,
+            after_seq,
+            limit,
+        } => {
+            activity_filters(&mut m, project_id, run_id, agent, kind, *only_tamma)?;
+            m.insert("after_seq".into(), json!(seq("after_seq", after_seq)?));
+            put(&mut m, "limit", limit.map(|n| n.clamp(1, 100)));
+            "activity.updates"
+        }
+        DaemonOp::ActivityReplay {
+            project_id,
+            run_id,
+            through_seq,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            put(&mut m, "through_seq", opt_seq("through_seq", through_seq)?);
+            "activity.replay"
+        }
+        DaemonOp::ActivityReplayState { run_id, seq: at } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("seq".into(), json!(seq("seq", at)?));
+            "activity.replay_state"
+        }
         DaemonOp::WorktreeList { repo_path } => {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "worktree.list"
@@ -2905,6 +3022,10 @@ mod tests {
                 "orc.steer_mirror",
             ),
             (json!({"op":"provider_turn_list"}), "provider.turn.list"),
+            (json!({"op":"activity_list","project_id":"p"}), "activity.list"),
+            (json!({"op":"activity_updates","project_id":"p","after_seq":"0"}), "activity.updates"),
+            (json!({"op":"activity_replay","project_id":"p","run_id":"r"}), "activity.replay"),
+            (json!({"op":"activity_replay_state","run_id":"r","seq":"1"}), "activity.replay_state"),
             (json!({"op": "pty_list"}), "pty.list"),
             (json!({"op": "worktree_list"}), "worktree.list"),
             (

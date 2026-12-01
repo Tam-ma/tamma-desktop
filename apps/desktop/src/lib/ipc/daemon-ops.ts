@@ -36,6 +36,10 @@ export type DaemonOp =
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
   | { op: "provider_turn_list" }
+  | { op: "activity_list"; project_id: string; run_id?: string; agent?: string; kind?: "all" | "decisions" | "approvals" | "changes" | "errors"; only_tamma?: boolean; before_seq?: string; limit?: number }
+  | { op: "activity_updates"; project_id: string; run_id?: string; agent?: string; kind?: "all" | "decisions" | "approvals" | "changes" | "errors"; only_tamma?: boolean; after_seq: string; limit?: number }
+  | { op: "activity_replay"; project_id: string; run_id: string; through_seq?: string }
+  | { op: "activity_replay_state"; run_id: string; seq: string }
   // D5-4
   | { op: "worktree_list"; repo_path?: string }
   | { op: "diff_page"; checkpoint_id?: string; worktree_id?: string; turn_id?: string; cursor?: DiffCursorWire; max_rows?: number }

@@ -14,6 +14,7 @@
   import WelcomeView from "../welcome/WelcomeView.svelte";
   import LineageView from "../lineage/LineageView.svelte";
   import SettingsView from "../settings/SettingsView.svelte";
+  import ActivityView from "../../activity/ActivityView.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
 
   const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = $derived({
@@ -26,6 +27,7 @@
     connectors: { title: i18n.t("view.connectors.title"), subtitle: i18n.t("view.connectors.subtitle"), icon: "branch" },
     lineage: { title: i18n.t("view.lineage.title"), subtitle: i18n.t("view.lineage.subtitle"), icon: "layers" },
     preferences: { title: "Settings", subtitle: "Providers, appearance, projects, shortcuts and connections.", icon: "settings" },
+    activity: { title: i18n.t("view.activity.title"), subtitle: i18n.t("view.activity.subtitle"), icon: "activity" },
   });
   const view = $derived(ui.view === "orc" ? null : ui.view);
   const meta = $derived(view ? META[view] : null);
@@ -76,6 +78,8 @@
         </div>
       {:else if view === "lineage"}
         <LineageView />
+      {:else if view === "activity"}
+        <ActivityView />
       {:else}
         <ReadingRoom />
       {/if}

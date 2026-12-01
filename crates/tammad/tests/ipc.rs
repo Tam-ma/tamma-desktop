@@ -319,6 +319,91 @@ async fn lost_reply_after_restart_returns_original_receipt() {
 }
 
 #[tokio::test]
+async fn activity_projection_pages_updates_and_replays_over_socket() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let tags = json!([
+        {"key": "projectId", "value": "p1"},
+        {"key": "workflowId", "value": "r1"}
+    ]);
+    c.call(
+        "command.submit",
+        submit_params(
+            CommandId::generate(),
+            json!([
+                {
+                    "type": "WORKFLOW.RUN.STARTED",
+                    "payload": {"project_id": "p1", "workflow_id": "r1", "status": "running"},
+                    "tags": tags.clone(),
+                },
+                {
+                    "type": "DECISION.AUDIT.MADE",
+                    "payload": {
+                        "auditId": "a1", "projectId": "p1", "runId": "r1",
+                        "decisionKind": "plan_acceptance", "actionLabel": "Accept plan",
+                        "level": 80, "dial": 85, "outcome": "proceed", "choice": "accept",
+                        "decider": "rules", "reasonCode": "within_dial", "count": 1
+                    },
+                    "tags": tags,
+                }
+            ]),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let page = c
+        .call(
+            "activity.list",
+            json!({"project_id": "p1", "kind": "decisions", "limit": 10}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["title"], "Tamma decided: Accept plan");
+    assert_eq!(page["items"][0]["decision"]["automation_level"], 85);
+    let replay = c
+        .call(
+            "activity.replay",
+            json!({"project_id": "p1", "run_id": "r1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["steps"].as_array().unwrap().len(), 2);
+    let state = c
+        .call("activity.replay_state", json!({"run_id": "r1", "seq": "1"}))
+        .await
+        .unwrap();
+    assert_eq!(state["run"]["status"], "Running");
+
+    const MARKER: &str = "sk_test_FAKE_ACTIVITY_SOCKET_MARKER";
+    c.call(
+        "command.submit",
+        submit_params(
+            CommandId::generate(),
+            json!([{
+                "type": "ORC.MESSAGE.APPENDED",
+                "payload": {"projectId": "p1", "text": MARKER, "secret_value": MARKER},
+                "tags": [{"key": "projectId", "value": "p1"}],
+            }]),
+        ),
+    )
+    .await
+    .unwrap();
+    let updates = c
+        .call(
+            "activity.updates",
+            json!({"project_id": "p1", "after_seq": page["head"].clone()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updates["items"][0]["title"], "Tamma replied");
+    assert!(!updates.to_string().contains(MARKER));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn events_replay_pages_at_most_128() {
     let home = Home::new();
     let daemon = home.start().await;

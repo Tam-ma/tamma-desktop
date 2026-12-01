@@ -63,6 +63,7 @@
       ...(["dark", "light", "high-contrast", "system"] as const).map((t) => ({ id: `theme-${t}`, group: "Theme", label: `Theme: ${THEME_LABELS[t]}`, hint: ui.theme === t ? "current" : undefined, run: () => ui.setTheme(t) })),
       { id: "tasks", group: "Views", label: "Tasks board", run: () => ui.openView("tasks") },
       { id: "inbox", group: "Views", label: "Decisions waiting for you", run: () => ui.openView("inbox") },
+      ...(daemon.activeProject ? [{ id: "activity", group: "Views", label: i18n.t("view.activity.title"), run: () => ui.openView("activity") }] : []),
       { id: "orc", group: "Views", label: "Back to chat", run: () => ui.closeView() },
       { id: "welcome", group: "Views", label: i18n.t("palette.welcome"), run: () => ui.openView("welcome") },
       { id: "lineage", group: "Views", label: i18n.t("palette.lineage"), run: () => ui.openView("lineage") },

@@ -61,6 +61,7 @@ const EXTRA_FEATURES: &[&str] = &[
     "saqr",
     "computer_use",
     "telemetry",
+    "activity",
     "brain",
 ];
 
@@ -539,6 +540,7 @@ impl Conn {
                 || m.starts_with("worktree.")
                 || m.starts_with("pty.")
                 || m.starts_with("decision.key.")
+                || m.starts_with("activity.")
                 || m.starts_with("provider.")
                 || super::workflows::handles(m)
                 || super::connectors::handles(m)
@@ -904,6 +906,9 @@ async fn dispatch(
     }
     if method.starts_with("decision.key.") {
         return crate::decisions::dispatch(state, method, raw).await;
+    }
+    if method.starts_with("activity.") {
+        return super::activity::dispatch(state, method, raw).await;
     }
     if method.starts_with("provider.") {
         return super::providers::dispatch(state, method, raw).await;

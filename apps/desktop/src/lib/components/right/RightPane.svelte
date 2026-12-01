@@ -103,6 +103,10 @@
 
   // -- Diff sub-views: turn diff (projected) · checkpoints (paged) · PR ------
   let diffView = $state<"turn" | "checkpoints" | "pr">("turn");
+  $effect(() => {
+    ui.focusCheckpointRequest;
+    if (ui.focusCheckpoint) diffView = "checkpoints";
+  });
   /** owner/name from a GitHub-style PR link; null when the link names no repo. */
   function repoOf(url: string | undefined): string | null {
     const m = /^https:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/|$)/.exec(url ?? "");
@@ -323,7 +327,7 @@
         <p class="px-3 py-2 text-xs text-ok">Merged into {daemon.state.localMergeBases[daemon.state.activeProjectId ?? ""]} locally</p>
       {/if}
       {#if diffView === "checkpoints" || (diffView === "turn" && !diff && daemon.state.checkpoints.some(cp => cp.projectId === daemon.state.activeProjectId))}
-        <CheckpointsPanel />
+        <CheckpointsPanel focusId={ui.focusCheckpoint} focusRequest={ui.focusCheckpointRequest} />
       {:else if diffView === "pr" && pr}
         <PrPanel repo={repoOf(pr.url)} number={pr.number} stackId={daemon.state.activeProjectId ?? "default"} />
       {:else}
