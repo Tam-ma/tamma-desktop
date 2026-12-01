@@ -21,8 +21,13 @@
 //!    when the run waits for the person, finishes or stops.
 //! 6. **Close** only when the completion check says the work is done: the run's
 //!    `WORKFLOW.COMPLETION.CHECKED` verdict, applied by [`Workflows::intake_completion_checked`]
-//!    from the ticker. Only `all_done` permits one close, taken atomically when the close is
-//!    sent; until then neither Tamma nor an agent can close the issue (a person still can).
+//!    right after the run completes (the ticker catches up after a restart). Only `all_done`
+//!    permits one close, taken atomically when the close is sent; until then neither Tamma nor
+//!    an agent can close the issue (a person still can). A run resumed after "not finished" or
+//!    a failure is followed again, and its next check posts and closes under its own number.
+//!
+//! Start-work triggers run a few issues at a time (two per project, four in all); the rest
+//! wait in a queue that the ticker starts as earlier work finishes.
 //!
 //! Events carry metadata only (verdict kind, counts, ids); issue text stays in the tracker,
 //! the chat transcript and the run's own brief.
@@ -375,6 +380,66 @@ fn is_active(row: &IntakeRow, now_ms: i64) -> bool {
                 .is_some_and(|at| now_ms - at < STALE_CLAIM_MS))
 }
 
+/// Start-work triggers start at most this many runs at once in one project, and at most
+/// [`MAX_RUNS_TOTAL`] across projects (counting every running workflow). The rest wait in the
+/// queue, and [`Workflows::intake_tick`] starts them as earlier work finishes.
+const MAX_RUNS_PER_PROJECT: i64 = 2;
+const MAX_RUNS_TOTAL: i64 = 4;
+
+fn intake_payload(row: &IntakeRow, extra: Value) -> Value {
+    let mut payload = json!({
+        "projectId": row.project_id,
+        "intakeId": row.intake_id,
+        "issue": row.issue,
+        "state": row.state,
+        "attempt": row.attempt,
+    });
+    if let Some(w) = &row.workflow_id {
+        payload["workflowId"] = json!(w);
+    }
+    if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    payload
+}
+
+/// A finished-but-not-done or stopped issue run was resumed (`workflow.resume`, inside its
+/// transaction): the intake follows the run again, so the run's next completion check applies
+/// to it. The resume cleared the run's earlier verdict, and a restart cannot split the two.
+pub(crate) fn follow_resumed_run(
+    tx: &rusqlite::Connection,
+    workflow_id: &str,
+    now: &str,
+) -> Result<()> {
+    let row = tx
+        .query_row(
+            &format!(
+                "SELECT {INTAKE_COLUMNS} FROM intakes
+                 WHERE workflow_id = ?1 AND state IN ('not_done', 'stopped', 'awaiting_check')"
+            ),
+            [workflow_id],
+            intake_row,
+        )
+        .optional()?;
+    let Some(mut row) = row else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE intakes SET state = 'running', last_status = 'running', done = 0,
+            progress_seq = progress_seq + 1, updated_at = ?2
+         WHERE intake_id = ?1",
+        params![row.intake_id, now],
+    )?;
+    row.state = "running".to_owned();
+    ev(
+        "ORC.INTAKE.UPDATED",
+        intake_payload(&row, json!({"status": "running", "resumed": true})),
+    )
+    .tag("projectId", &row.project_id)
+    .tag("intakeId", &row.intake_id)
+    .emit(tx)
+}
+
 /// How an issue close went, for the intake's close permit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloseOutcome {
@@ -424,6 +489,28 @@ impl Workflows {
         })
     }
 
+    /// Posts to the chat from a background path: a failed post is logged, and the work for
+    /// other issues goes on.
+    fn intake_say_or_log(&self, project_id: &str, text: &str) {
+        if let Err(e) = self.intake_say(project_id, text) {
+            tracing::warn!(error = %e, "could not post an issue update to the project chat");
+        }
+    }
+
+    /// Whether one more run may start now: fewer than [`MAX_RUNS_PER_PROJECT`] running in the
+    /// project and fewer than [`MAX_RUNS_TOTAL`] in all.
+    fn intake_has_run_slot(&self, project_id: &str) -> Result<bool> {
+        self.read(|c| {
+            let (project, total): (i64, i64) = c.query_row(
+                "SELECT COALESCE(SUM(project_id = ?1), 0), COUNT(*) FROM workflows
+                 WHERE status = 'running'",
+                [project_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(project < MAX_RUNS_PER_PROJECT && total < MAX_RUNS_TOTAL)
+        })
+    }
+
     /// Comments on the issue through the governed `issue.update` tool. Returns the tool status
     /// (`completed`, `needs_you`, `denied`) or `failed`.
     ///
@@ -460,19 +547,7 @@ impl Workflows {
     }
 
     fn intake_event(&self, ty: &'static str, row: &IntakeRow, extra: Value) -> Result<()> {
-        let mut payload = json!({
-            "projectId": row.project_id,
-            "intakeId": row.intake_id,
-            "issue": row.issue,
-            "state": row.state,
-            "attempt": row.attempt,
-        });
-        if let Some(w) = &row.workflow_id {
-            payload["workflowId"] = json!(w);
-        }
-        if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
-            o.extend(e);
-        }
+        let payload = intake_payload(row, extra);
         self.tx(|tx| {
             ev(ty, payload.clone())
                 .tag("projectId", &row.project_id)
@@ -856,6 +931,9 @@ impl Workflows {
     /// finishes or stops (once per change of status), and settles closes a restart cut off.
     /// Called by the host's ticker.
     pub fn intake_tick(&self) -> Result<Value> {
+        // Verdicts first: a run whose check is already recorded (say the engine was cut off
+        // right after committing it) goes straight to its result, with no "finished" note.
+        let checked = self.intake_apply_completion_checks()?;
         let rows: Vec<IntakeRow> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
@@ -925,9 +1003,9 @@ impl Workflows {
             }
             updated.push(json!({"intake_id": row.intake_id, "status": status, "state": state}));
         }
-        let checked = self.intake_apply_completion_checks()?;
         let settled = self.intake_settle_stale_closes()?;
-        Ok(json!({"updated": updated, "checked": checked, "settled": settled}))
+        let started = self.intake_start_queued()?;
+        Ok(json!({"updated": updated, "checked": checked, "settled": settled, "started": started}))
     }
 
     /// Completed runs whose completion check is recorded: apply each verdict once. A run that
@@ -942,9 +1020,11 @@ impl Workflows {
             let ready = stmt
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
+            // Normally `follow_resumed_run` moves these with the resume itself.
             let mut stmt = c.prepare(
                 "SELECT i.intake_id, w.status FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
-                 WHERE i.state = 'not_done' AND w.status IN ('running', 'waiting', 'escalated')",
+                 WHERE i.state IN ('not_done', 'stopped')
+                   AND w.status IN ('running', 'waiting', 'escalated')",
             )?;
             let resumed = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -955,8 +1035,9 @@ impl Workflows {
         for (intake_id, status) in resumed {
             self.tx(|tx| {
                 tx.execute(
-                    "UPDATE intakes SET state = 'running', last_status = ?2, updated_at = ?3
-                     WHERE intake_id = ?1 AND state = 'not_done'",
+                    "UPDATE intakes SET state = 'running', last_status = ?2, done = 0,
+                        progress_seq = progress_seq + 1, updated_at = ?3
+                     WHERE intake_id = ?1 AND state IN ('not_done', 'stopped')",
                     params![intake_id, status, now],
                 )?;
                 Ok(())
@@ -1041,7 +1122,7 @@ impl Workflows {
     /// [`Self::intake_tick`] applies any verdict that call missed.
     pub fn intake_completion_checked(&self, workflow_id: &str) -> Result<Value> {
         let now = self.now();
-        let (mut row, done): (IntakeRow, bool) = self.tx(|tx| {
+        let (mut row, done, seq): (IntakeRow, bool, i64) = self.tx(|tx| {
             let found = tx
                 .query_row(
                     "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
@@ -1062,11 +1143,18 @@ impl Workflows {
             let done = verdict == "all_done";
             let state = if done { "done" } else { "not_done" };
             tx.execute(
-                "UPDATE intakes SET state = ?3, done = ?4, updated_at = ?5
+                "UPDATE intakes SET state = ?3, done = ?4, progress_seq = progress_seq + 1,
+                    updated_at = ?5
                  WHERE intake_id = ?1 AND workflow_id = ?2",
                 params![row.intake_id, workflow_id, state, i64::from(done), now],
             )?;
-            Ok((row, done))
+            // A resumed run gets a later check: each one posts under its own number.
+            let seq: i64 = tx.query_row(
+                "SELECT progress_seq FROM intakes WHERE intake_id = ?1",
+                [&row.intake_id],
+                |r| r.get(0),
+            )?;
+            Ok((row, done, seq))
         })?;
         row.state = if done { "done" } else { "not_done" }.to_owned();
         self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"done": done}))?;
@@ -1092,12 +1180,16 @@ impl Workflows {
             &caller,
             &row.issue,
             &text,
-            &format!("{}-{}-check", row.intake_id, row.attempt),
+            &format!("{}-{}-check-{seq}", row.intake_id, row.attempt),
             close,
         );
         let note = post_note(&comment, close);
         self.intake_say(&row.project_id, &format!("{text}{note}"))?;
-        let closed = close && comment == "completed";
+        // Closed only when the tracker really closed it (the close permit settled `closed`).
+        let closed = close
+            && self
+                .read(|c| load_intake(c, &row.project_id, &row.issue))?
+                .is_some_and(|r| r.state == "closed");
         if closed {
             row.state = "closed".to_owned();
             self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"closed": true}))?;
@@ -1135,6 +1227,7 @@ impl Workflows {
         };
         let caller = self.tamma_caller(project_id)?;
         let repo = body["repo"].as_str().unwrap_or_default().to_owned();
+        let label = body["label"].as_str().unwrap_or("A watcher").to_owned();
         let mut results = Vec::new();
         for key in body["keys"]
             .as_array()
@@ -1147,47 +1240,13 @@ impl Workflows {
             } else {
                 key.to_owned()
             };
-            let known = match IssueRef::parse(&issue) {
-                Ok(r) => {
-                    let k = intake_key(&r);
-                    self.read(|c| load_intake(c, project_id, &k))?.is_some()
-                }
-                Err(_) => true,
-            };
-            if known {
-                results.push(json!({"issue": issue, "outcome": "already_known"}));
-                continue;
-            }
-            let outcome = match self.builtin_tool_call(
-                &caller,
-                "issue.work",
-                json!({"issue": issue}),
-            ) {
-                Ok(v) if v["status"] == "completed" => {
-                    v["result"]["state"].as_str().unwrap_or("done").to_owned()
-                }
-                Ok(v) if v["status"] == "needs_you" => {
-                    self.intake_say(
-                        project_id,
-                        &format!(
-                            "\"{}\" found {issue}. Starting work on it needs your OK at the current automation level. Say \"work on issue {issue}\" to start.",
-                            body["label"].as_str().unwrap_or("A watcher")
-                        ),
-                    )?;
-                    "needs_you".to_owned()
-                }
-                Ok(v) => v["status"].as_str().unwrap_or("denied").to_owned(),
-                Err(e) => {
-                    self.intake_say(
-                        project_id,
-                        &format!(
-                            "Tamma could not take on {issue}: {}",
-                            tamma_core::redact::sanitize(&e.message, 300)
-                        ),
-                    )?;
+            // One issue's failure never stops the others.
+            let outcome = self
+                .intake_trigger_one(&caller, project_id, &issue, &label)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "a start-work trigger could not take on an issue");
                     "failed".to_owned()
-                }
-            };
+                });
             results.push(json!({"issue": issue, "outcome": outcome}));
         }
         self.tx(|tx| {
@@ -1198,6 +1257,133 @@ impl Workflows {
             Ok(())
         })?;
         Ok(json!({"state": "handled", "results": results}))
+    }
+
+    /// One issue a start-work trigger found: left alone if Tamma took it on before, queued
+    /// when the project (or Tamma overall) is already running as much as it may, else taken
+    /// on through `issue.work`.
+    fn intake_trigger_one(
+        &self,
+        caller: &ToolCaller,
+        project_id: &str,
+        issue: &str,
+        label: &str,
+    ) -> Result<String> {
+        let Ok(reference) = IssueRef::parse(issue) else {
+            return Ok("already_known".to_owned());
+        };
+        let key = intake_key(&reference);
+        if self.read(|c| load_intake(c, project_id, &key))?.is_some() {
+            return Ok("already_known".to_owned());
+        }
+        if !self.intake_has_run_slot(project_id)? {
+            let now = self.now();
+            let row = self.tx(|tx| {
+                tx.execute(
+                    "INSERT INTO intakes (intake_id, project_id, issue, tracker, attempt, verdict,
+                        state, origin, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 0, 'queued', 'queued', 'tamma', ?5, ?5)
+                     ON CONFLICT (project_id, issue) DO NOTHING",
+                    params![
+                        format!("intake-{}", new_id()),
+                        project_id,
+                        key,
+                        tracker_name(&reference),
+                        now
+                    ],
+                )?;
+                load_intake(tx, project_id, &key)
+            })?;
+            if let Some(row) = row.filter(|r| r.state == "queued") {
+                self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "queued"}))?;
+                self.intake_say_or_log(
+                    project_id,
+                    &format!(
+                        "\"{label}\" found {key}. Tamma will start on it when earlier work finishes."
+                    ),
+                );
+            }
+            return Ok("queued".to_owned());
+        }
+        Ok(self.intake_take_on(caller, project_id, issue, label))
+    }
+
+    /// Takes on one issue for a trigger or the queue, through the governed `issue.work`.
+    fn intake_take_on(
+        &self,
+        caller: &ToolCaller,
+        project_id: &str,
+        issue: &str,
+        label: &str,
+    ) -> String {
+        match self.builtin_tool_call(caller, "issue.work", json!({"issue": issue})) {
+            Ok(v) if v["status"] == "completed" => {
+                v["result"]["state"].as_str().unwrap_or("done").to_owned()
+            }
+            Ok(v) if v["status"] == "needs_you" => {
+                self.intake_say_or_log(
+                    project_id,
+                    &format!(
+                        "\"{label}\" found {issue}. Starting work on it needs your OK at the current automation level. Say \"work on issue {issue}\" to start."
+                    ),
+                );
+                "needs_you".to_owned()
+            }
+            Ok(v) => v["status"].as_str().unwrap_or("denied").to_owned(),
+            Err(e) => {
+                self.intake_say_or_log(
+                    project_id,
+                    &format!(
+                        "Tamma could not take on {issue}: {}",
+                        tamma_core::redact::sanitize(&e.message, 300)
+                    ),
+                );
+                "failed".to_owned()
+            }
+        }
+    }
+
+    /// Starts queued issues, oldest first, while there is room for more runs.
+    fn intake_start_queued(&self) -> Result<Vec<Value>> {
+        let queued: Vec<IntakeRow> = self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {INTAKE_COLUMNS} FROM intakes WHERE state = 'queued'
+                 ORDER BY created_at, intake_id"
+            ))?;
+            let rows = stmt
+                .query_map([], intake_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        let mut started = Vec::new();
+        for row in queued {
+            if !self.intake_has_run_slot(&row.project_id)? {
+                continue;
+            }
+            let caller = self.tamma_caller(&row.project_id)?;
+            let outcome = self.intake_take_on(&caller, &row.project_id, &row.issue, "A watcher");
+            // Whatever happened, the issue leaves the queue: a held or failed start waits for
+            // the person to ask, like any other.
+            let now = self.now();
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE intakes SET state = ?2, updated_at = ?3
+                     WHERE intake_id = ?1 AND state = 'queued'",
+                    params![
+                        row.intake_id,
+                        if outcome == "needs_you" {
+                            "needs_you"
+                        } else {
+                            "failed"
+                        },
+                        now
+                    ],
+                )?;
+                Ok(())
+            })?;
+            started.push(json!({"issue": row.issue, "outcome": outcome}));
+        }
+        Ok(started)
     }
 }
 

@@ -127,6 +127,43 @@ impl Cron {
         }
     }
 
+    /// The shortest gap in minutes between two consecutive runs from `from_ms` on, over the
+    /// same ~5-year horizon as [`Self::next_after`]. A fixed offset has no daylight saving, so
+    /// every run day has the same times: the gap is the tightest one within a day, or the one
+    /// across midnight when two consecutive days both run. `None` when no two runs fall on the
+    /// same or consecutive days (they are then at least a day apart).
+    pub fn min_gap_minutes(&self, from_ms: i64, offset: UtcOffset) -> Option<i64> {
+        let times: Vec<i64> = (0..24u32)
+            .filter(|h| self.hour.has(*h))
+            .flat_map(|h| {
+                (0..60u32)
+                    .filter(|m| self.minute.has(*m))
+                    .map(move |m| i64::from(h * 60 + m))
+            })
+            .collect();
+        let (first, last) = (*times.first()?, *times.last()?);
+        let within = times.windows(2).map(|w| w[1] - w[0]).min();
+        let mut day = OffsetDateTime::from_unix_timestamp(from_ms.div_euclid(1000))
+            .ok()?
+            .to_offset(offset)
+            .date();
+        let mut across = None;
+        let mut prev_ran = false;
+        for _ in 0..(366 * 5) {
+            let runs = self.day_matches(day);
+            if runs && prev_ran {
+                across = Some(24 * 60 - last + first);
+                break;
+            }
+            prev_ran = runs;
+            day = day.next_day()?;
+        }
+        match (within, across) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// First fire time strictly after `after_ms` (UTC ms), evaluated in `offset`. Searches at
     /// most ~5 years ahead.
     pub fn next_after(&self, after_ms: i64, offset: UtcOffset) -> Option<i64> {
@@ -883,6 +920,29 @@ mod tests {
     use super::*;
 
     const MIN: i64 = 60_000;
+
+    #[test]
+    fn the_shortest_gap_between_runs_is_exact() {
+        // 2026-11-27 (a Friday), 00:00 UTC.
+        let from = 1_795_737_600_000;
+        let gap = |expr: &str| {
+            Cron::parse(expr)
+                .unwrap()
+                .min_gap_minutes(from, UtcOffset::UTC)
+        };
+        assert_eq!(gap("* * * * *"), Some(1));
+        assert_eq!(gap("*/15 9-17 * * 1-5"), Some(15));
+        // One run a day, every day: a day apart.
+        assert_eq!(gap("30 6 * * *"), Some(24 * 60));
+        // 23:59 then 00:00 the next day.
+        assert_eq!(gap("0,59 0,23 * * *"), Some(1));
+        // Only across a month boundary (the 31st, then the 1st).
+        assert_eq!(gap("0,59 0,23 31,1 * *"), Some(1));
+        // Weekends only: Saturday 23:59 then Sunday 00:00.
+        assert_eq!(gap("0,59 0,23 * * 0,6"), Some(1));
+        // Never on consecutive days, once a day: no gap under a day.
+        assert_eq!(gap("0 12 * * 1,3,5"), None);
+    }
 
     #[test]
     fn cron_fields_and_next_fire() {

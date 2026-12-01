@@ -1063,6 +1063,7 @@ impl Workflows {
                         "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
                         params![wf.workflow_id, now],
                     )?;
+                    crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
                     wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
                 }
                 "completed"
@@ -1078,6 +1079,7 @@ impl Workflows {
                         "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1"
                     };
                     tx.execute(sql, params![wf.workflow_id, now])?;
+                    crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
                     wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
                 }
                 other => Err(WorkflowError::conflict(format!("workflow {} is {other} and cannot resume", wf.workflow_id))

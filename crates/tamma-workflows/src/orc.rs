@@ -1533,7 +1533,8 @@ impl Workflows {
                 .inspect_err(|_| {
                     let _ = self.tx(|tx| {
                         tx.execute(
-                            "UPDATE orc_messages SET state = 'failed' WHERE message_id = ?1",
+                            "UPDATE orc_messages SET state = 'failed'
+                             WHERE message_id = ?1 AND state = 'waking'",
                             [message_id],
                         )?;
                         Ok(())

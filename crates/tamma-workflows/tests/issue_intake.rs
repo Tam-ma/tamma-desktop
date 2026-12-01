@@ -899,7 +899,7 @@ impl tamma_workflows::ports::Forge for LocalMerge {
 /// Tamma's completion check: every asked-for item is done, or one is still missing.
 #[derive(Debug)]
 struct CompletionReview {
-    missing: Option<&'static str>,
+    missing: Mutex<Option<&'static str>>,
 }
 
 impl tamma_workflows::ports::ChatModel for CompletionReview {
@@ -921,7 +921,7 @@ impl tamma_workflows::ports::ChatModel for CompletionReview {
         if groups.is_empty() {
             groups.push(vec![json!({"text": "Request", "done": true})]);
         }
-        if let Some(missing) = self.missing {
+        if let Some(missing) = *self.missing.lock().unwrap() {
             groups[0].push(json!({"text": missing, "done": false}));
         }
         let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
@@ -935,12 +935,17 @@ impl tamma_workflows::ports::ChatModel for CompletionReview {
     }
 }
 
-/// A project whose runs really implement, test and merge, then face the completion check.
-fn real_run_fx(missing: Option<&'static str>) -> Fx {
-    let (h, repo) = Harness::new().with_git();
+/// A Tamma runtime over `h`'s state whose runs really implement, test and merge, then face
+/// the completion check. Opening a second one over the same state is a restart.
+fn open_real(
+    h: &Harness,
+    repo: &std::path::Path,
+    review: &Arc<CompletionReview>,
+    issues: Arc<dyn tamma_workflows::issues::IssueTracker>,
+) -> Workflows {
     let mut cfg = h.config();
     cfg.ports.forge = Arc::new(LocalMerge);
-    cfg.ports.chat = Arc::new(CompletionReview { missing });
+    cfg.ports.chat = review.clone();
     let events = h.events.clone();
     let wf = Workflows::open(
         cfg,
@@ -950,7 +955,7 @@ fn real_run_fx(missing: Option<&'static str>) -> Fx {
         }),
     )
     .unwrap();
-    let folder = repo.clone();
+    let folder = repo.to_path_buf();
     wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
     wf.set_project_config(Arc::new(|_| {
         Ok(json!({
@@ -958,8 +963,18 @@ fn real_run_fx(missing: Option<&'static str>) -> Fx {
             "confirmed_commands": [["cargo", "test"]],
         }))
     }));
+    wf.set_issue_tracker(issues);
+    wf
+}
+
+/// A project whose runs really implement, test and merge, then face the completion check.
+fn real_run_fx(missing: Option<&'static str>) -> (Fx, Arc<CompletionReview>) {
+    let (h, repo) = Harness::new().with_git();
+    let review = Arc::new(CompletionReview {
+        missing: Mutex::new(missing),
+    });
     let issues = RecordingIssues::new();
-    wf.set_issue_tracker(issues.clone());
+    let wf = open_real(&h, &repo, &review, issues.clone());
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     h.implementer.on(
@@ -968,17 +983,28 @@ fn real_run_fx(missing: Option<&'static str>) -> Fx {
     );
     // The new test fails first, then passes, then passes again after the merge.
     h.runner.outcomes(&[false, true, true]);
-    Fx {
-        h,
-        wf,
-        issues,
-        _repo: repo,
-    }
+    (
+        Fx {
+            h,
+            wf,
+            issues,
+            _repo: repo,
+        },
+        review,
+    )
+}
+
+fn closes(f: &Fx) -> usize {
+    f.issues
+        .updates()
+        .iter()
+        .filter(|u| u.change.state == Some(tamma_workflows::issues::IssueState::Closed))
+        .count()
 }
 
 #[test]
 fn an_issue_closes_when_its_finished_run_passes_the_completion_check() {
-    let f = real_run_fx(None);
+    let (f, _) = real_run_fx(None);
     f.issues.add(clear_issue("acme/app#60", &[]));
     let r = work(&f, &tamma(), "#60");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
@@ -1007,7 +1033,7 @@ fn an_issue_closes_when_its_finished_run_passes_the_completion_check() {
 
 #[test]
 fn an_issue_stays_open_when_the_completion_check_finds_work_left() {
-    let f = real_run_fx(Some("Show a message when saving fails"));
+    let (f, _) = real_run_fx(Some("Show a message when saving fails"));
     f.issues.add(clear_issue("acme/app#61", &[]));
     let r = work(&f, &tamma(), "#61");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
@@ -1025,4 +1051,279 @@ fn an_issue_stays_open_when_the_completion_check_finds_work_left() {
     f.wf.intake_tick().unwrap();
     assert!(f.wf.intake_completion_checked(&wf_id).is_err());
     assert_eq!(f.issues.issue("acme/app#61").unwrap().state, "open");
+}
+
+#[test]
+fn a_resumed_run_that_was_not_finished_closes_the_issue_exactly_once() {
+    let (f, review) = real_run_fx(Some("Show a message when saving fails"));
+    f.issues.add(clear_issue("acme/app#62", &[]));
+    let r = work(&f, &tamma(), "#62");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    assert_eq!(intake_state(&f, "#62"), "not_done");
+
+    // The person continues the run; this time everything asked for is done.
+    *review.missing.lock().unwrap() = None;
+    let status =
+        f.wf.workflow_resume(json!({"workflow_id": wf_id}), "local:test")
+            .unwrap();
+    assert_eq!(
+        status["completion_check"]["verdict"], "all_done",
+        "{status}"
+    );
+    assert_eq!(f.issues.issue("acme/app#62").unwrap().state, "closed");
+    assert_eq!(intake_state(&f, "#62"), "closed");
+    assert_eq!(closes(&f), 1);
+    // Each completion check posted under its own command id: the second is not a replay.
+    let checks: Vec<String> = f
+        .issues
+        .updates()
+        .iter()
+        .filter(|u| {
+            u.change
+                .comment
+                .as_deref()
+                .is_some_and(|c| c.contains("completion check"))
+        })
+        .map(|u| u.command_id.clone())
+        .collect();
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert_ne!(checks[0], checks[1]);
+    // Nothing is left for the tick, and nothing closes twice.
+    assert_eq!(f.wf.intake_tick().unwrap()["checked"], json!([]));
+    assert_eq!(closes(&f), 1);
+}
+
+#[test]
+fn a_resumed_failed_run_is_followed_again_and_closes_the_issue_once() {
+    let (f, _) = real_run_fx(None);
+    f.issues.add(clear_issue("acme/app#63", &[]));
+    let r = work(&f, &tamma(), "#63");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    // The run fails before doing anything; the tick reports it stopped.
+    set_run_status(&f, &wf_id, "failed");
+    f.wf.intake_tick().unwrap();
+    assert_eq!(intake_state(&f, "#63"), "stopped");
+    assert!(comments(&f)
+        .iter()
+        .any(|c| c.contains("stopped before it finished")));
+
+    let status =
+        f.wf.workflow_resume(json!({"workflow_id": wf_id}), "local:test")
+            .unwrap();
+    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(status["completion_check"]["verdict"], "all_done");
+    assert_eq!(f.issues.issue("acme/app#63").unwrap().state, "closed");
+    assert_eq!(intake_state(&f, "#63"), "closed");
+    assert_eq!(closes(&f), 1);
+}
+
+#[test]
+fn a_restart_during_a_resumed_run_still_closes_the_issue_once() {
+    let (f, review) = real_run_fx(Some("Show a message when saving fails"));
+    f.issues.add(clear_issue("acme/app#64", &[]));
+    let r = work(&f, &tamma(), "#64");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    *review.missing.lock().unwrap() = None;
+    // Resumed, then Tamma restarts before the run is driven again.
+    f.wf.workflow_resume(json!({"workflow_id": wf_id, "wait": false}), "local:test")
+        .unwrap();
+    assert_eq!(intake_state(&f, "#64"), "running");
+    let restarted = open_real(&f.h, &f._repo, &review, f.issues.clone());
+    restarted.intake_tick().unwrap();
+    assert_eq!(restarted.drive(&wf_id).unwrap(), "completed");
+    assert_eq!(f.issues.issue("acme/app#64").unwrap().state, "closed");
+    assert_eq!(intake_state(&f, "#64"), "closed");
+    restarted.intake_tick().unwrap();
+    assert_eq!(closes(&f), 1);
+}
+
+#[test]
+fn a_restart_right_after_the_verdict_catches_up_without_a_finished_note() {
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#65", &[]));
+    let r = work(&f, &tamma(), "#65");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    // The run completed and its verdict was committed, then Tamma stopped before acting on it.
+    set_run_status(&f, &wf_id, "completed");
+    record_check(&f, &wf_id, "all_done");
+    let restarted = f.h.open();
+    restarted.set_issue_tracker(f.issues.clone());
+    let tick = restarted.intake_tick().unwrap();
+    assert_eq!(tick["checked"][0]["closed"], true, "{tick}");
+    assert_eq!(tick["updated"], json!([]), "no separate finished note");
+    assert_eq!(f.issues.issue("acme/app#65").unwrap().state, "closed");
+    assert!(!comments(&f).iter().any(|c| c.contains("is finished")));
+    restarted.intake_tick().unwrap();
+    assert_eq!(closes(&f), 1);
+}
+
+/// The daemon's Linear tracker: reads work (from the offline cache), updates do not yet.
+#[derive(Debug)]
+struct LinearReadOnly(Arc<RecordingIssues>);
+
+impl tamma_workflows::issues::IssueTracker for LinearReadOnly {
+    fn read(
+        &self,
+        ctx: &tamma_workflows::issues::IssueContext,
+        issue: &tamma_workflows::issues::IssueRef,
+    ) -> Result<Issue, tamma_workflows::ports::PortError> {
+        self.0.read(ctx, issue)
+    }
+    fn update(
+        &self,
+        _: &tamma_workflows::issues::IssueContext,
+        _: &tamma_workflows::issues::IssueRef,
+        _: &tamma_workflows::issues::IssueChange,
+        _: &str,
+        _: bool,
+    ) -> Result<Value, tamma_workflows::ports::PortError> {
+        Err(tamma_workflows::ports::PortError::fatal(
+            "Updating Linear issues from Tamma is not available yet.",
+        ))
+    }
+    fn search(
+        &self,
+        ctx: &tamma_workflows::issues::IssueContext,
+        query: &tamma_workflows::issues::AlertQuery,
+    ) -> Result<Vec<AlertItem>, tamma_workflows::ports::PortError> {
+        self.0.search(ctx, query)
+    }
+}
+
+#[test]
+fn a_linear_issue_is_worked_on_end_to_end_and_left_for_you_to_close() {
+    let (f, review) = real_run_fx(None);
+    let issues = RecordingIssues::new();
+    issues.add(Issue {
+        tracker: Tracker::Linear,
+        ..clear_issue("ENG-12", &[])
+    });
+    let linear = Arc::new(LinearReadOnly(issues.clone()));
+    f.wf.set_issue_tracker(linear.clone());
+    let out =
+        f.wf.orc_project_chat_from(
+            json!({"text": "work on eng-12", "project_id": P, "command_id": "cmd-linear-12"}),
+            "local-uid:1",
+            None,
+            true,
+        )
+        .unwrap();
+    let wf_id = out["intake"]["result"]["workflow_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{out}"))
+        .to_owned();
+    // The verdict reached the chat; posting it on the Linear issue is not available yet.
+    assert!(chat(&f)
+        .iter()
+        .any(|m| m.starts_with("ENG-12:") && m.contains("could not post")));
+    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    let checked = f.h.events_of(tamma_workflows::completion::EVENT);
+    assert_eq!(checked.last().unwrap()["verdict"], "all_done");
+    // Done, but the issue could not be closed from Tamma: the close is left for you.
+    assert_eq!(issues.issue("ENG-12").unwrap().state, "open");
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM intakes WHERE project_id = ?1 AND issue = 'ENG-12'",
+            [P],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "done");
+    assert!(chat(&f).iter().any(
+        |m| m.contains("confirmed the work on ENG-12 is done") && m.contains("could not post")
+    ));
+    drop(review);
+}
+
+#[test]
+fn start_work_triggers_start_a_few_runs_at_a_time_and_queue_the_rest() {
+    let f = fx(100);
+    let woken = waker(&f);
+    for n in 71..76 {
+        f.issues
+            .add(clear_issue(&format!("acme/app#{n}"), &["tamma"]));
+    }
+    let w = f
+        .wf
+        .builtin_tool_call(
+            &person(),
+            "watch.alert",
+            json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
+        )
+        .unwrap();
+    assert_eq!(w["status"], "completed");
+    f.issues.push_search(vec![]);
+    f.wf.watch_tick().unwrap();
+    f.issues.push_search(
+        (71..76)
+            .map(|n| AlertItem {
+                key: format!("#{n}"),
+                updated_at: "t1".into(),
+                labels: vec!["tamma".into()],
+            })
+            .collect(),
+    );
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    run_wakes(&f, &woken);
+    // Two run at once in a project; the other three wait their turn.
+    assert_eq!(workflows(&f), 2);
+    let queued = || {
+        (71..76)
+            .filter(|n| intake_state(&f, &format!("#{n}")) == "queued")
+            .count()
+    };
+    assert_eq!(queued(), 3);
+    assert_eq!(
+        chat(&f)
+            .iter()
+            .filter(|m| m.contains("will start on it when earlier work finishes"))
+            .count(),
+        3
+    );
+    // Nothing more starts while both are still running.
+    f.wf.intake_tick().unwrap();
+    assert_eq!(workflows(&f), 2);
+
+    // One finishes: the oldest queued issue starts.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let first: String = conn
+        .query_row(
+            "SELECT workflow_id FROM workflows ORDER BY created_at, workflow_id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    set_run_status(&f, &first, "waiting");
+    let tick = f.wf.intake_tick().unwrap();
+    assert_eq!(tick["started"].as_array().unwrap().len(), 1, "{tick}");
+    assert_eq!(workflows(&f), 3);
+    assert_eq!(queued(), 2);
+
+    // Tamma also runs at most four at once across all projects.
+    conn.execute(
+        "UPDATE workflows SET status = 'running', project_id = 'proj-other'",
+        [],
+    )
+    .unwrap();
+    let running: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflows WHERE status = 'running'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(running, 3);
+    let tick = f.wf.intake_tick().unwrap();
+    assert_eq!(tick["started"].as_array().unwrap().len(), 1, "{tick}");
+    assert_eq!(queued(), 1);
+    // Four are running now, none in this project: the last one still waits.
+    let tick = f.wf.intake_tick().unwrap();
+    assert_eq!(tick["started"], json!([]), "{tick}");
+    assert_eq!(queued(), 1);
 }

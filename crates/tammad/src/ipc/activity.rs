@@ -1609,6 +1609,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                     format!("Work on {issue} could not start"),
                 ),
                 Some("stopped") => (ActivityCategory::Run, format!("Work on {issue} stopped")),
+                Some("queued") => (
+                    ActivityCategory::Run,
+                    format!("Work on {issue} will start when earlier work finishes"),
+                ),
                 _ => (ActivityCategory::Run, format!("Work on {issue} moved on")),
             };
             item(

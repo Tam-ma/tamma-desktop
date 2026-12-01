@@ -45,8 +45,6 @@ const MAX_WALK: usize = 20_000;
 const FILE_POLL_MS: i64 = 2 * 60_000;
 /// Shortest gap between two runs of a repeating wake-up.
 const WAKE_MIN_GAP_MS: i64 = 5 * 60_000;
-/// Upcoming runs checked for that gap.
-const WAKE_GAP_SAMPLES: usize = 64;
 /// Issue keys one alert firing names; the rest wait for the next poll.
 const MAX_FIRE_KEYS: usize = 10;
 /// Alert poll interval bounds (minutes).
@@ -234,22 +232,19 @@ struct Advance {
     finish: bool,
 }
 
-/// Refuses a repeating schedule that would run more often than every 5 minutes.
+/// Refuses a repeating schedule that would ever run more often than every 5 minutes (the
+/// exact shortest gap, not a sample of upcoming runs).
 fn check_wake_gap(cron: &Cron, off: time::UtcOffset, now_ms: i64) -> Result<i64> {
     let first = cron
         .next_after(now_ms, off)
         .ok_or_else(|| WorkflowError::invalid("that schedule never runs"))?;
-    let mut prev = first;
-    for _ in 0..WAKE_GAP_SAMPLES {
-        let Some(next) = cron.next_after(prev, off) else {
-            break;
-        };
-        if next - prev < WAKE_MIN_GAP_MS {
-            return Err(WorkflowError::invalid(
-                "a repeating wake-up may run at most once every 5 minutes",
-            ));
-        }
-        prev = next;
+    if cron
+        .min_gap_minutes(now_ms, off)
+        .is_some_and(|gap| gap * 60_000 < WAKE_MIN_GAP_MS)
+    {
+        return Err(WorkflowError::invalid(
+            "a repeating wake-up may run at most once every 5 minutes",
+        ));
     }
     Ok(first)
 }
