@@ -212,7 +212,9 @@ impl Workflows {
     pub fn open(cfg: WorkflowsConfig, sink: EventSink) -> Result<Self> {
         std::fs::create_dir_all(&cfg.dir)
             .map_err(|e| WorkflowError::internal(format!("creating workflow dir: {e}")))?;
-        let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"))?;
+        let now = rfc3339_ms(cfg.clock.now_ms());
+        let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
+        crate::orc::begin_boot(&conn)?;
         Ok(Workflows {
             conn: Mutex::new(conn),
             sink,

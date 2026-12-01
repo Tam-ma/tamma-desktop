@@ -24,7 +24,11 @@ export interface DecisionPointPolicyWire {
 export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
-  | { op: "routing_order_get"; role: string }
+  | { op: "routing_order_get"; role: string; project_id?: string }
+  // One project's own Tamma chat model (outranks the global order for that project only).
+  | { op: "project_tamma_model_set"; project_id: string; entries: SettingsEntry[]; expected_revision?: number }
+  | { op: "project_tamma_model_clear"; project_id: string }
+  | { op: "tamma_status"; project_id?: string }
   | { op: "routing_order_set"; orders: SettingsOrder[]; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision: number }
   | { op: "orc_chat"; project_id: string; text: string; command_id?: string }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string }

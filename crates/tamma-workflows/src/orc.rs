@@ -1,7 +1,21 @@
 //! D4-4 — the resident local orchestrator (`orc`).
 //!
-//! One durable actor per daemon (`orc_state.id = 1`) with a stable id that survives restarts
-//! (`boots` counts them). It owns three ordered channels in `orc_messages`:
+//! One durable actor **per project** (`orc_state.project_id`; design:
+//! `docs/design/ORCHESTRATOR-PER-PROJECT.md`). The schema-2 migration gives every project the
+//! workflow database already knew its own agent; a new project gets one the first time it needs
+//! it (a chat message, a steer mirror or an acceptance routing). Each keeps a stable id across
+//! restarts (`boots` counts them) and its own counters and `last_provider`. Nothing here runs a
+//! model at boot: an idle agent is a row.
+//!
+//! A project's agent acts as principal `orc:{project_id}:{orc_id}` ([`principal`]). History
+//! written by the schema-1 daemon-wide agent carries `orc:{orc_id}`; [`parse_principal`] reads
+//! both.
+//!
+//! Its model is the provider chain scoped to `{project, role: "orchestrator"}` when the user
+//! chose one for that project, else the global `orchestrator` chain: `HubChat` sends the
+//! project id with every turn and the hub picks the most specific chain.
+//!
+//! Each agent owns three ordered channels in `orc_messages` (filtered by `project_id`):
 //!
 //! * **chat** — user ↔ orc; each user message is one model turn through the [`ChatModel`]
 //!   port, and proposed tool calls run only through the governed gateway below;
@@ -71,40 +85,148 @@ pub(crate) fn record_message(conn: &Connection, m: &OrcMessage<'_>, now: &str) -
     Ok(id)
 }
 
-/// The orc's stable id (created on first use).
-pub(crate) fn ensure_orc(conn: &Connection, now: &str) -> Result<String> {
+/// The project used when a caller names none.
+pub(crate) const DEFAULT_PROJECT: &str = "default";
+
+/// Starts a daemon boot: bumps `meta.boot_seq`. Runs when the runtime opens, before any
+/// request or recovery, so every agent created or restored during this run sees the same
+/// boot number.
+pub(crate) fn begin_boot(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('boot_seq', '1')
+         ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn boot_seq(conn: &Connection) -> Result<i64> {
+    Ok(crate::db::meta(conn, "boot_seq")?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
+/// The stable id of `project_id`'s agent, creating it on first use. A new agent counts the
+/// current boot (`boots = 1`) so it reads the same as one restored by `orc_boot`.
+pub(crate) fn ensure_orc(conn: &Connection, project_id: &str, now: &str) -> Result<String> {
     if let Some(id) = conn
-        .query_row("SELECT orc_id FROM orc_state WHERE id = 1", [], |r| {
-            r.get::<_, String>(0)
-        })
+        .query_row(
+            "SELECT orc_id FROM orc_state WHERE project_id = ?1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
         .optional()?
     {
         return Ok(id);
     }
     let id = format!("orc-{}", new_id());
     conn.execute(
-        "INSERT INTO orc_state (id, orc_id, created_at, boots, turns, tokens, updated_at)
-         VALUES (1, ?1, ?2, 0, 0, 0, ?2)",
-        params![id, now],
+        "INSERT INTO orc_state
+            (project_id, orc_id, created_at, boots, turns, tokens, boot_seq, updated_at)
+         VALUES (?1, ?2, ?3, 1, 0, 0, ?4, ?3)",
+        params![project_id, id, now, boot_seq(conn)?],
     )?;
     Ok(id)
 }
 
-fn orc_row(conn: &Connection) -> Result<Value> {
-    Ok(conn.query_row(
-        "SELECT orc_id, created_at, boots, turns, tokens, last_provider FROM orc_state WHERE id = 1",
-        [],
-        |r| {
-            Ok(json!({
-                "orc_id": r.get::<_, String>(0)?,
-                "created_at": r.get::<_, String>(1)?,
-                "boots": r.get::<_, i64>(2)?,
-                "turns": r.get::<_, i64>(3)?,
-                "tokens": r.get::<_, i64>(4)?,
-                "last_provider": r.get::<_, Option<String>>(5)?,
-            }))
-        },
-    )?)
+/// The principal a project's agent acts as: `orc:{project_id}:{orc_id}`.
+pub fn principal(project_id: &str, orc_id: &str) -> String {
+    format!("orc:{project_id}:{orc_id}")
+}
+
+/// A parsed agent principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcPrincipal {
+    /// `None` for a schema-1 principal (`orc:{orc_id}`), written by the daemon-wide agent
+    /// that schema 2 assigned to the `default` project.
+    pub project_id: Option<String>,
+    pub orc_id: String,
+}
+
+/// Parses `orc:{project_id}:{orc_id}` and the schema-1 form `orc:{orc_id}`. Agent ids never
+/// contain `:`, so the last segment is always the agent id.
+pub fn parse_principal(principal: &str) -> Option<OrcPrincipal> {
+    let rest = principal.strip_prefix("orc:")?;
+    let (project_id, orc_id) = match rest.rsplit_once(':') {
+        Some((project, orc)) if !project.is_empty() => (Some(project.to_owned()), orc),
+        Some(_) => return None,
+        None => (None, rest),
+    };
+    if orc_id.is_empty() {
+        return None;
+    }
+    Some(OrcPrincipal {
+        project_id,
+        orc_id: orc_id.to_owned(),
+    })
+}
+
+fn row_json(project_id: &str, r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "project_id": project_id,
+        "orc_id": r.get::<_, String>(0)?,
+        "created_at": r.get::<_, String>(1)?,
+        "boots": r.get::<_, i64>(2)?,
+        "turns": r.get::<_, i64>(3)?,
+        "tokens": r.get::<_, i64>(4)?,
+        "last_provider": r.get::<_, Option<String>>(5)?,
+    }))
+}
+
+/// `project_id`'s agent, or `None` before its first use.
+fn orc_row(conn: &Connection, project_id: &str) -> Result<Option<Value>> {
+    Ok(conn
+        .query_row(
+            "SELECT orc_id, created_at, boots, turns, tokens, last_provider
+             FROM orc_state WHERE project_id = ?1",
+            [project_id],
+            |r| row_json(project_id, r),
+        )
+        .optional()?)
+}
+
+/// Every project that has an agent, by project id.
+fn orc_projects(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT project_id FROM orc_state ORDER BY project_id")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// One project's agent with its project-scoped work counts. A project without an agent yet
+/// reports zero counters and `orc_id: null`.
+fn project_status(conn: &Connection, project_id: &str) -> Result<Value> {
+    let mut row = orc_row(conn, project_id)?.unwrap_or_else(|| {
+        json!({
+            "project_id": project_id, "orc_id": Value::Null, "created_at": Value::Null,
+            "boots": 0, "turns": 0, "tokens": 0, "last_provider": Value::Null,
+        })
+    });
+    let count = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [project_id], |r| r.get(0))?) };
+    row["pending_tasks"] = json!(count(
+        "SELECT COUNT(*) FROM tasks WHERE state = 'pending' AND project_id = ?1"
+    )?);
+    row["open_acceptance_gates"] = json!(count(
+        "SELECT COUNT(*) FROM bookmarks WHERE gate = 'accept' AND closed_at IS NULL
+         AND COALESCE(json_extract(request, '$.project_id'), 'default') = ?1"
+    )?);
+    row["running_workflows"] = json!(count(
+        "SELECT COUNT(*) FROM workflows WHERE status IN ('running', 'waiting') AND project_id = ?1"
+    )?);
+    let mut channels = serde_json::Map::new();
+    let mut stmt = conn.prepare(
+        "SELECT channel, COUNT(*) FROM orc_messages WHERE project_id = ?1
+         GROUP BY channel ORDER BY channel",
+    )?;
+    for r in stmt.query_map([project_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (c, n) = r?;
+        channels.insert(c, json!(n));
+    }
+    row["channels"] = Value::Object(channels);
+    Ok(row)
 }
 
 /// `(name, governing action key, kind, description)`.
@@ -180,6 +302,13 @@ struct ChatParams {
     project_id: Option<String>,
     #[serde(default)]
     command_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusParams {
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,67 +473,99 @@ fn suggested_checks(folder: &Path) -> Vec<String> {
 }
 
 impl Workflows {
-    /// Restart hook: restores the resident orc (same id), counting the boot.
+    /// Restart hook: restores every project's agent (same ids), counting the boot. Creates
+    /// none: a project gets its agent on first use, and nothing here calls a model.
     pub(crate) fn orc_boot(&self) -> Result<Value> {
         let now = self.now();
         self.tx(|tx| {
-            let orc_id = ensure_orc(tx, &now)?;
+            let boot = boot_seq(tx)?;
+            let waking: Vec<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT project_id FROM orc_state WHERE boot_seq < ?1")?;
+                let rows = stmt
+                    .query_map([boot], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                rows
+            };
             tx.execute(
-                "UPDATE orc_state SET boots = boots + 1, updated_at = ?1 WHERE id = 1",
-                [&now],
+                "UPDATE orc_state SET boots = boots + 1, boot_seq = ?1, updated_at = ?2
+                 WHERE boot_seq < ?1",
+                params![boot, now],
             )?;
-            let row = orc_row(tx)?;
-            // Like the other startup reconcilers, a boot with nothing to restore appends
-            // nothing; once the orc has context, every restart is a recorded fact.
-            let messages: i64 =
-                tx.query_row("SELECT COUNT(*) FROM orc_messages", [], |r| r.get(0))?;
-            if messages > 0 {
-                ev(
-                    "ORC.AGENT.RESTORED",
-                    json!({
-                        "orcId": orc_id,
-                        "boots": row["boots"],
-                        "turns": row["turns"],
-                        "messages": messages,
-                        "status": "resident",
-                    }),
-                )
-                .tag("orcId", &orc_id)
-                .emit(tx)?;
+            // Once, after the schema-2 migration: record the daemon-wide agent's id and totals,
+            // which belong to no single project.
+            if let Some(legacy) = crate::db::meta(tx, "orc_singleton_migrated")? {
+                let payload: Value = serde_json::from_str(&legacy).unwrap_or(Value::Null);
+                ev("ORC.MIGRATION.COMPLETED", payload).emit(tx)?;
+                tx.execute("DELETE FROM meta WHERE key = 'orc_singleton_migrated'", [])?;
             }
-            Ok(row)
+            let mut restored = Vec::new();
+            for project in orc_projects(tx)? {
+                let Some(row) = orc_row(tx, &project)? else {
+                    continue;
+                };
+                if !waking.contains(&project) {
+                    // Already resident in this boot (first used before recovery ran).
+                    restored.push(row);
+                    continue;
+                }
+                // Like the other startup reconcilers, a boot with nothing to restore appends
+                // nothing; once an agent has context, every restart is a recorded fact.
+                let messages: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM orc_messages WHERE project_id = ?1",
+                    [&project],
+                    |r| r.get(0),
+                )?;
+                if messages > 0 {
+                    let orc_id = row["orc_id"].as_str().unwrap_or_default().to_owned();
+                    ev(
+                        "ORC.PROJECT.RESTORED",
+                        json!({
+                            "orcId": orc_id,
+                            "projectId": project,
+                            "boots": row["boots"],
+                            "turns": row["turns"],
+                            "messages": messages,
+                            "status": "resident",
+                        }),
+                    )
+                    .tag("orcId", &orc_id)
+                    .tag("projectId", &project)
+                    .emit(tx)?;
+                }
+                restored.push(row);
+            }
+            Ok(json!({"agents": restored}))
         })
     }
 
-    /// `orc.status`.
-    pub fn orc_status(&self) -> Result<Value> {
-        let now = self.now();
-        self.tx(|tx| {
-            ensure_orc(tx, &now)?;
-            let mut row = orc_row(tx)?;
-            let count = |sql: &str| -> Result<i64> { Ok(tx.query_row(sql, [], |r| r.get(0))?) };
-            row["pending_tasks"] =
-                json!(count("SELECT COUNT(*) FROM tasks WHERE state = 'pending'")?);
-            row["open_acceptance_gates"] = json!(count(
-                "SELECT COUNT(*) FROM bookmarks WHERE gate = 'accept' AND closed_at IS NULL"
-            )?);
-            row["running_workflows"] = json!(count(
-                "SELECT COUNT(*) FROM workflows WHERE status IN ('running', 'waiting')"
-            )?);
-            let mut channels = serde_json::Map::new();
-            let mut stmt = tx.prepare(
-                "SELECT channel, COUNT(*) FROM orc_messages GROUP BY channel ORDER BY channel",
-            )?;
-            for r in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-                let (c, n) = r?;
-                channels.insert(c, json!(n));
+    /// `orc.status`: with `project_id`, that project's agent; without, every project that
+    /// has one. Read-only: asking about a project never creates its agent.
+    pub fn orc_status(&self, raw: Value) -> Result<Value> {
+        let p: StatusParams = if raw.is_null() {
+            StatusParams::default()
+        } else {
+            parse(raw)?
+        };
+        let chat_model = format!("{:?}", self.cfg.ports.chat)
+            .split([' ', '{', '('])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        self.read(|c| match &p.project_id {
+            Some(project) => {
+                stable_id("project_id", project)?;
+                let mut row = project_status(c, project)?;
+                row["chat_model"] = json!(chat_model);
+                Ok(row)
             }
-            row["channels"] = Value::Object(channels);
-            row["chat_model"] = json!(format!("{:?}", self.cfg.ports.chat)
-                .split([' ', '{', '('])
-                .next()
-                .unwrap_or_default());
-            Ok(row)
+            None => {
+                let projects = orc_projects(c)?
+                    .iter()
+                    .map(|project| project_status(c, project))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({"projects": projects, "chat_model": chat_model}))
+            }
         })
     }
 
@@ -439,7 +600,11 @@ impl Workflows {
         let p: SteerParams = parse(raw)?;
         stable_id("sub_thread_id", &p.sub_thread_id)?;
         let text = bounded_text(&p.text)?;
-        let project = p.project_id.clone().unwrap_or_else(|| "default".into());
+        let project = p
+            .project_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROJECT.into());
+        stable_id("project_id", &project)?;
         let now = self.now();
         self.tx(|tx| {
             let receipt = match &p.command_id {
@@ -452,7 +617,7 @@ impl Workflows {
             if let Some((_, (_, Some(previous)))) = &receipt {
                 return Ok(previous.clone());
             }
-            let orc_id = ensure_orc(tx, &now)?;
+            let orc_id = ensure_orc(tx, &project, &now)?;
             let message_id = record_message(
                 tx,
                 &OrcMessage {
@@ -484,7 +649,7 @@ impl Workflows {
             .tag("projectId", &project)
             .tag("orcId", &orc_id)
             .emit(tx)?;
-            let row = orc_row(tx)?;
+            let row = orc_row(tx, &project)?;
             let response = json!({
                 "message_id": message_id,
                 "mirrored": true,
@@ -694,7 +859,7 @@ impl Workflows {
         let Some((name, action, _, _)) = TOOLS.iter().find(|(n, ..)| *n == call.tool) else {
             return json!({"tool": call.tool, "status": "denied", "reason": "not in the orchestrator toolset"});
         };
-        let principal = format!("orc:{orc_id}");
+        let principal = principal(project, orc_id);
         let decision = match action {
             Some(action) => match self.read(|c| crate::policy::decide(c, action)) {
                 Ok(r) => r.decision,
@@ -862,7 +1027,10 @@ impl Workflows {
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
         let text = bounded_text(p.text.trim())?;
-        let project = p.project_id.clone().unwrap_or_else(|| "default".into());
+        let project = p
+            .project_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROJECT.into());
         stable_id("project_id", &project)?;
         let root = match root {
             Some(root) => Some(root),
@@ -889,7 +1057,7 @@ impl Workflows {
                 if recorded { return Err(WorkflowError::conflict("This message has already been submitted.")); }
             }
             identity_check?;
-            let orc_id = ensure_orc(tx, &now)?;
+            let orc_id = ensure_orc(tx, &project, &now)?;
             let id = record_message(
                 tx,
                 &OrcMessage {
@@ -1040,8 +1208,9 @@ impl Workflows {
         self.tx(|tx| {
             tx.execute(
                 "UPDATE orc_state SET turns = turns + 1, tokens = tokens + ?1,
-                    last_provider = COALESCE(?2, last_provider), updated_at = ?3 WHERE id = 1",
-                params![i64::try_from(tokens).unwrap_or(i64::MAX), provider, now],
+                    last_provider = COALESCE(?2, last_provider), updated_at = ?3
+                 WHERE project_id = ?4",
+                params![i64::try_from(tokens).unwrap_or(i64::MAX), provider, now, project],
             )?;
             let reply_id = if !reply_text.trim().is_empty() || failure.is_some() || !emitted_step_text {
                 let id = record_message(tx, &OrcMessage {
@@ -1061,7 +1230,7 @@ impl Workflows {
             } else {
                 new_id()
             };
-            let row = orc_row(tx)?;
+            let row = orc_row(tx, &project)?;
             let response = json!({
                 "message_id": message_id,
                 "reply_id": reply_id,

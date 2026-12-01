@@ -440,6 +440,15 @@ pub struct ChainSetSpec {
     pub expected_revision: Option<u64>,
 }
 
+/// `provider.routing.chain.remove` params.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainRemoveSpec {
+    pub chain_id: String,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
 /// `provider.quota.redeem` params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2325,6 +2334,29 @@ impl ProviderHub {
             json!({"chainId": id, "revision": revision, "chain": inner.state.chains.chains.get(id), "tiers": inner.state.chains.tiers}),
         )).collect());
         Ok(json!({"revision": revision, "chain": chain, "tiers": inner.state.chains.tiers}))
+    }
+
+    /// `provider.routing.chain.remove`: drops one chain (e.g. a project's own Tamma model, so
+    /// the project follows the global choice again).
+    pub fn remove_chain(&self, spec: ChainRemoveSpec) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let mut updated = inner.state.chains.clone();
+        let removed = updated.remove(&spec.chain_id, spec.expected_revision)?;
+        if !removed {
+            return Ok(json!({"revision": updated.revision, "removed": false}));
+        }
+        let revision = updated.revision;
+        let previous = std::mem::replace(&mut inner.state.chains, updated);
+        if let Err(error) = self.save(inner) {
+            inner.state.chains = previous;
+            return Err(error);
+        }
+        self.emit(vec![ProviderEvent::new(
+            ev::CHAIN_UPDATED,
+            json!({"chainId": spec.chain_id, "revision": revision, "chain": Value::Null, "tiers": inner.state.chains.tiers}),
+        )]);
+        Ok(json!({"revision": revision, "removed": true}))
     }
 
     // This chain is ephemeral. Probe without holding the hub lock, then run the same

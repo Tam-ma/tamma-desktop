@@ -324,6 +324,26 @@ impl ChainConfig {
         Ok(self.revision)
     }
 
+    /// Removes one chain under CAS. Removing an unknown id is a no-op that does not bump the
+    /// revision (so a retried reset is harmless). Routing falls back to the next most
+    /// specific chain on the next selection.
+    pub fn remove(&mut self, id: &str, expected_revision: Option<u64>) -> Result<bool, HubError> {
+        if let Some(r) = expected_revision {
+            if r != self.revision {
+                return Err(HubError::conflict(format!(
+                    "stale chain configuration: revision is {}, not {r}",
+                    self.revision
+                ))
+                .with_data(serde_json::json!({"current_revision": self.revision})));
+            }
+        }
+        if self.chains.remove(id).is_none() {
+            return Ok(false);
+        }
+        self.revision += 1;
+        Ok(true)
+    }
+
     /// The most specific chain matching `req` (ties broken by chain id).
     pub fn resolve(&self, req: &RoutingRequest) -> Option<&ProviderChain> {
         self.chains
@@ -742,6 +762,46 @@ mod tests {
                 &r
             )
             .is_err());
+    }
+
+    #[test]
+    fn removing_a_project_chain_falls_back_to_the_role_chain() {
+        let r = reg();
+        let mut cfg = ChainConfig::default();
+        let role = ChainScope {
+            role: Some("orchestrator".into()),
+            ..ChainScope::default()
+        };
+        let proj = ChainScope {
+            project: Some("shop".into()),
+            ..role.clone()
+        };
+        cfg.upsert(
+            chain("global", role, vec![entry("codex-work", "gpt")]),
+            None,
+            None,
+            &r,
+        )
+        .unwrap();
+        cfg.upsert(
+            chain("shop", proj, vec![entry("claude-work", "opus")]),
+            None,
+            None,
+            &r,
+        )
+        .unwrap();
+        let req = RoutingRequest {
+            project: Some("shop".into()),
+            role: Some("orchestrator".into()),
+            ..RoutingRequest::default()
+        };
+        assert_eq!(cfg.resolve(&req).unwrap().id, "shop");
+        assert!(cfg.remove("shop", Some(1)).is_err(), "stale revision");
+        assert!(cfg.remove("shop", Some(2)).unwrap());
+        assert_eq!(cfg.revision, 3);
+        assert_eq!(cfg.resolve(&req).unwrap().id, "global");
+        assert!(!cfg.remove("shop", None).unwrap(), "retry is a no-op");
+        assert_eq!(cfg.revision, 3);
     }
 
     #[test]

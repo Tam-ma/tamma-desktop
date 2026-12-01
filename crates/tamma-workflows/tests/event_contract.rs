@@ -43,6 +43,17 @@ fn has_null(v: &Value) -> bool {
 
 /// Drives every producer at least once.
 fn exercise(h: &Harness, repo: &std::path::Path) {
+    // Start from a schema-1 file (daemon-wide agent, no history) so the per-project migration
+    // event is produced too.
+    let dir = h.base.join("state").join("workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    rusqlite::Connection::open(dir.join("workflows.sqlite"))
+        .unwrap()
+        .execute_batch(&format!(
+            "{}\nDELETE FROM orc_messages; DELETE FROM schedules;",
+            include_str!("fixtures/workflows-schema1.sql")
+        ))
+        .unwrap();
     let wf = h.open();
     wf.recover().unwrap();
     let repo_s = repo.to_string_lossy().to_string();

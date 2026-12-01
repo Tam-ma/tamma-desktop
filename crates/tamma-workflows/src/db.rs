@@ -10,8 +10,9 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::error::Result;
 
-/// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 1;
+/// The latest schema version. Each version has one ordered migration in [`open`]; a file
+/// stamped with a newer version is refused rather than misread.
+pub const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -257,9 +258,184 @@ CREATE TABLE IF NOT EXISTS occurrences (
 CREATE INDEX IF NOT EXISTS occurrences_schedule ON occurrences(schedule_id, scheduled_for_ms);
 ";
 
+/// Schema 2 (design: `docs/design/ORCHESTRATOR-PER-PROJECT.md` §8.1, §8.2, §12.2): one Tamma
+/// agent (orchestrator) per project.
+///
+/// `orc_state` is rebuilt keyed by `project_id` and swapped in under its canonical name. Every
+/// project the workflow database already knows (workflows, tasks, schedules, mailbox) gets a
+/// fresh agent id with zero counters; the schema-1 singleton's id and totals cannot be
+/// attributed to any one project honestly, so they go to `meta.orc_singleton_migrated` and
+/// `ORC.MIGRATION.COMPLETED` (emitted by the next boot), not into a project's counters.
+/// Projects known only elsewhere get their agent lazily on first use.
+///
+/// The mailbox keeps every row, id and sequence and gains the nullable columns later steps
+/// use (`principal`, `work_id`, `dedupe_key`) with their project-scoped indexes.
+///
+/// Every step is idempotent and checks the file's shape, not just its version stamp: a
+/// schema-1 daemon (0.1.11) opening a schema-2 file re-stamps `schema_version = 1`, so a
+/// later upgrade must recognise work already done instead of failing on it.
+const MIGRATION_2_STATE: &str = r"
+CREATE TABLE orc_state_v2 (
+    project_id TEXT PRIMARY KEY,
+    orc_id TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    boots INTEGER NOT NULL DEFAULT 0,
+    turns INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    last_provider TEXT,
+    last_model TEXT,
+    -- The daemon boot (`meta.boot_seq`) this agent was last resident in: `boots` counts
+    -- distinct boots, so an agent first used while recovery is still running is counted once.
+    boot_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+";
+
+const MIGRATION_2_MAILBOX_INDEXES: &str = r"
+CREATE UNIQUE INDEX IF NOT EXISTS orc_messages_dedupe ON orc_messages(project_id, channel, dedupe_key);
+CREATE INDEX IF NOT EXISTS orc_messages_channel ON orc_messages(project_id, channel, seq);
+CREATE INDEX IF NOT EXISTS orc_messages_work ON orc_messages(project_id, work_id, seq);
+CREATE INDEX IF NOT EXISTS orc_messages_state ON orc_messages(project_id, state, created_at);
+";
+
+/// Whether `table` has `column`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let names = stmt
+        .query_map([table], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names.iter().any(|n| n == column))
+}
+
+/// Projects the schema-1 database knows about.
+const KNOWN_PROJECTS: &str = r"
+SELECT project_id FROM workflows
+UNION SELECT project_id FROM tasks
+UNION SELECT project_id FROM schedules
+UNION SELECT project_id FROM orc_messages
+ORDER BY 1
+";
+
+fn migrate_2(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
+    for column in ["principal", "work_id", "dedupe_key"] {
+        if !has_column(tx, "orc_messages", column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE orc_messages ADD COLUMN {column} TEXT"
+            ))?;
+        }
+    }
+    tx.execute_batch(MIGRATION_2_MAILBOX_INDEXES)?;
+    if !has_column(tx, "orc_state", "project_id")? {
+        split_orc_state(tx, now)?;
+    }
+    Ok(())
+}
+
+/// Replaces the schema-1 singleton with one row per known project (see [`MIGRATION_2_STATE`]).
+fn split_orc_state(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    tx.execute_batch(MIGRATION_2_STATE)?;
+    let projects: Vec<String> = {
+        let mut stmt = tx.prepare(KNOWN_PROJECTS)?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for project in &projects {
+        tx.execute(
+            "INSERT INTO orc_state_v2 (project_id, orc_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)",
+            rusqlite::params![project, format!("orc-{}", crate::service::new_id()), now],
+        )?;
+    }
+    let legacy = tx
+        .query_row(
+            "SELECT orc_id, created_at, boots, turns, tokens, last_provider
+             FROM orc_state WHERE id = 1",
+            [],
+            |r| {
+                Ok(serde_json::json!({
+                    "legacyOrcId": r.get::<_, String>(0)?,
+                    "createdAt": r.get::<_, String>(1)?,
+                    "boots": r.get::<_, i64>(2)?,
+                    "turns": r.get::<_, i64>(3)?,
+                    "tokens": r.get::<_, i64>(4)?,
+                    "lastProvider": r.get::<_, Option<String>>(5)?,
+                }))
+            },
+        )
+        .optional()?;
+    if let Some(mut legacy) = legacy {
+        legacy["projects"] = serde_json::json!(projects);
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('orc_singleton_migrated', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [legacy.to_string()],
+        )?;
+    }
+    // Verify before the swap: one agent per known project, unique ids.
+    let (rows, ids): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COUNT(DISTINCT orc_id) FROM orc_state_v2",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let expected = i64::try_from(projects.len()).unwrap_or(i64::MAX);
+    if rows != expected || ids != expected {
+        return Err(crate::error::WorkflowError::internal(
+            "per-project Tamma migration failed verification",
+        ));
+    }
+    tx.execute_batch("DROP TABLE orc_state; ALTER TABLE orc_state_v2 RENAME TO orc_state;")?;
+    Ok(())
+}
+
+fn set_version(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [version.to_string()],
+    )?;
+    Ok(())
+}
+
+/// The stored schema version (0 for a new file).
+fn stored_version(conn: &Connection) -> Result<i64> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(0);
+    }
+    Ok(meta(conn, "schema_version")?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
+/// One ordered migration to the schema version it is listed with.
+type Migration = fn(&rusqlite::Transaction<'_>, &str) -> Result<()>;
+
+/// Schema 1 grew additively without a version bump, so a version-1 file may still miss later
+/// schema-1 tables; re-applying it is idempotent (`IF NOT EXISTS` throughout).
+fn migrate_1(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    Ok(tx.execute_batch(MIGRATION_1)?)
+}
+
+const MIGRATIONS: &[(i64, Migration)] = &[(1, migrate_1), (2, migrate_2)];
+
 /// Opens (creating if needed) and migrates the database.
-pub fn open(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
+///
+/// Before the first migration of an existing file, a one-time WAL-safe copy is written next
+/// to it as `<file>.bak-<from version>` (`VACUUM INTO`; never overwritten, so a later
+/// re-upgrade keeps the original). Each migration then runs in its own `BEGIN IMMEDIATE`
+/// transaction that reads the stored version, applies the step only if still needed and
+/// stamps the new version, so concurrent openers and crashes leave the file at the last
+/// completed version. Migrations are idempotent against a file whose stamp an older daemon
+/// rolled back. `now` stamps rows a migration creates.
+pub fn open(path: &Path, now: &str) -> Result<Connection> {
+    let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -269,13 +445,48 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.execute_batch(MIGRATION_1)?;
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        [SCHEMA_VERSION.to_string()],
-    )?;
+    let version = stored_version(&conn)?;
+    refuse_newer(version)?;
+    if (1..SCHEMA_VERSION).contains(&version) {
+        backup_once(&conn, path, version)?;
+    }
+    for (target, migrate) in MIGRATIONS {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = stored_version(&tx)?;
+        refuse_newer(current)?;
+        // Schema 1 is re-applied while the stamp is still 1 (see `migrate_1`).
+        if current < *target || (*target == 1 && current == 1) {
+            migrate(&tx, now)?;
+            set_version(&tx, *target)?;
+        }
+        tx.commit()?;
+    }
     Ok(conn)
+}
+
+fn refuse_newer(version: i64) -> Result<()> {
+    if version > SCHEMA_VERSION {
+        return Err(crate::error::WorkflowError::internal(format!(
+            "the workflow database is from a newer Tamma (schema {version}; this build reads up to {SCHEMA_VERSION})"
+        )));
+    }
+    Ok(())
+}
+
+/// The one-time backup taken before migrating a file stamped `from`.
+pub fn backup_path(path: &Path, from: i64) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".bak-{from}"));
+    path.with_file_name(name)
+}
+
+fn backup_once(conn: &Connection, path: &Path, from: i64) -> Result<()> {
+    let backup = backup_path(path, from);
+    if backup.exists() {
+        return Ok(());
+    }
+    conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+    Ok(())
 }
 
 /// Reads one `meta` value.

@@ -40,7 +40,7 @@ import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
-import { arr, b, n, obj, s, sOrNull, type DaemonOp } from "../ipc/daemon-ops";
+import { arr, b, n, obj, s, sOrNull, type DaemonOp, type SettingsEntry } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import {
@@ -274,9 +274,39 @@ export class DaemonStore {
 
   selectProject(projectId: string): void {
     if (this.state.projects.some((p) => p.id === projectId)) {
+      const changed = this.state.activeProjectId !== projectId;
       this.state.activeProjectId = projectId;
       this.markAgentMessagesRead(projectId);
+      // Each project can chat with its own model, so the composer's label follows it.
+      if (changed && this.isLive) void this.loadChatProvider().catch(() => {});
     }
+  }
+
+  /** The project's own Tamma model, or null when it follows the global order. */
+  async projectTammaModel(projectId: string): Promise<SettingsEntry | null> {
+    const raw = obj(await this.call({ op: "routing_order_get", role: "orchestrator", project_id: projectId }));
+    const chain = obj(raw["chain"]);
+    if (obj(chain["scope"])["project"] !== projectId) return null;
+    const first = obj(arr(chain["entries"])[0]);
+    const id = sOrNull(first["instance_id"]);
+    return id ? { instance_id: id, model: s(first["model"]) } : null;
+  }
+
+  /**
+   * Choose the project's own Tamma model (null = follow the global order). The chosen
+   * model goes first; the global order follows it so running out still falls back.
+   */
+  async setProjectTammaModel(projectId: string, choice: SettingsEntry | null): Promise<void> {
+    if (!choice) {
+      await this.call({ op: "project_tamma_model_clear", project_id: projectId });
+    } else {
+      const global = obj(obj(await this.call({ op: "routing_order_get", role: "orchestrator" }))["chain"]);
+      const rest = arr(global["entries"]).map(obj)
+        .map((e) => ({ instance_id: s(e["instance_id"]), model: s(e["model"]) }))
+        .filter((e) => e.instance_id && !(e.instance_id === choice.instance_id && e.model === choice.model));
+      await this.call({ op: "project_tamma_model_set", project_id: projectId, entries: [choice, ...rest].slice(0, 64) });
+    }
+    if (projectId === this.chatProjectId) void this.loadChatProvider().catch(() => {});
   }
 
   markAgentMessagesRead(threadId: string): void {
@@ -790,7 +820,7 @@ export class DaemonStore {
   async loadChatProvider(): Promise<string | null> {
     const [accountsRaw, orderRaw] = await Promise.all([
       this.call({ op: "provider_account_list" }).catch(() => null),
-      this.call({ op: "routing_order_get", role: "orchestrator" }).catch(() => null),
+      this.call({ op: "routing_order_get", role: "orchestrator", ...(this.chatProjectId ? { project_id: this.chatProjectId } : {}) }).catch(() => null),
     ]);
     const accounts = arr(obj(accountsRaw)["accounts"]).map(obj);
     const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
