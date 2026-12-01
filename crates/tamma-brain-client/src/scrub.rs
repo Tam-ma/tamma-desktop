@@ -9,10 +9,14 @@
 //!   carries this computer's user name.
 //!
 //! Home folders are recognised in two ways, and where both match the longest match wins:
-//! 1. this computer's own home folder (`USERPROFILE` and `HOME`) is replaced everywhere it
-//!    appears, with no other condition: matched exactly but ignoring case (Unicode-aware) and,
-//!    for Windows, slash style, `%3A` for the colon and Git Bash or WSL spelling, so it goes
-//!    inside `file:` addresses, after `\\?\` or `\\.\` and even inside a longer word;
+//! 1. this computer's own home folder (`USERPROFILE` and `HOME`) is replaced wherever it
+//!    appears (inside a web address, after any prefix, even inside a longer word), ignoring
+//!    case (Unicode-aware), with every separator spelling (`\`, `\\`, `\\\\`, `/`, `\/`, `%5C`,
+//!    `%2F`), `%3A` for a drive colon, Git Bash, WSL and admin-share (`\\host\c$\...`) routes to a
+//!    drive, `\\?\UNC\` and `//` forms of a UNC home, and each character as typed,
+//!    percent-encoded, JSON-escaped (`\u00e9`), shell-escaped (`\ `, `\'`) or quoted (`'\''`,
+//!    `''`). Only a match followed by a letter or digit is skipped: that is another user's longer
+//!    name, caught by the next rule when it is in a usual location;
 //! 2. the usual home locations of any other user: macOS `/Users/<name>`, Linux `/home/<name>`,
 //!    and Windows homes in any case and with `\`, `\\` or `/` separators: `C:\Users\<name>` (also
 //!    `C%3A`), Git Bash `/c/Users/<name>`, WSL `/mnt/c/Users/<name>` and UNC shares
@@ -26,9 +30,9 @@
 //!
 //! A Windows name may hold almost any character, so it runs to the next separator, a character
 //! Windows forbids in names, `;`, a line break, the start of a second path or the end of the
-//! text (at most 255 characters). After a quote it ends at the closing quote (unless a separator
-//! follows, which shows the quote was inside the name), and after a bracket at the matching
-//! closer. A bare name that ends the path may take ordinary words after it with it: privacy wins
+//! text (at most 255 characters). After a quote it ends at the closing quote, unless a separator
+//! and an unmatched closing quote follow on the line, which shows the quote was inside the name;
+//! after a bracket it ends at the matching closer. A bare name that ends the path may take ordinary words after it with it: privacy wins
 //! over exact wording.
 //!
 //! [`split_request`] scrubs a whole request before cutting it into title and summary, so nothing
@@ -161,8 +165,8 @@ fn breaks_line(c: Option<char>) -> bool {
 /// Where a path may start at byte `at`: `None` inside a word, a longer path or a web address
 /// (`https://...`); otherwise what opened it. A path starts at the start of the text and after
 /// any character but a letter, a digit, `.`, `/`, `\` or `://`; after `-` or `+` only at the
-/// start of a line (a diff), and after `_` or `~` only at the start of a line or after a space
-/// (Markdown). [`PATH_PREFIXES`] are looked through, and so is `file:` before `//server/...`.
+/// start of a line (a diff), and after a run of `_` or `~` only at the start of a line or after a
+/// space (Markdown). [`PATH_PREFIXES`] are looked through, and so is `file:` before `//server/...`.
 /// The loop is bounded, never recursive.
 fn path_context(text: &str, mut at: usize) -> Option<Opening> {
     let mut strict = false;
@@ -185,14 +189,14 @@ fn path_context(text: &str, mut at: usize) -> Option<Opening> {
                 continue;
             }
             '-' | '+' if breaks_line(prev) => Some(Opening::after(c, strict)),
-            '_' | '~' if breaks_line(prev) || prev.is_some_and(char::is_whitespace) => {
-                Some(Opening::after(c, strict))
+            '_' | '~' => {
+                // Markdown emphasis or strike-through: a run (`_`, `__`, `~~`) after a space or
+                // at the start of a line.
+                let prev = before.trim_end_matches(c).chars().next_back();
+                (breaks_line(prev) || prev.is_some_and(char::is_whitespace))
+                    .then(|| Opening::after(c, strict))
             }
-            c if c.is_alphanumeric()
-                || matches!(c, ':' | '.' | '/' | '\\' | '-' | '+' | '_' | '~') =>
-            {
-                None
-            }
+            c if c.is_alphanumeric() || matches!(c, ':' | '.' | '/' | '\\' | '-' | '+') => None,
             c => Some(Opening::after(c, strict)),
         };
     }
@@ -263,7 +267,11 @@ fn windows_name_len(s: &str, open: Opening) -> usize {
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if matches!(c, '\\' | '/') {
-            return trim_windows_name(s, i);
+            let end = match (quote, quote_close) {
+                (Some(q), Some(at)) if !quote_inside_name(s, at, q) => at,
+                _ => i,
+            };
+            return trim_windows_name(s, end);
         }
         if count >= MAX_NAME_CHARS
             || c.is_control()
@@ -298,6 +306,51 @@ fn windows_name_len(s: &str, open: Opening) -> usize {
         end = i + c.len_utf8();
     }
     trim_windows_name(s, quote_close.unwrap_or(end))
+}
+
+/// Whether the closing-quote candidate at byte `at` of `s` is part of the name, as in
+/// `'C:\Users\James' Office\proj'`: later on the same line (within 1024 characters) an unmatched
+/// closing quote is left. Runs of the quote (`~~`, `__`) count once, and quotes between two
+/// letters or digits (`don't`, `O''Brien`) are apostrophes, not quotes. Otherwise the quote closes
+/// the path, as in `` `C:\Users\alice` and the bug is in src/main.rs ``.
+fn quote_inside_name(s: &str, at: usize, close: char) -> bool {
+    let openers: &[char] = match close {
+        '\u{201D}' => &['\u{201C}', '\u{201E}'],
+        '\u{2019}' => &['\u{2018}', '\u{201A}'],
+        '\u{203A}' => &['\u{2039}'],
+        _ => &[],
+    };
+    let line: Vec<char> = s[at..]
+        .chars()
+        .take(1024)
+        .take_while(|&c| !breaks_line(Some(c)))
+        .collect();
+    let (mut closers, mut opens) = (0usize, 0usize);
+    let mut i = line.iter().take_while(|&&c| c == close).count();
+    while i < line.len() {
+        let c = line[i];
+        if c != close && !openers.contains(&c) {
+            i += 1;
+            continue;
+        }
+        let run = line[i..].iter().take_while(|&&n| n == c).count();
+        let inside_word = i > 0
+            && line[i - 1].is_alphanumeric()
+            && line.get(i + run).is_some_and(|n| n.is_alphanumeric());
+        if !inside_word {
+            if c == close {
+                closers += 1;
+            } else {
+                opens += 1;
+            }
+        }
+        i += run;
+    }
+    if openers.is_empty() {
+        closers % 2 == 1
+    } else {
+        closers > opens
+    }
 }
 
 /// The Windows name of `len` bytes at byte `start` of `text`, cut before a second path that
@@ -388,51 +441,107 @@ fn local_homes() -> Vec<String> {
     out
 }
 
-/// A pattern for `home` exactly, ignoring case (Unicode-aware, so an accented upper-case name
-/// matches its lower case). Windows-style homes also match with `\`, `\\` or `/` separators,
-/// with `%3A` for the drive colon, and in their Git Bash (`/c/...`) and WSL (`/mnt/c/...`)
-/// spellings, so they are found inside `file:` addresses and after `\\?\` or `\\.\` too. An
-/// apostrophe also matches PowerShell's doubled `''`.
-fn home_pattern(home: &str) -> Option<Regex> {
-    if home.is_empty() {
-        return None;
-    }
-    let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
-    let pattern = if windows {
-        let parts: Vec<&str> = home.split(['\\', '/']).collect();
-        let sep = r"(?:\\\\|\\|/)";
-        let first = match parts[0]
-            .strip_suffix(':')
-            .filter(|d| d.chars().count() == 1)
-        {
-            Some(drive) => {
-                let drive = regex::escape(drive);
-                format!("(?:{drive}(?::|%3a)|(?:/mnt)?/{drive})")
-            }
-            None => regex::escape(parts[0]),
-        };
-        let mut pattern = first;
-        for part in &parts[1..] {
-            pattern.push_str(sep);
-            pattern.push_str(&regex::escape(part));
-        }
-        pattern
-    } else {
-        regex::escape(home)
+/// Separators in a pasted Windows path: any number of `\` (plain, JSON-escaped or escaped twice),
+/// `/` (also JSON's `\/`), and their percent-encodings.
+const WIN_SEP: &str = r"(?:\\+|\\*/|%5c|%2f)";
+/// Separators in a pasted Unix path: `/`, JSON's `\/` and `%2F`.
+const UNIX_SEP: &str = r"(?:\\*/|%2f)";
+
+/// A pattern for one character of a home folder, in every spelling it may be pasted in: as is,
+/// percent-encoded (`%20`, `%27`, `%C3%A9`), as a JSON escape (`\u00e9`), backslash-escaped by a
+/// shell (`\ `, `\'`, `\(`), and for an apostrophe also POSIX-quoted (`'\''`), PowerShell-quoted
+/// (`''`) or typographic (U+2019).
+fn home_char_pattern(c: char) -> String {
+    let mut alts: Vec<String> = match c {
+        '\'' => vec![r"'\\*''".into(), "''".into(), r"\x{2019}".into()],
+        _ => Vec::new(),
     };
-    let pattern = pattern.replace('\'', "''?");
+    if c.is_ascii() && !c.is_ascii_alphanumeric() {
+        alts.push(format!(r"\\+{}", regex::escape(c.encode_utf8(&mut [0; 4]))));
+    }
+    if !c.is_ascii_alphanumeric() {
+        let mut utf8 = [0; 4];
+        alts.push(
+            c.encode_utf8(&mut utf8)
+                .bytes()
+                .map(|b| format!("%{b:02x}"))
+                .collect(),
+        );
+        if !c.is_ascii() {
+            let mut utf16 = [0; 2];
+            alts.push(
+                c.encode_utf16(&mut utf16)
+                    .iter()
+                    .map(|u| format!(r"\\+u{u:04x}"))
+                    .collect(),
+            );
+        }
+    }
+    alts.push(regex::escape(c.encode_utf8(&mut [0; 4])));
+    format!("(?:{})", alts.join("|"))
+}
+
+/// A pattern for this computer's `home`, ignoring case (Unicode-aware, so an accented upper-case
+/// name matches its lower case), with each character in every spelling of
+/// [`home_char_pattern`] and each separator in every spelling of [`WIN_SEP`] or [`UNIX_SEP`].
+/// A Windows drive home (`C:\Users\x`) also matches with `%3A` for the colon, in its Git Bash
+/// (`/c/...`) and WSL (`/mnt/c/...`) spellings, and through an admin share
+/// (`\\host\c$\...`, also `\\?\UNC\host\c$\...`); a UNC home (`\\server\share\x`) also matches as
+/// `//server/...` and `\\?\UNC\server\...`.
+fn home_pattern(home: &str) -> Option<Regex> {
+    let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
+    let sep = if windows { WIN_SEP } else { UNIX_SEP };
+    let parts: Vec<&str> = home.split(['\\', '/']).collect();
+    let leading = parts.iter().take_while(|p| p.is_empty()).count();
+    let (first, rest) = parts[leading..].split_first()?;
+    let name = |part: &str| part.chars().map(home_char_pattern).collect::<String>();
+    let unc = format!("{sep}{{1,2}}(?:[?.]{sep}unc{sep})?");
+    let drive = first
+        .strip_suffix(':')
+        .filter(|d| windows && d.len() == 1 && d.as_bytes()[0].is_ascii_alphabetic());
+    let mut pattern = if let Some(drive) = drive {
+        let d = regex::escape(drive);
+        format!(
+            r"(?:{d}(?::|%3a)|(?:{UNIX_SEP}mnt)?{UNIX_SEP}{d}|{unc}[^\\/\s%]+{sep}{d}(?:\$|%24))"
+        )
+    } else if windows && leading >= 2 {
+        format!("{unc}{}", name(first))
+    } else {
+        format!("{}{}", sep.repeat(leading), name(first))
+    };
+    for part in rest {
+        pattern.push_str(sep);
+        pattern.push_str(&name(part));
+    }
     RegexBuilder::new(&pattern)
         .case_insensitive(true)
         .build()
         .ok()
 }
 
-/// Byte ranges of every occurrence of this computer's `home`, wherever it appears: inside a
-/// word, a web address or a longer path alike. This computer's own user name never leaves.
+/// Byte ranges of every occurrence of this computer's `home`, wherever it starts: inside a word,
+/// a web address or a longer path alike. Only a match followed by a letter or digit is skipped,
+/// as another user's longer name (`/home/al` in `/home/alice`); a usual-location path is still
+/// caught whole by [`standard_spans`].
 fn local_spans(text: &str, home: &str) -> Vec<Range<usize>> {
-    home_pattern(home)
-        .map(|re| re.find_iter(text).map(|m| m.range()).collect())
-        .unwrap_or_default()
+    let Some(re) = home_pattern(home) else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some(m) = re.find_at(text, from) {
+        if text[m.end()..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
+        {
+            from = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        spans.push(m.range());
+        from = m.end().max(m.start() + 1);
+    }
+    spans
 }
 
 /// Replaces each span with `~`. Overlapping spans (a usual-location match and this computer's
@@ -730,7 +839,8 @@ mod tests {
                 "https://example.test/srv/people/dana/x",
                 "https://example.test~/x",
             ),
-            ("x/srv/people/dana2", "x~2"),
+            // Followed by a letter or digit: another, longer name, not this computer's home.
+            ("x/srv/people/dana2", "x/srv/people/dana2"),
             ("/SRV/People/DANA/x", "~/x"),
         ] {
             assert_eq!(scrub_with_homes(text, &[odd]), want);
@@ -877,6 +987,143 @@ mod tests {
             assert_eq!(scrub(text), text);
         }
         assert_eq!(scrub("x \u{212A}:/Users/qz"), "x \u{212A}:~");
+    }
+
+    #[test]
+    fn this_computers_home_is_removed_in_every_escape() {
+        let u = users();
+        let win = |parts: &[&str]| parts.join("\\");
+        let check = |home: &str, texts: &[String], names: &[&str]| {
+            for text in texts {
+                let out = scrub_with_homes(text, &[home]);
+                for name in names {
+                    assert!(!out.contains(name), "{name} in {out:?} (from {text:?})");
+                }
+                assert!(out.contains('~'), "{text:?} -> {out:?}");
+            }
+        };
+        let john = win(&["C:", "Users", "John Doe"]);
+        check(
+            &john,
+            &[
+                format!("cd /c{u}John\\ Doe/proj"),
+                format!("/mnt/c{u}John\\ Doe/proj"),
+                format!("file:///C:{u}John%20Doe/proj"),
+                ["C:", "Users", "John Doe", "proj"].join(r"\\\\"),
+                "C%3a%5cUsers%5cJohn%20Doe%5cproj".into(),
+                format!(r"\\HOST\c$\{}", ["Users", "John Doe", "proj"].join("\\")),
+                format!(r"\\?\UNC\HOST\c$\{}", ["Users", "John Doe", "p"].join("\\")),
+            ],
+            &["John", "Doe"],
+        );
+        let mac = format!("{u}John Doe");
+        check(
+            &mac,
+            &[
+                format!("cd {u}John\\ Doe/proj"),
+                format!("vscode://file{u}John%20Doe/proj"),
+                format!("{}\\/proj", ["", "Users", "John Doe"].join("\\/")),
+            ],
+            &["John", "Doe"],
+        );
+        let odd = "/srv/people/John Doe";
+        check(
+            odd,
+            &[
+                "/srv/people/John\\ Doe/proj".into(),
+                "file:///srv/people/John%20Doe/proj".into(),
+            ],
+            &["John", "Doe"],
+        );
+        let work = win(&["D:", "Work", "John Doe"]);
+        check(
+            &work,
+            &[
+                "file:///D:/Work/John%20Doe/proj".into(),
+                format!(r"\\HOST\d$\{}", ["Work", "John Doe", "proj"].join("\\")),
+            ],
+            &["John", "Doe"],
+        );
+        let obrien = win(&["C:", "Users", "O'Brien"]);
+        check(
+            &obrien,
+            &[
+                format!("cd /c{u}O\\'Brien/proj"),
+                format!("'/mnt/c{u}O'\\''Brien/proj'"),
+                format!("/c{u}O%27Brien/x"),
+                win(&["C:", "Users", "O\u{2019}Brien", "x"]),
+            ],
+            &["Brien"],
+        );
+        check(
+            "/home/o'brien",
+            &[
+                "cd /home/o\\'brien/x".into(),
+                "'/home/o'\\''brien/x'".into(),
+            ],
+            &["brien"],
+        );
+        let unc = format!(r"\\{}", ["fileserver", "profiles", "alice"].join("\\"));
+        check(
+            &unc,
+            &[
+                format!(
+                    r"\\?\UNC\{}",
+                    ["fileserver", "profiles", "alice", "x"].join("\\")
+                ),
+                "//fileserver/profiles/alice/x".into(),
+                "file://fileserver/profiles/alice/x".into(),
+            ],
+            &["alice", "fileserver"],
+        );
+        check("/home/alice", &[r"\/home\/alice\/x".into()], &["alice"]);
+        let alice = format!("{u}alice");
+        check(
+            &alice,
+            &[format!("x {}", ["", "Users", "alice", "x"].join(r"\/"))],
+            &["alice"],
+        );
+        // A longer name that merely starts with this computer's home is another user's.
+        assert_eq!(
+            scrub_with_homes("see https://docs.test/home/alice", &["/home/al"]),
+            "see https://docs.test/home/alice"
+        );
+    }
+
+    #[test]
+    fn a_closing_quote_ends_the_path_before_later_prose() {
+        let home = ["C:", "Users", "alice"].join("\\");
+        for (open, close) in [
+            ('`', '`'),
+            ('\'', '\''),
+            ('\u{201C}', '\u{201D}'),
+            ('_', '_'),
+        ] {
+            let text = format!("My home is {open}{home}{close} and the bug is in src/main.rs");
+            assert_eq!(
+                scrub(&text),
+                format!("My home is {open}~{close} and the bug is in src/main.rs")
+            );
+        }
+        // An apostrophe inside the name still keeps it whole when the path closes later.
+        let james = ["C:", "Users", "James' Office", "proj"].join("\\");
+        assert_eq!(scrub(&format!("'{james}' ok")), "'~\\proj' ok");
+        // Two quoted paths: each closes at its own quote.
+        assert_eq!(
+            scrub(&format!("'{home}' and 'src/main.rs'")),
+            "'~' and 'src/main.rs'"
+        );
+    }
+
+    #[test]
+    fn markdown_runs_open_a_path() {
+        let home = ["C:", "Users", "alice"].join("\\");
+        assert_eq!(scrub(&format!("~~{home}~~ fixed")), "~~~~~ fixed");
+        assert_eq!(scrub(&format!("__{home}__ fixed")), "__~__ fixed");
+        assert_eq!(scrub(&format!("~~{home}~~ see src/x")), "~~~~~ see src/x");
+        for text in ["__/home/alice/x__", "~~/home/alice/x~~", "**/home/alice**"] {
+            assert!(!scrub(text).contains("alice"), "{text}");
+        }
     }
 
     /// A small deterministic generator (xorshift64), so every run checks the same cases.
@@ -1057,6 +1304,15 @@ mod tests {
     /// each pair of quotes or brackets (also with PowerShell's `''`), as a diff line, and twice on
     /// one line. Lines never affect each other, so they are checked together.
     fn lines(root: &str, name: &str, sep: &str) -> String {
+        let mut out = plain_lines(root, name, sep);
+        let doubled = name.replace('\'', "''");
+        out.push(format!("1 '{root}{doubled}' 9"));
+        out.push(format!("1 '{root}{doubled}{sep}1234' 9"));
+        out.join("\n")
+    }
+
+    /// [`lines`] without PowerShell's doubled quotes, for names already escaped another way.
+    fn plain_lines(root: &str, name: &str, sep: &str) -> Vec<String> {
         let mut out = vec![format!("1 {root}{name}{sep}1234")];
         for end in ENDINGS {
             out.push(format!("1 {root}{name}{end} 9"));
@@ -1065,16 +1321,13 @@ mod tests {
             out.push(format!("1 {open}{root}{name}{close} 9"));
             out.push(format!("1 {open}{root}{name}{sep}1234{close} 9"));
         }
-        let doubled = name.replace('\'', "''");
-        out.push(format!("1 '{root}{doubled}' 9"));
-        out.push(format!("1 '{root}{doubled}{sep}1234' 9"));
         for mark in ['+', '-'] {
             out.push(format!("{mark}{root}{name}{sep}1234"));
             out.push(format!("{mark}{root}{name}"));
         }
         out.push(format!("1 {root}{name} and {root}{name}{sep}1234"));
         out.push(format!("PATH={root}{name};{root}{name}{sep}1234"));
-        out.join("\n")
+        out
     }
 
     fn assert_no_tokens(name: &str, text: &str, out: &str) {
@@ -1126,8 +1379,7 @@ mod tests {
     #[test]
     fn generated_local_homes_never_survive() {
         let mut generator = Gen(0x0bad_cafe_f00d_0007);
-        // Fewer names than above: each spelling compiles its own case-insensitive pattern.
-        for _ in 0..80 {
+        for _ in 0..150 {
             let name = generator.windows_name();
             for home in [
                 ["C:", "Users", &name].join("\\"),
@@ -1139,7 +1391,7 @@ mod tests {
                 let upper_slashed = home.to_uppercase().replace('\\', "/");
                 let drive = home[..1].to_lowercase();
                 let rest = home[3..].replace('\\', "/");
-                for spelling in [
+                let spellings = [
                     home.clone(),
                     lower.clone(),
                     upper,
@@ -1153,23 +1405,182 @@ mod tests {
                     format!(r"\\?\{home}"),
                     format!(r"\\.\{home}"),
                     format!("xx{lower}"),
-                ] {
-                    let text = lines("", &spelling, "/");
-                    let out = scrub_with_homes(&text, &[&home]);
-                    assert_no_tokens(&name, &text, &out);
-                }
+                ]
+                .map(|spelling| lines("", &spelling, "/"));
+                // One scrub per home, so its pattern is compiled once.
+                let text = spellings.join("\n");
+                let out = scrub_with_homes(&text, &[&home]);
+                assert_no_tokens(&name, &text, &out);
             }
             let unix = generator.unix_name();
             for home in [format!("/home/{unix}"), format!("/srv/Data/{unix}")] {
-                for spelling in [
+                let text = [
                     home.clone(),
                     home.to_uppercase(),
                     format!("file://{home}"),
                     format!("xx{home}"),
+                ]
+                .map(|spelling| lines("", &spelling, "/"))
+                .join("\n");
+                let out = scrub_with_homes(&text, &[&home]);
+                assert_no_tokens(&unix, &text, &out);
+            }
+        }
+    }
+
+    /// Character spellings a pasted home may use, applied to the user name.
+    fn pct(c: char) -> String {
+        if c.is_ascii_alphanumeric() {
+            c.into()
+        } else {
+            c.to_string().bytes().map(|b| format!("%{b:02X}")).collect()
+        }
+    }
+
+    fn shell(c: char) -> String {
+        if c.is_ascii() && !c.is_ascii_alphanumeric() {
+            format!("\\{c}")
+        } else {
+            c.into()
+        }
+    }
+
+    fn posix(c: char) -> String {
+        if c == '\'' {
+            r"'\''".into()
+        } else {
+            c.into()
+        }
+    }
+
+    fn json_u(c: char) -> String {
+        if c.is_ascii() {
+            c.into()
+        } else {
+            let mut units = [0; 2];
+            c.encode_utf16(&mut units)
+                .iter()
+                .map(|u| format!("\\u{u:04x}"))
+                .collect()
+        }
+    }
+
+    fn curly(c: char) -> String {
+        if c == '\'' {
+            '\u{2019}'.into()
+        } else {
+            c.into()
+        }
+    }
+
+    fn upper(c: char) -> String {
+        c.to_uppercase().collect()
+    }
+
+    fn plain(c: char) -> String {
+        c.into()
+    }
+
+    /// Every spelling of this computer's `home` (made of a drive or UNC or Unix root, `dirs` and
+    /// `name`), each with the spelling of the name inside it.
+    fn home_spellings(kind: &str, dirs: &[&str], name: &str) -> (String, Vec<(String, String)>) {
+        let enc = |f: fn(char) -> String| name.chars().map(f).collect::<String>();
+        let bs = dirs.join("\\");
+        let fs = dirs.join("/");
+        let mut out = Vec::new();
+        let home = match kind {
+            "drive" => {
+                let home = format!("D:\\{bs}\\{name}");
+                for (spelling, f) in [
+                    (home.clone(), plain as fn(char) -> String),
+                    (format!("D:\\\\{}\\\\{name}", dirs.join("\\\\")), plain),
+                    (format!(r"D:\\\\{}\\\\{name}", dirs.join(r"\\\\")), plain),
+                    (format!("d:/{fs}/{name}"), plain),
+                    (format!(r"D:\/{}\/{name}", dirs.join(r"\/")), plain),
+                    (format!("D%3A%5C{}%5C{}", dirs.join("%5C"), enc(pct)), pct),
+                    (format!("file:///D:/{fs}/{}", enc(pct)), pct),
+                    (format!("/d/{fs}/{}", enc(shell)), shell),
+                    (format!("'/mnt/d/{fs}/{}'", enc(posix)), posix),
+                    (format!(r"\\?\D:\{bs}\{name}"), plain),
+                    (format!(r"\\HOST\d$\{bs}\{name}"), plain),
+                    (format!(r"\\?\UNC\HOST\d$\{bs}\{name}"), plain),
+                    (
+                        format!("D:\\\\{}\\\\{}", dirs.join("\\\\"), enc(json_u)),
+                        json_u,
+                    ),
+                    (home.to_uppercase(), upper),
+                    (format!("xxD:\\{bs}\\{}", enc(curly)), curly),
                 ] {
-                    let text = lines("", &spelling, "/");
-                    let out = scrub_with_homes(&text, &[&home]);
-                    assert_no_tokens(&unix, &text, &out);
+                    out.push((spelling, f));
+                }
+                home
+            }
+            "unc" => {
+                let home = format!(r"\\fs1\{bs}\{name}");
+                for (spelling, f) in [
+                    (home.clone(), plain as fn(char) -> String),
+                    (format!(r"\\\\fs1\\{}\\{name}", dirs.join(r"\\")), plain),
+                    (format!("//fs1/{fs}/{name}"), plain),
+                    (format!(r"\\?\UNC\fs1\{bs}\{name}"), plain),
+                    (format!("file://fs1/{fs}/{}", enc(pct)), pct),
+                    (home.to_uppercase(), upper),
+                    (format!(r"\\fs1\{bs}\{}", enc(json_u)), json_u),
+                ] {
+                    out.push((spelling, f));
+                }
+                home
+            }
+            _ => {
+                let home = format!("/{fs}/{name}");
+                for (spelling, f) in [
+                    (home.clone(), plain as fn(char) -> String),
+                    (format!("/{fs}/{}", enc(shell)), shell),
+                    (format!("'/{fs}/{}'", enc(posix)), posix),
+                    (format!(r"\/{}\/{name}", dirs.join(r"\/")), plain),
+                    (format!("%2F{}%2F{}", dirs.join("%2F"), enc(pct)), pct),
+                    (format!("file:///{fs}/{}", enc(pct)), pct),
+                    (format!("vscode://file/{fs}/{}", enc(pct)), pct),
+                    (format!("/{fs}/{}", enc(json_u)), json_u),
+                    (home.to_uppercase(), upper),
+                    (format!("xx/{fs}/{}", enc(curly)), curly),
+                ] {
+                    out.push((spelling, f));
+                }
+                home
+            }
+        };
+        let out = out
+            .into_iter()
+            .map(|(spelling, f)| (spelling, enc(f)))
+            .collect();
+        (home, out)
+    }
+
+    /// Generated names as this computer's home on a drive, a UNC share and Unix, each pasted in
+    /// every escape: percent-encoding, JSON (once and twice), `\/`, shell and POSIX quoting,
+    /// `\u` escapes, device, admin-share and UNC prefixes. No name token survives.
+    #[test]
+    fn generated_local_homes_in_every_escape_never_survive() {
+        let mut generator = Gen(0x5eed_0ddb_a115_0006);
+        for _ in 0..60 {
+            let name = generator.windows_name();
+            for (kind, dirs) in [
+                ("drive", &["Users"][..]),
+                ("drive", &["Work", "Data"][..]),
+                ("unc", &["profiles"][..]),
+                ("unix", &["Users"][..]),
+                ("unix", &["srv", "Data"][..]),
+            ] {
+                let (home, spellings) = home_spellings(kind, dirs, &name);
+                let text = spellings
+                    .iter()
+                    .flat_map(|(spelling, _)| plain_lines("", spelling, "/"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let out = scrub_with_homes(&text, &[&home]);
+                assert_no_tokens(&name, &text, &out);
+                for (_, encoded) in &spellings {
+                    assert_no_tokens(encoded, &text, &out);
                 }
             }
         }
