@@ -524,6 +524,8 @@ impl SeatAuth {
         }
         match self.refresh(&s).await {
             Ok(fresh) => Ok(fresh),
+            // Refreshed into another seat: this request belonged to the old one.
+            Err(BrainClientError::Cancelled) => Err(BrainClientError::Cancelled),
             Err(e) if s.expired(now_ms()) => Err(e),
             Err(e) => {
                 tracing::debug!(code = %e.stable_code(), "seat refresh failed; using current value");
@@ -597,14 +599,20 @@ impl SeatAuth {
             tamma_ai_enabled: Some(r.tamma_ai_enabled),
             email,
         };
-        let other = crate::github_app::other_seat(s, &s.brain_origin, &next.seat_jwt);
-        self.session.save_session(&next)?;
-        self.store.set_seat_tier(r.seat_tier)?;
-        if other {
-            // The refreshed value names another account: forget the old seat's GitHub state.
+        let changed = crate::github_app::seat_changed(Some(s), &s.brain_origin, &next.seat_jwt);
+        if changed {
+            // The refreshed value is another seat: forget the old seat's GitHub state first,
+            // so nothing of it is ever used with the new seat.
             self.store.gh_reset()?;
         }
+        self.session.save_session(&next)?;
+        self.store.set_seat_tier(r.seat_tier)?;
         tracing::info!(seat_tier = r.seat_tier.as_str(), "tamma ai seat refreshed");
+        if changed {
+            // The request that asked for this refresh was made for the old seat (an events
+            // request carries its cursor): it fails instead of being sent again as the new one.
+            return Err(BrainClientError::Cancelled);
+        }
         Ok(next.seat_jwt.clone())
     }
 }
@@ -900,7 +908,7 @@ impl LoginFlow {
         // Signing in as another seat, or at another gateway, forgets the previous seat's GitHub
         // updates (installation, bindings and its event cursor).
         let previous = self.session.load_any().ok().flatten();
-        if !crate::github_app::same_seat(previous.as_ref(), &brain_origin, &seat_value) {
+        if crate::github_app::seat_changed(previous.as_ref(), &brain_origin, &seat_value) {
             self.store.gh_reset()?;
         }
         drop(previous);

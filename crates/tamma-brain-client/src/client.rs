@@ -411,8 +411,17 @@ impl RemoteWorkflowBrain {
                     return Err(e);
                 };
                 match auth.after_unauthorized(bearer.as_str()).await {
+                    // The request was made for one seat (an events request carries that
+                    // seat's cursor): it is never sent again as another seat.
+                    Ok(Some(fresh))
+                        if crate::github_app::seat_key(&self.base_url, &bearer)
+                            != crate::github_app::seat_key(&self.base_url, &fresh) =>
+                    {
+                        Err(BrainClientError::Cancelled)
+                    }
                     Ok(Some(fresh)) => self.seat_once(req, payload.as_deref(), &fresh).await,
                     Ok(None) => Err(e),
+                    Err(BrainClientError::Cancelled) => Err(BrainClientError::Cancelled),
                     Err(re) => {
                         tracing::debug!(code = %re.stable_code(), "seat refresh after 401 failed");
                         Err(e)

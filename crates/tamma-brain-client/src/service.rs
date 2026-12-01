@@ -323,6 +323,14 @@ impl BrainService {
         matches!(self.current_session(), Ok(Some(_)))
     }
 
+    /// The key the current seat's GitHub App state is stored under (see
+    /// [`crate::github_app::seat_key`]), or `None` when signed out or the seat does not name
+    /// a tenant and seat id.
+    pub fn github_seat_key(&self) -> Option<String> {
+        let session = self.current_session().ok().flatten()?;
+        crate::github_app::seat_key(&session.brain_origin, &session.seat_jwt)
+    }
+
     /// Stable account identity (`sub` or `user_id`) for the currently signed-in session, if any.
     /// Email-only sessions without a stable subject return `None` so peer verification fails closed.
     /// Never returns tokens.
@@ -658,7 +666,10 @@ impl BrainService {
     pub async fn set_session(&self, p: SetSessionParams) -> BrainResult<Value> {
         let (origin, _) = self.brain_url()?;
         let previous = self.session.load_any()?;
-        let same = crate::github_app::same_seat(previous.as_ref(), &origin, &p.seat_jwt);
+        // Another seat: its GitHub state is forgotten before the new session is saved.
+        if crate::github_app::seat_changed(previous.as_ref(), &origin, &p.seat_jwt) {
+            self.store.gh_reset()?;
+        }
         drop(previous);
         self.session.save(&origin, &p.seat_jwt)?;
         let tier = p
@@ -669,9 +680,6 @@ impl BrainService {
         // A new session may belong to another seat: registration must be re-proven, and
         // GitHub updates connected by another seat are forgotten.
         self.store.set_device_registered(false)?;
-        if !same {
-            self.store.gh_reset()?;
-        }
         let auto = p.auto_register_device.unwrap_or(false);
         drop(p);
         let mut out = self.status()?;

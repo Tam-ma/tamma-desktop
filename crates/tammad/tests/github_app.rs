@@ -56,7 +56,7 @@ where
 async fn connect_bind_route_and_unbind_through_the_background_service() {
     // Throwaway credentials, made fresh for this run.
     let claims = tamma_brain_client::device::b64e(
-        json!({"seat_tier": "team", "nonce": uuid::Uuid::new_v4().to_string()})
+        json!({"seat_tier": "team", "tid": "tenant-1", "sub": uuid::Uuid::new_v4().to_string()})
             .to_string()
             .as_bytes(),
     );

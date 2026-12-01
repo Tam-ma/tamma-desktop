@@ -3,8 +3,9 @@
 //! Persists **only opaque run metadata**. There is deliberately no column for a compiled
 //! brief, acceptance checks, exact calls, watermark, prompt, graph or any other directive
 //! content: the schema itself makes leaking Brain IP to disk impossible through this store.
-//! The `github_*` tables hold the Tamma Desktop GitHub App's local state: ids, the event cursor
-//! and which local project each repository belongs to (that mapping never leaves this computer).
+//! The `github_seat*` tables hold the Tamma Desktop GitHub App's local state, keyed by seat
+//! (gateway, tenant and seat id): ids, the event cursor and which local project each repository
+//! belongs to (that mapping never leaves this computer).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -48,8 +49,10 @@ CREATE TABLE IF NOT EXISTS brain_runs (
 );
 CREATE INDEX IF NOT EXISTS brain_runs_parent ON brain_runs(parent_run_id);
 CREATE INDEX IF NOT EXISTS brain_runs_created ON brain_runs(created_at);
-CREATE TABLE IF NOT EXISTS github_app (
-    id                INTEGER PRIMARY KEY CHECK (id = 1),
+DROP TABLE IF EXISTS github_app;
+DROP TABLE IF EXISTS github_bindings;
+CREATE TABLE IF NOT EXISTS github_seat (
+    seat_key          TEXT PRIMARY KEY,
     installation_id   INTEGER,
     connected_at_ms   INTEGER,
     cursor            TEXT NOT NULL DEFAULT '0',
@@ -57,14 +60,16 @@ CREATE TABLE IF NOT EXISTS github_app (
     last_sync_at_ms   INTEGER,
     problem           TEXT
 );
-CREATE TABLE IF NOT EXISTS github_bindings (
-    project_id        TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS github_seat_bindings (
+    seat_key          TEXT NOT NULL,
+    project_id        TEXT NOT NULL,
     project_name      TEXT NOT NULL,
     repo              TEXT NOT NULL,
     repo_id           INTEGER,
     installation_id   INTEGER,
     bound_at_ms       INTEGER,
-    problem           TEXT
+    problem           TEXT,
+    PRIMARY KEY (seat_key, project_id)
 );
 ";
 

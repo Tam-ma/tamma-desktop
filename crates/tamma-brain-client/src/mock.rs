@@ -123,6 +123,8 @@ struct GhMock {
     gap_through: Option<u64>,
     /// The cursor each `GET /v2/events` acknowledged.
     acks: Vec<u64>,
+    /// Routes answered only after this many milliseconds.
+    delays: HashMap<String, u64>,
 }
 
 /// Running mock server.
@@ -319,6 +321,13 @@ impl MockBrain {
         });
     }
 
+    /// Answers `path` (without its query) only after `ms` milliseconds.
+    pub fn github_delay(&self, path: &str, ms: u64) {
+        self.gh(|g| {
+            g.delays.insert(path.to_owned(), ms);
+        });
+    }
+
     /// Events still waiting (not acknowledged).
     pub fn github_queue_len(&self) -> usize {
         self.gh(|g| g.queue.len())
@@ -399,6 +408,14 @@ async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
     let Some(req) = read_request(&mut stream).await? else {
         return Ok(());
     };
+    let delay = ctx.state.lock().ok().and_then(|s| {
+        s.gh.delays
+            .get(req.path.split('?').next().unwrap_or_default())
+            .copied()
+    });
+    if let Some(ms) = delay {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
     let (mut status, mut body) = handle(&ctx, &req);
     if status == 200 && req.method == "GET" && req.path.starts_with("/v2/events") {
         // Long-poll: hold until something is queued or `wait` runs out.

@@ -41,6 +41,10 @@ struct FakeHost {
     ids: Mutex<HashMap<String, u64>>,
     delivered: Mutex<Vec<(String, GitHubEvent)>>,
     reconciled: Mutex<Vec<Vec<String>>>,
+    /// Makes listing projects / reconciling take this long (to land a reset in the middle).
+    slow_projects: Mutex<Duration>,
+    slow_reconcile: Mutex<Duration>,
+    project_lookups: Mutex<usize>,
 }
 
 impl FakeHost {
@@ -71,6 +75,9 @@ impl FakeHost {
 
 impl GithubHost for FakeHost {
     fn github_projects(&self) -> Vec<LocalRepo> {
+        *self.project_lookups.lock().unwrap() += 1;
+        let slow = *self.slow_projects.lock().unwrap();
+        std::thread::sleep(slow);
         self.projects.lock().unwrap().clone()
     }
 
@@ -89,13 +96,15 @@ impl GithubHost for FakeHost {
 
     fn reconcile(&self, project_ids: &[String]) {
         self.reconciled.lock().unwrap().push(project_ids.to_vec());
+        let slow = *self.slow_reconcile.lock().unwrap();
+        std::thread::sleep(slow);
     }
 }
 
 fn seat() -> String {
     // A throwaway seat value, made fresh for every test.
     let claims = tamma_brain_client::device::b64e(
-        json!({"seat_tier": "pro", "nonce": uuid::Uuid::new_v4().to_string()})
+        json!({"tid": "tenant-1", "sub": uuid::Uuid::new_v4().to_string(), "seat_tier": "pro"})
             .to_string()
             .as_bytes(),
     );
@@ -154,6 +163,13 @@ async fn fx() -> Fx {
 }
 
 impl Fx {
+    /// The current seat's storage key.
+    fn key(&self) -> String {
+        self.brain
+            .github_seat_key()
+            .expect("a seat with tid and sub")
+    }
+
     fn app(&self, cfg: GithubAppConfig) -> Arc<GithubApp> {
         GithubApp::new(self.brain.clone(), self.host.clone(), cfg)
     }
@@ -446,7 +462,7 @@ async fn events_are_routed_by_repo_acknowledged_and_the_cursor_survives_restarts
     assert_eq!(s["last_event_at_ms"], 1_700_000_000_500u64);
     app.shutdown(Duration::from_secs(3)).await;
     assert_eq!(
-        fx.brain.store().gh_state().unwrap().cursor,
+        fx.brain.store().gh_state(&fx.key()).unwrap().cursor,
         last.to_string()
     );
 
@@ -546,7 +562,7 @@ async fn disconnect_unbinds_stops_polling_and_forgets_local_state() {
     assert_eq!(s["repos"], json!([]));
     assert!(s["last_event_at_ms"].is_null());
     assert!(fx.mock.github_bindings().is_empty());
-    assert_eq!(fx.brain.store().gh_state().unwrap().cursor, "0");
+    assert_eq!(fx.brain.store().gh_state(&fx.key()).unwrap().cursor, "0");
 
     // No more polling.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -635,7 +651,11 @@ async fn with_tamma_ai_off_nothing_is_sent_and_signing_out_forgets_github() {
     fx.connect(&app, &[1001]).await;
     app.sync_bindings().await.unwrap();
     assert_eq!(fx.mock.github_bindings(), vec![(77, 1001)]);
-    fx.brain.store().gh_unchecked().set_cursor("12").unwrap();
+    fx.brain
+        .store()
+        .gh_unchecked(&fx.key())
+        .set_cursor("12")
+        .unwrap();
 
     // Tamma AI switched off: a typed code and Disconnect stay on this computer.
     fx.brain
@@ -665,20 +685,22 @@ async fn with_tamma_ai_off_nothing_is_sent_and_signing_out_forgets_github() {
         })
         .unwrap();
     fx.connect(&app, &[1001]).await;
-    fx.brain.store().gh_unchecked().set_cursor("40").unwrap();
+    fx.brain
+        .store()
+        .gh_unchecked(&fx.key())
+        .set_cursor("40")
+        .unwrap();
     fx.brain.logout().await.unwrap();
-    let st = fx.brain.store().gh_state().unwrap();
-    assert_eq!(st.installation_id, None);
-    assert_eq!(st.cursor, "0");
-    assert!(fx.brain.store().gh_bindings().unwrap().is_empty());
+    assert!(!fx.brain.store().gh_any_state().unwrap());
 }
 
-fn seat_for(sub: &str) -> String {
-    let claims = tamma_brain_client::device::b64e(
-        json!({"sub": sub, "seat_tier": "pro", "nonce": uuid::Uuid::new_v4().to_string()})
-            .to_string()
-            .as_bytes(),
-    );
+fn seat_for(tid: Option<&str>, sub: &str) -> String {
+    let mut claims =
+        json!({"sub": sub, "seat_tier": "pro", "nonce": uuid::Uuid::new_v4().to_string()});
+    if let Some(tid) = tid {
+        claims["tid"] = json!(tid);
+    }
+    let claims = tamma_brain_client::device::b64e(claims.to_string().as_bytes());
     ["h.", claims.as_str(), ".s"].concat()
 }
 
@@ -693,7 +715,7 @@ async fn a_late_answer_after_a_reset_writes_nothing_and_the_held_request_stops()
     fx.connect(&app, &[1001]).await;
 
     // An answer that was in flight when the state was reset is dropped.
-    let stale = fx.brain.store().gh_epoch();
+    let stale = app.attempt().unwrap();
     app.reset().unwrap();
     fx.connect(&app, &[1001]).await;
     let late = tamma_brain_client::github::EventsResponse {
@@ -701,8 +723,8 @@ async fn a_late_answer_after_a_reset_writes_nothing_and_the_held_request_stops()
         cursor: "50".into(),
         gap: false,
     };
-    app.handle_events(late, stale).await.unwrap();
-    let st = fx.brain.store().gh_state().unwrap();
+    assert!(app.handle_events(late, &stale).await.is_err());
+    let st = fx.brain.store().gh_state(&fx.key()).unwrap();
     assert_eq!(st.cursor, "0");
     assert!(st.last_event_at_ms.is_none());
     assert!(fx.host.delivered().is_empty());
@@ -744,36 +766,50 @@ async fn signing_in_as_another_seat_clears_github_state_and_the_same_seat_keeps_
                 .unwrap();
         }
     };
-    let w = fx.brain.store().gh_unchecked();
-    // The fixture's seat names no account: switching to one that does counts as a change.
-    w.set_installation(Some(77), 1).unwrap();
-    w.set_cursor("9").unwrap();
-    set(seat_for("account-a")).await;
-    assert_eq!(fx.brain.store().gh_state().unwrap().installation_id, None);
+    let store = fx.brain.store().clone();
+    let plant = |key: &str| {
+        let w = store.gh_unchecked(key);
+        w.set_installation(Some(77), 1).unwrap();
+        w.set_cursor("9").unwrap();
+    };
 
-    // The same account signing in again keeps its connection and cursor.
-    w.set_installation(Some(77), 1).unwrap();
-    w.set_cursor("9").unwrap();
-    set(seat_for("account-a")).await;
-    let st = fx.brain.store().gh_state().unwrap();
-    assert_eq!(st.installation_id, Some(77));
-    assert_eq!(st.cursor, "9");
+    // Account A of tenant 1.
+    set(seat_for(Some("t1"), "account-a")).await;
+    let a = fx.key();
+    plant(&a);
+    // The same seat signing in again (a new value, same claims) keeps its state.
+    set(seat_for(Some("t1"), "account-a")).await;
+    assert_eq!(fx.key(), a);
+    let st = store.gh_state(&a).unwrap();
+    assert_eq!((st.installation_id, st.cursor.as_str()), (Some(77), "9"));
 
-    // Another account: everything of the previous seat is forgotten.
-    set(seat_for("account-b")).await;
-    let st = fx.brain.store().gh_state().unwrap();
-    assert_eq!(st.installation_id, None);
-    assert_eq!(st.cursor, "0");
+    // Same seat id in another tenant: a different seat, everything is forgotten.
+    set(seat_for(Some("t2"), "account-a")).await;
+    assert_ne!(fx.key(), a);
+    assert!(!store.gh_any_state().unwrap());
+
+    // Asymmetric claims (the new value names no tenant): a change, and no state at all.
+    let t2 = fx.key();
+    plant(&t2);
+    set(seat_for(None, "account-a")).await;
+    assert!(fx.brain.github_seat_key().is_none());
+    assert!(!store.gh_any_state().unwrap());
+
+    // Another account of the same tenant: forgotten too.
+    set(seat_for(Some("t1"), "account-a")).await;
+    plant(&fx.key());
+    set(seat_for(Some("t1"), "account-b")).await;
+    assert!(!store.gh_any_state().unwrap());
 
     // Pointing Tamma at another gateway forgets it too.
-    w.set_installation(Some(77), 1).unwrap();
+    plant(&fx.key());
     fx.brain
         .configure(ConfigureParams {
             tamma_ai_enabled: None,
             brain_url: Some("http://127.0.0.1:9".into()),
         })
         .unwrap();
-    assert_eq!(fx.brain.store().gh_state().unwrap().installation_id, None);
+    assert!(!store.gh_any_state().unwrap());
 }
 
 #[tokio::test]
@@ -814,4 +850,204 @@ async fn a_mistyped_code_is_explained_while_the_browser_attempt_keeps_waiting() 
     let ticket = fx.mock.github_ticket(77, &[]);
     let v = app.connect_code(&ticket.replace('0', "o")).await.unwrap();
     assert_eq!(v["status"], "connected", "{v}");
+}
+
+/// Every events request so far that carried `cursor`.
+fn polls_with_cursor(mock: &MockBrain, cursor: u64) -> usize {
+    mock.seen()
+        .iter()
+        .filter(|s| {
+            s.path.starts_with("/v2/events?") && s.path.contains(&format!("cursor={cursor}&"))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_reset_during_reconcile_sends_no_poll_with_the_old_cursor() {
+    let fx = fx().await;
+    fx.host.add("p-a", PROJECT_A, REPO_A, 1001);
+    let app = fx.app(fast());
+    fx.connect(&app, &[1001]).await;
+    app.sync_bindings().await.unwrap();
+    fx.brain
+        .store()
+        .gh_unchecked(&fx.key())
+        .set_cursor("7")
+        .unwrap();
+    *fx.host.slow_reconcile.lock().unwrap() = Duration::from_millis(400);
+    app.start();
+    eventually("reconcile started", || fx.host.reconciles() >= 1).await;
+    app.reset().unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(polls_with_cursor(&fx.mock, 7), 0);
+    assert!(!fx.brain.store().gh_any_state().unwrap());
+    app.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn a_reset_during_a_binding_sync_sends_nothing_more() {
+    let fx = fx().await;
+    fx.host.add("p-a", PROJECT_A, REPO_A, 1001);
+    let app = fx.app(fast());
+    fx.connect(&app, &[1001]).await;
+    fx.brain
+        .store()
+        .gh_unchecked(&fx.key())
+        .set_cursor("7")
+        .unwrap();
+    *fx.host.slow_projects.lock().unwrap() = Duration::from_millis(400);
+    app.start();
+    eventually("sync started", || {
+        *fx.host.project_lookups.lock().unwrap() >= 1
+    })
+    .await;
+    let before = fx.mock.request_count();
+    app.reset().unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // No bind and no poll after the reset; nothing stored.
+    assert_eq!(fx.mock.request_count(), before);
+    assert!(fx.mock.github_bindings().is_empty());
+    assert_eq!(polls_with_cursor(&fx.mock, 7), 0);
+    assert!(!fx.brain.store().gh_any_state().unwrap());
+    app.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn a_reset_while_asking_for_the_install_link_keeps_nothing() {
+    let fx = fx().await;
+    let app = fx.app(fast());
+    fx.mock.github_delay("/v2/github/install", 400);
+    let starting = {
+        let app = app.clone();
+        tokio::spawn(async move { app.connect_start().await })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    app.reset().unwrap();
+    let v = starting.await.unwrap().unwrap();
+    assert_eq!(v["status"], "failed", "{v}");
+    let s = app.status().unwrap();
+    assert_ne!(s["connect"]["status"], "waiting");
+    assert!(s["connect"]["install_url"].is_null());
+    assert!(!fx.brain.store().gh_any_state().unwrap());
+}
+
+#[tokio::test]
+async fn a_reset_while_the_browser_is_sending_the_ticket_confirms_nothing() {
+    use tokio::io::AsyncWriteExt as _;
+    let fx = fx().await;
+    let app = fx.app(fast());
+    let v = app.connect_start().await.unwrap();
+    assert_eq!(v["status"], "waiting");
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    let ticket = fx.mock.github_ticket(77, &[]);
+    // The browser has started sending its request when the reset happens.
+    let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    conn.write_all(b"GET /github/linked?ticket=").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    app.reset().unwrap();
+    let _ = conn
+        .write_all(format!("{ticket} HTTP/1.1\r\nhost: x\r\n\r\n").as_bytes())
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !fx.mock
+            .seen()
+            .iter()
+            .any(|s| s.path == "/v2/github/installations" && s.method == "POST"),
+        "the ticket was not confirmed"
+    );
+    assert_eq!(app.status().unwrap()["connected"], false);
+    assert!(!fx.brain.store().gh_any_state().unwrap());
+}
+
+#[tokio::test]
+async fn a_refresh_into_another_seat_mid_poll_never_resends_the_old_cursor() {
+    use tamma_brain_client::mock::SeatLedger;
+    use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
+    let ledger = SeatLedger::default();
+    let mock = MockBrain::start_with_ledger(ledger.clone(), "unused-marker")
+        .await
+        .unwrap();
+    let auth = MockAuthServer::start(
+        ledger.clone(),
+        MockAuthOptions {
+            subject: Some("seat-1".into()),
+            tenant: Some("tenant-1".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = BrainConfig::new(dir.path().join("brain"));
+    cfg.auth_url_override = Some(auth.url());
+    cfg.login_poll_unit = Duration::from_millis(10);
+    let brain = Arc::new(BrainService::open(cfg, Arc::new(NoExec)).unwrap());
+    brain.accept_workflow_consent().unwrap();
+    brain
+        .configure(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: Some(mock.url()),
+        })
+        .unwrap();
+    let login = brain
+        .login_start(tamma_brain_client::LoginStartParams { label: None })
+        .await
+        .unwrap();
+    let login_id = login["login_id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        if auth.approve_latest() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for _ in 0..500 {
+        let v = brain
+            .login_status(tamma_brain_client::LoginIdParams {
+                login_id: Some(login_id.clone()),
+            })
+            .unwrap();
+        if v["status"] == "completed" && brain.status().unwrap()["device_registered"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(brain.status().unwrap()["device_registered"], true);
+    let key = brain.github_seat_key().expect("tid and sub");
+
+    let host = Arc::new(FakeHost::default());
+    let app = GithubApp::new(brain.clone(), host.clone(), fast());
+    let ticket = mock.github_ticket(77, &[]);
+    assert_eq!(
+        app.connect_code(&ticket).await.unwrap()["status"],
+        "connected"
+    );
+    brain.store().gh_unchecked(&key).set_cursor("7").unwrap();
+
+    // The portal now answers refreshes with another seat, and the gateway stops taking the
+    // current one: the next events request is refused and refreshed into seat-2.
+    auth.set_identity(Some("seat-2"), Some("tenant-1"));
+    for seat in auth.minted_seats() {
+        ledger.revoke(&seat);
+    }
+    app.start();
+    eventually("reset by the seat change", || {
+        !brain.store().gh_any_state().unwrap()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let with_old_cursor: Vec<_> = mock
+        .seen()
+        .into_iter()
+        .filter(|s| s.path.starts_with("/v2/events?") && s.path.contains("cursor=7&"))
+        .collect();
+    assert!(!with_old_cursor.is_empty(), "the old seat asked once");
+    assert!(
+        with_old_cursor.iter().all(|s| s.status == 401),
+        "the old cursor was never sent as the new seat: {with_old_cursor:?}"
+    );
+    assert_ne!(brain.github_seat_key().as_deref(), Some(key.as_str()));
+    app.shutdown(Duration::from_secs(3)).await;
 }
