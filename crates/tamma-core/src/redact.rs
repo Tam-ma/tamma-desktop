@@ -25,7 +25,7 @@ fn token_patterns() -> &'static [Regex] {
         [
             r"tamma_agent_[0-9a-f]{64}",
             // `sk-` keys are matched by [`redact_sk_keys`], which needs more than a pattern.
-            // Stripe secret and restricted keys (`sk_live_…`, `rk_test_…`).
+            // Stripe secret and restricted keys (`sk_live_...`, `rk_test_...`).
             r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}",
             // GitHub tokens (classic, OAuth, user/server, refresh) and fine-grained PATs.
             r"gh[pousr]_[A-Za-z0-9]{20,}",
@@ -127,12 +127,14 @@ const SK_SCOPES: &[&str] = &["ant-", "proj-", "svcacct-", "admin-"];
 const SK_MIN_BODY: usize = 16;
 
 /// How far past an `sk-` prefix the key rule looks. A longer run is taken as a key (failing
-/// closed), so a long `sk-a-sk-a-…` run is checked in linear time.
+/// closed), so a long `sk-a-sk-a-...` run is checked in linear time.
 const SK_SCAN_CAP: usize = 256;
 
-/// Byte length of the `[A-Za-z0-9_-]` run at the start of `s`.
-fn key_run_len(s: &str) -> usize {
-    s.bytes()
+/// Byte length of the `[A-Za-z0-9_-]` run at the start of `bytes`. Every counted byte is ASCII,
+/// so the length is always a character boundary of the text the bytes came from.
+fn key_run_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
         .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         .count()
 }
@@ -140,7 +142,7 @@ fn key_run_len(s: &str) -> usize {
 /// Splits what follows an `sk-` / `sk_` prefix into `(scope length, key body length)`.
 ///
 /// The body is the whole run of `[A-Za-z0-9_-]` after any known scope, so random keys whose
-/// base64url body holds dashes (`sk-Ab3x-9KqZ…`, `sk-or-v1-…`, `sk-None-…`) count in full and a
+/// base64url body holds dashes (`sk-Ab3x-9KqZ...`, `sk-or-v1-...`, `sk-None-...`) count in full and a
 /// check fails closed. The one exception is a name made only of lowercase words joined by dashes
 /// (`adapter-cloudflare`, `loading-skeleton`): only its first word counts, exactly as if the
 /// dash ended it, so such names are not taken for keys.
@@ -150,7 +152,9 @@ fn sk_parts(after_prefix: &str) -> (usize, usize) {
         .find(|s| after_prefix.starts_with(**s))
         .map_or(0, |s| s.len());
     let body = &after_prefix[scope..];
-    let run = &body[..key_run_len(&body[..body.len().min(SK_SCAN_CAP + 1)])];
+    // Cap the scan on bytes: slicing the text at a byte count could split a character.
+    let capped = &body.as_bytes()[..body.len().min(SK_SCAN_CAP + 1)];
+    let run = &body[..key_run_len(capped)];
     if run.len() > SK_SCAN_CAP {
         return (scope, run.len());
     }
@@ -174,7 +178,7 @@ pub fn sk_key_tail(after_prefix: &str) -> usize {
 }
 
 /// Replaces `sk-` keys with [`REDACTED`]. With `word_start`, a key must start a word, so
-/// `disk-usage-…` is never touched.
+/// `disk-usage-...` is never touched.
 fn redact_sk_keys(input: &str, word_start: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last = 0;
@@ -196,7 +200,7 @@ fn redact_sk_keys(input: &str, word_start: bool) -> String {
         }
         if body > SK_SCAN_CAP {
             // Past the scan cap: the whole run goes, once.
-            body = key_run_len(&after[scope..]);
+            body = key_run_len(&after.as_bytes()[scope..]);
         }
         out.push_str(&input[last..at]);
         out.push_str(REDACTED);
@@ -207,7 +211,7 @@ fn redact_sk_keys(input: &str, word_start: bool) -> String {
 }
 
 /// Scrubs only well-known credential shapes (provider keys, forge tokens, JWTs, PEM private
-/// keys). Unlike [`redact`] it leaves `token …` / `password: …` wording alone, so it is safe for
+/// keys). Unlike [`redact`] it leaves `token ...` / `password: ...` wording alone, so it is safe for
 /// prose a person wrote, where those words are ordinary English.
 pub fn redact_known_tokens(input: &str) -> String {
     let mut out = redact_sk_keys(input, true);
@@ -215,7 +219,7 @@ pub fn redact_known_tokens(input: &str) -> String {
         let mut next = String::with_capacity(out.len());
         let mut last = 0;
         for m in re.find_iter(&out) {
-            // A credential starts a word: `disk-usage-monitoring` must not lose its `sk-…` tail.
+            // A credential starts a word: `disk-usage-monitoring` must not lose its `sk-...` tail.
             let joined = out[..m.start()]
                 .chars()
                 .next_back()
@@ -389,6 +393,18 @@ mod tests {
         assert_eq!(logged, REDACTED);
         assert_eq!(prose, REDACTED);
         assert!(sk_key_tail(&run[3..]) > SK_SCAN_CAP);
+        // A multi-byte character right at the scan cap never splits (it used to panic).
+        for pad in 250..262 {
+            let text = format!("sk-{}{}", "a-".repeat(pad / 2), "\u{645}\u{62d}".repeat(4));
+            for cut in 0..6 {
+                let shifted = format!("{}{text}", "b".repeat(cut));
+                let _ = redact(&shifted);
+                let _ = redact_known_tokens(&shifted);
+                let _ = sk_key_tail(&shifted[shifted.find("sk-").unwrap_or(0) + 3..]);
+            }
+        }
+        let arabic_after = format!("sk-adapter-cloudflare {}", "\u{645}".repeat(200));
+        assert_eq!(redact(&arabic_after), arabic_after);
         // Below the cap, kebab-case names are still words.
         let short = ["sk-a-".repeat(20), "end".into()].concat();
         assert_eq!(redact(&short), short);

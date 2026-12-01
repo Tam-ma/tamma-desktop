@@ -837,7 +837,8 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         ),
         // A name with a space, followed by punctuation or a line break.
         (["C:", "Users", "Grace Hopper."].join("\\"), "~.".into()),
-        (["C:", "Users", "Grace Hopper,"].join("\\"), "~,".into()),
+        // A comma may be part of a Windows name, so it goes with it.
+        (["C:", "Users", "Grace Hopper,"].join("\\"), "~".into()),
         (
             ["C:", "Users", "Grace Hopper\nnext"].join("\\"),
             "~\nnext".into(),
@@ -898,10 +899,7 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         (format!("{u}O'Brien/proj"), "~/proj".into()),
         ("/home/o'brien/proj".into(), "~/proj".into()),
         (format!("File://{u}frank/x"), "File://~/x".into()),
-        (
-            format!("file://localhost{u}frank/x"),
-            "file://localhost~/x".into(),
-        ),
+        (format!("file://localhost{u}frank/x"), "file:~/x".into()),
         (
             format!(
                 "cannot open {}: Permission denied",
@@ -910,16 +908,70 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
             "cannot open ~: Permission denied".into(),
         ),
     ]);
+    // UNC shares, device and extended-length prefixes, encoded drive colons, dotted Linux homes,
+    // quotes and Unicode line breaks (round-4 review).
+    cases.extend([
+        (
+            format!(r"\\{}", ["s1", "c$", "Users", "frank", "proj"].join("\\")),
+            "~\\proj".into(),
+        ),
+        (
+            format!(
+                r"\\\\{}",
+                ["s1", "c$", "Users", "frank", "proj"].join(r"\\")
+            ),
+            r"~\\proj".into(),
+        ),
+        (
+            format!("//{}", ["s1", "Users", "frank", "proj"].join("/")),
+            "~/proj".into(),
+        ),
+        (
+            format!(
+                r"\\?\UNC\{}",
+                ["s1", "c$", "Users", "Grace Hopper", "proj"].join("\\")
+            ),
+            "~\\proj".into(),
+        ),
+        (
+            format!(
+                "file://{}",
+                ["s1", "c$", "Users", "frank", "proj"].join("/")
+            ),
+            "file:~/proj".into(),
+        ),
+        (
+            format!(r"\\.\{}", ["C:", "Users", "frank", "proj"].join("\\")),
+            r"\\.\~\proj".into(),
+        ),
+        (
+            format!("file:///{}", ["c%3A", "Users", "frank", "proj"].join("/")),
+            "file:///~/proj".into(),
+        ),
+        ("/home/john.doe".into(), "~".into()),
+        ("/home/hero.tsx".into(), "/home/hero.tsx".into()),
+        (
+            format!(
+                "'{}' ok",
+                ["C:", "Users", "Mary Ann van der Berg (Work), Jr"].join("\\")
+            ),
+            "'~' ok".into(),
+        ),
+        (
+            format!("{}\u{2028}ok", ["C:", "Users", "Grace Hopper"].join("\\")),
+            "~\u{2028}ok".into(),
+        ),
+    ]);
     let mut summary = cases
         .iter()
         .map(|(input, _)| input.as_str())
         .collect::<Vec<_>>()
-        .join(" ; ");
+        .join("\n");
     let mut want = cases
         .iter()
         .map(|(_, out)| out.as_str())
         .collect::<Vec<_>>()
-        .join(" ; ");
+        .join("\n");
     // This computer's own home folder, read the same way the scrubber reads it.
     let local = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -941,6 +993,9 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         "frank",
         "Grace",
         "Hopper",
+        "john.doe",
+        "Jr",
+        "Work",
         "Berg",
         "Smith",
         "Cruz",
