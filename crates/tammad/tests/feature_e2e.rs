@@ -1,0 +1,381 @@
+//! End-to-end daemon tests for the v0.1.9 / v0.1.10 feature PRs, each through the real daemon
+//! over JSON-RPC with the executable fake provider:
+//!
+//! * #86 — a user message sent after the plan is accepted reaches the diff reviewer's request
+//!   (one sent before acceptance does not), and the merged commit's subject covers the whole
+//!   change rather than its first task.
+//! * #87 — at autonomy dial 75 a read-only shell pipeline runs without an approval card, while a
+//!   pipeline that redirects to a file or removes one still raises the card.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+#[path = "common/fake_provider.rs"]
+#[allow(dead_code)]
+mod fake_provider;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::{client, Home};
+use serde_json::{json, Value};
+use tamma_workflows::documents::{examples::valid_example, DocumentTypeKey};
+use tammad::Client;
+
+async fn call(c: &mut Client, method: &str, params: Value) -> Value {
+    c.call(method, params)
+        .await
+        .unwrap_or_else(|e| panic!("{method}: {e}"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A project on `main` with one baseline commit and a local Git identity.
+fn project(home: &Home, files: &[(&str, &str)]) -> PathBuf {
+    let repo = home.dir.path().join("example");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    for (path, body) in files {
+        std::fs::write(repo.join(path), body).unwrap();
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Local Developer"]);
+    git(&repo, &["config", "user.email", "local@example.invalid"]);
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "baseline"],
+    );
+    repo
+}
+
+async fn status(c: &mut Client, workflow_id: &str) -> Value {
+    call(c, "workflow.status", json!({"workflow_id": workflow_id})).await
+}
+
+/// The next Task View card, or a panic naming the failure if the run stopped without one.
+async fn pending_task(c: &mut Client, workflow_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let inbox = call(c, "task.inbox", json!({"workflow_id": workflow_id})).await;
+        if let Some(task) = inbox["tasks"].as_array().unwrap().first() {
+            return task.clone();
+        }
+        let status = status(c, workflow_id).await;
+        assert!(
+            matches!(status["status"].as_str(), Some("running" | "waiting"))
+                && Instant::now() < deadline,
+            "no task: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn accept(c: &mut Client, task: &Value, command_id: &str) {
+    call(
+        c,
+        "task.respond",
+        json!({"task_id": task["task_id"], "expected_revision": task["revision"],
+               "command_id": command_id, "response": "accept"}),
+    )
+    .await;
+}
+
+async fn settled(c: &mut Client, workflow_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = status(c, workflow_id).await;
+        if status["status"] != "running" || Instant::now() > deadline {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The first live or recent turn `ready` accepts.
+async fn wait_turn(c: &mut Client, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let turns = call(c, "provider.turn.list", json!({})).await;
+        if let Some(turn) = turns["turns"].as_array().unwrap().iter().find(|t| ready(t)) {
+            return turn.clone();
+        }
+        assert!(Instant::now() < deadline, "no such turn: {turns}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn announced(page: &Value) -> Vec<Value> {
+    page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"]["type"] == "approval_requested")
+        .map(|e| e["event"].clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewer_sees_user_messages_sent_after_plan_approval() {
+    let home = Home::new();
+    let repo = project(
+        &home,
+        &[
+            ("page.js", "module.exports = (n,s) => Math.floor(n/s);"),
+            (
+                "lint.js",
+                "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');",
+            ),
+        ],
+    );
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        "example",
+        json!({"rules":[
+            {"match":"Write a failing regression test","wait_for_steer":true,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
+            {"match":"Implement the plan and make","files":{"page.js":"module.exports = (n,s) => Math.ceil(n/s);"}},
+            {"match":"Fix the diagnosed verification failure","files":{"page.js":"module.exports = (n,s) => Math.ceil(n/s);"}}
+        ]}),
+        "codex",
+    )
+    .await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false,
+               "test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}),
+    )
+    .await;
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let implement = format!("{id}:implement");
+
+    // A request mirrored while the plan is still pending is working context, not a review
+    // requirement.
+    call(
+        &mut c,
+        "orc.steer_mirror",
+        json!({"project_id":"example","sub_thread_id":implement,"text":"Before approval: keep the old rounding."}),
+    )
+    .await;
+    let plan = pending_task(&mut c, &id).await;
+    assert_eq!(plan["action_key"], "document-type:plan", "{plan}");
+    // Accepting drives the implementation to its next pause on the calling connection, so the
+    // mid-task message travels on a second connection, as it does from the desktop.
+    let mut operator = client(&daemon).await;
+    let request = "Also document how partial pages round up.";
+    tokio::join!(
+        async {
+            while !home.dir.path().join("ready-to-steer").exists() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let live = wait_turn(&mut operator, |t| {
+                t["sub_thread_id"] == implement && t["status"] == "running"
+            })
+            .await;
+            // Mirrored before the provider is released, so the mirror precedes the review.
+            call(
+                &mut operator,
+                "orc.steer_mirror",
+                json!({"project_id":"example","sub_thread_id":implement,"text":request}),
+            )
+            .await;
+            let steered = call(
+                &mut operator,
+                "provider.turn.steer",
+                json!({"turn_id": live["turn_id"], "input": request}),
+            )
+            .await;
+            assert_eq!(steered["delivered"], true, "{steered}");
+        },
+        accept(&mut c, &plan, "accept-plan"),
+    );
+
+    let review = pending_task(&mut c, &id).await;
+    assert_eq!(review["action_key"], "document-type:review", "{review}");
+    assert_eq!(review["title"], "Review 1 of the change");
+    let calls = fake_provider::calls(home.dir.path());
+    let diffs: Vec<&str> = calls
+        .iter()
+        .filter(|t| t["account"] == "fixture-reviewer")
+        .filter_map(|t| t["prompt"].as_str())
+        .filter(|p| p.contains("Review subject: diff:"))
+        .collect();
+    assert_eq!(diffs.len(), 1, "{}", Value::Array(calls.clone()));
+    let prompt = diffs[0];
+    let requirements = prompt
+        .split("Additional user requirements (in order):\n")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(requirements.starts_with(request), "{prompt}");
+    assert!(!prompt.contains("Before approval"), "{prompt}");
+
+    accept(&mut c, &review, "accept-review").await;
+    let merge = pending_task(&mut c, &id).await;
+    assert_eq!(
+        merge["title"], "Merge the reviewed change into main?",
+        "{merge}"
+    );
+    accept(&mut c, &merge, "accept-merge").await;
+    let result = settled(&mut c, &id).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(
+        git(&repo, &["rev-parse", "main"]),
+        result["outputs"]["implement"]["head"]
+    );
+    // The subject names the whole change (the plan summary), not its first task.
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%an <%ae>%n%s"]),
+        "Local Developer <local@example.invalid>\nImplement single-flight refresh with backoff."
+    );
+    assert!(Command::new("node")
+        .arg("regression.test.js")
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_only_pipelines_run_at_dial_75_without_an_approval_card() {
+    for command in ["cat README.md | head -5", "cd src && ls"] {
+        pipeline(command, false).await;
+    }
+}
+
+#[tokio::test]
+async fn writing_and_deleting_pipelines_raise_an_approval_card_at_dial_75() {
+    for command in ["ls > out", "ls && rm x"] {
+        pipeline(command, true).await;
+    }
+}
+
+/// One run whose research turn asks to run `command`; `card` says whether the daemon must
+/// ask the operator (`true`) or let it run unasked (`false`).
+async fn pipeline(command: &'static str, card: bool) {
+    let home = Home::new();
+    let repo = project(
+        &home,
+        &[
+            ("README.md", "# Example\n\nSecond line.\n"),
+            ("src/lib.rs", "pub fn pages() {}\n"),
+            ("x", "must survive\n"),
+        ],
+    );
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    fake_provider::register(
+        &mut c,
+        home.dir.path(),
+        json!([
+            {"match":"Produce a `findings`","approval":"Bash","command":command,
+             "files":{"approved.txt":"the provider continued past the request"},
+             "reply":valid_example(DocumentTypeKey::Findings)}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        call(&mut c, "governance.dial.get", json!({})).await["value"],
+        75
+    );
+    call(&mut c, "governance.dial.set", json!({"value":75})).await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false}),
+    )
+    .await;
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let research = format!("{id}:research");
+    let turn = wait_turn(&mut c, |t| {
+        t["sub_thread_id"] == research
+            && (t["status"] != "running" || t["pending_approvals"].as_u64() > Some(0))
+    })
+    .await;
+    assert_eq!(
+        turn["pending_approvals"],
+        if card { 1 } else { 0 },
+        "{command}: wrong approval count for {turn}"
+    );
+    assert_eq!(
+        turn["status"],
+        if card { "running" } else { "completed" },
+        "{command}"
+    );
+    // The card is published before the provider is left parked; read the whole buffer.
+    let mut page = call(
+        &mut c,
+        "provider.turn.events",
+        json!({"turn_id": turn["turn_id"]}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while announced(&page).len() != usize::from(card) {
+        assert!(Instant::now() < deadline, "{command}: {page}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        page = call(
+            &mut c,
+            "provider.turn.events",
+            json!({"turn_id": turn["turn_id"]}),
+        )
+        .await;
+    }
+    let marker = std::fs::read_to_string(repo.join("approved.txt")).ok();
+    if card {
+        let cards = announced(&page);
+        assert_eq!(cards.len(), 1, "{command}: {page}");
+        assert_eq!(cards[0]["tool_name"], "Bash", "{command}");
+        assert_eq!(cards[0]["input"]["command"], command, "{command}");
+        assert_eq!(
+            page["pending_approvals"][0]["request"]["input"]["command"],
+            command
+        );
+        assert_eq!(
+            marker, None,
+            "{command}: the provider must wait for the operator"
+        );
+    } else {
+        assert_eq!(page["status"], "completed", "{command}: {page}");
+        assert_eq!(
+            marker.as_deref(),
+            Some("the provider continued past the request"),
+            "{command}"
+        );
+    }
+    assert!(!repo.join("out").exists(), "{command}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("x")).unwrap(),
+        "must survive\n"
+    );
+    // The request came from inside the project, so `README.md` and `src` resolved there.
+    assert_eq!(
+        fake_provider::calls(home.dir.path())[0]["cwd"],
+        json!(repo.canonicalize().unwrap())
+    );
+    call(&mut c, "workflow.cancel", json!({"workflow_id":id})).await;
+    assert_eq!(settled(&mut c, &id).await["status"], "cancelled");
+    daemon.shutdown().await;
+}
