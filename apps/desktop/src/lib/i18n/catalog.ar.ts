@@ -921,7 +921,7 @@ export const ar: Record<MessageKey, string> = {
   "role.orchestrator": "Tamma",
   "role.implementer": "المطوّر",
   "role.developer": "المطوّر",
-  "role.ux_designer": "مصمّم تجربة المستخدم",
+  "role.ux_designer": "مصمّم الواجهة",
   "role.reviewer": "المراجع",
   "role.tester": "المختبِر",
   "role.qa": "ضمان الجودة",

@@ -326,9 +326,6 @@ impl Agent for HubAgent {
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
-        if req.role == crate::ux_design::ROLE {
-            spec.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
-        }
         let v = self.run_owned(spec, &req.sub_thread_id)?;
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         let identity = v["selected"]["instance_id"]
@@ -548,7 +545,7 @@ impl ImplementRequest {
     pub fn render_prompt(&self) -> String {
         let mut prompt = format!("{} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\nPlan: {}\nTest specification: {}\nDiagnosis: {}", self.instruction(), self.plan, json!(self.test_spec), json!(self.diagnosis));
         if let Some(brief) = &self.design_brief {
-            prompt.push_str(&format!("\nDesign brief (required): {brief}"));
+            prompt.push_str(&crate::ux_design::render_design_brief(brief));
         }
         prompt
     }

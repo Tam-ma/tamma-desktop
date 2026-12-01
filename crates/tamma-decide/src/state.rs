@@ -219,6 +219,7 @@ pub enum StageKind {
     Research,
     Ambiguity,
     Plan,
+    UxDesign,
     TestPlan,
     Implement,
     VisualVerify,
@@ -244,6 +245,8 @@ impl StageKind {
             Self::Research
         } else if lower.contains("ambiguity") || lower.contains("clarity") {
             Self::Ambiguity
+        } else if lower.contains("ux_design") || lower.contains("ux-design") {
+            Self::UxDesign
         } else if lower.contains("plan") {
             Self::Plan
         } else if lower.contains("implement") || lower.contains("code") || lower.contains("fix") {

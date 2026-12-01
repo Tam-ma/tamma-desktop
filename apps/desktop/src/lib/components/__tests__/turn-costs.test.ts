@@ -65,7 +65,7 @@ describe("turn cost totals model", () => {
     const tr = (k: Parameters<typeof i18n.t>[0]) => i18n.t(k);
     expect(roleLabel("orchestrator", tr)).toBe("Tamma");
     expect(roleLabel("orc", tr)).toBe("Tamma");
-    expect(roleLabel("ux_designer", tr)).toBe("UX designer");
+    expect(roleLabel("ux_designer", tr)).toBe("Interface designer");
     expect(roleLabel("security-reviewer", tr)).toBe("Security reviewer");
     expect(normalizeTotals(null).total.turns).toBe(0);
   });

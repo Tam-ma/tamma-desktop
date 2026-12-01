@@ -303,6 +303,35 @@ fn output_violation() -> Violation {
     )
 }
 
+fn design_failure_message(violations: &[Violation]) -> String {
+    let mut details = Vec::new();
+    for violation in violations {
+        let detail = match violation.code.as_str() {
+            "OUTPUT.NOT_JSON" => "the design reply was not valid JSON".to_owned(),
+            _ if violation.message == "required" => {
+                "a required document field is missing".to_owned()
+            }
+            _ if violation.message.trim().is_empty() => {
+                "the design reply does not match the document contract".to_owned()
+            }
+            _ => violation.message.trim().trim_end_matches('.').to_owned(),
+        };
+        if !details.contains(&detail) {
+            details.push(detail);
+        }
+        if details.len() == 6 {
+            break;
+        }
+    }
+    if details.is_empty() {
+        details.push("the design brief is missing required information".into());
+    }
+    format!(
+        "The design brief is still incomplete after one retry: {}.",
+        details.join("; ")
+    )
+}
+
 fn agent_input(d: &StoredDocument) -> AgentInput {
     AgentInput {
         document_id: d.envelope.document_id.clone(),
@@ -655,15 +684,19 @@ impl Workflows {
         let body = output.get("body").filter(|b| b.is_object()).cloned();
         let now = self.now();
         let limits = self.cfg.limits.clone();
+        let mut ux_failure = None;
         let escalated = self.tx(|tx| {
             let report = match &body {
                 Some(b) => validate_body(spec.document_type, b, &spec.refs),
                 None => ValidationReport::from_violations(vec![output_violation()]),
             };
             let mut report = report;
-            if report.ok && spec.role == crate::ux_design::ROLE {
+            if spec.role == crate::ux_design::ROLE {
                 if let Some(b) = &body {
-                    report = crate::ux_design::validate_brief(b, ctx.cwd.as_deref());
+                    report
+                        .violations
+                        .extend(crate::ux_design::validate_brief(b, ctx.cwd.as_deref()).violations);
+                    report = ValidationReport::from_violations(report.violations);
                 }
             }
             if report.ok {
@@ -699,23 +732,29 @@ impl Workflows {
                 };
                 if run.repair_attempt >= max_repairs {
                     if spec.role == crate::ux_design::ROLE {
-                        let sections = report
-                            .violations
-                            .iter()
-                            .map(|v| v.pointer.as_str())
-                            .take(8)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        return Err(WorkflowError::coded(
-                            tamma_core::ErrorCode::Conflict,
-                            "UX_DESIGN.BRIEF_INVALID",
-                            format!("Design brief is incomplete after one retry. Fix: {sections}."),
-                        )
-                        .with_data(json!({
-                            "code": "UX_DESIGN.BRIEF_INVALID",
-                            "violations": report.violations,
-                            "retries": 1,
-                        })));
+                        let message = design_failure_message(&report.violations);
+                        run.phase = Phase::Rejected;
+                        run.context.reject_reason = Some(message.clone());
+                        run.context.violations = report.violations.clone();
+                        save_run(
+                            tx,
+                            &run,
+                            Some(LifecycleOutcome::ValidationExhausted.as_str()),
+                            &now,
+                        )?;
+                        ux_failure = Some(
+                            WorkflowError::coded(
+                                tamma_core::ErrorCode::Conflict,
+                                "UX_DESIGN.BRIEF_INVALID",
+                                message,
+                            )
+                            .with_data(json!({
+                                "code": "UX_DESIGN.BRIEF_INVALID",
+                                "violations": report.violations,
+                                "retries": 1,
+                            })),
+                        );
+                        return Ok(true);
                     }
                     self.escalate(
                         tx,
@@ -838,6 +877,9 @@ impl Workflows {
             Ok(false)
         })?;
         self.cfg.faults.hit("lifecycle.validate.after_commit")?;
+        if let Some(error) = ux_failure {
+            return Err(error);
+        }
         let _ = escalated;
         Ok(None)
     }
@@ -1786,7 +1828,7 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::BacklogOrdering => "backlog order",
         DocumentTypeKey::SprintPlan => "sprint plan",
         DocumentTypeKey::ThreatModel => "threat model",
-        DocumentTypeKey::UxSpec => "UX spec",
+        DocumentTypeKey::UxSpec => "design brief",
         DocumentTypeKey::Clarification => "clarification",
         DocumentTypeKey::Decomposition => "task breakdown",
         DocumentTypeKey::Design => "design",
@@ -1860,7 +1902,7 @@ fn acceptance_summary(key: DocumentTypeKey) -> String {
         }
         _ => format!(
             "Review the {} and decide whether work should continue.",
-            key.name().to_lowercase()
+            plain_document_subject(key)
         ),
     }
 }
@@ -1900,6 +1942,10 @@ mod tests {
         assert_eq!(
             acceptance_summary(DocumentTypeKey::Plan),
             "Review the plan and decide whether work should continue."
+        );
+        assert_eq!(
+            acceptance_summary(DocumentTypeKey::UxSpec),
+            "Review the design brief and decide whether work should continue."
         );
     }
 

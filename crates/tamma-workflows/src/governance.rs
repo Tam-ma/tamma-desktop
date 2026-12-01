@@ -225,7 +225,7 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 "read-only",
                 true,
                 ALWAYS_HUMAN,
-                "Provisional: ask the user before preparing a project-specific UI design brief.",
+                "Prepare a design brief from the project's existing styles.",
             ),
             d(
                 "agent-action:implement-task",
@@ -1023,7 +1023,10 @@ mod tests {
         );
         let design = cat.get("agent-action:design-ux").unwrap();
         assert_eq!(design.shipped_min_autonomy, ALWAYS_HUMAN);
-        assert!(design.description.contains("Provisional"));
+        assert_eq!(
+            design.description,
+            "Prepare a design brief from the project's existing styles."
+        );
         assert!(PROVISIONAL_ACTION_KEYS.contains(&design.key.as_str()));
     }
 
