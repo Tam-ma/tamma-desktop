@@ -37,7 +37,6 @@ use crate::driver::{
 };
 use crate::drivers::harness::classify_text;
 use crate::ids::DriverKind;
-use crate::registry::ProviderInstance;
 use crate::usage::{UsageSnapshot, WindowKind};
 
 /// Largest single SSE event / NDJSON line accepted from an endpoint.
@@ -1468,28 +1467,28 @@ async fn stream_turn(
     })
 }
 
-impl ProviderDriver for HttpApiDriver {
-    /// `reasoning_effort` for OpenAI's reasoning models (`o1`/`o3`/`o4`/`gpt-5` and later) on
-    /// both OpenAI wire dialects. The other APIs expose no reasoning dial here.
-    fn model_options(&self, _instance: &ProviderInstance, model: &str) -> Vec<ModelOption> {
-        if self.api != HttpApi::OpenAi || !is_openai_reasoning_model(model) {
-            return Vec::new();
-        }
-        vec![ModelOption {
-            id: "reasoning_effort".into(),
-            label: "Reasoning effort".into(),
-            kind: ModelOptionKind::Select,
-            choices: [("low", "Low"), ("medium", "Medium"), ("high", "High")]
-                .iter()
-                .map(|(id, label)| ModelOptionChoice {
-                    id: (*id).into(),
-                    label: (*label).into(),
-                    is_default: *id == "medium",
-                })
-                .collect(),
-        }]
+/// `reasoning_effort` for OpenAI's reasoning models (`o1`/`o3`/`o4`/`gpt-5` and later) on
+/// both OpenAI wire dialects. The other APIs expose no reasoning dial here.
+pub(crate) fn model_options(model: &str) -> Vec<ModelOption> {
+    if !is_openai_reasoning_model(model) {
+        return Vec::new();
     }
+    vec![ModelOption {
+        id: "reasoning_effort".into(),
+        label: "Reasoning effort".into(),
+        kind: ModelOptionKind::Select,
+        choices: [("low", "Low"), ("medium", "Medium"), ("high", "High")]
+            .iter()
+            .map(|(id, label)| ModelOptionChoice {
+                id: (*id).into(),
+                label: (*label).into(),
+                is_default: *id == "medium",
+            })
+            .collect(),
+    }]
+}
 
+impl ProviderDriver for HttpApiDriver {
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::Http);
         c.structured_turns = true;

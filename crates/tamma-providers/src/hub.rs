@@ -24,9 +24,9 @@ use crate::clock::{rfc3339, Clock, SystemClock};
 use crate::cost::{format_usd, Attribution, Bucket, CostLedger, Micros, Period, PriceBook};
 use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
 use crate::driver::{
-    check_turn_options, Capabilities, DriverContext, DriverFactory, ErrorKind, HealthReport,
-    McpServerSpec, ProviderError, RedeemOutcome, TurnExecutionContext, TurnOptions, TurnOutcome,
-    TurnRequest,
+    check_turn_options, model_options, Capabilities, DriverContext, DriverFactory, ErrorKind,
+    HealthReport, McpServerSpec, ProviderError, RedeemOutcome, TurnExecutionContext, TurnOptions,
+    TurnOutcome, TurnRequest,
 };
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
@@ -2007,7 +2007,6 @@ impl ProviderHub {
                 let mut v = self.instance_view(i);
                 if let Some(o) = v.as_object_mut() {
                     o.insert("status".into(), json!(inner.state.account_status(i, now)));
-                    let driver = self.factory.driver(i);
                     let mut options = serde_json::Map::new();
                     let default_model = i
                         .default_model
@@ -2020,7 +2019,7 @@ impl ProviderHub {
                         } else {
                             model
                         };
-                        let supported = driver.model_options(i, id);
+                        let supported = model_options(&i.driver, &i.config, id);
                         if !supported.is_empty() {
                             options.insert(model.clone(), json!(supported));
                         }
@@ -2945,10 +2944,7 @@ impl ProviderHub {
                 let inst = inner.state.registry.live(&selection.instance_id)?.clone();
                 // Options come from the WebView: only what the model's driver advertises runs.
                 if let Some(options) = &spec.options {
-                    let supported = self
-                        .factory
-                        .driver(&inst)
-                        .model_options(&inst, &selection.model);
+                    let supported = model_options(&inst.driver, &inst.config, &selection.model);
                     check_turn_options(options, &supported).map_err(HubError::invalid)?;
                 }
                 let fence = inner.attempts.begin(

@@ -385,6 +385,23 @@ impl ModelOption {
     }
 }
 
+/// The reasoning options the account's driver can apply to `model` on a turn, in the order they
+/// are shown. Empty when the model has none. Read from the instance's configuration only: no
+/// driver is built, no process is started and no request is made, so `provider.account.list`
+/// stays a cheap read even while a driver is busy.
+pub fn model_options(
+    kind: &crate::ids::DriverKind,
+    config: &serde_json::Value,
+    model: &str,
+) -> Vec<ModelOption> {
+    match kind {
+        crate::ids::DriverKind::ClaudeAgent => crate::drivers::claude::model_options(config, model),
+        crate::ids::DriverKind::Codex => crate::drivers::codex::model_options(model),
+        crate::ids::DriverKind::OpenAiApi => crate::drivers::http_api::model_options(model),
+        _ => Vec::new(),
+    }
+}
+
 /// `Err(what)` when a chosen option is not one the model advertises, or picks a choice it
 /// does not offer. The model's own list is the only source of truth.
 pub fn check_turn_options(options: &TurnOptions, supported: &[ModelOption]) -> Result<(), String> {
@@ -674,13 +691,6 @@ pub trait ProviderDriver: Send + Sync + Debug {
         Err(ProviderError::unsupported(
             "model discovery is not supported by this driver",
         ))
-    }
-
-    /// The reasoning options this account's driver can apply to `model` on a turn, in the order
-    /// they are shown. Empty when the model has none (the default). Read from the instance's
-    /// configuration only: no process is started and no request is made.
-    fn model_options(&self, _instance: &ProviderInstance, _model: &str) -> Vec<ModelOption> {
-        Vec::new()
     }
 
     /// Explicit sign-in status check (`provider.account.setup.check`): the harness's official

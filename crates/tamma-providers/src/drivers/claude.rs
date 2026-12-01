@@ -1164,6 +1164,43 @@ const EFFORT_LEVELS: &[(&str, &str)] = &[
     ("max", "Max"),
 ];
 
+/// `--effort` and the `fastMode` setting exist on the `stream_json` transport only; the
+/// bridge's start frame carries neither.
+pub(crate) fn model_options(config: &Value, model: &str) -> Vec<ModelOption> {
+    if !matches!(
+        ClaudeTransport::from_config(config),
+        Ok(ClaudeTransport::StreamJson)
+    ) {
+        return Vec::new();
+    }
+    let default = if model.contains("opus") {
+        "high"
+    } else {
+        "medium"
+    };
+    vec![
+        ModelOption {
+            id: "reasoning_effort".into(),
+            label: "Reasoning effort".into(),
+            kind: ModelOptionKind::Select,
+            choices: EFFORT_LEVELS
+                .iter()
+                .map(|(id, label)| ModelOptionChoice {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                    is_default: *id == default,
+                })
+                .collect(),
+        },
+        ModelOption {
+            id: "fast_mode".into(),
+            label: "Fast mode".into(),
+            kind: ModelOptionKind::Boolean,
+            choices: Vec::new(),
+        },
+    ]
+}
+
 impl ProviderDriver for ClaudeDriver {
     fn catalog_is_builtin(&self) -> bool {
         true
@@ -1172,43 +1209,6 @@ impl ProviderDriver for ClaudeDriver {
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         // Aliases and full ids both resolve through the signed-in account on each turn.
         Ok(MODEL_ALIASES.iter().map(|s| (*s).to_owned()).collect())
-    }
-
-    /// `--effort` and the `fastMode` setting exist on the `stream_json` transport only; the
-    /// bridge's start frame carries neither.
-    fn model_options(&self, instance: &ProviderInstance, model: &str) -> Vec<ModelOption> {
-        if !matches!(
-            ClaudeTransport::from_config(&instance.config),
-            Ok(ClaudeTransport::StreamJson)
-        ) {
-            return Vec::new();
-        }
-        let default = if model.contains("opus") {
-            "high"
-        } else {
-            "medium"
-        };
-        vec![
-            ModelOption {
-                id: "reasoning_effort".into(),
-                label: "Reasoning effort".into(),
-                kind: ModelOptionKind::Select,
-                choices: EFFORT_LEVELS
-                    .iter()
-                    .map(|(id, label)| ModelOptionChoice {
-                        id: (*id).into(),
-                        label: (*label).into(),
-                        is_default: *id == default,
-                    })
-                    .collect(),
-            },
-            ModelOption {
-                id: "fast_mode".into(),
-                label: "Fast mode".into(),
-                kind: ModelOptionKind::Boolean,
-                choices: Vec::new(),
-            },
-        ]
     }
 
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {

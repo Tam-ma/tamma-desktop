@@ -1430,7 +1430,7 @@ impl CodexDriver {
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        let mut params = Self::thread_params(ctx, model, &servers, req.options.as_ref());
+        let mut params = Self::thread_params(ctx, model, servers, req.options.as_ref());
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
                 params["threadId"] = json!(safe_token("native thread id", id)?);
@@ -1955,34 +1955,34 @@ impl CodexDriver {
     }
 }
 
-impl ProviderDriver for CodexDriver {
-    /// `model_reasoning_effort` for the reasoning models: the `gpt-5` family also offers
-    /// `minimal`. Other models have no reasoning dial.
-    fn model_options(&self, _instance: &ProviderInstance, model: &str) -> Vec<ModelOption> {
-        let m = model.to_ascii_lowercase();
-        let levels: &[&str] =
-            if m.starts_with("gpt-5") || m.starts_with("gpt-6") || m.contains("codex") {
-                &["minimal", "low", "medium", "high"]
-            } else if m.starts_with('o') && m.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
-                &["low", "medium", "high"]
-            } else {
-                return Vec::new();
-            };
-        vec![ModelOption {
-            id: "reasoning_effort".into(),
-            label: "Reasoning effort".into(),
-            kind: ModelOptionKind::Select,
-            choices: levels
-                .iter()
-                .map(|id| ModelOptionChoice {
-                    id: (*id).into(),
-                    label: title_case(id),
-                    is_default: *id == "medium",
-                })
-                .collect(),
-        }]
-    }
+/// `model_reasoning_effort` for the reasoning models: the `gpt-5` family also offers
+/// `minimal`. Other models have no reasoning dial.
+pub(crate) fn model_options(model: &str) -> Vec<ModelOption> {
+    let m = model.to_ascii_lowercase();
+    let levels: &[&str] = if m.starts_with("gpt-5") || m.starts_with("gpt-6") || m.contains("codex")
+    {
+        &["minimal", "low", "medium", "high"]
+    } else if m.starts_with('o') && m.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+        &["low", "medium", "high"]
+    } else {
+        return Vec::new();
+    };
+    vec![ModelOption {
+        id: "reasoning_effort".into(),
+        label: "Reasoning effort".into(),
+        kind: ModelOptionKind::Select,
+        choices: levels
+            .iter()
+            .map(|id| ModelOptionChoice {
+                id: (*id).into(),
+                label: title_case(id),
+                is_default: *id == "medium",
+            })
+            .collect(),
+    }]
+}
 
+impl ProviderDriver for CodexDriver {
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut caps = match CodexTransport::from_config(&ctx.instance.config) {
             Ok(CodexTransport::Exec) => {
