@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 
-pub use github::{GhCheck, GhPr};
+pub use github::{GhCheck, GhIssue, GhPr};
 pub use linear::LinearDemo;
 
 /// A registered fake identity.
@@ -229,6 +229,42 @@ impl FakeProviders {
         let mut s = self.lock();
         let now = s.tick();
         s.gh.merge_external(repo, number, &now);
+    }
+
+    /// Adds an open issue.
+    pub fn gh_add_issue(&self, repo: &str, number: u64, title: &str, body: &str, labels: &[&str]) {
+        let mut s = self.lock();
+        let now = s.tick();
+        s.gh.add_issue(repo, number, title, body, labels, &now);
+    }
+
+    /// Adds a comment to an issue as `author`.
+    pub fn gh_comment_issue(&self, repo: &str, number: u64, author: &str, body: &str) {
+        let mut s = self.lock();
+        let now = s.tick();
+        if let Some(i) = s.gh.issue_mut(repo, number) {
+            i.comments.push((author.to_owned(), body.to_owned()));
+            i.updated_at = now;
+        }
+    }
+
+    /// Records that pull request `pr` (same repository) mentions issue `number`.
+    pub fn gh_link_issue_pr(&self, repo: &str, number: u64, pr: u64) {
+        if let Some(i) = self.lock().gh.issue_mut(repo, number) {
+            i.linked_prs.push(pr);
+        }
+    }
+
+    /// A snapshot of one issue.
+    pub fn gh_issue(&self, repo: &str, number: u64) -> Option<GhIssue> {
+        self.lock().gh.issue(repo, number)
+    }
+
+    /// Opens a Dependabot alert.
+    pub fn gh_add_alert(&self, repo: &str, number: u64) {
+        let mut s = self.lock();
+        let now = s.tick();
+        s.gh.add_alert(repo, number, &now);
     }
 
     /// Creates a Projects v2 project with Status / Estimate / Sprint / Notes / Assignees fields.

@@ -79,6 +79,7 @@ export const PROJECTED_TYPES = [
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
   "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
+  "ORC.BUILTIN_TOOL.COMPLETED", "ORC.TRIGGER.RECEIVED", "ORC.TRIGGER.INTERRUPTED",
   "ORC.FOCUS.REQUESTED",
   "SUBTHREAD.SPAWN.RECORDED",
   "SUBTHREAD.STATUS.CHANGED",
@@ -160,6 +161,24 @@ const TOOL_ACTIVITY: Record<string, string> = {
   "provider.accounts": "Tamma checked your AI accounts",
   "workflow.cancel": "Tamma stopped a run",
   "schedule.run_now": "Tamma started a scheduled run",
+};
+
+/** Tamma's built-in tools, as "<who> <did what>". */
+const BUILTIN_ACTIVITY: Record<string, string> = {
+  "issue.read": "read an issue",
+  "issue.update": "updated an issue",
+  "watch.file": "started watching project files",
+  "watch.alert": "started watching issues or alerts",
+  "wake.schedule": "scheduled a wake-up",
+  "watch.list": "checked its watchers",
+  "watch.cancel": "cancelled a watcher",
+};
+for (const [tool, did] of Object.entries(BUILTIN_ACTIVITY)) TOOL_ACTIVITY[tool] = `Tamma ${did}`;
+
+const WAKE_REASON: Record<string, string> = {
+  wake: "Scheduled wake-up",
+  file: "Watched files changed",
+  alert: "Watched issues or alerts changed",
 };
 
 type Payload = Record<string, unknown>;
@@ -683,7 +702,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const lintCmd = formatCommandArgv(lint);
       if (lintCmd) details.push(`Lint: ${lintCmd}`);
       const labels: Record<string, string> = {
-        "ORC.TOOL.APPROVAL_REQUIRED": "Ready to start",
+        // A held built-in tool call has no start proposal: it waits for the person's OK.
+        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? "Ready to start" : "Needs your OK",
         "ORC.TOOL.DENIED": "Action blocked by your settings",
         "ORC.TOOL.FAILED": "Tamma could not complete the action",
       };
@@ -691,6 +711,33 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       pushThread(state, projectId, {
         kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
         proposalId: pending ? proposalId : null, details, runId: str(p, "workflowId"),
+      });
+      return;
+    }
+    case "ORC.BUILTIN_TOOL.COMPLETED": {
+      // Tamma's own calls already show as ORC.TOOL.* activity; this records agents' and yours.
+      const projectId = str(p, "projectId");
+      const did = BUILTIN_ACTIVITY[String(p["tool"])];
+      const caller = str(p, "caller");
+      if (!projectId || !did || caller === "tamma") return;
+      pushThread(state, projectId, {
+        kind: "activity", id: ev.event_id, at: at(ev), label: `${caller === "person" ? "You" : "An agent"} ${did}`,
+        projectId, proposalId: null, details: [], runId: null,
+      });
+      return;
+    }
+    case "ORC.TRIGGER.RECEIVED":
+    case "ORC.TRIGGER.INTERRUPTED": {
+      const projectId = str(p, "projectId");
+      if (!projectId) return;
+      const received = ev.type === "ORC.TRIGGER.RECEIVED";
+      const label = received
+        ? (WAKE_REASON[String(p["kind"])] ?? "Tamma woke up")
+        : "A wake-up was interrupted by a restart and was not repeated";
+      const details = received ? [str(p, "label")].filter((v): v is string => v !== null) : [];
+      if (received && p["late"] === true) details.push("Ran late: Tamma was offline at the scheduled time");
+      pushThread(state, projectId, {
+        kind: "activity", id: ev.event_id, at: at(ev), label, projectId, proposalId: null, details, runId: null,
       });
       return;
     }

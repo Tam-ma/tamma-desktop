@@ -252,7 +252,53 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.schedule_create(json!({"schedule_id": "k1", "definition_id": "adl.triage", "trigger": {"kind": "git", "ref": "main"}}), "local:test").unwrap();
     h.faults.arm("schedule.after_claim", 1);
     let _ = wf.schedule_trigger(json!({"schedule_id": "k1", "source_key": "main@1"}));
+
+    // Built-in tools: issues, watchers and wake-ups (a person confirms below the maximum).
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.add(tamma_workflows::issues::Issue {
+        tracker: tamma_workflows::issues::Tracker::Github,
+        reference: "acme/app#1".into(),
+        title: "t".into(),
+        body: "b".into(),
+        state: "open".into(),
+        labels: Vec::new(),
+        comments: Vec::new(),
+        linked_prs: Vec::new(),
+        url: "https://github.com/acme/app/issues/1".into(),
+        updated_at: "t".into(),
+    });
+    wf.set_issue_tracker(issues);
+    let person = tamma_workflows::tools::ToolCaller::Person {
+        project_id: "proj".into(),
+        principal: "local-uid:1".into(),
+        confirmed: true,
+    };
+    wf.builtin_tool_call(&person, "issue.read", json!({"issue": "acme/app#1"}))
+        .unwrap();
+    let wake = wf
+        .builtin_tool_call(&person, "wake.schedule", json!({"in_minutes": 1}))
+        .unwrap();
+    let cancel = wf
+        .builtin_tool_call(&person, "wake.schedule", json!({"in_minutes": 9}))
+        .unwrap();
+    wf.builtin_tool_call(
+        &person,
+        "watch.cancel",
+        json!({"watch_id": cancel["result"]["watch"]["watch_id"]}),
+    )
+    .unwrap();
+    assert!(wake["result"]["watch"]["watch_id"].is_string());
+    h.clock.advance(2 * 60_000);
+    wf.watch_tick().unwrap();
     drop(wf);
+    // The wake was recorded with no host to run it; mark it as cut off mid-turn.
+    rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE orc_messages SET state = 'waking' WHERE channel = 'trigger'",
+            [],
+        )
+        .unwrap();
     h.open().recover().unwrap();
 }
 

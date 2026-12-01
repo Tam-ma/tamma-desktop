@@ -1,0 +1,195 @@
+//! `tracker.issue.*`: one issue shape over GitHub and the Linear cache, governed and
+//! idempotent updates, and metadata-only search for alert watchers.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::{Fx, GH_TOKEN_A};
+use serde_json::json;
+use tamma_connectors::Decision;
+
+fn seeded() -> Fx {
+    let fx = Fx::new();
+    fx.bind_github("gh-a", GH_TOKEN_A);
+    fx.fake.gh_add_issue(
+        "acme/app",
+        7,
+        "Login button does nothing",
+        "Clicking Sign in on Safari has no effect.",
+        &["bug", "web"],
+    );
+    fx.fake
+        .gh_comment_issue("acme/app", 7, "carol", "Also on Firefox.");
+    fx.fake.gh_link_issue_pr("acme/app", 7, 12);
+    fx
+}
+
+#[test]
+fn reads_a_github_issue_with_comments_and_linked_pull_requests() {
+    let fx = seeded();
+    let v = fx.call(
+        "tracker.issue.read",
+        json!({"account_id": "gh-a", "repo": "acme/app", "number": 7}),
+    );
+    let issue = &v["issue"];
+    assert_eq!(issue["tracker"], "github");
+    assert_eq!(issue["reference"], "acme/app#7");
+    assert_eq!(issue["title"], "Login button does nothing");
+    assert_eq!(issue["body"], "Clicking Sign in on Safari has no effect.");
+    assert_eq!(issue["state"], "open");
+    assert_eq!(issue["labels"], json!(["bug", "web"]));
+    assert_eq!(issue["comments"][0]["author"], "carol");
+    assert_eq!(issue["comments"][0]["body"], "Also on Firefox.");
+    assert_eq!(issue["linked_prs"].as_array().unwrap().len(), 1);
+    assert_eq!(issue["linked_prs"][0]["reference"], "acme/app#12");
+    assert_eq!(issue["linked_prs_complete"], true);
+}
+
+#[test]
+fn refuses_ambiguous_references_and_pull_requests() {
+    let fx = seeded();
+    let e = fx.err(
+        "tracker.issue.read",
+        json!({"account_id": "gh-a", "repo": "acme/app"}),
+    );
+    assert!(
+        e.to_string().contains("repo"),
+        "code: {:?}",
+        e.stable_code()
+    );
+    let e = fx.err(
+        "tracker.issue.read",
+        json!({"account_id": "gh-a", "repo": "acme/app", "number": 99}),
+    );
+    assert!(
+        e.to_string().to_lowercase().contains("not found"),
+        "code: {:?}",
+        e.stable_code()
+    );
+}
+
+#[test]
+fn updates_state_labels_and_comments_once_per_command() {
+    let fx = seeded();
+    let params = json!({
+        "account_id": "gh-a", "repo": "acme/app", "number": 7,
+        "state": "closed", "labels_add": ["fixed"], "labels_remove": ["web"],
+        "comment": "Fixed in the latest build.", "link_pr": "acme/app#12",
+        "command_id": "cmd-issue-7",
+    });
+    let v = fx.call("tracker.issue.update", params.clone());
+    assert_eq!(v["state"], "closed");
+    assert_eq!(v["labels"], json!(["bug", "fixed"]));
+    let issue = fx.fake.gh_issue("acme/app", 7).unwrap();
+    assert!(!issue.open);
+    assert_eq!(issue.patches, 1);
+    assert_eq!(issue.comments.len(), 2);
+    assert_eq!(
+        issue.comments[1].1,
+        "Fixed in the latest build.\n\nLinked pull request: acme/app#12"
+    );
+
+    // The same command replays its receipt instead of posting again.
+    let again = fx.call("tracker.issue.update", params);
+    assert_eq!(again["replayed"], true);
+    let issue = fx.fake.gh_issue("acme/app", 7).unwrap();
+    assert_eq!(issue.patches, 1);
+    assert_eq!(issue.comments.len(), 2);
+
+    let settled = fx.of_type("TRACKER.MUTATION.SETTLED");
+    let s = settled
+        .iter()
+        .find(|p| p["operation"] == "issue.update")
+        .unwrap();
+    assert_eq!(s["entity_id"], "acme/app#7");
+    // Metadata only: the comment text never reaches an event.
+    for p in fx.of_type("CONNECTOR.MUTATION.ADMITTED") {
+        assert!(!p.to_string().contains("latest build"));
+    }
+    assert!(!s.to_string().contains("latest build"));
+}
+
+#[test]
+fn updates_follow_the_connector_autonomy_gate() {
+    let fx = Fx::with(Decision::Human);
+    fx.bind_github("gh-a", GH_TOKEN_A);
+    fx.fake.gh_add_issue("acme/app", 3, "Typo", "", &[]);
+    let e = fx.err(
+        "tracker.issue.update",
+        json!({"account_id": "gh-a", "repo": "acme/app", "number": 3, "comment": "On it."}),
+    );
+    assert_eq!(e.stable_code(), Some("GOVERNANCE.CONFIRMATION_REQUIRED"));
+    assert!(fx.fake.gh_issue("acme/app", 3).unwrap().comments.is_empty());
+    fx.call(
+        "tracker.issue.update",
+        json!({"account_id": "gh-a", "repo": "acme/app", "number": 3, "comment": "On it.", "confirmed": true}),
+    );
+    assert_eq!(fx.fake.gh_issue("acme/app", 3).unwrap().comments.len(), 1);
+
+    let e = fx.err(
+        "tracker.issue.update",
+        json!({"account_id": "gh-a", "repo": "acme/app", "number": 3}),
+    );
+    assert!(
+        e.to_string().contains("no issue changes"),
+        "code: {:?}",
+        e.stable_code()
+    );
+}
+
+#[test]
+fn search_lists_issue_keys_without_pull_requests_and_open_alerts() {
+    let fx = seeded();
+    fx.fake
+        .gh_add_issue("acme/app", 8, "Crash on start", "", &["bug"]);
+    fx.fake.gh_add_issue("acme/app", 9, "Docs", "", &["docs"]);
+    fx.fake.gh_add_alert("acme/app", 4);
+    let v = fx.call(
+        "tracker.issue.search",
+        json!({"account_id": "gh-a", "repo": "acme/app", "labels": ["bug"]}),
+    );
+    let keys: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, vec!["#7", "#8"]);
+    // Only keys, labels and times: never titles or bodies.
+    assert!(!v.to_string().contains("Crash on start"));
+
+    let v = fx.call(
+        "tracker.issue.search",
+        json!({"account_id": "gh-a", "repo": "acme/app", "source": "security_alerts"}),
+    );
+    assert_eq!(v["items"][0]["key"], "alert:4");
+}
+
+#[test]
+fn reads_linear_issues_from_the_offline_cache() {
+    let fx = Fx::new();
+    fx.bind_linear();
+    fx.fake.linear_seed_demo();
+    fx.call("connector.sync.run", json!({"resource": "linear"}));
+    let v = fx.call("tracker.issue.read", json!({"key": "ENG-2"}));
+    let issue = &v["issue"];
+    assert_eq!(issue["tracker"], "linear");
+    assert_eq!(issue["reference"], "ENG-2");
+    assert_eq!(issue["title"], "Connector accounts");
+    assert_eq!(issue["state"], "open");
+    assert_eq!(issue["comments"][0]["body"], "Looks good");
+    assert_eq!(issue["comments"][0]["author"], "Ada");
+
+    let v = fx.call("tracker.issue.search", json!({}));
+    assert_eq!(v["items"].as_array().unwrap().len(), 3);
+
+    let e = fx.err(
+        "tracker.issue.update",
+        json!({"key": "ENG-2", "comment": "On it."}),
+    );
+    assert!(
+        e.to_string().contains("not available yet"),
+        "code: {:?}",
+        e.stable_code()
+    );
+}

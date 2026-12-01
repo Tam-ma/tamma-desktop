@@ -13,6 +13,7 @@
 //! | `workflow.start` / `status` / `list` / `resume` / `cancel` / `bookmarks` | D4-2/D4-3 lifecycle engine and ADL catalog |
 //! | `orc.chat` / `steer_mirror` / `tools` / `status` | D4-4 resident orchestrator |
 //! | `orc.agent.request` / `orc.agent.reply` | Agent channel: sub-agent help requests to their project's Tamma, bound to the caller's live turn |
+//! | `orc.tool.<name>` | Tamma's built-in tools (issues, watchers, wake-ups): an agent's token binds the call to its own project; a person calls from Tamma Desktop |
 //! | `governance.dial.get` / `dial.set` / `policy.check` | D4-5 autonomy dial and Action Catalog |
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
@@ -121,6 +122,71 @@ fn agent_call(
     }
 }
 
+/// Who is calling a built-in tool. An agent is bound to its own project by its token (never
+/// by a caller-supplied `project_id`); only a verified Tamma Desktop session may act as the
+/// person, and only that session may confirm a call the automation level holds for review.
+fn tool_caller(
+    threads: Option<&tamma_threads::Threads>,
+    desktop: bool,
+    principal: &str,
+    raw: &Value,
+) -> Result<tamma_workflows::tools::ToolCaller, WorkflowError> {
+    use tamma_workflows::tools::ToolCaller;
+    let refused = |m: &str| WorkflowError::new(ErrorCode::InvalidRequest, m.to_owned());
+    if let Some(token) = raw["agent_token"].as_str().filter(|t| !t.is_empty()) {
+        let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
+        let (thread_id, project) = threads
+            .agent_identity(token)
+            .map_err(|_| refused("invalid or expired agent token"))?;
+        let project_id =
+            project.ok_or_else(|| refused("this agent is not working in a project"))?;
+        if let Some(claimed) = raw["project_id"].as_str() {
+            if claimed != project_id {
+                return Err(refused("agents can only use tools for their own project"));
+            }
+        }
+        return Ok(ToolCaller::Agent {
+            project_id,
+            thread_id,
+        });
+    }
+    if !desktop {
+        return Err(refused(
+            "Tamma's tools are available to agents (with their token) and to Tamma Desktop",
+        ));
+    }
+    let project_id = raw["project_id"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+    Ok(ToolCaller::Person {
+        project_id,
+        principal: principal.to_owned(),
+        confirmed: raw["confirmed"].as_bool() == Some(true),
+    })
+}
+
+/// `orc.tool.<name>`: one built-in tool call through the project's governance gate.
+fn tool_call(
+    wf: &Workflows,
+    threads: Option<&tamma_threads::Threads>,
+    desktop: bool,
+    principal: &str,
+    method: &str,
+    raw: Value,
+) -> Result<Value, WorkflowError> {
+    let name = method.strip_prefix("orc.tool.").unwrap_or(method);
+    let caller = tool_caller(threads, desktop, principal, &raw)?;
+    let mut args = raw;
+    if let Some(o) = args.as_object_mut() {
+        for k in ["agent_token", "project_id", "confirmed"] {
+            o.remove(k);
+        }
+    }
+    wf.builtin_tool_call(&caller, name, args)
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -140,11 +206,16 @@ pub(crate) async fn dispatch(
         .load(std::sync::atomic::Ordering::SeqCst)
         > 0;
     let raw = raw.unwrap_or(Value::Null);
+    let desktop = peer.user_session == super::UserSessionKind::DesktopCapability;
     let threads = state.threads.clone();
     let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {
         if method.starts_with("orc.agent.") {
             return agent_call(&wf, &turns, &principal, &method, raw).map_err(rpc_error);
+        }
+        if method.starts_with("orc.tool.") {
+            return tool_call(&wf, threads.as_deref(), desktop, &principal, &method, raw)
+                .map_err(rpc_error);
         }
         if method == "governance.dial.request" {
             return wf
@@ -176,5 +247,53 @@ pub(crate) async fn dispatch(
     {
         Ok(r) => r,
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "workflow task failed")),
+    }
+}
+
+#[cfg(test)]
+mod tool_gate_tests {
+    use super::*;
+    use serde_json::json;
+    use tamma_workflows::tools::ToolCaller;
+
+    #[test]
+    fn only_desktop_or_an_agent_token_may_call_built_in_tools() {
+        let e = tool_caller(None, false, "local:cli", &json!({"project_id": "p1"})).unwrap_err();
+        assert!(e.message.contains("Tamma Desktop"), "{}", e.message);
+        // A token without the thread runtime cannot be resolved, so it is refused.
+        let e = tool_caller(None, true, "local:desktop", &json!({"agent_token": "t"})).unwrap_err();
+        assert!(e.message.contains("unavailable"), "{}", e.message);
+        match tool_caller(
+            None,
+            true,
+            "local:desktop",
+            &json!({"project_id": "p1", "confirmed": true}),
+        )
+        .unwrap()
+        {
+            ToolCaller::Person {
+                project_id,
+                confirmed,
+                ..
+            } => {
+                assert_eq!(project_id, "p1");
+                assert!(confirmed);
+            }
+            other => panic!("unexpected caller {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirming_a_tool_call_needs_a_desktop_session() {
+        assert!(super::super::governance::required_action(
+            "orc.tool.issue.update",
+            Some(&json!({"confirmed": true}))
+        )
+        .is_some());
+        assert!(super::super::governance::required_action(
+            "orc.tool.issue.update",
+            Some(&json!({}))
+        )
+        .is_none());
     }
 }

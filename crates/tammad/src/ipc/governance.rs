@@ -192,6 +192,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         m if super::connectors::handles(m) && has_confirmed_flag(raw) => {
             Some("confirm a human-gated connector action")
         }
+        m if m.starts_with("orc.tool.") && has_confirmed_flag(raw) => {
+            Some("confirm a Tamma tool call")
+        }
         _ => None,
     }
 }

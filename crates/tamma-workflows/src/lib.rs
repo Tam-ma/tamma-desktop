@@ -25,6 +25,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod governance;
+pub mod issues;
 pub mod lifecycle;
 pub mod orc;
 pub mod policy;
@@ -33,7 +34,9 @@ mod review_history;
 pub mod schedule;
 pub mod service;
 pub mod tasks;
+pub mod tools;
 pub mod visual_verify;
+pub mod watch;
 
 pub use error::{Result, WorkflowError};
 pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};
