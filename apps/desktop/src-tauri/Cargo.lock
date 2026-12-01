@@ -5107,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-desktop"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "command-group",
  "libc",
