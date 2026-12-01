@@ -13,13 +13,25 @@ pub const WAIT: Duration = Duration::from_secs(5);
 pub struct Home {
     pub dir: tempfile::TempDir,
     pub root: StateRoot,
+    /// Stands in for this computer's keychain; survives daemon restarts like the real one.
+    pub secrets: std::sync::Arc<tamma_secrets::SecretRegistry>,
 }
 
 impl Home {
     pub fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
-        Home { dir, root }
+        // Never the developer's real keychain or 1Password.
+        let secrets = std::sync::Arc::new(
+            tamma_secrets::SecretRegistry::new(vec![std::sync::Arc::new(
+                tamma_secrets::keychain::KeychainProvider::new(
+                    std::sync::Arc::new(tamma_secrets::keychain::MemoryKeychain::default()),
+                    "test",
+                ),
+            )])
+            .unwrap(),
+        );
+        Home { dir, root, secrets }
     }
 
     pub fn config(&self) -> DaemonConfig {
@@ -34,6 +46,10 @@ impl Home {
             self.root.path().join("codex-home").display().to_string(),
         ));
         config.providers.ambient = tamma_providers::AmbientEnv::Fixed(ambient);
+        let secrets = self.secrets.clone();
+        config.connectors.secrets = Some(secrets.clone());
+        config.providers.secrets = Some(secrets.clone());
+        config.secrets = secrets;
         config
     }
 

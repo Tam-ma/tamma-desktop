@@ -17,6 +17,8 @@ name = "tamma_cli"
 path = "src/lib.rs"
 
 [dependencies]
+tamma-git.workspace = true
+tamma-secrets.workspace = true
 tamma-core.workspace = true
 tamma-mcp.workspace = true
 tamma-store.workspace = true
@@ -32,6 +34,7 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tamma-secrets = { workspace = true, features = ["test-fixtures"] }
 portable-pty.workspace = true
 tamma-workflows.workspace = true
 tamma-brain-client = { workspace = true, features = ["mock"] }

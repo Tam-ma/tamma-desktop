@@ -13,6 +13,7 @@ mod providers;
 pub mod router;
 pub mod rpc;
 mod saqr;
+mod secrets;
 mod terminal;
 mod threads;
 pub mod transport;

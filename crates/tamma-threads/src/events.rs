@@ -138,6 +138,13 @@ impl Ev {
     pub fn emit(self, conn: &Connection) -> Result<()> {
         let mut payload = self.payload;
         strip_nulls(&mut payload);
+        // Same guard as the event store: a payload carrying a secret value Tamma holds (or saved)
+        // is refused before it is written anywhere, including this outbox.
+        if tamma_secrets::guard::json_has_secret(&payload) {
+            return Err(crate::error::ThreadsError::invalid(
+                "an event cannot contain a secret value",
+            ));
+        }
         conn.prepare_cached(
             "INSERT INTO event_outbox (event_key, event_type, payload, tags, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",

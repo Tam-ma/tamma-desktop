@@ -154,7 +154,7 @@ export class UiStore {
   quitCount = $state<number | null>(null);
   view = $state<GlobalView>("orc");
   /** The open Settings section and page (docs/design/DESKTOP-VISUAL-SYSTEM.md §5.5). */
-  settingsSection = $state<SettingsSectionId>("providers");
+  settingsSection = $state<SettingsSectionId>("ai-accounts");
   settingsPage = $state<string>("accounts");
   /** Non-null when a `tamma://pair` deep link (or explicit action) asked to start/focus phone pairing. */
   pairingLaunch = $state<{ sessionId: string | null; nonce: number } | null>(null);
@@ -376,7 +376,7 @@ export class UiStore {
    * Open Settings at a section (and optionally one of its pages). Asking for the
    * page that is already showing closes Settings, so launchers work as toggles.
    */
-  openSettings(section: SettingsSection = "providers", page?: string): void {
+  openSettings(section: SettingsSection = "ai-accounts", page?: string): void {
     const target = resolveSettingsTarget(section, page, i18n.experimental);
     if (this.settingsOpen && this.settingsSection === target.section && (page === undefined || this.settingsPage === target.page)) {
       this.view = "orc";

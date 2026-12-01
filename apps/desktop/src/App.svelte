@@ -27,6 +27,7 @@
   import LiveRegion from "./lib/components/a11y/LiveRegion.svelte";
   import ActionHistoryDrawer from "./lib/components/status/ActionHistoryDrawer.svelte";
   import StatusBar from "./lib/components/status/StatusBar.svelte";
+  import CustomLevelsNotice from "./lib/components/status/CustomLevelsNotice.svelte";
   import UndoChip from "./lib/components/status/UndoChip.svelte";
   import { i18n } from "./lib/i18n/i18n.svelte";
   import { loadProgress } from "./lib/welcome/discovery";
@@ -196,6 +197,7 @@
   </div>
 
   <StatusBar />
+  <CustomLevelsNotice />
 
   {#if ui.notice}
     <div

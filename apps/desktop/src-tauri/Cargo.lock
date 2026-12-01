@@ -5059,6 +5059,7 @@ dependencies = [
  "sha2 0.10.9",
  "tamma-core",
  "tamma-git",
+ "tamma-secrets",
  "tamma-store",
  "thiserror 2.0.21",
  "tracing",
@@ -5112,6 +5113,7 @@ dependencies = [
  "tamma-core",
  "tamma-decide",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-workflows",
  "tammad",
  "tauri",
@@ -5137,6 +5139,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tamma-core",
+ "tamma-secrets",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -5176,6 +5179,7 @@ dependencies = [
  "shlex",
  "tamma-core",
  "tamma-decide",
+ "tamma-secrets",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -5223,6 +5227,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-secrets"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "hmac",
+ "keyring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "tamma-store"
 version = "0.1.0"
 dependencies = [
@@ -5232,6 +5251,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tamma-core",
+ "tamma-secrets",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5256,6 +5276,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "tamma-workflows",
  "tar",
@@ -5281,6 +5302,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "thiserror 2.0.21",
  "time",
@@ -5296,8 +5318,9 @@ dependencies = [
  "futures-util",
  "hex",
  "if-addrs",
- "keyring",
  "mdns-sd",
+ "nix 0.28.0",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5311,6 +5334,7 @@ dependencies = [
  "tamma-providers",
  "tamma-pty",
  "tamma-saqr",
+ "tamma-secrets",
  "tamma-store",
  "tamma-threads",
  "tamma-workflows",

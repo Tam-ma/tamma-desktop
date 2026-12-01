@@ -577,6 +577,13 @@ impl Workflows {
         crate::service::stable_id("project_id", &project_id)?;
         let tool = builtin_tool(tool_name)
             .ok_or_else(|| WorkflowError::invalid(format!("unknown tool `{tool_name}`")))?;
+        // A secret value Tamma holds (or saved) never leaves through a tool: not in a comment,
+        // a label, a watcher name, or the events and records the call leaves behind.
+        if tamma_secrets::guard::json_has_secret(&args) {
+            return Err(WorkflowError::invalid(
+                "this can't include a secret value; keep secrets in the keychain",
+            ));
+        }
         let planned = plan(tool, args, self.now_ms())?;
         // Issues anyone can file must not start work on their own unless the person set
         // that up themselves: only a person at Tamma Desktop creates a start-work watcher.

@@ -20,7 +20,7 @@ interface Caller {
   call(op: DaemonOp): Promise<unknown>;
 }
 interface Navigator {
-  showSettings(section: "providers", page?: string): void;
+  showSettings(section: "ai-accounts", page?: string): void;
   notice: { level: "info" | "error"; message: string } | null;
 }
 
@@ -142,7 +142,7 @@ export class RolesPrompt {
 
   /** Opens Settings → Providers → Roles; the run waits for the person to start it again. */
   chooseInSettings(): void {
-    this.ui.showSettings("providers", ROLES_PAGE);
+    this.ui.showSettings("ai-accounts", ROLES_PAGE);
     this.finish(false);
   }
 

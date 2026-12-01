@@ -354,7 +354,7 @@ async fn stages(
 async fn refresh(client: &mut Client, tx: &mpsc::Sender<NetEvent>) -> Result<(), CliError> {
     let status = client.call("daemon.status", json!({})).await?;
     let _ = tx.send(NetEvent::Status(status)).await;
-    let dial = model::read_dial(client, None).await?;
+    let dial = model::read_dial(client).await?;
     let _ = tx.send(NetEvent::Dial(dial)).await;
     Ok(())
 }
@@ -373,7 +373,7 @@ async fn handle(
             if crate::governance::is_agent_session() {
                 crate::governance::require_desktop_app("change the automation level")?;
             }
-            let req = model::request_dial_change(client, value, None).await?;
+            let req = model::request_dial_change(client, value).await?;
             let task_id = req["task_id"].as_str().unwrap_or("pending");
             let desktop_connected = req["desktop_connected"].as_bool().unwrap_or(false);
             if desktop_connected {

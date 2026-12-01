@@ -15,6 +15,7 @@ test-fixtures = []
 tamma-core.workspace = true
 tamma-git.workspace = true
 tamma-store.workspace = true
+tamma-secrets.workspace = true
 base64.workspace = true
 hex.workspace = true
 httpdate = "1"
@@ -35,6 +36,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tempfile.workspace = true
+tamma-secrets = { workspace = true, features = ["test-fixtures"] }
 
 [lints]
 workspace = true

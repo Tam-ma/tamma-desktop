@@ -207,10 +207,11 @@ fn at_the_maximum_dial_tools_run_and_a_person_can_confirm_below_it() {
 }
 
 #[test]
-fn a_disabled_tool_is_denied_and_never_runs() {
+fn saved_per_action_levels_are_ignored_and_built_in_levels_apply() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
     let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    // An older Tamma could save a per-action "off"; per-action custom levels were removed.
     let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
     policy
         .action_assignments
@@ -225,30 +226,24 @@ fn a_disabled_tool_is_denied_and_never_runs() {
         [serde_json::to_string(&policy).unwrap()],
     )
     .unwrap();
-    let out = wf
-        .builtin_tool_call(&agent("proj-a"), "issue.read", json!({"issue": "#12"}))
-        .unwrap();
-    assert_eq!(out["status"], "denied", "{out}");
     let person = ToolCaller::Person {
         project_id: "proj-a".into(),
         principal: "local-uid:501".into(),
         confirmed: true,
     };
+    // The built-in level decides: a person's confirmed call runs.
     let out = wf
         .builtin_tool_call(&person, "issue.read", json!({"issue": "#12"}))
         .unwrap();
-    assert_eq!(
-        out["status"], "denied",
-        "a person cannot confirm a disabled tool"
-    );
-    assert!(issues.reads().is_empty());
-    // A lowered per-action level lets it run without changing the dial.
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(issues.reads().len(), 1);
+    // A saved lower level does not let an agent skip the built-in level either.
     let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
     policy
         .action_assignments
         .push(tamma_workflows::governance::ActionAssignment {
             action_key: "tool:issue.read".into(),
-            min_autonomy: Some(60),
+            min_autonomy: Some(0),
             enabled: None,
         });
     conn.execute(
@@ -256,11 +251,16 @@ fn a_disabled_tool_is_denied_and_never_runs() {
         [serde_json::to_string(&policy).unwrap()],
     )
     .unwrap();
-    let out = wf
+    let agent_out = wf
         .builtin_tool_call(&agent("proj-a"), "issue.read", json!({"issue": "#12"}))
         .unwrap();
-    assert_eq!(out["status"], "completed", "{out}");
-    assert_eq!(issues.reads(), vec![("proj-a".into(), "#12".into())]);
+    let dial = wf.governance_dial_get().unwrap()["value"].as_u64().unwrap();
+    let expected = if dial >= 100 {
+        "completed"
+    } else {
+        "needs_you"
+    };
+    assert_eq!(agent_out["status"], expected, "{agent_out}");
 }
 
 #[test]
@@ -924,4 +924,42 @@ fn an_alert_watcher_for_another_repository_is_refused_when_created() {
         )
         .unwrap();
     assert_eq!(ok["status"], "completed");
+}
+
+#[test]
+fn a_held_secret_never_leaves_through_a_builtin_tool() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    dial(&wf, 100);
+    let _held = tamma_secrets::SecretValue::new("builtin-tool-held-value-77").unwrap();
+    let err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "issue.update",
+            json!({"issue": "acme/app#12", "comment": "token is builtin-tool-held-value-77"}),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("secret value"));
+    assert!(issues.updates().is_empty(), "nothing was posted");
+    assert!(!h
+        .events_of("ORC.TOOL.COMPLETED")
+        .iter()
+        .any(|e| e.to_string().contains("builtin-tool-held-value")));
+}
+
+#[test]
+fn a_short_held_password_in_tool_arguments_is_refused() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    dial(&wf, 100);
+    let _pw = tamma_secrets::SecretValue::new("h7w2").unwrap();
+    let err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "issue.update",
+            json!({"issue": "acme/app#12", "comment": "use \"h7w2\" to log in"}),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("secret value"));
+    assert!(issues.updates().is_empty());
 }

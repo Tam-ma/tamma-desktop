@@ -120,6 +120,19 @@ pub enum Command {
     },
     /// Serve governed control-plane tools over MCP stdio using the running daemon.
     Mcp(McpArgs),
+    /// Keep secrets out of Git: the pre-commit check and its hook.
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretsAction {
+    /// Fails when the staged changes add a secret file (.env…) or a secret Tamma saved.
+    CheckStaged,
+    /// Adds `tamma secrets check-staged` as this repository's pre-commit hook.
+    InstallHook,
 }
 
 #[derive(Debug, Args)]
@@ -234,17 +247,13 @@ pub enum InboxAction {
 
 #[derive(Debug, Args)]
 pub struct DialArgs {
-    /// New global (or per-document) autonomy value.
+    /// New autonomy value.
     #[arg(value_parser = clap::value_parser!(u8).range(0..=100), value_name = "0-100")]
     pub value: Option<u8>,
 
     /// Show the effective value and its provenance (the default without VALUE).
     #[arg(long, conflicts_with = "value")]
     pub show: bool,
-
-    /// Apply to one document type instead of globally.
-    #[arg(long, value_name = "KEY")]
-    pub document_type: Option<String>,
 }
 
 #[derive(Debug, Args)]

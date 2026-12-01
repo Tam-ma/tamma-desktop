@@ -5,9 +5,16 @@
 
   This file only decides which existing panel a page mounts. The panels keep
   their own logic; the larger ones take a `page` prop so they render one part
-  at a time instead of one long scroll.
+  at a time instead of one long scroll. Every setting lives on exactly one page
+  (`pages.ts` lists them); search finds single settings across all pages.
+
+  After T3 Code's settings (apps/web/src/components/settings/): the sidebar
+  keeps every sub-page visible (SettingsSidebarNav.tsx), search ranks single
+  settings (settingsSearch.ts `searchSettings`), and arrow keys move between
+  rows (settingsSectionNavigation.ts).
 -->
 <script lang="ts">
+  import { tick } from "svelte";
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
   import { searchSettings, settingsSection, settingsSections, type SettingsSectionDef, type SettingsSectionId } from "../../settings/pages";
@@ -21,30 +28,32 @@
   import AgentsMessagingSection from "../views/AgentsMessagingSection.svelte";
   import ConfigStudio from "../views/ConfigStudio.svelte";
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
+  import LegacyImportSection from "../views/LegacyImportSection.svelte";
+  import BuiltInLevels from "./BuiltInLevels.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
   import CliInstallPanel from "./CliInstallPanel.svelte";
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
   import RolesPanel from "./RolesPanel.svelte";
+  import SettingsAskBox from "./SettingsAskBox.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
 
   /** Pages served by the configuration studio; one instance renders them all, so its draft carries across. */
   const STUDIO_PAGES = {
-    "providers/fallback": "fallback",
-    "agents/approvals": "approvals",
-    "advanced/presets": "presets",
+    "ai-accounts/fallback": "fallback",
+    "automation/autonomy": "presets",
+    "automation/approvals": "approvals",
     "advanced/file": "file",
     "advanced/layers": "layers",
-    "advanced/assistant": "assistant",
   } as const;
   type StudioKey = keyof typeof STUDIO_PAGES;
 
   /** Panels that already carry their own title row; Settings adds only the breadcrumb above them. */
-  const OWN_HEADING = new Set(["providers/accounts", "devices/devices", "devices/connection"]);
+  const OWN_HEADING = new Set(["ai-accounts/accounts", "devices/devices", "devices/connection"]);
   /** How wide the page's own layout is, so the heading lines up with it. */
   const WIDTH: Partial<Record<SettingsSectionId, string>> = {
-    providers: "max-w-5xl",
+    "ai-accounts": "max-w-5xl",
     connectors: "max-w-5xl",
     advanced: "max-w-5xl",
     devices: "max-w-3xl",
@@ -59,15 +68,7 @@
   const page = $derived(section.pages.find((p) => p.id === ui.settingsPage) ?? section.pages[0]!);
   const key = $derived(`${section.id}/${page.id}`);
   const studioPage = $derived(key in STUDIO_PAGES ? STUDIO_PAGES[key as StudioKey] : undefined);
-  const width = $derived(
-    studioPage
-      ? "max-w-5xl"
-      : key === "agents/fast-decisions"
-        ? "max-w-3xl"
-        : key === "advanced/cli"
-          ? "max-w-[44rem]"
-          : (WIDTH[section.id] ?? "max-w-[44rem]"),
-  );
+  const width = $derived(studioPage ? "max-w-5xl" : key === "automation/fast-decisions" ? "max-w-3xl" : (WIDTH[section.id] ?? "max-w-[44rem]"));
   const hits = $derived(searchSettings(query, i18n.experimental));
 
   function go(target: { section: SettingsSectionId; page?: string }): void {
@@ -95,6 +96,26 @@
     buttons[next]?.focus();
   }
 
+  /** WAI-ARIA tabs: arrows move and select, Home/End jump; only the selected tab is a Tab stop. */
+  function tabKey(event: KeyboardEvent): void {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const pages = section.pages;
+    const index = pages.findIndex((p) => p.id === page.id);
+    const positions: Record<string, number> = {
+      ArrowRight: (index + 1) % pages.length,
+      ArrowLeft: (index - 1 + pages.length) % pages.length,
+      Home: 0,
+      End: pages.length - 1,
+    };
+    const next = positions[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    const target = pages[next]!;
+    go({ section: section.id, page: target.id });
+    const id = `settings-tab-${section.id}-${target.id}`;
+    void tick().then(() => document.getElementById(id)?.focus());
+  }
+
   const inGroup = (group: (typeof GROUPS)[number]): SettingsSectionDef[] => sections.filter((s) => s.group === group);
 </script>
 
@@ -116,16 +137,16 @@
       {#if query.trim()}
         <!-- Search jumps straight to a page. -->
         <div class="flex flex-col gap-px" data-testid="settings-search-results">
-          {#each hits as hit (`${hit.section}/${hit.page}`)}
+          {#each hits as hit (`${hit.section}/${hit.page}/${hit.setting?.key ?? ""}`)}
             <button
               type="button"
               class="nav-row !h-auto min-h-8 flex-col !items-start !gap-0 py-1"
               onkeydown={moveFocus}
-              data-testid="settings-hit-{hit.section}-{hit.page}"
+              data-testid={hit.setting ? `settings-hit-${hit.section}-${hit.page}-${hit.setting.key}` : `settings-hit-${hit.section}-${hit.page}`}
               onclick={() => pick(hit)}
             >
-              <span class="truncate text-[13px] font-medium text-fg">{hit.pageLabel}</span>
-              {#if hit.pageLabel !== hit.sectionLabel}<span class="truncate text-2xs text-faint">{hit.sectionLabel}</span>{/if}
+              <span class="truncate text-[13px] font-medium text-fg">{hit.setting?.label ?? hit.pageLabel}</span>
+              <span class="truncate text-2xs text-faint">{hit.pageLabel === hit.sectionLabel ? hit.sectionLabel : `${hit.sectionLabel} › ${hit.pageLabel}`}</span>
             </button>
           {:else}
             <p class="px-2 py-1 text-xs text-muted">No matching settings.</p>
@@ -138,13 +159,13 @@
             {#each inGroup(group) as s (s.id)}
               {@const active = ui.settingsSection === s.id}
               {@const multi = s.pages.length > 1}
+              <!-- Multi-page sections stay expanded, so every page is always in view. -->
               <button
                 type="button"
                 class="nav-row font-medium"
                 onkeydown={moveFocus}
-                data-active={active && !multi}
+                data-active={active}
                 aria-current={active && !multi ? "page" : undefined}
-                aria-expanded={multi ? active : undefined}
                 data-testid="settings-nav-{s.id}"
                 onclick={() => go({ section: s.id })}
               >
@@ -155,12 +176,11 @@
                     {daemon.pendingPairingCount}
                   </span>
                 {/if}
-                {#if multi}<Icon name="chevronRight" size={12} class="shrink-0 text-faint transition-transform duration-150 {active ? 'rotate-90' : ''}" />{/if}
               </button>
-              {#if active && multi}
+              {#if multi}
                 <ul class="mb-1 flex flex-col gap-px ps-[1.4375rem]" aria-label="{s.label} pages">
                   {#each s.pages as p (p.id)}
-                    {@const current = ui.settingsPage === p.id}
+                    {@const current = active && ui.settingsPage === p.id}
                     <li>
                       <button
                         type="button"
@@ -190,6 +210,7 @@
   </aside>
 
   <div class="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="settings-content" data-section={section.id} data-page={page.id}>
+    <div class="mx-auto w-full shrink-0 px-6 pt-4 {width}"><SettingsAskBox /></div>
     <header class="mx-auto w-full shrink-0 px-6 pt-5 {OWN_HEADING.has(key) ? 'pb-2' : 'pb-4'} {width}" data-testid="settings-page-header">
       <nav class="flex items-center gap-1 text-xs text-faint" aria-label="Breadcrumb">
         <span>{section.label}</span>
@@ -209,28 +230,39 @@
         </div>
         <p class="mt-0.5 text-xs text-muted">{page.summary}</p>
       {/if}
+      {#if section.pages.length > 1}
+        <!-- Every page of the section, as tabs at the top of the page body. -->
+        <div class="mt-3 flex flex-wrap gap-1 border-b border-line" role="tablist" aria-label="{section.label} pages" data-testid="settings-tabs">
+          {#each section.pages as p (p.id)}
+            {@const current = p.id === page.id}
+            <button
+              type="button"
+              role="tab"
+              id="settings-tab-{section.id}-{p.id}"
+              aria-selected={current}
+              aria-controls="settings-page-body"
+              tabindex={current ? 0 : -1}
+              class="-mb-px border-b-2 px-2.5 pb-1.5 text-xs font-medium {current ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg'}"
+              data-testid="settings-tab-{section.id}-{p.id}"
+              onclick={() => go({ section: section.id, page: p.id })}
+              onkeydown={tabKey}
+            >
+              {p.label}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </header>
 
-    <div class="min-h-0 flex-1 overflow-y-auto" data-testid="settings-page-body">
-      <!-- Mounted for the whole Settings visit so an unapplied draft survives a look at another page. -->
-      <div hidden={!studioPage}><ConfigStudio page={studioPage ?? "presets"} /></div>
-
-      {#if studioPage}
-        <!-- rendered above -->
-      {:else if key === "advanced/cli"}
-        <CliInstallPanel />
-      {:else if key === "agents/fast-decisions"}
-        <FastDecisionsPanel />
-      {:else if key === "providers/accounts"}
-        <ProvidersSettingsPanel />
-      {:else if key === "providers/work-roles"}
-        <RolesPanel />
-      {:else if section.id === "git"}
-        <ProjectsSection show={page.id === "worktrees" ? "worktrees" : "projects"} />
-      {:else if section.id === "connectors"}
-        <ConnectorsView />
-      {:else if key === "agents/autonomy"}
-        <div class="mx-auto flex max-w-[44rem] flex-col gap-3 px-6 pb-6" data-testid="settings-autonomy">
+    <div
+      class="min-h-0 flex-1 overflow-y-auto"
+      id="settings-page-body"
+      role={section.pages.length > 1 ? "tabpanel" : undefined}
+      aria-labelledby={section.pages.length > 1 ? `settings-tab-${section.id}-${page.id}` : undefined}
+      data-testid="settings-page-body"
+    >
+      {#if key === "automation/autonomy"}
+        <div class="mx-auto flex max-w-5xl flex-col gap-3 px-6 pb-4" data-testid="settings-autonomy">
           <section class="card flex flex-wrap items-center justify-between gap-x-6 gap-y-3 p-4">
             <div class="min-w-0 flex-1 basis-64">
               <p class="text-[13px] font-medium">Autonomy level</p>
@@ -241,8 +273,31 @@
           <p class="px-1 text-xs leading-relaxed text-muted">
             {i18n.t("dial.min")} · {i18n.t("dial.max")}. The Autonomy control in the status bar changes this same value.
           </p>
+          <BuiltInLevels />
         </div>
-      {:else if key === "agents/messaging"}
+      {/if}
+
+      <!-- Mounted for the whole Settings visit so an unapplied draft survives a look at another page. -->
+      <div hidden={!studioPage}><ConfigStudio page={studioPage ?? "presets"} /></div>
+
+      {#if studioPage}
+        <!-- rendered above -->
+      {:else if key === "advanced/cli"}
+        <CliInstallPanel />
+      {:else if key === "advanced/import"}
+        <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6"><LegacyImportSection /></div>
+      {:else if key === "automation/fast-decisions"}
+        <FastDecisionsPanel />
+      {:else if key === "ai-accounts/accounts"}
+        <ProvidersSettingsPanel />
+      {:else if key === "ai-accounts/work-roles"}
+        <!-- Roles is the one place that ranks accounts and models for each kind of work. -->
+        <RolesPanel />
+      {:else if section.id === "projects"}
+        <ProjectsSection show={page.id === "worktrees" ? "worktrees" : "projects"} />
+      {:else if section.id === "connectors"}
+        <ConnectorsView />
+      {:else if key === "automation/messaging"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6"><AgentsMessagingSection /></div>
       {:else if section.id === "devices"}
         <DevicesSettingsPanel page={page.id === "connection" ? "connection" : "devices"} />
@@ -258,9 +313,9 @@
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6">
           <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">
             Tamma AI is an optional online service that plans how work gets split up. The work itself still runs on this computer through your own accounts, set up under
-            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "providers", page: "accounts" })}>Providers</button>.
+            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "ai-accounts", page: "accounts" })}>AI accounts</button>.
           </div>
-          <TammaAiPanel />
+          <TammaAiPanel page={page.id === "planning" ? "planning" : "connection"} />
         </div>
       {:else}
         <section class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6" data-testid="settings-about">

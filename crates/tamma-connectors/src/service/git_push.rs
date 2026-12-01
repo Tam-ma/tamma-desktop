@@ -139,6 +139,13 @@ impl Connectors {
             ));
         }
         let git = Git::system()?;
+        // Never push a secret: the commits being published pass the secret commit guard.
+        tamma_git::secret_guard::check_range(
+            &git,
+            wt,
+            (!base.is_empty() && is_full_oid(base)).then_some(base),
+            head,
+        )?;
         self.with_api(
             &account,
             Some(&format!("https://github.com/{slug}.git")),
@@ -260,7 +267,7 @@ mod tests {
             auth: Auth::Basic {
                 username: "fixture".into(),
             },
-            secret: &Secret::new("fixture").unwrap(),
+            secret: &Secret::new("fixture-push-token-0001").unwrap(),
             budgets: &Budgets::new(),
             budget_key: "fixture".into(),
         };

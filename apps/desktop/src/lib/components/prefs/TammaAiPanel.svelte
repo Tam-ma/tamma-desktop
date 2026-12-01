@@ -20,6 +20,11 @@
   import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
   import Icon from "../primitives/Icon.svelte";
 
+  /** Settings shows the connection and planning as two pages; without `page` both render. */
+  let { page = undefined }: { page?: "connection" | "planning" } = $props();
+  const showConnection = $derived(page !== "planning");
+  const showPlanning = $derived(page !== "connection");
+
   $effect(() => {
     void tammaAi.refresh();
   });
@@ -46,6 +51,7 @@
   <p class="text-xs text-muted">{i18n.t("tammaAi.body")}</p>
 
   {#if st}
+    {#if showPlanning}
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("tammaAi.mode")}>
       <button type="button" role="radio" aria-checked={!paid} disabled={tammaAi.busy} onclick={() => tammaAi.setEnabled(false)} data-testid="tamma-ai-free">{i18n.t("tammaAi.free")}</button>
       <button type="button" role="radio" aria-checked={paid} disabled={tammaAi.busy} onclick={() => tammaAi.setEnabled(true)} data-testid="tamma-ai-paid">{i18n.t("tammaAi.paid")}</button>
@@ -53,6 +59,9 @@
     <p class="text-xs {paid ? 'text-accent' : 'text-muted'}" data-testid="tamma-ai-mode" data-mode={st.mode} aria-live="polite">
       {paid ? i18n.t("tammaAi.paidBody") : i18n.t("tammaAi.freeBody")}
     </p>
+    {/if}
+
+    {#if showConnection}
 
     <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs">
       <dt class="text-muted">{i18n.t("tammaAi.connection")}</dt>
@@ -136,8 +145,9 @@
         <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.revoke()} data-testid="tamma-ai-revoke"><Icon name="shield" size={13} />{i18n.t("tammaAi.revoke")}</button>
       {/if}
     </div>
+    {/if}
 
-    {#if st.signedIn && tammaAi.lastRun}
+    {#if showPlanning && st.signedIn && tammaAi.lastRun}
       {@const run = tammaAi.lastRun}
       {@const completion =
         daemon.state.completions[run.runId] ??

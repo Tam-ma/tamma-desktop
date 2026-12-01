@@ -117,7 +117,8 @@ fn workflows(f: &Fx) -> i64 {
         .unwrap()
 }
 
-/// Sets one action's level (`min`) or turns it off, keeping the rest of the policy.
+/// Saves one per-action level (`min`) or "off" in the policy row, as an older Tamma could.
+/// Per-action custom levels were removed, so Tamma ignores what this writes.
 fn set_action(f: &Fx, key: &str, min: Option<u8>, enabled: Option<bool>) {
     let conn =
         rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
@@ -490,25 +491,20 @@ fn starting_work_follows_the_same_gate_as_any_flow_start() {
     f.issues.add(clear_issue("acme/app#13", &[]));
     f.issues.add(clear_issue("acme/app#14", &[]));
     f.issues.add(clear_issue("acme/app#15", &[]));
-    // Starting a flow always needs the person: Tamma asks instead of starting.
-    set_action(&f, "platform-task:workflow.control", Some(101), None);
+    // At the highest level, starting a flow is within Tamma's built-in level.
     let r = work(&f, &tamma(), "#13");
-    assert_eq!(r["verdict"], "needs_you_first", "{r}");
-    assert!(r["headline"]
-        .as_str()
-        .unwrap()
-        .contains("Starting work needs your OK"));
-    assert_eq!(workflows(&f), 0);
-    // A person asking at Tamma Desktop is that OK.
-    let r = work(&f, &person(), "#14");
     assert_eq!(r["state"], "running", "{r}");
     assert_eq!(workflows(&f), 1);
-    // Turned off: nobody starts work through intake.
-    set_action(&f, "platform-task:workflow.control", None, Some(false));
-    let r = work(&f, &person(), "#15");
-    assert_eq!(r["verdict"], "needs_you_first", "{r}");
-    assert!(r["headline"].as_str().unwrap().contains("turned off"));
-    assert_eq!(workflows(&f), 1);
+    // A person asking at Tamma Desktop starts it too.
+    let r = work(&f, &person(), "#14");
+    assert_eq!(r["state"], "running", "{r}");
+    assert_eq!(workflows(&f), 2);
+    // Per-action custom levels were removed: a saved "off" or raised level is ignored and
+    // the built-in level applies.
+    set_action(&f, "platform-task:workflow.control", Some(101), Some(false));
+    let r = work(&f, &tamma(), "#15");
+    assert_eq!(r["state"], "running", "{r}");
+    assert_eq!(workflows(&f), 3);
 }
 
 #[test]
@@ -832,20 +828,18 @@ fn done_permits_one_close_even_when_a_close_fails_or_is_cut_off() {
 }
 
 #[test]
-fn the_verdict_reaches_the_chat_when_posting_on_the_issue_is_off() {
+fn a_saved_per_action_off_does_not_stop_posting_the_verdict() {
+    // Per-action custom levels were removed: a saved "updating issues is off" is ignored and
+    // the built-in level applies, so the verdict is posted on the issue and in the chat.
     let f = fx(100);
     f.issues.add(clear_issue("acme/app#45", &[]));
     set_action(&f, "tool:issue.update", None, Some(false));
     let r = work(&f, &tamma(), "#45");
-    assert_eq!(r["comment"], "denied");
-    assert!(f.issues.updates().is_empty());
+    assert_eq!(r["comment"], "completed", "{r}");
+    assert!(!f.issues.updates().is_empty());
     let said = chat(&f);
     let verdict = said.iter().find(|t| t.starts_with("#45:")).unwrap();
-    assert!(
-        verdict.contains("updating issues is turned off"),
-        "{verdict}"
-    );
-    assert!(!verdict.contains("needs your OK"));
+    assert!(!verdict.contains("turned off"), "{verdict}");
 }
 
 #[test]

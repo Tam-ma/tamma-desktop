@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents (AGENT-THREAD-MESSAGING.md §3.3 / §4.5):
+  Settings → Automation → Messaging (AGENT-THREAD-MESSAGING.md §3.3 / §4.5):
   Local catalog toggles persisted via `config.set_local` under `agents.messaging`:
   - `enabled` (default true): Let agents message other threads
   - `cross_project` (default false): Allow cross-project messages

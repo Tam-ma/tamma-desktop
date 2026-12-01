@@ -1,0 +1,36 @@
+[package]
+name = "tamma-secrets"
+description = "Secret references and secret providers for TammaDesktop: settings store a {provider, reference} pointer instead of the secret; values are read from the OS credential store or 1Password only when needed, held in memory and never printed."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# In-memory keychain and scripted command runner for other crates' tests.
+test-fixtures = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[dev-dependencies]
+tamma-secrets = { path = ".", features = ["test-fixtures"] }
+
+[lints]
+workspace = true

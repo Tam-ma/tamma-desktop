@@ -63,7 +63,7 @@ describe("The Roles question before work starts", () => {
     await prompt.useSuggested();
     expect(prompt.open).toBe(true);
     prompt.chooseInSettings();
-    expect(showSettings).toHaveBeenCalledWith("providers", ROLES_PAGE);
+    expect(showSettings).toHaveBeenCalledWith("ai-accounts", ROLES_PAGE);
     expect(await go).toBe(false);
   });
 

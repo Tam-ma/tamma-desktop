@@ -87,6 +87,10 @@ pub struct ProviderInstance {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub credential: Option<CredentialBinding>,
+    /// Credential environment variables set in Settings: each value lives in this computer's
+    /// keychain; only the reference is stored here. Never settable by agents.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: BTreeMap<String, tamma_secrets::SecretReference>,
     /// User-configured Tier-3 plan caps.
     #[serde(default)]
     pub plan_limits: Vec<PlanLimit>,
@@ -287,6 +291,7 @@ impl Registry {
             config: spec.config.unwrap_or(Value::Null),
             env: spec.env,
             credential: None,
+            secret_env: BTreeMap::new(),
             plan_limits: spec.plan_limits,
             config_generation: 1,
             credential_generation: 1,
