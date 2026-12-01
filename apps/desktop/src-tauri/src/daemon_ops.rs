@@ -4184,10 +4184,7 @@ mod tests {
         let (_, params) =
             plan(&op(json!({"op":"routing_simulate","role":"reviewer"})).unwrap()).unwrap();
         assert_eq!(params, json!({"role": "reviewer"}));
-        assert!(
-            op(json!({"op":"routing_simulate","project_id":""})).is_err() == false
-                || plan(&op(json!({"op":"routing_simulate","project_id":""})).unwrap()).is_err()
-        );
+        assert!(plan(&op(json!({"op":"routing_simulate","project_id":""})).unwrap()).is_err());
     }
 
     #[test]
