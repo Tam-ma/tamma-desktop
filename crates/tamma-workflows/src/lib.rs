@@ -19,6 +19,7 @@ pub mod canonical;
 pub mod completion;
 pub mod db;
 pub mod decision;
+pub(crate) mod design_snapshot;
 pub mod docs;
 pub mod documents;
 pub mod engine;

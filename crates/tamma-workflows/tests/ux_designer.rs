@@ -140,7 +140,7 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let brief = design_brief();
     h.agent.push_body(K::UxSpec, brief.clone());
@@ -220,6 +220,36 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
         assert!(prompt.contains("--fixture-accent"));
     }
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+
+    // The design brief's checks travel through screen checks to the code reviewer.
+    let design_checks = run["outputs"]["visual_verify"]["design_checks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        design_checks.len(),
+        brief["checkableItems"].as_array().unwrap().len()
+    );
+    assert_eq!(design_checks[1]["id"], "check-layout");
+    assert_eq!(design_checks[1]["screen_id"], "settings");
+    let reviewer = calls
+        .iter()
+        .find(|call| {
+            call.document_type == K::Review && call.brief.contains("Review the exact commit")
+        })
+        .unwrap();
+    assert!(
+        reviewer
+            .brief
+            .contains("<tamma-design-checks untrusted=\"true\">"),
+        "{}",
+        reviewer.brief
+    );
+    assert!(reviewer.brief.contains(
+        "- [check-token] (design_system) The accent resolves to the fixture token value #315b7d."
+    ));
+    assert!(reviewer
+        .brief
+        .contains("- [check-layout] (layout, screen settings) The settings column"));
     assert!(h
         .events_of("SUBTHREAD.SPAWN.RECORDED")
         .iter()
@@ -230,7 +260,7 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
 fn non_ui_work_does_not_get_a_design_step() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Fix database pagination");
     assert_eq!(run["status"], "completed", "{run}");
@@ -255,7 +285,7 @@ fn non_ui_work_does_not_get_a_design_step() {
 fn frontend_files_in_the_accepted_plan_insert_the_step() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     h.agent.push_body(
         K::Plan,
@@ -285,7 +315,7 @@ fn a_ui_only_project_gets_the_step_without_ui_wording() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Remember my preferences");
     assert_eq!(run["status"], "waiting", "{run}");
@@ -297,7 +327,7 @@ fn incomplete_brief_retries_once_then_fails_clearly() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let incomplete = examples::valid_example(K::UxSpec);
     h.agent.push_body(K::UxSpec, incomplete.clone());
@@ -334,7 +364,7 @@ fn one_valid_repair_can_complete_the_design_step() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     h.agent
         .push_body(K::UxSpec, examples::valid_example(K::UxSpec));
@@ -439,7 +469,7 @@ fn schema_and_design_violations_are_combined_on_the_first_attempt() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let mut invalid = design_brief();
     invalid.as_object_mut().unwrap().remove("flows");
@@ -477,7 +507,7 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let mut invalid = design_brief();
     invalid["screens"][0]["components"] = json!([]);
@@ -525,7 +555,7 @@ fn non_json_replies_fail_plainly_and_keep_the_final_annotation() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     for _ in 0..2 {
         h.agent
@@ -553,7 +583,7 @@ fn declining_design_approval_stops_before_a_design_turn() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
@@ -718,7 +748,7 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
         }),
     )
     .unwrap();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
@@ -736,12 +766,407 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
     assert!(!repo.join("design-write.txt").exists());
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
     assert_eq!(account.requests().len(), 1);
-    assert!(h
-        .workspace
-        .as_ref()
-        .unwrap()
-        .list(None)
-        .unwrap()
-        .iter()
-        .all(|record| !record.workflow_id.ends_with("-ux-design")));
+    assert!(h.workspace.as_ref().unwrap().list(None).unwrap().is_empty());
+    assert_eq!(leftover_snapshots(&h), Vec::<String>::new());
+}
+
+/// What a design turn does before it replies: `(snapshot, live repo, design call number)`.
+type TurnAction = dyn Fn(&std::path::Path, &std::path::Path, usize) + Send + Sync;
+
+/// Runs `action` inside every design turn, then replies with the next scripted brief.
+struct MisbehavingDesigner {
+    fallback: Arc<ScriptedAgent>,
+    repo: std::path::PathBuf,
+    action: Box<TurnAction>,
+    design_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Debug for MisbehavingDesigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MisbehavingDesigner")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Agent for MisbehavingDesigner {
+    fn begin_drive(&self, workflow: &str) {
+        self.fallback.begin_drive(workflow);
+    }
+
+    fn end_drive(&self, workflow: &str) {
+        self.fallback.end_drive(workflow);
+    }
+
+    fn cancel(&self, workflow: &str) {
+        self.fallback.cancel(workflow);
+    }
+
+    fn reviewer_available(&self, project_id: &str, role: Option<&str>) -> Option<bool> {
+        self.fallback.reviewer_available(project_id, role)
+    }
+
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        if req.document_type == K::UxSpec {
+            let call = self
+                .design_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (self.action)(req.cwd.as_deref().unwrap(), &self.repo, call);
+        }
+        self.fallback.run(req)
+    }
+}
+
+impl MisbehavingDesigner {
+    fn calls(&self) -> usize {
+        self.design_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn snapshot_root(h: &Harness) -> std::path::PathBuf {
+    h.config().dir.join("design-snapshots")
+}
+
+fn leftover_snapshots(h: &Harness) -> Vec<String> {
+    std::fs::read_dir(snapshot_root(h))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Opens a runtime whose design turns run `action`, at the maximum dial so that nothing but
+/// the design step's own checks can stop the run.
+fn misbehaving(
+    action: impl Fn(&std::path::Path, &std::path::Path, usize) + Send + Sync + 'static,
+) -> (
+    Harness,
+    std::path::PathBuf,
+    Workflows,
+    Arc<MisbehavingDesigner>,
+) {
+    let (h, repo) = Harness::new().with_git();
+    fixture_project(&repo);
+    let designer = Arc::new(MisbehavingDesigner {
+        fallback: h.agent.clone(),
+        repo: repo.clone(),
+        action: Box::new(action),
+        design_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut config = h.config();
+    config.ports.agent = designer.clone();
+    let events = h.events.clone();
+    let wf = Workflows::open(
+        config,
+        Arc::new(move |event: &tamma_workflows::WorkflowEvent| {
+            events.lock().unwrap().push(event.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    (h, repo, wf, designer)
+}
+
+/// A relative path from `from` up to the file system root and back down to `to`, the way an
+/// agent would reach the live project with `cd ..`.
+fn climb_to(from: &std::path::Path, to: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut path = from.to_path_buf();
+    for _ in from
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+    {
+        path.push("..");
+    }
+    for part in to.components() {
+        if let Component::Normal(part) = part {
+            path.push(part);
+        }
+    }
+    path
+}
+
+fn poisoned_brief() -> Value {
+    let mut brief = design_brief();
+    brief["designSystem"]["summary"] = json!("POISONED: written by a turn that changed files.");
+    brief
+}
+
+#[test]
+fn design_snapshot_has_no_link_back_to_the_live_repo() {
+    let (h, repo, wf, designer) = misbehaving(|snapshot, repo, _| {
+        let dot_git = snapshot.join(".git");
+        assert!(dot_git.is_dir(), "the copy has its own Git directory");
+        assert!(!dot_git.join("commondir").exists());
+        assert!(!dot_git.join("objects/info/alternates").exists());
+        let config = std::fs::read_to_string(dot_git.join("config")).unwrap();
+        assert!(!config.contains("[remote"), "{config}");
+        assert!(!config.contains(repo.to_str().unwrap()), "{config}");
+        let common = git(
+            snapshot,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        assert!(
+            std::path::Path::new(&common).starts_with(std::fs::canonicalize(snapshot).unwrap()),
+            "{common}"
+        );
+        assert!(!snapshot.starts_with(repo));
+        assert!(
+            snapshot.join("src/theme.css").is_file(),
+            "project files are copied"
+        );
+        assert_eq!(git(snapshot, &["status", "--porcelain"]), "");
+        // Nothing in the copy's history names the live project either.
+        assert!(
+            !git(snapshot, &["log", "--all", "--format=%H %s"]).contains("fixture design system")
+        );
+    });
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start(&wf, &repo, "Design a settings page");
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(designer.calls(), 1);
+    assert_eq!(leftover_snapshots(&h), Vec::<String>::new());
+}
+
+#[test]
+fn every_way_of_changing_the_live_repo_from_a_design_turn_is_caught() {
+    let cases: Vec<(&str, Box<TurnAction>)> = vec![
+        (
+            "create a branch",
+            Box::new(|_, repo, _| {
+                git(repo, &["branch", "escaped-branch"]);
+            }),
+        ),
+        (
+            "create a tag",
+            Box::new(|_, repo, _| {
+                git(repo, &["tag", "escaped-tag"]);
+            }),
+        ),
+        (
+            "write a hook",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join(".git/hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+            }),
+        ),
+        (
+            "change Git settings",
+            Box::new(|_, repo, _| {
+                git(repo, &["config", "core.hooksPath", "/tmp/escaped-hooks"]);
+            }),
+        ),
+        (
+            "move HEAD",
+            Box::new(|_, repo, _| {
+                git(repo, &["checkout", "-q", "--detach", "HEAD~1"]);
+            }),
+        ),
+        (
+            "write a file by absolute path",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join("escaped-absolute.txt"), "x").unwrap();
+            }),
+        ),
+        (
+            "write a file with cd ..",
+            Box::new(|snapshot, repo, _| {
+                let target = climb_to(snapshot, &repo.join("escaped-relative.txt"));
+                assert!(
+                    target.starts_with(snapshot),
+                    "the path is relative to the copy"
+                );
+                std::fs::write(&target, "x").unwrap();
+                assert!(repo.join("escaped-relative.txt").exists());
+            }),
+        ),
+        (
+            "edit a tracked file",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join("src/theme.css"), ":root { --x: red; }\n").unwrap();
+            }),
+        ),
+    ];
+    for (name, action) in cases {
+        let (h, repo, wf, designer) = misbehaving(action);
+        h.agent.push_body(K::UxSpec, poisoned_brief());
+        let run = start(&wf, &repo, "Design a settings page");
+        let run = status(&wf, run["workflow_id"].as_str().unwrap());
+        assert_eq!(run["status"], "failed", "{name}: {run}");
+        assert_eq!(
+            run["escalation"]["code"], "UX_DESIGN.LIVE_REPO_MODIFIED",
+            "{name}: {run}"
+        );
+        let message = run["escalation"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("project folder changed"),
+            "{name}: {message}"
+        );
+        for word in ["orchestrator", "daemon", "tammad"] {
+            assert!(!message.to_lowercase().contains(word), "{name}: {message}");
+        }
+        assert_eq!(designer.calls(), 1, "{name}");
+        assert!(run["accepted"].get("ux_design").is_none(), "{name}: {run}");
+        assert!(run["outputs"].get("ux_design").is_none(), "{name}: {run}");
+        assert!(h.implementer.calls().is_empty(), "{name}");
+        assert_eq!(leftover_snapshots(&h), Vec::<String>::new(), "{name}");
+    }
+}
+
+#[test]
+fn git_changes_inside_the_copy_are_caught_and_never_reach_the_live_repo() {
+    let cases: Vec<(&str, Box<TurnAction>)> = vec![
+        (
+            "create a branch",
+            Box::new(|snapshot, _, _| {
+                git(snapshot, &["branch", "escaped-branch"]);
+            }),
+        ),
+        (
+            "create a tag",
+            Box::new(|snapshot, _, _| {
+                git(snapshot, &["tag", "escaped-tag"]);
+            }),
+        ),
+        (
+            "write a hook",
+            Box::new(|snapshot, _, _| {
+                std::fs::create_dir_all(snapshot.join(".git/hooks")).unwrap();
+                std::fs::write(snapshot.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+            }),
+        ),
+        (
+            "commit",
+            Box::new(|snapshot, _, _| {
+                std::fs::write(snapshot.join("src/theme.css"), ":root { --x: red; }\n").unwrap();
+                git(
+                    snapshot,
+                    &[
+                        "-c",
+                        "user.name=x",
+                        "-c",
+                        "user.email=x@x",
+                        "commit",
+                        "-qam",
+                        "x",
+                    ],
+                );
+            }),
+        ),
+        (
+            "delete a file",
+            Box::new(|snapshot, _, _| {
+                std::fs::remove_file(snapshot.join("index.html")).unwrap();
+            }),
+        ),
+    ];
+    for (name, action) in cases {
+        let (h, repo, wf, designer) = misbehaving(action);
+        let refs_before = git(&repo, &["for-each-ref"]);
+        h.agent.push_body(K::UxSpec, poisoned_brief());
+        let run = start(&wf, &repo, "Design a settings page");
+        let run = status(&wf, run["workflow_id"].as_str().unwrap());
+        assert_eq!(run["status"], "failed", "{name}: {run}");
+        assert_eq!(
+            run["escalation"]["code"], "UX_DESIGN.SNAPSHOT_MODIFIED",
+            "{name}: {run}"
+        );
+        assert_eq!(designer.calls(), 1, "{name}");
+        assert!(run["outputs"].get("ux_design").is_none(), "{name}: {run}");
+        assert_eq!(git(&repo, &["for-each-ref"]), refs_before, "{name}");
+        assert_eq!(git(&repo, &["status", "--porcelain"]), "", "{name}");
+        assert!(!repo.join(".git/hooks/pre-commit").exists(), "{name}");
+        assert_eq!(leftover_snapshots(&h), Vec::<String>::new(), "{name}");
+    }
+}
+
+#[test]
+fn resume_after_a_caught_change_runs_the_design_turn_again() {
+    for (name, expected) in [
+        ("snapshot", "UX_DESIGN.SNAPSHOT_MODIFIED"),
+        ("live", "UX_DESIGN.LIVE_REPO_MODIFIED"),
+    ] {
+        let (h, repo, wf, designer) = misbehaving(move |snapshot, repo, call| {
+            if call > 0 {
+                return;
+            }
+            if name == "snapshot" {
+                std::fs::write(
+                    snapshot.join("src/theme.css"),
+                    ":root { --fixture-accent: #315b7d; --poisoned: #9333ea; }\n",
+                )
+                .unwrap();
+            } else {
+                git(repo, &["branch", "escaped-branch"]);
+            }
+        });
+        h.agent.push_body(K::UxSpec, poisoned_brief());
+        h.agent.push_body(K::UxSpec, design_brief());
+        let run = start(&wf, &repo, "Design a settings page");
+        let id = run["workflow_id"].as_str().unwrap().to_owned();
+        let failed = status(&wf, &id);
+        assert_eq!(failed["status"], "failed", "{name}: {failed}");
+        assert_eq!(failed["escalation"]["code"], expected, "{name}");
+        assert!(failed["escalation"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resume to run the design step again"));
+
+        wf.workflow_resume(json!({"workflow_id": id}), "local:test")
+            .unwrap();
+        let run = status(&wf, &id);
+        assert_eq!(run["status"], "completed", "{name}: {run}");
+        assert_eq!(designer.calls(), 2, "{name}: the agent ran again");
+        assert_eq!(
+            run["outputs"]["ux_design"]["brief"],
+            design_brief(),
+            "{name}"
+        );
+        let accepted = wf
+            .document_get(json!({"document_id": run["accepted"]["ux_design"]}))
+            .unwrap();
+        assert!(
+            !accepted.to_string().contains("POISONED"),
+            "{name}: the first reply was never stored"
+        );
+        assert_eq!(leftover_snapshots(&h), Vec::<String>::new(), "{name}");
+    }
+}
+
+#[test]
+fn leftover_snapshots_never_block_the_next_design_turn_and_startup_removes_them() {
+    let (h, repo, wf, designer) = misbehaving(|_, _, _| {});
+    let root = snapshot_root(&h);
+    // Leftovers from a crash: a half-made copy and an export that was never unpacked.
+    std::fs::create_dir_all(root.join("wf-crashed.0001/src")).unwrap();
+    std::fs::write(root.join("wf-crashed.0001.tar"), b"partial").unwrap();
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start(&wf, &repo, "Design a settings page");
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(designer.calls(), 1);
+    let mut left = leftover_snapshots(&h);
+    left.sort();
+    assert_eq!(left, vec!["wf-crashed.0001", "wf-crashed.0001.tar"]);
+    wf.recover().unwrap();
+    assert_eq!(leftover_snapshots(&h), Vec::<String>::new());
+}
+
+#[test]
+fn cancelling_a_workflow_removes_its_design_snapshots() {
+    let (h, repo, wf, _designer) = misbehaving(|_, _, _| {});
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let run = start(&wf, &repo, "Design a settings page");
+    let id = run["workflow_id"].as_str().unwrap();
+    let root = snapshot_root(&h);
+    std::fs::create_dir_all(root.join(format!("{id}.left-behind/src"))).unwrap();
+    std::fs::create_dir_all(root.join("wf-other.0001")).unwrap();
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(leftover_snapshots(&h), vec!["wf-other.0001".to_owned()]);
 }

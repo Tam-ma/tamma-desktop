@@ -308,7 +308,7 @@ fn read_text(path: &Path, max: usize) -> std::io::Result<String> {
     file.take((max + 1) as u64).read_to_end(&mut raw)?;
     let text = match String::from_utf8(raw) {
         Ok(text) => text,
-        Err(error) if error.utf8_error().error_len().is_none() => {
+        Err(error) if error.utf8_error().error_len().is_none() && error.as_bytes().len() > max => {
             let valid = error.utf8_error().valid_up_to();
             let bytes = error.into_bytes();
             String::from_utf8_lossy(&bytes[..valid]).into_owned()
@@ -517,19 +517,68 @@ fn collect_json_tokens(value: &Value, prefix: &str, out: &mut TokenMap) {
     }
 }
 
-fn design_tokens(files: &[EvidenceFile]) -> TokenMap {
-    static PROPERTIES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-        [
-            r#"([A-Za-z_$][A-Za-z0-9_$.-]*)\s*:\s*"([^"\n]+)""#,
-            r#"([A-Za-z_$][A-Za-z0-9_$.-]*)\s*:\s*'([^'\n]+)'"#,
-            r#""([^"]+)"\s*:\s*"([^"\n]+)""#,
-            r#"'([^']+)'\s*:\s*'([^'\n]+)'"#,
-            r"([A-Za-z_$][A-Za-z0-9_$.-]*)\s*:\s*(-?[0-9]+(?:\.[0-9]+)?(?:[A-Za-z%]+)?)",
-        ]
-        .iter()
-        .map(|pattern| Regex::new(pattern).expect("design token property regex compiles"))
-        .collect()
+/// Records `value` under every name a design brief might use for a nested theme key: the key
+/// itself, and each trailing run of the path joined with `.` or `-` (so Tailwind's
+/// `theme.extend.colors.blue.500` is found as `500`, `blue.500`, `blue-500`, `colors.blue.500`…).
+/// A `DEFAULT` key also names its parent (`blue.DEFAULT` → `blue`).
+fn insert_nested_token(out: &mut TokenMap, path: &[String], value: &str) {
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut names = Vec::new();
+    for start in 0..path.len() {
+        let tail = &path[start..];
+        names.push(tail.join("."));
+        names.push(tail.join("-"));
+        if tail.len() > 1 && tail.last().is_some_and(|key| key == "DEFAULT") {
+            let parent = &tail[..tail.len() - 1];
+            names.push(parent.join("."));
+            names.push(parent.join("-"));
+        }
+    }
+    for name in names {
+        out.entry(name).or_default().insert(value.clone());
+    }
+}
+
+/// Reads `key: value` pairs from a JS/TS/JSON theme file, tracking `key: { … }` nesting.
+/// Keys may be bare (including numeric Tailwind scale keys such as `500`) or quoted with either
+/// quote style, independently of how the value is quoted.
+fn script_tokens(content: &str, out: &mut TokenMap) {
+    static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?P<close>\})|(?:"(?P<kd>[^"\n]+)"|'(?P<ks>[^'\n]+)'|(?P<kb>[A-Za-z0-9_$][A-Za-z0-9_$.-]*))\s*:\s*(?:(?P<open>\{)|"(?P<vd>[^"\n]*)"|'(?P<vs>[^'\n]*)'|(?P<vn>-?[0-9]+(?:\.[0-9]+)?(?:[A-Za-z%]+)?))"#,
+        )
+        .expect("design token property regex compiles")
     });
+    let mut stack: Vec<String> = Vec::new();
+    for captures in PAIR.captures_iter(content) {
+        if captures.name("close").is_some() {
+            stack.pop();
+            continue;
+        }
+        let Some(key) = ["kd", "ks", "kb"]
+            .iter()
+            .find_map(|group| captures.name(group))
+            .map(|m| m.as_str().to_owned())
+        else {
+            continue;
+        };
+        if captures.name("open").is_some() {
+            stack.push(key);
+            continue;
+        }
+        let Some(value) = ["vd", "vs", "vn"]
+            .iter()
+            .find_map(|group| captures.name(group))
+        else {
+            continue;
+        };
+        let mut path = stack.clone();
+        path.push(key);
+        insert_nested_token(out, &path, value.as_str());
+    }
+}
+
+fn design_tokens(files: &[EvidenceFile]) -> TokenMap {
     let mut out = css_tokens(files);
     for file in files
         .iter()
@@ -538,33 +587,23 @@ fn design_tokens(files: &[EvidenceFile]) -> TokenMap {
         if Path::new(&file.relative)
             .extension()
             .and_then(|ext| ext.to_str())
-            == Some("json")
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
         {
             if let Ok(value) = serde_json::from_str::<Value>(&file.content) {
                 collect_json_tokens(&value, "", &mut out);
             }
         }
-        for pattern in PROPERTIES.iter() {
-            for captures in pattern.captures_iter(&file.content) {
-                let (Some(name), Some(value)) = (captures.get(1), captures.get(2)) else {
-                    continue;
-                };
-                out.entry(name.as_str().to_owned()).or_default().insert(
-                    value
-                        .as_str()
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
-            }
-        }
+        script_tokens(&file.content, &mut out);
     }
     out
 }
 
 fn component_name(path: &str) -> Option<String> {
     let normalized = path.replace('\\', "/");
-    let lower = normalized.to_ascii_lowercase();
+    let lower = format!(
+        "/{}",
+        normalized.trim_start_matches('/').to_ascii_lowercase()
+    );
     let ext = Path::new(&lower)
         .extension()
         .and_then(|e| e.to_str())
@@ -594,7 +633,7 @@ fn project_components(files: &[EvidenceFile]) -> BTreeSet<String> {
         .collect()
 }
 
-fn escape_delimited(raw: &str) -> String {
+pub(crate) fn escape_delimited(raw: &str) -> String {
     raw.replace('&', "\\u0026")
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
@@ -1351,6 +1390,111 @@ mod recheck_tests {
         }]);
         assert!(!grounding_tests::codes(root.path(), &body)
             .contains(&"UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED".into()));
+    }
+
+    #[test]
+    fn short_files_ending_in_a_broken_character_are_unreadable() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("corrupt.css");
+        std::fs::write(&path, [b'a', 0xE2, 0x80]).unwrap();
+        assert_eq!(
+            read_text(&path, 64).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        std::fs::write(&path, [b'a', 0xFF, b'b']).unwrap();
+        assert!(read_text(&path, 64).is_err());
+    }
+
+    #[test]
+    fn top_level_component_directories_name_components() {
+        for (path, name) in [
+            ("components/Button.ts", "Button"),
+            ("views/Home.swift", "Home"),
+            ("screens/Login.kt", "Login"),
+            (r"components\Card.js", "Card"),
+            ("/components/Badge.java", "Badge"),
+        ] {
+            assert_eq!(component_name(path).as_deref(), Some(name), "{path}");
+        }
+        assert_eq!(component_name("lib/Button.ts"), None);
+        assert_eq!(component_name("mycomponents/Button.ts"), None);
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("components")).unwrap();
+        std::fs::write(
+            root.path().join("components/Button.ts"),
+            "export class Button {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("package.json"), "{}").unwrap();
+        let body = json!({
+            "designSystem": {
+                "sourceFiles": ["components/Button.ts"],
+                "tokens": [],
+                "components": ["Button"]
+            }
+        });
+        let mut out = Vec::new();
+        validate_grounding(&body, root.path(), &mut out);
+        assert!(
+            !out.iter()
+                .any(|v| v.code == "UX_DESIGN.COMPONENT_NOT_GROUNDED"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn tailwind_scales_nested_keys_and_mixed_quotes_ground() {
+        let config = r##"module.exports = {
+  theme: {
+    extend: {
+      colors: {
+        blue: { 50: '#eff6ff', 500: "#3b82f6", DEFAULT: '#2563eb' },
+        'accent-1': "#123456",
+        "accent-2": '#654321',
+      },
+      spacing: { 18: '4.5rem' },
+      zIndex: { 60: 60 },
+    },
+  },
+};
+"##;
+        for name in ["tailwind.config.js", "Tokens.JSON"] {
+            let mut out = TokenMap::new();
+            let file = EvidenceFile {
+                relative: name.into(),
+                content: if name.ends_with("JSON") {
+                    r##"{"blue":{"500":"#3b82f6"}}"##.into()
+                } else {
+                    config.into()
+                },
+            };
+            out.extend(design_tokens(std::slice::from_ref(&file)));
+            let has = |token: &str, value: &str| {
+                out.get(token).is_some_and(|values| values.contains(value))
+            };
+            assert!(has("blue.500", "#3b82f6"), "{name}: {out:?}");
+            if name.ends_with("JSON") {
+                continue;
+            }
+            for (token, value) in [
+                ("50", "#eff6ff"),
+                ("blue-50", "#eff6ff"),
+                ("500", "#3b82f6"),
+                ("blue-500", "#3b82f6"),
+                ("colors.blue.500", "#3b82f6"),
+                ("blue", "#2563eb"),
+                ("accent-1", "#123456"),
+                ("accent-2", "#654321"),
+                ("18", "4.5rem"),
+                ("spacing-18", "4.5rem"),
+                ("60", "60"),
+            ] {
+                assert!(has(token, value), "{token}: {out:?}");
+            }
+            // Closing a nested object returns to its parent, so siblings keep their own path.
+            assert!(!has("blue.accent-1", "#123456"));
+        }
     }
 
     #[test]

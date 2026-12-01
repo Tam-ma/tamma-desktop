@@ -59,9 +59,14 @@ pub struct StageSpec {
     pub refs: ReferenceSets,
 }
 
+pub(crate) trait TurnIntegrity: std::fmt::Debug + Send + Sync {
+    fn verify(&self) -> Result<()>;
+}
+
 /// Workflow context a stage runs in.
 #[derive(Debug, Clone)]
 pub(crate) struct StageCtx {
+    pub turn_integrity: Option<std::sync::Arc<dyn TurnIntegrity>>,
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub cwd: Option<std::path::PathBuf>,
     pub review_authors: Vec<String>,
@@ -554,6 +559,7 @@ impl Workflows {
         run_id: &str,
         kind: &str,
         mut req: AgentRequest,
+        integrity: Option<&dyn TurnIntegrity>,
     ) -> Result<Value> {
         if let Some(out) = self.read(|c| op_output(c, op_id))? {
             return Ok(out);
@@ -597,6 +603,9 @@ impl Workflows {
             )
             .with_data(json!({"code": code, "retryable": e.retryable, "outcome_unknown": e.outcome_unknown, "op_id": op_id}))
         });
+        if let Some(integrity) = integrity {
+            integrity.verify()?;
+        }
         let output = match output {
             Ok(output) => output,
             Err(error) => {
@@ -675,10 +684,22 @@ impl Workflows {
                     op_complete(tx, &op_id, &output, &now)
                 })?
             } else {
-                self.call_agent(&op_id, &run.run_id, "produce", req)?
+                self.call_agent(
+                    &op_id,
+                    &run.run_id,
+                    "produce",
+                    req,
+                    ctx.turn_integrity.as_deref(),
+                )?
             }
         } else {
-            self.call_agent(&op_id, &run.run_id, "produce", req)?
+            self.call_agent(
+                &op_id,
+                &run.run_id,
+                "produce",
+                req,
+                ctx.turn_integrity.as_deref(),
+            )?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
@@ -946,7 +967,7 @@ impl Workflows {
                 attempt: 0,
                 round: run.round,
             };
-            let out = self.call_agent(&op_id, &run.run_id, "review", req)?;
+            let out = self.call_agent(&op_id, &run.run_id, "review", req, None)?;
             let body = out.get("body").filter(|b| b.is_object()).cloned();
             let valid = body.as_ref().is_some_and(|b| {
                 validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok

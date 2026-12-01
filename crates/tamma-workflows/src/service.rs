@@ -407,6 +407,7 @@ impl Workflows {
     /// interrupted schedule claims `unknown`, redelivers pending acceptance requests and drives
     /// workflows that were mid-stage when the daemon stopped.
     pub fn recover(&self) -> Result<Value> {
+        crate::design_snapshot::sweep(&self.cfg.dir);
         self.flush();
         let orc = self.orc_boot()?;
         let unknown = self.schedule_recover()?;

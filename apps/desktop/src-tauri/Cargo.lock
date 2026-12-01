@@ -5282,6 +5282,7 @@ dependencies = [
  "tamma-git",
  "tamma-providers",
  "tamma-store",
+ "tar",
  "thiserror 2.0.21",
  "time",
  "tracing",
