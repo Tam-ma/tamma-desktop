@@ -459,6 +459,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         config.health.watchdog_interval,
         shutdown.clone(),
     );
+    // Keep account limits fresh and resume work that waited for an account to come back.
+    start_limits_background(
+        state.clone(),
+        config.schedule_tick.map(|_| LIMITS_TICK),
+        shutdown.clone(),
+    );
     tracing::info!(pid = info.pid, endpoint = %info.endpoint.display(), store_id = %info.store_id, "tammad ready");
     #[cfg(test)]
     let decision_port = state.providers.as_ref().map(|hub| hub.decisions.clone());
@@ -956,6 +962,45 @@ async fn open_native(
             None
         }
     }
+}
+
+/// How often stale or expired account limits are re-checked and waiting work is resumed
+/// (each account is still re-checked at most once per `tamma_providers::limits::RECHECK_MIN_GAP_MS`).
+const LIMITS_TICK: Duration = Duration::from_secs(60);
+
+/// Re-checks stale or expired account limits, then resumes workflow runs and threads that
+/// waited for an account whose limit has reset. Routing applies the normal rules to resumed work.
+fn start_limits_background(
+    state: Arc<ServerState>,
+    period: Option<Duration>,
+    shutdown: CancellationToken,
+) {
+    let Some(period) = period else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let state = state.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        // Fresh readings first; then only work waiting on an account that can
+                        // run again resumes (the hub decides, per account).
+                        let Some(hub) = state.providers.clone() else {
+                            return;
+                        };
+                        hub.recheck_stale();
+                        crate::ipc::providers::resume_waiting_work(&state, &hub);
+                    })
+                    .await;
+                }
+            }
+        }
+    });
 }
 
 /// The D2-6 watchdog: periodic health checks that heal what is healable.

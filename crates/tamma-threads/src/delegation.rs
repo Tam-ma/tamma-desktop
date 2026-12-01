@@ -267,6 +267,34 @@ impl Threads {
         (decision, hits)
     }
 
+    /// Whether a parked thread may resume on its own: the live config has no governance-floor
+    /// violation, its autonomy is still within the floor, and governance still lets its role
+    /// run turns without a person. `Ok(Err(reason))` names what changed (plain words).
+    pub(crate) fn resume_allowed(
+        &self,
+        thread_id: &str,
+    ) -> Result<std::result::Result<(), &'static str>> {
+        let row = self.read(|c| crate::tree::load_thread(c, thread_id))?;
+        let Ok(resolved) = self.resolve_for(row.repo_path.as_deref()) else {
+            return Ok(Err("the project's settings changed and need fixing first"));
+        };
+        if row.autonomy_level < resolved.min_autonomy() {
+            return Ok(Err("its automation level is now below the allowed minimum"));
+        }
+        if row.autonomy_level > resolved.max_autonomy() {
+            return Ok(Err("its automation level is now above the allowed maximum"));
+        }
+        let mut keys = vec!["effect:model.turn.run".to_owned()];
+        if row.parent_thread_id.is_some() {
+            keys.push(format!("agent-action:delegate.{}", row.role_id));
+        }
+        Ok(match self.governance_for(&resolved, &keys).0 {
+            "denied" => Err("the rules no longer allow this work"),
+            "human" => Err("the rules now need your OK before this work continues"),
+            _ => Ok(()),
+        })
+    }
+
     fn admit_governance(
         &self,
         resolved: &Resolved,

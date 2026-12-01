@@ -25,6 +25,11 @@ pub const CREDENTIAL_REPLACED: &str = "PROVIDER.CREDENTIAL.REPLACED";
 pub const QUOTA_UPDATED: &str = "PROVIDER.QUOTA.UPDATED";
 pub const QUOTA_EXHAUSTED: &str = "PROVIDER.QUOTA.EXHAUSTED";
 pub const QUOTA_RECOVERED: &str = "PROVIDER.QUOTA.RECOVERED";
+/// An account ran out (`notice: out`) or came back (`notice: back`); once per account and
+/// window.
+pub const LIMIT_NOTICE: &str = "PROVIDER.LIMIT.NOTICE";
+/// A re-check found that a limit reset (`detection`: `scheduled` or `early`).
+pub const LIMIT_RESET_DETECTED: &str = "PROVIDER.LIMIT.RESET_DETECTED";
 pub const FAILOVER_SWITCHED: &str = "PROVIDER.FAILOVER.SWITCHED";
 pub const FAILOVER_TRIGGERED: &str = "PROVIDER.FAILOVER.TRIGGERED";
 pub const SWITCHBACK_COMPLETED: &str = "PROVIDER.SWITCHBACK.COMPLETED";

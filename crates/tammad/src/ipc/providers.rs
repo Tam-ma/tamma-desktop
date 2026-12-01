@@ -29,7 +29,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_providers::hub::{
     BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec,
@@ -347,6 +347,19 @@ fn call(
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())
         }
         "provider.quota.probe" => hub.probe(&params::<InstanceParams>(raw)?.instance_id),
+        "provider.limits.try_again" => {
+            let id = params::<InstanceParams>(raw)?.instance_id;
+            hub.limit_try_again(&id).map(|mut v| {
+                match v["status"].as_str() {
+                    // Back: the work waiting on it resumes now, not at the next minute's check.
+                    Some("back") => resume_waiting_work(state, hub),
+                    // A CLI or agent tool: the person's oldest waiting work is the check.
+                    Some("next_task") => v["resumed"] = json!(resume_oldest_on(state, hub, &id)),
+                    _ => {}
+                }
+                v
+            })
+        }
         "provider.quota.redeem" => hub.redeem(params::<RedeemSpec>(raw)?),
         "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
         "provider.routing.chain.set" => hub.set_chain(params::<ChainSetSpec>(raw)?),
@@ -376,6 +389,76 @@ fn call(
     r.map_err(hub_error)
 }
 
+/// Try again on a CLI or agent tool: the one piece of work (a run or a thread) that has waited
+/// longest on `account` gets the pass and resumes through the normal path. A thread whose rules
+/// no longer let it run on its own says why and the next-oldest is tried. With nothing able to
+/// resume, the pass goes to whichever task comes next. `null` when nothing resumed.
+fn resume_oldest_on(state: &ServerState, hub: &ProviderHub, account: &str) -> Option<Value> {
+    let mut order: Vec<(i64, &str, String)> = Vec::new();
+    if let Some(wf) = &state.workflows {
+        for (at, id) in wf.limits_waits_on(account).unwrap_or_default() {
+            order.push((at, "run", id));
+        }
+    }
+    if let Some(threads) = &state.threads {
+        for (at, id) in threads.waiting_on(account).unwrap_or_default() {
+            order.push((at, "thread", id));
+        }
+    }
+    order.sort();
+    for (_, kind, id) in order {
+        // The pass is for this work only: no other turn can take it.
+        if hub.grant_try_pass(account, Some(&id)).is_err() {
+            return None;
+        }
+        let resumed = match kind {
+            "run" => state
+                .workflows
+                .as_ref()
+                .is_some_and(|wf| wf.resume_limits_wait(&id).unwrap_or(false)),
+            _ => state
+                .threads
+                .as_ref()
+                .is_some_and(|t| t.resume_one(&id).unwrap_or(false)),
+        };
+        if resumed {
+            return Some(json!({"kind": kind, "id": id}));
+        }
+    }
+    let _ = hub.grant_try_pass(account, None);
+    None
+}
+
+/// Resumes workflow runs and threads waiting on an account that can run again (the hub
+/// decides per account). Shared by Try again and the daemon's 60-second limits check.
+pub(crate) fn resume_waiting_work(state: &ServerState, hub: &ProviderHub) {
+    let ready = |accounts: &[String]| hub.ready_to_resume(accounts);
+    if let Some(wf) = &state.workflows {
+        match wf.limits_tick(&ready) {
+            Ok(resumed) if !resumed.is_empty() => {
+                tracing::info!(
+                    count = resumed.len(),
+                    "resumed runs that waited for an account"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "resuming waiting runs failed"),
+        }
+    }
+    if let Some(threads) = &state.threads {
+        match threads.resume_waiting(&ready) {
+            Ok(resumed) if !resumed.is_empty() => {
+                tracing::info!(
+                    count = resumed.len(),
+                    "resumed work that waited for an account"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "resuming waiting work failed"),
+        }
+    }
+}
+
 fn hub_of(state: &ServerState) -> Result<Arc<ProviderHub>, RpcError> {
     state.providers.clone().ok_or_else(|| {
         RpcError::new(
@@ -389,7 +472,7 @@ fn hub_of(state: &ServerState) -> Result<Arc<ProviderHub>, RpcError> {
 static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 fn probe_permit(method: &str) -> Result<Option<tokio::sync::SemaphorePermit<'static>>, RpcError> {
-    if method != "provider.quota.probe" {
+    if method != "provider.quota.probe" && method != "provider.limits.try_again" {
         return Ok(None);
     }
     QUOTA_PROBES.try_acquire().map(Some).map_err(|_| {

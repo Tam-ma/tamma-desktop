@@ -1,17 +1,24 @@
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import { usage } from "../../stores/usage.svelte";
+  import LimitBar from "./LimitBar.svelte";
+  import TryAgainButton from "./TryAgainButton.svelte";
 
   let { id, disabled = false }: { id: string; disabled?: boolean } = $props();
   const account = $derived(usage.accounts.find((a) => a.id === id));
-  const windows = $derived(account?.windows.filter((w) => w.usedPct !== null) ?? []);
+  // The bar already shows the binding window; list the others under it.
+  const windows = $derived(account?.windows.filter((w) => w.usedPct !== null && w.id !== account.limit?.windowId) ?? []);
   const lapsed = $derived(account?.stale === true && account.staleReason === "sign_in_lapsed");
   const error = $derived(usage.failures[id] ? i18n.t("limits.readFailed") : lapsed ? null : account?.failure);
   const renewal = $derived(account?.renewal ?? null);
+  // An out account that only Try again can check (no quiet read): "Check now" would only say
+  // "unsupported", so Try again takes its place.
+  const tryInstead = $derived(account?.limit?.state === "out" && (account.probeSupported === false || account.limit.canAutoCheck === false));
   const renewalDate = $derived(renewal ? new Date(renewal.at).toLocaleDateString() : "");
 </script>
 
 <div class="space-y-1 text-xs text-muted">
+  {#if account}<LimitBar limit={account.limit} />{/if}
   {#each windows as w (w.id)}
     <p>{i18n.t("limits.left", {window: w.label, percent: Math.round(100 - (w.usedPct ?? 0))})}
       · {w.resetsAt ? i18n.t("limits.reset", {time: new Date(w.resetsAt).toLocaleString()}) : i18n.t("limits.noReset")}</p>
@@ -29,8 +36,13 @@
   {/if}
   <div class="flex items-center gap-2">
     <span>{account?.checkedAt ? i18n.t("limits.checked", {time: new Date(account.checkedAt).toLocaleString()}) : i18n.t("limits.pending")}</span>
-    <button type="button" class="btn btn-sm" disabled={disabled || account?.checkEnabled === false || usage.checking[id]} onclick={() => void usage.checkAccount(id)}>
-      {i18n.t(usage.checking[id] ? "limits.checking" : "limits.check")}
-    </button>
+    {#if tryInstead && account}
+      <!-- No quiet read to check with: Try again asks in the safest way the account allows. -->
+      <TryAgainButton {id} label={account.label} disabled={disabled || account.checkEnabled === false} />
+    {:else}
+      <button type="button" class="btn btn-sm" disabled={disabled || account?.checkEnabled === false || usage.checking[id]} onclick={() => void usage.checkAccount(id)}>
+        {i18n.t(usage.checking[id] ? "limits.checking" : "limits.check")}
+      </button>
+    {/if}
   </div>
 </div>

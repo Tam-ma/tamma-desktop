@@ -12,6 +12,9 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { usage } from "../../stores/usage.svelte";
+  import { onlyTryAgain } from "../../usage/limits";
+  import TryAgainButton from "../usage/TryAgainButton.svelte";
   import { dockStatusLabel, formatStatusLabel, isCompletionAllDone, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
@@ -27,6 +30,11 @@
   let forkRole = $state("coder");
 
   const rows = $derived(flatten(root, collapsed));
+  /** A thread parked only because the accounts it can use are out of usage. */
+  const waitingOnLimits = (n: ThreadNode) => n.workState === "idle" && (n.waitingOn?.length ?? 0) > 0;
+  /** This thread's own waited-on accounts that still exist and can run. */
+  const waitAccounts = (n: ThreadNode) =>
+    usage.accounts.filter((a) => (n.waitingOn ?? []).includes(a.id) && a.checkEnabled !== false && a.status !== "removed");
   const matrix = $derived(panels(root));
   const selected = $derived(rows.find((r) => r.node.id === ui.treeSelection)?.node ?? null);
 
@@ -218,7 +226,17 @@
     {#if selected}
       <h4 class="eyebrow mt-3 mb-1">Selected</h4>
       <dl class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
-        {#if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
+        {#if waitingOnLimits(selected)}
+          {@const mine = waitAccounts(selected)}
+          {@const silent = onlyTryAgain(mine)}
+          <dt class="text-faint">Waiting</dt>
+          <dd role="status" data-testid="thread-waiting-limits">
+            {silent.length ? i18n.t("limits.cantTellNamed", { account: silent.map((a) => a.label).join(", ") }) : i18n.t("limits.workResumesUnknown")}
+            {#each mine as a (a.id)}
+              <span class="ms-1"><TryAgainButton id={a.id} label={a.label} /></span>
+            {/each}
+          </dd>
+        {:else if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
         <dt class="text-faint">Thread</dt><dd class="truncate font-mono">{selected.id}</dd>
         <dt class="text-faint">Model</dt><dd class="truncate">{selected.model ?? "—"}</dd>
         <dt class="text-faint">Workspace</dt><dd>{selected.workspaceMode}{selected.branch ? ` · ${selected.branch}` : ""}</dd>

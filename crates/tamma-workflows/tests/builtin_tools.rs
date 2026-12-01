@@ -88,6 +88,7 @@ fn args_for(tool: &str) -> Value {
         "watch.list" => json!({}),
         "watch.cancel" => json!({"watch_id": "watch-missing"}),
         "issue.work" => json!({"issue": "acme/app#12"}),
+        "providers.limits" => json!({}),
         other => panic!("{other}"),
     }
 }
@@ -110,7 +111,13 @@ fn trigger_rows(project: &str, h: &Harness) -> Vec<(String, Value)> {
 fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
-    for t in BUILTIN_TOOLS {
+    // Reading account limits is metadata and runs like other reads (see its own test).
+    let asking = || {
+        BUILTIN_TOOLS
+            .iter()
+            .filter(|t| t.name != "providers.limits")
+    };
+    for t in asking() {
         // Agents may not take on issues at all (see below); Tamma may, with the person's OK.
         let caller = if t.name == "issue.work" {
             tamma("proj-a")
@@ -140,7 +147,7 @@ fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
         "needs_you"
     );
     let audits = h.events_of(DECISION_MADE_EVENT);
-    for t in BUILTIN_TOOLS {
+    for t in asking() {
         let a = audits
             .iter()
             .find(|a| a["actionId"] == t.action_id)
@@ -924,4 +931,67 @@ fn an_alert_watcher_for_another_repository_is_refused_when_created() {
         )
         .unwrap();
     assert_eq!(ok["status"], "completed");
+}
+
+/// A fixed account-limits reading (the daemon wires the provider hub).
+struct FixedLimits;
+
+impl tamma_workflows::tools::LimitsSource for FixedLimits {
+    fn limits(&self, _project_id: &str) -> Value {
+        json!({"nearlyUsedUpPct": 90.0, "accounts": [
+            {"accountId": "glm-work", "account": "Work", "provider": "GLM", "state": "out",
+             "usedPct": 100.0, "window": "5h", "resetsAt": "2026-12-01T23:39:25Z",
+             "resetsAtMs": 1_796_168_365_000_i64, "resetSource": "estimated", "stale": false},
+            {"accountId": "claude-work", "account": "Work", "provider": "Claude", "state": "near",
+             "usedPct": 92.0, "window": "weekly", "resetsAt": null, "resetsAtMs": null,
+             "resetSource": "unknown", "stale": false},
+        ]})
+    }
+}
+
+#[test]
+fn providers_limits_runs_at_the_default_level_and_returns_metadata_only() {
+    let h = Harness::new();
+    let wf = h.open();
+    // Without a provider hub the tool still answers (no accounts known).
+    let out = wf
+        .builtin_tool_call(&tamma("proj-a"), "providers.limits", json!({}))
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["result"]["accounts"], json!([]));
+
+    wf.set_limits_source(Arc::new(FixedLimits));
+    for caller in [tamma("proj-a"), agent("proj-a")] {
+        let out = wf
+            .builtin_tool_call(&caller, "providers.limits", json!({}))
+            .unwrap();
+        assert_eq!(out["status"], "completed", "{out}");
+        assert_eq!(out["action_id"], "tool:providers.limits");
+        let accounts = out["result"]["accounts"].as_array().unwrap();
+        assert_eq!(accounts[0]["state"], "out");
+        assert_eq!(accounts[0]["resetsAt"], "2026-12-01T23:39:25Z");
+        assert_eq!(accounts[1]["resetSource"], "unknown");
+    }
+    // Closed schema: no arguments.
+    assert!(wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "providers.limits",
+            json!({"account": "x"})
+        )
+        .is_err());
+    // Audit and completion events carry counts, not the reading.
+    let done = h.events_of("ORC.BUILTIN_TOOL.COMPLETED");
+    let last = done.last().unwrap();
+    assert_eq!(last["tool"], "providers.limits");
+    assert_eq!(last["detail"], json!({"accounts": 2}));
+    let raw = serde_json::to_string(&h.events_of(DECISION_MADE_EVENT)).unwrap()
+        + &serde_json::to_string(&done).unwrap();
+    assert!(!raw.contains("glm-work") && !raw.contains("23:39"), "{raw}");
+
+    // The rules let it run at the default automation level.
+    let outcome = wf
+        .builtin_tool_preview("proj-a", "providers.limits")
+        .unwrap();
+    assert_eq!(format!("{:?}", outcome.outcome), "Proceed");
 }

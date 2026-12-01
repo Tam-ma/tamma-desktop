@@ -6,7 +6,10 @@
   import MarkdownText from "../primitives/MarkdownText.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
-  import { plainDecisionTitle } from "../../stores/projection";
+  import { usage } from "../../stores/usage.svelte";
+  import type { WorkflowRunState } from "../../ipc/types";
+  import TryAgainButton from "../usage/TryAgainButton.svelte";
+  import { limitsWaitNow, limitsWaitText, plainDecisionTitle } from "../../stores/projection";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
@@ -21,6 +24,15 @@
   const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const liveRun = $derived(item.kind === "activity" && item.runId ? (daemon.state.workflowRuns[item.runId] ?? null) : null);
   const liveStages = $derived(liveRun ? Object.values(liveRun.stages) : []);
+  type LimitsWait = NonNullable<WorkflowRunState["waitingForLimits"]>;
+  /** The accounts a run waits on that still exist and can run (removed or off accounts drop). */
+  const waitAccounts = (w: LimitsWait) =>
+    (w.accountIds ?? []).flatMap((id) => {
+      const a = usage.accounts.find((x) => x.id === id && x.checkEnabled !== false && x.status !== "removed");
+      return a ? [{ id, label: a.label }] : [];
+    });
+  /** The wait as it stands now: the accounts' live limits win over what the event said. */
+  const liveWait = (w: LimitsWait): LimitsWait => limitsWaitNow(w, usage.accounts);
   let actionText = $state("");
   let busy = $state(false);
   async function openAction() {
@@ -63,6 +75,14 @@
           <span class="chip !h-5 text-2xs">{st.title} · {st.status}</span>
         {/each}
       </div>
+      {#if liveRun.status === "waiting" && liveRun.waitingForLimits}
+        <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="run-waiting-limits">
+          {limitsWaitText(liveWait(liveRun.waitingForLimits))}
+          {#each waitAccounts(liveRun.waitingForLimits) as a (a.id)}
+            <span class="ms-1"><TryAgainButton id={a.id} label={a.label} /></span>
+          {/each}
+        </p>
+      {/if}
       {#if liveRun.status === "escalated" && liveRun.source === "tamma_ai"}
         <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="tamma-ai-escalated-notice">
           {i18n.t("tammaAi.run.escalatedNotice")}

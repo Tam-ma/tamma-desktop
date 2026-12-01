@@ -435,6 +435,8 @@ export interface WorkflowRunState {
   stages: Record<string, WorkflowStageState>;
   failure?: { code: string; message: string; details: unknown };
   reason?: string;
+  /** Waiting for an account's usage to reset (every account for the step is out). */
+  waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
   updatedAt: number;
 }
 
@@ -559,6 +561,8 @@ export interface ProviderAccount {
   planCap: { used: number; cap: number; unit: string } | null;
   /** Model ids (`provider/model`) this account can serve. */
   models: string[];
+  /** When the account runs out and comes back (the hub's `limits`). */
+  limit?: import("../usage/limits").AccountLimit | null;
 }
 
 export interface ModelTier {

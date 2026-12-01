@@ -39,6 +39,7 @@ import {
 import { obj } from "../ipc/daemon-ops";
 import { checkpointFromEvent } from "../inspect/pr";
 import { isDifferentCompanySwitch } from "../usage/handoff";
+import { formatResetTime, normalizeLimit } from "../usage/limits";
 import {
   DEFAULT_REMOTE_TRANSPORT_SETTINGS,
   type DeviceStatus,
@@ -106,6 +107,7 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
   "PROVIDER.QUOTA.RECOVERED",
+  "PROVIDER.LIMIT.NOTICE",
   "LAWH.DECISION.PUBLISHED",
   "LAWH.DECISION.LOCKED",
   "TASK.GATE.CANCELLED",
@@ -182,6 +184,7 @@ const BUILTIN_ACTIVITY: Record<string, string> = {
   "wake.schedule": "scheduled a wake-up",
   "watch.list": "checked its watchers",
   "watch.cancel": "cancelled a watcher",
+  "providers.limits": "checked account limits",
 };
 for (const [tool, did] of Object.entries(BUILTIN_ACTIVITY)) TOOL_ACTIVITY[tool] = `Tamma ${did}`;
 
@@ -286,6 +289,35 @@ function upsertWorkflowStageSubThread(
   });
 }
 
+/**
+ * A limits wait as it stands now: the waited-on accounts' live limits (after a re-check or a
+ * Try again) win over the time the wait event carried. Disabled or removed accounts drop.
+ */
+export function limitsWaitNow(
+  w: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean },
+  accounts: { id: string; checkEnabled?: boolean; status: string; limit?: { resetsAt: number | null; canAutoCheck?: boolean } | null }[],
+): { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean } {
+  const live = (w.accountIds ?? [])
+    .map((id) => accounts.find((a) => a.id === id && a.checkEnabled !== false && a.status !== "removed")?.limit)
+    .filter((l): l is { resetsAt: number | null; canAutoCheck?: boolean } => l != null);
+  if (!live.length) return w;
+  const times = live.map((l) => l.resetsAt).filter((t): t is number => t !== null);
+  return {
+    ...w,
+    resumesAt: times.length ? Math.min(...times) : null,
+    canAutoCheck: live.some((l) => l.canAutoCheck !== false || l.resetsAt !== null),
+  };
+}
+
+/** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
+export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
+  const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
+  if (w.resumesAt !== null) return i18n.t("limits.runWaiting", { account, time: formatResetTime(w.resumesAt) });
+  // Nothing can tell Tamma when it is back: say so, and point at Try again.
+  if (w.canAutoCheck === false) return i18n.t("limits.cantTellNamed", { account });
+  return i18n.t("limits.runWaitingUnknown", { account });
+}
+
 function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void {
   const proj = ensureProject(state, projectId);
   const subs = state.subThreads.filter((s) => s.projectId === projectId);
@@ -307,7 +339,11 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const activeRun = waitingRun ?? runningRun;
   if (activeRun?.currentStageId) {
     const stageTitle = workflowStageMeta(activeRun.currentStageId).title;
-    proj.currentTask = activeRun.status === "escalated" ? `Needs you · ${stageTitle}` : stageTitle;
+    proj.currentTask = activeRun.status === "escalated"
+      ? `Needs you · ${stageTitle}`
+      : activeRun.status === "waiting" && activeRun.waitingForLimits
+        ? limitsWaitText(activeRun.waitingForLimits)
+        : stageTitle;
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
@@ -548,6 +584,7 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
   }
   a.account = str(p, "account") ?? a.account;
   a.plan = str(p, "plan") ?? a.plan;
+  if ("limits" in p) a.limit = normalizeLimit(p["limits"]);
   a.status = oneOf(p["status"], ACCOUNT_STATUSES) ?? a.status;
   a.live = meter(p["live"]) ?? a.live;
   a.passive = meter(p["passive"]) ?? a.passive;
@@ -1062,6 +1099,31 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       syncQuotaPill(state);
       return;
     }
+    case "PROVIDER.LIMIT.NOTICE": {
+      // The hub posts each "out" / "back" once per account and window.
+      const acct = upsertAccount(state, p);
+      if (!acct) return;
+      const name = [acct.provider, acct.account].filter(Boolean).join(" ");
+      const resetsAt = num(p, "resetsAt");
+      if (p["notice"] === "out") {
+        acct.status = "exhausted";
+        effects.push({
+          type: "notice",
+          level: "error",
+          message: resetsAt !== null
+            ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
+              (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
+            : obj(p["limits"])["can_auto_check"] === false
+              ? i18n.t("limits.noticeCantTell", { account: name })
+              : i18n.t("limits.noticeOutUnknown", { account: name }),
+        });
+      } else if (p["notice"] === "back") {
+        if (acct.status === "exhausted") acct.status = "standby";
+        effects.push({ type: "notice", level: "info", message: i18n.t("limits.noticeBack", { account: name }) });
+      }
+      syncQuotaPill(state);
+      return;
+    }
     case "LAWH.DECISION.PUBLISHED": {
       const id = str(p, "decisionId");
       const projectId = str(p, "projectId");
@@ -1326,6 +1388,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
+      if (p["gate"] === "limits") {
+        const accounts = Array.isArray(p["accounts"]) ? p["accounts"].filter((a): a is string => typeof a === "string") : [];
+        const accountIds = Array.isArray(p["accountIds"]) ? p["accountIds"].filter((a): a is string => typeof a === "string") : [];
+        run.waitingForLimits = { accounts, accountIds, resumesAt: num(p, "resumesAtMs"), canAutoCheck: p["canAutoCheck"] !== false };
+      } else {
+        delete run.waitingForLimits;
+      }
       if (stageId) {
         run.currentStageId = stageId;
         const meta = workflowStageMeta(stageId);
@@ -1352,6 +1421,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       run.status = "running";
       delete run.failure;
       delete run.reason;
+      delete run.waitingForLimits;
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       if (stageId) {
         run.currentStageId = stageId;
@@ -1836,7 +1906,9 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
       const id = str(ev.payload as Payload, "accountId");
       if (id && (ev.payload as Payload)["verified"] === true) effects.push({type: "limits.check", id});
     }
-    if (!reset && ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED") effects.push({type: "limits.read"});
+    // Limits changed: the bars, badges and "Out until" read the fresh snapshot (once per batch).
+    const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
+    if (!reset && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
   if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);
 }

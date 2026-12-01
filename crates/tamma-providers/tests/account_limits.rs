@@ -1,0 +1,728 @@
+//! Knowing when each account runs out and when it comes back: routing skips an exhausted
+//! account and says why, avoids a nearly-used-up account for long work, re-checks stale or
+//! expired readings (and detects early and on-schedule resets), waits when the only account is
+//! out, and posts each "out" / "back" notice once.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tamma_providers::clock::ManualClock;
+use tamma_providers::driver::{ErrorKind, ProviderError};
+use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow, WindowKind};
+use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
+
+const T0: i64 = 1_800_000_000_000;
+const MIN: i64 = 60_000;
+const HOUR: i64 = 60 * MIN;
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    factory: Arc<ScriptedFactory>,
+    hub: Arc<ProviderHub>,
+    clock: Arc<ManualClock>,
+    events: Arc<Mutex<Vec<ProviderEvent>>>,
+}
+
+impl Rig {
+    fn new(ids: &[&str]) -> Rig {
+        let with: Vec<(&str, &str)> = ids.iter().map(|id| (*id, "claude")).collect();
+        Rig::with(&with)
+    }
+
+    /// Accounts `(id, driver)` in routing order.
+    fn with(accounts: &[(&str, &str)]) -> Rig {
+        let ids: Vec<&str> = accounts.iter().map(|(id, _)| *id).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: EventSink = {
+            let events = events.clone();
+            Arc::new(move |e| events.lock().unwrap().push(e))
+        };
+        let factory = ScriptedFactory::new();
+        let clock = Arc::new(ManualClock::new(T0));
+        let hub = Arc::new(
+            ProviderHub::open(
+                HubConfig {
+                    providers_dir: dir.path().join("providers"),
+                    factory: factory.clone(),
+                    clock: clock.clone(),
+                    ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                    default_mcp_servers: Vec::new(),
+                },
+                sink,
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        for (id, driver) in accounts {
+            let account = if *driver == "claude" {
+                json!({
+                    "instance_id": id, "driver": driver, "account": id,
+                    "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+                })
+            } else if !driver.ends_with("Api") {
+                json!({"instance_id": id, "driver": driver, "account": id, "models": ["m"]})
+            } else {
+                json!({
+                    "instance_id": id, "driver": driver, "models": ["m"],
+                    "credential": {"source": "inline", "value": "test-token"},
+                })
+            };
+            hub.register(spec(account)).unwrap();
+        }
+        let entries: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"instance_id": id, "model": "m"}))
+            .collect();
+        hub.set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"}, "entries": entries,
+        }})))
+        .unwrap();
+        Rig {
+            _dir: dir,
+            factory,
+            hub,
+            clock,
+            events,
+        }
+    }
+
+    fn now(&self) -> i64 {
+        tamma_providers::clock::Clock::now_ms(&*self.clock)
+    }
+
+    fn turn(&self, wf: &str, long_task: bool) -> Value {
+        self.hub
+            .run_turn(spec(json!({
+                "workflow_id": wf, "role": "coder", "input": "work", "long_task": long_task,
+            })))
+            .unwrap()
+    }
+
+    /// The account's quiet usage read reports one 5-hour window.
+    fn reads(&self, id: &str, pct: f64, resets: i64) {
+        self.factory
+            .account(id)
+            .set_probe(Ok(session(self.now(), pct, resets)));
+    }
+
+    fn of(&self, ty: &str) -> Vec<Value> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == ty)
+            .map(|e| e.payload.clone())
+            .collect()
+    }
+
+    fn notices(&self, account: &str, notice: &str) -> usize {
+        self.of("PROVIDER.LIMIT.NOTICE")
+            .iter()
+            .filter(|p| p["accountId"] == account && p["notice"] == notice)
+            .count()
+    }
+
+    fn probes(&self, id: &str) -> u64 {
+        self.factory.account(id).counters().probes as u64
+    }
+}
+
+fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+fn session(at: i64, pct: f64, resets: i64) -> UsageSnapshot {
+    let mut s = UsageSnapshot::new(at);
+    s.windows = vec![UsageWindow {
+        id: "session".into(),
+        kind: WindowKind::Session,
+        label: "5-hour".into(),
+        used_percent: pct,
+        resets_at_ms: Some(resets),
+        window_duration_mins: Some(300),
+        model_scope: None,
+        provenance: Provenance::UpstreamProbe,
+    }];
+    s
+}
+
+fn out_of_usage(resets: Option<i64>) -> ProviderError {
+    ProviderError::quota("session", WindowKind::Session, resets)
+}
+
+#[test]
+fn routing_skips_an_exhausted_account_records_why_and_says_so_once() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + 3 * HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+
+    // A later run starts on `b` and its selection event names the skipped account and why.
+    let r = rig.turn("wf-2", false);
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    let selected = rig.of("PROVIDER_FAILOVER.SELECT.SUCCEEDED");
+    let wf2 = selected.iter().find(|p| p["workflowId"] == "wf-2").unwrap();
+    assert_eq!(
+        wf2["skipped"],
+        json!([{"accountId": "a", "reason": "out_of_usage", "window": "session", "resetsAt": T0 + 3 * HOUR}])
+    );
+    assert_eq!(rig.factory.account("a").counters().turns, 1);
+
+    // "Out" is said once for this account and window, with metadata only.
+    rig.turn("wf-3", false);
+    assert_eq!(rig.notices("a", "out"), 1);
+    let notice = &rig.of("PROVIDER.LIMIT.NOTICE")[0];
+    assert_eq!(notice["window"], "5h");
+    assert_eq!(notice["resetsAt"], T0 + 3 * HOUR);
+    assert_eq!(notice["resetSource"], "exact");
+    assert!(notice.get("message").is_none() && notice.get("error").is_none());
+
+    // The read-only limits view tells the same story.
+    let view = rig.hub.limits_view();
+    let a = view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["accountId"] == "a")
+        .unwrap();
+    assert_eq!(a["state"], "out");
+    assert_eq!(a["resetsAtMs"], T0 + 3 * HOUR);
+    assert_eq!(a["window"], "5h");
+    assert_eq!(a["resetSource"], "exact");
+    let b = view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["accountId"] == "b")
+        .unwrap();
+    assert_eq!(b["state"], "unknown");
+    assert_eq!(b["resetSource"], "unknown");
+}
+
+#[test]
+fn a_limit_error_without_a_reset_time_uses_the_stored_window() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("a").unwrap();
+    // e.g. "Your quota will reset in the next cycle": no time in the message.
+    rig.factory.account("a").fail_next_turn(out_of_usage(None));
+    rig.turn("wf-1", false);
+    let view = rig.hub.limits_view();
+    let a = &view["accounts"][0];
+    assert_eq!(a["state"], "out");
+    assert_eq!(a["resetsAtMs"], T0 + 2 * HOUR);
+    // The window the error names was read exactly by the provider.
+    assert_eq!(a["resetSource"], "exact");
+
+    // An error naming no window: the fullest window's reset is a guess, said as such.
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("a").unwrap();
+    let mut unnamed = ProviderError::new(ErrorKind::QuotaExhausted, "quota exceeded");
+    unnamed.window_kind = Some(WindowKind::Other);
+    rig.factory.account("a").fail_next_turn(unnamed);
+    rig.turn("wf-1", false);
+    let a = &rig.hub.limits_view()["accounts"][0];
+    assert_eq!(a["resetsAtMs"], T0 + 2 * HOUR);
+    assert_eq!(a["resetSource"], "estimated");
+}
+
+#[test]
+fn an_estimate_from_error_text_never_replaces_the_providers_exact_time() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("a").unwrap();
+    let mut guessed = out_of_usage(Some(T0 + 30 * MIN));
+    guessed.reset_source = Some(tamma_providers::limits::ResetSource::Estimated);
+    rig.factory.account("a").fail_next_turn(guessed);
+    rig.turn("wf-1", false);
+    let a = &rig.hub.limits_view()["accounts"][0];
+    assert_eq!(a["resetsAtMs"], T0 + 2 * HOUR);
+    assert_eq!(a["resetSource"], "exact");
+}
+
+#[test]
+fn nearly_used_up_accounts_are_avoided_for_long_tasks_only_when_another_can_run() {
+    // Another company's account (same-company accounts are never balanced, only switched on
+    // real exhaustion).
+    let rig = Rig::with(&[("a", "claude"), ("b", "anthropicApi")]);
+    rig.reads("a", 92.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+
+    let long = rig.turn("long", true);
+    assert_eq!(long["selected"]["instance_id"], "b", "{long}");
+    let selected = rig.of("PROVIDER_FAILOVER.SELECT.SUCCEEDED");
+    let skipped = &selected.iter().find(|p| p["workflowId"] == "long").unwrap()["skipped"];
+    assert_eq!(skipped[0]["accountId"], "a");
+    assert_eq!(skipped[0]["reason"], "nearly_used_up");
+
+    // A quick reply still uses the first account (below its switching threshold).
+    let short = rig.turn("short", false);
+    assert_eq!(short["selected"]["instance_id"], "a", "{short}");
+
+    // With no alternative, long work still runs on the nearly-used-up account.
+    let only = Rig::new(&["a"]);
+    only.reads("a", 92.0, T0 + HOUR);
+    only.hub.probe("a").unwrap();
+    let r = only.turn("long", true);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "a");
+    // A warning is a badge, not a notice.
+    assert_eq!(only.of("PROVIDER.LIMIT.NOTICE").len(), 0);
+}
+
+#[test]
+fn the_only_account_waits_until_its_reset_and_then_resumes_on_schedule() {
+    let rig = Rig::new(&["a"]);
+    rig.reads("a", 40.0, T0 + 5 * HOUR);
+    rig.hub.probe("a").unwrap();
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_eq!(r["suspension"]["next_eligible_at_ms"], T0 + HOUR, "{r}");
+    assert_eq!(rig.notices("a", "out"), 1);
+
+    // Before the reset nothing runs (and a fresh reading is not re-checked).
+    rig.clock.advance(5 * MIN);
+    let probes = rig.probes("a");
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(rig.probes("a"), probes);
+
+    // The reset time passed: re-checked right away, back, and the work resumes.
+    rig.clock.set(T0 + HOUR + 1_000);
+    rig.reads("a", 0.0, T0 + 6 * HOUR);
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(rig.probes("a"), probes + 1);
+    let resets = rig.of("PROVIDER.LIMIT.RESET_DETECTED");
+    assert_eq!(resets.len(), 1);
+    assert_eq!(resets[0]["detection"], "scheduled");
+    assert_eq!(resets[0]["expectedResetsAt"], T0 + HOUR);
+    assert_eq!(rig.notices("a", "back"), 1);
+}
+
+#[test]
+fn an_early_reset_is_found_by_re_checking_a_stale_reading() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 50.0, T0 + 5 * HOUR);
+    rig.hub.probe("a").unwrap();
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + 3 * HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "b");
+
+    // Fresh: routing trusts it.
+    rig.clock.advance(2 * MIN);
+    assert_eq!(rig.turn("wf-2", false)["selected"]["instance_id"], "b");
+
+    // Stale (older than ten minutes): re-checked before acting; the plan was reset early.
+    rig.clock.advance(10 * MIN);
+    rig.reads("a", 3.0, T0 + 8 * HOUR);
+    let r = rig.turn("wf-3", false);
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+    let resets = rig.of("PROVIDER.LIMIT.RESET_DETECTED");
+    assert_eq!(resets.len(), 1);
+    assert_eq!(resets[0]["detection"], "early");
+    assert_eq!(rig.notices("a", "back"), 1);
+
+    // Back is said once: later readings do not repeat it.
+    rig.clock.advance(MIN);
+    rig.reads("a", 4.0, T0 + 8 * HOUR);
+    rig.hub.probe("a").unwrap();
+    assert_eq!(rig.notices("a", "back"), 1);
+    assert_eq!(rig.notices("a", "out"), 1);
+}
+
+#[test]
+fn a_passed_reset_time_while_still_limited_stays_limited_and_is_re_checked_later() {
+    let rig = Rig::new(&["a"]);
+    rig.reads("a", 60.0, T0 + 5 * HOUR);
+    rig.hub.probe("a").unwrap();
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+
+    // The expected reset passed but the provider still reports the window full.
+    rig.clock.set(T0 + HOUR + MIN);
+    rig.reads("a", 100.0, T0 + 2 * HOUR);
+    let probes = rig.probes("a");
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_eq!(r["suspension"]["next_eligible_at_ms"], T0 + 2 * HOUR, "{r}");
+    assert_eq!(rig.probes("a"), probes + 1);
+    assert_eq!(rig.notices("a", "back"), 0);
+    assert_eq!(rig.notices("a", "out"), 1);
+    assert!(rig.of("PROVIDER.LIMIT.RESET_DETECTED").is_empty());
+
+    // Not re-checked again within the five-minute gap.
+    rig.clock.advance(MIN);
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(rig.probes("a"), probes + 1);
+
+    // At the new reset time it is checked again and comes back.
+    rig.clock.set(T0 + 2 * HOUR + 1_000);
+    rig.reads("a", 1.0, T0 + 7 * HOUR);
+    assert_eq!(rig.turn("wf-1", false)["status"], "completed");
+    assert_eq!(rig.probes("a"), probes + 2);
+    assert_eq!(rig.notices("a", "back"), 1);
+    assert_eq!(
+        rig.of("PROVIDER.LIMIT.RESET_DETECTED")[0]["detection"],
+        "scheduled"
+    );
+}
+
+#[test]
+fn without_a_quiet_usage_read_the_account_is_tried_once_per_reset_time() {
+    let rig = Rig::new(&["a"]);
+    // The tool has no quiet usage read (the scripted default): known after one check.
+    rig.hub.probe("a").unwrap();
+    let probes = rig.probes("a");
+    let turns = || rig.factory.account("a").counters().turns;
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(turns(), 1);
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
+
+    // Before the reset: no turn at all.
+    rig.clock.advance(30 * MIN);
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(turns(), 1);
+
+    // After the reset: one try, which finds it still out until a newer time.
+    rig.clock.set(T0 + HOUR + 1_000);
+    assert!(rig.hub.ready_to_resume(&["a".into()]));
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + 2 * HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_eq!(turns(), 2);
+    assert_eq!(r["suspension"]["next_eligible_at_ms"], T0 + 2 * HOUR);
+    assert_eq!(r["suspension"]["waiting_on"], json!(["a"]));
+
+    // Not again before that newer reset, however often work asks.
+    rig.clock.advance(10 * MIN);
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(turns(), 2);
+
+    rig.clock.set(T0 + 2 * HOUR + 1_000);
+    assert_eq!(rig.turn("wf-1", false)["status"], "completed");
+    assert_eq!(turns(), 3);
+    assert_eq!(rig.probes("a"), probes, "no quiet read to use");
+    assert_eq!(rig.notices("a", "out"), 1);
+    assert_eq!(rig.notices("a", "back"), 1);
+
+    // With no reset time and no quiet read it waits: no blind turns, ever.
+    let rig = Rig::new(&["a"]);
+    rig.hub.probe("a").unwrap();
+    rig.factory.account("a").fail_next_turn(out_of_usage(None));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    for _ in 0..3 {
+        rig.clock.advance(2 * HOUR);
+        assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    }
+    assert_eq!(rig.factory.account("a").counters().turns, 1);
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
+}
+
+#[test]
+fn an_account_never_checked_is_read_quietly_before_any_retry() {
+    let rig = Rig::new(&["a"]);
+    // No reading yet (fresh start): the limit comes from a failed turn.
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(rig.probes("a"), 0);
+    // After the reset the quiet usage read runs first and shows it back: the work runs once.
+    rig.clock.set(T0 + HOUR + 1_000);
+    rig.reads("a", 2.0, T0 + 6 * HOUR);
+    assert_eq!(rig.turn("wf-1", false)["status"], "completed");
+    assert_eq!(rig.probes("a"), 1);
+    assert_eq!(rig.factory.account("a").counters().turns, 2);
+    assert_eq!(
+        rig.of("PROVIDER.LIMIT.RESET_DETECTED")[0]["detection"],
+        "scheduled"
+    );
+}
+
+#[test]
+fn same_company_accounts_are_not_balanced_for_long_tasks() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 92.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    let r = rig.turn("long", true);
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+    assert_eq!(rig.factory.account("b").counters().turns, 0);
+}
+
+#[test]
+fn usage_wobbling_around_ninety_percent_posts_nothing() {
+    let rig = Rig::new(&["a"]);
+    for pct in [90.2, 89.7, 90.4, 89.8, 90.1] {
+        rig.reads("a", pct, T0 + 3 * HOUR);
+        rig.hub.probe("a").unwrap();
+        rig.clock.advance(MIN);
+    }
+    assert!(rig.of("PROVIDER.LIMIT.RESET_DETECTED").is_empty());
+    assert!(rig.of("PROVIDER.LIMIT.NOTICE").is_empty());
+}
+
+#[test]
+fn an_unnamed_outage_later_named_is_said_once() {
+    let rig = Rig::new(&["a", "b"]);
+    let mut unnamed = ProviderError::new(ErrorKind::QuotaExhausted, "quota exceeded");
+    unnamed.window_kind = Some(WindowKind::Other);
+    rig.factory.account("a").fail_next_turn(unnamed);
+    rig.turn("wf-1", false);
+    assert_eq!(rig.notices("a", "out"), 1);
+    // A later reading names the window that ran out: the same outage, not a second notice.
+    rig.clock.advance(11 * MIN);
+    rig.reads("a", 100.0, T0 + 3 * HOUR);
+    rig.hub.probe("a").unwrap();
+    assert_eq!(rig.notices("a", "out"), 1);
+    let a = &rig.hub.limits_view()["accounts"][0];
+    assert_eq!(a["window"], "5h");
+    assert_eq!(a["resetsAtMs"], T0 + 3 * HOUR);
+}
+
+#[test]
+fn an_agent_sees_only_the_accounts_its_project_can_use() {
+    let rig = Rig::new(&["a"]);
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "other", "driver": "claude", "account": "client-x",
+            "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "other-coding", "scope": {"project": "other", "role": "coder"},
+            "entries": [{"instance_id": "other", "model": "m"}],
+        }})))
+        .unwrap();
+    let ids = |v: Value| -> Vec<String> {
+        v["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["accountId"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids(rig.hub.limits_view_for(Some("shop"))), vec!["a"]);
+    let mut other = ids(rig.hub.limits_view_for(Some("other")));
+    other.sort();
+    assert_eq!(other, vec!["a", "other"]);
+    assert!(!rig
+        .hub
+        .limits_view_for(Some("shop"))
+        .to_string()
+        .contains("client-x"));
+}
+
+/// Out with no quiet usage read and no reset time.
+fn out_silently(rig: &Rig, id: &str) {
+    rig.hub.probe(id).unwrap(); // the scripted tool has no quiet read
+    rig.factory.account(id).fail_next_turn(out_of_usage(None));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "suspended", "{r}");
+    let view = rig.hub.limits_view();
+    assert_eq!(view["accounts"][0]["canAutoCheck"], false, "{view}");
+}
+
+#[test]
+fn try_again_on_a_cli_or_agent_tool_sends_no_turn_and_lets_the_next_task_through() {
+    for driver in ["claude", "codex", "gemini", "acpRegistry:kimi-code"] {
+        let rig = Rig::with(&[("a", driver)]);
+        out_silently(&rig, "a");
+        rig.clock.advance(6 * HOUR);
+        assert!(!rig.hub.ready_to_resume(&["a".into()]), "{driver}");
+        let sent = rig.factory.account("a").requests().len();
+
+        // Try again: no synthetic turn at all — the next piece of work is the check.
+        let r = rig.hub.limit_try_again("a").unwrap();
+        assert_eq!(r["status"], "next_task", "{driver}: {r}");
+        assert_eq!(
+            rig.factory.account("a").requests().len(),
+            sent,
+            "{driver}: no turn sent"
+        );
+        // The 60-second check alone never resumes everything waiting on it.
+        assert!(!rig.hub.ready_to_resume(&["a".into()]), "{driver}");
+        assert_eq!(rig.hub.limit_try_again("a").unwrap()["status"], "too_soon");
+
+        // The daemon gives the pass to the oldest waiting work (wf-1), which runs on it
+        // through the normal path, once: still out.
+        rig.hub.grant_try_pass("a", Some("wf-1")).unwrap();
+        rig.factory.account("a").fail_next_turn(out_of_usage(None));
+        assert_eq!(rig.turn("wf-1", false)["status"], "suspended", "{driver}");
+        assert_eq!(rig.factory.account("a").requests().len(), sent + 1);
+        // The pass is spent: no further turns until the next Try again.
+        assert_eq!(rig.turn("wf-1", false)["status"], "suspended", "{driver}");
+        assert_eq!(rig.factory.account("a").requests().len(), sent + 1);
+
+        // A minute later, Try again again: this time the work goes through and it is back.
+        rig.clock.advance(MIN);
+        assert_eq!(rig.hub.limit_try_again("a").unwrap()["status"], "next_task");
+        rig.hub.grant_try_pass("a", Some("wf-1")).unwrap();
+        let r = rig.turn("wf-1", false);
+        assert_eq!(r["status"], "completed", "{driver}: {r}");
+        assert_eq!(rig.notices("a", "back"), 1, "{driver}");
+        // The work ran in the normal working directory, never the account's own folder.
+        let req = rig.factory.account("a").requests().last().unwrap().clone();
+        assert!(!req.input.contains("availability check"), "{driver}");
+    }
+}
+
+#[test]
+fn try_again_on_an_api_account_sends_one_tiny_governed_request() {
+    let rig = Rig::with(&[("api", "anthropicApi")]);
+    out_silently(&rig, "api");
+    let recorded = || rig.of("COST.TURN.RECORDED").len();
+    let before = recorded();
+
+    // Still out: it stays out, keeps waiting, and the request is tiny and recorded.
+    rig.factory
+        .account("api")
+        .fail_next_turn(out_of_usage(None));
+    let r = rig.hub.limit_try_again("api").unwrap();
+    assert_eq!(r["status"], "still_out", "{r}");
+    assert_eq!(r["method"], "small_request");
+    let small = rig
+        .factory
+        .account("api")
+        .requests()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(small.max_output_tokens, Some(16));
+    assert!(small.input.contains("availability check"));
+    assert_eq!(small.model, "m", "the account's default model");
+    assert!(!rig.hub.ready_to_resume(&["api".into()]));
+    assert_eq!(
+        rig.hub.limit_try_again("api").unwrap()["status"],
+        "too_soon"
+    );
+
+    // A minute later: back, recorded like any turn (usage and cost), said once.
+    rig.clock.advance(MIN);
+    let r = rig.hub.limit_try_again("api").unwrap();
+    assert_eq!(r["status"], "back", "{r}");
+    assert!(recorded() > before, "usage and cost recorded");
+    assert_eq!(rig.notices("api", "back"), 1);
+    assert!(rig.hub.ready_to_resume(&["api".into()]));
+}
+
+#[test]
+fn try_again_keeps_the_providers_exact_time_over_an_estimate() {
+    let rig = Rig::with(&[("api", "anthropicApi")]);
+    rig.hub.probe("api").unwrap();
+    rig.factory
+        .account("api")
+        .fail_next_turn(out_of_usage(Some(T0 + 4 * HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    let mut guess = out_of_usage(Some(T0 + 30 * MIN));
+    guess.reset_source = Some(tamma_providers::limits::ResetSource::Estimated);
+    rig.factory.account("api").fail_next_turn(guess);
+    assert_eq!(
+        rig.hub.limit_try_again("api").unwrap()["status"],
+        "still_out"
+    );
+    let a = &rig.hub.limits_view()["accounts"][0];
+    assert_eq!(a["resetsAtMs"], T0 + 4 * HOUR);
+    assert_eq!(a["resetSource"], "exact");
+}
+
+#[test]
+fn an_unknown_quiet_read_is_tried_without_locking_the_account_out() {
+    // Never checked: Try again tries the quiet read first; finding none, it goes on to the
+    // next way to check without making the person wait a minute.
+    let rig = Rig::new(&["a"]);
+    rig.factory.account("a").fail_next_turn(out_of_usage(None));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    let r = rig.hub.limit_try_again("a").unwrap();
+    assert_eq!(r["status"], "next_task", "{r}");
+    assert_eq!(rig.probes("a"), 1);
+}
+
+#[test]
+fn try_again_uses_the_quiet_read_when_there_is_one() {
+    let rig = Rig::new(&["a"]);
+    rig.reads("a", 100.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    let turns = rig.factory.account("a").counters().turns;
+    rig.clock.advance(2 * MIN);
+    rig.reads("a", 4.0, T0 + 6 * HOUR);
+    let r = rig.hub.limit_try_again("a").unwrap();
+    assert_eq!(r["status"], "back", "{r}");
+    assert_eq!(r["method"], "usage_read");
+    assert_eq!(
+        rig.factory.account("a").counters().turns,
+        turns,
+        "no request sent"
+    );
+}
+
+#[test]
+fn an_api_account_with_no_read_never_gets_blind_turns() {
+    let rig = Rig::with(&[("api", "anthropicApi")]);
+    rig.factory
+        .account("api")
+        .fail_next_turn(out_of_usage(None));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    rig.hub.recheck_stale();
+    for _ in 0..4 {
+        rig.clock.advance(3 * HOUR);
+        rig.hub.recheck_stale();
+        assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+        assert!(!rig.hub.ready_to_resume(&["api".into()]));
+    }
+    assert_eq!(rig.factory.account("api").counters().turns, 1);
+}
+
+#[test]
+fn a_try_again_pass_is_used_only_by_the_work_it_was_given_to() {
+    let rig = Rig::new(&["a"]);
+    out_silently(&rig, "a");
+    assert_eq!(rig.hub.limit_try_again("a").unwrap()["status"], "next_task");
+    rig.hub.grant_try_pass("a", Some("wf-1")).unwrap();
+    let sent = rig.factory.account("a").requests().len();
+
+    // An unrelated run asks first: it cannot take the pass.
+    assert_eq!(rig.turn("wf-other", false)["status"], "suspended");
+    assert_eq!(rig.factory.account("a").requests().len(), sent);
+    // The work it was given to uses it.
+    assert_eq!(rig.turn("wf-1", false)["status"], "completed");
+    assert_eq!(rig.factory.account("a").requests().len(), sent + 1);
+
+    // With nothing waiting, the pass goes to whichever task comes next.
+    let rig = Rig::new(&["a"]);
+    out_silently(&rig, "a");
+    rig.hub.grant_try_pass("a", None).unwrap();
+    assert_eq!(rig.turn("wf-new", false)["status"], "completed");
+}
+
+#[test]
+fn a_quiet_read_that_cannot_be_made_is_not_an_answer() {
+    let rig = Rig::new(&["a"]);
+    rig.reads("a", 100.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    rig.factory.account("a").set_probe(Err(ProviderError::new(
+        ErrorKind::Unavailable,
+        "network down",
+    )));
+    rig.clock.advance(2 * MIN);
+    let r = rig.hub.limit_try_again("a").unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+}

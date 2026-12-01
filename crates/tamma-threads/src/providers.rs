@@ -185,6 +185,8 @@ impl ProviderPort for HubProviders {
             "agent_id": req.route,
             "task": tamma_core::redact::sanitize(&req.task, 120),
             "max_output_tokens": 8192,
+            // An agent's task is long work: avoid an account that is nearly used up.
+            "long_task": true,
         }))
         .map_err(|e| ThreadsError::invalid(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
@@ -235,6 +237,7 @@ impl ProviderPort for HubProviders {
                 "reason": v["suspension"]["reason"].clone(),
                 "detail": v["suspension"]["detail"].clone(),
                 "next_eligible_at_ms": v["suspension"]["next_eligible_at_ms"].clone(),
+                "waiting_on": v["suspension"]["waiting_on"].clone(),
             })
         });
         Ok(TurnResult {

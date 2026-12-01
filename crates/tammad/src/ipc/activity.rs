@@ -1011,6 +1011,17 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             "Run started",
             None,
         ),
+        "WORKFLOW.RUN.WAITING" if p.get("gate").and_then(Value::as_str) == Some("limits") => item(
+            event,
+            project,
+            run,
+            payload_agent,
+            ActivityCategory::Account,
+            "Run is waiting for an account",
+            string(p, &["message"])
+                .map(|m| tamma_core::redact::sanitize(m, 300))
+                .or(stage_detail),
+        ),
         "WORKFLOW.RUN.WAITING" => item(
             event,
             project,
@@ -1041,6 +1052,8 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             ActivityCategory::Run,
             if is_tamma_ai {
                 "Tamma AI resumed the run"
+            } else if p.get("resumed_by").and_then(Value::as_str) == Some("limits") {
+                "Run resumed: an account is available again"
             } else {
                 "Run resumed"
             },
@@ -2602,6 +2615,45 @@ mod tests {
             title(json!({"issue": "#12", "state": "awaiting_check"})).0,
             "Work on issue #12 is finished; the completion check comes next"
         );
+    }
+
+    #[test]
+    fn a_run_waiting_on_limits_says_for_whom_and_until_when() {
+        let mut context = ProjectionContext::default();
+        let wait = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "plan", "gate": "limits", "reason": "limits",
+                       "accounts": ["GLM Work"], "resumesAtMs": 1_796_168_340_000_i64,
+                       "message": "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wait.title, "Run is waiting for an account");
+        assert_eq!(
+            wait.detail.as_deref(),
+            Some("Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC")
+        );
+        let resumed = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.RESUMED",
+                json!({"stage_id": "plan", "resumed_by": "limits"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(resumed.title, "Run resumed: an account is available again");
+        // Other waits keep their usual wording.
+        let gate = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "plan", "gate": "acceptance"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(gate.title, "Run is waiting");
     }
 
     #[test]

@@ -210,7 +210,8 @@ pub fn classify_text(text: &str) -> ProviderError {
     } else {
         ErrorKind::Unknown
     };
-    let mut e = ProviderError::new(kind, text);
+    let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+    let mut e = ProviderError::new(kind, text).with_reset_from(text, &[], now);
     if kind == ErrorKind::QuotaExhausted {
         let (id, wk) = if t.contains("weekly") {
             ("weekly", WindowKind::Weekly)

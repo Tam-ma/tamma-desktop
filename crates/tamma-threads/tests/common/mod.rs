@@ -225,6 +225,17 @@ impl Fx {
             .count()
     }
 
+    pub fn events_of(&self, ty: &str) -> Vec<Value> {
+        self.seen
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.event_type == ty)
+            .map(|e| e.payload.clone())
+            .collect()
+    }
+
     pub fn rejected(&self) -> Vec<String> {
         self.seen.lock().unwrap().rejected.clone()
     }

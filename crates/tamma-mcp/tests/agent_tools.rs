@@ -346,6 +346,7 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
         "tamma_issue_read",
         "tamma_watch_list",
         "tamma_wake_schedule",
+        "tamma_providers_limits",
     ] {
         assert!(!names.contains(&t.to_owned()), "{t} needs a credential");
     }
@@ -398,6 +399,7 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
         "tamma_watch_file",
         json!({"path_glob": "src/**/*.rs", "label": "Rust sources"}),
     ));
+    requests.push(call_request(11, "tamma_providers_limits", json!({})));
     let responses = run(&mut server, &requests);
     assert_eq!(responses[7]["result"]["isError"], true);
     assert_eq!(responses[8]["result"]["isError"], true);
@@ -413,6 +415,7 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
             "orc.tool.watch.list",
             "orc.tool.watch.cancel",
             "orc.tool.watch.file",
+            "orc.tool.providers.limits",
         ]
     );
     for (_, params) in &plane.calls {

@@ -333,6 +333,12 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "List this project's watchers and wake-ups.",
     ),
     (
+        "providers.limits",
+        Some("tool:providers.limits"),
+        "read",
+        "See each account's limits: out, nearly used up or fine, the window, and when it resets (exact, estimated or unknown). Use it to plan and to tell the person when an account is back.",
+    ),
+    (
         "watch.cancel",
         Some("tool:watch.cancel"),
         "mutation",

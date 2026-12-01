@@ -27,5 +27,7 @@ pub use daemon::{
 pub use ipc::{
     UserSessionKind, UserSessionSecret, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED,
 };
+/// Reads the local time zone for zone-less reset times; call before starting any thread.
+pub use tamma_providers::limits::capture_local_offset;
 
 mod decisions;

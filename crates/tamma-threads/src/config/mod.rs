@@ -241,6 +241,14 @@ impl Resolved {
             .unwrap_or(75)
     }
 
+    /// The governance ceiling for autonomy (100 when unset).
+    pub fn max_autonomy(&self) -> u8 {
+        self.value["governance"]["max_autonomy"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(100)
+    }
+
     pub fn min_autonomy(&self) -> u8 {
         self.value["governance"]["min_autonomy"]
             .as_u64()

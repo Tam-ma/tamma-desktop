@@ -612,6 +612,10 @@ impl Workflows {
         }
         let output = match output {
             Ok(output) => output,
+            // Waiting on account limits is not an error: the run says "waiting" instead.
+            Err(error) if error.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                return Err(error);
+            }
             Err(error) => {
                 let failure = json!({"code": error.stable_code(), "message": error.message, "details": error.data});
                 self.tx(|tx| review_status(tx, "error", "Review", Some(failure)))?;

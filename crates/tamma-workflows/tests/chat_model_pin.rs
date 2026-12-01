@@ -91,7 +91,11 @@ fn a_reply_that_fell_back_opens_with_the_reason() {
     let (factory, chat) = chat();
     factory
         .account("second")
-        .fail_next_turn(ProviderError::quota("weekly", WindowKind::Weekly, Some(1)));
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(i64::MAX / 2),
+        ));
     let reply = chat
         .reply(&request(Some(ModelPin {
             instance_id: "second".into(),
@@ -145,7 +149,11 @@ fn a_fallback_reply_names_the_options_it_dropped() {
     );
     factory
         .account("second")
-        .fail_next_turn(ProviderError::quota("weekly", WindowKind::Weekly, Some(1)));
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(i64::MAX / 2),
+        ));
     let mut req = request(Some(ModelPin {
         instance_id: "second".into(),
         model: "opus".into(),

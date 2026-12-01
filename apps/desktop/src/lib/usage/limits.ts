@@ -14,6 +14,7 @@
  */
 import { providerLabel } from "./model";
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import { i18n } from "../i18n/i18n.svelte";
 
 export type WindowKind = "session" | "weekly" | "monthly" | "model";
 
@@ -57,6 +58,84 @@ export interface LimitAccount {
   renewal?: PlanRenewal | null;
   /** Why `stale` is set (`sign_in_lapsed`: a short-lived sign-in token expired). */
   staleReason?: string | null;
+  /** When the account runs out and comes back (`limits` from the hub). */
+  limit?: AccountLimit | null;
+}
+
+export type LimitState = "ok" | "near" | "out" | "unknown";
+export type ResetSource = "exact" | "estimated" | "unknown";
+
+/** One account's limits: state, binding window, reset time and how sure that time is. */
+export interface AccountLimit {
+  state: LimitState;
+  usedPct: number | null;
+  /** `5h`, `daily`, `weekly`, `monthly` or null. */
+  window: string | null;
+  /** The binding window's id (its own line is not repeated under the bar). */
+  windowId?: string | null;
+  resetsAt: number | null;
+  source: ResetSource;
+  checkedAt: number | null;
+  stale: boolean;
+  /** Tamma can find out by itself when it is back (a quiet read, or a known reset time). */
+  canAutoCheck?: boolean;
+}
+
+/** An account at or above this share is "nearly used up" (same line as the hub's). */
+export const NEARLY_USED_UP_PCT = 90;
+
+/** The hub's `limits` object (untrusted JSON). */
+export function normalizeLimit(raw: unknown): AccountLimit | null {
+  const o = obj(raw);
+  const state = oneOfState(o["state"]);
+  if (!state) return null;
+  const source = o["source"] === "exact" || o["source"] === "estimated" ? o["source"] : "unknown";
+  return {
+    state,
+    usedPct: clampPct(nOrNull(o["used_pct"])),
+    window: sOrNull(o["window"]),
+    windowId: sOrNull(o["window_id"]),
+    resetsAt: nOrNull(o["resets_at_ms"]),
+    source,
+    checkedAt: nOrNull(o["checked_at_ms"]),
+    stale: b(o["stale"]),
+    canAutoCheck: o["can_auto_check"] !== false,
+  };
+}
+
+function oneOfState(v: unknown): LimitState | null {
+  return v === "ok" || v === "near" || v === "out" || v === "unknown" ? v : null;
+}
+
+/**
+ * A reset time in local time, in the app's language: `Tue 23:39`, or `Tue 8 Dec 23:39` when it
+ * is a week or more away.
+ */
+export function formatResetTime(ms: number, now: number = Date.now(), locale: string = i18n.locale): string {
+  const d = new Date(ms);
+  const part = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(locale, options).format(d);
+  const hm = part({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const day = part({ weekday: "short" });
+  if (Math.abs(ms - now) >= 6 * 86_400_000) return `${day} ${part({ day: "numeric" })} ${part({ month: "short" })} ${hm}`;
+  return `${day} ${hm}`;
+}
+
+/**
+ * When work resumes if every account that could run it is out: the earliest known reset
+ * (null when none is known). `undefined` when some account can still run.
+ */
+/** Out-of-usage accounts that only Try again can check (no quiet read, no reset time). */
+export function onlyTryAgain(accounts: LimitAccount[]): LimitAccount[] {
+  return accounts.filter(
+    (a) => a.checkEnabled !== false && a.status !== "removed" && a.limit?.state === "out" && a.limit.canAutoCheck === false && a.limit.resetsAt === null,
+  );
+}
+
+export function workResumesAt(accounts: LimitAccount[]): number | null | undefined {
+  const usable = accounts.filter((a) => a.checkEnabled !== false && a.status !== "removed");
+  if (usable.length === 0 || !usable.every((a) => a.limit?.state === "out")) return undefined;
+  const known = usable.map((a) => a.limit?.resetsAt ?? null).filter((t): t is number => t !== null);
+  return known.length ? Math.min(...known) : null;
 }
 
 export interface PlanRenewal {
@@ -138,6 +217,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         failure: s(obj(o["unavailable"])["message"]),
         renewal: renewalOf(o["renewal"]),
         staleReason: sOrNull(o["stale_reason"]),
+        limit: normalizeLimit(o["limits"]),
       };
     })
     .filter((a): a is LimitAccount => a !== null);

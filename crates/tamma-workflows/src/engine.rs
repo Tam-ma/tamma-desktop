@@ -29,8 +29,43 @@ use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate,
 /// Bookmark gate of the "No independent reviewer" question.
 const REVIEWER_GATE: &str = "reviewer";
 
+/// A turn the hub suspended only because of account limits (its `waiting_on` accounts) →
+/// `{resumes_at_ms, accounts: [{id, resets_at_ms}]}` (metadata only). Waits that need a person
+/// (sign-in, budget, approval) are not limit waits.
+fn limits_wait(turn: &Value) -> Option<Value> {
+    if turn["status"] != "suspended" {
+        return None;
+    }
+    let s = &turn["suspension"];
+    let waiting: Vec<&str> = s["waiting_on"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if waiting.is_empty() {
+        return None;
+    }
+    let accounts: Vec<Value> = waiting
+        .iter()
+        .map(|id| {
+            let resets = s["decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| d["instance_id"] == *id)
+                .filter_map(|d| d["next_eligible_at_ms"].as_i64())
+                .min();
+            json!({"id": id, "resets_at_ms": resets})
+        })
+        .collect();
+    Some(json!({"resumes_at_ms": s["next_eligible_at_ms"], "accounts": accounts}))
+}
+
 /// Preserve the provider's normalized reason through the workflow failure boundary.
 pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
+    if let Some(wait) = limits_wait(turn) {
+        return crate::ports::PortError::waiting_for_limits(&wait);
+    }
     let reason = turn["error"]["kind"].as_str();
     let kind =
         serde_json::from_value::<tamma_providers::driver::ErrorKind>(turn["error"]["kind"].clone())
@@ -626,6 +661,34 @@ pub(crate) fn emit_escalated_event(
         sub_thread(conn, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
     }
     Ok(())
+}
+
+/// "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC" (the desktop shows local time).
+fn limits_wait_message(
+    names: &[String],
+    resumes_at_ms: Option<i64>,
+    can_auto_check: bool,
+) -> String {
+    let who = match names {
+        [] => "an account".to_owned(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    };
+    match resumes_at_ms {
+        Some(ms) => {
+            let t = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+            let fmt = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]");
+            let at = t.format(&fmt).unwrap_or_default();
+            format!("Waiting for {who} — resumes at {at} UTC")
+        }
+        None if can_auto_check => format!(
+            "Waiting for {who} — its reset time isn't known yet; Tamma checks it every 5 minutes and resumes when it's back"
+        ),
+        None => format!(
+            "{who} can't tell us when it's back. Press Try again, or check the account."
+        ),
+    }
 }
 
 pub(crate) fn emit_resumed_event(
@@ -1281,6 +1344,14 @@ impl Workflows {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
+                Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                    // Every account for this step is out of usage: wait for a reset, never fail.
+                    match self.wait_for_limits(&wf, &e)? {
+                        Some(_) if !claim.finish(true) => continue,
+                        Some(status) => return Ok(status.into()),
+                        None => continue,
+                    }
+                }
                 Err(mut e) => {
                     match self.triage_failure(&wf, &mut e)? {
                         Some("retry") => {
@@ -1524,6 +1595,232 @@ impl Workflows {
             .emit(tx)?;
             Ok(true)
         })
+    }
+
+    /// Parks the run until an account for the step comes back: status `waiting`, escalation
+    /// `{limits: …}` with the generation it belongs to. Durable, so it survives a restart.
+    /// Says so once per distinct wait (same accounts and resume time are not repeated).
+    fn wait_for_limits(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<Option<&'static str>> {
+        let Some(stage) = wf.graph.get(wf.stage_index) else {
+            return Ok(None);
+        };
+        let wait = crate::ports::limits_wait_of(&e.message)
+            .unwrap_or_else(|| json!({"resumes_at_ms": null, "accounts": []}));
+        let resumes = wait["resumes_at_ms"].as_i64();
+        let known = self.account_labels();
+        let accounts: Vec<Value> = wait["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| {
+                let id = a["id"].as_str().unwrap_or_default();
+                let (label, auto) = known
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| (id.to_owned(), true));
+                json!({"id": id, "label": label, "resets_at_ms": a["resets_at_ms"], "can_auto_check": auto})
+            })
+            .collect();
+        let names: Vec<String> = accounts
+            .iter()
+            .filter_map(|a| a["label"].as_str().map(str::to_owned))
+            .collect();
+        let ids: Vec<String> = accounts
+            .iter()
+            .filter_map(|a| a["id"].as_str().map(str::to_owned))
+            .collect();
+        // Tamma can only find out by itself when an account has a quiet usage read or a known
+        // reset time; otherwise only the person's Try again can.
+        let can_auto_check =
+            resumes.is_some() || accounts.iter().any(|a| a["can_auto_check"] != false);
+        let message = limits_wait_message(&names, resumes, can_auto_check);
+        let now_ms = self.now_ms();
+        let now = self.now();
+        self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation
+                || cur.stage_index != wf.stage_index
+                || cur.status != "running"
+            {
+                return Ok(None);
+            }
+            let limits = json!({
+                "stage_id": stage.id(), "generation": wf.generation, "stage_index": wf.stage_index,
+                "resumes_at_ms": resumes, "accounts": accounts, "since_ms": now_ms,
+            });
+            let changed = tx.execute(
+                "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
+                 WHERE workflow_id = ?1 AND status = 'running' AND generation = ?4",
+                params![
+                    wf.workflow_id,
+                    json!({"limits": limits}).to_string(),
+                    now,
+                    wf.generation
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            // Every running → waiting change is said: the run view follows these events.
+            wf_event(
+                tx,
+                "WORKFLOW.RUN.WAITING",
+                wf,
+                "waiting",
+                json!({
+                    "stage_id": stage.id(), "gate": "limits", "reason": "limits",
+                    "accounts": names, "accountIds": ids, "resumesAtMs": resumes,
+                    "canAutoCheck": can_auto_check, "message": message,
+                }),
+            )?;
+            sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+            Ok(Some("waiting"))
+        })
+    }
+
+    /// `account id → ("Provider Account", can Tamma check it by itself)` from the provider
+    /// hub, when one is attached.
+    fn account_labels(&self) -> std::collections::BTreeMap<String, (String, bool)> {
+        let Some(hub) = self.cfg.ports.hub.as_ref() else {
+            return Default::default();
+        };
+        hub.limits_view()["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| {
+                let id = a["accountId"].as_str()?;
+                let name = [a["provider"].as_str(), a["account"].as_str()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let label = if name.is_empty() { id.to_owned() } else { name };
+                Some((id.to_owned(), (label, a["canAutoCheck"] != false)))
+            })
+            .collect()
+    }
+
+    /// Releases a run parked on limits (generation-checked): running again, with
+    /// `WORKFLOW.RUN.RESUMED` (`resumed_by: limits`). `false` when it is no longer that wait.
+    fn release_limits_wait(&self, id: &str, generation: i64) -> Result<bool> {
+        let now = self.now();
+        self.tx(|tx| {
+            let cur = load_workflow(tx, id)?;
+            let wait_generation = cur
+                .escalation
+                .as_ref()
+                .and_then(|e| e.get("limits"))
+                .map(|l| l["generation"].as_i64());
+            if cur.status != "waiting"
+                || cur.generation != generation
+                || wait_generation != Some(Some(cur.generation))
+            {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+                "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2
+                 WHERE workflow_id = ?1 AND status = 'waiting' AND generation = ?3",
+                params![id, now, generation],
+            )?;
+            if changed == 1 {
+                emit_resumed_event(tx, &cur, "limits")?;
+            }
+            Ok(changed == 1)
+        })
+    }
+
+    /// Runs waiting on `account`'s limits, longest-waiting first: `(since_ms, workflow_id)`.
+    pub fn limits_waits_on(&self, account: &str) -> Result<Vec<(i64, String)>> {
+        let rows: Vec<(String, i64, String)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id, generation, escalation FROM workflows
+                 WHERE status = 'waiting' AND json_extract(escalation, '$.limits') IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        let mut out: Vec<(i64, String)> = rows
+            .into_iter()
+            .filter_map(|(id, generation, esc)| {
+                let limits = serde_json::from_str::<Value>(&esc).ok()?["limits"].clone();
+                // A wait from an older generation of the run is not this run's wait.
+                if limits["generation"].as_i64() != Some(generation) {
+                    return None;
+                }
+                let waits_on = limits["accounts"].as_array()?.iter().any(|a| {
+                    a["id"]
+                        .as_str()
+                        .is_some_and(|i| i.eq_ignore_ascii_case(account))
+                });
+                waits_on.then(|| (limits["since_ms"].as_i64().unwrap_or(i64::MAX), id))
+            })
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// The run that has waited longest on `account`'s limits.
+    pub fn oldest_limits_wait_on(&self, account: &str) -> Result<Option<(i64, String)>> {
+        Ok(self.limits_waits_on(account)?.into_iter().next())
+    }
+
+    /// Try again with the person's own work: releases this one run's limits wait (the hub has
+    /// let the account through once) and drives it in the background. `false` when it is no
+    /// longer waiting on limits.
+    pub fn resume_limits_wait(&self, workflow_id: &str) -> Result<bool> {
+        let generation = self.read(|c| load_workflow(c, workflow_id))?.generation;
+        let released = self.release_limits_wait(workflow_id, generation)?;
+        if released {
+            self.kick(workflow_id);
+        }
+        Ok(released)
+    }
+
+    /// Resumes runs that waited for an account's usage to reset, once `ready` says one of the
+    /// accounts it waits on can run again (the hub's answer after its re-check, so an early
+    /// reset counts and a passed reset time alone does not). The resume is generation-checked;
+    /// the step then runs under the normal routing rules. Returns the runs resumed.
+    pub fn limits_tick(&self, ready: &dyn Fn(&[String]) -> bool) -> Result<Vec<String>> {
+        let rows: Vec<(String, i64, String)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id, generation, escalation FROM workflows
+                 WHERE status = 'waiting' AND json_extract(escalation, '$.limits') IS NOT NULL
+                 ORDER BY workflow_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        let mut resumed = Vec::new();
+        for (id, generation, escalation) in rows {
+            let limits = serde_json::from_str::<Value>(&escalation)
+                .map(|v| v["limits"].clone())
+                .unwrap_or(Value::Null);
+            if limits["generation"].as_i64() != Some(generation) {
+                continue;
+            }
+            let accounts: Vec<String> = limits["accounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["id"].as_str().map(str::to_owned))
+                .collect();
+            let due = !accounts.is_empty() && ready(&accounts);
+            if !due {
+                continue;
+            }
+            let released = self.release_limits_wait(&id, generation)?;
+            if released {
+                self.kick(&id);
+                resumed.push(id);
+            }
+        }
+        Ok(resumed)
     }
 
     fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<()> {
@@ -1888,6 +2185,32 @@ impl Workflows {
                 self.finish_occurrence(tx, wf, "completed", &now)
             })?;
             return Ok(Some("dry_run_completed".into()));
+        }
+        // Waiting for an account's usage to reset: it stays parked until the hub says one of
+        // its accounts can run (after Try again, a re-check or a reset). `workflow.resume`
+        // and every drive re-ask, so a successful Try again releases it here too.
+        if let Some(limits) = wf
+            .escalation
+            .as_ref()
+            .and_then(|v| v.get("limits"))
+            .filter(|_| wf.status == "waiting")
+        {
+            let accounts: Vec<String> = limits["accounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["id"].as_str().map(str::to_owned))
+                .collect();
+            let ready = self
+                .cfg
+                .ports
+                .hub
+                .as_ref()
+                .is_some_and(|hub| !accounts.is_empty() && hub.ready_to_resume(&accounts));
+            if !(ready && self.release_limits_wait(&wf.workflow_id, wf.generation)?) {
+                return Ok(Some("waiting".into()));
+            }
+            return Ok(None);
         }
         if let Some(id) = wf
             .escalation
@@ -3662,6 +3985,53 @@ mod tests {
         assert!(failure.retryable);
         turn["attempts"] = json!([{}, {}]);
         assert!(!provider_failure(&turn).retryable);
+    }
+
+    #[test]
+    fn a_turn_suspended_on_limits_becomes_a_wait_with_its_details() {
+        let turn = json!({"status": "suspended", "suspension": {
+            "reason": "all_candidates_unavailable", "next_eligible_at_ms": 5_000,
+            "waiting_on": ["glm-work"],
+            "decisions": [
+                {"instance_id": "glm-work", "next_eligible_at_ms": 5_000,
+                 "exclusions": [{"reason": "quota_exhausted", "window": "session", "resets_at_ms": 5_000}]},
+                {"instance_id": "kimi", "exclusions": [{"reason": "auth_required"}]},
+            ],
+        }});
+        let failure = provider_failure(&turn);
+        assert_eq!(
+            failure.reason.as_deref(),
+            Some(crate::ports::WAITING_FOR_LIMITS)
+        );
+        assert!(!failure.retryable && !failure.outcome_unknown);
+        // The details survive a prefix added by the stage.
+        let wait = crate::ports::limits_wait_of(&format!("plan turn failed: {}", failure.message))
+            .unwrap();
+        assert_eq!(wait["resumes_at_ms"], 5_000);
+        assert_eq!(
+            wait["accounts"],
+            json!([{"id": "glm-work", "resets_at_ms": 5_000}])
+        );
+
+        // A wait that needs a person (no account held back only by its limits) is not one.
+        let mut person = turn.clone();
+        person["suspension"]["waiting_on"] = json!([]);
+        assert_ne!(
+            provider_failure(&person).reason.as_deref(),
+            Some(crate::ports::WAITING_FOR_LIMITS)
+        );
+        person["suspension"]
+            .as_object_mut()
+            .unwrap()
+            .remove("waiting_on");
+        assert_ne!(
+            provider_failure(&person).reason.as_deref(),
+            Some(crate::ports::WAITING_FOR_LIMITS)
+        );
+        assert_eq!(
+            limits_wait_message(&["GLM Work".into()], Some(1_796_168_340_000), false),
+            "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC"
+        );
     }
 
     #[test]

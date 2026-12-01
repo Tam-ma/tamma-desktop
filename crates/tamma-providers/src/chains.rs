@@ -243,6 +243,14 @@ pub struct RoutingRequest {
     pub task_type: Option<String>,
     #[serde(default)]
     pub phase: Option<String>,
+    /// Long work (an agent's task rather than a quick reply): an account that is nearly used
+    /// up ([`crate::limits::NEAR_PCT`]) is avoided when another account can run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_task: bool,
+    /// The work this routing is for (a run's workflow id or a thread id): a Try again pass
+    /// is used only by the work it was given to.
+    #[serde(skip)]
+    pub work_id: Option<String>,
 }
 
 /// Two role names of the same kind of work (see [`crate::roles::canonical_role`]).
@@ -633,10 +641,21 @@ pub fn evaluate(
                     }
                     if let Some(u) = oracle.usage(&e.instance_id) {
                         if let Some(b) = u.blocks(Some(&e.model)) {
-                            let reset_passed = b.resets_at_ms.is_some_and(|r| r <= now);
-                            let can_trial = reset_passed
+                            // With no quiet usage read, the account is tried again once its reset
+                            // time has passed: one turn per reset time, recorded when it is sent.
+                            // With no reset time known it waits (never repeated blind turns).
+                            let due = b.resets_at_ms.is_some_and(|r| r <= now);
+                            let fresh_reset =
+                                b.last_trial_ms.zip(b.resets_at_ms).is_none_or(|(t, r)| {
+                                    t < r && now - t >= crate::limits::RECHECK_MIN_GAP_MS
+                                });
+                            // Or the person pressed Try again: the next piece of work tries it.
+                            let can_trial = (due
                                 && u.probe_supported == Some(false)
-                                && !b.recovery_trial_used;
+                                && fresh_reset)
+                                || b.manual_pass_for.as_deref().is_some_and(|p| {
+                                    p == crate::usage::ANY_WORK || req.work_id.as_deref() == Some(p)
+                                });
                             if can_trial {
                                 trial = true;
                             } else {
@@ -654,13 +673,18 @@ pub fn evaluate(
                         if let Some(pct) =
                             u.max_pct(oracle.limits(&e.instance_id), Some(&e.model), now)
                         {
+                            let threshold = if req.long_task {
+                                policy.preemptive_threshold_pct.min(crate::limits::NEAR_PCT)
+                            } else {
+                                policy.preemptive_threshold_pct
+                            };
                             if !ignore_threshold
-                                && pct >= policy.preemptive_threshold_pct
+                                && pct >= threshold
                                 && u.blocks(Some(&e.model)).is_none()
                             {
                                 ex.push(Exclusion::OverThreshold {
                                     used_pct: pct,
-                                    threshold_pct: policy.preemptive_threshold_pct,
+                                    threshold_pct: threshold,
                                 });
                             }
                         }

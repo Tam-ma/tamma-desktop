@@ -12,6 +12,8 @@ export interface ThreadNode {
   role: string;
   workState: string;
   lastError?: string | null;
+  /** Accounts this thread waits on because of their limits (empty for other waits). */
+  waitingOn?: string[];
   status: string;
   provider: string | null;
   model: string | null;
@@ -31,6 +33,7 @@ export function normalizeNode(raw: unknown, depth = 0): ThreadNode | null {
     title: s(o["title"]) || id,
     role: s(o["role_id"]) || "agent",
     lastError: sOrNull(o["last_error"]),
+    waitingOn: arr(o["waiting_on"]).filter((x): x is string => typeof x === "string"),
     workState: s(o["work_state"], "idle"),
     status: s(o["status"]) || s(o["work_state"], "idle"),
     provider: sOrNull(o["provider_instance_id"]),

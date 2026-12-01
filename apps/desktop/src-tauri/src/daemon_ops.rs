@@ -387,6 +387,11 @@ pub enum DaemonOp {
     QuotaProbe {
         instance_id: String,
     },
+    /// Try again: is this out-of-usage account back? (One quiet read, or one small request.)
+    #[serde(alias = "provider_limits_try_again")]
+    LimitsTryAgain {
+        instance_id: String,
+    },
     // -- Wave 13D provider setup / sign-in / streaming turns ---------------------------
     // Only instance / turn / request ids and operator text cross the webview: sign-in runs
     // the provider's official flow inside the daemon, so no credential is ever sent here.
@@ -1802,6 +1807,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::QuotaProbe { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.quota.probe"
+        }
+        DaemonOp::LimitsTryAgain { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.limits.try_again"
         }
         DaemonOp::ProviderAccountList { include_removed } => {
             if *include_removed {
@@ -3450,6 +3459,10 @@ mod tests {
             (
                 json!({"op": "provider_quota_probe", "instance_id": "a"}),
                 "provider.quota.probe",
+            ),
+            (
+                json!({"op": "limits_try_again", "instance_id": "a"}),
+                "provider.limits.try_again",
             ),
             (
                 json!({"op": "provider_account_list"}),
