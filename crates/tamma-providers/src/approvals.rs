@@ -3,10 +3,19 @@ use crate::driver::ApprovalRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
 use tamma_decide::{
+    decision::{
+        AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait, AuditEvent,
+        AuditSink, ChoiceId, ChoiceSet, Decision as GovernedDecision, DecisionCounts, DecisionKind,
+        DecisionModule, DecisionRequest, LocalContext, RulesDecider, ALWAYS_HUMAN,
+    },
     Answer, ApprovalState, Candidate, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
     Evaluation, PolicyDisposition, Question, ToolKind, ToolOperation,
 };
+
+/// Current autonomy threshold for in-scope local tool approvals (matches today's `dial >= 75`).
+pub const TOOL_APPROVAL_LEVEL: u8 = 75;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPolicy {
@@ -18,7 +27,127 @@ pub struct ReadPolicy {
 
 impl ReadPolicy {
     pub(crate) fn allows(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        self.dial >= 75 && self.in_scope(root, req)
+        let decision_req = self.classify_decision("default", "", root, req);
+        let decision = DecisionModule::with_rules(self.dial).decide(&decision_req);
+        !decision.escalate && decision.choice.as_ref() == Some(&ChoiceId::allow_once())
+    }
+
+    /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
+    /// and emits one abstract audit event to `audit_sink`.
+    pub fn decide(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+        audit_sink: Arc<dyn AuditSink>,
+    ) -> GovernedDecision {
+        let decision_req = self.classify_decision(project_id, run_id, root, req);
+        DecisionModule::new(self.dial, Arc::new(RulesDecider), audit_sink).decide(&decision_req)
+    }
+
+    /// Evaluates one tool approval through [`DecisionModule::decide_with_audit`] using today's rules.
+    pub fn decide_with_audit(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> (GovernedDecision, AuditEvent) {
+        let decision_req = self.classify_decision(project_id, run_id, root, req);
+        DecisionModule::with_rules(self.dial).decide_with_audit(&decision_req)
+    }
+
+    /// Classifies a provider tool approval request into a [`DecisionRequest`] without
+    /// leaking concrete tool arguments, paths, or dynamic MCP tool names into
+    /// [`AbstractContext`] or the plain action label.
+    pub fn classify_decision(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> DecisionRequest {
+        let in_scope = self.in_scope(root, req);
+        let tool_kind = ToolKind::classify(&req.tool_name);
+        let operation = classify_tool_operation(tool_kind, req);
+
+        let (entry, category, mut traits) = match req.tool_name.as_str() {
+            "Read" => (
+                ActionEntry::known("tool:file_read", "Read project file", TOOL_APPROVAL_LEVEL)
+                    .with_out_of_scope(!in_scope),
+                ActionCategory::CodeRead,
+                BTreeSet::from([ActionTrait::ReadOnly]),
+            ),
+            "Edit" | "Write" | "MultiEdit" | "apply_patch" => (
+                ActionEntry::known("tool:file_write", "Edit project file", TOOL_APPROVAL_LEVEL)
+                    .with_out_of_scope(!in_scope),
+                ActionCategory::CodeWrite,
+                BTreeSet::from([ActionTrait::Mutating, ActionTrait::WorktreeScoped]),
+            ),
+            "Bash" | "shell" => (
+                ActionEntry::known(
+                    "tool:shell_execute",
+                    "Run project command",
+                    TOOL_APPROVAL_LEVEL,
+                )
+                .with_out_of_scope(!in_scope),
+                ActionCategory::CommandExecution,
+                BTreeSet::from([ActionTrait::Command]),
+            ),
+            _ if tool_kind == ToolKind::ExternalTool => (
+                ActionEntry::always_human("effect:mcp.tool.invoke", "Run external tool"),
+                ActionCategory::ModelInvocation,
+                BTreeSet::from([ActionTrait::External, ActionTrait::AlwaysHuman]),
+            ),
+            _ => (
+                ActionEntry::unknown("tool:unknown", "Run tool"),
+                ActionCategory::Other,
+                BTreeSet::from([ActionTrait::UnknownAction]),
+            ),
+        };
+
+        if !in_scope {
+            traits.insert(ActionTrait::OutOfScope);
+        } else {
+            traits.insert(ActionTrait::WorktreeScoped);
+        }
+
+        let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+        let baseline_disposition = if in_scope && self.dial >= TOOL_APPROVAL_LEVEL {
+            PolicyDisposition::Run
+        } else {
+            PolicyDisposition::Ask
+        };
+        let mut abstract_view = AbstractContext::new(&entry.action_id, category, effective_level);
+        abstract_view.traits = traits;
+        abstract_view.counts = DecisionCounts {
+            actions: 1,
+            ..Default::default()
+        };
+        abstract_view.decision_state = Some(DecisionState::Approval(ApprovalState {
+            tool_kind,
+            operation,
+            baseline: baseline_disposition,
+            autonomy_level: self.dial.min(100),
+        }));
+
+        DecisionRequest {
+            project_id: project_id.to_owned(),
+            run_id: run_id.to_owned(),
+            kind: DecisionKind::ToolApproval,
+            action: ActionRef::from_entry(entry),
+            concrete: LocalContext {
+                subject_id: Some(req.request_id.clone()),
+                tool_name: Some(req.tool_name.clone()),
+                payload: req.input.clone(),
+                workspace_root: root.map(|p| p.to_string_lossy().into_owned()),
+                baseline_choice: Some(ChoiceId::allow_once()),
+                baseline_reason: Some(format!("tool within project scope at dial {}", self.dial)),
+            },
+            abstract_view,
+            choices: ChoiceSet::tool_approval(),
+        }
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.
@@ -459,6 +588,35 @@ fn candidate(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
     })
 }
 
+fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOperation {
+    if tool_kind == ToolKind::Shell {
+        let mut words = req.input["command"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace();
+        match words.next() {
+            Some("git") => match words.next() {
+                Some("diff") => ToolOperation::GitDiff,
+                Some("status") => ToolOperation::GitStatus,
+                Some("log") => ToolOperation::GitLog,
+                Some("show") => ToolOperation::GitShow,
+                Some("reset") => ToolOperation::GitReset,
+                Some("push") => ToolOperation::GitPush,
+                Some("clean") => ToolOperation::GitClean,
+                _ => ToolOperation::GitOther,
+            },
+            Some("ls") => ToolOperation::FsList,
+            Some("cat" | "head" | "tail") => ToolOperation::FsRead,
+            Some("find" | "grep" | "rg") => ToolOperation::FsSearch,
+            Some("rm") => ToolOperation::FsDelete,
+            Some("curl" | "wget") => ToolOperation::NetFetch,
+            _ => ToolOperation::OtherShell,
+        }
+    } else {
+        ToolOperation::ToolRequest
+    }
+}
+
 impl ApprovalReview {
     pub fn evaluate(
         engine: &dyn DecisionEngine,
@@ -494,32 +652,7 @@ impl ApprovalReview {
         // MCP tools (`mcp__<server>__<tool>`) collapse to `ExternalTool`, and literal
         // command arguments or paths never leave the device.
         let tool_kind = ToolKind::classify(&req.tool_name);
-        let operation = if tool_kind == ToolKind::Shell {
-            let mut words = req.input["command"]
-                .as_str()
-                .unwrap_or("")
-                .split_whitespace();
-            match words.next() {
-                Some("git") => match words.next() {
-                    Some("diff") => ToolOperation::GitDiff,
-                    Some("status") => ToolOperation::GitStatus,
-                    Some("log") => ToolOperation::GitLog,
-                    Some("show") => ToolOperation::GitShow,
-                    Some("reset") => ToolOperation::GitReset,
-                    Some("push") => ToolOperation::GitPush,
-                    Some("clean") => ToolOperation::GitClean,
-                    _ => ToolOperation::GitOther,
-                },
-                Some("ls") => ToolOperation::FsList,
-                Some("cat" | "head" | "tail") => ToolOperation::FsRead,
-                Some("find" | "grep" | "rg") => ToolOperation::FsSearch,
-                Some("rm") => ToolOperation::FsDelete,
-                Some("curl" | "wget") => ToolOperation::NetFetch,
-                _ => ToolOperation::OtherShell,
-            }
-        } else {
-            ToolOperation::ToolRequest
-        };
+        let operation = classify_tool_operation(tool_kind, req);
         let policy_baseline = match baseline {
             Disposition::Run => PolicyDisposition::Run,
             Disposition::Ask => PolicyDisposition::Ask,
@@ -1004,4 +1137,116 @@ fn d12_split_non_run_evidence() {
         refuse: 0.375,
     };
     assert_eq!(hint.evidence(), 0.75);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[test]
+fn tool_approval_classifier_routes_through_decision_module_without_leaking_concrete_text() {
+    use serde_json::json;
+    use tamma_decide::decision::{
+        CollectingAuditSink, DeciderKind, DecisionKind, DECISION_MADE_EVENT_TYPE,
+        DECISION_MADE_KIND,
+    };
+
+    const CANARY: &str = "CANARY_SECRET_TOOL_ARG_77";
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("readme.txt"), "hi").unwrap();
+    let policy = ReadPolicy {
+        dial: 75,
+        worktree_edits: false,
+        commands: Vec::new(),
+    };
+    let sink = Arc::new(CollectingAuditSink::new());
+
+    // 1. In-scope read at dial 75 -> automated allow_once.
+    let read_req = ApprovalRequest {
+        request_id: format!("req-{CANARY}"),
+        tool_name: "Read".into(),
+        input: json!({"file_path": root.path().join("readme.txt")}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    let d_read = policy.decide(
+        "proj-1",
+        "run-1",
+        Some(root.path()),
+        &read_req,
+        sink.clone(),
+    );
+    assert!(!d_read.escalate);
+    assert_eq!(d_read.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d_read.action_id, "tool:file_read");
+    assert_eq!(d_read.level, TOOL_APPROVAL_LEVEL);
+    assert_eq!(d_read.dial, 75);
+    assert_eq!(d_read.decider, DeciderKind::Rules);
+
+    // 2. Dynamic MCP tool -> ALWAYS_HUMAN -> escalates even at dial 100, and hides tool name.
+    let high_policy = ReadPolicy {
+        dial: 100,
+        worktree_edits: true,
+        commands: Vec::new(),
+    };
+    let mcp_req = ApprovalRequest {
+        request_id: "req-mcp".into(),
+        tool_name: format!("mcp__{CANARY}__deploy"),
+        input: json!({"secret": CANARY}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    let d_mcp = high_policy.decide("proj-1", "run-1", Some(root.path()), &mcp_req, sink.clone());
+    assert!(d_mcp.escalate);
+    assert_eq!(d_mcp.choice, None);
+    assert_eq!(d_mcp.action_id, "effect:mcp.tool.invoke");
+    assert_eq!(d_mcp.level, ALWAYS_HUMAN);
+
+    // 3. Unknown tool -> unknown -> escalates even at dial 100, and hides tool name.
+    let unknown_req = ApprovalRequest {
+        request_id: "req-unk".into(),
+        tool_name: format!("custom_{CANARY}_tool"),
+        input: json!({"cmd": CANARY}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    let d_unk = high_policy.decide(
+        "proj-1",
+        "run-1",
+        Some(root.path()),
+        &unknown_req,
+        sink.clone(),
+    );
+    assert!(d_unk.escalate);
+    assert_eq!(d_unk.action_id, "tool:unknown");
+    assert_eq!(d_unk.level, ALWAYS_HUMAN);
+
+    // 4. Out-of-scope shell command -> escalates even at dial 100, hides command text.
+    let shell_req = ApprovalRequest {
+        request_id: "req-sh".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": format!("curl https://{CANARY}.example.com")}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    let d_sh = high_policy.decide(
+        "proj-1",
+        "run-1",
+        Some(root.path()),
+        &shell_req,
+        sink.clone(),
+    );
+    assert!(d_sh.escalate);
+    assert_eq!(d_sh.action_id, "tool:shell_execute");
+
+    let events = sink.events();
+    assert_eq!(events.len(), 4);
+    for ev in &events {
+        assert_eq!(ev.event_type, DECISION_MADE_EVENT_TYPE);
+        assert_eq!(ev.event_kind, DECISION_MADE_KIND);
+        assert_eq!(ev.kind, DecisionKind::ToolApproval);
+        let raw = serde_json::to_string(&ev.to_payload()).unwrap();
+        assert!(
+            !raw.contains(CANARY),
+            "concrete tool input leaked into audit event: {raw}"
+        );
+    }
 }

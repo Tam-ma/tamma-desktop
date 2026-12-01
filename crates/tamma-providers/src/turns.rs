@@ -280,6 +280,29 @@ impl LiveTurn {
             Disposition::Ask
         };
         let review = entry.get_or_init(|| {
+            let project_id = self.project_id.as_deref().unwrap_or("default");
+            let mut decision_req = self.policy.classify_decision(
+                project_id,
+                &self.workflow_id,
+                self.cwd.as_deref(),
+                req,
+            );
+            if timeout.is_none() {
+                decision_req.action.primary.out_of_scope = true;
+                decision_req.action.primary.force_reason =
+                    Some("non-interactive turn denies tool requests".into());
+            }
+            let (_, audit) = tamma_decide::decision::DecisionModule::with_rules(self.policy.dial)
+                .decide_with_audit(&decision_req);
+            (self.store)(
+                ProviderEvent::new(
+                    tamma_decide::decision::DECISION_MADE_EVENT_TYPE,
+                    audit.to_payload(),
+                )
+                .tag(ev::TAG_PROJECT, project_id)
+                .tag(ev::TAG_WORKFLOW, &self.workflow_id)
+                .tag("decisionId", &audit.audit_id),
+            );
             ApprovalReview::evaluate(
                 self.decisions.as_ref(),
                 &self.turn_id,

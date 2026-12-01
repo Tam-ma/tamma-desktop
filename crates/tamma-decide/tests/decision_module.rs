@@ -1,0 +1,463 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+use serde_json::json;
+use tamma_decide::decision::{
+    AbstractContext, ActionCategory, ActionEntry, ActionRef, ChoiceId, ChoiceOption, ChoiceSet,
+    CollectingAuditSink, Decider, DeciderKind, DeciderOutcome, DecisionKind, DecisionModule,
+    DecisionRequest, JevDecider, LocalContext, RulesDecider, ALWAYS_HUMAN,
+    DECISION_MADE_EVENT_TYPE, DECISION_MADE_KIND,
+};
+use tamma_decide::RulesEngine;
+
+#[derive(Debug)]
+struct ScriptedDecider {
+    kind: DeciderKind,
+    outcome: DeciderOutcome,
+    calls: AtomicUsize,
+}
+
+impl ScriptedDecider {
+    fn new(kind: DeciderKind, outcome: DeciderOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            outcome,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Decider for ScriptedDecider {
+    fn kind(&self) -> DeciderKind {
+        self.kind
+    }
+
+    fn choose(&self, _req: &DecisionRequest, _dial: u8, _baseline: &ChoiceId) -> DeciderOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.outcome.clone()
+    }
+}
+
+fn sample_request(kind: DecisionKind, action: ActionRef) -> DecisionRequest {
+    let level = action.primary.level.unwrap_or(ALWAYS_HUMAN);
+    let action_id = action.primary.action_id.clone();
+    DecisionRequest {
+        project_id: "proj-alpha".into(),
+        run_id: "run-123".into(),
+        kind,
+        action,
+        concrete: LocalContext::default(),
+        abstract_view: AbstractContext::new(action_id, ActionCategory::CodeRead, level),
+        choices: ChoiceSet::for_kind(kind),
+    }
+}
+
+#[test]
+fn choice_sets_define_expected_fixed_choices_for_all_kinds() {
+    let ids = |set: ChoiceSet| -> Vec<String> {
+        set.options
+            .into_iter()
+            .map(|o| o.id.as_str().to_owned())
+            .collect()
+    };
+
+    assert_eq!(
+        ids(ChoiceSet::for_kind(DecisionKind::ToolApproval)),
+        vec!["allow_session", "allow_once", "deny"]
+    );
+    assert_eq!(
+        ids(ChoiceSet::for_kind(DecisionKind::PlanAcceptance)),
+        vec!["accept", "request_revision"]
+    );
+    assert_eq!(
+        ids(ChoiceSet::for_kind(DecisionKind::ReviewAcceptance)),
+        vec!["accept", "request_revision", "reject"]
+    );
+    assert_eq!(
+        ids(ChoiceSet::for_kind(DecisionKind::Failure)),
+        vec!["retry", "debug", "switch_agent", "stop_escalate"]
+    );
+    assert_eq!(
+        ids(ChoiceSet::for_kind(DecisionKind::Completion)),
+        vec!["done", "not_finished"]
+    );
+    assert_eq!(
+        ids(ChoiceSet::for_kind(DecisionKind::PeerRequest)),
+        vec!["accept", "deny"]
+    );
+
+    let help = ChoiceSet::help_request(vec![
+        ChoiceOption::new("option_1", "Conservative option", 2),
+        ChoiceOption::new("option_2", "Standard option", 1),
+    ]);
+    assert_eq!(ids(help), vec!["option_1", "option_2"]);
+}
+
+#[test]
+fn escalate_rules_level_vs_dial_boundary() {
+    let req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 75),
+    );
+
+    // level (75) == dial (75) -> proceeds
+    let proceed_eq = DecisionModule::with_rules(75).decide(&req);
+    assert!(!proceed_eq.escalate);
+    assert_eq!(proceed_eq.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(proceed_eq.level, 75);
+    assert_eq!(proceed_eq.dial, 75);
+    assert_eq!(proceed_eq.decider, DeciderKind::Rules);
+
+    // level (75) < dial (100) -> proceeds
+    let proceed_gt = DecisionModule::with_rules(100).decide(&req);
+    assert!(!proceed_gt.escalate);
+    assert_eq!(proceed_gt.choice, Some(ChoiceId::allow_once()));
+
+    // level (75) > dial (74) -> escalates
+    let escalate_lt = DecisionModule::with_rules(74).decide(&req);
+    assert!(escalate_lt.escalate);
+    assert_eq!(escalate_lt.choice, None);
+    assert_eq!(escalate_lt.level, 75);
+    assert_eq!(escalate_lt.dial, 74);
+
+    // dial 0: level 0 proceeds, level 1 escalates
+    let zero_req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 0),
+    );
+    assert!(!DecisionModule::with_rules(0).decide(&zero_req).escalate);
+    let one_req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 1),
+    );
+    assert!(DecisionModule::with_rules(0).decide(&one_req).escalate);
+}
+
+#[test]
+fn escalate_rules_unknown_and_always_human_never_call_decider() {
+    let spy = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::allow_once(),
+            reason: "should never be called".into(),
+        },
+    );
+    let sink = Arc::new(CollectingAuditSink::new());
+    // Even if a caller passes a dial above 100, the module clamps to 100.
+    let module = DecisionModule::new(255, spy.clone(), sink.clone());
+    assert_eq!(module.dial(), 100);
+
+    for (label, action) in [
+        ("unknown", ActionRef::unknown("tool:mystery", "Run tool")),
+        ("blank action_id", ActionRef::single("   ", "Blank", 0)),
+        ("empty multiple", ActionRef::multiple(Vec::new())),
+        (
+            "always_human",
+            ActionRef::always_human("effect:git.push.force", "Force push branch"),
+        ),
+    ] {
+        let req = sample_request(DecisionKind::ToolApproval, action);
+        let d = module.decide(&req);
+        assert!(d.escalate, "{label} must escalate");
+        assert_eq!(d.choice, None, "{label} must have no automated choice");
+        assert_eq!(d.level, ALWAYS_HUMAN, "{label} must report ALWAYS_HUMAN");
+        assert_eq!(d.dial, 100, "{label} dial clamped to 100");
+        assert_eq!(d.decider, DeciderKind::Rules);
+    }
+
+    assert_eq!(
+        spy.call_count(),
+        0,
+        "decider must never be called when deterministic rules escalate"
+    );
+    assert_eq!(sink.events().len(), 4);
+}
+
+#[test]
+fn escalate_rules_multiple_actions_use_highest_level() {
+    let compound = ActionRef::multiple(vec![
+        ActionEntry::known("tool:file_read", "Read project file", 70),
+        ActionEntry::known("tool:shell_execute", "Run project command", 85),
+        ActionEntry::known("tool:file_write", "Edit project file", 75),
+    ]);
+    let req = sample_request(DecisionKind::ToolApproval, compound);
+
+    // Dial 84 < highest 85 -> escalates with winning action_id = tool:shell_execute
+    let d84 = DecisionModule::with_rules(84).decide(&req);
+    assert!(d84.escalate);
+    assert_eq!(d84.action_id, "tool:shell_execute");
+    assert_eq!(d84.level, 85);
+
+    // Dial 85 == highest 85 -> proceeds with winning action_id = tool:shell_execute
+    let d85 = DecisionModule::with_rules(85).decide(&req);
+    assert!(!d85.escalate);
+    assert_eq!(d85.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d85.action_id, "tool:shell_execute");
+    assert_eq!(d85.level, 85);
+
+    // One ALWAYS_HUMAN among low-level actions escalates the whole compound request.
+    let with_always_human = ActionRef::multiple(vec![
+        ActionEntry::known("tool:file_read", "Read project file", 70),
+        ActionEntry::always_human("effect:deploy.production", "Deploy to production"),
+    ]);
+    let d_ah = DecisionModule::with_rules(100).decide(&sample_request(
+        DecisionKind::ToolApproval,
+        with_always_human,
+    ));
+    assert!(d_ah.escalate);
+    assert_eq!(d_ah.action_id, "effect:deploy.production");
+    assert_eq!(d_ah.level, ALWAYS_HUMAN);
+
+    // One unknown action among low-level actions escalates the whole compound request.
+    let with_unknown = ActionRef::multiple(vec![
+        ActionEntry::known("tool:file_read", "Read project file", 70),
+        ActionEntry::unknown("tool:unmapped", "Unknown tool"),
+    ]);
+    let d_unk = DecisionModule::with_rules(100)
+        .decide(&sample_request(DecisionKind::ToolApproval, with_unknown));
+    assert!(d_unk.escalate);
+    assert_eq!(d_unk.action_id, "tool:unmapped");
+    assert_eq!(d_unk.level, ALWAYS_HUMAN);
+}
+
+#[test]
+fn tighten_only_overrides_looser_and_invalid_decider_choices() {
+    let sink = Arc::new(CollectingAuditSink::new());
+
+    // 1. ToolApproval: baseline is `allow_once` (rank 1).
+    // A decider returning looser `allow_session` (rank 0) MUST be overridden to `allow_once`.
+    let looser_tool = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::allow_session(),
+            reason: "trying to grant whole session".into(),
+        },
+    );
+    let req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 75),
+    );
+    let d = DecisionModule::new(90, looser_tool, sink.clone()).decide(&req);
+    assert!(!d.escalate);
+    assert_eq!(d.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d.decider, DeciderKind::Rules);
+    assert!(d.reason.contains("overrode looser decider choice"));
+
+    // 2. ToolApproval: a decider tightening `allow_once` -> `deny` (rank 2) IS permitted.
+    let tighter_tool = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::deny(),
+            reason: "risky pattern".into(),
+        },
+    );
+    let d = DecisionModule::new(90, tighter_tool, sink.clone()).decide(&req);
+    assert!(!d.escalate);
+    assert_eq!(d.choice, Some(ChoiceId::deny()));
+    assert_eq!(d.decider, DeciderKind::LocalModel);
+
+    // 3. ToolApproval: a decider tightening to `Escalate` IS permitted.
+    let escalate_tool = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Escalate {
+            reason: "needs human judgement".into(),
+        },
+    );
+    let d = DecisionModule::new(90, escalate_tool, sink.clone()).decide(&req);
+    assert!(d.escalate);
+    assert_eq!(d.choice, None);
+    assert_eq!(d.decider, DeciderKind::LocalModel);
+
+    // 4. Invalid / invented choice MUST be overridden and must NOT leak raw string into audit.
+    let invalid_decider = ScriptedDecider::new(
+        DeciderKind::FastDecisions,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::new("LEAKED_INVENTED_CHOICE_TOKEN"),
+            reason: "bogus".into(),
+        },
+    );
+    let d = DecisionModule::new(90, invalid_decider, sink.clone()).decide(&req);
+    assert!(!d.escalate);
+    assert_eq!(d.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d.decider, DeciderKind::Rules);
+    assert!(!d.reason.contains("LEAKED_INVENTED_CHOICE_TOKEN"));
+
+    // 5. ReviewAcceptance: baseline `request_revision` (rank 1); looser `accept` (rank 0) overridden,
+    // tighter `reject` (rank 2) allowed.
+    let mut rev_req = sample_request(
+        DecisionKind::ReviewAcceptance,
+        ActionRef::single("document-type:review", "Accept a Review document.", 80),
+    );
+    rev_req.concrete.baseline_choice = Some(ChoiceId::request_revision());
+
+    let looser_rev = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::accept(),
+            reason: "try to accept anyway".into(),
+        },
+    );
+    let d_rev_looser = DecisionModule::new(90, looser_rev, sink.clone()).decide(&rev_req);
+    assert_eq!(d_rev_looser.choice, Some(ChoiceId::request_revision()));
+    assert_eq!(d_rev_looser.decider, DeciderKind::Rules);
+
+    let tighter_rev = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::reject(),
+            reason: "critical blocker".into(),
+        },
+    );
+    let d_rev_tighter = DecisionModule::new(90, tighter_rev, sink.clone()).decide(&rev_req);
+    assert_eq!(d_rev_tighter.choice, Some(ChoiceId::reject()));
+    assert_eq!(d_rev_tighter.decider, DeciderKind::LocalModel);
+
+    // 6. Failure: baseline `debug` (rank 1); looser `retry` (rank 0) overridden;
+    // tighter `switch_agent` (rank 2) allowed.
+    let mut fail_req = sample_request(
+        DecisionKind::Failure,
+        ActionRef::single("agent-action:diagnose-failure", "Diagnose failure", 70),
+    );
+    fail_req.concrete.baseline_choice = Some(ChoiceId::debug());
+    let looser_fail = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::retry(),
+            reason: "just retry".into(),
+        },
+    );
+    let d_fail = DecisionModule::new(90, looser_fail, sink.clone()).decide(&fail_req);
+    assert_eq!(d_fail.choice, Some(ChoiceId::debug()));
+    assert_eq!(d_fail.decider, DeciderKind::Rules);
+
+    // 7. Completion: default rules baseline is `not_finished` (rank 1); looser `done` (rank 0) overridden.
+    let comp_req = sample_request(
+        DecisionKind::Completion,
+        ActionRef::single("platform-task:workflow.control", "Complete work", 70),
+    );
+    let looser_comp = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::done(),
+            reason: "looks done".into(),
+        },
+    );
+    let d_comp = DecisionModule::new(90, looser_comp, sink.clone()).decide(&comp_req);
+    assert_eq!(d_comp.choice, Some(ChoiceId::not_finished()));
+    assert_eq!(d_comp.decider, DeciderKind::Rules);
+
+    // 8. Filtered option (required_level > dial) cannot be restored by a decider.
+    let mut help_req = sample_request(
+        DecisionKind::HelpRequest,
+        ActionRef::single("platform-task:workflow.control", "Resolve help", 70),
+    );
+    help_req.choices = ChoiceSet::help_request(vec![
+        ChoiceOption::new("option_1", "Safe fallback", 1).with_required_level(70),
+        ChoiceOption::new("option_2", "High-risk action", 2).with_required_level(95),
+    ]);
+    help_req.concrete.baseline_choice = Some(ChoiceId::new("option_1"));
+    let restore_filtered = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::new("option_2"),
+            reason: "try filtered option".into(),
+        },
+    );
+    let d_help = DecisionModule::new(80, restore_filtered, sink).decide(&help_req);
+    assert_eq!(d_help.choice, Some(ChoiceId::new("option_1")));
+    assert_eq!(d_help.decider, DeciderKind::Rules);
+}
+
+#[test]
+fn jev_decider_is_pluggable_and_not_enabled_for_acting() {
+    let jev = Arc::new(JevDecider::observe_only(Arc::new(RulesEngine)));
+    assert!(!jev.is_acting_enabled());
+    assert_eq!(jev.kind(), DeciderKind::FastDecisions);
+
+    let sink = Arc::new(CollectingAuditSink::new());
+    let module = DecisionModule::new(85, jev, sink.clone());
+    let req = sample_request(
+        DecisionKind::PlanAcceptance,
+        ActionRef::single("document-type:plan", "Accept a Plan document.", 80),
+    );
+    let d = module.decide(&req);
+    assert!(!d.escalate);
+    assert_eq!(d.choice, Some(ChoiceId::accept()));
+    // Because Jev is observe-only / deferred, RulesDecider remains the acting decider.
+    assert_eq!(d.decider, DeciderKind::Rules);
+    assert_eq!(sink.events().len(), 1);
+}
+
+#[test]
+fn audit_event_shape_and_concrete_context_isolation() {
+    const CANARY: &str = "CANARY_SECRET_LOCAL_ONLY_42";
+    let sink = Arc::new(CollectingAuditSink::new());
+    let module = DecisionModule::new(80, Arc::new(RulesDecider), sink.clone());
+
+    let mut req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 75),
+    );
+    req.concrete = LocalContext {
+        subject_id: Some(format!("subj-{CANARY}")),
+        tool_name: Some(format!("tool-{CANARY}")),
+        payload: json!({
+            "command": format!("cat /private/{CANARY}/secret.key"),
+            "notes": CANARY,
+        }),
+        workspace_root: Some(format!("/Users/{CANARY}/repo")),
+        baseline_choice: Some(ChoiceId::allow_once()),
+        baseline_reason: Some("in scope".into()),
+    };
+
+    let decision = module.decide(&req);
+    let events = sink.events();
+    assert_eq!(events.len(), 1);
+    let audit = &events[0];
+
+    assert_eq!(audit.audit_id, decision.audit_id);
+    assert_eq!(audit.event_type, DECISION_MADE_EVENT_TYPE);
+    assert_eq!(audit.event_kind, DECISION_MADE_KIND);
+    assert!(tamma_core::EventType::parse(&audit.event_type).is_ok());
+    assert_eq!(audit.project_id, "proj-alpha");
+    assert_eq!(audit.run_id, "run-123");
+    assert_eq!(audit.kind, DecisionKind::ToolApproval);
+    assert_eq!(audit.action_id, "tool:file_read");
+    assert_eq!(audit.action_label, "Read project file");
+    assert_eq!(audit.level, 75);
+    assert_eq!(audit.dial, 80);
+    assert!(!audit.escalate);
+    assert_eq!(audit.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(audit.decider, DeciderKind::Rules);
+
+    let payload = audit.to_payload();
+    assert_eq!(payload["kind"], DECISION_MADE_KIND);
+    assert_eq!(payload["projectId"], "proj-alpha");
+    assert_eq!(payload["runId"], "run-123");
+    assert_eq!(payload["decisionKind"], "tool_approval");
+    assert_eq!(payload["actionId"], "tool:file_read");
+    assert_eq!(payload["actionLabel"], "Read project file");
+    assert_eq!(payload["level"], 75);
+    assert_eq!(payload["dial"], 80);
+    assert_eq!(payload["choice"], "allow_once");
+    assert_eq!(payload["decider"], "rules");
+
+    let serialized = serde_json::to_string(&payload).unwrap();
+    assert!(
+        !serialized.contains(CANARY),
+        "concrete local context leaked into audit payload: {serialized}"
+    );
+    let abstract_serialized = serde_json::to_string(&req.abstract_view).unwrap();
+    assert!(
+        !abstract_serialized.contains(CANARY),
+        "concrete local context leaked into abstract view: {abstract_serialized}"
+    );
+}
