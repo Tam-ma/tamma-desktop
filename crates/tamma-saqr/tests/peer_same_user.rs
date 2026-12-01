@@ -449,3 +449,179 @@ fn session_open_and_envelope_ingest_enforce_per_minute_attempt_budgets() {
         codes::RATE_LIMITED
     );
 }
+
+/// Issue #143 review: a paired computer may only exchange `peer.*` messages, so it can't pose as
+/// a phone (live or held) to reach any other method.
+#[test]
+fn paired_computer_cannot_pose_as_a_phone_live_or_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, capture) = open_host(dir.path(), Some("alice@example.com"));
+    let studio = DeviceKeys::generate();
+    pair_desktop(
+        &host,
+        &studio,
+        "Alice Mac Studio",
+        "host-studio",
+        "alice@example.com",
+    )
+    .unwrap();
+    let host_id = host.host_id().unwrap();
+    let start = host.call("saqr.host.bundle", json!({})).unwrap();
+    let bundle: HostKeyBundle = serde_json::from_value(start).unwrap();
+    let noise_pub: [u8; 32] = b64url_decode(&bundle.noise_key)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let (m1, pending) = open_session(&studio, &host_id, noise_pub, T0, None).unwrap();
+    let resp = host
+        .call("remote.session.open", json!({"message": b64url(&m1)}))
+        .unwrap();
+    let mut session = pending
+        .finish(&b64url_decode(resp["message"].as_str().unwrap()).unwrap())
+        .unwrap();
+
+    // Live: a non-peer method over the computer's own session is refused.
+    let wire = session
+        .command(
+            "device.list",
+            json!({}),
+            &uuid::Uuid::now_v7().to_string(),
+            T0,
+        )
+        .unwrap();
+    let live = host
+        .call(
+            "remote.frame",
+            json!({"sessionId": session.session_id, "records": b64url(&wire)}),
+        )
+        .unwrap_err();
+    assert_eq!(live.code, codes::METHOD_FORBIDDEN);
+
+    // Held: a phone-to-host envelope sealed with the computer's envelope key is refused.
+    let offline = session
+        .seal_offline(
+            "device.list",
+            json!({}),
+            &uuid::Uuid::now_v7().to_string(),
+            T0,
+            60_000,
+        )
+        .unwrap();
+    let held = host
+        .call("remote.envelope.ingest", json!({"frame": b64url(&offline)}))
+        .unwrap_err();
+    assert_eq!(held.code, codes::ENVELOPE_PURPOSE);
+    assert!(capture.commands.lock().unwrap().is_empty());
+}
+
+fn register_outbound(host: &Saqr, keys: &DeviceKeys, relay: Option<(&str, &[u8; 32])>) {
+    let secret = [7u8; 32];
+    host.register_outbound_desktop_peer(&tamma_saqr::OutboundDesktopPeer {
+        device_id: &keys.device_id,
+        label: "Studio",
+        platform: "macos",
+        jkt: &keys.jkt(),
+        signing_public: &b64url(&keys.signing_public()),
+        noise_public: &b64url(&keys.noise_public()),
+        remote_host_id: "host-studio-remote",
+        peer_route: "ws://127.0.0.1:9/saqr",
+        generation: 1,
+        envelope_epoch: 1,
+        envelope_secret: &secret,
+        relay_handle: relay.map(|(h, _)| h),
+        relay_signing_seed: relay.map(|(_, s)| s),
+    })
+    .unwrap();
+}
+
+/// Issue #143: the relay device key proves the paired device identity, is never printed, and is
+/// deleted when the peer is removed. Older pairings have no key and report so.
+#[test]
+fn relay_device_key_signs_as_the_paired_device_and_is_deleted_on_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _capture) = open_host(dir.path(), Some("alice@example.com"));
+    let alice = account_subject("alice@example.com");
+
+    // An older pairing: no relay key.
+    let old = DeviceKeys::generate();
+    register_outbound(&host, &old, None);
+    assert_eq!(
+        host.peer_relay_target(&old.device_id, Some(&alice))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        host.peer_relay_auth(&old.device_id, "wss://relay.invalid/v1/hosts/h/connect")
+            .unwrap_err()
+            .code,
+        codes::DEVICE_REPAIR_REQUIRED
+    );
+
+    // A current pairing: the proof is signed by the paired device key.
+    let keys = DeviceKeys::generate();
+    let seed = keys.signing_seed();
+    let handle = "remote-relay-handle-0123456789";
+    register_outbound(&host, &keys, Some((handle, &seed)));
+    let debug = format!(
+        "{:?}",
+        tamma_saqr::OutboundDesktopPeer {
+            device_id: "d",
+            label: "l",
+            platform: "p",
+            jkt: "j",
+            signing_public: "s",
+            noise_public: "n",
+            remote_host_id: "r",
+            peer_route: "ws://x",
+            generation: 0,
+            envelope_epoch: 0,
+            envelope_secret: &[9u8; 32],
+            relay_handle: None,
+            relay_signing_seed: Some(&seed),
+        }
+    );
+    assert!(
+        debug.contains("<redacted>") && !debug.contains("9, 9"),
+        "{debug}"
+    );
+    let target = host
+        .peer_relay_target(&keys.device_id, Some(&alice))
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.handle, handle);
+    let htu = "wss://relay.invalid/v1/hosts/remote-relay-handle-0123456789/connect";
+    let proof = host.peer_relay_auth(&keys.device_id, htu).unwrap();
+    let verified = tamma_saqr::dpop::verify_proof(
+        &proof,
+        &tamma_saqr::dpop::VerifyOptions {
+            method: "GET",
+            url: htu,
+            now_ms: T0,
+            max_age_ms: 60_000,
+            max_future_skew_ms: 60_000,
+            expected_jkt: Some(&keys.jkt()),
+            expected_nonce: None,
+            expected_ath: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(verified.jkt, keys.jkt());
+
+    // Removing the peer deletes the key and the mailbox handle.
+    host.call("device.revoke", json!({"deviceId": keys.device_id}))
+        .unwrap();
+    assert_eq!(
+        host.peer_relay_auth(&keys.device_id, htu).unwrap_err().code,
+        codes::DEVICE_REPAIR_REQUIRED
+    );
+    let row: (Option<String>, Option<Vec<u8>>) =
+        rusqlite::Connection::open(dir.path().join("saqr.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT peer_relay_handle, peer_relay_key FROM devices WHERE device_id = ?1",
+                [&keys.device_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert_eq!(row, (None, None));
+}

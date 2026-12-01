@@ -39,12 +39,6 @@ pub(super) async fn run(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: String) 
         delay = (delay * 2).min(30 * SECOND);
     }
 }
-struct RelayRegistration(Arc<SaqrHost>);
-impl Drop for RelayRegistration {
-    fn drop(&mut self) {
-        self.0.clear_relay_outbound();
-    }
-}
 async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result<(), Error> {
     let host = svc.relay_handle()?;
     let url = endpoint(base, &host)?;
@@ -78,26 +72,17 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
     let mut ready = false;
     let mut last_ping = tokio::time::Instant::now();
     let mut last_pong = last_ping;
-    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    saqr_host.set_relay_outbound(outbound_tx);
-    let _relay_reg = RelayRegistration(saqr_host.clone());
     let _published = Published(svc.clone(), RouteKind::Relay);
     loop {
         enum Tick {
             Timer,
-            Outbound(Option<Vec<u8>>),
             Incoming(Option<Message>),
         }
         let event = tokio::select! {
             _ = timer.tick() => Tick::Timer,
-            frame = outbound_rx.recv() => Tick::Outbound(frame),
             message = ws.next() => Tick::Incoming(message.transpose()?),
         };
         match event {
-            Tick::Outbound(Some(bytes)) => {
-                ws.send(Message::binary(bytes)).await?;
-            }
-            Tick::Outbound(None) => return Ok(()),
             Tick::Timer => {
                 if last_pong.elapsed() > 75 * SECOND {
                     return Err("relay heartbeat timed out".into());
@@ -176,15 +161,6 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
             }
             Tick::Incoming(message) => match message {
                 Some(Message::Binary(data)) => {
-                    if let Ok(env) = decode_envelope(&data) {
-                        if env.header.frame_type == FrameType::Response {
-                            if let Some(cmd_id) = env.header.command_id.as_deref() {
-                                if saqr_host.complete_relay_receipt(cmd_id, env.body.to_vec()) {
-                                    continue;
-                                }
-                            }
-                        }
-                    }
                     let runtime = svc.clone();
                     let host_ref = saqr_host.clone();
                     let expected = host.clone();
@@ -208,6 +184,9 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
                     let v: Value = serde_json::from_str(&control)?;
                     if v["t"] == "error" && v["code"] == "ALLOWLIST_STALE" {
                         return Err("relay registry stale".into());
+                    }
+                    if v["t"] == "error" {
+                        tracing::debug!(code = %v["code"], "relay refused a frame from this host");
                     }
                 }
                 _ => {}

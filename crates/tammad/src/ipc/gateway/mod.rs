@@ -1,5 +1,8 @@
 //! Opt-in remote transports. Each socket owns its Noise session and accepts four binary operations.
+mod peer_relay;
 mod relay;
+
+pub(super) use peer_relay::{send_peer_via_relay, RelayPeerOutcome, RelayPeerSend, RelayRejection};
 
 use super::{router::ServerState, rpc::RpcError, saqr::SaqrHost};
 use futures_util::{SinkExt, StreamExt};
@@ -126,6 +129,7 @@ pub(crate) async fn supervise(state: Arc<ServerState>) {
     let mut previous = None;
     loop {
         let cfg = read_config(&state).await.unwrap_or_default();
+        host.set_relay_base(cfg.relay.enabled.then(|| cfg.relay.url.clone()));
         if previous.as_ref() != Some(&cfg) {
             tasks.shutdown().await;
             if cfg.lan.enabled || cfg.relay.enabled {
