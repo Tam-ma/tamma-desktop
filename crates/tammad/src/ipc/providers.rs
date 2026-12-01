@@ -12,7 +12,7 @@
 //! | `provider.account.register` / `list` / `remove` / `status` | Isolated multi-account registry (D3-1/2) |
 //! | `provider.account.credential.set` / `signout` | Staged credential replacement and per-account sign-out |
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
-//! | `provider.routing.chain.set` / `simulate` / `select` | Ordered chains, tiers, policies, admission and manual switch (D3-4) |
+//! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and manual switch (D3-4) |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
@@ -29,8 +29,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tamma_core::ErrorCode;
 use tamma_providers::hub::{
-    BudgetSetSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec, RegisterSpec, RouteSpec,
-    TurnSpec,
+    BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec,
+    RegisterSpec, RouteSpec, TurnSpec,
 };
 use tamma_providers::registry::InstanceUpdateSpec;
 use tamma_providers::turns::{ApprovalChoice, BufferedEvent, TurnNotifier, TurnStartSpec};
@@ -269,6 +269,7 @@ fn call(
         "provider.quota.redeem" => hub.redeem(params::<RedeemSpec>(raw)?),
         "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
         "provider.routing.chain.set" => hub.set_chain(params::<ChainSetSpec>(raw)?),
+        "provider.routing.chain.remove" => hub.remove_chain(params::<ChainRemoveSpec>(raw)?),
         "provider.routing.simulate" => hub.simulate(params::<RouteSpec>(raw)?),
         "provider.routing.select" => hub.select(params::<RouteSpec>(raw)?),
         "provider.turn.run" => hub.run_turn(params::<TurnSpec>(raw)?),
