@@ -100,6 +100,13 @@ pub enum DaemonOp {
     WorkflowStatus {
         workflow_id: String,
     },
+    WorkflowResume {
+        workflow_id: String,
+        #[serde(default)]
+        force_retest: bool,
+        #[serde(default)]
+        wait: Option<bool>,
+    },
     OrcChat {
         command_id: Option<String>,
         project_id: String,
@@ -1258,6 +1265,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::WorkflowStatus { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
+        }
+        DaemonOp::WorkflowResume {
+            workflow_id,
+            force_retest,
+            wait,
+        } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            if *force_retest {
+                m.insert("force_retest".into(), json!(true));
+            }
+            put(&mut m, "wait", *wait);
+            "workflow.resume"
         }
         DaemonOp::OrcApproveStart {
             project_id,
@@ -3043,6 +3062,10 @@ mod tests {
             (
                 json!({"op":"activity_replay_state","project_id":"p","run_id":"r","seq":"1"}),
                 "activity.replay_state",
+            ),
+            (
+                json!({"op":"workflow_resume","workflow_id":"wf-1","force_retest":true,"wait":false}),
+                "workflow.resume",
             ),
             (json!({"op": "pty_list"}), "pty.list"),
             (json!({"op": "worktree_list"}), "worktree.list"),

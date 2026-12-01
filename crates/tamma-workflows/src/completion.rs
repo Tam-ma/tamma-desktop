@@ -13,10 +13,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::decision::{
     action_entry_from_catalog, emit_decision_audit, AbstractContext, ActionRef, AuditEvent,
@@ -24,12 +26,17 @@ use crate::decision::{
     DecisionRequest, JevDecider, LocalContext, NoopAuditSink, ReasonCode, ALWAYS_HUMAN,
 };
 use crate::docs::require_document;
+use crate::documents::DocumentTypeKey;
 use crate::engine::{StageDef, WorkflowRow};
 use crate::error::Result;
 use crate::events::ev;
 use crate::governance::{shipped_catalog, AutonomyPolicy};
 use crate::ports::ChatRequest;
 use crate::Workflows;
+
+/// Maximum age in seconds for a cached passing post-merge test result on the same
+/// `(revision, commands, env_fingerprint)`.
+pub(crate) const TEST_CACHE_TTL_SECS: i64 = 300;
 
 /// Canonical local DCB event recording Tamma's completion verdict.
 /// Stored locally only; omits raw source diffs and secrets, carrying check outcomes plus
@@ -509,9 +516,148 @@ fn is_read_only_definition(wf: &WorkflowRow) -> bool {
     !wf.graph.iter().any(|s| {
         matches!(
             s,
-            StageDef::Implement { .. } | StageDef::Effect { .. } | StageDef::Cloud { .. }
+            StageDef::Implement { .. }
+                | StageDef::VisualVerify { .. }
+                | StageDef::Effect { .. }
+                | StageDef::Cloud { .. }
         )
     })
+}
+
+/// Resolves the deliverable lifecycle stage for a read-only workflow.
+/// Prefers the definition's explicit `deliverable_stage` (or `wf.params["deliverable_stage"]`)
+/// over scanning backwards through `wf.graph` so a trailing summary stage cannot shadow the
+/// real deliverable.
+fn deliverable_stage_for(wf: &WorkflowRow) -> Option<(String, DocumentTypeKey)> {
+    let explicit = wf
+        .params
+        .get("deliverable_stage")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| crate::engine::definition(&wf.definition_id).and_then(|d| d.deliverable_stage));
+    if let Some(target) = explicit {
+        if let Some(found) = wf.graph.iter().find_map(|s| match s {
+            StageDef::Lifecycle { spec, .. } if spec.stage_id == target => {
+                Some((spec.stage_id.clone(), spec.document_type))
+            }
+            _ => None,
+        }) {
+            return Some(found);
+        }
+    }
+    wf.graph.iter().rev().find_map(|s| match s {
+        StageDef::Lifecycle { spec, .. } => Some((spec.stage_id.clone(), spec.document_type)),
+        _ => None,
+    })
+}
+
+fn resolve_executable(program: &str) -> Option<PathBuf> {
+    let p = Path::new(program);
+    if p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{program}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Computes a deterministic SHA-256 fingerprint of the verification environment:
+/// confirmed commands, lockfiles & toolchain pin files in `dir`, toolchain env vars, and
+/// executable metadata (resolved path, size, mtime) for each command binary.
+fn verification_env_fingerprint(dir: &Path, cmds: &[Vec<String>]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"cmds\0");
+    for argv in cmds {
+        for arg in argv {
+            h.update(arg.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(b"\x1f");
+        if let Some(program) = argv.first() {
+            if let Some(resolved) = resolve_executable(program) {
+                h.update(resolved.to_string_lossy().as_bytes());
+                if let Ok(meta) = std::fs::metadata(&resolved) {
+                    h.update(meta.len().to_le_bytes());
+                    if let Ok(mtime) = meta.modified() {
+                        if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+                            h.update(dur.as_secs().to_le_bytes());
+                            h.update(dur.subsec_nanos().to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        h.update(b"\x1e");
+    }
+    h.update(b"files\0");
+    for rel in [
+        "Cargo.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        ".nvmrc",
+        ".node-version",
+        ".tool-versions",
+    ] {
+        h.update(rel.as_bytes());
+        h.update(b"\0");
+        if let Ok(bytes) = std::fs::read(dir.join(rel)) {
+            h.update(b"1");
+            h.update(Sha256::digest(&bytes));
+        } else {
+            h.update(b"0");
+        }
+    }
+    h.update(b"env\0");
+    for key in [
+        "PATH",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_HOME",
+        "NODE_ENV",
+        "NVM_DIR",
+    ] {
+        h.update(key.as_bytes());
+        h.update(b"=");
+        if let Ok(val) = std::env::var(key) {
+            h.update(val.as_bytes());
+        }
+        h.update(b"\0");
+    }
+    hex::encode(h.finalize())
+}
+
+/// True iff `cached_at` and `now` are valid RFC 3339 timestamps and `0 <= now - cached_at < TTL`.
+fn cache_is_fresh(cached_at: Option<&str>, now: &str) -> bool {
+    let Some(cached_at) = cached_at else {
+        return false;
+    };
+    let Ok(then) =
+        time::OffsetDateTime::parse(cached_at, &time::format_description::well_known::Rfc3339)
+    else {
+        return false;
+    };
+    let Ok(curr) = time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
+    else {
+        return false;
+    };
+    let age = (curr - then).whole_seconds();
+    (0..TEST_CACHE_TTL_SECS).contains(&age)
 }
 
 fn planned_verification_commands(
@@ -564,10 +710,14 @@ impl Workflows {
         })
     }
 
-    /// A standalone Tamma AI directive run has no project-bound plan, review, or merge receipt.
-    /// Route its completion verdict through [`DecisionModule`] (`DecisionKind::Completion`) and
-    /// keep its protocol status separate from the local completion verdict.
-    pub fn standalone_completion(&self, run_id: &str, status: &str) -> Result<Value> {
+    /// Records a local `not_finished` completion verdict through [`DecisionModule`]
+    /// (`DecisionKind::Completion`) for a standalone Tamma AI run that did not complete.
+    /// Completed standalone runs have no project workflow or landed git artifact and return
+    /// `Ok(None)` so they are never falsely stamped `not_finished`.
+    pub fn standalone_completion(&self, run_id: &str, status: &str) -> Result<Option<Value>> {
+        if status == "completed" {
+            return Ok(None);
+        }
         let id = format!("brain-{run_id}");
         let now = self.now();
         self.tx(|conn| {
@@ -580,17 +730,12 @@ impl Workflows {
                 )
                 .optional()?
             {
-                return Ok(serde_json::from_str(&raw)?);
+                return Ok(Some(serde_json::from_str(&raw)?));
             }
-            let terminal = status == "completed";
             let checks = vec![
                 Check::new(
                     "end_state",
-                    if terminal {
-                        Ok(())
-                    } else {
-                        Err(format!("Remote execution ended with status {status}."))
-                    },
+                    Err(format!("Remote execution ended with status {status}.")),
                 ),
                 Check::new(
                     "tasks",
@@ -610,11 +755,7 @@ impl Workflows {
                 ),
                 Check::new(
                     "nothing_waiting",
-                    if terminal {
-                        Ok(())
-                    } else {
-                        Err("Outstanding decisions have not been verified.".into())
-                    },
+                    Err("Outstanding decisions have not been verified.".into()),
                 ),
                 Check::new(
                     "ask_completed",
@@ -653,7 +794,7 @@ impl Workflows {
                 Some(&tamma),
             );
             ev(EVENT, value.clone()).tag("workflowId", &id).emit(conn)?;
-            Ok(value)
+            Ok(Some(value))
         })
     }
 
@@ -675,8 +816,9 @@ impl Workflows {
     }
 
     /// Re-runs confirmed test & lint commands in `dir`, checking cleanliness before and after
-    /// each command via `clean`. Reuses a cached passing result for the same `(revision, commands)`
-    /// unless a prior run failed or the commit changed.
+    /// each command via `clean`. Reuses a cached passing result only when the revision,
+    /// commands, and environment fingerprint (lockfiles, toolchain env, binary metadata) all
+    /// match and the cache entry is within [`TEST_CACHE_TTL_SECS`].
     fn run_verified_commands(
         &self,
         wf: &WorkflowRow,
@@ -690,12 +832,16 @@ impl Workflows {
             Ok(c) => c,
             Err(e) => return (Err(e), None),
         };
+        let env_fingerprint = verification_env_fingerprint(dir, &cmds);
+        let now = self.now();
         if let Some(cached) = wf.outputs.get("completion_test_cache") {
             let cached_cmds: Option<Vec<Vec<String>>> =
                 serde_json::from_value(cached["commands"].clone()).ok();
             if cached["revision"].as_str() == Some(revision)
                 && cached["passed"] == true
                 && cached_cmds.as_deref() == Some(cmds.as_slice())
+                && cached["env_fingerprint"].as_str() == Some(env_fingerprint.as_str())
+                && cache_is_fresh(cached["cached_at"].as_str(), &now)
             {
                 if let Some(results) = cached["results"].as_array() {
                     tests_out.extend(results.iter().cloned());
@@ -725,6 +871,8 @@ impl Workflows {
         let cache = json!({
             "revision": revision,
             "commands": cmds,
+            "env_fingerprint": env_fingerprint,
+            "cached_at": self.now(),
             "results": tests_out,
             "passed": passed,
         });
@@ -837,13 +985,15 @@ impl Workflows {
                                 })?
                         }
                     } else {
+                        let remote_ref = format!("refs/remotes/origin/{base_label}");
+                        let refspec = format!("refs/heads/{base_label}:{remote_ref}");
                         let _ = git
                             .cmd(repo)
-                            .args(["fetch", "--no-tags", "origin", base_label])
+                            .args(["fetch", "--no-tags", "origin", &refspec])
                             .run();
                         let fetched = git
                             .cmd(repo)
-                            .args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"])
+                            .args(["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")])
                             .run()
                             .ok()
                             .map(|v| v.text())
@@ -1024,10 +1174,7 @@ impl Workflows {
     /// any remote fast-decision evaluation outside SQLite.
     pub(crate) fn completion(&self, wf: &WorkflowRow) -> Result<CompletionAssessment> {
         let read_only = is_read_only_definition(wf);
-        let final_deliverable_stage = wf.graph.iter().rev().find_map(|s| match s {
-            StageDef::Lifecycle { spec, .. } => Some((spec.stage_id.clone(), spec.document_type)),
-            _ => None,
-        });
+        let final_deliverable_stage = deliverable_stage_for(wf);
         let (sources, plan, deliverable, history, waiting, active) = self.read(|conn| {
             let sources = user_sources(conn, wf)?;
             let plan = wf
@@ -1577,5 +1724,84 @@ mod tests {
         assert_eq!(result["missing_items"], json!(["validate perPage"]));
         assert_eq!(result["next_step"]["action"], "continue");
         assert_eq!(result["next_step"]["label"], "Continue");
+    }
+
+    #[test]
+    fn env_fingerprint_changes_when_lockfile_or_commands_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmds_a = vec![vec!["cargo".to_owned(), "test".to_owned()]];
+        let cmds_b = vec![vec![
+            "cargo".to_owned(),
+            "test".to_owned(),
+            "--all".to_owned(),
+        ]];
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 1\n").unwrap();
+        let fp1 = verification_env_fingerprint(dir.path(), &cmds_a);
+        let fp2 = verification_env_fingerprint(dir.path(), &cmds_a);
+        assert_eq!(fp1, fp2);
+
+        // Changing a lockfile invalidates the fingerprint.
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 2\n").unwrap();
+        let fp3 = verification_env_fingerprint(dir.path(), &cmds_a);
+        assert_ne!(fp1, fp3);
+
+        // Changing the command list invalidates the fingerprint.
+        let fp4 = verification_env_fingerprint(dir.path(), &cmds_b);
+        assert_ne!(fp3, fp4);
+    }
+
+    #[test]
+    fn cache_is_fresh_enforces_ttl_and_rejects_expired_or_invalid_timestamps() {
+        let now = "2026-06-01T12:05:00.000Z";
+        assert!(cache_is_fresh(Some("2026-06-01T12:00:01.000Z"), now));
+        assert!(cache_is_fresh(Some("2026-06-01T12:05:00.000Z"), now));
+        assert!(!cache_is_fresh(Some("2026-06-01T12:00:00.000Z"), now));
+        assert!(!cache_is_fresh(Some("2026-06-01T12:05:01.000Z"), now));
+        assert!(!cache_is_fresh(Some("not-a-timestamp"), now));
+        assert!(!cache_is_fresh(None, now));
+    }
+
+    #[test]
+    fn deliverable_stage_for_prefers_explicit_deliverable_over_trailing_stage() {
+        let mut def = crate::engine::definition("adl.plan").unwrap();
+        // Append an extra trailing lifecycle stage after `plan`.
+        def.stages.push(StageDef::Lifecycle {
+            spec: Box::new(crate::lifecycle::StageSpec {
+                stage_id: "summary".into(),
+                document_type: DocumentTypeKey::Findings,
+                role: "researcher".into(),
+                action: "summarize".into(),
+                brief: "Write a short summary.".into(),
+                input_stages: vec!["plan".into()],
+                reviewers: 0,
+                subject: None,
+                refs: Default::default(),
+            }),
+            review_of: None,
+        });
+        let wf = WorkflowRow {
+            workflow_id: "wf-plan-1".into(),
+            definition_id: "adl.plan".into(),
+            definition_version: 1,
+            issue_id: "issue-1".into(),
+            project_id: "shop".into(),
+            correlation_id: "corr-1".into(),
+            status: "running".into(),
+            stage_index: def.stages.len(),
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: def.stages,
+            accepted: Default::default(),
+            outputs: Default::default(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-06-01T12:00:00.000Z".into(),
+            updated_at: "2026-06-01T12:00:00.000Z".into(),
+        };
+        assert_eq!(
+            deliverable_stage_for(&wf),
+            Some(("plan".to_owned(), DocumentTypeKey::Plan))
+        );
     }
 }

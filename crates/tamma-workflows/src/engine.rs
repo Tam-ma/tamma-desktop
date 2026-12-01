@@ -186,6 +186,10 @@ pub struct WorkflowDefinition {
     pub title: String,
     pub description: String,
     pub stages: Vec<StageDef>,
+    /// For read-only definitions, the explicit lifecycle stage whose accepted document is the
+    /// deliverable verified by Tamma's completion check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable_stage: Option<String>,
 }
 
 fn lc(
@@ -288,6 +292,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
                 StageDef::Effect { stage_id: "pr".into(), action_key: "effect:forge.pr.create".into() },
                 StageDef::Effect { stage_id: "merge".into(), action_key: "effect:forge.pr.merge".into() },
             ],
+            deliverable_stage: None,
         },
         WorkflowDefinition {
             id: "adl.plan".into(),
@@ -295,6 +300,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             title: "Research and plan".into(),
             description: "Research → ambiguity → reviewed plan (read-only).".into(),
             stages: vec![research, ambiguity, plan],
+            deliverable_stage: Some("plan".into()),
         },
         WorkflowDefinition {
             id: "adl.triage".into(),
@@ -302,6 +308,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             title: "Triage an issue".into(),
             description: "Classify and route one issue (read-only).".into(),
             stages: vec![lc("triage", K::TriageDecision, "triager", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
+            deliverable_stage: Some("triage".into()),
         },
     ]
 }
@@ -318,6 +325,7 @@ pub fn definition(id: &str) -> Option<WorkflowDefinition> {
             stages: vec![StageDef::Cloud {
                 playbook: playbook.into(),
             }],
+            deliverable_stage: None,
         });
     }
     catalog().into_iter().find(|d| d.id == id)
@@ -1879,6 +1887,14 @@ impl Workflows {
                     return Ok(Some(cur.status));
                 }
                 if crate::completion::user_sources(tx, wf)? != assessment.sources {
+                    // Persist verified base test results before re-running Tamma's item check so
+                    // mid-check chat messages do not force a redundant full suite re-run.
+                    if let Some(cache) = &assessment.test_cache {
+                        tx.execute(
+                            "UPDATE workflows SET outputs = json_set(outputs, '$.completion_test_cache', json(?2)) WHERE workflow_id = ?1",
+                            params![wf.workflow_id, cache.to_string()],
+                        )?;
+                    }
                     return Ok(None);
                 }
                 let _check = crate::completion::commit_decision(tx, wf, assessment, &now)?;
@@ -2109,6 +2125,10 @@ impl Workflows {
                     let mut outputs = cur.outputs.clone();
                     if let Some(o) = output.clone() {
                         outputs.insert(stage.id().to_owned(), o);
+                    }
+                    if stage.id() == "merge" {
+                        // Always re-run post-merge tests after a merge commits.
+                        outputs.remove("completion_test_cache");
                     }
                     tx.execute(
                         "UPDATE workflows SET stage_index = stage_index + 1, accepted = ?2, outputs = ?3, updated_at = ?4 WHERE workflow_id = ?1",
@@ -2508,6 +2528,9 @@ impl Workflows {
             let wf = load_workflow(tx, workflow_id)?;
             let mut outputs = wf.outputs.clone();
             outputs.insert(stage_id.to_owned(), state.clone());
+            if stage_id == "merge" {
+                outputs.remove("completion_test_cache");
+            }
             tx.execute(
                 "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
                 params![workflow_id, serde_json::to_string(&outputs)?, now],

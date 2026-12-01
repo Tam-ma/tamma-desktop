@@ -484,7 +484,21 @@ fn jev_only_sees_abstract_inputs_and_can_only_tighten_completion() {
 fn standalone_tamma_ai_run_records_completion_check_and_decision_audit() {
     let h = Harness::new();
     let wf = h.open();
-    let check = wf.standalone_completion("run-remote-1", "failed").unwrap();
+    // N-D: completed standalone runs must return None and emit no bogus `not_finished` verdict.
+    assert_eq!(
+        wf.standalone_completion("run-completed-1", "completed")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        wf.recorded_brain_completion("run-completed-1").unwrap(),
+        None
+    );
+
+    let check = wf
+        .standalone_completion("run-remote-1", "failed")
+        .unwrap()
+        .expect("failed standalone run should record a completion check");
     assert_eq!(check["workflow_id"], "brain-run-remote-1");
     assert_eq!(check["verdict"], "not_finished");
     assert!(check["audit_id"].as_str().is_some());
@@ -1020,6 +1034,209 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
         h.runner.calls().len(),
         calls_after_first + 1,
         "force_retest must re-run verification commands"
+    );
+
+    // S6: advancing the clock past the 5-minute TTL expires the cached pass even without
+    // `force_retest: true`.
+    h.runner.outcomes(&[true]);
+    h.clock.advance(301_000);
+    let s4 = wf
+        .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
+        .unwrap();
+    assert_eq!(s4["status"], "completed", "{s4}");
+    assert_eq!(
+        h.runner.calls().len(),
+        calls_after_first + 2,
+        "expired cache must re-run verification commands"
+    );
+}
+
+#[derive(Debug)]
+struct MutatingOnceChat {
+    wf: Mutex<std::sync::Weak<Workflows>>,
+    calls: Mutex<usize>,
+}
+
+impl ChatModel for MutatingOnceChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let mut count = self.calls.lock().unwrap();
+        *count += 1;
+        if *count == 1 {
+            // Simulate a mid-check user message arriving while Tamma is checking completion.
+            if let Some(wf) = self.wf.lock().unwrap().upgrade() {
+                wf.record_turn_input(&req.message_id, "mid-check-1", "Also log metrics")
+                    .unwrap();
+            }
+        }
+        CompletionChat::all_done().reply(req)
+    }
+}
+
+#[test]
+fn drive_loop_persists_test_cache_when_sources_change_mid_completion() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(MutatingOnceChat {
+        wf: Mutex::new(std::sync::Weak::new()),
+        calls: Mutex::new(0),
+    });
+    let wf = Arc::new(open_with_local_forge(&h, None, Some(chat.clone())));
+    *chat.wf.lock().unwrap() = Arc::downgrade(&wf);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // Only 3 runner outcomes (Red, Green, 1 post-merge run) — a redundant 2nd post-merge run
+    // would either fail or bump the runner call count above 3.
+    h.runner.outcomes(&[false, true, true]);
+
+    let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(
+        status["completion_check"]["verdict"], "all_done",
+        "{status}"
+    );
+    assert_eq!(
+        *chat.calls.lock().unwrap(),
+        2,
+        "drive_step must re-run Tamma after sources changed mid-check"
+    );
+    assert_eq!(
+        h.runner.calls().len(),
+        3,
+        "test cache persisted on sources change must avoid a redundant suite re-run"
+    );
+}
+
+#[derive(Debug)]
+struct BareOriginPrMergeForge {
+    bare: std::path::PathBuf,
+}
+
+impl Forge for BareOriginPrMergeForge {
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        let repo = req.repo_path.as_deref().unwrap();
+        let head = req.head.as_deref().unwrap();
+        let base = req
+            .base_branch
+            .as_deref()
+            .unwrap_or("refs/heads/main")
+            .trim_start_matches("refs/heads/");
+        match req.action_key.as_str() {
+            "effect:git.push" => {
+                git(
+                    repo,
+                    &["push", "origin", &format!("{head}:refs/heads/pr-branch")],
+                );
+                Ok(json!({"mode": "github", "head": head}))
+            }
+            "effect:forge.pr.create" => Ok(json!({
+                "mode": "github",
+                "pr": {
+                    "number": 9,
+                    "state": "open",
+                    "merged": false,
+                    "head_sha": head,
+                    "base_ref": base,
+                }
+            })),
+            "effect:forge.pr.merge" => {
+                // Land a real merge commit on `origin`'s `refs/heads/main`, omit `merge_sha`
+                // from the receipt, and leave a stale/unrelated `FETCH_HEAD` in `repo`.
+                let base_oid = git(&self.bare, &["rev-parse", &format!("refs/heads/{base}")]);
+                let tree = git(&self.bare, &["rev-parse", &format!("{head}^{{tree}}")]);
+                let merge_oid = git(
+                    &self.bare,
+                    &[
+                        "-c",
+                        "user.name=GitHub",
+                        "-c",
+                        "user.email=merge@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit-tree",
+                        &tree,
+                        "-p",
+                        &base_oid,
+                        "-p",
+                        head,
+                        "-m",
+                        "Merge pull request #9",
+                    ],
+                );
+                git(
+                    &self.bare,
+                    &["update-ref", &format!("refs/heads/{base}"), &merge_oid],
+                );
+                // Corrupt `FETCH_HEAD` with an unrelated commit so reading `FETCH_HEAD` would fail.
+                std::fs::write(
+                    repo.join(".git/FETCH_HEAD"),
+                    format!("{base_oid}\t\tbranch 'unrelated' of origin\n"),
+                )
+                .unwrap();
+                Ok(json!({
+                    "mode": "github",
+                    "merged": true,
+                    "base": base,
+                    "head": head,
+                    "pr": {
+                        "number": 9,
+                        "state": "merged",
+                        "merged": true,
+                        "head_sha": head,
+                        "base_ref": base,
+                    }
+                }))
+            }
+            other => Err(PortError::fatal(format!("unexpected action {other}"))),
+        }
+    }
+}
+
+#[test]
+fn pr_mode_without_merge_sha_reads_remote_tracking_ref_not_fetch_head() {
+    let (h, repo) = Harness::new().with_git();
+    let bare = h.tmp.path().join("origin.git");
+    git(&repo, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(BareOriginPrMergeForge { bare: bare.clone() });
+    cfg.ports.chat = Arc::new(CompletionChat {
+        landing_goal: "pr_merge".into(),
+        missing_item: None,
+        fail_task_index: None,
+    });
+    let events = h.events.clone();
+    let wf = Workflows::open(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+
+    let status = start_local_adl(&wf, &repo, "shop", "Merge PR #9.");
+    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(
+        status["completion_check"]["verdict"], "all_done",
+        "{status}"
+    );
+    let remote_main = git(&bare, &["rev-parse", "refs/heads/main"]);
+    let tracked_main = git(&repo, &["rev-parse", "refs/remotes/origin/main"]);
+    assert_eq!(tracked_main, remote_main);
+    assert_eq!(
+        status["outputs"]["completion_test_cache"]["revision"],
+        remote_main
     );
 }
 
