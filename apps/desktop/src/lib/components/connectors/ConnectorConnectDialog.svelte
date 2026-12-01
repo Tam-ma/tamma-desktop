@@ -369,7 +369,7 @@
                 <div class="rounded-lg border border-line bg-surface-2 p-3" data-testid="gh-cli-confirm">
                   <p class="font-medium text-fg">Read your GitHub CLI sign-in?</p>
                   <p class="mt-1 text-muted">
-                    Tamma will read your current GitHub CLI token once and save it in a local file in Tamma’s credential folder. On Windows, the file inherits the folder’s access permissions. On macOS and Linux, only your user account has file permissions. It is never shown or logged.
+                    Tamma will read your current GitHub CLI token once and save it in a local file in Tamma’s credential folder. Tamma restricts file access to the owner using Windows access controls or macOS and Linux file permissions. It is never shown or logged.
                   </p>
                   <div class="mt-2.5 flex items-center gap-2">
                     <button

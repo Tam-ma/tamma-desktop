@@ -399,8 +399,8 @@ describe("In-app connectors setup & CLI installer", () => {
     await userEvent.click(await within(sheet).findByRole("button", { name: /Use your GitHub CLI sign-in/i }));
 
     const confirmPrompt = await within(sheet).findByTestId("gh-cli-confirm");
-    expect(confirmPrompt.textContent).not.toMatch(/owner-only|\bencrypted\b/i);
-    expect(confirmPrompt).toHaveTextContent(/On Windows, the file inherits the folder.s access permissions/i);
+    expect(confirmPrompt.textContent).not.toMatch(/\bencrypted\b/i);
+    expect(confirmPrompt).toHaveTextContent(/restricts file access to the owner using Windows access controls/i);
   });
 
   it("keeps the dialog open while binding even when Escape is pressed", async () => {

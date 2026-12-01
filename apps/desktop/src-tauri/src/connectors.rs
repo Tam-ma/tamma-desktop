@@ -78,10 +78,15 @@ pub fn run_command_with_timeout(
 
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.inner().try_wait() {
-            Ok(Some(status)) if stdout_handle.is_finished() && stderr_handle.is_finished() => {
-                break status
-            }
+        // Retain the leader until the readers finish so its PID cannot be reused
+        // as an unrelated process-group ID while a descendant holds a pipe.
+        let status = if stdout_handle.is_finished() && stderr_handle.is_finished() {
+            child.inner().try_wait()
+        } else {
+            Ok(None)
+        };
+        match status {
+            Ok(Some(status)) => break status,
             Ok(_) if Instant::now() < deadline => {
                 std::thread::sleep(
                     deadline

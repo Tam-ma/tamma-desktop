@@ -798,7 +798,7 @@ mod tests {
         let rest_dump = format!("{:?} {}", rest_err.data, rest_err.message);
         assert!(
             !rest_dump.contains(secret_prefix),
-            "REST error leaked truncated secret prefix: {rest_dump}"
+            "REST error leaked a credential prefix"
         );
 
         // 2) 200 GraphQL error array path.
@@ -826,7 +826,7 @@ mod tests {
         let gql_dump = gql_resp.errors.join("\n");
         assert!(
             !gql_dump.contains(secret_prefix),
-            "GraphQL error leaked truncated secret prefix: {gql_dump}"
+            "GraphQL error leaked a credential prefix"
         );
     }
 }

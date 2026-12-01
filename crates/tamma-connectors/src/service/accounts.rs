@@ -674,8 +674,21 @@ impl Connectors {
                 ));
             }
         }
+        if account.status == "removed" {
+            return Ok(
+                json!({"removed": true, "account_id": account.account_id, "quarantined_mutations": 0}),
+            );
+        }
+        let stale = || {
+            ConnectorError::conflict(codes::STALE_GENERATION, "account changed during disconnect")
+        };
         self.tx(|tx| {
-            tx.execute("UPDATE connector_accounts SET status = 'removing', auth_status = 'disconnected', vault_ref = NULL WHERE account_id = ?1 AND status != 'removed'", [&account.account_id])?;
+            let updated = tx.execute(
+                "UPDATE connector_accounts SET status = 'removing', auth_status = 'disconnected', vault_ref = NULL
+                 WHERE account_id = ?1 AND generation = ?2 AND status IN ('active', 'removing')",
+                params![account.account_id, account.generation],
+            )?;
+            if updated != 1 { return Err(stale()); }
             Ok(())
         })?;
         if let Err(e) = self.vault.prune(&account.account_id, None) {
@@ -688,12 +701,12 @@ impl Connectors {
         }
         let now = tamma_core::now_rfc3339();
         let quarantined = self.tx(|tx| {
-            tx.execute(
-                "UPDATE connector_accounts SET status = 'removed', auth_status = 'disconnected',
-                    vault_ref = NULL, generation = generation + 1, updated_at = ?2
-                 WHERE account_id = ?1",
-                params![account.account_id, now],
+            let updated = tx.execute(
+                "UPDATE connector_accounts SET status = 'removed', generation = generation + 1, updated_at = ?2
+                 WHERE account_id = ?1 AND generation = ?3 AND status = 'removing'",
+                params![account.account_id, now, account.generation],
             )?;
+            if updated != 1 { return Err(stale()); }
             tx.execute("DELETE FROM project_bindings WHERE account_id = ?1", [&account.account_id])?;
             let q = tx.execute(
                 "UPDATE outbox_mutations SET state = 'quarantined', updated_at = ?2

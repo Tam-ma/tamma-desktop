@@ -139,6 +139,8 @@ impl SecretVault for FileVault {
                 opts.mode(0o600);
             }
             let mut f = opts.open(&tmp)?;
+            #[cfg(windows)]
+            windows_acl::restrict(&tmp, false)?;
             f.write_all(secret.expose().as_bytes())?;
             f.sync_all()?;
         }
@@ -311,9 +313,13 @@ fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows_acl;
+
+#[cfg(windows)]
 fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)
+    std::fs::create_dir_all(path)?;
+    windows_acl::restrict(path, true)
 }
 
 #[cfg(test)]

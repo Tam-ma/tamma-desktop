@@ -148,18 +148,9 @@ fn every_connector_event_appends_to_a_real_store() {
     let mut seen = BTreeSet::new();
     for e in &events {
         seen.insert(e.event_type.clone());
-        assert!(
-            !has_null(&e.payload),
-            "{} carries a null: {}",
-            e.event_type,
-            e.payload
-        );
+        assert!(!has_null(&e.payload), "{} carries a null", e.event_type);
         let raw = serde_json::to_string(&e.payload).unwrap();
-        assert!(
-            !raw.contains(&base),
-            "{} leaks a local path: {raw}",
-            e.event_type
-        );
+        assert!(!raw.contains(&base), "{} leaks a local path", e.event_type);
         for secret in [GH_TOKEN_A, GH_TOKEN_B, LINEAR_TOKEN, JIRA_TOKEN] {
             assert!(!raw.contains(secret), "{} leaks a secret", e.event_type);
             assert!(!e.tags.iter().any(|(_, v)| v.contains(secret)));
@@ -167,7 +158,7 @@ fn every_connector_event_appends_to_a_real_store() {
         if let Some(s) = e.payload.get("status") {
             assert!(
                 s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64),
-                "{} status {s}",
+                "{} has an invalid status",
                 e.event_type
             );
         }
@@ -180,7 +171,7 @@ fn every_connector_event_appends_to_a_real_store() {
         }
         let out = store
             .append(store_request(e).unwrap())
-            .unwrap_or_else(|err| panic!("{} rejected: {err}", e.event_type));
+            .unwrap_or_else(|_| panic!("{} rejected", e.event_type));
         assert!(!out.replayed && !out.is_conflict(), "{}", e.event_type);
         let again = store.append(store_request(e).unwrap()).unwrap();
         assert!(again.replayed, "{} redelivery must replay", e.event_type);
@@ -241,7 +232,7 @@ fn every_connector_event_appends_to_a_real_store() {
         }
         for k in ["milestoneId", "projectId", "assignee"] {
             if let Some(v) = p.get(k) {
-                assert!(v.is_string(), "{k} must be a string when present: {p}");
+                assert!(v.is_string(), "{k} must be a string when present");
             }
         }
     }
@@ -375,8 +366,7 @@ fn bind_rejects_identity_echoing_submitted_secret() {
     );
     assert!(
         !err.message.contains(echoed),
-        "error message leaked secret: {}",
-        err.message
+        "error message leaked a credential"
     );
     // Secret must never be persisted to SQLite or emitted in events.
     assert!(
