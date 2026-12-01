@@ -3022,10 +3022,22 @@ mod tests {
                 "orc.steer_mirror",
             ),
             (json!({"op":"provider_turn_list"}), "provider.turn.list"),
-            (json!({"op":"activity_list","project_id":"p"}), "activity.list"),
-            (json!({"op":"activity_updates","project_id":"p","after_seq":"0"}), "activity.updates"),
-            (json!({"op":"activity_replay","project_id":"p","run_id":"r"}), "activity.replay"),
-            (json!({"op":"activity_replay_state","run_id":"r","seq":"1"}), "activity.replay_state"),
+            (
+                json!({"op":"activity_list","project_id":"p"}),
+                "activity.list",
+            ),
+            (
+                json!({"op":"activity_updates","project_id":"p","after_seq":"0"}),
+                "activity.updates",
+            ),
+            (
+                json!({"op":"activity_replay","project_id":"p","run_id":"r"}),
+                "activity.replay",
+            ),
+            (
+                json!({"op":"activity_replay_state","run_id":"r","seq":"1"}),
+                "activity.replay_state",
+            ),
             (json!({"op": "pty_list"}), "pty.list"),
             (json!({"op": "worktree_list"}), "worktree.list"),
             (
