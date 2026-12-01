@@ -12,7 +12,7 @@
 //! `cnf.jkt` (the device key thumbprint); each one is added to the shared
 //! [`SeatLedger`] so a [`crate::mock::MockBrain`] built on the same ledger accepts it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +41,8 @@ pub struct MockAuthOptions {
     pub brain_url: Option<String>,
     /// Replaces the verification link (to exercise client-side validation).
     pub verification_uri_override: Option<String>,
+    /// Optional account email returned with an approval (and embedded in the seat claims).
+    pub email: Option<String>,
 }
 
 impl Default for MockAuthOptions {
@@ -53,6 +55,7 @@ impl Default for MockAuthOptions {
             expires_in: 600,
             brain_url: None,
             verification_uri_override: None,
+            email: None,
         }
     }
 }
@@ -71,6 +74,7 @@ struct PendingLogin {
     device_id: String,
     thumb: String,
     decision: Decision,
+    deny_reason: Option<String>,
     slow_down: bool,
     redeemed: bool,
 }
@@ -87,6 +91,8 @@ struct AuthState {
     seen: Vec<Seen>,
     logins: HashMap<String, PendingLogin>,
     order: Vec<String>,
+    device_ids: Vec<String>,
+    revoked_devices: HashSet<String>,
     refresh: HashMap<String, RefreshEntry>,
     minted_seats: Vec<String>,
     minted_refresh: Vec<String>,
@@ -182,6 +188,38 @@ impl MockAuthServer {
     /// The user denies the most recent sign-in.
     pub fn deny_latest(&self) -> bool {
         self.decide_latest(Decision::Denied)
+    }
+
+    /// Denies the most recent sign-in with an explicit `reason` (e.g. `user_denied`,
+    /// `device_revoked`, `device_key_conflict`).
+    pub fn deny_latest_with_reason(&self, reason: &str) -> bool {
+        self.with(|s| {
+            let Some(code) = s.order.last().cloned() else {
+                return false;
+            };
+            match s.logins.get_mut(&code) {
+                Some(l) if l.decision == Decision::Pending => {
+                    l.decision = Decision::Denied;
+                    l.deny_reason = Some(reason.to_owned());
+                    true
+                }
+                _ => false,
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    /// Tombstones `device_id` server-side so any subsequent poll for it returns
+    /// `{"status": "denied", "reason": "device_revoked"}` even if approved in the browser.
+    pub fn tombstone_device(&self, device_id: &str) {
+        self.with(|s| {
+            s.revoked_devices.insert(device_id.to_owned());
+        });
+    }
+
+    /// Every `device_id` received by `device/start`, oldest first.
+    pub fn started_device_ids(&self) -> Vec<String> {
+        self.with(|s| s.device_ids.clone()).unwrap_or_default()
     }
 
     /// The most recent sign-in expires server-side.
@@ -305,12 +343,15 @@ fn random_hex() -> String {
 fn mint(ctx: &Ctx, st: &mut AuthState, device_id: &str, thumb: &str) -> (String, String, Value) {
     let opts = ctx.opts.lock().map(|o| o.clone()).unwrap_or_default();
     st.counter += 1;
-    let claims = json!({
+    let mut claims = json!({
         "seat_tier": opts.seat_tier,
         "cnf": {"jkt": thumb},
         "sub": device_id,
         "n": st.counter,
     });
+    if let Some(email) = &opts.email {
+        claims["email"] = json!(email);
+    }
     let seat = ["h.", &b64e(claims.to_string().as_bytes()), ".s"].concat();
     let rot = ["rt-", &random_hex()].concat();
     st.minted_seats.push(seat.clone());
@@ -324,12 +365,15 @@ fn mint(ctx: &Ctx, st: &mut AuthState, device_id: &str, thumb: &str) -> (String,
         },
     );
     ctx.ledger.allow(&seat);
-    let meta = json!({
+    let mut meta = json!({
         "expires_at_ms": now_ms() + opts.seat_lifetime_ms,
         "seat_tier": opts.seat_tier,
         "tamma_ai_enabled": opts.tamma_ai_enabled,
         "brain_url": opts.brain_url,
     });
+    if let Some(email) = &opts.email {
+        meta["email"] = json!(email);
+    }
     (seat, rot, meta)
 }
 
@@ -363,6 +407,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             let hex = random_hex().to_ascii_uppercase();
             let user_code = format!("{}-{}", &hex[..4], &hex[4..8]);
             st.labels.push(body["label"].as_str().map(str::to_owned));
+            st.device_ids.push(device_id.clone());
             st.logins.insert(
                 code.clone(),
                 PendingLogin {
@@ -370,6 +415,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                     device_id,
                     thumb,
                     decision: Decision::Pending,
+                    deny_reason: None,
                     slow_down: false,
                     redeemed: false,
                 },
@@ -398,7 +444,8 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         auth_paths::DEVICE_POLL => {
             let code = field(&body, "device_code").to_owned();
             let interval = ctx.opts.lock().map(|o| o.interval).unwrap_or(1);
-            let decision = match st.logins.get_mut(&code) {
+            let device_revoked = st.revoked_devices.contains(&device_id);
+            let (decision, deny_reason) = match st.logins.get_mut(&code) {
                 Some(l) if l.device_id == device_id && l.thumb == thumb => {
                     if l.slow_down {
                         l.slow_down = false;
@@ -408,19 +455,25 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                         );
                     }
                     if l.decision == Decision::Approved && l.redeemed {
-                        Decision::Expired
+                        (Decision::Expired, None)
+                    } else if l.decision == Decision::Approved && device_revoked {
+                        l.redeemed = true;
+                        (Decision::Denied, Some("device_revoked".to_owned()))
                     } else {
                         if l.decision == Decision::Approved {
                             l.redeemed = true;
                         }
-                        l.decision
+                        (l.decision, l.deny_reason.clone())
                     }
                 }
                 _ => return fail(400, "INVALID_GRANT"),
             };
             match decision {
                 Decision::Pending => (200, json!({"status": "pending"})),
-                Decision::Denied => (200, json!({"status": "denied"})),
+                Decision::Denied => match deny_reason {
+                    Some(reason) => (200, json!({"status": "denied", "reason": reason})),
+                    None => (200, json!({"status": "denied"})),
+                },
                 Decision::Expired => (200, json!({"status": "expired"})),
                 Decision::Approved => {
                     let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb);
@@ -470,6 +523,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             };
             if revoked {
                 st.revoked += 1;
+                st.revoked_devices.insert(device_id);
             }
             (200, json!({"revoked": revoked}))
         }

@@ -20,6 +20,8 @@ export interface BrainLogin {
   verificationUriComplete: string | null;
   expiresAtMs: number | null;
   detail: string | null;
+  reason: string | null;
+  email: string | null;
   seatTier: SeatTier | null;
   tammaAiEnabled: boolean;
   deviceRegistered: boolean;
@@ -36,6 +38,7 @@ export interface BrainStatus {
   thumbprint: string;
   registered: boolean;
   signedIn: boolean;
+  email?: string | null;
   seatTier: SeatTier;
   /** Whether the signed-in seat includes Tamma AI. */
   entitled: boolean;
@@ -155,6 +158,8 @@ export function normalizeBrainLogin(v: unknown): BrainLogin | null {
   const status = s(o["status"]);
   if (!loginId || !LOGIN_STATES.has(status)) return null;
   const code = sOrNull(o["user_code"]);
+  const reason = sOrNull(o["reason"]);
+  const email = sOrNull(o["email"]);
   return {
     loginId,
     status: status as BrainLoginState,
@@ -163,16 +168,63 @@ export function normalizeBrainLogin(v: unknown): BrainLogin | null {
     verificationUriComplete: safeLink(o["verification_uri_complete"]),
     expiresAtMs: nOrNull(o["expires_at_ms"]),
     detail: sOrNull(o["detail"]),
+    reason: reason ? reason.trim().toLowerCase() : null,
+    email: email && email.includes("@") && email.length <= 254 ? email.trim() : null,
     seatTier: tierOf(o["seat_tier"]),
     tammaAiEnabled: b(o["tamma_ai_enabled"]),
     deviceRegistered: b(o["device_registered"]),
   };
 }
 
+export function isReconnectingReason(reason: string | null | undefined): boolean {
+  return reason === "device_revoked" || reason === "device_key_conflict";
+}
+
+export type DenialMessageKey =
+  | "tammaAi.signIn.denied"
+  | "tammaAi.signIn.denied.user"
+  | "tammaAi.signIn.denied.deviceRevoked"
+  | "tammaAi.signIn.denied.deviceKeyConflict"
+  | "tammaAi.signIn.denied.deviceLimit"
+  | "tammaAi.signIn.denied.accountUnavailable"
+  | "tammaAi.signIn.expired";
+
+/** Maps a portal denial `reason` to a plain message key. Only explicit user denials report "declined in the browser". */
+export function denialMessageKey(reason: string | null | undefined): DenialMessageKey {
+  switch (reason?.trim().toLowerCase()) {
+    case "user_denied":
+    case "access_denied":
+    case "denied_by_user":
+    case "user_declined":
+    case "declined":
+      return "tammaAi.signIn.denied.user";
+    case "device_revoked":
+      return "tammaAi.signIn.denied.deviceRevoked";
+    case "device_key_conflict":
+      return "tammaAi.signIn.denied.deviceKeyConflict";
+    case "device_limit_reached":
+    case "too_many_devices":
+      return "tammaAi.signIn.denied.deviceLimit";
+    case "account_disabled":
+    case "account_suspended":
+    case "seat_inactive":
+    case "plan_required":
+    case "entitlement_required":
+      return "tammaAi.signIn.denied.accountUnavailable";
+    case "expired":
+    case "code_expired":
+    case "expired_token":
+      return "tammaAi.signIn.expired";
+    default:
+      return "tammaAi.signIn.denied";
+  }
+}
+
 export function normalizeBrainStatus(v: unknown): BrainStatus {
   const o = obj(v);
   const enabled = b(o["tamma_ai_enabled"]);
   const signedIn = b(o["signed_in"]);
+  const email = sOrNull(o["email"]);
   return {
     mode: enabled ? "paid_tamma_ai" : "free_basic_local",
     enabled,
@@ -182,6 +234,7 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
     thumbprint: s(o["key_thumbprint"]),
     registered: b(o["device_registered"]),
     signedIn,
+    email: signedIn && email && email.includes("@") && email.length <= 254 ? email.trim() : null,
     seatTier: tierOf(o["seat_tier"]) ?? "free",
     entitled: signedIn && b(o["tamma_ai_entitled"]),
     authUrl: safeLink(o["auth_url"]) ? s(o["auth_url"]) : "",

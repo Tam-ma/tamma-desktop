@@ -394,20 +394,121 @@ pub fn set_close_behavior<R: Runtime>(
     Ok(behavior)
 }
 
-/// Show (or recreate, if destroyed) the main window.
-pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    } else if let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
-        let _ = tauri::WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.build());
+/// Result of asking the OS to bring the main window to the front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusResult {
+    pub focused: bool,
+    pub attention_requested: bool,
+}
+
+/// Narrow window-focus surface so unit tests can verify the focus and
+/// attention-fallback sequence without a display server.
+pub trait FocusTarget {
+    fn activate_app(&self) -> Result<(), String>;
+    fn unminimize(&self) -> Result<(), String>;
+    fn show(&self) -> Result<(), String>;
+    fn set_focus(&self) -> Result<(), String>;
+    fn is_focused(&self) -> Result<bool, String>;
+    fn request_user_attention(&self, attention: tauri::UserAttentionType) -> Result<(), String>;
+}
+
+struct MainWindowFocus<'a, R: Runtime> {
+    app: &'a AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
+}
+
+impl<R: Runtime> FocusTarget for MainWindowFocus<'_, R> {
+    fn activate_app(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            self.app.show().map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = self.app;
+        Ok(())
     }
+
+    fn unminimize(&self) -> Result<(), String> {
+        self.window.unminimize().map_err(|e| e.to_string())
+    }
+
+    fn show(&self) -> Result<(), String> {
+        self.window.show().map_err(|e| e.to_string())
+    }
+
+    fn set_focus(&self) -> Result<(), String> {
+        self.window.set_focus().map_err(|e| e.to_string())
+    }
+
+    fn is_focused(&self) -> Result<bool, String> {
+        self.window.is_focused().map_err(|e| e.to_string())
+    }
+
+    fn request_user_attention(&self, attention: tauri::UserAttentionType) -> Result<(), String> {
+        self.window
+            .request_user_attention(Some(attention))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Unminimize, show, focus (and on macOS activate) the target window. If the OS
+/// refuses to steal focus (e.g. Windows foreground lock), request user
+/// attention instead (flash taskbar / bounce dock icon).
+pub fn bring_to_front<T: FocusTarget>(target: &T) -> FocusResult {
+    let _ = target.activate_app();
+    let _ = target.unminimize();
+    let _ = target.show();
+    let set_ok = target.set_focus().is_ok();
+    let focused = set_ok && target.is_focused().unwrap_or(false);
+    if focused {
+        return FocusResult {
+            focused: true,
+            attention_requested: false,
+        };
+    }
+    let attention_requested = target
+        .request_user_attention(tauri::UserAttentionType::Informational)
+        .is_ok();
+    FocusResult {
+        focused: false,
+        attention_requested,
+    }
+}
+
+/// Show (or recreate, if destroyed) the main window and bring it to the front.
+pub fn focus_window<R: Runtime>(app: &AppHandle<R>) -> FocusResult {
+    let window = app.get_webview_window("main").or_else(|| {
+        app.config()
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "main")
+            .and_then(|cfg| tauri::WebviewWindowBuilder::from_config(app, cfg).ok())
+            .and_then(|b| b.build().ok())
+    });
     if let Some(state) = app.try_state::<BridgeState>() {
         if state.lifecycle() == LifecycleState::Background {
             let _ = state.apply(app, LifecycleEvent::WindowReopened);
         }
     }
+    match window {
+        Some(window) => bring_to_front(&MainWindowFocus { app, window }),
+        None => FocusResult {
+            focused: false,
+            attention_requested: false,
+        },
+    }
+}
+
+/// Show (or recreate, if destroyed) the main window.
+pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    let _ = focus_window(app);
+}
+
+#[tauri::command]
+pub fn focus_main_window<R: Runtime>(app: AppHandle<R>) -> FocusResult {
+    focus_window(&app)
 }
 
 #[cfg(test)]
@@ -576,6 +677,131 @@ mod tests {
         assert_eq!(
             redact_home(Path::new("/srv/tamma/daemon.sock"), Some(home)),
             "/srv/tamma/daemon.sock"
+        );
+    }
+
+    struct MockFocusTarget {
+        calls: Mutex<Vec<&'static str>>,
+        set_focus_ok: bool,
+        focused_after: bool,
+        attention_calls: Mutex<Vec<tauri::UserAttentionType>>,
+    }
+
+    impl MockFocusTarget {
+        fn new(set_focus_ok: bool, focused_after: bool) -> Self {
+            MockFocusTarget {
+                calls: Mutex::new(Vec::new()),
+                set_focus_ok,
+                focused_after,
+                attention_calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl FocusTarget for MockFocusTarget {
+        fn activate_app(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("activate_app");
+            Ok(())
+        }
+        fn unminimize(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("unminimize");
+            Ok(())
+        }
+        fn show(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("show");
+            Ok(())
+        }
+        fn set_focus(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("set_focus");
+            if self.set_focus_ok {
+                Ok(())
+            } else {
+                Err("focus denied".into())
+            }
+        }
+        fn is_focused(&self) -> Result<bool, String> {
+            self.calls.lock().unwrap().push("is_focused");
+            Ok(self.focused_after)
+        }
+        fn request_user_attention(
+            &self,
+            attention: tauri::UserAttentionType,
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push("request_user_attention");
+            self.attention_calls.lock().unwrap().push(attention);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bring_to_front_activates_shows_and_focuses_without_flashing_when_focused() {
+        let mock = MockFocusTarget::new(true, true);
+        let res = bring_to_front(&mock);
+        assert_eq!(
+            res,
+            FocusResult {
+                focused: true,
+                attention_requested: false,
+            }
+        );
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![
+                "activate_app",
+                "unminimize",
+                "show",
+                "set_focus",
+                "is_focused"
+            ]
+        );
+        assert!(mock.attention_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bring_to_front_requests_attention_when_os_refuses_focus_steal() {
+        let mock = MockFocusTarget::new(true, false);
+        let res = bring_to_front(&mock);
+        assert_eq!(
+            res,
+            FocusResult {
+                focused: false,
+                attention_requested: true,
+            }
+        );
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![
+                "activate_app",
+                "unminimize",
+                "show",
+                "set_focus",
+                "is_focused",
+                "request_user_attention"
+            ]
+        );
+        assert_eq!(mock.attention_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bring_to_front_requests_attention_when_set_focus_errors() {
+        let mock = MockFocusTarget::new(false, false);
+        let res = bring_to_front(&mock);
+        assert_eq!(
+            res,
+            FocusResult {
+                focused: false,
+                attention_requested: true,
+            }
+        );
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![
+                "activate_app",
+                "unminimize",
+                "show",
+                "set_focus",
+                "request_user_attention"
+            ]
         );
     }
 }

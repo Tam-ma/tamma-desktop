@@ -16,6 +16,7 @@ fn main() {
             "quit_ui",
             "open_external",
             "open_externally",
+            "focus_main_window",
             "set_close_behavior",
             "daemon_attach",
             "set_project_completed",

@@ -1388,22 +1388,32 @@ async fn ai_browser_login(
     };
     let login_id = login["login_id"].as_str().unwrap_or_default().to_owned();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    let mut shown = false;
+    let mut last_code: Option<String> = None;
     loop {
-        if !shown && login["status"] == "pending" {
-            shown = true;
-            let link = login["verification_uri_complete"]
-                .as_str()
-                .or_else(|| login["verification_uri"].as_str())
-                .map(format::clean)
-                .unwrap_or_default();
+        if login["status"] == "pending" {
             let user_code = login["user_code"]
                 .as_str()
                 .map(format::clean)
                 .unwrap_or_default();
-            eprintln!("To sign in to Tamma Desktop, open this link in your browser:\n\n    {link}\n\nand confirm the code:  {user_code}\n");
-            if !no_wait && !status_only {
-                eprintln!("Waiting for approval… (check later with `tamma ai login --status`)");
+            if last_code.as_deref() != Some(user_code.as_str()) {
+                if last_code.is_some()
+                    && matches!(
+                        login["reason"].as_str(),
+                        Some("device_revoked") | Some("device_key_conflict")
+                    )
+                {
+                    eprintln!("This computer was signed out before; connecting it again…\n");
+                }
+                last_code = Some(user_code.clone());
+                let link = login["verification_uri_complete"]
+                    .as_str()
+                    .or_else(|| login["verification_uri"].as_str())
+                    .map(format::clean)
+                    .unwrap_or_default();
+                eprintln!("To sign in to Tamma Desktop, open this link in your browser:\n\n    {link}\n\nand confirm the code:  {user_code}\n");
+                if !no_wait && !status_only {
+                    eprintln!("Waiting for approval… (check later with `tamma ai login --status`)");
+                }
             }
         }
         let pending = login["status"] == "pending";
@@ -1445,7 +1455,7 @@ async fn ai_browser_login(
         ),
         other => {
             let mut h = format!("sign-in {other}");
-            let detail = cell(&login, &["detail"]);
+            let detail = cell(&login, &["reason", "detail"]);
             if detail != "-" {
                 let _ = write!(h, " · {detail}");
             }

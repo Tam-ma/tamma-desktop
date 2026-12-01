@@ -13,6 +13,7 @@ import { accountUrl, guidanceFor, normalizeBrainLogin, normalizeBrainStatus, saf
 import { i18n } from "../../i18n/i18n.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
+import { ui } from "../../stores/ui.svelte";
 import App from "../../../App.svelte";
 import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
 
@@ -236,5 +237,124 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
       i18n.setExperimental([]);
       i18n.setLocale("en");
     }
+  });
+
+  it("shows the real denial reason and only says declined in the browser on user denial", async () => {
+    render(TammaAiPanel);
+    await screen.findByTestId("tamma-ai-signed-in");
+    await tammaAi.signOut();
+
+    const cases: Array<{ reason: string | null; expected: string; isBrowserDecline: boolean }> = [
+      { reason: "user_denied", expected: "Sign-in was declined in the browser.", isBrowserDecline: true },
+      { reason: "device_revoked", expected: "previously signed out", isBrowserDecline: false },
+      { reason: "device_key_conflict", expected: "key conflicted", isBrowserDecline: false },
+      { reason: "device_limit_reached", expected: "limit of connected computers", isBrowserDecline: false },
+      { reason: "account_disabled", expected: "account isn't active", isBrowserDecline: false },
+      { reason: null, expected: "Sign-in wasn't approved", isBrowserDecline: false },
+    ];
+
+    for (const c of cases) {
+      tammaAi.login = normalizeBrainLogin({
+        login_id: "login-reason",
+        status: "denied",
+        ...(c.reason ? { reason: c.reason } : {}),
+      });
+      const el = await screen.findByTestId("tamma-ai-sign-in-result");
+      await waitFor(() => expect(el).toHaveTextContent(c.expected));
+      if (!c.isBrowserDecline) {
+        expect(el.textContent).not.toContain("declined in the browser");
+      }
+    }
+  });
+
+  it("shows the plain reconnecting note and opens the new browser link when sign-in restarts after revocation", async () => {
+    render(TammaAiPanel);
+    await screen.findByTestId("tamma-ai-signed-in");
+    await tammaAi.signOut();
+    tammaAi.pollMs = 60_000;
+
+    const spy = vi.spyOn(daemon, "request");
+    await userEvent.click(screen.getByTestId("tamma-ai-sign-in"));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-user-code")).toHaveTextContent("TAMA-D3MO"));
+    spy.mockClear();
+
+    const rotatedUrl = "https://desktop.tamma.dev/device?user_code=NEW1-CODE";
+    spy.mockImplementationOnce(async (cmd, args) => {
+      if (cmd === "daemon_call" && (args as { op: { op: string } }).op.op === "brain_login_status") {
+        return {
+          login_id: tammaAi.login?.loginId,
+          status: "pending",
+          reason: "device_revoked",
+          user_code: "NEW1-CODE",
+          verification_uri: "https://desktop.tamma.dev/device",
+          verification_uri_complete: rotatedUrl,
+          expires_at_ms: Date.now() + 600_000,
+        };
+      }
+      return null as never;
+    });
+
+    await tammaAi.pollLogin();
+    await waitFor(() =>
+      expect(screen.getByTestId("tamma-ai-sign-in-note")).toHaveTextContent(
+        "This computer was signed out before; connecting it again…",
+      ),
+    );
+    expect(screen.getByTestId("tamma-ai-user-code")).toHaveTextContent("NEW1-CODE");
+    expect(spy).toHaveBeenCalledWith("open_external", { url: rotatedUrl });
+  });
+
+  it("focuses the window and shows a confirmation notice on completed sign-in, but not on failed or denied sign-in", async () => {
+    ui.notice = null;
+    render(TammaAiPanel);
+    await screen.findByTestId("tamma-ai-signed-in");
+    await tammaAi.signOut();
+    tammaAi.pollMs = 60_000;
+
+    const spy = vi.spyOn(daemon, "request");
+    await userEvent.click(screen.getByTestId("tamma-ai-sign-in"));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-user-code")).toBeInTheDocument());
+    spy.mockClear();
+
+    // Denied sign-in must NOT focus the window or show signed-in notice.
+    spy.mockImplementationOnce(async () => ({
+      login_id: tammaAi.login?.loginId,
+      status: "denied",
+      reason: "user_denied",
+    }) as never);
+    await tammaAi.pollLogin();
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-sign-in-result")).toHaveAttribute("data-status", "denied"));
+    expect(spy).not.toHaveBeenCalledWith("focus_main_window", expect.anything());
+    expect(ui.notice).toBeNull();
+
+    // Failed sign-in must NOT focus the window or show signed-in notice.
+    await userEvent.click(screen.getByTestId("tamma-ai-sign-in"));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-user-code")).toBeInTheDocument());
+    spy.mockClear();
+    spy.mockImplementationOnce(async () => ({
+      login_id: tammaAi.login?.loginId,
+      status: "failed",
+      detail: "BRAIN.UNREACHABLE",
+    }) as never);
+    await tammaAi.pollLogin();
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-sign-in-result")).toHaveAttribute("data-status", "failed"));
+    expect(spy).not.toHaveBeenCalledWith("focus_main_window", expect.anything());
+    expect(ui.notice).toBeNull();
+
+    // Completed sign-in focuses the window and shows "Signed in to Tamma AI as <email>".
+    await userEvent.click(screen.getByTestId("tamma-ai-sign-in"));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-user-code")).toBeInTheDocument());
+    spy.mockClear();
+    spy.mockImplementationOnce(async () => ({
+      login_id: tammaAi.login?.loginId,
+      status: "completed",
+      email: "ada@example.com",
+      seat_tier: "pro",
+      tamma_ai_enabled: true,
+      device_registered: false,
+    }) as never);
+    await tammaAi.pollLogin();
+    await waitFor(() => expect(spy).toHaveBeenCalledWith("focus_main_window", {}));
+    expect(ui.notice).toEqual({ level: "info", message: "Signed in to Tamma AI as ada@example.com" });
   });
 });

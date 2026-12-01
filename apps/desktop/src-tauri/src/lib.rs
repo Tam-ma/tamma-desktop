@@ -47,6 +47,7 @@ pub fn run() {
             ipc::quit_ui,
             ipc::open_external,
             ipc::open_externally,
+            ipc::focus_main_window,
             ipc::set_close_behavior,
             daemon_link::daemon_attach,
             daemon_link::set_project_completed,
