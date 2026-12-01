@@ -67,8 +67,9 @@ fn chat(wf: &str, pin: Option<Value>) -> tamma_providers::hub::TurnSpec {
     }))
 }
 
+/// Out of usage until well after the test (a passed reset time is re-checked right away).
 fn quota() -> ProviderError {
-    ProviderError::quota("weekly", WindowKind::Weekly, Some(1))
+    ProviderError::quota("weekly", WindowKind::Weekly, Some(i64::MAX / 2))
 }
 
 #[test]
