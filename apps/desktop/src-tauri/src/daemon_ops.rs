@@ -1437,9 +1437,20 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 "to_project_id".into(),
                 json!(id("to_project_id", to_project_id)?),
             );
-            put(&mut m, "to_device_id", opt_id("to_device_id", to_device_id)?);
-            if let Some(comp) = to_computer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                m.insert("to_computer".into(), json!(comp.chars().take(128).collect::<String>()));
+            put(
+                &mut m,
+                "to_device_id",
+                opt_id("to_device_id", to_device_id)?,
+            );
+            if let Some(comp) = to_computer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                m.insert(
+                    "to_computer".into(),
+                    json!(comp.chars().take(128).collect::<String>()),
+                );
             }
             m.insert("text".into(), message(text)?);
             if let Some(meta) = metadata {
