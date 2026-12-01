@@ -115,7 +115,9 @@ pub struct ChatTurnOptions {
 fn token(field: &str, v: &str, max: usize) -> Result<String, CommandError> {
     let t = v.trim();
     if t.is_empty() || t.len() > max || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(bad(format!("{field} must be 1-{max} characters without spaces")));
+        return Err(bad(format!(
+            "{field} must be 1-{max} characters without spaces"
+        )));
     }
     Ok(t.to_owned())
 }
@@ -140,9 +142,14 @@ fn chat_pick(pick: &Option<ChatModelPick>) -> Result<Option<Value>, CommandError
 }
 
 fn chat_options(options: &Option<ChatTurnOptions>) -> Result<Option<Value>, CommandError> {
-    options.as_ref()
+    options
+        .as_ref()
         .map(|o| {
-            let effort = o.reasoning_effort.as_deref().map(|e| token("reasoning_effort", e, 32)).transpose()?;
+            let effort = o
+                .reasoning_effort
+                .as_deref()
+                .map(|e| token("reasoning_effort", e, 32))
+                .transpose()?;
             if effort.is_none() && o.fast_mode.is_none() {
                 return Err(bad("choose a reasoning effort or fast mode"));
             }
@@ -4155,6 +4162,51 @@ mod tests {
 
         assert!(!called, "picker error must not call project.add");
         assert_eq!(err.code, "DIALOG.CLOSED");
+    }
+
+    #[test]
+    fn orc_chat_carries_the_model_pick_and_its_options() {
+        let (method, params) = plan(
+            &op(json!({"op":"orc_chat","project_id":"shop","text":"hi","model":{"instance_id":"claude-1","model":"opus"},
+                "options":{"reasoning_effort":"high","fast_mode":true}}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "orc.chat");
+        assert_eq!(
+            params["model"],
+            json!({"instance_id": "claude-1", "model": "opus"})
+        );
+        assert_eq!(
+            params["options"],
+            json!({"reasoning_effort": "high", "fast_mode": true})
+        );
+        // The account's own default model, and no options at all.
+        let (_, params) = plan(
+            &op(json!({"op":"orc_chat","project_id":"shop","text":"hi","model":{"instance_id":"claude-1"}}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            params["model"],
+            json!({"instance_id": "claude-1", "model": ""})
+        );
+        assert!(params.get("options").is_none());
+        // Only printable tokens reach the daemon, and an empty options object is refused.
+        let refused = |v: Value| plan(&op(v).unwrap()).is_err();
+        assert!(refused(
+            json!({"op":"orc_chat","project_id":"shop","text":"hi","model":{"instance_id":"claude-1","model":"--effort high"}})
+        ));
+        assert!(refused(
+            json!({"op":"orc_chat","project_id":"shop","text":"hi","options":{"reasoning_effort":"hi\ngh"}})
+        ));
+        assert!(refused(
+            json!({"op":"orc_chat","project_id":"shop","text":"hi","options":{"reasoning_effort":null,"fast_mode":null}})
+        ));
+        assert!(op(
+            json!({"op":"orc_chat","project_id":"shop","text":"hi","options":{"speed":"fast"}})
+        )
+        .is_err());
     }
 
     #[test]
