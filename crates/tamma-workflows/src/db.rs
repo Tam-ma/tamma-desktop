@@ -270,7 +270,11 @@ CREATE INDEX IF NOT EXISTS occurrences_schedule ON occurrences(schedule_id, sche
 ///
 /// The mailbox keeps every row, id and sequence and gains the nullable columns later steps
 /// use (`principal`, `work_id`, `dedupe_key`) with their project-scoped indexes.
-const MIGRATION_2: &str = r"
+///
+/// Every step is idempotent and checks the file's shape, not just its version stamp: a
+/// schema-1 daemon (0.1.11) opening a schema-2 file re-stamps `schema_version = 1`, so a
+/// later upgrade must recognise work already done instead of failing on it.
+const MIGRATION_2_STATE: &str = r"
 CREATE TABLE orc_state_v2 (
     project_id TEXT PRIMARY KEY,
     orc_id TEXT NOT NULL UNIQUE,
@@ -285,15 +289,23 @@ CREATE TABLE orc_state_v2 (
     boot_seq INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
-
-ALTER TABLE orc_messages ADD COLUMN principal TEXT;
-ALTER TABLE orc_messages ADD COLUMN work_id TEXT;
-ALTER TABLE orc_messages ADD COLUMN dedupe_key TEXT;
-CREATE UNIQUE INDEX orc_messages_dedupe ON orc_messages(project_id, channel, dedupe_key);
-CREATE INDEX orc_messages_channel ON orc_messages(project_id, channel, seq);
-CREATE INDEX orc_messages_work ON orc_messages(project_id, work_id, seq);
-CREATE INDEX orc_messages_state ON orc_messages(project_id, state, created_at);
 ";
+
+const MIGRATION_2_MAILBOX_INDEXES: &str = r"
+CREATE UNIQUE INDEX IF NOT EXISTS orc_messages_dedupe ON orc_messages(project_id, channel, dedupe_key);
+CREATE INDEX IF NOT EXISTS orc_messages_channel ON orc_messages(project_id, channel, seq);
+CREATE INDEX IF NOT EXISTS orc_messages_work ON orc_messages(project_id, work_id, seq);
+CREATE INDEX IF NOT EXISTS orc_messages_state ON orc_messages(project_id, state, created_at);
+";
+
+/// Whether `table` has `column`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let names = stmt
+        .query_map([table], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names.iter().any(|n| n == column))
+}
 
 /// Projects the schema-1 database knows about.
 const KNOWN_PROJECTS: &str = r"
@@ -305,8 +317,24 @@ ORDER BY 1
 ";
 
 fn migrate_2(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
+    for column in ["principal", "work_id", "dedupe_key"] {
+        if !has_column(tx, "orc_messages", column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE orc_messages ADD COLUMN {column} TEXT"
+            ))?;
+        }
+    }
+    tx.execute_batch(MIGRATION_2_MAILBOX_INDEXES)?;
+    if !has_column(tx, "orc_state", "project_id")? {
+        split_orc_state(tx, now)?;
+    }
+    Ok(())
+}
+
+/// Replaces the schema-1 singleton with one row per known project (see [`MIGRATION_2_STATE`]).
+fn split_orc_state(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
     use rusqlite::OptionalExtension;
-    tx.execute_batch(MIGRATION_2)?;
+    tx.execute_batch(MIGRATION_2_STATE)?;
     let projects: Vec<String> = {
         let mut stmt = tx.prepare(KNOWN_PROJECTS)?;
         let rows = stmt
@@ -386,9 +414,26 @@ fn stored_version(conn: &Connection) -> Result<i64> {
         .unwrap_or(0))
 }
 
-/// Opens (creating if needed) and migrates the database. Migrations run in order, each in its
-/// own transaction together with its version bump, so a failure leaves the file at the last
-/// completed version. `now` stamps rows a migration creates.
+/// One ordered migration to the schema version it is listed with.
+type Migration = fn(&rusqlite::Transaction<'_>, &str) -> Result<()>;
+
+/// Schema 1 grew additively without a version bump, so a version-1 file may still miss later
+/// schema-1 tables; re-applying it is idempotent (`IF NOT EXISTS` throughout).
+fn migrate_1(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    Ok(tx.execute_batch(MIGRATION_1)?)
+}
+
+const MIGRATIONS: &[(i64, Migration)] = &[(1, migrate_1), (2, migrate_2)];
+
+/// Opens (creating if needed) and migrates the database.
+///
+/// Before the first migration of an existing file, a one-time WAL-safe copy is written next
+/// to it as `<file>.bak-<from version>` (`VACUUM INTO`; never overwritten, so a later
+/// re-upgrade keeps the original). Each migration then runs in its own `BEGIN IMMEDIATE`
+/// transaction that reads the stored version, applies the step only if still needed and
+/// stamps the new version, so concurrent openers and crashes leave the file at the last
+/// completed version. Migrations are idempotent against a file whose stamp an older daemon
+/// rolled back. `now` stamps rows a migration creates.
 pub fn open(path: &Path, now: &str) -> Result<Connection> {
     let mut conn = Connection::open_with_flags(
         path,
@@ -401,27 +446,47 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let version = stored_version(&conn)?;
+    refuse_newer(version)?;
+    if (1..SCHEMA_VERSION).contains(&version) {
+        backup_once(&conn, path, version)?;
+    }
+    for (target, migrate) in MIGRATIONS {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = stored_version(&tx)?;
+        refuse_newer(current)?;
+        // Schema 1 is re-applied while the stamp is still 1 (see `migrate_1`).
+        if current < *target || (*target == 1 && current == 1) {
+            migrate(&tx, now)?;
+            set_version(&tx, *target)?;
+        }
+        tx.commit()?;
+    }
+    Ok(conn)
+}
+
+fn refuse_newer(version: i64) -> Result<()> {
     if version > SCHEMA_VERSION {
         return Err(crate::error::WorkflowError::internal(format!(
             "the workflow database is from a newer Tamma (schema {version}; this build reads up to {SCHEMA_VERSION})"
         )));
     }
-    let behavior = rusqlite::TransactionBehavior::Immediate;
-    if version <= 1 {
-        // Schema 1 grew additively without a version bump, so a version-1 file may still miss
-        // later schema-1 tables: re-apply it (idempotent) before moving on.
-        let tx = conn.transaction_with_behavior(behavior)?;
-        tx.execute_batch(MIGRATION_1)?;
-        set_version(&tx, 1)?;
-        tx.commit()?;
+    Ok(())
+}
+
+/// The one-time backup taken before migrating a file stamped `from`.
+pub fn backup_path(path: &Path, from: i64) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".bak-{from}"));
+    path.with_file_name(name)
+}
+
+fn backup_once(conn: &Connection, path: &Path, from: i64) -> Result<()> {
+    let backup = backup_path(path, from);
+    if backup.exists() {
+        return Ok(());
     }
-    if version < 2 {
-        let tx = conn.transaction_with_behavior(behavior)?;
-        migrate_2(&tx, now)?;
-        set_version(&tx, 2)?;
-        tx.commit()?;
-    }
-    Ok(conn)
+    conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+    Ok(())
 }
 
 /// Reads one `meta` value.

@@ -254,3 +254,13 @@ INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body
   ('m3', 'chat', 'inbound', 'shop', 'user', '{"text":"hello from shop","author":"local:test"}', NULL, NULL, 'recorded', '2026-11-02T00:00:01Z'),
   ('m4', 'chat', 'outbound', 'shop', 'orc', '{"text":"shop reply","tool_results":0}', NULL, 'm3', 'recorded', '2026-11-02T00:00:02Z'),
   ('m5', 'acceptance', 'outbound', 'shop', 'acceptance.route', '{"decision":"self_accept"}', 'wf-1', 'bm-1', 'recorded', '2026-11-02T00:00:03Z');
+-- Gate history: one self-accepted gate (legacy principal) and one human-resolved gate with its
+-- Task View item, plus delivered outbox rows.
+INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id, subject_revision, attempt, request, response_schema, opened_at, closed_at, consumed_by, response) VALUES
+  ('bm-1', 'wf-1', 1, 'accept', 'doc-1', '1', 0, '{"project_id":"shop","document_id":"doc-1"}', 'acceptance-decision/v1', '2026-11-02T00:00:03Z', '2026-11-02T00:00:03Z', 'orc:orc-legacy0001', '{"decision":"accept","by":"orc:orc-legacy0001"}'),
+  ('bm-2', 'wf-1', 1, 'accept', 'doc-2', '1', 0, '{"project_id":"shop","document_id":"doc-2"}', 'acceptance-decision/v1', '2026-11-02T00:01:00Z', '2026-11-02T00:02:00Z', 'local:test', '{"decision":"accept"}');
+INSERT INTO tasks (task_id, bookmark_id, kind, workflow_id, issue_id, project_id, title, summary, subject, action_key, reason, severity, revision, state, response, resolved_by, created_at, updated_at) VALUES
+  ('task-1', 'bm-2', 'acceptance', 'wf-1', 'ISSUE-1', 'shop', 'Review the plan', 'Plan ready', '{"kind":"document","id":"doc-2","revision":"1"}', 'document:plan.accept', 'below autonomy threshold', 'normal', 2, 'resolved', '{"decision":"accept"}', 'local:test', '2026-11-02T00:01:00Z', '2026-11-02T00:02:00Z');
+INSERT INTO outbox (event_key, event_type, payload, tags, created_at, delivered_at) VALUES
+  ('ev-1', 'ORC.ACCEPTANCE.ROUTED', '{"orcId":"orc-legacy0001","projectId":"shop","decision":"self_accept"}', '[]', '2026-11-02T00:00:03Z', '2026-11-02T00:00:04Z'),
+  ('ev-2', 'TASK.GATE.RESOLVED', '{"taskId":"task-1","projectId":"shop"}', '[]', '2026-11-02T00:02:00Z', '2026-11-02T00:02:01Z');
