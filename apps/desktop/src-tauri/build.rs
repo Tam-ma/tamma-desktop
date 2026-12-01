@@ -1,4 +1,7 @@
 fn main() {
+    if let Ok(target) = std::env::var("TARGET") {
+        println!("cargo:rustc-env=TAMMA_TARGET_TRIPLE={target}");
+    }
     // Declaring the app's commands in the manifest makes every command
     // deny-by-default: the webview can only call what a capability grants.
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(

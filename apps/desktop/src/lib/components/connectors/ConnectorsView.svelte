@@ -67,6 +67,7 @@
   let connectModal = $state<{ catalogId: ConnectorCatalogId; reconnectAccount: ConnectorAccount | null } | null>(null);
   let confirmDisconnect = $state<string | null>(null);
   let disconnecting = $state<string | null>(null);
+  let disconnectErrors = $state<Record<string, string>>({});
 
   const CATALOG_ICON: Record<ConnectorCatalogId, IconName> = {
     github: "branch",
@@ -87,13 +88,16 @@
 
   async function disconnectAccount(account: ConnectorAccount): Promise<void> {
     disconnecting = account.id;
+    delete disconnectErrors[account.id];
     try {
       await call({ op: "connector_account_remove", account_id: account.id });
       confirmDisconnect = null;
       await loadAccounts();
       ui.notice = { level: "info", message: i18n.t("connectors.disconnected", { account: account.login || account.id }) };
     } catch (e) {
-      ui.notice = { level: "error", message: message(e) };
+      const msg = message(e);
+      disconnectErrors[account.id] = msg;
+      ui.notice = { level: "error", message: msg };
     } finally {
       disconnecting = null;
     }
@@ -298,6 +302,7 @@
                     {#if (st.mutations["quarantined"] ?? 0) > 0}<span class="text-warn">{i18n.t("connectors.quarantined", { count: st.mutations["quarantined"] ?? 0 })}</span>{/if}
                   </div>
                 {/if}
+                {#if disconnectErrors[a.id]}<p class="text-2xs text-danger" role="alert">{disconnectErrors[a.id]}</p>{/if}
                 <div class="flex flex-wrap items-center gap-2 pt-0.5">
                   <button type="button" class="btn btn-sm" disabled={probing === a.id} onclick={() => void loadStatus(a.id, true)}>{probing === a.id ? i18n.t("connectors.probing") : i18n.t("connectors.probe")}</button>
                   <button type="button" class="btn btn-sm btn-ghost" onclick={() => openConnect(catalogIdForAccount(a), a)}>{i18n.t("connectors.reconnectAction")}</button>
@@ -478,11 +483,10 @@
   {/if}
 </div>
 
-{#if connectModal}
-  <ConnectorConnectDialog
-    catalogId={connectModal.catalogId}
-    reconnectAccount={connectModal.reconnectAccount}
-    onClose={() => (connectModal = null)}
-    onConnected={() => loadAccounts()}
-  />
-{/if}
+<ConnectorConnectDialog
+  open={connectModal !== null}
+  catalogId={connectModal?.catalogId ?? null}
+  reconnectAccount={connectModal?.reconnectAccount ?? null}
+  onClose={() => (connectModal = null)}
+  onConnected={() => loadAccounts()}
+/>

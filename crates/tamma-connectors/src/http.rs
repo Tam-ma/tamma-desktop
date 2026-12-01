@@ -454,7 +454,7 @@ impl Api<'_> {
         let resp = self.send(method, path, body, mutation)?;
         if !resp.is_success() {
             return Err(scrub_secret_error(
-                status_error(&resp, mutation),
+                status_error_with_secret(&resp, mutation, Some(self.secret)),
                 self.secret,
             ));
         }
@@ -465,7 +465,10 @@ impl Api<'_> {
     pub fn text(&self, path: &str) -> Result<String> {
         let resp = self.send("GET", path, None, false)?;
         if !resp.is_success() {
-            return Err(scrub_secret_error(status_error(&resp, false), self.secret));
+            return Err(scrub_secret_error(
+                status_error_with_secret(&resp, false, Some(self.secret)),
+                self.secret,
+            ));
         }
         Ok(resp.text())
     }
@@ -483,22 +486,21 @@ impl Api<'_> {
         let resp = self.send("POST", url, Some(&body), mutation)?;
         if !resp.is_success() {
             return Err(scrub_secret_error(
-                status_error(&resp, mutation),
+                status_error_with_secret(&resp, mutation, Some(self.secret)),
                 self.secret,
             ));
         }
         let v = resp.parse_json()?;
-        let secret_raw = self.secret.expose();
         let errors: Vec<String> = v["errors"]
             .as_array()
             .map(|a| {
                 a.iter()
                     .map(|e| {
-                        let clean = tamma_core::redact::sanitize(
+                        sanitize_with_secret(
                             e["message"].as_str().unwrap_or("error"),
+                            Some(self.secret),
                             300,
-                        );
-                        scrub_text(&clean, secret_raw)
+                        )
                     })
                     .collect()
             })
@@ -515,6 +517,16 @@ fn scrub_text(text: &str, secret: &str) -> String {
         return text.to_owned();
     }
     text.replace(secret, "[redacted]")
+}
+
+/// Scrubs the exact outbound secret from the full raw message BEFORE regex redaction and byte-budget
+/// truncation, so a secret straddling the truncation boundary can never leave a visible prefix.
+fn sanitize_with_secret(raw: &str, secret: Option<&Secret>, budget: usize) -> String {
+    let scrubbed = match secret {
+        Some(s) => scrub_text(raw, s.expose()),
+        None => raw.to_owned(),
+    };
+    tamma_core::redact::sanitize(&scrubbed, budget)
 }
 
 fn scrub_value(v: &mut Value, secret: &str) {
@@ -553,6 +565,15 @@ pub fn scrub_secret_error(mut err: ConnectorError, secret: &Secret) -> Connector
 
 /// Maps a non-2xx provider response to a typed error (messages redacted and bounded).
 pub fn status_error(resp: &HttpResponse, mutation: bool) -> ConnectorError {
+    status_error_with_secret(resp, mutation, None)
+}
+
+/// Maps a non-2xx provider response to a typed error, scrubbing `secret` before truncating.
+pub fn status_error_with_secret(
+    resp: &HttpResponse,
+    mutation: bool,
+    secret: Option<&Secret>,
+) -> ConnectorError {
     let remote_message = resp
         .parse_json()
         .ok()
@@ -563,7 +584,7 @@ pub fn status_error(resp: &HttpResponse, mutation: bool) -> ConnectorError {
                 .or_else(|| v["error"].as_str())
                 .map(str::to_owned)
         })
-        .map(|m| tamma_core::redact::sanitize(&m, 300))
+        .map(|m| sanitize_with_secret(&m, secret, 300))
         .unwrap_or_default();
     let detail = json!({"status": resp.status, "remote_message": remote_message});
     let err = match resp.status {
@@ -681,5 +702,74 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("fake-echoed-secret-7777"));
+    }
+
+    #[test]
+    fn redacts_opaque_secret_straddling_truncation_boundary() {
+        #[derive(Debug)]
+        struct FixedResp(HttpResponse);
+        impl HttpTransport for FixedResp {
+            fn send(
+                &self,
+                _req: &HttpRequest,
+            ) -> std::result::Result<HttpResponse, TransportError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        // Opaque credential that does not match standard token prefixes and straddles the 300-byte cut
+        // (truncation keeps 286 bytes before `…[truncated]`, so bytes 261..283 hold the full prefix
+        // while the suffix crosses byte 286).
+        let secret_prefix = "opaque-straddle-prefix";
+        let secret_val = format!("{secret_prefix}-tail-987654321");
+        let secret = Secret::new(&secret_val).unwrap();
+        let padding = "x".repeat(260);
+        let msg = format!("{padding} {secret_val} trailing");
+        let budgets = Budgets::new();
+
+        // 1) Non-2xx REST JSON error path.
+        let rest_transport = FixedResp(HttpResponse::json(400, &json!({ "message": msg })));
+        let rest_api = Api {
+            transport: &rest_transport,
+            base: "https://api.example.invalid".into(),
+            auth: Auth::Bearer,
+            secret: &secret,
+            budgets: &budgets,
+            budget_key: "rest-test".into(),
+        };
+        let rest_err = rest_api.json("GET", "/user", None).unwrap_err();
+        let rest_dump = format!("{:?} {}", rest_err.data, rest_err.message);
+        assert!(
+            !rest_dump.contains(secret_prefix),
+            "REST error leaked truncated secret prefix: {rest_dump}"
+        );
+
+        // 2) 200 GraphQL error array path.
+        let gql_transport = FixedResp(HttpResponse::json(
+            200,
+            &json!({ "data": null, "errors": [{ "message": msg }] }),
+        ));
+        let gql_api = Api {
+            transport: &gql_transport,
+            base: "https://api.example.invalid".into(),
+            auth: Auth::Raw,
+            secret: &secret,
+            budgets: &budgets,
+            budget_key: "gql-test".into(),
+        };
+        let gql_resp = gql_api
+            .graphql(
+                "https://api.example.invalid/graphql",
+                "Viewer",
+                "query Viewer { viewer { id } }",
+                json!({}),
+                false,
+            )
+            .unwrap();
+        let gql_dump = gql_resp.errors.join("\n");
+        assert!(
+            !gql_dump.contains(secret_prefix),
+            "GraphQL error leaked truncated secret prefix: {gql_dump}"
+        );
     }
 }

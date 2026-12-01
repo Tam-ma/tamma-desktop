@@ -251,9 +251,13 @@ async fn all_six_connectors_bind_discover_sync_and_disconnect_via_host_ipc() {
     let daemon = tammad::start(cfg).await.unwrap();
 
     let ep = discover_endpoint(home.dir.path()).unwrap();
-    let (client, _events) = DaemonClient::connect(&ep, "0.1.8", std::time::Duration::from_secs(10))
-        .await
-        .unwrap();
+    let (client, _events) = DaemonClient::connect(
+        &ep,
+        env!("CARGO_PKG_VERSION"),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
 
     // 1. Connect all 6 supported connector types through the desktop host IPC.
     let cases = vec![

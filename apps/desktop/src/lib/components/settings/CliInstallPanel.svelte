@@ -126,6 +126,12 @@
         </p>
       {/if}
 
+      {#if status.installed && status.pathHint && !result}
+        <p class="rounded-lg bg-surface-2 px-3 py-2 text-2xs text-muted">
+          {status.pathHint}
+        </p>
+      {/if}
+
       {#if !status.bundledAvailable}
         <p class="rounded-lg bg-surface-2 px-3 py-2 text-2xs text-muted">
           The bundled <code class="font-mono">tamma</code> binary is included in packaged app releases.

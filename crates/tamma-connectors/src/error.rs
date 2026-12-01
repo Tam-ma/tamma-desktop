@@ -24,6 +24,7 @@ pub mod codes {
     pub const STALE_GENERATION: &str = "CONNECTOR.BINDING.STALE_GENERATION";
     pub const SCOPE_DENIED: &str = "CONNECTOR.SCOPE.DENIED";
     pub const AUTH_EXPIRED: &str = "CONNECTOR.AUTH.EXPIRED";
+    pub const CLEANUP_FAILED: &str = "CONNECTOR.CLEANUP_FAILED";
     pub const UNSUPPORTED: &str = "CONNECTOR.UNSUPPORTED";
     pub const OFFLINE: &str = "CONNECTOR.OFFLINE";
     pub const THROTTLED: &str = "CONNECTOR.THROTTLED";

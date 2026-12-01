@@ -42,6 +42,10 @@ class ConnectorFlowTransport extends DemoTransport {
   };
   ghConnectCalls: unknown[] = [];
   openedUrls: string[] = [];
+  openedExternalCommands: string[] = [];
+  failRemove = false;
+  failResourcesFor = new Set<string>();
+  partialSyncFor = new Set<string>();
   cliStatus = {
     platform: "macos",
     bundledAvailable: true,
@@ -62,11 +66,13 @@ class ConnectorFlowTransport extends DemoTransport {
 
   override async request(command: string, args: Record<string, unknown>): Promise<any> {
     if (command === "open_externally") {
+      this.openedExternalCommands.push(command);
       const target = args["target"] as { kind?: string; url?: string } | undefined;
       if (target?.url) this.openedUrls.push(target.url);
       return null;
     }
     if (command === "open_external") {
+      this.openedExternalCommands.push(command);
       if (typeof args["url"] === "string") this.openedUrls.push(args["url"]);
       return null;
     }
@@ -141,6 +147,9 @@ class ConnectorFlowTransport extends DemoTransport {
         }
         case "connector_account_remove": {
           const id = String(op["account_id"] ?? "");
+          if (this.failRemove) {
+            throw new TransportError("CONNECTOR.CLEANUP_FAILED", "Could not remove the saved credential; account stayed connected.");
+          }
           this.accounts = this.accounts.filter((a) => a.account_id !== id);
           return { removed: true, account_id: id, quarantined_mutations: 0 };
         }
@@ -148,6 +157,9 @@ class ConnectorFlowTransport extends DemoTransport {
           const id = String(op["account_id"] ?? "");
           const acct = this.accounts.find((a) => a.account_id === id);
           if (!acct) return { resources: [] };
+          if (this.failResourcesFor.has(acct.kind)) {
+            throw new TransportError("CONNECTOR.OFFLINE", "Provider is temporarily unreachable");
+          }
           if (acct.kind === "linear") {
             return { resources: [{ id: "linear", label: "All Linear teams & projects", kind: "linear" }] };
           }
@@ -159,6 +171,14 @@ class ConnectorFlowTransport extends DemoTransport {
         case "connector_sync_run": {
           const id = String(op["account_id"] ?? "");
           const resource = String(op["resource"] ?? "");
+          if (this.partialSyncFor.has(resource)) {
+            return {
+              resource,
+              changed: 0,
+              partial: true,
+              errors: [{ code: "CONNECTOR.AUTH.EXPIRED", message: "Linear rejected token" }],
+            };
+          }
           this.syncedAt.set(`${id}|${resource}`, new Date().toISOString());
           return { resource, changed: 3, partial: false };
         }
@@ -265,9 +285,10 @@ describe("In-app connectors setup & CLI installer", () => {
     await userEvent.click(within(within(view).getByTestId("connector-catalog-github")).getByRole("button", { name: /^Connect$/i }));
     const sheet = await screen.findByTestId("connector-connect-dialog");
 
-    // External link helper opens GitHub fine-grained token page.
+    // External link helper opens GitHub fine-grained token page via open_external (PR #92).
     await userEvent.click(within(sheet).getByRole("button", { name: /Create a token on GitHub/i }));
     expect(transport.openedUrls).toContain("https://github.com/settings/personal-access-tokens/new");
+    expect(transport.openedExternalCommands).toContain("open_external");
 
     // Bad token shows a plain error without echoing the token.
     const tokenInput = within(sheet).getByLabelText(/Personal access token/i);
@@ -297,6 +318,7 @@ describe("In-app connectors setup & CLI installer", () => {
     await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
     expect(await within(sheet).findByTestId("connect-signed-in")).toHaveTextContent("Signed in as corp-bob");
     await userEvent.click(within(sheet).getByRole("button", { name: /^Done$/i }));
+    await waitFor(() => expect(screen.queryByTestId("connector-connect-dialog")).toBeNull());
 
     // GitLab
     await userEvent.click(within(within(view).getByTestId("connector-catalog-gitlab")).getByRole("button", { name: /^Connect$/i }));
@@ -305,6 +327,7 @@ describe("In-app connectors setup & CLI installer", () => {
     await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
     expect(await within(sheet).findByTestId("connect-signed-in")).toHaveTextContent("Signed in as gl-carol");
     await userEvent.click(within(sheet).getByRole("button", { name: /^Done$/i }));
+    await waitFor(() => expect(screen.queryByTestId("connector-connect-dialog")).toBeNull());
 
     // Gitea
     await userEvent.click(within(within(view).getByTestId("connector-catalog-gitea")).getByRole("button", { name: /^Connect$/i }));
@@ -314,6 +337,7 @@ describe("In-app connectors setup & CLI installer", () => {
     await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
     expect(await within(sheet).findByTestId("connect-signed-in")).toHaveTextContent("Signed in as gt-dave");
     await userEvent.click(within(sheet).getByRole("button", { name: /^Done$/i }));
+    await waitFor(() => expect(screen.queryByTestId("connector-connect-dialog")).toBeNull());
 
     // Linear
     await userEvent.click(within(within(view).getByTestId("connector-catalog-linear")).getByRole("button", { name: /^Connect$/i }));
@@ -322,6 +346,7 @@ describe("In-app connectors setup & CLI installer", () => {
     await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
     expect(await within(sheet).findByTestId("connect-signed-in")).toHaveTextContent("Signed in as Ada Linear");
     await userEvent.click(within(sheet).getByRole("button", { name: /^Done$/i }));
+    await waitFor(() => expect(screen.queryByTestId("connector-connect-dialog")).toBeNull());
 
     // Jira
     await userEvent.click(within(within(view).getByTestId("connector-catalog-jira")).getByRole("button", { name: /^Connect$/i }));
@@ -332,7 +357,9 @@ describe("In-app connectors setup & CLI installer", () => {
     await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
     expect(await within(sheet).findByTestId("connect-signed-in")).toHaveTextContent("Signed in as Grace Jira");
     await userEvent.click(within(sheet).getByRole("button", { name: /Sync now/i }));
+    await waitFor(() => expect(within(sheet).getByRole("button", { name: /^Done$/i })).not.toBeDisabled());
     await userEvent.click(within(sheet).getByRole("button", { name: /^Done$/i }));
+    await waitFor(() => expect(screen.queryByTestId("connector-connect-dialog")).toBeNull());
 
     // Account card shows Reconnect, Disconnect and Last synced.
     const card = await within(view).findByTestId("connector-github.corp-bob");
@@ -359,5 +386,87 @@ describe("In-app connectors setup & CLI installer", () => {
     await waitFor(() => expect(transport.cliInstallCalls).toHaveLength(1));
     expect(transport.cliInstallCalls[0]).toMatchObject({ confirmed: true });
     expect(panel).toHaveTextContent(/Installed/i);
+  });
+
+  it("GitHub CLI consent discloses local file storage honestly without claiming encryption", async () => {
+    const transport = new ConnectorFlowTransport();
+    const view = await openConnectors(transport);
+
+    await userEvent.click(within(within(view).getByTestId("connector-catalog-github")).getByRole("button", { name: /^Connect$/i }));
+    const sheet = await screen.findByTestId("connector-connect-dialog");
+    await userEvent.click(await within(sheet).findByRole("button", { name: /Use your GitHub CLI sign-in/i }));
+
+    const confirmPrompt = await within(sheet).findByTestId("gh-cli-confirm");
+    expect(confirmPrompt.textContent).not.toMatch(/\bencrypted\b/i);
+    expect(confirmPrompt.textContent).toMatch(/file permissions|local/i);
+  });
+
+  it("Connect dialog traps/moves focus inside the modal and closes on Escape", async () => {
+    const transport = new ConnectorFlowTransport();
+    const view = await openConnectors(transport);
+
+    const connectBtn = within(within(view).getByTestId("connector-catalog-linear")).getByRole("button", { name: /^Connect$/i });
+    await userEvent.click(connectBtn);
+    const sheet = await screen.findByTestId("connector-connect-dialog");
+
+    // Focus must move inside the modal (not remain on the underlying Connect button).
+    await waitFor(() => expect(sheet.contains(document.activeElement)).toBe(true));
+
+    // Escape closes the modal via bits-ui Dialog.
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByTestId("connector-connect-dialog")).toBeNull());
+  });
+
+  it("surfaces partial Linear sync failures and resource discovery warnings instead of false success", async () => {
+    const transport = new ConnectorFlowTransport();
+    transport.failResourcesFor.add("linear");
+    transport.partialSyncFor.add("linear");
+    const view = await openConnectors(transport);
+
+    await userEvent.click(within(within(view).getByTestId("connector-catalog-linear")).getByRole("button", { name: /^Connect$/i }));
+    const sheet = await screen.findByTestId("connector-connect-dialog");
+    await userEvent.type(within(sheet).getByLabelText(/API key/i), FAKE_LINEAR);
+    await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
+    expect(await within(sheet).findByTestId("connect-signed-in")).toHaveTextContent("Signed in as Ada Linear");
+
+    // Discovery failure must be surfaced AND Linear must remain selectable for sync.
+    const alertsAfterDiscover = await within(sheet).findAllByRole("alert");
+    expect(alertsAfterDiscover.some((el) => /couldn't reach|unreachable/i.test(el.textContent ?? ""))).toBe(true);
+    const linearCheck = await within(sheet).findByRole("checkbox", { name: /All Linear teams/i });
+    expect((linearCheck as HTMLInputElement).checked).toBe(true);
+
+    // Partial sync must surface an error and MUST NOT claim clean "Synced linear.".
+    await userEvent.click(within(sheet).getByRole("button", { name: /Sync now/i }));
+    await waitFor(() => {
+      const alerts = within(sheet).getAllByRole("alert");
+      expect(alerts.some((el) => /reconnect|expired|partial|could not/i.test(el.textContent ?? ""))).toBe(true);
+    });
+    expect(sheet.textContent).not.toContain("Synced linear.");
+    expect(ui.notice?.level).toBe("error");
+  });
+
+  it("keeps account visible for retry when Disconnect cleanup fails", async () => {
+    const transport = new ConnectorFlowTransport();
+    const view = await openConnectors(transport);
+
+    await userEvent.click(within(within(view).getByTestId("connector-catalog-linear")).getByRole("button", { name: /^Connect$/i }));
+    const sheet = await screen.findByTestId("connector-connect-dialog");
+    await userEvent.type(within(sheet).getByLabelText(/API key/i), FAKE_LINEAR);
+    await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
+    await within(sheet).findByTestId("connect-signed-in");
+    await userEvent.click(within(sheet).getByRole("button", { name: /^Done$/i }));
+
+    transport.failRemove = true;
+    const card = await within(view).findByTestId("connector-linear.ada-linear");
+    await userEvent.click(within(card).getByRole("button", { name: /Disconnect/i }));
+    await userEvent.click(await within(card).findByRole("button", { name: /Confirm disconnect/i }));
+
+    await waitFor(() => expect(ui.notice?.level).toBe("error"));
+    expect(within(view).getByTestId("connector-linear.ada-linear")).toBeInTheDocument();
+
+    // Retrying once cleanup succeeds removes the account.
+    transport.failRemove = false;
+    await userEvent.click(within(card).getByRole("button", { name: /Confirm disconnect/i }));
+    await waitFor(() => expect(within(view).queryByTestId("connector-linear.ada-linear")).toBeNull());
   });
 });

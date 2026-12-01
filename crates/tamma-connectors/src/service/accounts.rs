@@ -446,6 +446,24 @@ impl Connectors {
                 "the provider did not identify the credential's principal",
             ));
         }
+        // Defense in depth: never persist or emit provider-returned identity fields that echo the
+        // submitted secret (ignore `installation` when it is simply the caller-supplied host).
+        let raw_secret = secret.expose();
+        let echoes_secret = |field: &str| {
+            !field.is_empty()
+                && (field == raw_secret || (raw_secret.len() >= 8 && field.contains(raw_secret)))
+        };
+        let remote_installation = installation.as_deref().filter(|inst| *inst != host);
+        if echoes_secret(&who.id)
+            || echoes_secret(&who.login)
+            || remote_installation.is_some_and(echoes_secret)
+        {
+            return Err(ConnectorError::coded(
+                ErrorCode::InvalidRequest,
+                codes::REMOTE,
+                "the provider returned an invalid account identity",
+            ));
+        }
         let identity = account_identity(kind, &host, &who.id, installation.as_deref());
         // Existing account: the explicit id, else the same remote identity (rotation).
         let existing = self.read(|c| {
@@ -588,13 +606,20 @@ impl Connectors {
             .emit(tx)?;
             Ok(())
         })?;
-        // Only now retire older credential generations.
-        if let Err(e) = self.vault.prune(&account_id, Some(generation)) {
-            tracing::warn!(error = %e, "pruning old credential generations failed");
-        }
+        // Only now retire older credential generations — surface cleanup failures instead of
+        // silently leaving stale secrets on disk.
         let account = self
             .read(|c| load(c, &account_id))?
             .ok_or_else(|| ConnectorError::internal("account vanished"))?;
+        if let Err(e) = self.vault.prune(&account_id, Some(generation)) {
+            tracing::warn!(error = %e, account_id = %account_id, "pruning old credential generations failed");
+            return Err(ConnectorError::coded(
+                ErrorCode::Internal,
+                codes::CLEANUP_FAILED,
+                "the new credential was saved, but the previous saved credential could not be removed; reconnect again to retry cleanup",
+            )
+            .with_detail(json!({"account": account.to_json(), "status": status})));
+        }
         Ok(json!({"account": account.to_json(), "status": status}))
     }
 
@@ -643,6 +668,16 @@ impl Connectors {
                 ));
             }
         }
+        // Remove stored credentials BEFORE marking the account removed in SQLite. If cleanup
+        // fails, keep the account active so the user gets a plain error and can retry disconnecting.
+        if let Err(e) = self.vault.prune(&account.account_id, None) {
+            tracing::warn!(error = %e, account_id = %account.account_id, "removing account credentials failed");
+            return Err(ConnectorError::coded(
+                ErrorCode::Internal,
+                codes::CLEANUP_FAILED,
+                "could not remove the saved credential for this account; the account is still connected so you can retry disconnecting",
+            ));
+        }
         let now = tamma_core::now_rfc3339();
         let quarantined = self.tx(|tx| {
             tx.execute(
@@ -666,9 +701,6 @@ impl Connectors {
             .emit(tx)?;
             Ok(q)
         })?;
-        if let Err(e) = self.vault.prune(&account.account_id, None) {
-            tracing::warn!(error = %e, "removing account credentials failed");
-        }
         Ok(
             json!({"removed": true, "account_id": account.account_id, "quarantined_mutations": quarantined}),
         )
