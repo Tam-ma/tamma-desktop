@@ -850,7 +850,7 @@ export const en = {
   "limits.noticeOutUnknown": "{account} is out of usage. Tamma will check again and say when it's back.",
   "limits.noticeBack": "{account} is available again",
   "limits.runWaiting": "Waiting for {account} — resumes at {time}",
-  "limits.runWaitingUnknown": "Waiting for {account} — reset time unknown, checking every 5 minutes",
+  "limits.runWaitingUnknown": "Waiting for {account} — reset time unknown; resumes when it's back",
   "limits.anAccount": "an account",
   "usage.checkedJustNow": "Checked just now",
   "usage.checkedAgo": "Checked {time} ago",

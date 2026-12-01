@@ -29,38 +29,35 @@ use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate,
 /// Bookmark gate of the "No independent reviewer" question.
 const REVIEWER_GATE: &str = "reviewer";
 
-/// With no reset time known, a run waiting on limits is re-checked on the account re-check
-/// cadence.
-pub const LIMITS_RECHECK_MS: i64 = tamma_providers::limits::RECHECK_MIN_GAP_MS;
-
-/// A turn the hub suspended because every candidate account is out of usage →
-/// `{resumes_at_ms, accounts: [{id, resets_at_ms}]}` (metadata only).
+/// A turn the hub suspended only because of account limits (its `waiting_on` accounts) →
+/// `{resumes_at_ms, accounts: [{id, resets_at_ms}]}` (metadata only). Waits that need a person
+/// (sign-in, budget, approval) are not limit waits.
 fn limits_wait(turn: &Value) -> Option<Value> {
     if turn["status"] != "suspended" {
         return None;
     }
     let s = &turn["suspension"];
-    if !matches!(
-        s["reason"].as_str(),
-        Some("all_candidates_unavailable" | "pinned_never_switch")
-    ) {
+    let waiting: Vec<&str> = s["waiting_on"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if waiting.is_empty() {
         return None;
     }
-    let mut accounts: Vec<Value> = Vec::new();
-    for d in s["decisions"].as_array()? {
-        let Some(out) = d["exclusions"]
-            .as_array()
-            .and_then(|x| x.iter().find(|x| x["reason"] == "quota_exhausted"))
-        else {
-            continue;
-        };
-        if !accounts.iter().any(|a| a["id"] == d["instance_id"]) {
-            accounts.push(json!({"id": d["instance_id"], "resets_at_ms": out["resets_at_ms"]}));
-        }
-    }
-    if accounts.is_empty() {
-        return None;
-    }
+    let accounts: Vec<Value> = waiting
+        .iter()
+        .map(|id| {
+            let resets = s["decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| d["instance_id"] == *id)
+                .filter_map(|d| d["next_eligible_at_ms"].as_i64())
+                .min();
+            json!({"id": id, "resets_at_ms": resets})
+        })
+        .collect();
     Some(json!({"resumes_at_ms": s["next_eligible_at_ms"], "accounts": accounts}))
 }
 
@@ -682,7 +679,7 @@ fn limits_wait_message(names: &[String], resumes_at_ms: Option<i64>) -> String {
             format!("Waiting for {who} — resumes at {at} UTC")
         }
         None => format!(
-            "Waiting for {who} — its reset time isn't known yet, so Tamma checks again every 5 minutes"
+            "Waiting for {who} — its reset time isn't known yet; Tamma checks it every 5 minutes and resumes when it's back"
         ),
     }
 }
@@ -1690,13 +1687,11 @@ impl Workflows {
             .collect()
     }
 
-    /// Resumes runs that waited for an account's usage to reset, once the reset time passed,
-    /// an account came back (`account_back`, from the hub's re-check), or — with no reset time
-    /// known — every [`LIMITS_RECHECK_MS`]. The resume is generation-checked; the step then
-    /// runs under the normal routing rules (which re-check stale readings first). Returns the
-    /// runs resumed.
-    pub fn limits_tick(&self, account_back: bool) -> Result<Vec<String>> {
-        let now_ms = self.now_ms();
+    /// Resumes runs that waited for an account's usage to reset, once `ready` says one of the
+    /// accounts it waits on can run again (the hub's answer after its re-check, so an early
+    /// reset counts and a passed reset time alone does not). The resume is generation-checked;
+    /// the step then runs under the normal routing rules. Returns the runs resumed.
+    pub fn limits_tick(&self, ready: &dyn Fn(&[String]) -> bool) -> Result<Vec<String>> {
         let rows: Vec<(String, i64, String)> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT workflow_id, generation, escalation FROM workflows
@@ -1716,15 +1711,13 @@ impl Workflows {
             if limits["generation"].as_i64() != Some(generation) {
                 continue;
             }
-            let due = match limits["resumes_at_ms"].as_i64() {
-                Some(at) => at <= now_ms || account_back,
-                None => {
-                    account_back
-                        || limits["since_ms"]
-                            .as_i64()
-                            .is_none_or(|since| now_ms - since >= LIMITS_RECHECK_MS)
-                }
-            };
+            let accounts: Vec<String> = limits["accounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["id"].as_str().map(str::to_owned))
+                .collect();
+            let due = !accounts.is_empty() && ready(&accounts);
             if !due {
                 continue;
             }
@@ -3910,8 +3903,10 @@ mod tests {
     fn a_turn_suspended_on_limits_becomes_a_wait_with_its_details() {
         let turn = json!({"status": "suspended", "suspension": {
             "reason": "all_candidates_unavailable", "next_eligible_at_ms": 5_000,
+            "waiting_on": ["glm-work"],
             "decisions": [
-                {"instance_id": "glm-work", "exclusions": [{"reason": "quota_exhausted", "window": "session", "resets_at_ms": 5_000}]},
+                {"instance_id": "glm-work", "next_eligible_at_ms": 5_000,
+                 "exclusions": [{"reason": "quota_exhausted", "window": "session", "resets_at_ms": 5_000}]},
                 {"instance_id": "kimi", "exclusions": [{"reason": "auth_required"}]},
             ],
         }});
@@ -3930,18 +3925,19 @@ mod tests {
             json!([{"id": "glm-work", "resets_at_ms": 5_000}])
         );
 
-        // Waiting on a person, or nobody signed in, is not a limits wait.
-        let mut asks = turn.clone();
-        asks["suspension"]["reason"] = json!("approval_required");
+        // A wait that needs a person (no account held back only by its limits) is not one.
+        let mut person = turn.clone();
+        person["suspension"]["waiting_on"] = json!([]);
         assert_ne!(
-            provider_failure(&asks).reason.as_deref(),
+            provider_failure(&person).reason.as_deref(),
             Some(crate::ports::WAITING_FOR_LIMITS)
         );
-        let mut signed_out = turn.clone();
-        signed_out["suspension"]["decisions"] =
-            json!([{"instance_id": "kimi", "exclusions": [{"reason": "auth_required"}]}]);
+        person["suspension"]
+            .as_object_mut()
+            .unwrap()
+            .remove("waiting_on");
         assert_ne!(
-            provider_failure(&signed_out).reason.as_deref(),
+            provider_failure(&person).reason.as_deref(),
             Some(crate::ports::WAITING_FOR_LIMITS)
         );
         assert_eq!(

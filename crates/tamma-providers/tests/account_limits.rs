@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
-use tamma_providers::driver::ProviderError;
+use tamma_providers::driver::{ErrorKind, ProviderError};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow, WindowKind};
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
@@ -214,7 +214,34 @@ fn a_limit_error_without_a_reset_time_uses_the_stored_window() {
     let a = &view["accounts"][0];
     assert_eq!(a["state"], "out");
     assert_eq!(a["resetsAtMs"], T0 + 2 * HOUR);
+    // The window the error names was read exactly by the provider.
+    assert_eq!(a["resetSource"], "exact");
+
+    // An error naming no window: the fullest window's reset is a guess, said as such.
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("a").unwrap();
+    let mut unnamed = ProviderError::new(ErrorKind::QuotaExhausted, "quota exceeded");
+    unnamed.window_kind = Some(WindowKind::Other);
+    rig.factory.account("a").fail_next_turn(unnamed);
+    rig.turn("wf-1", false);
+    let a = &rig.hub.limits_view()["accounts"][0];
+    assert_eq!(a["resetsAtMs"], T0 + 2 * HOUR);
     assert_eq!(a["resetSource"], "estimated");
+}
+
+#[test]
+fn an_estimate_from_error_text_never_replaces_the_providers_exact_time() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("a").unwrap();
+    let mut guessed = out_of_usage(Some(T0 + 30 * MIN));
+    guessed.reset_source = Some(tamma_providers::limits::ResetSource::Estimated);
+    rig.factory.account("a").fail_next_turn(guessed);
+    rig.turn("wf-1", false);
+    let a = &rig.hub.limits_view()["accounts"][0];
+    assert_eq!(a["resetsAtMs"], T0 + 2 * HOUR);
+    assert_eq!(a["resetSource"], "exact");
 }
 
 #[test]
@@ -351,29 +378,153 @@ fn a_passed_reset_time_while_still_limited_stays_limited_and_is_re_checked_later
 }
 
 #[test]
-fn without_a_quiet_usage_read_a_recovery_trial_runs_at_most_every_five_minutes() {
-    // Never read quietly (no usage read known for this account).
+fn without_a_quiet_usage_read_the_account_is_tried_once_per_reset_time() {
     let rig = Rig::new(&["a"]);
-    rig.factory.account("a").fail_next_turn(out_of_usage(None));
-    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    // The tool has no quiet usage read (the scripted default): known after one check.
+    rig.hub.probe("a").unwrap();
+    let probes = rig.probes("a");
     let turns = || rig.factory.account("a").counters().turns;
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(turns(), 1);
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
+
+    // Before the reset: no turn at all.
+    rig.clock.advance(30 * MIN);
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
     assert_eq!(turns(), 1);
 
-    // No reset time: wait the re-check gap, then one small real turn finds it still out.
-    rig.clock.advance(MIN);
-    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
-    assert_eq!(turns(), 1);
-    rig.clock.advance(5 * MIN);
-    rig.factory.account("a").fail_next_turn(out_of_usage(None));
+    // After the reset: one try, which finds it still out until a newer time.
+    rig.clock.set(T0 + HOUR + 1_000);
+    assert!(rig.hub.ready_to_resume(&["a".into()]));
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + 2 * HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_eq!(turns(), 2);
+    assert_eq!(r["suspension"]["next_eligible_at_ms"], T0 + 2 * HOUR);
+    assert_eq!(r["suspension"]["waiting_on"], json!(["a"]));
+
+    // Not again before that newer reset, however often work asks.
+    rig.clock.advance(10 * MIN);
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
     assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
     assert_eq!(turns(), 2);
-    assert_eq!(rig.probes("a"), 0);
 
-    // Five minutes later the next trial succeeds: back, once.
-    rig.clock.advance(MIN);
-    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
-    rig.clock.advance(5 * MIN);
+    rig.clock.set(T0 + 2 * HOUR + 1_000);
     assert_eq!(rig.turn("wf-1", false)["status"], "completed");
+    assert_eq!(turns(), 3);
+    assert_eq!(rig.probes("a"), probes, "no quiet read to use");
     assert_eq!(rig.notices("a", "out"), 1);
     assert_eq!(rig.notices("a", "back"), 1);
+
+    // With no reset time and no quiet read it waits: no blind turns, ever.
+    let rig = Rig::new(&["a"]);
+    rig.hub.probe("a").unwrap();
+    rig.factory.account("a").fail_next_turn(out_of_usage(None));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    for _ in 0..3 {
+        rig.clock.advance(2 * HOUR);
+        assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    }
+    assert_eq!(rig.factory.account("a").counters().turns, 1);
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
+}
+
+#[test]
+fn an_account_never_checked_is_read_quietly_before_any_retry() {
+    let rig = Rig::new(&["a"]);
+    // No reading yet (fresh start): the limit comes from a failed turn.
+    rig.factory
+        .account("a")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(rig.probes("a"), 0);
+    // After the reset the quiet usage read runs first and shows it back: the work runs once.
+    rig.clock.set(T0 + HOUR + 1_000);
+    rig.reads("a", 2.0, T0 + 6 * HOUR);
+    assert_eq!(rig.turn("wf-1", false)["status"], "completed");
+    assert_eq!(rig.probes("a"), 1);
+    assert_eq!(rig.factory.account("a").counters().turns, 2);
+    assert_eq!(
+        rig.of("PROVIDER.LIMIT.RESET_DETECTED")[0]["detection"],
+        "scheduled"
+    );
+}
+
+#[test]
+fn same_company_accounts_are_not_balanced_for_long_tasks() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 92.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    let r = rig.turn("long", true);
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+    assert_eq!(rig.factory.account("b").counters().turns, 0);
+}
+
+#[test]
+fn usage_wobbling_around_ninety_percent_posts_nothing() {
+    let rig = Rig::new(&["a"]);
+    for pct in [90.2, 89.7, 90.4, 89.8, 90.1] {
+        rig.reads("a", pct, T0 + 3 * HOUR);
+        rig.hub.probe("a").unwrap();
+        rig.clock.advance(MIN);
+    }
+    assert!(rig.of("PROVIDER.LIMIT.RESET_DETECTED").is_empty());
+    assert!(rig.of("PROVIDER.LIMIT.NOTICE").is_empty());
+}
+
+#[test]
+fn an_unnamed_outage_later_named_is_said_once() {
+    let rig = Rig::new(&["a", "b"]);
+    let mut unnamed = ProviderError::new(ErrorKind::QuotaExhausted, "quota exceeded");
+    unnamed.window_kind = Some(WindowKind::Other);
+    rig.factory.account("a").fail_next_turn(unnamed);
+    rig.turn("wf-1", false);
+    assert_eq!(rig.notices("a", "out"), 1);
+    // A later reading names the window that ran out: the same outage, not a second notice.
+    rig.clock.advance(11 * MIN);
+    rig.reads("a", 100.0, T0 + 3 * HOUR);
+    rig.hub.probe("a").unwrap();
+    assert_eq!(rig.notices("a", "out"), 1);
+    let a = &rig.hub.limits_view()["accounts"][0];
+    assert_eq!(a["window"], "5h");
+    assert_eq!(a["resetsAtMs"], T0 + 3 * HOUR);
+}
+
+#[test]
+fn an_agent_sees_only_the_accounts_its_project_can_use() {
+    let rig = Rig::new(&["a"]);
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "other", "driver": "claude", "account": "client-x",
+            "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "other-coding", "scope": {"project": "other", "role": "coder"},
+            "entries": [{"instance_id": "other", "model": "m"}],
+        }})))
+        .unwrap();
+    let ids = |v: Value| -> Vec<String> {
+        v["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["accountId"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids(rig.hub.limits_view_for(Some("shop"))), vec!["a"]);
+    let mut other = ids(rig.hub.limits_view_for(Some("other")));
+    other.sort();
+    assert_eq!(other, vec!["a", "other"]);
+    assert!(!rig
+        .hub
+        .limits_view_for(Some("shop"))
+        .to_string()
+        .contains("client-x"));
 }

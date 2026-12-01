@@ -1266,16 +1266,16 @@ impl Threads {
 
     // -------------------------------------------------------------- waiting on limits
 
-    /// Re-drives threads whose last turn waited because every account that could run it was
-    /// out of usage, once the wait is over: the reset time passed, an account came back
-    /// (`account_back`), or — with no reset time known — at most every five minutes. Routing
-    /// applies the normal rules to the resumed turn. Returns the threads resumed.
-    pub fn resume_waiting(&self, now_ms: i64, account_back: bool) -> Result<Vec<String>> {
-        const RETRY_UNKNOWN_MS: i64 = 5 * 60_000;
-        let rows: Vec<(String, Option<String>, Option<i64>)> = self.read(|c| {
+    /// Re-drives threads whose last turn waited only on account limits (the suspension names
+    /// the accounts it waits on), once `ready` says one of those accounts can run again — the
+    /// hub's answer after its re-check. Waits that need a person (sign-in, budget, approval,
+    /// role rules) never resume here. Before resuming, the thread's governance is checked again:
+    /// a floor, policy or autonomy change while it waited keeps it parked and says why (once).
+    /// Returns the threads resumed.
+    pub fn resume_waiting(&self, ready: &dyn Fn(&[String]) -> bool) -> Result<Vec<String>> {
+        let rows: Vec<(String, Option<String>)> = self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT t.thread_id, a.output,
-                        CAST((julianday(a.finished_at) - 2440587.5) * 86400000 AS INTEGER)
+                "SELECT t.thread_id, a.output
                  FROM threads t
                  JOIN thread_attempts a ON a.thread_id = t.thread_id
                  WHERE t.work_state = 'idle' AND t.cancel_fenced = 0
@@ -1285,31 +1285,49 @@ impl Threads {
                  ORDER BY t.thread_id",
             )?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
         let mut resumed = Vec::new();
-        for (thread_id, output, finished_ms) in rows {
+        for (thread_id, output) in rows {
             let reason: Value = output
                 .as_deref()
                 .and_then(|o| serde_json::from_str(o).ok())
                 .unwrap_or(Value::Null);
-            // Only waits on account limits resume by themselves (an approval waits for a person).
-            if !matches!(
-                reason["reason"].as_str(),
-                Some("all_candidates_unavailable" | "pinned_never_switch")
-            ) {
+            let waiting_on: Vec<String> = reason["waiting_on"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_owned))
+                .collect();
+            if waiting_on.is_empty() || !ready(&waiting_on) {
                 continue;
             }
-            let due = match reason["next_eligible_at_ms"].as_i64() {
-                Some(at) => at <= now_ms || account_back,
-                None => account_back || finished_ms.is_none_or(|f| now_ms - f >= RETRY_UNKNOWN_MS),
-            };
-            if due {
-                self.kick(&thread_id);
-                resumed.push(thread_id);
+            if let Err(why) = self.resume_allowed(&thread_id)? {
+                self.tx(|tx| {
+                    let mut row = load_thread(tx, &thread_id)?;
+                    let note = clip(&format!("waiting: {why}"), 300);
+                    if row.last_error.as_deref() != Some(note.as_str()) {
+                        row.last_error = Some(note.clone());
+                        tx.execute(
+                            "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
+                            params![row.thread_id, note],
+                        )?;
+                        ev(
+                            "THREAD.RESUME.BLOCKED",
+                            json!({"threadId": row.thread_id, "reason": why}),
+                        )
+                        .tag("threadId", &row.thread_id)
+                        .tag("projectId", &row.project_id)
+                        .emit(tx)?;
+                    }
+                    Ok(())
+                })?;
+                continue;
             }
+            self.kick(&thread_id);
+            resumed.push(thread_id);
         }
         Ok(resumed)
     }

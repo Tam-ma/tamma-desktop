@@ -637,17 +637,15 @@ pub fn evaluate(
                     }
                     if let Some(u) = oracle.usage(&e.instance_id) {
                         if let Some(b) = u.blocks(Some(&e.model)) {
-                            // With no quiet usage read, a small real turn re-checks the
-                            // account once its reset time passes (or, with no reset time,
-                            // after a pause), at most once per re-check gap.
-                            let gap = crate::limits::RECHECK_MIN_GAP_MS;
-                            let due = match b.resets_at_ms {
-                                Some(r) => r <= now,
-                                None => now - b.observed_at_ms >= gap,
-                            };
-                            let spaced = !b.recovery_trial_used
-                                || b.last_trial_ms.is_none_or(|t| now - t >= gap);
-                            let can_trial = due && u.probe_supported != Some(true) && spaced;
+                            // With no quiet usage read, the account is tried again once its reset
+                            // time has passed: one turn per reset time, recorded when it is sent.
+                            // With no reset time known it waits (never repeated blind turns).
+                            let due = b.resets_at_ms.is_some_and(|r| r <= now);
+                            let fresh_reset =
+                                b.last_trial_ms.zip(b.resets_at_ms).is_none_or(|(t, r)| {
+                                    t < r && now - t >= crate::limits::RECHECK_MIN_GAP_MS
+                                });
+                            let can_trial = due && u.probe_supported == Some(false) && fresh_reset;
                             if can_trial {
                                 trial = true;
                             } else {

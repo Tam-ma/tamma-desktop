@@ -370,6 +370,8 @@ pub struct UsageSample {
 }
 
 const MAX_SAMPLES: usize = 20_000;
+/// At most this many observed (Tier-2) windows are kept per account.
+pub const MAX_PASSIVE: usize = 32;
 const SAMPLE_RETENTION_MS: i64 = 31 * 24 * 3_600_000;
 
 /// Result of applying one probe.
@@ -504,6 +506,7 @@ impl UsageState {
             for w in snapshot.windows {
                 self.passive.insert(w.id.clone(), w);
             }
+            self.prune_passive(snapshot.checked_at_ms);
             // Tier 1 stays unsupported; previous readings and blocks are untouched.
             if self.upstream.is_empty() {
                 self.unavailable = Some(Unavailability::Unsupported);
@@ -530,6 +533,7 @@ impl UsageState {
         for w in &snapshot.windows {
             self.upstream.insert(w.id.clone(), w.clone());
         }
+        self.prune_passive(snapshot.checked_at_ms);
         self.last_checked_ms = Some(snapshot.checked_at_ms);
         self.last_success_ms = Some(snapshot.checked_at_ms);
         self.stale = false;
@@ -559,14 +563,28 @@ impl UsageState {
                 effects.recovered = true;
             }
         }
-        // Still limited after the expected reset: keep the block, with the newer reset time.
+        // Still limited after the expected reset: keep the block, with the newer reset time. A
+        // block from an error that named no window adopts the full window that resets last.
         if let Some(block) = &mut self.hard_block {
             if snapshot.checked_at_ms > block.observed_at_ms {
-                if let Some(w) = snapshot.windows.iter().find(|w| {
-                    w.used_percent >= 100.0
-                        && (block.window_id.as_deref() == Some(w.id.as_str())
-                            || block.kind == Some(w.kind))
-                }) {
+                let full = || snapshot.windows.iter().filter(|w| w.used_percent >= 100.0);
+                let unnamed = block.window_id.is_none()
+                    && matches!(block.kind, None | Some(WindowKind::Other));
+                let matched = full()
+                    .find(|w| {
+                        block.window_id.as_deref() == Some(w.id.as_str())
+                            || (!unnamed && block.kind == Some(w.kind))
+                    })
+                    .or_else(|| {
+                        unnamed
+                            .then(|| full().max_by_key(|w| w.resets_at_ms.unwrap_or(i64::MIN)))
+                            .flatten()
+                    });
+                if let Some(w) = matched {
+                    if unnamed {
+                        block.window_id = Some(w.id.clone());
+                        block.kind = Some(w.kind);
+                    }
                     if w.resets_at_ms.is_some() {
                         block.resets_at_ms = w.resets_at_ms;
                         block.reset_source = Some(crate::limits::ResetSource::Exact);
@@ -576,10 +594,19 @@ impl UsageState {
             }
         }
         if effects.reset.is_none() {
-            // A nearly-used-up window that is now well below the line has reset.
+            // A nearly-used-up window reset: it fell well below the line, or its reset time
+            // passed and the window moved on. A rolling window wobbling around 90% is neither.
+            let now = snapshot.checked_at_ms;
             if let Some(before) = near_before.iter().find(|b| {
                 self.upstream.get(&b.id).is_some_and(|w| {
-                    w.used_percent < crate::limits::NEAR_PCT && w.used_percent < b.used_percent
+                    let dropped = w.used_percent <= b.used_percent - crate::limits::RESET_DROP_PCT
+                        && w.used_percent < crate::limits::NEAR_PCT;
+                    let rolled = w.used_percent < crate::limits::NEAR_PCT
+                        && b.resets_at_ms.is_some_and(|r| r <= now)
+                        && w.resets_at_ms
+                            .zip(b.resets_at_ms)
+                            .is_some_and(|(n, o)| n > o);
+                    dropped || rolled
                 })
             }) {
                 effects.reset = Some(crate::limits::ResetDetection::at(
@@ -734,6 +761,24 @@ impl UsageState {
         self.transient.cooldown_until_ms.filter(|u| *u > now_ms)
     }
 
+    /// Drops observed windows whose reset passed and keeps at most [`MAX_PASSIVE`] (the ones
+    /// that reset last).
+    pub fn prune_passive(&mut self, now_ms: i64) {
+        self.passive
+            .retain(|_, w| w.resets_at_ms.is_none_or(|r| r > now_ms));
+        while self.passive.len() > MAX_PASSIVE {
+            let Some(first) = self
+                .passive
+                .values()
+                .min_by_key(|w| w.resets_at_ms.unwrap_or(i64::MIN))
+                .map(|w| w.id.clone())
+            else {
+                break;
+            };
+            self.passive.remove(&first);
+        }
+    }
+
     /// Tier 2: extracts rate-limit windows from response headers.
     pub fn ingest_headers(&mut self, headers: &[(String, String)], now_ms: i64) -> bool {
         let windows = windows_from_headers(headers, now_ms);
@@ -741,35 +786,45 @@ impl UsageState {
         for w in windows {
             self.passive.insert(w.id.clone(), w);
         }
+        self.prune_passive(now_ms);
         if changed {
             self.passive_observed_ms = Some(now_ms);
         }
         changed
     }
 
-    /// The stored reset time for a limit error that carried none: the named window, else a
-    /// window of the same kind, else the fullest window when it is nearly used up. Only
-    /// future times count.
+    /// The stored reset time for a limit error: the named window or a window of the same kind
+    /// (as exact as the reading that stored it), else the fullest window when it is nearly used
+    /// up (a guess, estimated). Only future times count.
     pub fn stored_reset_for(
         &self,
         window_id: Option<&str>,
         kind: Option<WindowKind>,
         now_ms: i64,
-    ) -> Option<i64> {
+    ) -> Option<(i64, crate::limits::ResetSource)> {
+        use crate::limits::ResetSource;
         let windows: Vec<&UsageWindow> = self
             .upstream
             .values()
             .chain(self.passive.values())
             .filter(|w| w.resets_at_ms.is_some_and(|r| r > now_ms))
             .collect();
+        let exact = |w: &UsageWindow| {
+            let src = if w.provenance == Provenance::LocalPlanLimit {
+                ResetSource::Estimated
+            } else {
+                ResetSource::Exact
+            };
+            w.resets_at_ms.map(|r| (r, src))
+        };
         if let Some(id) = window_id {
             if let Some(w) = windows.iter().find(|w| w.id == id) {
-                return w.resets_at_ms;
+                return exact(w);
             }
         }
         if let Some(k) = kind.filter(|k| !matches!(k, WindowKind::Other | WindowKind::Custom)) {
             if let Some(w) = windows.iter().find(|w| w.kind == k) {
-                return w.resets_at_ms;
+                return exact(w);
             }
         }
         windows
@@ -777,6 +832,7 @@ impl UsageState {
             .filter(|w| w.used_percent >= crate::limits::NEAR_PCT)
             .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
             .and_then(|w| w.resets_at_ms)
+            .map(|r| (r, ResetSource::Estimated))
     }
 
     /// Rate-limit state a tool reported while a turn ran (Claude's `rate_limit_event`, Codex's
@@ -829,6 +885,7 @@ impl UsageState {
                 },
             );
         }
+        self.prune_passive(now_ms);
         if !seen.is_empty() {
             self.passive_observed_ms = Some(now_ms);
         }
@@ -905,6 +962,11 @@ impl UsageState {
         self.all_windows(limits, now_ms)
             .iter()
             .filter(|w| w.applies_to(model))
+            // A window past its reset says nothing about now (local plan caps roll by samples).
+            .filter(|w| {
+                w.provenance == Provenance::LocalPlanLimit
+                    || w.resets_at_ms.is_none_or(|r| r > now_ms)
+            })
             .map(|w| w.used_percent)
             .fold(None, |acc: Option<f64>, p| {
                 Some(acc.map_or(p, |a| a.max(p)))
@@ -965,9 +1027,10 @@ impl UsageState {
 /// Parses `retry-after`/reset header values: seconds, Go-style durations (`1m30s`, `250ms`) or
 /// RFC 3339 instants.
 pub fn parse_reset(raw: &str, now_ms: i64) -> Option<i64> {
+    let raw = raw.trim();
     if let Ok(secs) = raw.parse::<f64>() {
         // Large values are epochs (`x-ratelimit-reset: 1764650365`), not offsets.
-        return secs.is_finite().then(|| {
+        return (secs.is_finite() && secs >= 0.0).then(|| {
             if secs >= 1e12 {
                 secs as i64
             } else if secs >= 1e9 {

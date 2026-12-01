@@ -363,6 +363,8 @@ impl Agent for HubAgent {
             "phase": req.action,
             "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
             "max_output_tokens": 8192,
+            // A workflow step is long work: avoid an account that is nearly used up.
+            "long_task": true,
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
@@ -636,7 +638,7 @@ impl Implementer for HubAgent {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id, "project_id": req.project_id,
             "role": "implementer", "phase": req.phase, "task": instruction,
-            "input": req.render_prompt(),
+            "input": req.render_prompt(), "long_task": true,
         }))
         .map_err(|e| PortError::fatal(e.to_string()))?;
         spec.cwd = Some(req.worktree_path.clone());

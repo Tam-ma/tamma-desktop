@@ -937,7 +937,7 @@ fn an_alert_watcher_for_another_repository_is_refused_when_created() {
 struct FixedLimits;
 
 impl tamma_workflows::tools::LimitsSource for FixedLimits {
-    fn limits(&self) -> Value {
+    fn limits(&self, _project_id: &str) -> Value {
         json!({"nearlyUsedUpPct": 90.0, "accounts": [
             {"accountId": "glm-work", "account": "Work", "provider": "GLM", "state": "out",
              "usedPct": 100.0, "window": "5h", "resetsAt": "2026-12-01T23:39:25Z",

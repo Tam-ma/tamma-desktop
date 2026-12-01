@@ -164,7 +164,7 @@ describe("live projection", () => {
     expect(s.projects.find((p) => p.id === "shop")?.currentTask).toMatch(/^Waiting for GLM Work — resumes at \w{3} 23:39$/);
 
     applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "plan", gate: "limits", accounts: ["GLM Work"], resumesAtMs: null })], false, fx);
-    expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("Waiting for GLM Work — reset time unknown, checking every 5 minutes");
+    expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("Waiting for GLM Work — reset time unknown; resumes when it's back");
 
     applyStoredEvents(s, [ev("WORKFLOW.RUN.RESUMED", { workflow_id: "wf-1", project_id: "shop", status: "running", stage_id: "plan", resumed_by: "limits" })], false, fx);
     expect(s.workflowRuns["wf-1"]!.waitingForLimits).toBeUndefined();
@@ -182,6 +182,11 @@ describe("live projection", () => {
     expect(out[0]).toMatchObject({ level: "error" });
     expect(out[0]!.type === "notice" && out[0]!.message).toMatch(/^GLM Work is out until \w{3} 23:39$/);
 
+    // The bars and badges re-read the fresh limits, once per batch of events.
+    expect(fx.filter((e) => e.type === "limits.read")).toHaveLength(1);
+    applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "zai", provider: "Z.ai", account: "Team", notice: "out", resetsAt: resets, resetSource: "estimated", limits: { state: "out", resets_at_ms: resets, source: "estimated" } })], false, fx);
+    expect(fx.filter((e) => e.type === "notice").at(-1)).toMatchObject({ message: expect.stringMatching(/^Z\.ai Team is out until \w{3} 23:39 · estimated$/) });
+    expect(s.accounts.find((a) => a.id === "zai")?.limit).toMatchObject({ state: "out", source: "estimated" });
     applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "kimi", provider: "Kimi", account: "", notice: "out" })], false, fx);
     expect(fx.at(-1)).toMatchObject({ type: "notice", message: "Kimi is out of usage. Tamma will check again and say when it's back." });
 

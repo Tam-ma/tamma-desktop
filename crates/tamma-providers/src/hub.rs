@@ -112,6 +112,11 @@ pub struct Suspension {
     pub proposed: Option<Selection>,
     pub decisions: Vec<CandidateDecision>,
     pub at_ms: i64,
+    /// Accounts held back only by their limits (out of usage, cooling down or nearly used up):
+    /// the work waits for one of them to come back. Empty when the wait needs a person (sign
+    /// in, budget, approval, a role or tier rule), which never resumes on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<String>,
 }
 
 /// Per-workflow routing state.
@@ -1000,6 +1005,28 @@ fn suspension(
     let when = next
         .map(|n| format!(" Next eligible retry: {}.", rfc3339(n)))
         .unwrap_or_default();
+    let mut waiting_on: Vec<String> = Vec::new();
+    if reason != "approval_required" {
+        for d in decisions {
+            let limited = d.exclusions.iter().any(|x| {
+                matches!(
+                    x,
+                    Exclusion::QuotaExhausted { .. } | Exclusion::CircuitOpen { .. }
+                )
+            });
+            let only_limits = d.exclusions.iter().all(|x| {
+                matches!(
+                    x,
+                    Exclusion::QuotaExhausted { .. }
+                        | Exclusion::CircuitOpen { .. }
+                        | Exclusion::OverThreshold { .. }
+                )
+            });
+            if limited && only_limits && !waiting_on.contains(&d.instance_id) {
+                waiting_on.push(d.instance_id.clone());
+            }
+        }
+    }
     Suspension {
         reason: reason.into(),
         detail: format!("{lead} {}.{when} {action}", parts.join(" | ")),
@@ -1007,6 +1034,7 @@ fn suspension(
         proposed,
         decisions: decisions.to_vec(),
         at_ms: now,
+        waiting_on,
     }
 }
 
@@ -1155,6 +1183,7 @@ impl HubState {
         &mut self,
         inst: &ProviderInstance,
         reset: Option<(crate::limits::ResetDetection, Option<String>, Option<i64>)>,
+        recovered: bool,
         now: i64,
     ) -> Vec<ProviderEvent> {
         use crate::limits::LimitState;
@@ -1166,21 +1195,30 @@ impl HubState {
         let mut post_out = false;
         let mut post_back = false;
         if status.state == LimitState::Out {
-            if u.notices.out.as_deref() != Some(key.as_str()) {
-                u.notices.out = Some(key);
-                u.notices.near = None;
-                post_out = true;
+            match u.notices.out.as_deref() {
+                // One outage: an unnamed "out" that a later reading names is the same outage.
+                Some(o) if o == key || o == "any" || key == "any" => {
+                    if o == "any" {
+                        u.notices.out = Some(key);
+                    }
+                }
+                _ => {
+                    u.notices.out = Some(key);
+                    post_out = true;
+                }
             }
+            u.notices.near = None;
         } else {
-            // Back once: an announced "out" cleared, or a reset cleared a warning.
-            if u.notices.out.is_some() || (reset.is_some() && u.notices.near.is_some()) {
-                u.notices = crate::usage::LimitNotices::default();
+            // "Back" only ends an announced outage, and only when the account is known to run:
+            // usable (ok or nearly used up) or a verified recovery. A reading that merely
+            // expired (unknown) is not "back".
+            let usable = matches!(status.state, LimitState::Ok | LimitState::Near);
+            if u.notices.out.is_some() && (usable || recovered) {
+                u.notices.out = None;
                 post_back = true;
             }
-            // A warning, not a notice: the badge shows it; a reset clears it.
-            if status.state == LimitState::Near {
-                u.notices.near = Some(key);
-            }
+            // Nearly used up is a badge, never a notice.
+            u.notices.near = (status.state == LimitState::Near).then_some(key);
         }
         let mut out = Vec::new();
         if let Some((how, window, expected)) = &reset {
@@ -2659,13 +2697,35 @@ impl ProviderHub {
     /// `provider.limits`: every account's limits — state, used share, binding window, reset
     /// time and how sure that time is. Metadata only (no credentials, no message text).
     pub fn limits_view(&self) -> Value {
+        self.limits_view_for(None)
+    }
+
+    /// [`ProviderHub::limits_view`] limited to the accounts `project` can use: those ranked for
+    /// it (its own rankings and the ones every project shares). An agent of one project never
+    /// sees another project's accounts or their names.
+    pub fn limits_view_for(&self, project: Option<&str>) -> Value {
         let inner = self.lock();
         let now = self.now();
+        let usable: Option<BTreeSet<String>> = project.map(|p| {
+            inner
+                .state
+                .chains
+                .chains
+                .values()
+                .filter(|c| c.scope.project.as_deref().is_none_or(|cp| cp == p))
+                .flat_map(|c| c.entries.iter().map(|e| e.instance_id.to_ascii_lowercase()))
+                .collect()
+        });
         let accounts: Vec<Value> = inner
             .state
             .registry
             .list(false)
             .into_iter()
+            .filter(|inst| {
+                usable
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&inst.instance_id.as_str().to_ascii_lowercase()))
+            })
             .map(|inst| {
                 let empty = UsageState::new(inst.credential_generation);
                 let u = inner
@@ -2702,6 +2762,39 @@ impl ProviderHub {
         })
     }
 
+    /// Whether work waiting on these accounts (a suspension's `waiting_on`) may try again now:
+    /// one of them can run — no limit holds it back, or its reset time passed and it has no
+    /// quiet usage read (so routing will try it once). Unknown, removed, signed-out or disabled
+    /// accounts never count. Call after [`ProviderHub::recheck_stale`] so readings are fresh.
+    pub fn ready_to_resume(&self, accounts: &[String]) -> bool {
+        let inner = self.lock();
+        let now = self.now();
+        accounts.iter().any(|id| {
+            let Some(inst) = inner.state.registry.get(id) else {
+                return false;
+            };
+            if !inst.enabled || inst.state != InstanceState::Active {
+                return false;
+            }
+            let Some(u) = inner.state.usage.get(&inst.instance_id.fold_key()) else {
+                return true;
+            };
+            if u.circuit_open_until(now).is_some() {
+                return false;
+            }
+            match &u.hard_block {
+                None => true,
+                Some(b) => {
+                    b.resets_at_ms.is_some_and(|r| r <= now)
+                        && u.probe_supported == Some(false)
+                        && b.last_trial_ms
+                            .zip(b.resets_at_ms)
+                            .is_none_or(|(t, r)| t < r)
+                }
+            }
+        })
+    }
+
     /// Re-checks every account whose "out" or "nearly used up" reading is stale or whose reset
     /// time has passed, through its quiet usage read, at most once per
     /// [`crate::limits::RECHECK_MIN_GAP_MS`] per account. Accounts with no quiet read are
@@ -2720,7 +2813,7 @@ impl ProviderHub {
                 let Some(u) = inner.state.usage.get(&key) else {
                     continue;
                 };
-                if u.probe_supported == Some(true)
+                if u.probe_supported != Some(false)
                     && !inner.probing.contains(&key)
                     && crate::limits::recheck_due(u, &inst.plan_limits, now)
                 {
@@ -2856,7 +2949,7 @@ impl ProviderHub {
         } else {
             events.extend(inner.state.account_update(id, now));
         }
-        events.extend(inner.state.limit_notices(&current, reset, now));
+        events.extend(inner.state.limit_notices(&current, reset, recovered, now));
         self.save(inner)?;
         let view = self.usage_view(&inner.state, inner.state.registry.live(id)?, now);
         self.emit(events);
@@ -3785,6 +3878,17 @@ impl ProviderHub {
                     return Ok(v);
                 };
                 let inst = inner.state.registry.live(&selection.instance_id)?.clone();
+                // A recovery trial is recorded when it is sent, so a trial that fails for any
+                // reason still counts and the next one waits for the next reset time.
+                if e.decisions
+                    .iter()
+                    .any(|d| d.position == selection.position && d.recovery_trial)
+                {
+                    if let Some(b) = inner.state.usage_mut(&inst).hard_block.as_mut() {
+                        b.recovery_trial_used = true;
+                        b.last_trial_ms = Some(now);
+                    }
+                }
                 // Options come from the WebView: only what the model's driver advertises runs.
                 // A pinned turn that fell back keeps what the fallback model supports; the rest
                 // is dropped and named in the note, never held against the turn.
@@ -4236,7 +4340,10 @@ impl ProviderHub {
                 )
             })
         };
-        let limit_events = inner.state.limit_notices(&inst, recovered.clone(), now);
+        let limit_events =
+            inner
+                .state
+                .limit_notices(&inst, recovered.clone(), recovered.is_some(), now);
         let recovered = recovered.is_some();
         // Lineage: verified consumption advances coverage.
         let run = CanonicalRun {
@@ -4555,21 +4662,22 @@ impl ProviderHub {
                 ErrorKind::QuotaExhausted => {
                     let u = inner.state.usage_mut(&inst);
                     let trial_used = u.hard_block.is_some();
-                    // No reset time in the error: fall back to the stored window's own reset.
-                    let (resets, source) = match err.resets_at_ms {
-                        Some(r) => (
-                            Some(r),
-                            err.reset_source
-                                .unwrap_or(crate::limits::ResetSource::Exact),
-                        ),
-                        None => {
-                            match u.stored_reset_for(err.window_id.as_deref(), err.window_kind, now)
-                            {
-                                Some(r) => (Some(r), crate::limits::ResetSource::Estimated),
-                                None => (None, crate::limits::ResetSource::Unknown),
-                            }
-                        }
+                    // An estimate read from error text never replaces a reading the provider
+                    // gave exactly; with no time at all, the stored window's own reset is used.
+                    use crate::limits::ResetSource;
+                    let stored = u.stored_reset_for(err.window_id.as_deref(), err.window_kind, now);
+                    let parsed = err
+                        .resets_at_ms
+                        .filter(|r| *r > now)
+                        .map(|r| (r, err.reset_source.unwrap_or(ResetSource::Exact)));
+                    let (resets, source) = match (parsed, stored) {
+                        (Some((r, ResetSource::Exact)), _) => (Some(r), ResetSource::Exact),
+                        (Some(_), Some((r, ResetSource::Exact))) => (Some(r), ResetSource::Exact),
+                        (Some((r, src)), _) => (Some(r), src),
+                        (None, Some((r, src))) => (Some(r), src),
+                        (None, None) => (None, ResetSource::Unknown),
                     };
+                    let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
                     u.record_quota_error(
                         err.window_id.clone(),
                         err.window_kind,
@@ -4580,9 +4688,7 @@ impl ProviderHub {
                     if let Some(b) = &mut u.hard_block {
                         b.recovery_trial_used = trial_used;
                         b.reset_source = Some(source);
-                        if trial_used {
-                            b.last_trial_ms = Some(now);
-                        }
+                        b.last_trial_ms = last_trial;
                     }
                     true
                 }
@@ -4634,7 +4740,7 @@ impl ProviderHub {
         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())];
         events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
         if err.kind == ErrorKind::QuotaExhausted && !err.outcome_uncertain {
-            events.extend(inner.state.limit_notices(&inst, None, now));
+            events.extend(inner.state.limit_notices(&inst, None, false, now));
         }
         self.save(inner)?;
         self.emit(events);

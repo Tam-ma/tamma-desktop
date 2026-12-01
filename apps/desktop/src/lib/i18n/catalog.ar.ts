@@ -53,7 +53,7 @@ export const ar: Record<MessageKey, string> = {
   "limits.noticeOutUnknown": "نفد استخدام {account}. سيتحقق Tamma مجددًا ويخبرك عندما يتوفر.",
   "limits.noticeBack": "{account} متاح مجددًا",
   "limits.runWaiting": "بانتظار {account} — يُستأنف في {time}",
-  "limits.runWaitingUnknown": "بانتظار {account} — وقت التجديد غير معروف، يُعاد التحقق كل 5 دقائق",
+  "limits.runWaitingUnknown": "بانتظار {account} — وقت التجديد غير معروف؛ يُستأنف عندما يتوفر",
   "limits.anAccount": "حساب",
   "limits.pending": "لم يتم التحقق بعد",
   "limits.unsupported": "هذه الأداة لا تعرض حدود الاستخدام",

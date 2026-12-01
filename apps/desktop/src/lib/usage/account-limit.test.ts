@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { fromProjected } from "../stores/usage.svelte";
 import { formatResetTime, normalizeLimit, normalizeQuotaSnapshot, workResumesAt } from "./limits";
 
 /** A local time (the UI shows reset times in the person's own time zone). */
@@ -7,7 +8,7 @@ const local = (y: number, mo: number, d: number, h: number, mi: number) => new D
 describe("account limits from the hub", () => {
   it("reads state, window, reset time and source; anything else is unknown", () => {
     expect(normalizeLimit({ state: "near", used_pct: 92.4, window: "5h", resets_at_ms: 5, source: "exact", checked_at_ms: 1, stale: false }))
-      .toEqual({ state: "near", usedPct: 92.4, window: "5h", resetsAt: 5, source: "exact", checkedAt: 1, stale: false });
+      .toEqual({ state: "near", usedPct: 92.4, window: "5h", windowId: null, resetsAt: 5, source: "exact", checkedAt: 1, stale: false });
     expect(normalizeLimit({ state: "out", used_pct: 140, source: "guess" })).toMatchObject({ usedPct: 100, source: "unknown", resetsAt: null });
     expect(normalizeLimit({ state: "exploded" })).toBeNull();
     expect(normalizeLimit(null)).toBeNull();
@@ -20,6 +21,20 @@ describe("account limits from the hub", () => {
     expect(formatResetTime(local(2026, 12, 1, 23, 39), now)).toBe("Tue 23:39");
     expect(formatResetTime(local(2026, 12, 3, 7, 5), now)).toBe("Thu 07:05");
     expect(formatResetTime(local(2026, 12, 8, 23, 39), now)).toBe("Tue 8 Dec 23:39");
+    // In the app's language: Arabic gets Arabic day names, never English.
+    const ar = formatResetTime(local(2026, 12, 1, 23, 39), now, "ar");
+    expect(ar).not.toMatch(/Tue/);
+    expect(ar).toBe(`${new Intl.DateTimeFormat("ar", { weekday: "short" }).format(new Date(local(2026, 12, 1, 23, 39)))} ${new Intl.DateTimeFormat("ar", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(local(2026, 12, 1, 23, 39)))}`);
+  });
+
+  it("keeps an account's limits before the first reading lands", () => {
+    const projected = {
+      id: "glm", provider: "GLM", account: "Work", plan: "", status: "exhausted" as const,
+      live: { pct: null, resetsAt: null, observedAt: null }, passive: { pct: null, resetsAt: null, observedAt: null },
+      planCap: null, models: [],
+      limit: normalizeLimit({ state: "out", resets_at_ms: 9, source: "exact" }),
+    };
+    expect(fromProjected(projected).limit).toMatchObject({ state: "out", resetsAt: 9 });
   });
 
   it("says when work resumes only when every account is out", () => {

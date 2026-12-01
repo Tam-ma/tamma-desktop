@@ -988,13 +988,15 @@ fn start_limits_background(
                 _ = interval.tick() => {
                     let state = state.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let back = state
-                            .providers
-                            .as_ref()
-                            .map(|hub| hub.recheck_stale())
-                            .unwrap_or_default();
+                        // Fresh readings first; then only work waiting on an account that can
+                        // run again resumes (the hub decides, per account).
+                        let Some(hub) = state.providers.clone() else {
+                            return;
+                        };
+                        hub.recheck_stale();
+                        let ready = |accounts: &[String]| hub.ready_to_resume(accounts);
                         if let Some(wf) = &state.workflows {
-                            match wf.limits_tick(!back.is_empty()) {
+                            match wf.limits_tick(&ready) {
                                 Ok(resumed) if !resumed.is_empty() => {
                                     tracing::info!(count = resumed.len(), "resumed runs that waited for an account");
                                 }
@@ -1003,10 +1005,7 @@ fn start_limits_background(
                             }
                         }
                         if let Some(threads) = &state.threads {
-                            let now = tamma_providers::clock::Clock::now_ms(
-                                &tamma_providers::clock::SystemClock,
-                            );
-                            match threads.resume_waiting(now, !back.is_empty()) {
+                            match threads.resume_waiting(&ready) {
                                 Ok(resumed) if !resumed.is_empty() => {
                                     tracing::info!(count = resumed.len(), "resumed work that waited for an account");
                                 }

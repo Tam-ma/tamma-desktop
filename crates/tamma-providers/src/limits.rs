@@ -14,6 +14,7 @@
 //! * each account is re-checked at most once every [`RECHECK_MIN_GAP_MS`] — a quiet usage
 //!   read where the provider has one, otherwise one small real turn (the recovery trial).
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -29,6 +30,10 @@ pub const NEAR_PCT: f64 = 90.0;
 pub const STALE_AFTER_MS: i64 = 10 * 60_000;
 /// At most one re-check (usage read or recovery trial) per account in this span.
 pub const RECHECK_MIN_GAP_MS: i64 = 5 * 60_000;
+/// A nearly-used-up window counts as reset when it falls at least this many points (and below
+/// [`NEAR_PCT`]), or when its reset time passed and it moved on: a rolling window wobbling around
+/// the line is not a reset.
+pub const RESET_DROP_PCT: f64 = 15.0;
 /// A reset observed within this span after its expected time counts as on schedule.
 pub const SCHEDULE_GRACE_MS: i64 = 2 * 60_000;
 
@@ -103,6 +108,30 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 
 const DAY_MS: i64 = 86_400_000;
 
+/// This machine's UTC offset in seconds, used to read reset times that carry no zone (Z.ai's
+/// `2026-12-01 23:39:25`, Claude's `resets 3pm`): tools print those in local time.
+static LOCAL_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
+
+/// Captures the machine's UTC offset. Call once at startup, before any other thread starts
+/// (reading the local zone is only sound while the process is single-threaded); elsewhere it
+/// keeps the last captured value (UTC by default).
+pub fn capture_local_offset() {
+    if let Ok(off) = time::UtcOffset::current_local_offset() {
+        set_local_offset_secs(i64::from(off.whole_seconds()));
+    }
+}
+
+/// Sets the offset used for zone-less reset times (tests and hosts that know it).
+pub fn set_local_offset_secs(secs: i64) {
+    if secs.abs() <= 14 * 3600 {
+        LOCAL_OFFSET_SECS.store(secs, Ordering::Relaxed);
+    }
+}
+
+fn local_offset_ms() -> i64 {
+    LOCAL_OFFSET_SECS.load(Ordering::Relaxed) * 1000
+}
+
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     // Howard Hinnant's algorithm (proleptic Gregorian).
     let y = if m <= 2 { y - 1 } else { y };
@@ -114,13 +143,23 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Wall-clock fields → milliseconds as if UTC (callers subtract the zone offset).
 fn civil_ms(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
-    let valid = (1..=12).contains(&mo)
-        && (1..=31).contains(&d)
+    let valid = (1970..=9999).contains(&y)
+        && (1..=12).contains(&mo)
+        && (1..=days_in_month(y, mo)).contains(&d)
         && (0..=23).contains(&h)
         && (0..=59).contains(&mi)
-        && (0..=60).contains(&s)
-        && (1970..=9999).contains(&y);
+        && (0..=59).contains(&s);
     valid.then(|| days_from_civil(y, mo, d) * DAY_MS + ((h * 60 + mi) * 60 + s) * 1000)
 }
 
@@ -128,12 +167,33 @@ fn num(c: Option<regex::Match<'_>>) -> Option<i64> {
     c.and_then(|m| m.as_str().parse().ok())
 }
 
-/// `Z`, `UTC`, `GMT`, `+08:00`, `-0500` → seconds east of UTC.
-fn zone_offset_secs(raw: &str) -> Option<i64> {
+/// A trailing zone: optional spaces, then `Z`, `UTC`/`GMT`/`UT`, a US abbreviation
+/// (`EST`, `PDT`, …), `±HH:MM` / `±HHMM`, or an IANA name in parentheses.
+const ZONE: &str =
+    r"(?:\s*(Z|UTC|GMT|UT|[ECMP][SD]T|[+-]\d{2}:?\d{2}|\([A-Za-z_]+(?:/[A-Za-z_+-]+)+\)))?";
+
+/// The zone's offset east of UTC in seconds, and whether it is exact. An IANA name in
+/// parentheses is the zone the tool prints its own times in — this machine's — so it is read
+/// with the local offset (estimated: daylight saving may differ on the reset day).
+fn zone_offset(raw: &str, local_ms: i64) -> Option<(i64, bool)> {
     let z = raw.trim();
-    if z.eq_ignore_ascii_case("z") || z.eq_ignore_ascii_case("utc") || z.eq_ignore_ascii_case("gmt")
-    {
-        return Some(0);
+    let upper = z.to_ascii_uppercase();
+    let hours = match upper.as_str() {
+        "Z" | "UTC" | "GMT" | "UT" => Some(0),
+        "EST" => Some(-5),
+        "EDT" | "CST" => Some(if upper == "EDT" { -4 } else { -6 }),
+        "CDT" => Some(-5),
+        "MST" => Some(-7),
+        "MDT" => Some(-6),
+        "PST" => Some(-8),
+        "PDT" => Some(-7),
+        _ => None,
+    };
+    if let Some(h) = hours {
+        return Some((h * 3600, true));
+    }
+    if z.starts_with('(') {
+        return Some((local_ms / 1000, false));
     }
     let sign = match z.as_bytes().first()? {
         b'+' => 1,
@@ -146,7 +206,15 @@ fn zone_offset_secs(raw: &str) -> Option<i64> {
     }
     let h: i64 = digits[..2].parse().ok()?;
     let m: i64 = digits[2..].parse().ok()?;
-    Some(sign * (h * 3600 + m * 60))
+    ((0..=14).contains(&h) && (0..=59).contains(&m)).then_some((sign * (h * 3600 + m * 60), true))
+}
+
+/// Wall-clock milliseconds plus an optional zone → `(instant, exact)`. No zone means local.
+fn with_zone(wall_ms: i64, zone: Option<&str>, local_ms: i64) -> Option<(i64, bool)> {
+    match zone {
+        Some(z) => zone_offset(z, local_ms).map(|(off, exact)| (wall_ms - off * 1000, exact)),
+        None => Some((wall_ms - local_ms, false)),
+    }
 }
 
 fn to_24h(hour: i64, ampm: Option<&str>) -> Option<i64> {
@@ -168,20 +236,37 @@ fn month_index(name: &str) -> Option<i64> {
     .map(|i| i as i64 + 1)
 }
 
-/// Reads a reset time out of a limit error message. Times with no zone are read as UTC and
-/// marked [`ResetSource::Estimated`]; the next re-check replaces them with the provider's own
-/// reading where one exists.
+/// Plausible epoch range for a reset (2020-01-01 .. 2100-01-01), in seconds.
+const EPOCH_RANGE_SECS: std::ops::Range<i64> = 1_577_836_800..4_102_444_800;
+
+/// Reads a reset time out of a limit error message. Times with no zone are the machine's
+/// local time ([`capture_local_offset`]) and marked [`ResetSource::Estimated`]; a time at or
+/// before `now_ms` is ignored (a stale or misread time must never look like "back now").
 ///
 /// Understood shapes (case-insensitive):
-/// * `…|1764650365` (Claude Code's epoch suffix, seconds or milliseconds) — exact;
-/// * `resets at 2026-12-01 23:39:25`, `…T23:39:25Z`, `… +08:00`, `… UTC` — exact with a zone;
-/// * `try again at Dec 3rd, 2026 5:31 PM` — estimated;
+/// * `…|1764650365` (Claude Code's epoch suffix, seconds or milliseconds, 2020–2100) — exact;
+/// * `resets at 2026-12-01 23:39:25` (local, estimated), `…T23:39:25Z`, `… +08:00`, `… UTC`,
+///   `… EST` — exact with a zone;
+/// * `try again at Dec 3rd, 2026 5:31 PM` (optionally with a zone);
 /// * `resets in 3h 20m`, `try again in 2 days 3 hours 4 minutes`, `retry after 45 seconds` —
-///   exact (an offset from now);
-/// * `resets 3pm`, `resets at 11:39pm`, `try again at 23:39` — the next such clock time,
-///   estimated;
+///   exact (an offset from now; only after a reset / retry verb);
+/// * `resets 3pm`, `resets at 11:39pm (America/New_York)`, `try again at 23:39` — the next
+///   such clock time, estimated;
 /// * `will reset in the next cycle` / `next billing period` — no time, `next_cycle`.
 pub fn reset_from_text(text: &str, now_ms: i64) -> Option<ResetHint> {
+    reset_from_text_at(text, now_ms, local_offset_ms())
+}
+
+/// [`reset_from_text`] with an explicit local UTC offset (milliseconds east of UTC).
+pub fn reset_from_text_at(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint> {
+    let hint = parse_reset_text(text, now_ms, local_ms)?;
+    match hint.resets_at_ms {
+        Some(at) if at <= now_ms => None,
+        _ => Some(hint),
+    }
+}
+
+fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint> {
     static EPOCH: OnceLock<Regex> = OnceLock::new();
     static CONTEXT: OnceLock<Regex> = OnceLock::new();
     static ISO: OnceLock<Regex> = OnceLock::new();
@@ -191,20 +276,22 @@ pub fn reset_from_text(text: &str, now_ms: i64) -> Option<ResetHint> {
     static CLOCK: OnceLock<Regex> = OnceLock::new();
     static CYCLE: OnceLock<Regex> = OnceLock::new();
 
-    let exact = |ms: i64| ResetHint {
+    let hint = |(ms, exact): (i64, bool)| ResetHint {
         resets_at_ms: Some(ms),
-        source: ResetSource::Exact,
-        next_cycle: false,
-    };
-    let estimated = |ms: i64| ResetHint {
-        resets_at_ms: Some(ms),
-        source: ResetSource::Estimated,
+        source: if exact {
+            ResetSource::Exact
+        } else {
+            ResetSource::Estimated
+        },
         next_cycle: false,
     };
 
     if let Some(c) = re(&EPOCH, r"\|\s*(\d{10}|\d{13})\b").captures(text) {
         let v: i64 = c[1].parse().ok()?;
-        return Some(exact(if c[1].len() == 13 { v } else { v * 1000 }));
+        let secs = if c[1].len() == 13 { v / 1000 } else { v };
+        if EPOCH_RANGE_SECS.contains(&secs) {
+            return Some(hint((if c[1].len() == 13 { v } else { v * 1000 }, true)));
+        }
     }
     let context = re(
         &CONTEXT,
@@ -213,13 +300,11 @@ pub fn reset_from_text(text: &str, now_ms: i64) -> Option<ResetHint> {
     if !context.is_match(text) {
         return None;
     }
-    if let Some(c) = re(
-        &ISO,
-        r"(?i)\b(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2})?",
-    )
-    .captures(text)
-    {
-        let ms = civil_ms(
+    let iso = format!(
+        r"(?i)\b(\d{{4}})-(\d{{2}})-(\d{{2}})[T ](\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?(?:\.\d+)?{ZONE}"
+    );
+    if let Some(c) = re(&ISO, &iso).captures(text) {
+        let wall = civil_ms(
             num(c.get(1))?,
             num(c.get(2))?,
             num(c.get(3))?,
@@ -227,22 +312,17 @@ pub fn reset_from_text(text: &str, now_ms: i64) -> Option<ResetHint> {
             num(c.get(5))?,
             num(c.get(6)).unwrap_or(0),
         )?;
-        return Some(match c.get(7).and_then(|z| zone_offset_secs(z.as_str())) {
-            Some(off) => exact(ms - off * 1000),
-            None => estimated(ms),
-        });
+        return with_zone(wall, c.get(7).map(|z| z.as_str()), local_ms).map(hint);
     }
-    if let Some(c) = re(
-        &NAMED,
-        r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?",
-    )
-    .captures(text)
-    {
+    let named = format!(
+        r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})(?:,?\s+(?:at\s+)?(\d{{1,2}})(?::(\d{{2}}))?\s*(am|pm)?{ZONE})?"
+    );
+    if let Some(c) = re(&NAMED, &named).captures(text) {
         let hour = match c.get(4) {
             Some(h) => to_24h(h.as_str().parse().ok()?, c.get(6).map(|m| m.as_str()))?,
             None => 0,
         };
-        let ms = civil_ms(
+        let wall = civil_ms(
             num(c.get(3))?,
             month_index(&c[1])?,
             num(c.get(2))?,
@@ -250,11 +330,13 @@ pub fn reset_from_text(text: &str, now_ms: i64) -> Option<ResetHint> {
             num(c.get(5)).unwrap_or(0),
             0,
         )?;
-        return Some(estimated(ms));
+        // A named date is how the tool shows it to a person: never more exact than estimated.
+        return with_zone(wall, c.get(7).map(|z| z.as_str()), local_ms)
+            .map(|(ms, _)| hint((ms, false)));
     }
     if let Some(c) = re(
         &REL,
-        r"(?i)\b(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b[\s,]*(?:and\s+)?)+)",
+        r"(?i)\b(?:resets?|try\s+again|retry|available\s+again|wait)\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b[\s,]*(?:and\s+)?)+)",
     )
     .captures(text)
     {
@@ -275,28 +357,31 @@ pub fn reset_from_text(text: &str, now_ms: i64) -> Option<ResetHint> {
             };
             total += v * ms;
         }
-        if total > 0.0 && total.is_finite() {
-            return Some(exact(now_ms + total as i64));
+        if total > 0.0 && total.is_finite() && total < 400.0 * 86_400_000.0 {
+            return Some(hint((now_ms + total as i64, true)));
         }
     }
-    if let Some(c) = re(
-        &CLOCK,
-        r"(?i)\b(?:resets?|try again|available again|until)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
-    )
-    .captures(text)
-    {
+    let clock = format!(
+        r"(?i)\b(?:resets?|try again|available again|until)\s+(?:at\s+)?(\d{{1,2}})(?::(\d{{2}}))?\s*(am|pm)?\b{ZONE}"
+    );
+    if let Some(c) = re(&CLOCK, &clock).captures(text) {
         let ampm = c.get(3).map(|m| m.as_str());
         // A bare number is a clock time only with a minute part or am/pm.
         if ampm.is_some() || c.get(2).is_some() {
             let hour = to_24h(c[1].parse().ok()?, ampm)?;
             let minute = num(c.get(2)).unwrap_or(0);
             if (0..=59).contains(&minute) {
-                let day_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
-                let mut at = day_start + (hour * 60 + minute) * 60_000;
-                if at <= now_ms {
-                    at += DAY_MS;
+                let off = match c.get(4) {
+                    Some(z) => zone_offset(z.as_str(), local_ms)?.0 * 1000,
+                    None => local_ms,
+                };
+                // The next such time on the clock of that zone.
+                let wall_now = now_ms + off;
+                let mut wall = wall_now.div_euclid(DAY_MS) * DAY_MS + (hour * 60 + minute) * 60_000;
+                if wall <= wall_now {
+                    wall += DAY_MS;
                 }
-                return Some(estimated(at));
+                return Some(hint((wall - off, false)));
             }
         }
     }
@@ -316,7 +401,7 @@ pub fn reset_from_text(text: &str, now_ms: i64) -> Option<ResetHint> {
 }
 
 /// One reset header value: seconds from now, an epoch (seconds or milliseconds), a Go-style
-/// duration, RFC 3339 or an HTTP date.
+/// duration, RFC 3339 or an HTTP date. Negative or unparsable values are `None`.
 pub fn parse_reset_value(raw: &str, now_ms: i64) -> Option<i64> {
     let raw = raw.trim();
     if let Ok(v) = raw.parse::<f64>() {
@@ -338,9 +423,10 @@ pub fn parse_reset_value(raw: &str, now_ms: i64) -> Option<i64> {
     crate::usage::parse_reset(raw, now_ms)
 }
 
-/// The reset instant carried by limit-response headers: `retry-after`, then Anthropic's
-/// unified reset, then the `x-ratelimit-reset*` / `ratelimit-reset` family (the latest one
-/// whose remaining count is zero, else the latest one).
+/// The reset instant carried by limit-response headers: `retry-after-ms`, `retry-after`,
+/// then Anthropic's unified reset, then the `x-ratelimit-reset*` / `ratelimit-reset` family
+/// (the latest one whose remaining count is zero, else the latest one). A value at or before
+/// `now_ms` (`retry-after: 0`) says nothing about when the limit comes back and is skipped.
 pub fn reset_from_headers(headers: &[(String, String)], now_ms: i64) -> Option<i64> {
     let get = |name: &str| {
         headers
@@ -348,13 +434,24 @@ pub fn reset_from_headers(headers: &[(String, String)], now_ms: i64) -> Option<i
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     };
+    let future = |at: i64| (at > now_ms).then_some(at);
+    if let Some(at) = get("retry-after-ms")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v < 1e11)
+        .and_then(|v| future(now_ms + v as i64))
+    {
+        return Some(at);
+    }
     for name in [
         "retry-after",
         "anthropic-ratelimit-unified-reset",
         "x-ratelimit-reset",
         "ratelimit-reset",
     ] {
-        if let Some(at) = get(name).and_then(|v| parse_reset_value(v, now_ms)) {
+        if let Some(at) = get(name)
+            .and_then(|v| parse_reset_value(v, now_ms))
+            .and_then(future)
+        {
             return Some(at);
         }
     }
@@ -364,7 +461,7 @@ pub fn reset_from_headers(headers: &[(String, String)], now_ms: i64) -> Option<i
         let k = k.to_ascii_lowercase();
         let Some(at) = (k.starts_with("x-ratelimit-reset-")
             || (k.starts_with("anthropic-ratelimit-") && k.ends_with("-reset")))
-        .then(|| parse_reset_value(v, now_ms))
+        .then(|| parse_reset_value(v, now_ms).and_then(future))
         .flatten() else {
             continue;
         };
@@ -591,6 +688,65 @@ mod tests {
     }
 
     #[test]
+    fn zone_less_times_are_local_time_and_past_times_are_ignored() {
+        const H: i64 = 3_600_000;
+        let glm = "Usage limit reached for 5 hour. Your limit will reset at 2026-12-01 23:39:25";
+        // UTC-5 at 23:10 local (04:10Z): 29 minutes away, not hours in the past.
+        let now = at("2026-12-02T04:10:00Z");
+        let r = reset_from_text_at(glm, now, -5 * H).unwrap();
+        assert_eq!(r.resets_at_ms, Some(at("2026-12-02T04:39:25Z")));
+        assert_eq!(r.source, ResetSource::Estimated);
+        // UTC+8 at 18:39 local (10:39Z): five hours away, not thirteen.
+        let r = reset_from_text_at(glm, at("2026-12-01T10:39:00Z"), 8 * H).unwrap();
+        assert_eq!(r.resets_at_ms, Some(at("2026-12-01T15:39:25Z")));
+        // Read in the wrong zone it would be in the past: ignored, never "back now".
+        assert_eq!(reset_from_text_at(glm, now, 0), None);
+
+        // Trailing zones win over the local offset.
+        let t = "Try again at Dec 3rd, 2026 5:31 PM EST";
+        assert_eq!(
+            reset_from_text_at(t, now, 8 * H).unwrap().resets_at_ms,
+            Some(at("2026-12-03T22:31:00Z"))
+        );
+        let t = "limit reached, resets at 2026-12-03 23:39 PDT";
+        let r = reset_from_text_at(t, now, 0).unwrap();
+        assert_eq!(
+            (r.resets_at_ms, r.source),
+            (Some(at("2026-12-04T06:39:00Z")), ResetSource::Exact)
+        );
+        // Claude prints the machine's own zone in parentheses: the next 3pm there.
+        let t = "5-hour limit reached ∙ resets 3pm (America/New_York)";
+        let r = reset_from_text_at(t, now, -5 * H).unwrap();
+        assert_eq!(r.resets_at_ms, Some(at("2026-12-02T20:00:00Z")));
+        assert_eq!(r.source, ResetSource::Estimated);
+        let t = "resets 11:30pm UTC";
+        assert_eq!(
+            reset_from_text_at(t, now, -5 * H).unwrap().resets_at_ms,
+            Some(at("2026-12-02T23:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn loose_matches_are_not_reset_times() {
+        // "in 5 hours" not after a reset or retry verb is not a reset time.
+        let t = "You hit your limit in 5 hours. Resets in the next cycle";
+        let r = reset_from_text(t, NOW).unwrap();
+        assert!(r.next_cycle && r.resets_at_ms.is_none(), "{r:?}");
+        // An implausible epoch after `|` is not a timestamp.
+        assert_eq!(reset_from_text("limit reached| 0000000001", NOW), None);
+        // Invalid calendar dates and offsets are rejected.
+        assert_eq!(reset_from_text("resets at 2026-02-31 10:00 UTC", NOW), None);
+        assert_eq!(
+            reset_from_text("resets at 2026-12-31 10:00 +99:99", NOW),
+            None
+        );
+        assert_eq!(
+            reset_from_text("resets at 2026-12-31 10:00 +09:00", NOW).map(|r| r.source),
+            Some(ResetSource::Exact)
+        );
+    }
+
+    #[test]
     fn known_reset_headers() {
         let h = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
             pairs
@@ -637,6 +793,15 @@ mod tests {
             Some(at("2026-12-01T23:39:25Z"))
         );
         assert_eq!(reset_from_headers(&h(&[("x-other", "1")]), NOW), None);
+        // "Retry now" says nothing about when the limit comes back; negatives are invalid.
+        assert_eq!(reset_from_headers(&h(&[("retry-after", "0")]), NOW), None);
+        assert_eq!(reset_from_headers(&h(&[("retry-after", "-5")]), NOW), None);
+        assert_eq!(
+            reset_from_headers(&h(&[("retry-after-ms", "1500"), ("retry-after", "9")]), NOW),
+            Some(NOW + 1_500)
+        );
+        assert_eq!(crate::usage::parse_reset(" 30 ", NOW), Some(NOW + 30_000));
+        assert_eq!(crate::usage::parse_reset("-3", NOW), None);
     }
 
     fn window(id: &str, kind: WindowKind, pct: f64, resets: Option<i64>) -> UsageWindow {
@@ -741,6 +906,80 @@ mod tests {
         assert_eq!(s.state, LimitState::Out);
         assert_eq!(s.window.as_deref(), Some("weekly"));
         assert_eq!(s.resets_at_ms, Some(NOW + 2 * DAY_MS));
+    }
+
+    #[test]
+    fn expired_observed_windows_stop_counting_and_are_pruned() {
+        let mut u = UsageState::new(1);
+        let seen = |util: f64, resets: i64| crate::driver::ObservedRateLimit {
+            status: "allowed_warning".into(),
+            window_id: Some("five_hour".into()),
+            resets_at_ms: Some(resets),
+            utilization: Some(util),
+        };
+        u.observe_rate_limits(&[seen(0.95, NOW + 1_000)], NOW);
+        assert_eq!(u.max_pct(&[], None, NOW + 500).map(f64::round), Some(95.0));
+        // Past its reset it no longer holds the account back, and it is dropped.
+        assert_eq!(u.max_pct(&[], None, NOW + 2_000), None);
+        u.prune_passive(NOW + 2_000);
+        assert!(u.passive.is_empty());
+        // At most MAX_PASSIVE observed windows are kept.
+        let many: Vec<_> = (0..40)
+            .map(|i| crate::driver::ObservedRateLimit {
+                status: "allowed".into(),
+                window_id: Some(format!("w{i}")),
+                resets_at_ms: Some(NOW + 10_000 + i),
+                utilization: Some(0.1),
+            })
+            .collect();
+        u.observe_rate_limits(&many, NOW);
+        assert_eq!(u.passive.len(), crate::usage::MAX_PASSIVE);
+    }
+
+    #[test]
+    fn a_block_from_an_unnamed_error_adopts_the_full_window_a_probe_reports() {
+        let mut u = UsageState::new(1);
+        u.record_quota_error(None, Some(WindowKind::Other), None, Some(NOW + 1_000), NOW);
+        let mut snap = crate::usage::UsageSnapshot::new(NOW + 5_000);
+        snap.windows = vec![
+            window("weekly", WindowKind::Weekly, 40.0, Some(NOW + 5 * DAY_MS)),
+            window(
+                "session",
+                WindowKind::Session,
+                100.0,
+                Some(NOW + 3 * 3_600_000),
+            ),
+        ];
+        u.apply_probe(snap, 1).unwrap();
+        let b = u.hard_block.as_ref().unwrap();
+        assert_eq!(b.window_id.as_deref(), Some("session"));
+        assert_eq!(b.resets_at_ms, Some(NOW + 3 * 3_600_000));
+        assert_eq!(b.reset_source, Some(ResetSource::Exact));
+    }
+
+    #[test]
+    fn a_window_wobbling_around_the_line_is_not_a_reset() {
+        let mut u = UsageState::new(1);
+        let resets = NOW + 3_600_000;
+        for (i, pct) in [90.2, 89.7, 90.4, 89.8].into_iter().enumerate() {
+            let mut snap = crate::usage::UsageSnapshot::new(NOW + i as i64 * 60_000);
+            snap.windows = vec![window("session", WindowKind::Session, pct, Some(resets))];
+            let (_, effects) = u.apply_probe(snap, 1).unwrap();
+            assert_eq!(effects.reset, None, "{pct}");
+        }
+        // A real drop is one.
+        let mut snap = crate::usage::UsageSnapshot::new(NOW + 10 * 60_000);
+        snap.windows = vec![window("session", WindowKind::Session, 91.0, Some(resets))];
+        u.apply_probe(snap, 1).unwrap();
+        let mut snap = crate::usage::UsageSnapshot::new(NOW + 11 * 60_000);
+        snap.windows = vec![window(
+            "session",
+            WindowKind::Session,
+            3.0,
+            Some(resets + 5 * 3_600_000),
+        )];
+        let (_, effects) = u.apply_probe(snap, 1).unwrap();
+        assert_eq!(effects.reset, Some(ResetDetection::Early));
     }
 
     #[test]

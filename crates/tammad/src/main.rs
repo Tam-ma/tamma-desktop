@@ -104,6 +104,9 @@ fn print_json(value: serde_json::Value) {
 }
 
 fn main() -> ExitCode {
+    // Read the local time zone while the process is still single-threaded: limit messages
+    // print reset times in local time with no zone.
+    tamma_providers::limits::capture_local_offset();
     let args = match parse_args() {
         Ok(a) => a,
         Err(msg) => {

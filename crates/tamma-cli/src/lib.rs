@@ -200,6 +200,8 @@ fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Re
     } else {
         None
     };
+    // Local time zone for zone-less reset times, read before any worker thread starts.
+    tammad::capture_local_offset();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

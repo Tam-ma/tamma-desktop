@@ -7,7 +7,7 @@ mod common;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
-use tamma_providers::driver::ProviderError;
+use tamma_providers::driver::{ErrorKind, ProviderError};
 use tamma_providers::usage::WindowKind;
 
 fn outcome(text: &str) -> tamma_providers::driver::TurnOutcome {
@@ -800,22 +800,29 @@ fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
     );
 }
 
-#[test]
-fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
-    let fx = Fx::new();
-    let t = fx.threads();
-    let parent = root(&fx, &t, false);
-    // The planner's order lists a single account.
+/// The daemon's 60-second check: fresh readings first, then resume what the hub says can run.
+fn limits_tick(fx: &Fx, t: &tamma_threads::Threads) -> Vec<String> {
+    fx.hub.recheck_stale();
+    t.resume_waiting(&|accounts| fx.hub.ready_to_resume(accounts))
+        .unwrap()
+}
+
+/// A planner child (its ranking lists one account) that has run once.
+fn planner(fx: &Fx, t: &tamma_threads::Threads) -> String {
+    let parent = root(fx, t, false);
     let d = ok(
-        &t,
+        t,
         "thread.delegate",
         json!({"parent_thread_id": parent, "role": "planner", "task": "Plan the API", "one_shot": false}),
     );
     let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
-    ok(&t, "thread.drive", json!({"thread_id": child}));
-    assert_eq!(state(&t, &child), "idle");
+    ok(t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(t, &child), "idle");
+    child
+}
 
-    let resets = now_ms() + 1_500;
+/// Queues work that the only account cannot take: it is out until `resets`.
+fn out_until(fx: &Fx, t: &tamma_threads::Threads, child: &str, resets: i64) {
     fx.factory
         .account("claude-work")
         .fail_next_turn(ProviderError::quota(
@@ -824,30 +831,100 @@ fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
             Some(resets),
         ));
     ok(
+        t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Add the error cases"}),
+    );
+    ok(t, "thread.drive", json!({"thread_id": child}));
+    let g = get(t, child);
+    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["state"], "suspended", "{g}");
+}
+
+#[test]
+fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    let resets = now_ms() + 1_500;
+    out_until(&fx, &t, &child, resets);
+    assert_eq!(fx.count("THREAD.ATTEMPT.SUSPENDED"), 1);
+
+    // Not before the reset, and never silently: the wait is recorded with its time and the
+    // account it waits on.
+    assert!(limits_tick(&fx, &t).is_empty());
+    let suspended = fx.events_of("THREAD.ATTEMPT.SUSPENDED");
+    assert_eq!(suspended[0]["nextEligibleAtMs"], resets);
+
+    // After the reset the thread resumes by itself and the queued work runs.
+    std::thread::sleep(std::time::Duration::from_millis(1_600));
+    assert_eq!(limits_tick(&fx, &t), vec![child.clone()]);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let g = get(&t, &child);
+    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["state"], "completed", "{g}");
+    assert!(limits_tick(&fx, &t).is_empty());
+}
+
+#[test]
+fn only_waits_on_limits_resume_by_themselves() {
+    // Signed out: the wait needs a person, so it never resumes on its own.
+    let fx = Fx::new();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::new(ErrorKind::AuthExpired, "sign in again"));
+    ok(
         &t,
         "thread.queue",
         json!({"thread_id": child, "text": "Add the error cases"}),
     );
     ok(&t, "thread.drive", json!({"thread_id": child}));
     let g = get(&t, &child);
-    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(last["state"], "suspended", "{g}");
-    assert_eq!(fx.count("THREAD.ATTEMPT.SUSPENDED"), 1);
-
-    // Not before the reset, and never silently: the wait is recorded with its time.
-    assert!(t.resume_waiting(now_ms(), false).unwrap().is_empty());
-    let suspended = fx.events_of("THREAD.ATTEMPT.SUSPENDED");
-    assert_eq!(suspended[0]["nextEligibleAtMs"], resets);
-
-    // After the reset the thread resumes by itself and the queued work runs.
-    std::thread::sleep(std::time::Duration::from_millis(1_600));
     assert_eq!(
-        t.resume_waiting(now_ms(), false).unwrap(),
-        vec![child.clone()]
+        g["attempts"].as_array().unwrap().last().unwrap()["state"],
+        "suspended"
     );
-    ok(&t, "thread.drive", json!({"thread_id": child}));
-    let g = get(&t, &child);
-    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(last["state"], "completed", "{g}");
-    assert!(t.resume_waiting(now_ms(), false).unwrap().is_empty());
+    for _ in 0..3 {
+        assert!(limits_tick(&fx, &t).is_empty());
+    }
+    let turns = fx.factory.account("claude-work").counters().turns;
+
+    // Cancelled while waiting on limits: never resumed.
+    let fx = Fx::new();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    out_until(&fx, &t, &child, now_ms() + 300);
+    ok(
+        &t,
+        "thread.cancel",
+        json!({"thread_id": child, "reason": "not needed"}),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(limits_tick(&fx, &t).is_empty());
+    assert_eq!(fx.factory.account("claude-work").counters().turns, turns);
+}
+
+#[test]
+fn a_rule_tightened_while_waiting_keeps_the_work_parked_and_says_why_once() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    out_until(&fx, &t, &child, now_ms() + 300);
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.planner"]}),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(limits_tick(&fx, &t).is_empty());
+    assert!(limits_tick(&fx, &t).is_empty());
+    let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
+    assert_eq!(blocked.len(), 1, "said once");
+    assert_eq!(blocked[0]["reason"], "the rules no longer allow this work");
+    assert_eq!(
+        get(&t, &child)["thread"]["last_error"],
+        "waiting: the rules no longer allow this work"
+    );
 }

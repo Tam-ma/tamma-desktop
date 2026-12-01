@@ -14,6 +14,7 @@
  */
 import { providerLabel } from "./model";
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import { i18n } from "../i18n/i18n.svelte";
 
 export type WindowKind = "session" | "weekly" | "monthly" | "model";
 
@@ -70,6 +71,8 @@ export interface AccountLimit {
   usedPct: number | null;
   /** `5h`, `daily`, `weekly`, `monthly` or null. */
   window: string | null;
+  /** The binding window's id (its own line is not repeated under the bar). */
+  windowId?: string | null;
   resetsAt: number | null;
   source: ResetSource;
   checkedAt: number | null;
@@ -89,6 +92,7 @@ export function normalizeLimit(raw: unknown): AccountLimit | null {
     state,
     usedPct: clampPct(nOrNull(o["used_pct"])),
     window: sOrNull(o["window"]),
+    windowId: sOrNull(o["window_id"]),
     resetsAt: nOrNull(o["resets_at_ms"]),
     source,
     checkedAt: nOrNull(o["checked_at_ms"]),
@@ -100,15 +104,16 @@ function oneOfState(v: unknown): LimitState | null {
   return v === "ok" || v === "near" || v === "out" || v === "unknown" ? v : null;
 }
 
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-/** A reset time in local time: `Tue 23:39`, or `Tue 8 Dec 23:39` when it is a week or more away. */
-export function formatResetTime(ms: number, now: number = Date.now()): string {
+/**
+ * A reset time in local time, in the app's language: `Tue 23:39`, or `Tue 8 Dec 23:39` when it
+ * is a week or more away.
+ */
+export function formatResetTime(ms: number, now: number = Date.now(), locale: string = i18n.locale): string {
   const d = new Date(ms);
-  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  const day = WEEKDAYS[d.getDay()];
-  if (Math.abs(ms - now) >= 6 * 86_400_000) return `${day} ${d.getDate()} ${MONTHS[d.getMonth()]} ${hm}`;
+  const part = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(locale, options).format(d);
+  const hm = part({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const day = part({ weekday: "short" });
+  if (Math.abs(ms - now) >= 6 * 86_400_000) return `${day} ${part({ day: "numeric" })} ${part({ month: "short" })} ${hm}`;
   return `${day} ${hm}`;
 }
 

@@ -237,6 +237,7 @@ impl ProviderPort for HubProviders {
                 "reason": v["suspension"]["reason"].clone(),
                 "detail": v["suspension"]["detail"].clone(),
                 "next_eligible_at_ms": v["suspension"]["next_eligible_at_ms"].clone(),
+                "waiting_on": v["suspension"]["waiting_on"].clone(),
             })
         });
         Ok(TurnResult {

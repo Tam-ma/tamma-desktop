@@ -791,7 +791,7 @@ impl Workflows {
                 Ok(out)
             }
             Planned::Limits => {
-                let out = self.limits_source().limits();
+                let out = self.limits_source().limits(project_id);
                 let accounts = out["accounts"].as_array().map_or(0, Vec::len);
                 self.tool_event(caller, tool, json!({"accounts": accounts}))?;
                 Ok(out)
@@ -815,13 +815,14 @@ impl Workflows {
 
 /// Where `providers.limits` reads account limits (the daemon wires the provider hub).
 pub trait LimitsSource: Send + Sync {
-    /// Metadata only: per account its state, used share, window, reset time and source.
-    fn limits(&self) -> Value;
+    /// Metadata only, for the accounts `project_id` can use: per account its state, used
+    /// share, window, reset time and source.
+    fn limits(&self, project_id: &str) -> Value;
 }
 
 impl LimitsSource for tamma_providers::ProviderHub {
-    fn limits(&self) -> Value {
-        self.limits_view()
+    fn limits(&self, project_id: &str) -> Value {
+        self.limits_view_for(Some(project_id))
     }
 }
 
@@ -829,7 +830,7 @@ impl LimitsSource for tamma_providers::ProviderHub {
 pub(crate) struct NoLimits;
 
 impl LimitsSource for NoLimits {
-    fn limits(&self) -> Value {
+    fn limits(&self, _project_id: &str) -> Value {
         json!({"accounts": []})
     }
 }

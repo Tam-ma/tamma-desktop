@@ -39,7 +39,7 @@ import {
 import { obj } from "../ipc/daemon-ops";
 import { checkpointFromEvent } from "../inspect/pr";
 import { isDifferentCompanySwitch } from "../usage/handoff";
-import { formatResetTime } from "../usage/limits";
+import { formatResetTime, normalizeLimit } from "../usage/limits";
 import {
   DEFAULT_REMOTE_TRANSPORT_SETTINGS,
   type DeviceStatus,
@@ -563,6 +563,7 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
   }
   a.account = str(p, "account") ?? a.account;
   a.plan = str(p, "plan") ?? a.plan;
+  if ("limits" in p) a.limit = normalizeLimit(p["limits"]);
   a.status = oneOf(p["status"], ACCOUNT_STATUSES) ?? a.status;
   a.live = meter(p["live"]) ?? a.live;
   a.passive = meter(p["passive"]) ?? a.passive;
@@ -1089,7 +1090,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           type: "notice",
           level: "error",
           message: resetsAt !== null
-            ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) })
+            ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
+              (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
             : i18n.t("limits.noticeOutUnknown", { account: name }),
         });
       } else if (p["notice"] === "back") {
@@ -1880,7 +1882,9 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
       const id = str(ev.payload as Payload, "accountId");
       if (id && (ev.payload as Payload)["verified"] === true) effects.push({type: "limits.check", id});
     }
-    if (!reset && ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED") effects.push({type: "limits.read"});
+    // Limits changed: the bars, badges and "Out until" read the fresh snapshot (once per batch).
+    const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
+    if (!reset && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
   if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);
 }

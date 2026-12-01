@@ -42,6 +42,7 @@ export function fromProjected(a: ProviderAccount): LimitAccount {
     stale: false,
     unavailable: a.live.pct === null && a.passive.pct === null,
     checkedAt: a.live.observedAt,
+    limit: a.limit ?? null,
   };
 }
 

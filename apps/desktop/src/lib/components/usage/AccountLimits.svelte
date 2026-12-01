@@ -5,7 +5,8 @@
 
   let { id, disabled = false }: { id: string; disabled?: boolean } = $props();
   const account = $derived(usage.accounts.find((a) => a.id === id));
-  const windows = $derived(account?.windows.filter((w) => w.usedPct !== null) ?? []);
+  // The bar already shows the binding window; list the others under it.
+  const windows = $derived(account?.windows.filter((w) => w.usedPct !== null && w.id !== account.limit?.windowId) ?? []);
   const lapsed = $derived(account?.stale === true && account.staleReason === "sign_in_lapsed");
   const error = $derived(usage.failures[id] ? i18n.t("limits.readFailed") : lapsed ? null : account?.failure);
   const renewal = $derived(account?.renewal ?? null);
