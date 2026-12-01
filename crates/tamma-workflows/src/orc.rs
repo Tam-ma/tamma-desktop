@@ -636,6 +636,33 @@ impl Workflows {
         ).optional()?))?.map(std::path::PathBuf::from))
     }
 
+    /// The model can repeat checks the user confirmed in project settings. New
+    /// command lines still need a proposal, even at maximum autonomy.
+    fn can_start_with_checks(&self, args: &Value, root: Option<&(String, String)>) -> Result<bool> {
+        let checks = [args.get("test_command"), args["input"].get("lint_command")];
+        if checks.iter().all(Option::is_none) {
+            return Ok(true);
+        }
+        let shell = self.read(|c| crate::policy::decide(c, "tool:shell_execute"))?;
+        if shell.decision != Decision::Automated {
+            return Ok(false);
+        }
+        let (Some((_, path)), Some(resolve)) =
+            (root, crate::service::lock(&self.project_config).clone())
+        else {
+            return Ok(false);
+        };
+        let config = resolve(Path::new(path))?;
+        Ok(config["confirmed_commands"]
+            .as_array()
+            .is_some_and(|confirmed| {
+                checks
+                    .into_iter()
+                    .flatten()
+                    .all(|argv| confirmed.contains(argv))
+            }))
+    }
+
     fn orc_tool(
         &self,
         orc_id: &str,
@@ -680,11 +707,12 @@ impl Workflows {
                 .map_or_else(|| json!({"accounts": []}), |h| h.list(false))),
             "workflow.start" => match orc_start_args(&args, project, root) {
                 Ok(mut args) => {
-                    if decision == Decision::Automated
-                        && args.get("test_command").is_none()
-                        && args.get("input").is_none()
-                    {
-                        self.workflow_start(args, &principal)
+                    let can_start = match self.can_start_with_checks(&args, root) {
+                        Ok(allowed) => allowed,
+                        Err(e) => return json!({"tool":name,"status":"failed","reason":e.message}),
+                    };
+                    if decision == Decision::Automated && can_start {
+                        self.start_with_approved_lint(args, &principal)
                     } else {
                         let Some(definition) = args["definition_id"]
                             .as_str()
@@ -751,8 +779,6 @@ impl Workflows {
             let body: String = c.query_row("SELECT body FROM orc_messages WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal'", [id, project], |r| r.get(0))?;
             Ok(serde_json::from_str(&body)?)
         })?;
-        // Only a human-approved proposal promotes the displayed lint command from
-        // its desktop wire format to executable workflow parameters.
         let result = self.start_with_approved_lint(args, principal)?;
         self.tx(|tx| {
             let changed = tx.execute("UPDATE orc_messages SET state='approved' WHERE message_id=?1 AND state='recorded'", [id])?;

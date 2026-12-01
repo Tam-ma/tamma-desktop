@@ -50,23 +50,40 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn composer_request_to_reviewed_local_merge() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(true, false))
+    tokio::time::timeout(Duration::from_secs(59), golden_path(true, false, None))
         .await
         .expect("chat-to-merge timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_decisions_for_a_local_change() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false))
+    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false, None))
         .await
         .expect("local workflow timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_account_publishes_the_reviewed_commit() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, true))
+    tokio::time::timeout(Duration::from_secs(59), golden_path(false, true, None))
         .await
         .expect("publish timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_autonomy_merges_without_a_human_decision() {
+    tokio::time::timeout(
+        Duration::from_secs(59),
+        golden_path(false, false, Some(100)),
+    )
+    .await
+    .expect("autonomous local workflow timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_94_asks_only_for_merge() {
+    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false, Some(94)))
+        .await
+        .expect("merge approval timed out");
 }
 
 #[derive(Debug)]
@@ -122,7 +139,7 @@ impl tamma_connectors::http::HttpTransport for TestForge {
     }
 }
 
-async fn golden_path(revise: bool, remote: bool) {
+async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
     let start = std::time::Instant::now();
     let progress = |step: &str| eprintln!("[{:?}] {step}", start.elapsed());
     let home = Home::new();
@@ -182,9 +199,23 @@ async fn golden_path(revise: bool, remote: bool) {
     if remote {
         call(&mut c,"connector.account.bind",json!({"account_id":"fixture","kind":"github","credential":{"secret":"fixture-token"},"scopes":["repo"],"bindings":[{"project_id":project_id,"purpose":"forge"}]})).await;
     }
+    if let Some(value) = dial {
+        call(&mut c, "governance.dial.set", json!({"value": value})).await;
+    }
+    for (path, file) in [
+        ("project.test_command", "regression.test.js"),
+        ("project.lint_command", "lint.js"),
+    ] {
+        call(
+            &mut c,
+            "config.set_local",
+            json!({"repo_path":repo,"scope":"runtime","path":path,"value":["node",file]}),
+        )
+        .await;
+    }
     progress("registering provider fixtures");
     fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
-        {"match":"Use the tool results above","reply":{"message":"Ready for approval."}},
+        {"match":"Use the tool results above","reply":{"message":if dial.is_some() {"Work started."} else {"Ready for approval."}}},
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
         {"match":"Implement the plan and make","approval":"Bash","command":"node regression.test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
@@ -200,38 +231,59 @@ async fn golden_path(revise: bool, remote: bool) {
     .await;
     let proposal = &chat["tool_results"][0];
     assert_eq!(chat["tool_results"].as_array().unwrap().len(), 1);
-    assert_eq!(proposal["flow_title"], "Fix and merge");
-    assert_eq!(proposal["status"], "approval_required", "{chat}");
-    progress("approving start proposal");
-    let started = host(
-        &desktop,
-        json!({"op":"orc_approve_start","proposal_id":proposal["proposal_id"],"project_id":project_id}),
-    )
-    .await;
-    let id = &started["workflow_id"];
-    progress("waiting for plan acceptance");
-    let task = pending_task(&mut c, id).await;
-    assert_eq!(task["action_key"], "document-type:plan", "{task}");
-    assert_eq!(task["title"], "Accept the plan");
-    let mut operator = client(&daemon).await;
-    progress("accepting plan and steering implementation");
-    let (steer_id, _) = tokio::join!(
-        async {
-            if revise {
-                steer_implementation(&mut operator, &desktop, id, home.dir.path()).await
-            } else {
-                Value::Null
-            }
-        },
-        call(
-            &mut c,
-            "task.respond",
-            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-plan","response":"accept"})
+    let started = if dial.is_some() {
+        assert_eq!(proposal["status"], "completed", "{chat}");
+        proposal["result"].clone()
+    } else {
+        assert_eq!(proposal["flow_title"], "Fix and merge");
+        assert_eq!(proposal["status"], "approval_required", "{chat}");
+        progress("approving start proposal");
+        host(
+            &desktop,
+            json!({
+                "op":"orc_approve_start",
+                "proposal_id":proposal["proposal_id"],
+                "project_id":project_id
+            }),
         )
-    );
+        .await
+    };
+    let id = &started["workflow_id"];
+    let steer_id = if dial.is_none() {
+        progress("waiting for plan acceptance");
+        let task = pending_task(&mut c, id).await;
+        assert_eq!(task["action_key"], "document-type:plan", "{task}");
+        assert_eq!(task["title"], "Accept the plan");
+        let mut operator = client(&daemon).await;
+        progress("accepting plan and steering implementation");
+        let (steer_id, _) = tokio::join!(
+            async {
+                if revise {
+                    steer_implementation(&mut operator, &desktop, id, home.dir.path()).await
+                } else {
+                    Value::Null
+                }
+            },
+            call(
+                &mut c,
+                "task.respond",
+                json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-plan","response":"accept"})
+            )
+        );
+        steer_id
+    } else {
+        Value::Null
+    };
     progress("waiting for independent reviews");
-    let mut wt = None;
-    for round in 0..if revise { 2 } else { 1 } {
+
+    let review_decisions = if dial.is_some() {
+        0
+    } else if revise {
+        2
+    } else {
+        1
+    };
+    for round in 0..review_decisions {
         progress(&format!("waiting for review round {}", round + 1));
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["action_key"], "document-type:review");
@@ -271,13 +323,6 @@ async fn golden_path(revise: bool, remote: bool) {
                 "Documented how partial pages round up."
             );
         }
-        let trees = call(&mut c, "worktree.list", json!({})).await;
-        wt = Some(
-            tamma_core::paths::canonicalize(
-                trees["worktrees"][0]["worktree_path"].as_str().unwrap(),
-            )
-            .unwrap(),
-        );
         let state = &status["outputs"]["implement"];
         let mut cursor = 0;
         let checkpoint = loop {
@@ -323,10 +368,19 @@ async fn golden_path(revise: bool, remote: bool) {
             call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-{stage}"),"response":"accept"})).await;
         }
     }
-    progress("waiting for local merge");
-    let task = pending_task(&mut c, id).await;
-    assert_eq!(task["title"], "Merge the reviewed change into main?");
-    call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-merge","response":"accept"})).await;
+    let mut expected_cards = Vec::new();
+    if dial != Some(100) {
+        progress("waiting for local merge");
+        let task = pending_task(&mut c, id).await;
+        assert_eq!(task["title"], "Merge the reviewed change into main?");
+        assert_eq!(task["action_key"], "effect:forge.pr.merge");
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s", "main"]),
+            "baseline"
+        );
+        call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-merge","response":"accept"})).await;
+        expected_cards.push(task["task_id"].clone());
+    }
     let result = loop {
         let s = call(&mut c, "workflow.status", json!({"workflow_id":id})).await;
         if s["status"] != "running" {
@@ -355,7 +409,12 @@ async fn golden_path(revise: bool, remote: bool) {
     }
     let trees = call(&mut c, "worktree.list", json!({})).await;
     assert!(trees["worktrees"].as_array().unwrap().is_empty());
-    let wt = wt.unwrap();
+    let wt = Path::new(
+        result["outputs"]["merge"]["worktree_path"]
+            .as_str()
+            .unwrap(),
+    )
+    .to_path_buf();
     assert!(!wt.exists());
     assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
     assert_eq!(git(&repo, &["rev-list", "--count", "main"]), "2");
@@ -422,6 +481,8 @@ async fn golden_path(revise: bool, remote: bool) {
         .success());
     let mut after = json!("0");
     let mut checkpoints = std::collections::BTreeSet::new();
+    let mut gates = Vec::new();
+    let mut cards = Vec::new();
     let mut delivered = false;
     let mut replied = false;
     let mut billed = std::collections::BTreeSet::new();
@@ -435,6 +496,15 @@ async fn golden_path(revise: bool, remote: bool) {
         let events = page["events"].as_array().unwrap();
         for e in events {
             let p = &e["payload"];
+            if dial.is_some() {
+                assert_ne!(e["type"], "ORC.TOOL.APPROVAL_REQUIRED", "{e}");
+            }
+            if e["type"] == "TASK.GATE.OPENED" {
+                gates.push(p["task_id"].clone());
+            }
+            if e["type"] == "LAWH.DECISION.PUBLISHED" {
+                cards.push(p["decisionId"].clone());
+            }
             if e["type"] == "CHECKPOINT.CAPTURE.SUCCEEDED" && p["projectId"] == project_id {
                 assert_eq!(p["state"], "sealed");
                 checkpoints.insert(p["checkpoint_id"].as_str().unwrap().to_owned());
@@ -466,6 +536,10 @@ async fn golden_path(revise: bool, remote: bool) {
         billed.into_iter().collect::<Vec<_>>(),
         ["fixture", "fixture-reviewer"]
     );
+    if dial.is_some() {
+        assert_eq!(gates, expected_cards);
+        assert_eq!(cards, expected_cards);
+    }
     if revise {
         assert!(replied, "missing correlated final reply");
         assert!(delivered, "missing driver acknowledgement");
