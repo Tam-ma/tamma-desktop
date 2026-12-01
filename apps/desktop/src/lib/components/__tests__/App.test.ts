@@ -30,6 +30,8 @@ describe("Locked 4-zone shell", () => {
 
   it("pauses limit checks when the native window hides and resumes them when reopened", async () => {
     vi.useFakeTimers();
+    const previousLive = daemon.state.live;
+    const previousLifecycle = daemon.state.lifecycle;
     const stop = vi.fn();
     const start = vi.spyOn(usage, "startChecks").mockReturnValue(stop);
     try {
@@ -48,6 +50,9 @@ describe("Locked 4-zone shell", () => {
       expect(start).toHaveBeenCalledTimes(2);
     } finally {
       cleanup();
+      start.mockRestore();
+      daemon.state.live = previousLive;
+      daemon.state.lifecycle = previousLifecycle;
       vi.useRealTimers();
     }
   });

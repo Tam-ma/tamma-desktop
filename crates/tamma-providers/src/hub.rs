@@ -3274,6 +3274,7 @@ impl ProviderHub {
         };
         {
             let u = inner.state.usage_mut(&inst);
+            u.probe_supported = None;
             if u.unavailable == Some(Unavailability::AuthRequired) {
                 u.unavailable = None;
             }
@@ -3414,6 +3415,7 @@ impl ProviderHub {
             .check_generation(&spec.instance_id, spec.expected_generation)?;
         let old = inner.state.registry.live(&spec.instance_id)?;
         let old_generation = old.credential_generation;
+        let previous_binary = old.config.get("binary").cloned();
         let changing_folder = spec.account_home.is_some();
         let ambient = self.ambient_vars();
         let folders = crate::account_folder::AccountFolders {
@@ -3441,6 +3443,8 @@ impl ProviderHub {
                 inst.instance_id.fold_key(),
                 UsageState::new(inst.credential_generation),
             );
+        } else if previous_binary.as_ref() != inst.config.get("binary") {
+            inner.state.usage_mut(&inst).probe_supported = None;
         }
         self.save(&inner)?;
         let status = inner.state.account_status(&inst, now);

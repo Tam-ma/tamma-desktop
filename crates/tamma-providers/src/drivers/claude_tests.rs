@@ -951,6 +951,9 @@ fn usage_probe_sends_only_a_usage_control_request() {
     let response: Value =
         serde_json::from_str(include_str!("../../tests/fixtures/claude-get-usage.json")).unwrap();
     let script = r#"#!/bin/sh
+if [ "$1" != auth ]; then
+  [ "$ENABLE_CLAUDEAI_MCP_SERVERS:$CLAUDE_CODE_AUTO_CONNECT_IDE:$CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL" = "false:0:1" ] || exit 1
+fi
 if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit; fi
 read -r frame
 case "$frame" in

@@ -158,3 +158,33 @@ it("skips an interval when the previous automatic batch is still running", async
   expect(reads).toBe(2);
   stop();
 });
+
+it("skips known unsupported accounts on startup and later ticks and allows explicit retries", async () => {
+  vi.useFakeTimers();
+  let probes = 0;
+  const store = usageStore((op) => {
+    const row = {...account("acp", 2), probe_supported: false};
+    if (op.op === "quota_snapshot") return {accounts: [row]};
+    if (op.op === "quota_probe") probes++;
+    return {usage: row};
+  });
+  const stop = store.startChecks();
+  await vi.advanceTimersByTimeAsync(AUTO_CHECK_MS * 3);
+  expect(probes).toBe(0);
+  await store.checkAll({manual: true});
+  await store.checkAccount("acp");
+  expect(probes).toBe(2);
+  stop();
+});
+
+it("shows a plain transport failure and clears it after a successful snapshot", async () => {
+  vi.useFakeTimers();
+  const store = usageStore((op) => {
+    if (op.op === "quota_probe") throw new Error("private IPC detail");
+    return {accounts: [account("work", 12)]};
+  });
+  await store.checkAccount("work");
+  expect(store.failures.work).toBeGreaterThan(0);
+  await store.refresh({force: true});
+  expect(store.failures).toEqual({});
+});

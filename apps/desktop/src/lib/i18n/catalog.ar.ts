@@ -26,6 +26,7 @@ export const ar: Record<MessageKey, string> = {
   "project.worktrees": "Git وأشجار العمل",
   "project.yours": "مشاريعك",
   "project.projects": "المشاريع",
+  "limits.readFailed": "تعذّر الاتصال بهذا الحساب للتحقق من حدوده. حاول مجددًا.",
   "limits.check": "تحقق الآن",
   "limits.checking": "جارٍ التحقق…",
   "limits.left": "{window} · المتبقي {percent}٪",

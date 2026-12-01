@@ -40,7 +40,7 @@
   }
   async function refresh(): Promise<void> {
     now = Date.now();
-    await usage.checkAll();
+    await usage.checkAll({manual: true});
   }
 </script>
 

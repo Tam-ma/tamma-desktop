@@ -221,7 +221,7 @@ pub fn local_runtime_snapshot(runtime: Value, now_ms: i64) -> UsageSnapshot {
 
 /// Claude Code stream-json `get_usage` → subscription windows. Utilization is a percentage.
 pub fn claude_usage_snapshot(body: &Value, now_ms: i64) -> Result<UsageSnapshot, ProviderError> {
-    if body["rate_limits_available"] == false {
+    if body["rate_limits_available"].as_bool() != Some(true) {
         return Err(ProviderError::unsupported(
             "Claude Code does not report limits for this account",
         ));
@@ -245,9 +245,7 @@ pub fn claude_usage_snapshot(body: &Value, now_ms: i64) -> Result<UsageSnapshot,
             }
         }
     }
-    if snapshot.windows.is_empty() {
-        return Err(invalid("Claude Code"));
-    }
+    // A subscription may report no rolling windows (for example a spend-only plan).
     Ok(snapshot)
 }
 
@@ -261,8 +259,15 @@ pub fn codex_rate_limits_snapshot(
 ) -> Result<UsageSnapshot, ProviderError> {
     let rl = result
         .pointer("/rateLimitsByLimitId/codex")
+        .filter(|limit| !limit.is_null())
         .or_else(|| result.get("rateLimits"))
         .unwrap_or(result);
+    if rl.is_null() && result.get("rateLimits").is_some_and(Value::is_null) {
+        return Err(ProviderError::new(
+            ErrorKind::AuthExpired,
+            "Sign in to Codex to check limits",
+        ));
+    }
     if !rl.is_object() {
         return Err(invalid("Codex account/rateLimits/read"));
     }

@@ -214,11 +214,17 @@ fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHa
 }
 
 /// Spawns `program` from an empty environment plus the instance's launch env.
-fn spawn_peer(program: &str, args: &[String], ctx: &DriverContext) -> Result<Peer, ProviderError> {
+fn spawn_peer(
+    program: &str,
+    args: &[String],
+    ctx: &DriverContext,
+    extra_env: &[(&str, &str)],
+) -> Result<Peer, ProviderError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
+        .envs(extra_env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1066,6 +1072,20 @@ fn read_usage(peer: &mut Peer) -> Result<crate::usage::UsageSnapshot, ProviderEr
             continue;
         }
         if frame.pointer("/response/subtype") != Some(&json!("success")) {
+            let detail = frame
+                .pointer("/response/error")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if ["unsupported", "unknown", "not supported", "unrecognized"]
+                .iter()
+                .any(|term| detail.contains(term))
+                && detail.contains("get_usage")
+            {
+                return Err(ProviderError::unsupported(
+                    "This Claude Code version does not report usage limits",
+                ));
+            }
             return Err(failure());
         }
         return crate::probers::claude_usage_snapshot(
@@ -1147,18 +1167,32 @@ impl ProviderDriver for ClaudeDriver {
                 "Sign in to Claude Code to check limits",
             ));
         }
-        let args = [
+        let mut args = vec![
             "-p",
             "--input-format=stream-json",
             "--output-format=stream-json",
             "--verbose",
-            "--strict-mcp-config",
             "--no-session-persistence",
             r#"--settings={"disableAllHooks":true}"#,
             "--tools=",
-        ]
-        .map(String::from);
-        let mut peer = spawn_peer(&program, &args, ctx)?;
+        ];
+        let managed_config = if cfg!(target_os = "macos") {
+            "/Library/Application Support/ClaudeCode/managed-mcp.json"
+        } else if cfg!(windows) {
+            r"C:\Program Files\ClaudeCode\managed-mcp.json"
+        } else {
+            "/etc/claude-code/managed-mcp.json"
+        };
+        if !std::path::Path::new(managed_config).is_file() {
+            args.push("--strict-mcp-config");
+        }
+        let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        let probe_env = [
+            ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+            ("CLAUDE_CODE_AUTO_CONNECT_IDE", "0"),
+            ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1"),
+        ];
+        let mut peer = spawn_peer(&program, &args, ctx, &probe_env)?;
         let result = read_usage(&mut peer);
         peer.close_stdin();
         peer.process.kill();
@@ -1194,7 +1228,7 @@ impl ProviderDriver for ClaudeDriver {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
-        let peer = match spawn_peer(&launch.program, &launch.args, ctx) {
+        let peer = match spawn_peer(&launch.program, &launch.args, ctx, &[]) {
             Ok(p) => p,
             Err(e) => return fail(e),
         };

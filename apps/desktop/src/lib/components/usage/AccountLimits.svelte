@@ -5,7 +5,7 @@
   let { id, disabled = false }: { id: string; disabled?: boolean } = $props();
   const account = $derived(usage.accounts.find((a) => a.id === id));
   const windows = $derived(account?.windows.filter((w) => w.usedPct !== null) ?? []);
-  const error = $derived(usage.failures[id] || account?.failure);
+  const error = $derived(usage.failures[id] ? i18n.t("limits.readFailed") : account?.failure);
 </script>
 
 <div class="space-y-1 text-xs text-muted">

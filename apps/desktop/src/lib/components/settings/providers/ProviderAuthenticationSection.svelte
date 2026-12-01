@@ -55,7 +55,6 @@
       if (pending) return;
       pending = true;
       try { await recheck(); } finally { pending = false; }
-      if (detection?.authState === "authenticated") { terminalOpen = false; void usage.checkAccount(instance.instanceId); }
     }, 4000);
     return () => clearInterval(timer);
   });
@@ -65,6 +64,10 @@
     error = null;
     try {
       await onRefreshDetection();
+      if (detection?.authState === "authenticated") {
+        terminalOpen = false;
+        void usage.checkAccount(instance.instanceId);
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -93,13 +96,6 @@
     }
   }
 
-  async function handleTerminalExit(): Promise<void> {
-    await recheck();
-    if (detection?.authState === "authenticated") {
-      terminalOpen = false;
-      void usage.checkAccount(instance.instanceId);
-    }
-  }
 </script>
 
 <div class="flex flex-col gap-3" data-testid="provider-auth-section">
@@ -175,7 +171,7 @@
       instanceId={instance.instanceId}
       {driverLabel}
       loginCommandDisplay={loginCmd}
-      onExit={() => void handleTerminalExit()}
+      onExit={() => void recheck()}
       onCancel={() => (terminalOpen = false)}
     />
   {/if}

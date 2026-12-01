@@ -232,3 +232,38 @@ fn every_emitted_event_is_accepted_by_the_store() {
         assert!(!p.contains(root), "machine path in {p}");
     }
 }
+
+#[test]
+fn changing_the_binary_retries_an_unsupported_quota_method() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let hub = ProviderHub::open(
+        HubConfig {
+            factory: factory.clone(),
+            ..HubConfig::new(dir.path().join("providers"))
+        },
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    hub.register(spec(json!({"instance_id":"work","driver":"codex"})))
+        .unwrap();
+    factory
+        .account("work")
+        .set_probe(Err(ProviderError::unsupported("no quota method")));
+    assert_eq!(
+        hub.probe("work").unwrap()["usage"]["probe_supported"],
+        false
+    );
+    hub.update(spec(
+        json!({"instance_id":"work","display_name":"New label"}),
+    ))
+    .unwrap();
+    let supported =
+        || hub.quota_snapshot(Some("work")).unwrap()["accounts"][0]["probe_supported"].clone();
+    assert_eq!(supported(), false);
+    hub.update(spec(
+        json!({"instance_id":"work","binary":dir.path().join("new-cli")}),
+    ))
+    .unwrap();
+    assert!(supported().is_null());
+}

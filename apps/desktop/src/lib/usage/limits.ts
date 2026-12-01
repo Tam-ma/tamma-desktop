@@ -49,6 +49,7 @@ export interface LimitAccount {
   checkedAt: number | null;
   credentialGeneration?: number;
   checkEnabled?: boolean;
+  probeSupported?: boolean;
   reason?: string;
   failure?: string;
 }
@@ -113,6 +114,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         unavailable,
         checkedAt: nOrNull(o["checked_at_ms"]),
         credentialGeneration: n(o["credential_generation"]),
+        probeSupported: o["probe_supported"] !== false,
         checkEnabled: o["check_enabled"] !== false,
         reason: s(obj(o["unavailable"])["reason"]),
         failure: s(obj(o["unavailable"])["message"]),

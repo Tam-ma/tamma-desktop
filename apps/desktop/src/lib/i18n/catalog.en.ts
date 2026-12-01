@@ -697,6 +697,7 @@ export const en = {
   "devices.dismissError": "Dismiss error",
 
   "usage.defaultModel": "Default model",
+  "limits.readFailed": "Couldn’t reach this account to check its limits. Try again.",
   "limits.check": "Check now",
   "limits.checking": "Checking…",
   "limits.left": "{window} · {percent}% left",

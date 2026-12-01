@@ -73,7 +73,7 @@ export class UsageStore {
   private reading: Promise<void> | null = null;
   private inFlight = new Map<string, Promise<void>>();
   checking = $state<Record<string, boolean>>({});
-  failures = $state<Record<string, string>>({});
+  failures = $state<Record<string, number>>({});
   private lastAttempt = 0;
   private readonly daemon: DaemonStore;
   private readonly storage: Storage | null;
@@ -108,6 +108,7 @@ export class UsageStore {
       if (order < 0) return previous;
     }
     this.applied.set(row.id, sequence);
+    if (sequence >= (this.failures[row.id] ?? 0)) delete this.failures[row.id];
     return row;
   }
 
@@ -176,9 +177,9 @@ export class UsageStore {
       if (!previous && this.snapshotSequence > sequence) return;
       const accepted = this.freshest(updated, previous, sequence);
       this.snapshot = previous ? accounts.map((row) => row.id === id ? accepted : row) : [...accounts, accepted];
-    } catch (error) {
+    } catch {
       if (generation === this.generation && sequence >= (this.applied.get(id) ?? 0)) {
-        this.failures[id] = error instanceof Error ? error.message : String(error);
+        this.failures[id] = sequence;
       }
     } finally {
       const next = this.waiters.shift();
@@ -187,11 +188,12 @@ export class UsageStore {
     }
   }
 
-  async checkAll(): Promise<void> {
+  async checkAll(options: {manual?: boolean} = {}): Promise<void> {
     const generation = this.generation;
     await this.refresh({force: true});
     if (generation !== this.generation) return;
-    await Promise.all(this.accounts.filter((a) => a.checkEnabled !== false).map((a) => this.checkAccount(a.id)));
+    const eligible = this.accounts.filter((a) => a.checkEnabled !== false && (options.manual || a.probeSupported !== false));
+    await Promise.all(eligible.map((a) => this.checkAccount(a.id)));
   }
 
   /** Read immediately on connection and then every five to ten minutes while connected. */
